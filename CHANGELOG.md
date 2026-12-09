@@ -5,6 +5,8 @@ Status of the `main` branch. Changes prior to the next official version change w
 * General:
   - Fix: project and mode prompts in multi-project tools mode now reflect project-excluded tools and no longer
     discourage verifying edits (#2334)
+  - Fix: normalize Windows path separators in document-symbol cache keys, avoiding duplicate entries and redundant
+    language-server open/close cycles (#2337)
   - Fix: project activation commands could hang on Windows when Serena uses the stdio transport (#2270)
   - More flexible inclusion/exclusion definitions: 
     - Allow tool exclusions/inclusions to use tool marker names (e.g. `ToolMarkerCanEdit`)
@@ -48,6 +50,8 @@ Status of the `main` branch. Changes prior to the next official version change w
 
 * Language Servers:
   - Fix: avoid unsupported implementation and hover requests on language servers without those capabilities (#2335)
+  - MATLAB: pass all configured workspace folders to the language server, use published diagnostics without an
+    unsupported pull request, and select the newest valid installed VS Code extension deterministically (#2336, #2338, #2339)
   - Fix: `find_implementations` can now find TypeScript interface implementations in Vue projects (#2218)
   - Fix: detect Elixir installed via a Windows batch launcher
   - Fix: a language server process that exited while its child processes kept running (e.g. after being
