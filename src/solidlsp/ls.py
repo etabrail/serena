@@ -937,6 +937,22 @@ class SolidLanguageServer(ABC):
         """
         return True
 
+    def _is_pull_diagnostics_authoritative(self) -> bool:
+        """
+        Whether a successful pull-diagnostics response (including an empty report) is
+        authoritative on its own, without falling back to waiting for published diagnostics.
+        Defaults to ``False`` because some servers (e.g. rust-analyzer) return empty pull
+        results while publishing asynchronous diagnostics separately.
+        """
+        return False
+
+    def supports_reference_diagnostics(self) -> bool:
+        """
+        Whether this language server's reference lookup is complete enough to back
+        reference-aware diagnostics (``check_symbol_references=True``).
+        """
+        return True
+
     def _get_published_diagnostics_wait_timeout(self, pull_diagnostics_failed: bool) -> float:
         """
         Gets the timeout for waiting on published diagnostics after a diagnostics request.
@@ -1009,6 +1025,7 @@ class SolidLanguageServer(ABC):
         diagnostics_before_request = self._get_published_diagnostics_generation(published_uri)
         ret: list[ls_types.Diagnostic] | None = None
         pull_diagnostics_failed = False
+        pull_diagnostics_authoritative = False
 
         with self.open_file(relative_file_path):
             response: Any = None
@@ -1025,9 +1042,10 @@ class SolidLanguageServer(ABC):
                     )
                 except SolidLSPException as ex:
                     # Termination must propagate so tools_base can restart the LS and retry.
-                    # Other pull-diagnostics failures (e.g. unsupported method without crash)
-                    # still fall back to published diagnostics.
-                    if ex.is_language_server_terminated():
+                    # When pull diagnostics are authoritative, propagate all pull errors
+                    # (including MethodNotFound) instead of falling back to published diagnostics,
+                    # which would stall and risk turning a broken pull handler into a clean [].
+                    if ex.is_language_server_terminated() or self._is_pull_diagnostics_authoritative():
                         raise
                     log.debug("Falling back to published diagnostics for %s due to pull-diagnostics error: %s", relative_file_path, ex)
                     response = None
@@ -1035,22 +1053,32 @@ class SolidLanguageServer(ABC):
 
             if response is not None:
                 assert isinstance(response, dict), (
-                    f"Unexpected response from Language Server (expected list, got {type(response)}): {response}"
+                    f"Unexpected response from Language Server (expected dict, got {type(response)}): {response}"
                 )
+                if "items" not in response:
+                    raise SolidLSPException(
+                        f"Pull diagnostics response for {relative_file_path} did not include diagnostic items: {response}"
+                    )
                 ret = []
                 for item in response["items"]:  # type: ignore
                     new_item: ls_types.Diagnostic = {
                         "uri": uri,
-                        "severity": item["severity"],
                         "message": item["message"],
                         "range": item["range"],
-                        "code": item.get("code"),  # type: ignore
                     }
-                    if "source" in item:
-                        new_item["source"] = item["source"]
+                    severity = item.get("severity")
+                    if severity is not None:
+                        new_item["severity"] = severity
+                    code = item.get("code")
+                    if isinstance(code, int | str) and not isinstance(code, bool):
+                        new_item["code"] = code
+                    source = item.get("source")
+                    if source is not None:
+                        new_item["source"] = source
                     ret.append(ls_types.Diagnostic(**new_item))
+                pull_diagnostics_authoritative = self._is_pull_diagnostics_authoritative()
 
-            if not ret:
+            if not ret and not pull_diagnostics_authoritative:
                 published_diagnostics = self._wait_for_relevant_published_diagnostics(
                     uri=published_uri,
                     after_generation=diagnostics_before_request,

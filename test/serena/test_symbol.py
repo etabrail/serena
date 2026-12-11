@@ -336,6 +336,26 @@ class TestUnsupportedLanguageServerRequests:
 
         assert exc_info.value is failure
 
+    def test_get_symbol_diagnostics_rejects_check_symbol_references_when_unsupported(
+        self, retriever_and_language_server: tuple[LanguageServerSymbolRetriever, MagicMock], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        retriever, language_server = retriever_and_language_server
+        language_server.supports_reference_diagnostics.return_value = False
+        language_server.language_id = "matlab"
+        symbol = MagicMock()
+        symbol.location = LanguageServerSymbolLocation("test_repo/fn.m", 1, 0)
+        monkeypatch.setattr(retriever, "find_by_location", lambda _loc: symbol)
+        find_refs = MagicMock()
+        monkeypatch.setattr(retriever, "find_referencing_symbols_by_location", find_refs)
+        monkeypatch.setattr(retriever, "_get_diagnostics_for_symbol", lambda *_args, **_kwargs: [])
+
+        assert retriever.get_symbol_diagnostics_by_location(symbol.location, check_symbol_references=False) == {}
+
+        with pytest.raises(ValueError, match="check_symbol_references=True"):
+            retriever.get_symbol_diagnostics_by_location(symbol.location, check_symbol_references=True)
+
+        find_refs.assert_not_called()
+
 
 @pytest.mark.python
 class TestHoverBudget:

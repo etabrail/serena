@@ -1,3 +1,3 @@
 function value = diagnostics_sample()
-value = missingGreeting;
+value = [missingGreeting;
 end

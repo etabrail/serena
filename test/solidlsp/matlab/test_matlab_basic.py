@@ -10,9 +10,12 @@ Requirements:
     - Node.js and npm must be installed
 """
 
+import time
+
 import pytest
 
 from solidlsp import SolidLanguageServer
+from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 from solidlsp.ls_config import LanguageServerId
 from test.conftest import language_server_tests_enabled, start_ls_context
 from test.solidlsp.conftest import format_symbol_for_assert, has_malformed_name, request_all_symbols
@@ -144,3 +147,70 @@ class TestMatlabLanguageServerReferences:
             (),
             min_count=1,
         )
+        diagnostics = language_server.request_text_document_diagnostics("diagnostics_sample.m", min_severity=1)
+        assert any(d.get("code") in {"NOPAR2", "RESWD"} and d.get("severity") == 1 for d in diagnostics), diagnostics
+        assert all(d.get("severity") == 1 for d in diagnostics), diagnostics
+
+    @pytest.mark.parametrize("language_server", [LanguageServerId.MATLAB], indirect=True)
+    def test_clean_file_diagnostics_without_push_stall(
+        self,
+        language_server: SolidLanguageServer,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        if not language_server._supports_pull_diagnostics():
+            pytest.skip("MATLAB language server did not negotiate pull diagnostics")
+
+        # Real warm-up call before measuring timing and spying on published fallback.
+        warmup_diagnostics = language_server.request_text_document_diagnostics("src/crossTreeFunction.m", min_severity=4)
+        assert warmup_diagnostics == []
+
+        wait_calls = 0
+        orig_wait = language_server._wait_for_relevant_published_diagnostics
+
+        def spy_wait(*args, **kwargs):
+            nonlocal wait_calls
+            wait_calls += 1
+            return orig_wait(*args, **kwargs)
+
+        monkeypatch.setattr(language_server, "_wait_for_relevant_published_diagnostics", spy_wait)
+
+        t0 = time.monotonic()
+        diagnostics = language_server.request_text_document_diagnostics("src/crossTreeFunction.m", min_severity=4)
+        elapsed = time.monotonic() - t0
+
+        assert diagnostics == []
+        assert language_server._is_pull_diagnostics_authoritative()
+        assert wait_calls == 0
+        assert elapsed < 2.0, f"Clean file pull diagnostics unexpectedly stalled for {elapsed:.2f}s"
+
+    @pytest.mark.parametrize("repo_path", [LanguageServerId.MATLAB], indirect=True)
+    def test_non_pull_diagnostics_uses_published_fallback(self, repo_path, monkeypatch: pytest.MonkeyPatch) -> None:
+        orig_create_base_initialize_params = MatlabLanguageServer._create_base_initialize_params
+
+        def create_legacy_initialize_params(ls_self: MatlabLanguageServer) -> dict:
+            params = orig_create_base_initialize_params(ls_self)
+            params["capabilities"]["textDocument"].pop("diagnostic", None)
+            return params
+
+        with monkeypatch.context() as mp:
+            mp.setattr(MatlabLanguageServer, "_create_base_initialize_params", create_legacy_initialize_params)
+            with start_ls_context(LanguageServerId.MATLAB, repo_path=str(repo_path)) as language_server:
+                assert not language_server._supports_pull_diagnostics()
+                assert not language_server._is_pull_diagnostics_authoritative()
+
+                pull_calls = 0
+                orig_pull = language_server.server.send.text_document_diagnostic
+
+                def spy_pull(*args, **kwargs):
+                    nonlocal pull_calls
+                    pull_calls += 1
+                    return orig_pull(*args, **kwargs)
+
+                mp.setattr(language_server.server.send, "text_document_diagnostic", spy_pull)
+
+                diagnostics = language_server.request_text_document_diagnostics("diagnostics_sample.m", min_severity=1)
+
+                assert pull_calls == 0
+                assert len(diagnostics) >= 1
+                assert any(d.get("code") in {"NOPAR2", "RESWD"} and d.get("severity") == 1 for d in diagnostics), diagnostics
+                assert all(d.get("severity") == 1 for d in diagnostics), diagnostics

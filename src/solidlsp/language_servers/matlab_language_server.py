@@ -112,6 +112,7 @@ class MatlabLanguageServer(SolidLanguageServer):
 
         self.server_ready = threading.Event()
         self.initialize_searcher_command_available = threading.Event()
+        self._server_supports_pull_diagnostics = False
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
@@ -395,6 +396,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                     "codeAction": {"dynamicRegistration": True},
                     "formatting": {"dynamicRegistration": True},
                     "rename": {"dynamicRegistration": True, "prepareSupport": True},
+                    "diagnostic": {"dynamicRegistration": False, "relatedDocumentSupport": False},
                     "publishDiagnostics": {"relatedInformation": True},
                 },
                 "workspace": {
@@ -407,7 +409,15 @@ class MatlabLanguageServer(SolidLanguageServer):
         return initialize_params
 
     def _supports_pull_diagnostics(self) -> bool:
-        """Use push diagnostics because MathWorks LS does not implement textDocument/diagnostic."""
+        """Use pull diagnostics when negotiated via the server's diagnosticProvider capability."""
+        return bool(getattr(self, "_server_supports_pull_diagnostics", False))
+
+    def _is_pull_diagnostics_authoritative(self) -> bool:
+        """A negotiated pull diagnostics report from MATLAB LS is complete on its own."""
+        return self._supports_pull_diagnostics()
+
+    def supports_reference_diagnostics(self) -> bool:
+        """MathWorks LS only resolves single-file / @Class references, so reference-wide diagnostics are unsupported."""
         return False
 
     def _start_server(self) -> None:
@@ -475,8 +485,11 @@ class MatlabLanguageServer(SolidLanguageServer):
         # Verify basic capabilities
         capabilities = init_response.get("capabilities", {})
         assert capabilities.get("textDocumentSync") in [1, 2], "Expected Full or Incremental text sync"
+        self._server_supports_pull_diagnostics = bool(capabilities.get("diagnosticProvider"))
 
         # Log available capabilities
+        if self._server_supports_pull_diagnostics:
+            log.info("MATLAB server supports pull diagnostics")
         if "completionProvider" in capabilities:
             log.info("MATLAB server supports completions")
         if "definitionProvider" in capabilities:

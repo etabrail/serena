@@ -1122,6 +1122,13 @@ class LanguageServerSymbolRetriever:
         symbols_to_check[self._symbol_identity(symbol)] = symbol
 
         if check_symbol_references:
+            assert symbol.location.relative_path is not None
+            lang_server = self.get_language_server(symbol.location.relative_path)
+            if not lang_server.supports_reference_diagnostics():
+                raise ValueError(
+                    f"Language server '{lang_server.language_id}' does not support complete cross-file references "
+                    "required for check_symbol_references=True."
+                )
             reference_symbols = self.find_referencing_symbols_by_location(
                 symbol.location,
                 include_body=False,
