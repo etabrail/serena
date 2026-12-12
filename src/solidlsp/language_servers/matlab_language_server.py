@@ -434,7 +434,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                     "symbol": {"dynamicRegistration": True},
                     "workspaceEdit": {
                         "documentChanges": True,
-                        "resourceOperations": ["delete"],
+                        "resourceOperations": ["delete", "rename"],
                         "failureHandling": "transactional",
                     },
                 },
@@ -446,6 +446,9 @@ class MatlabLanguageServer(SolidLanguageServer):
                             "matlab/referencesWithStatus",
                             "textDocument/implementation",
                             "matlab/implementationsWithStatus",
+                            "textDocument/prepareRename",
+                            "textDocument/rename",
+                            "matlab/renameWithStatus",
                             "matlab/safeDelete",
                             "matlab/validatePlanFreshness",
                             "matlab/syncAfterWorkspaceMutation",
@@ -480,6 +483,14 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Whether the connected MATLAB LS negotiated safe-delete support v1."""
         return bool(getattr(self, "_server_supports_safe_delete", False))
 
+    def _supports_cross_file_rename(self) -> bool:
+        """Whether the connected MATLAB LS negotiated cross-file rename support v1."""
+        return bool(getattr(self, "_server_supports_cross_file_rename", False))
+
+    def _supports_mutation_protocol(self) -> bool:
+        """Whether the connected MATLAB LS negotiated Wave 5/6 plan-freshness & mutation-barrier RPCs."""
+        return self._supports_safe_delete() or self._supports_cross_file_rename()
+
     def _is_index_workspace_enabled(self) -> bool:
         """Whether workspace indexing is enabled on a server that supports cross-file analysis."""
         return bool(getattr(self, "_index_workspace_enabled", False))
@@ -494,6 +505,18 @@ class MatlabLanguageServer(SolidLanguageServer):
         if not self._is_index_workspace_enabled():
             return "MATLAB workspace indexing (index_workspace) is disabled; safe_delete_symbol is unavailable."
         return "MATLAB safe_delete_symbol is unavailable."
+
+    def get_unsupported_rename_reason(self) -> str:
+        if not self._supports_cross_file_rename():
+            return (
+                "Connected MATLAB language server does not advertise cross-file rename support "
+                "(renameProvider and experimental.matlabCrossFileRename v1 with "
+                "supportsFileAndClassFolderRename, supportsRenameStatus, "
+                "supportsFreshnessValidation, and supportsMutationBarrier)."
+            )
+        if not self._is_index_workspace_enabled():
+            return "MATLAB workspace indexing (index_workspace) is disabled; rename_symbol is unavailable."
+        return "MATLAB rename_symbol is unavailable."
 
     def supports_implementation_request_for_server(self) -> bool:
         """Implementation lookup requires negotiated implementation support v1 and enabled workspace indexing."""
@@ -527,7 +550,12 @@ class MatlabLanguageServer(SolidLanguageServer):
 
     def _get_wait_time_for_cross_file_referencing(self) -> float:
         """Servers with explicit cross-file indexing barriers do not require an artificial startup sleep."""
-        if self._supports_cross_file_references() or self._supports_implementations() or self._supports_safe_delete():
+        if (
+            self._supports_cross_file_references()
+            or self._supports_implementations()
+            or self._supports_safe_delete()
+            or self._supports_cross_file_rename()
+        ):
             return 0.0
         return super()._get_wait_time_for_cross_file_referencing()
 
@@ -553,57 +581,71 @@ class MatlabLanguageServer(SolidLanguageServer):
             )
 
         @staticmethod
-        def _validate_lsp_range(value: object, context: str) -> ls_types.Range:
+        def _validate_lsp_range(value: object, context: str, *, rpc_name: str = "matlab/referencesWithStatus") -> ls_types.Range:
             if not isinstance(value, dict):
-                raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: malformed range in {context}")
+                raise SolidLSPException(f"Invalid {rpc_name} response: malformed range in {context}")
             range_dict = cast(dict[str, Any], value)
             coords: list[tuple[int, int]] = []
             for endpoint in ("start", "end"):
                 pos = range_dict.get(endpoint)
                 if not isinstance(pos, dict):
-                    raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: malformed range.{endpoint} in {context}")
+                    raise SolidLSPException(f"Invalid {rpc_name} response: malformed range.{endpoint} in {context}")
                 pos_dict = cast(dict[str, Any], pos)
                 line = pos_dict.get("line")
                 character = pos_dict.get("character")
                 if type(line) is not int or line < 0 or type(character) is not int or character < 0:
-                    raise SolidLSPException(
-                        f"Invalid matlab/referencesWithStatus response: invalid range.{endpoint} coordinates in {context}"
-                    )
+                    raise SolidLSPException(f"Invalid {rpc_name} response: invalid range.{endpoint} coordinates in {context}")
                 coords.append((line, character))
             if coords[0] > coords[1]:
-                raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: reversed range in {context}")
+                raise SolidLSPException(f"Invalid {rpc_name} response: reversed range in {context}")
             return cast(ls_types.Range, range_dict)
 
         @staticmethod
-        def _parse_string_list(value: object, field_name: str) -> list[str]:
+        def _parse_string_list(
+            value: object,
+            field_name: str,
+            *,
+            allow_none: bool = True,
+            rpc_name: str = "matlab/referencesWithStatus",
+        ) -> list[str]:
             if value is None:
-                return []
+                if allow_none:
+                    return []
+                raise SolidLSPException(f"Invalid {rpc_name} response: '{field_name}' must be a list of strings")
             if not isinstance(value, list):
-                raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: '{field_name}' must be a list of strings")
+                raise SolidLSPException(f"Invalid {rpc_name} response: '{field_name}' must be a list of strings")
             parsed: list[str] = []
             for item in value:
                 if not isinstance(item, str):
-                    raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: '{field_name}' must be a list of strings")
+                    raise SolidLSPException(f"Invalid {rpc_name} response: '{field_name}' must be a list of strings")
                 parsed.append(item)
             return parsed
 
         @classmethod
-        def _parse_unresolved_candidates(cls, value: object) -> list[UnresolvedReferenceCandidate]:
+        def _parse_unresolved_candidates(
+            cls,
+            value: object,
+            *,
+            allow_none: bool = True,
+            rpc_name: str = "matlab/referencesWithStatus",
+        ) -> list[UnresolvedReferenceCandidate]:
             if value is None:
-                return []
+                if allow_none:
+                    return []
+                raise SolidLSPException(f"Invalid {rpc_name} response: 'unresolvedCandidates' must be a list")
             if not isinstance(value, list):
-                raise SolidLSPException("Invalid matlab/referencesWithStatus response: 'unresolvedCandidates' must be a list")
+                raise SolidLSPException(f"Invalid {rpc_name} response: 'unresolvedCandidates' must be a list")
             parsed: list[UnresolvedReferenceCandidate] = []
             for raw_item in value:
                 if not isinstance(raw_item, dict):
-                    raise SolidLSPException("Invalid matlab/referencesWithStatus response: unresolved candidate must be an object")
+                    raise SolidLSPException(f"Invalid {rpc_name} response: unresolved candidate must be an object")
                 item = cast(dict[str, Any], raw_item)
                 uri = item.get("uri")
                 expression = item.get("expression")
                 reason = item.get("reason")
                 if not isinstance(uri, str) or not isinstance(expression, str) or not isinstance(reason, str):
-                    raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: malformed unresolved candidate {item!r}")
-                valid_range = cls._validate_lsp_range(item.get("range"), "unresolvedCandidates")
+                    raise SolidLSPException(f"Invalid {rpc_name} response: malformed unresolved candidate {item!r}")
+                valid_range = cls._validate_lsp_range(item.get("range"), "unresolvedCandidates", rpc_name=rpc_name)
                 parsed.append(
                     UnresolvedReferenceCandidate(
                         uri=uri,
@@ -1121,6 +1163,286 @@ class MatlabLanguageServer(SolidLanguageServer):
 
         return self._parse_safe_delete_response(response, opened_uris)
 
+    def _parse_plan_token(self, raw_token: object, rpc_name: str) -> MutationPlanToken:
+        if not isinstance(raw_token, dict):
+            raise SolidLSPException(f"Invalid {rpc_name} response: planToken must be an object")
+        token_dict = cast(dict[str, Any], raw_token)
+        plan_id = token_dict.get("planId")
+        if not isinstance(plan_id, str) or not plan_id:
+            raise SolidLSPException(f"Invalid {rpc_name} response: planToken.planId must be a non-empty string")
+        edit_digest = self._validate_sha256_hex(token_dict.get("editDigest"), "planToken.editDigest")
+        raw_hashes = token_dict.get("touchedFileHashes")
+        if not isinstance(raw_hashes, dict):
+            raise SolidLSPException(f"Invalid {rpc_name} response: planToken.touchedFileHashes must be an object")
+        touched_file_hashes: dict[str, str] = {}
+        for uri_key, sha_val in raw_hashes.items():
+            if not isinstance(uri_key, str) or not uri_key:
+                raise SolidLSPException(f"Invalid {rpc_name} response: touchedFileHashes keys must be non-empty URIs")
+            touched_file_hashes[uri_key] = self._validate_sha256_hex(sha_val, f"touchedFileHashes[{uri_key}]")
+        token_opened_uris = (
+            tuple(
+                self._MatlabReferencesWithStatusRequest._parse_string_list(
+                    token_dict["openedForPlanningUris"],
+                    "planToken.openedForPlanningUris",
+                    allow_none=False,
+                    rpc_name=rpc_name,
+                )
+            )
+            if "openedForPlanningUris" in token_dict
+            else ()
+        )
+        return MutationPlanToken(
+            plan_id=plan_id,
+            edit_digest=edit_digest,
+            touched_file_hashes=touched_file_hashes,
+            opened_for_planning_uris=token_opened_uris,
+        )
+
+    def _parse_rename_collisions(self, value: object) -> list[dict[str, Any]]:
+        if not isinstance(value, list):
+            raise SolidLSPException("Invalid matlab/renameWithStatus response: 'collisions' must be a list")
+        parsed: list[dict[str, Any]] = []
+        for raw_item in value:
+            if not isinstance(raw_item, dict):
+                raise SolidLSPException(f"Invalid matlab/renameWithStatus response: collision entry must be an object, got {raw_item!r}")
+            item = cast(dict[str, Any], raw_item)
+            uri = item.get("uri")
+            kind = item.get("kind")
+            message = item.get("message")
+            if not isinstance(uri, str) or not uri or not isinstance(kind, str) or not kind or not isinstance(message, str) or not message:
+                raise SolidLSPException(f"Invalid matlab/renameWithStatus response: malformed collision entry {item!r}")
+            valid_range: ls_types.Range | None = None
+            if "range" in item:
+                valid_range = self._MatlabReferencesWithStatusRequest._validate_lsp_range(
+                    item.get("range"), "collisions", rpc_name="matlab/renameWithStatus"
+                )
+            parsed.append({"uri": uri, "kind": kind, "message": message, "range": valid_range})
+        return parsed
+
+    def _parse_rename_with_status_response(
+        self,
+        response: object | None,
+        opened_for_planning_uris: tuple[str, ...],
+    ) -> WorkspaceEditPlan:
+        rpc_name = "matlab/renameWithStatus"
+        if not isinstance(response, dict):
+            raise SolidLSPException(f"Invalid {rpc_name} response (expected object, got {type(response).__name__})")
+        payload = cast(dict[str, Any], response)
+
+        raw_status = payload.get("status")
+        if raw_status not in ("complete", "partial", "unsupported", "rejected"):
+            raise SolidLSPException(f"Invalid {rpc_name} response: unsupported status {raw_status!r}")
+        status = str(raw_status)
+
+        reason: str | None = None
+        if "reason" in payload:
+            raw_reason = payload.get("reason")
+            if not isinstance(raw_reason, str) or not raw_reason:
+                raise SolidLSPException(f"Invalid {rpc_name} response: 'reason' must be a non-empty string")
+            reason = raw_reason
+
+        summary: str | None = None
+        if "summary" in payload:
+            if not isinstance(payload["summary"], str):
+                raise SolidLSPException(f"Invalid {rpc_name} response: 'summary' must be a string")
+            summary = payload["summary"]
+
+        failed_files = (
+            self._MatlabReferencesWithStatusRequest._parse_string_list(
+                payload["failedFiles"], "failedFiles", allow_none=False, rpc_name=rpc_name
+            )
+            if "failedFiles" in payload
+            else []
+        )
+        skipped_files = (
+            self._MatlabReferencesWithStatusRequest._parse_string_list(
+                payload["skippedFiles"], "skippedFiles", allow_none=False, rpc_name=rpc_name
+            )
+            if "skippedFiles" in payload
+            else []
+        )
+        unresolved_candidates = (
+            self._MatlabReferencesWithStatusRequest._parse_unresolved_candidates(
+                payload["unresolvedCandidates"], allow_none=False, rpc_name=rpc_name
+            )
+            if "unresolvedCandidates" in payload
+            else []
+        )
+        collisions = self._parse_rename_collisions(payload["collisions"]) if "collisions" in payload else []
+
+        if status == "complete":
+            if reason is not None or collisions or failed_files or skipped_files or unresolved_candidates:
+                raise SolidLSPException(
+                    f"Invalid {rpc_name} response: status='complete' cannot carry "
+                    "reason, collisions, failedFiles, skippedFiles, or unresolvedCandidates"
+                )
+            raw_edit = payload.get("workspaceEdit")
+            if not isinstance(raw_edit, dict) or not isinstance(raw_edit.get("documentChanges"), list) or not raw_edit["documentChanges"]:
+                raise SolidLSPException(
+                    f"Invalid {rpc_name} response: status='complete' requires workspaceEdit with non-empty documentChanges"
+                )
+            if "changes" in raw_edit:
+                raise SolidLSPException(
+                    f"Invalid {rpc_name} response: workspaceEdit must use documentChanges rather than legacy changes map"
+                )
+            for raw_change in raw_edit["documentChanges"]:
+                if not isinstance(raw_change, dict):
+                    raise SolidLSPException(f"Invalid {rpc_name} response: documentChanges entries must be objects")
+                has_kind = "kind" in raw_change
+                has_text_doc_fields = "textDocument" in raw_change or "edits" in raw_change
+                has_resource_fields = (
+                    has_kind or "oldUri" in raw_change or "newUri" in raw_change or "uri" in raw_change or "options" in raw_change
+                )
+                if has_text_doc_fields and has_resource_fields:
+                    raise SolidLSPException(
+                        f"Invalid {rpc_name} response: documentChanges entry cannot mix TextDocumentEdit and resource-operation fields"
+                    )
+                if has_kind:
+                    kind = raw_change.get("kind")
+                    if kind != "rename":
+                        raise SolidLSPException(
+                            f"Invalid {rpc_name} response: unsupported workspaceEdit operation kind={kind!r}; "
+                            "only TextDocumentEdit and RenameFile operations are permitted."
+                        )
+                    if "uri" in raw_change:
+                        raise SolidLSPException(f"Invalid {rpc_name} response: RenameFile entry cannot include 'uri'")
+                    old_uri = raw_change.get("oldUri")
+                    new_uri = raw_change.get("newUri")
+                    if not isinstance(old_uri, str) or not old_uri or not isinstance(new_uri, str) or not new_uri:
+                        raise SolidLSPException(f"Invalid {rpc_name} response: RenameFile entry must carry non-empty oldUri and newUri")
+                    if "options" in raw_change:
+                        opts = raw_change["options"]
+                        if not isinstance(opts, dict):
+                            raise SolidLSPException(f"Invalid {rpc_name} response: RenameFile.options must be an object")
+                        for opt_key in ("overwrite", "ignoreIfExists"):
+                            if opt_key in opts and type(opts[opt_key]) is not bool:
+                                raise SolidLSPException(f"Invalid {rpc_name} response: RenameFile.options.{opt_key} must be a boolean")
+                elif "textDocument" in raw_change and "edits" in raw_change and not has_resource_fields:
+                    text_doc = raw_change.get("textDocument")
+                    if not isinstance(text_doc, dict) or not isinstance(text_doc.get("uri"), str) or not text_doc.get("uri"):
+                        raise SolidLSPException(f"Invalid {rpc_name} response: TextDocumentEdit must carry textDocument.uri")
+                    if "version" not in text_doc:
+                        raise SolidLSPException(f"Invalid {rpc_name} response: TextDocumentEdit.textDocument must include 'version'")
+                    doc_version = text_doc["version"]
+                    if doc_version is not None and type(doc_version) is not int:
+                        raise SolidLSPException(
+                            f"Invalid {rpc_name} response: TextDocumentEdit.textDocument.version must be an int or null"
+                        )
+                    edits_list = raw_change.get("edits")
+                    if not isinstance(edits_list, list) or len(edits_list) == 0:
+                        raise SolidLSPException(f"Invalid {rpc_name} response: TextDocumentEdit must carry non-empty edits")
+                    for raw_text_edit in edits_list:
+                        if not isinstance(raw_text_edit, dict) or not isinstance(raw_text_edit.get("newText"), str):
+                            raise SolidLSPException(f"Invalid {rpc_name} response: TextEdit must be an object with string newText")
+                        self._MatlabReferencesWithStatusRequest._validate_lsp_range(
+                            raw_text_edit.get("range"), "documentChanges.edits", rpc_name=rpc_name
+                        )
+                else:
+                    raise SolidLSPException(
+                        f"Invalid {rpc_name} response: unsupported workspaceEdit entry; "
+                        "only TextDocumentEdit and RenameFile operations are permitted."
+                    )
+
+            plan_token = self._parse_plan_token(payload.get("planToken"), rpc_name)
+
+            return WorkspaceEditPlan(
+                workspace_edit=cast(ls_types.WorkspaceEdit, raw_edit),
+                plan_token=plan_token,
+                opened_for_planning_uris=opened_for_planning_uris,
+                summary=summary,
+            )
+
+        # Non-complete statuses ('rejected', 'partial', 'unsupported'): enforce strict refusal invariants
+        if "workspaceEdit" in payload or "planToken" in payload or "summary" in payload:
+            raise SolidLSPException(f"Invalid {rpc_name} response: status={status!r} cannot include workspaceEdit, planToken, or summary")
+        if reason is None:
+            raise SolidLSPException(f"Invalid {rpc_name} response: status={status!r} requires a non-empty 'reason'")
+
+        detail_parts: list[str] = [reason]
+        if collisions:
+            formatted_collisions: list[str] = []
+            for col in collisions[:5]:
+                col_uri = col["uri"]
+                col_label = col_uri
+                try:
+                    abs_p = PathUtils.uri_to_path(col_uri)
+                    rel_p = PathUtils.get_relative_path(abs_p, self.repository_root_path)
+                    col_label = rel_p or abs_p
+                except Exception:
+                    col_label = col_uri
+                col_range = col.get("range")
+                loc_str = f"{col_label}:{col_range['start']['line'] + 1}" if col_range is not None else col_label
+                formatted_collisions.append(f"[{col['kind']}] {loc_str}: {col['message']}")
+            detail_parts.append("collisions: " + "; ".join(formatted_collisions))
+        if failed_files:
+            detail_parts.append(f"failed files: {', '.join(failed_files[:5])}")
+        if skipped_files:
+            detail_parts.append(f"skipped files: {', '.join(skipped_files[:5])}")
+        if unresolved_candidates:
+            first_cand = unresolved_candidates[0]
+            detail_parts.append(f"unresolved candidate ({first_cand.expression}): {first_cand.reason}")
+
+        raise SolidLSPException(f"Cannot safely rename MATLAB symbol ({status}): {'; '.join(detail_parts)}")
+
+    def request_rename_symbol_plan(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+        new_name: str,
+    ) -> WorkspaceEditPlan:
+        """
+        Requests a validated, cross-file MATLAB rename plan via ``matlab/renameWithStatus``.
+
+        Fails closed on stock MathWorks LS or when ``index_workspace`` is disabled, never falling
+        back to stock file-local ``textDocument/rename``.
+        """
+        if not self._supports_cross_file_rename():
+            raise SolidLSPException(self.get_unsupported_rename_reason())
+        if not self._is_index_workspace_enabled():
+            if not self.server_started:
+                log.error("request_rename_symbol_plan called before Language Server started")
+                raise SolidLSPException("Language Server not started")
+            raise SolidLSPException(self.get_unsupported_rename_reason())
+        if not self.server_started:
+            log.error("request_rename_symbol_plan called before Language Server started")
+            raise SolidLSPException("Language Server not started")
+
+        target_uri = self._resolve_file_uri(relative_file_path)
+        was_already_open = target_uri in self.open_file_buffers
+        opened_uris: tuple[str, ...] = ()
+
+        with self.open_file(relative_file_path) as fb:
+            if not was_already_open:
+                opened_uris = (fb.uri,)
+            response = self.server.send_request(
+                "matlab/renameWithStatus",
+                {
+                    "textDocument": {"uri": fb.uri},
+                    "position": {"line": line, "character": column},
+                    "newName": new_name,
+                },
+            )
+
+        return self._parse_rename_with_status_response(response, opened_uris)
+
+    def request_rename_symbol_edit(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+        new_name: str,
+    ) -> ls_types.WorkspaceEdit:
+        """
+        Refuses tokenless raw-edit MATLAB rename requests so callers can never bypass
+        server-side freshness validation (`matlab/validatePlanFreshness`) or touched-file
+        SHA-256 verification. Call :meth:`request_rename_symbol_plan` instead.
+        """
+        raise SolidLSPException(
+            "MATLAB rename requires a freshness-sealed WorkspaceEditPlan; "
+            "call request_rename_symbol_plan() instead of request_rename_symbol_edit()."
+        )
+
     def validate_plan_freshness(
         self,
         plan: WorkspaceEditPlan,
@@ -1129,8 +1451,11 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Seals a MATLAB mutation plan via ``matlab/validatePlanFreshness`` after planning buffers close."""
         if plan.plan_token is None:
             return FreshnessResult(fresh=True)
-        if not self._supports_safe_delete():
-            return FreshnessResult(fresh=False, reason=self.get_unsupported_safe_delete_reason())
+        if not self._supports_mutation_protocol():
+            return FreshnessResult(
+                fresh=False,
+                reason="Connected MATLAB language server does not advertise mutation plan freshness validation.",
+            )
         if not self.server_started:
             raise SolidLSPException("Language Server not started")
 
@@ -1179,7 +1504,7 @@ class MatlabLanguageServer(SolidLanguageServer):
 
     def sync_after_workspace_mutation(self, changed_uris: list[str]) -> MutationSyncResult:
         """Awaits MATLAB LS post-mutation `rehash` and indexing convergence via ``matlab/syncAfterWorkspaceMutation``."""
-        if not self._supports_safe_delete():
+        if not self._supports_mutation_protocol():
             return MutationSyncResult(synced=True)
         if not self.server_started:
             raise SolidLSPException("Language Server not started")
@@ -1332,10 +1657,27 @@ class MatlabLanguageServer(SolidLanguageServer):
             and safe_delete_caps.get("supportsFreshnessValidation") is True
             and safe_delete_caps.get("supportsMutationBarrier") is True
         )
+        rename_provider_cap = capabilities.get("renameProvider")
+        has_rename_provider = rename_provider_cap is True or isinstance(rename_provider_cap, dict)
+        rename_caps = experimental_caps.get("matlabCrossFileRename") if isinstance(experimental_caps, dict) else None
+        rename_version = rename_caps.get("version") if isinstance(rename_caps, dict) else None
+        self._server_supports_cross_file_rename = (
+            has_rename_provider
+            and isinstance(rename_caps, dict)
+            and type(rename_version) is int
+            and rename_version == 1
+            and rename_caps.get("supportsFileAndClassFolderRename") is True
+            and rename_caps.get("supportsRenameStatus") is True
+            and rename_caps.get("supportsFreshnessValidation") is True
+            and rename_caps.get("supportsMutationBarrier") is True
+        )
         custom_settings = getattr(self, "_custom_settings", None)
         index_workspace_setting = custom_settings.get("index_workspace", True) if custom_settings is not None else True
         self._index_workspace_enabled = (
-            self._server_supports_cross_file_references or self._server_supports_implementations or self._server_supports_safe_delete
+            self._server_supports_cross_file_references
+            or self._server_supports_implementations
+            or self._server_supports_safe_delete
+            or self._server_supports_cross_file_rename
         ) and bool(index_workspace_setting)
 
         # Log available capabilities
@@ -1354,6 +1696,11 @@ class MatlabLanguageServer(SolidLanguageServer):
         if self._server_supports_safe_delete:
             log.info(
                 "MATLAB server supports safe delete v1 (indexWorkspace=%s)",
+                self._index_workspace_enabled,
+            )
+        if self._server_supports_cross_file_rename:
+            log.info(
+                "MATLAB server supports cross-file rename v1 (indexWorkspace=%s)",
                 self._index_workspace_enabled,
             )
         if "completionProvider" in capabilities:

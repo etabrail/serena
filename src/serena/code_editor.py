@@ -512,6 +512,10 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             for change in workspace_edit["documentChanges"]:
                 if not isinstance(change, dict):
                     raise ValueError(f"Invalid documentChange entry: {change!r}")
+                has_text_doc_fields = "textDocument" in change or "edits" in change
+                has_resource_fields = "kind" in change or "oldUri" in change or "newUri" in change or "uri" in change or "options" in change
+                if has_text_doc_fields and has_resource_fields:
+                    raise ValueError(f"Invalid documentChange entry mixing TextDocumentEdit and resource-operation fields: {change!r}")
                 if "textDocument" in change and "edits" in change:
                     edits_list = list(change["edits"])
                     if not edits_list:
@@ -1837,9 +1841,10 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         assert symbol.location.line is not None
         assert symbol.location.column is not None
 
-        lang_server = self._get_language_server(relative_path)
+        symbol_rel_path = symbol.location.relative_path or relative_path
+        lang_server = self._get_language_server(symbol_rel_path)
         plan = lang_server.request_rename_symbol_plan(
-            relative_file_path=relative_path, line=symbol.location.line, column=symbol.location.column, new_name=new_name
+            relative_file_path=symbol_rel_path, line=symbol.location.line, column=symbol.location.column, new_name=new_name
         )
         if plan is None:
             raise ValueError(

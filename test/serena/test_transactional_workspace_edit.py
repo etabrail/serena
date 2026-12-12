@@ -202,7 +202,7 @@ def test_path_reservations_block_external_open_and_notifier_skips_reserved(tmp_p
     cls_file = cls_dir / "Demo.m"
     cls_file.write_text("classdef Demo\nend\n", encoding="utf-8")
 
-    ls, _server = _make_dummy_ls(tmp_path)
+    ls, server = _make_dummy_ls(tmp_path)
 
     with ls.reserve_paths([cls_file], [cls_dir]) as tx_token:
         # Reentrant open inside the transaction succeeds
@@ -328,7 +328,7 @@ def test_transactional_applier_refuses_active_open_buffer_stale_plan_and_prewrit
     target.write_text("function deadFn()\nend\n", encoding="utf-8")
     target_sha = FileUtils.calculate_sha256(str(target))
 
-    ls, _server = _make_dummy_ls(tmp_path)
+    ls, server = _make_dummy_ls(tmp_path)
     editor, _project = _make_code_editor(tmp_path, ls)
 
     token = MutationPlanToken(
@@ -893,7 +893,7 @@ def test_review_r2_chained_dir_rename_reservations_and_token_identity_propagatio
     a_child.write_text("x = 1;\n", encoding="utf-8")
     c_child.write_text("y = 2;\n", encoding="utf-8")
 
-    ls, _server = _make_dummy_ls(tmp_path)
+    ls, server = _make_dummy_ls(tmp_path)
     editor, _project = _make_code_editor(tmp_path, ls)
     edit: Any = {
         "documentChanges": [
@@ -2187,3 +2187,238 @@ def test_review_r5_baseline_alias_retarget_order_and_windows_ancestor_case(tmp_p
         assert is_symlink_or_junction(alias_sub) is True
         assert is_symlink_or_junction(real_sub) is False
         monkeypatch.undo()
+
+
+def test_wave6_class_folder_rename_ordering_case_only_and_rollback(tmp_path: pathlib.Path) -> None:
+    """End-to-end Wave 6 transactional @Class folder rename: TextDocumentEdits -> inner file -> @Class dir, case-only, and rollback."""
+    ls, server = _make_dummy_ls(tmp_path)
+    editor, _project = _make_code_editor(tmp_path, ls)
+
+    old_dir = tmp_path / "@MyClass"
+    old_dir.mkdir()
+    old_cls = old_dir / "MyClass.m"
+    old_helper = old_dir / "extStatic.m"
+    caller = tmp_path / "useCls.m"
+
+    old_cls.write_text("classdef MyClass\n    methods\n        function obj = MyClass()\n        end\n    end\nend\n", encoding="utf-8")
+    old_helper.write_text("function y = extStatic(x)\n    y = x;\nend\n", encoding="utf-8")
+    caller.write_text("function o = useCls()\n    o = MyClass();\nend\n", encoding="utf-8")
+
+    # 1. Full @MyClass -> @RenamedClass rename with token-bound touchedFileHashes (including untouched sibling extStatic.m!)
+    token = MutationPlanToken(
+        plan_id="rename-cls-1",
+        edit_digest="d" * 64,
+        touched_file_hashes={
+            old_cls.as_uri(): hashlib.sha256(old_cls.read_bytes()).hexdigest(),
+            old_helper.as_uri(): hashlib.sha256(old_helper.read_bytes()).hexdigest(),
+            caller.as_uri(): hashlib.sha256(caller.read_bytes()).hexdigest(),
+        },
+    )
+    ls.validate_plan_freshness = MagicMock(return_value=FreshnessResult(fresh=True, sealed_plan_id="rename-cls-1"))  # type: ignore[method-assign]
+
+    new_inner_cls = old_dir / "RenamedClass.m"
+    new_dir = tmp_path / "@RenamedClass"
+    edit: Any = {
+        "documentChanges": [
+            {
+                "textDocument": {"uri": old_cls.as_uri(), "version": None},
+                "edits": [
+                    {"range": {"start": {"line": 2, "character": 23}, "end": {"line": 2, "character": 30}}, "newText": "RenamedClass"},
+                    {"range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 16}}, "newText": "RenamedClass"},
+                ],
+            },
+            {
+                "textDocument": {"uri": caller.as_uri(), "version": None},
+                "edits": [
+                    {"range": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 15}}, "newText": "RenamedClass"},
+                ],
+            },
+            {
+                "kind": "rename",
+                "oldUri": old_cls.as_uri(),
+                "newUri": new_inner_cls.as_uri(),
+                "options": {"overwrite": False, "ignoreIfExists": False},
+            },
+            {
+                "kind": "rename",
+                "oldUri": old_dir.as_uri(),
+                "newUri": new_dir.as_uri(),
+                "options": {"overwrite": False, "ignoreIfExists": False},
+            },
+        ]
+    }
+
+    res = editor._apply_workspace_edit_plan(ls, WorkspaceEditPlan(workspace_edit=edit, plan_token=token))
+    assert len(res.executed_operations) == 4
+    assert not old_dir.exists()
+    assert (new_dir / "RenamedClass.m").exists()
+    assert (new_dir / "extStatic.m").exists()
+    assert "classdef RenamedClass" in (new_dir / "RenamedClass.m").read_text(encoding="utf-8")
+    assert "o = RenamedClass();" in caller.read_text(encoding="utf-8")
+
+    # Verify Deleted events preceded Created events in single watched-files batch
+    watched_calls = server.notify.did_change_watched_files.call_args_list
+    assert len(watched_calls) == 1
+    events = watched_calls[0][0][0]["changes"]
+    deleted_indices = [i for i, ev in enumerate(events) if ev["type"] == 3]
+    created_indices = [i for i, ev in enumerate(events) if ev["type"] == 1]
+    assert deleted_indices and created_indices and max(deleted_indices) < min(created_indices)
+
+    # 2. Windows case-only @RenamedClass -> @renamedClass two-step rename
+    server.notify.did_change_watched_files.reset_mock()
+    cur_cls = new_dir / "RenamedClass.m"
+    cur_helper = new_dir / "extStatic.m"
+    case_dir = tmp_path / "@renamedClass"
+    case_token = MutationPlanToken(
+        plan_id="rename-case-2",
+        edit_digest="e" * 64,
+        touched_file_hashes={
+            cur_cls.as_uri(): hashlib.sha256(cur_cls.read_bytes()).hexdigest(),
+            cur_helper.as_uri(): hashlib.sha256(cur_helper.read_bytes()).hexdigest(),
+            caller.as_uri(): hashlib.sha256(caller.read_bytes()).hexdigest(),
+        },
+    )
+    ls.validate_plan_freshness = MagicMock(return_value=FreshnessResult(fresh=True, sealed_plan_id="rename-case-2"))  # type: ignore[method-assign]
+    case_edit: Any = {
+        "documentChanges": [
+            {
+                "textDocument": {"uri": cur_cls.as_uri(), "version": None},
+                "edits": [
+                    {"range": {"start": {"line": 2, "character": 23}, "end": {"line": 2, "character": 35}}, "newText": "renamedClass"},
+                    {"range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 21}}, "newText": "renamedClass"},
+                ],
+            },
+            {
+                "textDocument": {"uri": caller.as_uri(), "version": None},
+                "edits": [
+                    {"range": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 20}}, "newText": "renamedClass"},
+                ],
+            },
+            {
+                "kind": "rename",
+                "oldUri": cur_cls.as_uri(),
+                "newUri": (new_dir / "renamedClass.m").as_uri(),
+                "options": {"overwrite": False, "ignoreIfExists": False},
+            },
+            {
+                "kind": "rename",
+                "oldUri": new_dir.as_uri(),
+                "newUri": case_dir.as_uri(),
+                "options": {"overwrite": False, "ignoreIfExists": False},
+            },
+        ]
+    }
+    editor._apply_workspace_edit_plan(ls, WorkspaceEditPlan(workspace_edit=case_edit, plan_token=case_token))
+    assert "@renamedClass" in os.listdir(tmp_path)
+    assert "renamedClass.m" in os.listdir(case_dir)
+    assert "extStatic.m" in os.listdir(case_dir)
+    assert "classdef renamedClass" in (case_dir / "renamedClass.m").read_text(encoding="utf-8")
+
+    # 3. Medium #2: applier itself MUST reject mixed TextDocumentEdit + RenameFile entries
+    mixed_edit: Any = {
+        "documentChanges": [
+            {
+                "kind": "rename",
+                "oldUri": (case_dir / "renamedClass.m").as_uri(),
+                "newUri": (case_dir / "mixed.m").as_uri(),
+                "textDocument": {"uri": (case_dir / "renamedClass.m").as_uri(), "version": None},
+                "edits": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "newText": "X"}],
+            }
+        ]
+    }
+    with pytest.raises(ValueError, match="mixing TextDocumentEdit and resource-operation"):
+        editor._apply_workspace_edit_plan(ls, WorkspaceEditPlan(workspace_edit=mixed_edit))
+
+    # 4. Low #5: Real failure-injection rollback tests AFTER inner-file rename AND AFTER outer @Class dir rename
+    orig_cls_bytes = (case_dir / "renamedClass.m").read_bytes()
+    orig_helper_bytes = (case_dir / "extStatic.m").read_bytes()
+    orig_caller_bytes = caller.read_bytes()
+
+    rb_dir_dest = tmp_path / "@RollbackCls"
+    rb_edit: Any = {
+        "documentChanges": [
+            {
+                "textDocument": {"uri": (case_dir / "renamedClass.m").as_uri(), "version": None},
+                "edits": [
+                    {"range": {"start": {"line": 2, "character": 23}, "end": {"line": 2, "character": 35}}, "newText": "RollbackCls"},
+                    {"range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 21}}, "newText": "RollbackCls"},
+                ],
+            },
+            {
+                "textDocument": {"uri": caller.as_uri(), "version": None},
+                "edits": [
+                    {"range": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 20}}, "newText": "RollbackCls"},
+                ],
+            },
+            {"kind": "rename", "oldUri": (case_dir / "renamedClass.m").as_uri(), "newUri": (case_dir / "RollbackCls.m").as_uri()},
+            {"kind": "rename", "oldUri": case_dir.as_uri(), "newUri": rb_dir_dest.as_uri()},
+        ]
+    }
+
+    # 4a. Inject failure on the 2nd rename (outer @Class dir rename, AFTER inner file rename succeeded)
+    orig_rename_retry = editor._rename_with_retry
+    rename_calls = 0
+
+    def fail_on_outer_dir_rename(src: str, dst: str) -> None:
+        nonlocal rename_calls
+        rename_calls += 1
+        if rename_calls == 2:
+            raise OSError("Simulated outer @Class dir rename failure")
+        orig_rename_retry(src, dst)
+
+    sync_mock = MagicMock(return_value=MutationSyncResult(synced=True))
+    ls.sync_after_workspace_mutation = sync_mock  # type: ignore[method-assign]
+    server.notify.did_change_watched_files.reset_mock()
+    editor._rename_with_retry = fail_on_outer_dir_rename  # type: ignore[method-assign]
+    try:
+        with pytest.raises(OSError, match="Simulated outer @Class dir rename failure"):
+            editor._apply_workspace_edit_plan(ls, WorkspaceEditPlan(workspace_edit=rb_edit))
+    finally:
+        editor._rename_with_retry = orig_rename_retry
+
+    # Verify complete restoration of directory, filenames, casing, file bytes, and rollback sync barrier!
+    assert "@renamedClass" in os.listdir(tmp_path)
+    assert not rb_dir_dest.exists()
+    assert "renamedClass.m" in os.listdir(case_dir)
+    assert "extStatic.m" in os.listdir(case_dir)
+    assert (case_dir / "renamedClass.m").read_bytes() == orig_cls_bytes
+    assert (case_dir / "extStatic.m").read_bytes() == orig_helper_bytes
+    assert caller.read_bytes() == orig_caller_bytes
+    assert sync_mock.call_count == 1
+
+    # 4b. Inject failure AFTER outer @Class dir rename succeeded (on a trailing op)
+    trailing_file = tmp_path / "trailing.m"
+    trailing_file.write_text("function trailing()\nend\n", encoding="utf-8")
+    rb_after_outer_edit: Any = {
+        "documentChanges": [
+            *rb_edit["documentChanges"],
+            {"kind": "rename", "oldUri": trailing_file.as_uri(), "newUri": (tmp_path / "trailingMoved.m").as_uri()},
+        ]
+    }
+    rename_calls = 0
+
+    def fail_after_outer_dir_rename(src: str, dst: str) -> None:
+        nonlocal rename_calls
+        rename_calls += 1
+        if rename_calls == 3:
+            raise OSError("Simulated failure after outer @Class dir rename")
+        orig_rename_retry(src, dst)
+
+    server.notify.did_change_watched_files.reset_mock()
+    sync_mock.reset_mock()
+    editor._rename_with_retry = fail_after_outer_dir_rename  # type: ignore[method-assign]
+    try:
+        with pytest.raises(OSError, match="Simulated failure after outer @Class dir rename"):
+            editor._apply_workspace_edit_plan(ls, WorkspaceEditPlan(workspace_edit=rb_after_outer_edit))
+    finally:
+        editor._rename_with_retry = orig_rename_retry
+
+    assert "@renamedClass" in os.listdir(tmp_path)
+    assert not rb_dir_dest.exists()
+    assert "renamedClass.m" in os.listdir(case_dir)
+    assert (case_dir / "renamedClass.m").read_bytes() == orig_cls_bytes
+    assert (case_dir / "extStatic.m").read_bytes() == orig_helper_bytes
+    assert caller.read_bytes() == orig_caller_bytes
+    assert trailing_file.exists()
+    assert not (tmp_path / "trailingMoved.m").exists()
+    assert sync_mock.call_count == 1

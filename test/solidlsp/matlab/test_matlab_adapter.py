@@ -351,7 +351,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
     assert workspace_caps["didChangeWatchedFiles"] == {"dynamicRegistration": True}
     assert workspace_caps["workspaceEdit"] == {
         "documentChanges": True,
-        "resourceOperations": ["delete"],
+        "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
     assert general_caps == {
@@ -362,6 +362,9 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
                 "matlab/referencesWithStatus",
                 "textDocument/implementation",
                 "matlab/implementationsWithStatus",
+                "textDocument/prepareRename",
+                "textDocument/rename",
+                "matlab/renameWithStatus",
                 "matlab/safeDelete",
                 "matlab/validatePlanFreshness",
                 "matlab/syncAfterWorkspaceMutation",
@@ -1118,3 +1121,358 @@ def test_angular_request_implementation_with_status_reports_unsupported_for_non_
     assert res.status == "unsupported"
     assert res.locations == []
     assert res.reason
+
+
+def _setup_rename_with_status_server(
+    tmp_path: pathlib.Path,
+    *,
+    rename_supported: bool = True,
+    safe_delete_supported: bool = False,
+    index_workspace: bool = True,
+) -> tuple[MatlabLanguageServer, Mock, pathlib.Path]:
+    root = tmp_path / "repo"
+    root.mkdir(exist_ok=True)
+    server = Mock()
+    server.is_running.return_value = True
+
+    ls = object.__new__(MatlabLanguageServer)
+    ls.repository_root_path = str(root)
+    ls._abs_workspace_folders_all = [str(root.resolve())]
+    ls.server = server
+    ls.server_started = True
+    ls.open_file_buffers = {}
+    ls._encoding = "utf-8"
+    ls.language_id = "matlab"
+    ls._server_supports_cross_file_references = False
+    ls._server_supports_implementations = False
+    ls._server_supports_safe_delete = safe_delete_supported
+    ls._server_supports_cross_file_rename = rename_supported
+    ls._index_workspace_enabled = index_workspace
+    ls._ensure_reservation_state()
+    return ls, server, root
+
+
+def test_matlab_cross_file_rename_capability_negotiation(tmp_path: pathlib.Path) -> None:
+    full_caps = {
+        "textDocumentSync": 2,
+        "renameProvider": {"prepareProvider": True},
+        "experimental": {
+            "matlabCrossFileRename": {
+                "version": 1,
+                "supportsFileAndClassFolderRename": True,
+                "supportsRenameStatus": True,
+                "supportsFreshnessValidation": True,
+                "supportsMutationBarrier": True,
+            }
+        },
+    }
+    ok_dir = tmp_path / "ok"
+    ok_dir.mkdir()
+    ls_ok, _srv, _handlers = _start_mock_matlab_server(ok_dir, full_caps)
+    assert ls_ok._supports_cross_file_rename() is True
+    assert ls_ok._supports_safe_delete() is False
+    assert ls_ok._supports_mutation_protocol() is True
+    assert ls_ok._is_index_workspace_enabled() is True
+    assert ls_ok._get_wait_time_for_cross_file_referencing() == 0.0
+
+    # Missing renameProvider or any required flag or wrong version MUST fail closed
+    for idx, bad_caps in enumerate(
+        [
+            {"textDocumentSync": 2, "experimental": full_caps["experimental"]},
+            {
+                "textDocumentSync": 2,
+                "renameProvider": True,
+                "experimental": {
+                    "matlabCrossFileRename": {
+                        "version": 2,
+                        "supportsFileAndClassFolderRename": True,
+                        "supportsRenameStatus": True,
+                        "supportsFreshnessValidation": True,
+                        "supportsMutationBarrier": True,
+                    }
+                },
+            },
+            {
+                "textDocumentSync": 2,
+                "renameProvider": True,
+                "experimental": {
+                    "matlabCrossFileRename": {
+                        "version": 1,
+                        "supportsFileAndClassFolderRename": True,
+                        "supportsRenameStatus": True,
+                        "supportsFreshnessValidation": False,
+                        "supportsMutationBarrier": True,
+                    }
+                },
+            },
+            {"textDocumentSync": 2, "renameProvider": True},
+        ]
+    ):
+        bad_dir = tmp_path / f"bad_{idx}"
+        bad_dir.mkdir()
+        ls_bad, _srv_bad, _h = _start_mock_matlab_server(bad_dir, bad_caps)
+        assert ls_bad._supports_cross_file_rename() is False
+
+
+@pytest.mark.parametrize(("rename_supported", "index_workspace"), [(False, True), (True, False)])
+def test_matlab_rename_fails_closed_when_unsupported_or_index_workspace_disabled(
+    tmp_path: pathlib.Path, rename_supported: bool, index_workspace: bool
+) -> None:
+    ls, server, root = _setup_rename_with_status_server(tmp_path, rename_supported=rename_supported, index_workspace=index_workspace)
+    (root / "foo.m").write_text("function foo()\nend\n", encoding="utf-8")
+
+    with pytest.raises(SolidLSPException):
+        ls.request_rename_symbol_plan("foo.m", 0, 10, "bar")
+    with pytest.raises(SolidLSPException, match="request_rename_symbol_plan"):
+        ls.request_rename_symbol_edit("foo.m", 0, 10, "bar")
+
+    server.send_request.assert_not_called()
+    server.send.rename.assert_not_called()
+
+
+def test_matlab_request_rename_symbol_edit_refuses_even_when_supported(tmp_path: pathlib.Path) -> None:
+    """High #1: legacy tokenless request_rename_symbol_edit MUST refuse on MATLAB so freshness checks cannot be bypassed."""
+    ls, server, root = _setup_rename_with_status_server(tmp_path, rename_supported=True, index_workspace=True)
+    (root / "foo.m").write_text("function foo()\nend\n", encoding="utf-8")
+
+    with pytest.raises(SolidLSPException, match="freshness-sealed WorkspaceEditPlan"):
+        ls.request_rename_symbol_edit("foo.m", 0, 10, "bar")
+
+    server.send_request.assert_not_called()
+    server.send.rename.assert_not_called()
+
+
+def test_matlab_stock_server_mcp_and_repl_rename_fail_closed(tmp_path: pathlib.Path) -> None:
+    """Low #5: mocked stock MathWorks LS fails closed across BOTH MCP (RenameSymbolTool) and REPL (LspApi.rename_symbol)."""
+    from serena.agent import SerenaAgent
+    from serena.config.serena_config import ProjectConfig, RegisteredProject, SerenaConfig
+    from serena.project import Project
+    from serena.repl.api.lsp_api import LspApi
+    from serena.tools.symbol_tools import RenameSymbolTool
+    from solidlsp.ls_config import LanguageServerId
+
+    ls, server, root = _setup_rename_with_status_server(tmp_path, rename_supported=False, index_workspace=False)
+    target_file = root / "stockFn.m"
+    target_file.write_text("function stockFn()\nend\n", encoding="utf-8")
+
+    serena_config = SerenaConfig(gui_log_window=False, web_dashboard=False)
+    project = Project(
+        project_root=str(root),
+        project_config=ProjectConfig(project_name="stock_matlab_rename", language_servers=[LanguageServerId.MATLAB]),
+        serena_config=serena_config,
+    )
+    serena_config.projects = [RegisteredProject.from_project_instance(project)]
+    agent = SerenaAgent(project="stock_matlab_rename", serena_config=serena_config)
+
+    # Wire mocked stock MatlabLanguageServer returning a valid document symbol for `stockFn`
+    ls._raw_document_symbols_cache = {}
+    ls._document_symbols_cache = {}
+    sym_range = {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 16}}
+    ls._request_raw_document_symbols = Mock(  # type: ignore[method-assign]
+        return_value=[{"name": "stockFn", "kind": 12, "range": sym_range, "selectionRange": sym_range}]
+    )
+    ls.is_ignored_path = Mock(return_value=False)  # type: ignore[method-assign]
+    mock_ls_mgr = Mock()
+    mock_ls_mgr.get_language_server.return_value = ls
+    mock_ls_mgr.sync_file_system_changes.return_value = 0
+    project.language_server_manager = mock_ls_mgr
+
+    api = LspApi(agent)
+    tool = agent.get_tool(RenameSymbolTool)
+
+    with pytest.raises(SolidLSPException, match="experimental.matlabCrossFileRename"):
+        api.rename_symbol("stockFn", "stockFn.m", "stockFnV2")
+    with pytest.raises(SolidLSPException, match="experimental.matlabCrossFileRename"):
+        tool.apply("stockFn", "stockFn.m", "stockFnV2")
+
+    server.send_request.assert_not_called()
+    server.send.rename.assert_not_called()
+    assert target_file.read_text(encoding="utf-8") == "function stockFn()\nend\n"
+
+
+def test_matlab_rename_with_status_valid_plan_and_freshness_without_safe_delete_flag(tmp_path: pathlib.Path) -> None:
+    ls, server, root = _setup_rename_with_status_server(tmp_path, rename_supported=True, safe_delete_supported=False)
+    old_file = root / "oldFn.m"
+    new_file = root / "newFn.m"
+    old_file.write_text("function oldFn()\nend\n", encoding="utf-8")
+    digest = "a" * 64
+    file_sha = "b" * 64
+
+    server.send_request.return_value = {
+        "status": "complete",
+        "workspaceEdit": {
+            "documentChanges": [
+                {
+                    "textDocument": {"uri": old_file.as_uri(), "version": None},
+                    "edits": [
+                        {
+                            "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 14}},
+                            "newText": "newFn",
+                        }
+                    ],
+                },
+                {
+                    "kind": "rename",
+                    "oldUri": old_file.as_uri(),
+                    "newUri": new_file.as_uri(),
+                    "options": {"overwrite": False, "ignoreIfExists": False},
+                },
+            ]
+        },
+        "planToken": {
+            "planId": "rename-plan-1",
+            "editDigest": digest,
+            "touchedFileHashes": {old_file.as_uri(): file_sha},
+            "openedForPlanningUris": [old_file.as_uri()],
+        },
+        "summary": "Rename oldFn to newFn",
+    }
+
+    plan = ls.request_rename_symbol_plan("oldFn.m", 0, 10, "newFn")
+    assert plan.plan_token is not None
+    assert plan.plan_token.plan_id == "rename-plan-1"
+    assert plan.summary == "Rename oldFn to newFn"
+    assert plan.opened_for_planning_uris == (old_file.as_uri(),)
+
+    # Freshness and mutation barrier MUST work when ONLY matlabCrossFileRename (not safeDelete) is advertised!
+    server.send_request.return_value = {"fresh": True, "sealedPlanId": "rename-plan-1"}
+    fresh = ls.validate_plan_freshness(plan, [old_file.as_uri()])
+    assert fresh.fresh is True
+    assert fresh.sealed_plan_id == "rename-plan-1"
+
+    server.send_request.return_value = {"synced": True, "workspaceEpoch": 2, "pathEpoch": 3}
+    sync = ls.sync_after_workspace_mutation([old_file.as_uri(), new_file.as_uri()])
+    assert sync.synced is True
+
+
+def test_matlab_rename_with_status_surfaces_collisions_and_rejects_malformed_payloads(tmp_path: pathlib.Path) -> None:
+    ls, server, root = _setup_rename_with_status_server(tmp_path)
+    old_file = root / "oldFn.m"
+    old_file.write_text("function oldFn()\nend\n", encoding="utf-8")
+
+    # 1. Valid rejection surfaces status, reason, and formatted collision details
+    server.send_request.return_value = {
+        "status": "rejected",
+        "reason": 'Target name "disp" shadows a MATLAB built-in function.',
+        "collisions": [
+            {
+                "uri": old_file.as_uri(),
+                "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 14}},
+                "kind": "builtin_shadowing",
+                "message": "MATLAB built-in disp shadows rename destination.",
+            }
+        ],
+    }
+    with pytest.raises(SolidLSPException, match=r"rejected.*builtin_shadowing.*oldFn\.m:1"):
+        ls.request_rename_symbol_plan("oldFn.m", 0, 10, "disp")
+
+    # 2. Strict schema validation rejects contradictory / malformed payloads
+    valid_token = {"planId": "p1", "editDigest": "a" * 64, "touchedFileHashes": {}}
+    valid_edit = {
+        "documentChanges": [
+            {
+                "kind": "rename",
+                "oldUri": old_file.as_uri(),
+                "newUri": (root / "newFn.m").as_uri(),
+            }
+        ]
+    }
+    valid_text_edit = {
+        "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 14}},
+        "newText": "newFn",
+    }
+    bad_payloads: list[object] = [
+        None,
+        {"status": "bogus"},
+        # complete with forbidden diagnostic fields
+        {"status": "complete", "reason": "nope", "workspaceEdit": valid_edit, "planToken": valid_token},
+        {
+            "status": "complete",
+            "collisions": [{"uri": old_file.as_uri(), "kind": "x", "message": "y"}],
+            "workspaceEdit": valid_edit,
+            "planToken": valid_token,
+        },
+        # complete with legacy changes map (including explicit None!), unsupported DeleteFile op, or missing planToken
+        {
+            "status": "complete",
+            "workspaceEdit": {"changes": {}, "documentChanges": valid_edit["documentChanges"]},
+            "planToken": valid_token,
+        },
+        {
+            "status": "complete",
+            "workspaceEdit": {"changes": None, "documentChanges": valid_edit["documentChanges"]},
+            "planToken": valid_token,
+        },
+        {
+            "status": "complete",
+            "workspaceEdit": {"documentChanges": [{"kind": "delete", "uri": old_file.as_uri()}]},
+            "planToken": valid_token,
+        },
+        {"status": "complete", "workspaceEdit": valid_edit},
+        # Medium #2: mixed RenameFile + TextDocumentEdit entry MUST be rejected
+        {
+            "status": "complete",
+            "workspaceEdit": {
+                "documentChanges": [
+                    {
+                        "kind": "rename",
+                        "oldUri": old_file.as_uri(),
+                        "newUri": (root / "newFn.m").as_uri(),
+                        "textDocument": {"uri": old_file.as_uri(), "version": None},
+                        "edits": [valid_text_edit],
+                    }
+                ]
+            },
+            "planToken": valid_token,
+        },
+        # Medium #3: omitted/mistyped textDocument.version, explicit kind: None, RenameFile options: None
+        {
+            "status": "complete",
+            "workspaceEdit": {"documentChanges": [{"textDocument": {"uri": old_file.as_uri()}, "edits": [valid_text_edit]}]},
+            "planToken": valid_token,
+        },
+        {
+            "status": "complete",
+            "workspaceEdit": {
+                "documentChanges": [{"textDocument": {"uri": old_file.as_uri(), "version": "1"}, "edits": [valid_text_edit]}]
+            },
+            "planToken": valid_token,
+        },
+        {
+            "status": "complete",
+            "workspaceEdit": {
+                "documentChanges": [{"textDocument": {"uri": old_file.as_uri(), "version": True}, "edits": [valid_text_edit]}]
+            },
+            "planToken": valid_token,
+        },
+        {
+            "status": "complete",
+            "workspaceEdit": {
+                "documentChanges": [{"kind": None, "textDocument": {"uri": old_file.as_uri(), "version": None}, "edits": [valid_text_edit]}]
+            },
+            "planToken": valid_token,
+        },
+        {
+            "status": "complete",
+            "workspaceEdit": {
+                "documentChanges": [{"kind": "rename", "oldUri": old_file.as_uri(), "newUri": (root / "newFn.m").as_uri(), "options": None}]
+            },
+            "planToken": valid_token,
+        },
+        # non-complete carrying workspaceEdit/planToken/summary or omitting reason
+        {"status": "rejected", "reason": "bad", "workspaceEdit": valid_edit},
+        {"status": "rejected", "reason": "bad", "planToken": valid_token},
+        {"status": "rejected", "reason": "bad", "summary": None},
+        {"status": "rejected", "reason": "bad", "summary": "unexpected"},
+        {"status": "rejected"},
+        # Low #4: null/malformed diagnostics MUST raise with exact `matlab/renameWithStatus` RPC name
+        {"status": "partial", "reason": "x", "failedFiles": None},
+        {"status": "partial", "reason": "x", "skippedFiles": None},
+        {"status": "partial", "reason": "x", "unresolvedCandidates": None},
+        {"status": "partial", "reason": "x", "unresolvedCandidates": [{}]},
+        {"status": "rejected", "reason": "x", "collisions": None},
+    ]
+    for bad_payload in bad_payloads:
+        server.send_request.return_value = bad_payload
+        with pytest.raises(SolidLSPException, match="Invalid matlab/renameWithStatus response"):
+            ls.request_rename_symbol_plan("oldFn.m", 0, 10, "newFn")

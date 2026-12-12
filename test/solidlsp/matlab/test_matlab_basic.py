@@ -1016,3 +1016,276 @@ class TestMatlabLanguageServerSafeDelete:
             assert toctou_fn.exists()
         finally:
             disabled_agent.on_shutdown()
+
+
+@pytest.mark.skipif(
+    not language_server_tests_enabled(LanguageServerId.MATLAB), reason="MATLAB tests are disabled (MATLAB installation not found)"
+)
+class TestMatlabLanguageServerRename:
+    """Live end-to-end Wave 6 tests for MATLAB rename_symbol, @Class folder rename, & MathWorks 10-step validator."""
+
+    def test_matlab_rename_end_to_end_and_10_step_validation(self, tmp_path: Path) -> None:
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.repl.api.lsp_api import LspApi
+        from serena.tools.symbol_tools import RenameSymbolTool
+        from solidlsp.ls_exceptions import SolidLSPException
+
+        repo_root = tmp_path / "matlab_wave6_repo"
+        repo_root.mkdir()
+
+        # 1. Public package function `+pkg/oldFn.m` + callers with qualified call, `import pkg.oldFn`,
+        #    `import('pkg.oldFn')`, `import pkg.*`, AND `private/newFn.m` (proving Step 2/5 legal outranking!)
+        pkg_dir = repo_root / "+pkg"
+        pkg_dir.mkdir()
+        old_fn = pkg_dir / "oldFn.m"
+        old_fn.write_text(
+            "function y = oldFn(x)\n    % 😀 astral emoji comment before body\n    y = x + 1;\nend\n",
+            encoding="utf-8",
+        )
+        caller_exact_dir = repo_root / "exactCaller"
+        (caller_exact_dir / "private").mkdir(parents=True)
+        (caller_exact_dir / "private" / "newFn.m").write_text("function y = newFn(x)\n    y = -x;\nend\n", encoding="utf-8")
+        exact_caller = caller_exact_dir / "useExact.m"
+        exact_caller.write_text(
+            "function y = useExact(a)\n    import pkg.oldFn\n    y = oldFn(a) + pkg.oldFn(a);\nend\n",
+            encoding="utf-8",
+        )
+        fn_import_caller = repo_root / "useFnImport.m"
+        fn_import_caller.write_text(
+            "function y = useFnImport(a)\n    import('pkg.oldFn');\n    h = @pkg.oldFn;\n    y = oldFn(a) + h(a); % 😀\nend\n",
+            encoding="utf-8",
+        )
+        wc_dir = repo_root / "wcCaller"
+        (wc_dir / "private").mkdir(parents=True)
+        (wc_dir / "private" / "newFn.m").write_text("function y = newFn(x)\n    y = -x;\nend\n", encoding="utf-8")
+        wc_caller = wc_dir / "useWildcard.m"
+        wc_caller.write_text(
+            "function y = useWildcard(a)\n    import pkg.*\n    y = oldFn(a);\nend\n",
+            encoding="utf-8",
+        )
+
+        # 2. Root function `rootTarget.m` + bare caller in `privCallerDir/` that has `private/shadowedName.m` (Step 6 capture!)
+        root_target = repo_root / "rootTarget.m"
+        root_target.write_text("function y = rootTarget(x)\n    y = x * 2;\nend\n", encoding="utf-8")
+        priv_caller_dir = repo_root / "privCallerDir"
+        (priv_caller_dir / "private").mkdir(parents=True)
+        (priv_caller_dir / "private" / "shadowedName.m").write_text("function y = shadowedName(x)\n    y = x;\nend\n", encoding="utf-8")
+        (priv_caller_dir / "callRoot.m").write_text("function y = callRoot(x)\n    y = rootTarget(x);\nend\n", encoding="utf-8")
+
+        # 3. `@MyClass` folder (in-classdef constructor, prototyped external static method, subclass, ?MyClass & fromName)
+        at_dir = repo_root / "@MyClass"
+        at_dir.mkdir()
+        at_cls = at_dir / "MyClass.m"
+        at_cls.write_text(
+            "classdef MyClass\n"
+            "    methods\n"
+            "        function obj = MyClass()\n"
+            "        end\n"
+            "    end\n"
+            "    methods (Static)\n"
+            "        y = extHelper(x)\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (at_dir / "extHelper.m").write_text("function y = extHelper(x)\n    y = x + 10;\nend\n", encoding="utf-8")
+        sub_cls = repo_root / "SubOfMyClass.m"
+        sub_cls.write_text("classdef SubOfMyClass < MyClass\nend\n", encoding="utf-8")
+        meta_user = repo_root / "useMyClass.m"
+        meta_user.write_text(
+            "function out = useMyClass()\n"
+            "    obj = MyClass();\n"
+            "    mc1 = ?MyClass;\n"
+            "    mc2 = meta.class.fromName('MyClass');\n"
+            "    v = SubOfMyClass.extHelper(5);\n"
+            "    out = {obj, mc1, mc2, v};\n"
+            "end\n",
+            encoding="utf-8",
+        )
+
+        # 4. Windows case-only `@CaseBox` -> `@caseBox`
+        case_dir = repo_root / "@CaseBox"
+        case_dir.mkdir()
+        (case_dir / "CaseBox.m").write_text(
+            "classdef CaseBox\n    methods\n        function obj = CaseBox()\n        end\n    end\nend\n",
+            encoding="utf-8",
+        )
+        case_caller = repo_root / "useCaseBox.m"
+        case_caller.write_text("function o = useCaseBox()\n    o = CaseBox();\nend\n", encoding="utf-8")
+
+        # 5. Strictly-private property + get./set. accessors, static loadobj, and `+NsCls/clashStatic.m` namespace precedence
+        prop_cls = repo_root / "PropBox.m"
+        prop_cls.write_text(
+            "classdef PropBox\n"
+            "    properties (Access = private)\n"
+            "        Secret = 1\n"
+            "    end\n"
+            "    methods\n"
+            "        function v = get.Secret(obj)\n"
+            "            v = obj.Secret;\n"
+            "        end\n"
+            "        function obj = set.Secret(obj, v)\n"
+            "            obj.Secret = v;\n"
+            "        end\n"
+            "    end\n"
+            "    methods (Static)\n"
+            "        function obj = loadobj(s)\n"
+            "            obj = s;\n"
+            "        end\n"
+            "        function y = safeStatic(x)\n"
+            "            y = x;\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        ns_cls_dir = repo_root / "+PropBox"
+        ns_cls_dir.mkdir()
+        (ns_cls_dir / "nsClash.m").write_text("function y = nsClash(x)\n    y = x;\nend\n", encoding="utf-8")
+
+        # 6. Persistent variable file
+        persist_file = repo_root / "persistCache.m"
+        persist_file.write_text(
+            "function y = persistCache(v)\n    persistent store\n    if isempty(store)\n        store = v;\n    end\n    y = store;\nend\n",
+            encoding="utf-8",
+        )
+
+        # 7. TOCTOU rename target
+        toctou_rename = repo_root / "toctouRename.m"
+        toctou_rename.write_text("function y = toctouRename(x)\n    y = x;\nend\n", encoding="utf-8")
+
+        serena_config = create_default_serena_config()
+        project = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(
+                project_name="matlab_wave6_test",
+                language_servers=[LanguageServerId.MATLAB],
+            ),
+            serena_config=serena_config,
+        )
+        serena_config.projects = [RegisteredProject.from_project_instance(project)]
+        agent = SerenaAgent(project="matlab_wave6_test", serena_config=serena_config)
+        try:
+            agent.execute_task(lambda: None)
+            ls = project.get_language_server_manager_or_raise().get_language_server("+pkg/oldFn.m")
+            assert isinstance(ls, MatlabLanguageServer)
+            if not ls._supports_cross_file_rename():
+                pytest.skip("Connected MATLAB LS does not advertise experimental.matlabCrossFileRename v1")
+
+            api = LspApi(agent)
+            tool = agent.get_tool(RenameSymbolTool)
+            editor = api._create_ls_code_editor()
+
+            # A. Refusals: built-in `disp`, Step 6 `private/` capture, static `loadobj`, `+PropBox/nsClash.m`
+            with pytest.raises(SolidLSPException, match=r"built-in|builtin"):
+                api.rename_symbol("rootTarget", "rootTarget.m", "disp")
+            assert root_target.exists()
+
+            with pytest.raises(SolidLSPException, match=r"private|Step 6"):
+                api.rename_symbol("rootTarget", "rootTarget.m", "shadowedName")
+            assert root_target.exists()
+
+            with pytest.raises(SolidLSPException, match=r"lifecycle|loadobj|contract"):
+                api.rename_symbol("PropBox/loadobj", "PropBox.m", "customLoad")
+
+            with pytest.raises(SolidLSPException, match=r"nsClash|namespace|shadow"):
+                api.rename_symbol("PropBox/safeStatic", "PropBox.m", "nsClash")
+
+            # B. Legal Step 2 exact & Step 5 wildcard outranking `private/newFn.m` + `import('pkg.oldFn')` + astral UTF-16!
+            pkg_res = tool.apply("oldFn", "+pkg/oldFn.m", "newFn")
+            assert "Successfully renamed" in pkg_res, pkg_res
+            assert not old_fn.exists()
+            new_fn = pkg_dir / "newFn.m"
+            assert new_fn.exists()
+            assert "function y = newFn(x)" in new_fn.read_text(encoding="utf-8")
+            assert "😀" in new_fn.read_text(encoding="utf-8")
+            assert "import pkg.newFn" in exact_caller.read_text(encoding="utf-8")
+            assert "y = newFn(a) + pkg.newFn(a);" in exact_caller.read_text(encoding="utf-8")
+            assert "import('pkg.newFn');" in fn_import_caller.read_text(encoding="utf-8")
+            assert "h = @pkg.newFn;" in fn_import_caller.read_text(encoding="utf-8")
+            assert "y = newFn(a);" in wc_caller.read_text(encoding="utf-8")
+
+            # C. `@MyClass` folder rename (in-classdef ctor, baseClasses, ?MyClass, fromName, external extHelper preserved)
+            cls_res = api.rename_symbol("MyClass", "@MyClass/MyClass.m", "RenamedClass")
+            assert "Successfully renamed" in cls_res, cls_res
+            assert not at_dir.exists()
+            renamed_dir = repo_root / "@RenamedClass"
+            assert (renamed_dir / "RenamedClass.m").exists()
+            assert (renamed_dir / "extHelper.m").exists()
+            assert "function obj = RenamedClass()" in (renamed_dir / "RenamedClass.m").read_text(encoding="utf-8")
+            assert "classdef SubOfMyClass < RenamedClass" in sub_cls.read_text(encoding="utf-8")
+            meta_after = meta_user.read_text(encoding="utf-8")
+            assert "obj = RenamedClass();" in meta_after
+            assert "mc1 = ?RenamedClass;" in meta_after
+            assert "meta.class.fromName('RenamedClass')" in meta_after
+
+            # D. Inherited static external method `@RenamedClass/extHelper.m` -> `extHelperV2.m` (updates prototype + SubOfMyClass.extHelper!)
+            ext_res = api.rename_symbol("extHelper", "@RenamedClass/extHelper.m", "extHelperV2")
+            assert "Successfully renamed" in ext_res, ext_res
+            assert not (renamed_dir / "extHelper.m").exists()
+            assert (renamed_dir / "extHelperV2.m").exists()
+            assert "y = extHelperV2(x)" in (renamed_dir / "RenamedClass.m").read_text(encoding="utf-8")
+            assert "SubOfMyClass.extHelperV2(5)" in meta_user.read_text(encoding="utf-8")
+
+            # E. Windows case-only `@CaseBox` -> `@caseBox`
+            case_res = api.rename_symbol("CaseBox", "@CaseBox/CaseBox.m", "caseBox")
+            assert "Successfully renamed" in case_res, case_res
+            assert "@caseBox" in os.listdir(repo_root)
+            assert "caseBox.m" in os.listdir(repo_root / "@caseBox")
+            assert "o = caseBox();" in case_caller.read_text(encoding="utf-8")
+
+            # F. Strictly-private property + atomic `get.Secret`/`set.Secret` suffix rename
+            prop_res = api.rename_symbol("PropBox/Secret", "PropBox.m", "Hidden")
+            assert "Successfully renamed" in prop_res, prop_res
+            prop_after = prop_cls.read_text(encoding="utf-8")
+            assert "Hidden = 1" in prop_after
+            assert "function v = get.Hidden(obj)" in prop_after
+            assert "function obj = set.Hidden(obj, v)" in prop_after
+            assert "Secret" not in prop_after
+
+            # G. Persistent variable rename (`persistent store` -> `persistent cachedVal`)
+            p_plan = ls.request_rename_symbol_plan("persistCache.m", 1, 16, "cachedVal")
+            editor._apply_workspace_edit_plan(ls, p_plan)
+            p_after = persist_file.read_text(encoding="utf-8")
+            assert "persistent cachedVal" in p_after
+            assert "store" not in p_after
+
+            # H. Unobserved external file TOCTOU caught by validatePlanFreshness
+            t_plan = ls.request_rename_symbol_plan("toctouRename.m", 0, 14, "toctouRenameV2")
+            sneaky = repo_root / "sneakyRenameCaller.m"
+            sneaky.write_text("function sneakyRenameCaller()\n    toctouRename(1);\nend\n", encoding="utf-8")
+            with pytest.raises(ValueError, match="Mutation plan is stale"):
+                editor._apply_workspace_edit_plan(ls, t_plan)
+            assert toctou_rename.exists()
+            assert not (repo_root / "toctouRenameV2.m").exists()
+            sneaky.unlink()
+            project.ls_sync_file_system_changes()
+        finally:
+            agent.on_shutdown()
+
+        # I. index_workspace=False fails closed via BOTH REPL and MCP (never falls back to stock textDocument/rename!)
+        disabled_config = create_default_serena_config()
+        disabled_config.ls_specific_settings = {LanguageServerId.MATLAB: {"index_workspace": False}}
+        disabled_project = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(
+                project_name="matlab_wave6_disabled_test",
+                language_servers=[LanguageServerId.MATLAB],
+            ),
+            serena_config=disabled_config,
+        )
+        disabled_config.projects = [RegisteredProject.from_project_instance(disabled_project)]
+        disabled_agent = SerenaAgent(project="matlab_wave6_disabled_test", serena_config=disabled_config)
+        try:
+            disabled_agent.execute_task(lambda: None)
+            disabled_api = LspApi(disabled_agent)
+            disabled_tool = disabled_agent.get_tool(RenameSymbolTool)
+
+            with pytest.raises(SolidLSPException, match="index_workspace"):
+                disabled_api.rename_symbol("toctouRename", "toctouRename.m", "toctouRenameV2")
+            with pytest.raises(SolidLSPException, match="index_workspace"):
+                disabled_tool.apply("toctouRename", "toctouRename.m", "toctouRenameV2")
+            assert toctou_rename.exists()
+        finally:
+            disabled_agent.on_shutdown()
