@@ -26,6 +26,7 @@ from solidlsp.ls import (
     LanguageServerDependencyProvider,
     LanguageServerDependencyProviderSinglePath,
     LSPFileBuffer,
+    ReferenceLocationsResult,
     SolidLanguageServer,
 )
 from solidlsp.ls_config import FilenameMatcher, LanguageServerConfig, LanguageServerId
@@ -638,35 +639,56 @@ class SvelteLanguageServer(SolidLanguageServer):
         super().stop(shutdown_timeout)
 
     @override
-    def request_references(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
-        """Combine references from svelte LS and companion TS server.
+    def request_references_with_status(self, relative_file_path: str, line: int, column: int) -> ReferenceLocationsResult:
+        """Combine references from svelte LS and companion TS server while preserving completeness metadata.
 
         For .svelte files: svelte LS + ``$/getComponentReferences``.
         For .ts/.js files: companion TS server (svelte-plugin-aware) merged with
         svelte LS ``$/getFileReferences`` to maximise cross-file coverage.
         Falls back to svelte-LS-only behaviour when companion is unavailable.
         """
-        symbol_refs = super().request_references(relative_file_path, line, column)
+        primary_result = super().request_references_with_status(relative_file_path, line, column)
+        symbol_refs = list(primary_result.locations)
+        results: list[ReferenceLocationsResult] = [primary_result]
+        partial_reasons: list[str] = []
         normalize_helper = self.ReferencesLocationRequest(self, relative_file_path, line, column)
 
         if _is_ts_file(relative_file_path):
             # augment with svelte LS file-level references
             raw = self.server.send_request("$/getFileReferences", cast(Any, self._resolve_file_uri(relative_file_path)))
+            if raw is not None and not isinstance(raw, list):
+                partial_reasons.append(f"Unexpected $/getFileReferences response type: {type(raw).__name__}")
             file_refs = normalize_helper.normalize_response(raw if isinstance(raw, list) else [])
             symbol_refs = self._deduplicate_reference_locations(symbol_refs, file_refs)
 
             # augment with companion TS server (typescript-svelte-plugin gives .svelte awareness)
             if self._ts_server is not None:
                 with self._ts_server.open_file(relative_file_path):
-                    ts_refs = self._ts_server.request_references(relative_file_path, line, column)
-                symbol_refs = self._deduplicate_reference_locations(symbol_refs, ts_refs)
+                    ts_result = self._ts_server.request_references_with_status(relative_file_path, line, column)
+                results.append(ts_result)
+                symbol_refs = self._deduplicate_reference_locations(symbol_refs, ts_result.locations)
+            else:
+                partial_reasons.append(
+                    f"Companion TypeScript server is unavailable for {relative_file_path}; Svelte cross-file references may be incomplete."
+                )
 
         elif _is_svelte_file(relative_file_path):
             raw = self.server.send_request("$/getComponentReferences", cast(Any, self._resolve_file_uri(relative_file_path)))
+            if raw is not None and not isinstance(raw, list):
+                partial_reasons.append(f"Unexpected $/getComponentReferences response type: {type(raw).__name__}")
             comp_refs = normalize_helper.normalize_response(raw if isinstance(raw, list) else [])
             symbol_refs = self._deduplicate_reference_locations(symbol_refs, comp_refs)
 
-        return symbol_refs
+        return self._merge_reference_results(
+            results,
+            symbol_refs,
+            extra_dropped=normalize_helper.dropped_locations,
+            extra_partial_reasons=partial_reasons,
+        )
+
+    @override
+    def request_references(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
+        return self.request_references_with_status(relative_file_path, line, column).locations
 
     @override
     def request_rename_symbol_edit(self, relative_file_path: str, line: int, column: int, new_name: str) -> ls_types.WorkspaceEdit | None:

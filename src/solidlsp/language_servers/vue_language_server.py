@@ -22,7 +22,13 @@ from solidlsp.language_servers.typescript_language_server import (
     TypeScriptLanguageServer,
     prefer_non_node_modules_definition,
 )
-from solidlsp.ls import LanguageServerDependencyProvider, LSPFileBuffer, SolidLanguageServer
+from solidlsp.ls import (
+    DroppedReferenceLocation,
+    LanguageServerDependencyProvider,
+    LSPFileBuffer,
+    ReferenceLocationsResult,
+    SolidLanguageServer,
+)
 from solidlsp.ls_config import FilenameMatcher, LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_types import Location
@@ -325,7 +331,7 @@ class VueLanguageServer(SolidLanguageServer):
 
         return self.server.send.references(request_params)  # type: ignore[arg-type]
 
-    def _send_ts_references_request(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
+    def _send_ts_references_request_with_status(self, relative_file_path: str, line: int, column: int) -> ReferenceLocationsResult:
         assert self._ts_server is not None
         uri = PathUtils.path_to_uri(os.path.join(self.repository_root_path, relative_file_path))
         request_params = {
@@ -338,16 +344,19 @@ class VueLanguageServer(SolidLanguageServer):
             response = self._ts_server.handler.send.references(request_params)  # type: ignore[arg-type]
 
         result: list[ls_types.Location] = []
+        dropped: list[DroppedReferenceLocation] = []
         if response is not None:
             for item in response:
                 abs_path = PathUtils.uri_to_path(item["uri"])
                 if not Path(abs_path).is_relative_to(self.repository_root_path):
                     log.debug(f"Found reference outside repository: {abs_path}, skipping")
+                    dropped.append(DroppedReferenceLocation(uri=item["uri"], reason="outside_repository", path=abs_path))
                     continue
 
                 rel_path = Path(abs_path).relative_to(self.repository_root_path)
                 if self.is_ignored_path(str(rel_path)):
                     log.debug(f"Ignoring reference in {rel_path}")
+                    dropped.append(DroppedReferenceLocation(uri=item["uri"], reason="ignored_path", path=str(rel_path)))
                     continue
 
                 new_item: dict = {}
@@ -356,9 +365,19 @@ class VueLanguageServer(SolidLanguageServer):
                 new_item["relativePath"] = str(rel_path)
                 result.append(ls_types.Location(**new_item))  # type: ignore
 
-        return result
+        status, reason = self._downgrade_for_dropped_locations("complete", None, dropped)
+        return ReferenceLocationsResult(
+            locations=result,
+            status=status,
+            reason=reason,
+            symbol_scope="workspace",
+            dropped_locations=dropped,
+        )
 
-    def request_file_references(self, relative_file_path: str) -> list:
+    def _send_ts_references_request(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
+        return self._send_ts_references_request_with_status(relative_file_path, line, column).locations
+
+    def _request_file_references_with_status(self, relative_file_path: str) -> ReferenceLocationsResult:
         self._ensure_ls_operational()
 
         absolute_file_path = os.path.join(self.repository_root_path, relative_file_path)
@@ -384,27 +403,36 @@ class VueLanguageServer(SolidLanguageServer):
 
             if response is None:
                 log.debug(f"No file references found for {relative_file_path}")
-                return []
+                return ReferenceLocationsResult(locations=[], status="complete", symbol_scope="workspace")
 
             # Response should be an array of Location objects
             if not isinstance(response, list):
                 log.warning(f"Unexpected response format from volar/client/findFileReference: {type(response)}")
-                return []
+                return ReferenceLocationsResult(
+                    locations=[],
+                    status="partial",
+                    reason=f"Unexpected response format from volar/client/findFileReference: {type(response).__name__}",
+                    symbol_scope="workspace",
+                )
 
             ret: list[Location] = []
+            dropped: list[DroppedReferenceLocation] = []
             for item in response:
                 if not isinstance(item, dict) or "uri" not in item:
                     log.debug(f"Skipping invalid location item: {item}")
+                    dropped.append(DroppedReferenceLocation(uri=str(item), reason="invalid_item"))
                     continue
 
                 abs_path = PathUtils.uri_to_path(item["uri"])
                 if not Path(abs_path).is_relative_to(self.repository_root_path):
                     log.warning(f"Found file reference outside repository: {abs_path}, skipping")
+                    dropped.append(DroppedReferenceLocation(uri=str(item["uri"]), reason="outside_repository", path=abs_path))
                     continue
 
                 rel_path = Path(abs_path).relative_to(self.repository_root_path)
                 if self.is_ignored_path(str(rel_path)):
                     log.debug(f"Ignoring file reference in {rel_path}")
+                    dropped.append(DroppedReferenceLocation(uri=str(item["uri"]), reason="ignored_path", path=str(rel_path)))
                     continue
 
                 new_item: dict = {}
@@ -414,28 +442,46 @@ class VueLanguageServer(SolidLanguageServer):
                 ret.append(Location(**new_item))  # type: ignore
 
             log.debug(f"Found {len(ret)} file references for {relative_file_path}")
-            return ret
+            status, reason = self._downgrade_for_dropped_locations("complete", None, dropped)
+            return ReferenceLocationsResult(
+                locations=ret,
+                status=status,
+                reason=reason,
+                symbol_scope="workspace",
+                dropped_locations=dropped,
+            )
 
         except Exception as e:
             log.warning(f"Error requesting file references for {relative_file_path}: {e}")
-            return []
+            return ReferenceLocationsResult(
+                locations=[],
+                status="partial",
+                reason=f"Error requesting Vue file references for {relative_file_path}: {e}",
+                symbol_scope="workspace",
+            )
+
+    def request_file_references(self, relative_file_path: str) -> list:
+        return self._request_file_references_with_status(relative_file_path).locations
 
     @override
-    def request_references(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
+    def request_references_with_status(self, relative_file_path: str, line: int, column: int) -> ReferenceLocationsResult:
         self._ensure_ls_operational()
-        symbol_refs = self._send_ts_references_request(relative_file_path, line=line, column=column)
+        ts_result = self._send_ts_references_request_with_status(relative_file_path, line=line, column=column)
+        symbol_refs = list(ts_result.locations)
+        results: list[ReferenceLocationsResult] = [ts_result]
 
         if relative_file_path.endswith(".vue"):
             log.info(f"Attempting to find file-level references for Vue component {relative_file_path}")
-            file_refs = self.request_file_references(relative_file_path)
-            log.info(f"file_refs result: {len(file_refs)} references found")
+            file_refs_result = self._request_file_references_with_status(relative_file_path)
+            results.append(file_refs_result)
+            log.info(f"file_refs result: {len(file_refs_result.locations)} references found")
 
             seen = set()
             for ref in symbol_refs:
                 key = (ref["uri"], ref["range"]["start"]["line"], ref["range"]["start"]["character"])
                 seen.add(key)
 
-            for file_ref in file_refs:
+            for file_ref in file_refs_result.locations:
                 key = (file_ref["uri"], file_ref["range"]["start"]["line"], file_ref["range"]["start"]["character"])
                 if key not in seen:
                     symbol_refs.append(file_ref)
@@ -443,7 +489,11 @@ class VueLanguageServer(SolidLanguageServer):
 
             log.info(f"Total references for {relative_file_path}: {len(symbol_refs)} (symbol refs + file refs, deduplicated)")
 
-        return symbol_refs
+        return self._merge_reference_results(results, symbol_refs)
+
+    @override
+    def request_references(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
+        return self.request_references_with_status(relative_file_path, line, column).locations
 
     @override
     def request_definition(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:

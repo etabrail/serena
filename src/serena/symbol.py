@@ -8,7 +8,7 @@ from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from time import perf_counter
 from typing import Any, Generic, Literal, NotRequired, Self, TypedDict, TypeVar
 
@@ -16,7 +16,13 @@ from sensai.util.string import ToStringMixin
 
 import serena.jetbrains.jetbrains_types as jb
 from solidlsp import SolidLanguageServer, ls_types
-from solidlsp.ls import LSPFileBuffer
+from solidlsp.ls import (
+    DroppedReferenceLocation,
+    LSPFileBuffer,
+    ReferenceCompletenessStatus,
+    ReferenceSymbolScope,
+    UnresolvedReferenceCandidate,
+)
 from solidlsp.ls import ReferenceInSymbol as LSPReferenceInSymbol
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_types import Position, SymbolKind, UnifiedSymbolInformation
@@ -581,6 +587,20 @@ class ReferenceInLanguageServerSymbol(ToStringMixin):
         return self.symbol.location.relative_path
 
 
+@dataclass(kw_only=True)
+class ReferencingLanguageServerSymbolsResult:
+    """Referencing symbols together with tri-state completeness metadata from the language server."""
+
+    references: list[ReferenceInLanguageServerSymbol]
+    status: ReferenceCompletenessStatus = "complete"
+    reason: str | None = None
+    failed_files: list[str] = field(default_factory=list)
+    skipped_files: list[str] = field(default_factory=list)
+    unresolved_candidates: list[UnresolvedReferenceCandidate] = field(default_factory=list)
+    symbol_scope: ReferenceSymbolScope = "workspace"
+    dropped_locations: list[DroppedReferenceLocation] = field(default_factory=list)
+
+
 class LanguageServerSymbolRetriever:
     def __init__(self, project: Project) -> None:
         """
@@ -841,6 +861,23 @@ class LanguageServerSymbolRetriever:
             symbol.location, include_body=include_body, include_kinds=include_kinds, exclude_kinds=exclude_kinds
         )
 
+    def find_referencing_symbols_with_status(
+        self,
+        name_path: str,
+        relative_file_path: str,
+        include_body: bool = False,
+        include_kinds: Sequence[SymbolKind] | None = None,
+        exclude_kinds: Sequence[SymbolKind] | None = None,
+    ) -> ReferencingLanguageServerSymbolsResult:
+        """
+        Like :meth:`find_referencing_symbols`, but returns a :class:`ReferencingLanguageServerSymbolsResult`
+        preserving tri-state completeness status and diagnostic metadata.
+        """
+        symbol = self.find_unique(name_path, substring_matching=False, within_relative_path=relative_file_path)
+        return self.find_referencing_symbols_with_status_by_location(
+            symbol.location, include_body=include_body, include_kinds=include_kinds, exclude_kinds=exclude_kinds
+        )
+
     def find_referencing_symbols_by_location(
         self,
         symbol_location: LanguageServerSymbolLocation,
@@ -863,13 +900,30 @@ class LanguageServerSymbolRetriever:
             Takes precedence over include_kinds.
         :return: a list of symbols that reference the given symbol
         """
+        return self.find_referencing_symbols_with_status_by_location(
+            symbol_location,
+            include_body=include_body,
+            include_kinds=include_kinds,
+            exclude_kinds=exclude_kinds,
+        ).references
+
+    def find_referencing_symbols_with_status_by_location(
+        self,
+        symbol_location: LanguageServerSymbolLocation,
+        include_body: bool = False,
+        include_kinds: Sequence[SymbolKind] | None = None,
+        exclude_kinds: Sequence[SymbolKind] | None = None,
+    ) -> ReferencingLanguageServerSymbolsResult:
+        """
+        Like :meth:`find_referencing_symbols_by_location`, but preserves tri-state completeness metadata.
+        """
         if not symbol_location.has_position_in_file():
             raise ValueError("Symbol location does not contain a valid position in a file")
         assert symbol_location.relative_path is not None
         assert symbol_location.line is not None
         assert symbol_location.column is not None
         lang_server = self.get_language_server(symbol_location.relative_path)
-        references = lang_server.request_referencing_symbols(
+        lsp_result = lang_server.request_referencing_symbols_with_status(
             relative_file_path=symbol_location.relative_path,
             line=symbol_location.line,
             column=symbol_location.column,
@@ -879,13 +933,23 @@ class LanguageServerSymbolRetriever:
             include_file_symbols=True,
         )
 
+        references = lsp_result.references
         if include_kinds is not None:
             references = [s for s in references if s.symbol["kind"] in include_kinds]
 
         if exclude_kinds is not None:
             references = [s for s in references if s.symbol["kind"] not in exclude_kinds]
 
-        return [ReferenceInLanguageServerSymbol.from_lsp_reference(r) for r in references]
+        return ReferencingLanguageServerSymbolsResult(
+            references=[ReferenceInLanguageServerSymbol.from_lsp_reference(r) for r in references],
+            status=lsp_result.status,
+            reason=lsp_result.reason,
+            failed_files=list(lsp_result.failed_files),
+            skipped_files=list(lsp_result.skipped_files),
+            unresolved_candidates=list(lsp_result.unresolved_candidates),
+            symbol_scope=lsp_result.symbol_scope,
+            dropped_locations=list(lsp_result.dropped_locations),
+        )
 
     def find_implementing_symbols(
         self,
@@ -1129,12 +1193,23 @@ class LanguageServerSymbolRetriever:
                     f"Language server '{lang_server.language_id}' does not support complete cross-file references "
                     "required for check_symbol_references=True."
                 )
-            reference_symbols = self.find_referencing_symbols_by_location(
+            exclude_kinds = (
+                [SymbolKind.Package, SymbolKind.Namespace]
+                if lang_server.include_file_and_section_reference_diagnostics()
+                else [SymbolKind.File, SymbolKind.Module, SymbolKind.Package, SymbolKind.Namespace]
+            )
+            reference_result = self.find_referencing_symbols_with_status_by_location(
                 symbol.location,
                 include_body=False,
-                exclude_kinds=[SymbolKind.File, SymbolKind.Module, SymbolKind.Package, SymbolKind.Namespace],
+                exclude_kinds=exclude_kinds,
             )
-            for reference in reference_symbols:
+            if reference_result.status != "complete":
+                reason_suffix = f": {reference_result.reason}" if reference_result.reason else ""
+                raise ValueError(
+                    f"Cannot verify symbol references for check_symbol_references=True: "
+                    f"reference lookup returned status '{reference_result.status}'{reason_suffix}"
+                )
+            for reference in reference_result.references:
                 reference_relative_path = reference.get_relative_path()
                 normalized_reference_symbol = None
                 if reference_relative_path is not None:

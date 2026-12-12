@@ -8,7 +8,7 @@ from collections.abc import Hashable
 from overrides import override
 
 from solidlsp import ls_types
-from solidlsp.ls import RawDocumentSymbol, SolidLanguageServer
+from solidlsp.ls import RawDocumentSymbol, ReferenceLocationsResult, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_types import SymbolKind
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
@@ -341,7 +341,8 @@ class SourceKitLSP(SolidLanguageServer):
         self._initialization_timestamp = time.time()
 
     @override
-    def request_references(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
+    @override
+    def request_references_with_status(self, relative_file_path: str, line: int, column: int) -> ReferenceLocationsResult:
         # SourceKit LSP needs initialization + indexing time after startup
         # before it can provide accurate reference information. This sleep
         # prevents race conditions where references might not be available yet.
@@ -362,12 +363,16 @@ class SourceKitLSP(SolidLanguageServer):
             self._did_sleep_before_requesting_references = True
 
         # Get references with retry logic for CI stability
-        references = super().request_references(relative_file_path, line, column)
+        result = super().request_references_with_status(relative_file_path, line, column)
 
         # In CI, if no references found, retry once after additional delay
-        if os.getenv("CI") and not references:
+        if os.getenv("CI") and not result.locations:
             log.info("No references found in CI - retrying after additional 5s delay")
             time.sleep(5)
-            references = super().request_references(relative_file_path, line, column)
+            result = super().request_references_with_status(relative_file_path, line, column)
 
-        return references
+        return result
+
+    @override
+    def request_references(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
+        return self.request_references_with_status(relative_file_path, line, column).locations

@@ -16,7 +16,8 @@ from copy import copy
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 from time import monotonic, perf_counter, sleep
-from typing import Any, Self, Union, cast
+from typing import Any, Literal, Self, Union, cast
+from urllib.parse import urlparse
 
 import pathspec
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString, SingleQuotedScalarString
@@ -92,6 +93,58 @@ class ReferenceInSymbol:
     character: int
 
 
+ReferenceCompletenessStatus = Literal["complete", "partial", "unsupported"]
+ReferenceSymbolScope = Literal["file", "class", "workspace"]
+DroppedLocationReason = Literal["outside_repository", "nonexistent_path", "ignored_path", "invalid_item"]
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class DroppedReferenceLocation:
+    """A raw LSP reference location that was dropped during SolidLSP normalization."""
+
+    uri: str
+    reason: DroppedLocationReason
+    path: str | None = None
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class UnresolvedReferenceCandidate:
+    """A candidate reference site that the language server could not conclusively resolve."""
+
+    uri: str
+    range: ls_types.Range
+    expression: str
+    reason: str
+
+
+@dataclasses.dataclass(kw_only=True)
+class ReferenceLocationsResult:
+    """Reference locations together with completeness metadata from the language server and SolidLSP normalization."""
+
+    locations: list[ls_types.Location]
+    status: ReferenceCompletenessStatus = "complete"
+    reason: str | None = None
+    failed_files: list[str] = dataclasses.field(default_factory=list)
+    skipped_files: list[str] = dataclasses.field(default_factory=list)
+    unresolved_candidates: list[UnresolvedReferenceCandidate] = dataclasses.field(default_factory=list)
+    symbol_scope: ReferenceSymbolScope = "workspace"
+    dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass(kw_only=True)
+class ReferencingSymbolsResult:
+    """Referencing symbols together with completeness metadata."""
+
+    references: list[ReferenceInSymbol]
+    status: ReferenceCompletenessStatus = "complete"
+    reason: str | None = None
+    failed_files: list[str] = dataclasses.field(default_factory=list)
+    skipped_files: list[str] = dataclasses.field(default_factory=list)
+    unresolved_candidates: list[UnresolvedReferenceCandidate] = dataclasses.field(default_factory=list)
+    symbol_scope: ReferenceSymbolScope = "workspace"
+    dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
+
+
 class LSPFileBuffer:
     """
     This class is used to store the contents of an open LSP file in memory.
@@ -111,8 +164,8 @@ class LSPFileBuffer:
         self.abs_path = abs_path
         self.language_server = language_server
         self.uri = uri
-        self._read_file_modified_date: float | None = None
-        self._read_file_modified_date_passed_to_ls: float | None = None
+        self._read_file_stat: tuple[int, int] | None = None
+        self._read_file_stat_passed_to_ls: tuple[int, int] | None = None
         self._contents: str | None = None
         self.version = version
         self.language_id = language_id
@@ -123,6 +176,11 @@ class LSPFileBuffer:
         if open_in_ls:
             self._open_in_ls()
 
+    def _get_file_stat_signature(self) -> tuple[int, int]:
+        """Return an O(1) disk freshness signature ``(st_mtime_ns, st_size)``."""
+        stat = self.abs_path.stat()
+        return (stat.st_mtime_ns, stat.st_size)
+
     def _open_in_ls(self) -> None:
         """
         Open the file in the language server if it is not already open.
@@ -131,7 +189,7 @@ class LSPFileBuffer:
         if not self._is_open_in_ls:
             self._is_open_in_ls = True
             current_contents = self.contents
-            self._read_file_modified_date_passed_to_ls = self._read_file_modified_date
+            self._read_file_stat_passed_to_ls = self._read_file_stat
             self.language_server.server.notify.did_open_text_document(
                 {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
                     LSPConstants.TEXT_DOCUMENT: {
@@ -145,8 +203,8 @@ class LSPFileBuffer:
         else:
             # file already open: check if contents have changed and notify if so
             current_contents = self.contents
-            if self._read_file_modified_date != self._read_file_modified_date_passed_to_ls:
-                self._read_file_modified_date_passed_to_ls = self._read_file_modified_date
+            if self._read_file_stat != self._read_file_stat_passed_to_ls:
+                self._read_file_stat_passed_to_ls = self._read_file_stat
                 # A VersionedTextDocumentIdentifier's version must increase after each change,
                 # like the range-based didChange notifications sent for edits do. Reusing the
                 # previous number makes diagnostics/resolve data for the old and the new text
@@ -184,25 +242,27 @@ class LSPFileBuffer:
         """
         self._open_in_ls()
 
-    def _invalidate_cached_data(self, mtime: float | None = None) -> float | None:
+    def _invalidate_cached_data(self, file_stat: tuple[int, int] | None = None) -> None:
         """
-        Invalidates cached data (file contents, hash) if the file was modified since it was read
+        Invalidates cached data (file contents, hash) if the file's ``(st_mtime_ns, st_size)``
+        signature changed since it was last read (including reverted mtimes and same-mtime size
+        changes; equal-mtime, equal-size edits are outside O(1)-stat freshness detection).
 
-        :param: the current modification time if it was already read
+        :param file_stat: the current ``(st_mtime_ns, st_size)`` signature if already read
         """
-        if self._read_file_modified_date is not None:
-            if mtime is None:
-                mtime = self.abs_path.stat().st_mtime
-            if mtime > self._read_file_modified_date:
+        if self._read_file_stat is not None:
+            if file_stat is None:
+                file_stat = self._get_file_stat_signature()
+            if file_stat != self._read_file_stat:
                 self._contents = None
                 self._content_hash = None
 
     @property
     def contents(self) -> str:
-        file_modified_date = self.abs_path.stat().st_mtime
-        self._invalidate_cached_data(file_modified_date)
+        file_stat = self._get_file_stat_signature()
+        self._invalidate_cached_data(file_stat)
         if self._contents is None:
-            self._read_file_modified_date = file_modified_date
+            self._read_file_stat = file_stat
             self._contents = FileUtils.read_file(str(self.abs_path), self.encoding)
             self._content_hash = None
         return self._contents
@@ -953,6 +1013,14 @@ class SolidLanguageServer(ABC):
         """
         return True
 
+    def include_file_and_section_reference_diagnostics(self) -> bool:
+        """
+        Whether reference-aware symbol diagnostics (``check_symbol_references=True``)
+        should retain ``SymbolKind.File`` and ``SymbolKind.Module`` referencing containers
+        (e.g. MATLAB plain scripts and ``%%`` script sections).
+        """
+        return False
+
     def _get_published_diagnostics_wait_timeout(self, pull_diagnostics_failed: bool) -> float:
         """
         Gets the timeout for waiting on published diagnostics after a diagnostics request.
@@ -1486,6 +1554,34 @@ class SolidLanguageServer(ABC):
                 fb.close()
                 del self.open_file_buffers[uri]
 
+    def resync_open_buffer_for_path(self, abs_path: Path) -> bool:
+        """
+        If ``abs_path`` currently has an open buffer in this language server, re-check its on-disk
+        stat signature and send ``textDocument/didChange`` if the file changed externally.
+
+        This is required for servers (such as MATLAB LS and pyright) that treat open client buffers
+        as authoritative over ``workspace/didChangeWatchedFiles`` notifications.
+
+        :return: ``True`` if a matching open buffer was found and synced, ``False`` otherwise.
+        """
+        if not self.open_file_buffers:
+            return False
+
+        resolved = abs_path.resolve()
+        fb = self.open_file_buffers.get(resolved.as_uri()) or self.open_file_buffers.get(abs_path.as_uri())
+        if fb is None:
+            target_norm = os.path.normcase(str(resolved))
+            for candidate in self.open_file_buffers.values():
+                if os.path.normcase(str(candidate.abs_path.resolve())) == target_norm:
+                    fb = candidate
+                    break
+
+        if fb is None or not fb._is_open_in_ls:
+            return False
+
+        fb.ensure_open_in_ls()
+        return True
+
     @contextmanager
     def _open_file_context(
         self, relative_file_path: str, file_buffer: LSPFileBuffer | None = None, open_in_ls: bool = True
@@ -1606,6 +1702,8 @@ class SolidLanguageServer(ABC):
             self.column = column
             self.request_name = request_name
             self.skip_ignored_paths = True
+            self.enforce_workspace_containment = False
+            self.dropped_locations: list[DroppedReferenceLocation] = []
 
         def execute(self) -> list[ls_types.Location]:
             self._ensure_server_started()
@@ -1666,7 +1764,18 @@ class SolidLanguageServer(ABC):
             else:
                 raise AssertionError(f"Unexpected response from Language Server: {item}")
 
-            abs_path = PathUtils.uri_to_path(uri)
+            if not isinstance(uri, str) or urlparse(uri).scheme.lower() != "file":
+                log.warning("%s received non-file URI: %r. Skipping location.", self.request_name, uri)
+                self.dropped_locations.append(DroppedReferenceLocation(uri=str(uri), reason="invalid_item"))
+                return None
+
+            try:
+                abs_path = PathUtils.uri_to_path(uri)
+            except (ValueError, OSError) as exc:
+                log.warning("%s failed to convert URI %r to path: %s. Skipping location.", self.request_name, uri, exc)
+                self.dropped_locations.append(DroppedReferenceLocation(uri=uri, reason="invalid_item"))
+                return None
+
             rel_path_str = PathUtils.get_relative_path(abs_path, self.language_server.repository_root_path)
 
             if rel_path_str is None:
@@ -1676,16 +1785,37 @@ class SolidLanguageServer(ABC):
                     self.request_name,
                     abs_path,
                 )
+                self.dropped_locations.append(DroppedReferenceLocation(uri=uri, reason="outside_repository", path=abs_path))
                 return None
+
+            if self.enforce_workspace_containment and self.language_server._path_contains_dots(rel_path_str):
+                abs_resolved = pathlib.Path(abs_path).resolve()
+                workspace_folders = getattr(self.language_server, "_abs_workspace_folders_all", None)
+                if workspace_folders is not None:
+                    is_in_workspace = self.language_server.PathWorkspaceStatus.from_abs_resolved_path(
+                        abs_resolved, self.language_server
+                    ).is_in_workspace_folder
+                else:
+                    is_in_workspace = abs_resolved.is_relative_to(pathlib.Path(self.language_server.repository_root_path).resolve())
+                if not is_in_workspace:
+                    log.warning(
+                        "Found a %s in a path outside the configured workspace folders: %s. Skipping location.",
+                        self.request_name,
+                        abs_path,
+                    )
+                    self.dropped_locations.append(DroppedReferenceLocation(uri=uri, reason="outside_repository", path=abs_path))
+                    return None
 
             # skip locations of generated files that are not present on disk
             # (language servers may report e.g. compiled classes under build output)
             if not os.path.exists(abs_path):
                 log.info("%s found symbol at non-existent path: %s", self.request_name, abs_path)
+                self.dropped_locations.append(DroppedReferenceLocation(uri=uri, reason="nonexistent_path", path=abs_path))
                 return None
 
             if self.skip_ignored_paths and self.language_server.is_ignored_path(rel_path_str):
                 log.info("%s found symbol in ignored path: %s", self.request_name, rel_path_str)
+                self.dropped_locations.append(DroppedReferenceLocation(uri=uri, reason="ignored_path", path=rel_path_str))
                 return None
 
             return ls_types.Location(uri=uri, range=range_d, absolutePath=str(abs_path), relativePath=rel_path_str)
@@ -1833,6 +1963,7 @@ class SolidLanguageServer(ABC):
                 column,
                 request_name="request_references",
             )
+            self.enforce_workspace_containment = True
 
         def send_request(self) -> object | None:
             return self.language_server._send_references_request(self.relative_file_path, line=self.line, column=self.column)
@@ -1864,6 +1995,93 @@ class SolidLanguageServer(ABC):
                 unique_files,
             )
 
+    @staticmethod
+    def _downgrade_for_dropped_locations(
+        status: ReferenceCompletenessStatus,
+        reason: str | None,
+        dropped_locations: Sequence[DroppedReferenceLocation],
+    ) -> tuple[ReferenceCompletenessStatus, str | None]:
+        """Downgrade a ``complete`` reference result to ``partial`` when raw locations were dropped."""
+        if not dropped_locations:
+            return status, reason
+
+        counts_by_reason: dict[str, int] = defaultdict(int)
+        for dropped in dropped_locations:
+            counts_by_reason[dropped.reason] += 1
+        breakdown = ", ".join(f"{drop_reason}={count}" for drop_reason, count in sorted(counts_by_reason.items()))
+        drop_summary = f"Dropped {len(dropped_locations)} reference location(s) during SolidLSP normalization ({breakdown})."
+
+        if status == "complete":
+            new_status: ReferenceCompletenessStatus = "partial"
+            new_reason = f"{reason}; {drop_summary}" if reason else drop_summary
+            return new_status, new_reason
+
+        if status == "partial":
+            new_reason = f"{reason}; {drop_summary}" if reason else drop_summary
+            return status, new_reason
+
+        return status, reason
+
+    @classmethod
+    def _merge_reference_results(
+        cls,
+        results: Sequence[ReferenceLocationsResult],
+        merged_locations: list[ls_types.Location],
+        *,
+        extra_dropped: Sequence[DroppedReferenceLocation] = (),
+        extra_partial_reasons: Sequence[str] = (),
+        symbol_scope: ReferenceSymbolScope = "workspace",
+    ) -> ReferenceLocationsResult:
+        """Merge multiple :class:`ReferenceLocationsResult` payloads while preserving worst status and diagnostics."""
+        dropped: list[DroppedReferenceLocation] = []
+        failed_files: list[str] = []
+        skipped_files: list[str] = []
+        unresolved_candidates: list[UnresolvedReferenceCandidate] = []
+        reasons: list[str] = []
+
+        status_rank: dict[ReferenceCompletenessStatus, int] = {"complete": 0, "partial": 1, "unsupported": 2}
+        worst_status: ReferenceCompletenessStatus = "complete"
+
+        for res in results:
+            if status_rank[res.status] > status_rank[worst_status]:
+                worst_status = res.status
+            if res.reason:
+                reasons.append(res.reason)
+            dropped.extend(res.dropped_locations)
+            for f in res.failed_files:
+                if f not in failed_files:
+                    failed_files.append(f)
+            for f in res.skipped_files:
+                if f not in skipped_files:
+                    skipped_files.append(f)
+            unresolved_candidates.extend(res.unresolved_candidates)
+
+        if extra_partial_reasons:
+            if status_rank["partial"] > status_rank[worst_status]:
+                worst_status = "partial"
+            reasons.extend(r for r in extra_partial_reasons if r)
+
+        if extra_dropped:
+            dropped.extend(extra_dropped)
+            worst_status, merged_reason = cls._downgrade_for_dropped_locations(
+                worst_status,
+                "; ".join(reasons) if reasons else None,
+                extra_dropped,
+            )
+        else:
+            merged_reason = "; ".join(reasons) if reasons else None
+
+        return ReferenceLocationsResult(
+            locations=merged_locations,
+            status=worst_status,
+            reason=merged_reason,
+            failed_files=failed_files,
+            skipped_files=skipped_files,
+            unresolved_candidates=unresolved_candidates,
+            symbol_scope=symbol_scope,
+            dropped_locations=dropped,
+        )
+
     def request_references(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
         """
         Raise a [textDocument/references](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_references) request to the Language Server
@@ -1878,6 +2096,49 @@ class SolidLanguageServer(ABC):
         """
         request = self.ReferencesLocationRequest(self, relative_file_path, line, column)
         return request.execute()
+
+    def _execute_references_request_with_status(self, relative_file_path: str, line: int, column: int) -> ReferenceLocationsResult:
+        request = self.ReferencesLocationRequest(self, relative_file_path, line, column)
+        locations = request.execute()
+        dropped = list(request.dropped_locations)
+        status, reason = self._downgrade_for_dropped_locations("complete", None, dropped)
+        return ReferenceLocationsResult(
+            locations=locations,
+            status=status,
+            reason=reason,
+            symbol_scope="workspace",
+            dropped_locations=dropped,
+        )
+
+    def request_references_with_status(self, relative_file_path: str, line: int, column: int) -> ReferenceLocationsResult:
+        """
+        Like :meth:`request_references`, but returns a :class:`ReferenceLocationsResult` carrying
+        tri-state completeness status and dropped-location accounting.
+        """
+        if "request_references" in self.__dict__:
+            locations = self.request_references(relative_file_path, line, column)
+            return ReferenceLocationsResult(
+                locations=locations,
+                status="complete",
+                symbol_scope="workspace",
+            )
+
+        if (
+            type(self).request_references is SolidLanguageServer.request_references
+            or type(self).request_references_with_status is not SolidLanguageServer.request_references_with_status
+        ):
+            return self._execute_references_request_with_status(relative_file_path, line, column)
+
+        locations = self.request_references(relative_file_path, line, column)
+        return ReferenceLocationsResult(
+            locations=locations,
+            status="partial",
+            reason=(
+                f"{type(self).__name__} overrides request_references() without implementing "
+                "request_references_with_status(); reference completeness cannot be verified."
+            ),
+            symbol_scope="workspace",
+        )
 
     def retrieve_full_file_content(self, file_path: str) -> str:
         """
@@ -2571,14 +2832,48 @@ class SolidLanguageServer(ABC):
             is often a fallback mechanism for when the reference cannot be resolved to a symbol.
         :return: List of objects containing the symbol and the location of the reference.
         """
+        return self.request_referencing_symbols_with_status(
+            relative_file_path=relative_file_path,
+            line=line,
+            column=column,
+            include_imports=include_imports,
+            include_self=include_self,
+            include_body=include_body,
+            include_file_symbols=include_file_symbols,
+        ).references
+
+    def request_referencing_symbols_with_status(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+        include_imports: bool = True,
+        include_self: bool = False,
+        include_body: bool = False,
+        include_file_symbols: bool = False,
+    ) -> ReferencingSymbolsResult:
+        """
+        Like :meth:`request_referencing_symbols`, but preserves tri-state reference completeness
+        metadata (including when ``locations`` is empty).
+        """
         if not self.server_started:
             log.error("request_referencing_symbols called before Language Server started")
             raise SolidLSPException("Language Server not started")
 
-        # First, get all references to the symbol
-        references = self.request_references(relative_file_path, line, column)
+        # First, get all references and completeness metadata for the symbol
+        ref_result = self.request_references_with_status(relative_file_path, line, column)
+        references = ref_result.locations
         if not references:
-            return []
+            return ReferencingSymbolsResult(
+                references=[],
+                status=ref_result.status,
+                reason=ref_result.reason,
+                failed_files=list(ref_result.failed_files),
+                skipped_files=list(ref_result.skipped_files),
+                unresolved_candidates=list(ref_result.unresolved_candidates),
+                symbol_scope=ref_result.symbol_scope,
+                dropped_locations=list(ref_result.dropped_locations),
+            )
 
         debug_enabled = log.isEnabledFor(logging.DEBUG)
         t0_loop = perf_counter() if debug_enabled else 0.0
@@ -2706,7 +3001,16 @@ class SolidLanguageServer(ABC):
                 unique_files,
             )
 
-        return result
+        return ReferencingSymbolsResult(
+            references=result,
+            status=ref_result.status,
+            reason=ref_result.reason,
+            failed_files=list(ref_result.failed_files),
+            skipped_files=list(ref_result.skipped_files),
+            unresolved_candidates=list(ref_result.unresolved_candidates),
+            symbol_scope=ref_result.symbol_scope,
+            dropped_locations=list(ref_result.dropped_locations),
+        )
 
     def request_containing_symbol(
         self,

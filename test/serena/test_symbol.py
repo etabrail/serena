@@ -11,9 +11,12 @@ from serena.symbol import (
     LanguageServerSymbolRetriever,
     NamePathComponent,
     NamePathMatcher,
+    ReferencingLanguageServerSymbolsResult,
 )
+from solidlsp import ls_types
+from solidlsp.ls import DroppedReferenceLocation, ReferencingSymbolsResult
 from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes
+from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes, SymbolKind
 from solidlsp.lsp_protocol_handler.server import LSPError
 from test.solidlsp.conftest import PYTHON_BACKEND_LANGUAGES
 
@@ -355,6 +358,123 @@ class TestUnsupportedLanguageServerRequests:
             retriever.get_symbol_diagnostics_by_location(symbol.location, check_symbol_references=True)
 
         find_refs.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("status", "reason"),
+        [
+            ("partial", "Dropped 1 reference location(s) during SolidLSP normalization (ignored_path=1)."),
+            ("unsupported", "Untyped instance member reference resolution is unsupported."),
+        ],
+    )
+    def test_get_symbol_diagnostics_rejects_incomplete_or_unsupported_reference_status(
+        self,
+        retriever_and_language_server: tuple[LanguageServerSymbolRetriever, MagicMock],
+        monkeypatch: pytest.MonkeyPatch,
+        status: str,
+        reason: str,
+    ) -> None:
+        from typing import Literal, cast
+
+        retriever, language_server = retriever_and_language_server
+        language_server.supports_reference_diagnostics.return_value = True
+        language_server.include_file_and_section_reference_diagnostics.return_value = True
+        symbol = MagicMock()
+        symbol.location = LanguageServerSymbolLocation("src/fn.m", 0, 9)
+        monkeypatch.setattr(retriever, "find_by_location", lambda _loc: symbol)
+        typed_status = cast(Literal["complete", "partial", "unsupported"], status)
+        monkeypatch.setattr(
+            retriever,
+            "find_referencing_symbols_with_status_by_location",
+            lambda *_args, **_kwargs: ReferencingLanguageServerSymbolsResult(
+                references=[],
+                status=typed_status,
+                reason=reason,
+                dropped_locations=[DroppedReferenceLocation(uri="file:///repo/ignored/a.m", reason="ignored_path")]
+                if status == "partial"
+                else [],
+            ),
+        )
+
+        with pytest.raises(ValueError, match=f"status '{status}'"):
+            retriever.get_symbol_diagnostics_by_location(symbol.location, check_symbol_references=True)
+
+    @pytest.mark.parametrize("include_file_and_section", [True, False])
+    def test_get_symbol_diagnostics_respects_file_and_section_reference_hook(
+        self,
+        retriever_and_language_server: tuple[LanguageServerSymbolRetriever, MagicMock],
+        monkeypatch: pytest.MonkeyPatch,
+        include_file_and_section: bool,
+    ) -> None:
+        retriever, language_server = retriever_and_language_server
+        language_server.supports_reference_diagnostics.return_value = True
+        language_server.include_file_and_section_reference_diagnostics.return_value = include_file_and_section
+
+        def _make_symbol(name: str, kind: SymbolKind, rel_path: str, start_line: int, end_line: int) -> ls_types.UnifiedSymbolInformation:
+            rng: ls_types.Range = {
+                "start": {"line": start_line, "character": 0},
+                "end": {"line": end_line, "character": 10},
+            }
+            return {
+                "name": name,
+                "kind": kind,
+                "range": rng,
+                "selectionRange": rng,
+                "location": {
+                    "uri": f"file:///repo/{rel_path}",
+                    "range": rng,
+                    "absolutePath": f"/repo/{rel_path}",
+                    "relativePath": rel_path,
+                },
+                "children": [],
+            }
+
+        target_sym = LanguageServerSymbol(_make_symbol("targetFn", SymbolKind.Function, "src/targetFn.m", 0, 3))
+        file_caller_raw = _make_symbol("plainScript", SymbolKind.File, "plainScript.m", 0, 4)
+        section_caller_raw = _make_symbol("Section 2", SymbolKind.Module, "main.m", 5, 10)
+
+        from solidlsp.ls import ReferenceInSymbol
+
+        language_server.request_referencing_symbols_with_status.return_value = ReferencingSymbolsResult(
+            references=[
+                ReferenceInSymbol(symbol=file_caller_raw, line=1, character=0),
+                ReferenceInSymbol(symbol=section_caller_raw, line=6, character=0),
+            ],
+            status="complete",
+        )
+        language_server.request_symbol_at_location.side_effect = lambda relative_file_path, line, column: (
+            section_caller_raw if relative_file_path == "main.m" else None
+        )
+        monkeypatch.setattr(retriever, "find_by_location", lambda _loc: target_sym)
+
+        checked_paths: list[tuple[str, SymbolKind]] = []
+
+        def fake_get_diags(sym: LanguageServerSymbol, min_severity: int) -> list[ls_types.Diagnostic]:
+            assert sym.relative_path is not None
+            checked_paths.append((sym.relative_path, sym.symbol_kind))
+            if sym.relative_path in {"plainScript.m", "main.m"}:
+                return [
+                    {
+                        "uri": f"file:///repo/{sym.relative_path}",
+                        "message": f"Warning in {sym.name}",
+                        "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 5}},
+                    }
+                ]
+            return []
+
+        monkeypatch.setattr(retriever, "_get_diagnostics_for_symbol", fake_get_diags)
+
+        diags = retriever.get_symbol_diagnostics_by_location(target_sym.location, check_symbol_references=True)
+
+        if include_file_and_section:
+            assert set(checked_paths) == {
+                ("src/targetFn.m", SymbolKind.Function),
+                ("plainScript.m", SymbolKind.File),
+                ("main.m", SymbolKind.Module),
+            }
+            assert {s.relative_path for s in diags} == {"plainScript.m", "main.m"}
+        else:
+            assert checked_paths == [("src/targetFn.m", SymbolKind.Function)]
+            assert diags == {}
 
 
 @pytest.mark.python

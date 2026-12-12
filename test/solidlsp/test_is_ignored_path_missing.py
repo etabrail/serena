@@ -194,3 +194,26 @@ def test_location_at_existing_source_path_is_converted(tmp_path: Path) -> None:
     assert location is not None
     assert Path(location["absolutePath"]) == source_file
     assert Path(location["relativePath"]) == Path("pkg/mod.py")
+
+
+def test_same_drive_external_location_allowed_for_definitions_but_dropped_for_references(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    external = tmp_path / "external_lib" / "stdlib.py"
+    external.parent.mkdir(parents=True)
+    external.write_text("def helper():\n    pass\n", encoding="utf-8")
+
+    ls = _IgnoredPathServer(repo, LanguageServerId.PYTHON)
+    item = _location_item(external)
+
+    def_req = SolidLanguageServer.DefinitionLocationRequest(ls, "src/app.py", 0, 0)
+    def_loc = def_req.convert_location_item(item, allow_location_links=True)
+    assert def_loc is not None
+    assert Path(def_loc["absolutePath"]) == external
+    assert ".." in Path(def_loc["relativePath"]).parts
+    assert def_req.dropped_locations == []
+
+    ref_req = SolidLanguageServer.ReferencesLocationRequest(ls, "src/app.py", 0, 0)
+    assert ref_req.convert_location_item(item) is None
+    assert len(ref_req.dropped_locations) == 1
+    assert ref_req.dropped_locations[0].reason == "outside_repository"

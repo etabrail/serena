@@ -78,7 +78,7 @@ from solidlsp.language_servers.typescript_language_server import (
     prefer_non_node_modules_definition,
 )
 from solidlsp.language_servers.vscode_html_language_server import VsCodeHtmlLanguageServer
-from solidlsp.ls import LanguageServerDependencyProvider, LSPFileBuffer, SolidLanguageServer
+from solidlsp.ls import LanguageServerDependencyProvider, LSPFileBuffer, ReferenceLocationsResult, SolidLanguageServer
 from solidlsp.ls_config import FilenameMatcher, LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, SymbolInformation
@@ -775,8 +775,8 @@ class AngularLanguageServer(SolidLanguageServer):
         return super().request_definition(relative_file_path, line, column)
 
     @override
-    def request_references(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
-        """For .ts symbols, the union of ngserver's and the TS companion's references.
+    def request_references_with_status(self, relative_file_path: str, line: int, column: int) -> ReferenceLocationsResult:
+        """For .ts symbols, the union of ngserver's and the TS companion's references, with completeness metadata.
 
         Neither is complete on its own. ngserver aggregates the template usages the companion
         cannot see (which is why it stays the primary), but it answers from the project owning
@@ -785,31 +785,45 @@ class AngularLanguageServer(SolidLanguageServer):
         absent from its answer and present in the companion's. Both were verified on the
         ``cross_package_lib`` fixture.
         """
-        references = super().request_references(relative_file_path, line, column)
+        primary_result = super().request_references_with_status(relative_file_path, line, column)
+        references = list(primary_result.locations)
         if self._ts_server is None or not self._is_typescript_file(relative_file_path):
-            return references
+            return primary_result
 
         try:
             with self._ts_server.open_file(relative_file_path):
-                companion_references = self._ts_server.request_references(relative_file_path, line, column)
+                companion_result = self._ts_server.request_references_with_status(relative_file_path, line, column)
         except SolidLSPException as e:
             # Termination must propagate so tools_base can restart the LS and retry (as in ls.py).
             if e.is_language_server_terminated():
                 raise
             log.warning("Companion TS server failed on references for %s (%s); using ngserver's answer alone", relative_file_path, e)
-            return references
+            return self._merge_reference_results(
+                [primary_result],
+                references,
+                extra_partial_reasons=[f"Companion TS server failed on references for {relative_file_path} ({e}); using ngserver alone."],
+            )
         except Exception as e:
             # ngserver's answer is already in hand and is the primary one; a companion failure
             # degrades cross-project coverage but must not turn a usable result into an error.
             log.warning("Companion TS server failed on references for %s (%s); using ngserver's answer alone", relative_file_path, e)
-            return references
+            return self._merge_reference_results(
+                [primary_result],
+                references,
+                extra_partial_reasons=[f"Companion TS server failed on references for {relative_file_path} ({e}); using ngserver alone."],
+            )
+
         seen = {self._location_key(location) for location in references}
-        for location in companion_references:
+        for location in companion_result.locations:
             key = self._location_key(location)
             if key not in seen:
                 seen.add(key)
                 references.append(location)
-        return references
+        return self._merge_reference_results([primary_result, companion_result], references)
+
+    @override
+    def request_references(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
+        return self.request_references_with_status(relative_file_path, line, column).locations
 
     @staticmethod
     def _location_key(location: ls_types.Location) -> tuple[str, int, int]:

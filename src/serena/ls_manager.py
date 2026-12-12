@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import logging
+import os
 import os.path
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -13,6 +15,7 @@ from sensai.util.logging import LogTime
 from serena.config.serena_config import ProjectConfig, SerenaPaths
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerIdLike
+from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import DidChangeWatchedFilesParams, FileChangeType, FileEvent
 from solidlsp.settings import SolidLSPSettings
 
@@ -310,6 +313,16 @@ class LanguageServerManager:
         return num_changes
 
 
+@dataclass(frozen=True)
+class _TrackedSourceFile:
+    resolved_path: Path
+    open_path: str
+    lexical_name: str
+    is_project_file: bool
+    external_root: Path | None
+    stat_sig: tuple[int, int]
+
+
 class LanguageServerFileChangeNotifier:
     """
     Detects changes to source files on disk and notifies language servers of those changes.
@@ -318,94 +331,212 @@ class LanguageServerFileChangeNotifier:
     def __init__(self, project: "Project", language_server_manager: LanguageServerManager, initial_poll: bool = True) -> None:
         self._project = project
         self._language_server_manager = language_server_manager
-        self._freshness_last_seen_mtimes: dict[str, float] | None = None
-        self._freshness_lock = threading.Lock()
+        self._freshness_last_seen_stats: dict[str, _TrackedSourceFile] | None = None
+        self._poll_lock = threading.Lock()
 
         if initial_poll:
             # Establish the baseline for the first poll; no notifications are sent on the first call.
             with LogTime("Initialising file change notifier (polling for baseline)"):
                 self.poll_and_notify()
 
+    def _collect_external_additional_folder_stats(
+        self,
+        project_root_resolved: Path,
+        language_servers: Sequence[SolidLanguageServer],
+        current: dict[str, _TrackedSourceFile],
+    ) -> None:
+        """Scan external (out-of-project-root) additional workspace folders configured on active language servers."""
+        is_trusted_fn = getattr(self._project, "is_trusted", None)
+        follow_symlinks = bool(is_trusted_fn()) if callable(is_trusted_fn) else True
+
+        external_roots_to_servers: dict[str, tuple[Path, list[SolidLanguageServer]]] = {}
+        for ls in language_servers:
+            additional = getattr(ls, "_abs_workspace_folders_additional", None)
+            if not isinstance(additional, list | tuple):
+                continue
+            for folder in additional:
+                if not isinstance(folder, str):
+                    continue
+                folder_path = Path(folder).resolve()
+                if folder_path.is_relative_to(project_root_resolved) or not folder_path.is_dir():
+                    continue
+                key = os.path.normcase(str(folder_path))
+                if key not in external_roots_to_servers:
+                    external_roots_to_servers[key] = (folder_path, [])
+                external_roots_to_servers[key][1].append(ls)
+
+        for ext_root, root_servers in external_roots_to_servers.values():
+            visited_dirs: set[str] = set()
+            stack: list[Path] = [ext_root]
+            while stack:
+                current_dir = stack.pop()
+                try:
+                    dir_real = os.path.normcase(str(current_dir.resolve()))
+                except OSError:
+                    continue
+                if dir_real in visited_dirs:
+                    continue
+                visited_dirs.add(dir_real)
+
+                try:
+                    with os.scandir(current_dir) as entries:
+                        for entry in entries:
+                            try:
+                                if not follow_symlinks and entry.is_symlink():
+                                    continue
+                                if entry.is_dir(follow_symlinks=follow_symlinks):
+                                    if all(ls.is_ignored_dirname(entry.name) for ls in root_servers):
+                                        continue
+                                    stack.append(Path(entry.path))
+                                elif entry.is_file(follow_symlinks=follow_symlinks):
+                                    if not any(ls.get_source_fn_matcher().is_relevant_filename(entry.name) for ls in root_servers):
+                                        continue
+                                    stat = entry.stat(follow_symlinks=follow_symlinks)
+                                    lexical_path = Path(entry.path)
+                                    resolved_path = lexical_path.resolve()
+                                    norm_key = os.path.normcase(str(resolved_path))
+                                    if norm_key not in current:
+                                        rel_path = PathUtils.get_relative_path(str(lexical_path), self._project.project_root)
+                                        open_path = rel_path if rel_path is not None else str(lexical_path)
+                                        current[norm_key] = _TrackedSourceFile(
+                                            resolved_path=resolved_path,
+                                            open_path=open_path,
+                                            lexical_name=entry.name,
+                                            is_project_file=False,
+                                            external_root=ext_root,
+                                            stat_sig=(stat.st_mtime_ns, stat.st_size),
+                                        )
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+
+    @staticmethod
+    def _ls_owns_external_root(ls: SolidLanguageServer, external_root: Path) -> bool:
+        target_norm = os.path.normcase(str(external_root))
+        additional = getattr(ls, "_abs_workspace_folders_additional", None)
+        if isinstance(additional, list | tuple):
+            return any(isinstance(ws, str) and os.path.normcase(str(Path(ws).resolve())) == target_norm for ws in additional)
+        return False
+
     def poll_and_notify(self) -> int:
         """
         Detects source files that were changed, created or deleted on disk since the last call
         and notifies every language server managed for this project via the LSP
-        ``workspace/didChangeWatchedFiles`` notification.
+        ``workspace/didChangeWatchedFiles`` notification (plus open-buffer ``didChange`` resync
+        for changed files that remain open in a language server).
 
         This exists because Serena's own file and symbol tools notify the language server inline
         (via didOpen/didChange/didClose) when they edit a file, but edits made through any other
         channel (another editor, a second agent, a git checkout, a build step) are otherwise
         invisible to a warm language server, causing symbolic queries to answer from a stale index.
 
-        The set of files considered is exactly the set Serena itself tracks (see
-        :meth:`gather_source_files`), so no separate file-discovery logic has to be kept in sync.
-        The dominant cost is the directory walk plus one ``os.stat`` per tracked file; this is
-        intended to be called before symbolic tool invocations rather than on a timer.
+        Tracks source files under ``project_root`` (via :meth:`gather_source_files`, which covers
+        in-repo ``ls_additional_workspace_folders``) as well as external out-of-repo
+        ``ls_additional_workspace_folders`` configured on active language servers.
+        Change detection compares the O(1) ``os.stat`` signature ``(st_mtime_ns, st_size)``,
+        catching forward mtime updates, reverted mtimes, sub-second writes, and same-timestamp
+        size changes (in-place edits that preserve both exact ``st_mtime_ns`` and byte length
+        remain outside O(1)-stat polling).
+        The entire scan, diff, baseline swap, and LSP notification sequence is serialized under
+        ``_poll_lock`` so concurrent callers cannot commit out-of-order snapshots or emit phantom
+        deletions.
 
         :return: the number of change events sent (0 if nothing changed, if no language server is
             running yet, or on the first call, which only establishes the baseline).
         """
-        current: dict[str, float] = {}
-        for source_file in self._project.gather_source_files():
-            try:
-                stat = source_file.dir_entry.stat()
-                current[source_file.rel_path] = stat.st_mtime
-            except OSError:
-                continue
+        with self._poll_lock:
+            language_servers = list(self._language_server_manager.iter_language_servers())
+            project_root_resolved = Path(self._project.project_root).resolve()
 
-        # Read-diff-swap under the lock only; the filesystem walk above and the LSP notifications
-        # below stay outside it so concurrent callers do not serialize on I/O.
-        with self._freshness_lock:
-            previous = self._freshness_last_seen_mtimes
-            self._freshness_last_seen_mtimes = current
+            current: dict[str, _TrackedSourceFile] = {}
+            for source_file in self._project.gather_source_files():
+                try:
+                    stat = source_file.dir_entry.stat()
+                    resolved_path = Path(self._project.project_root, source_file.rel_path).resolve()
+                    norm_key = os.path.normcase(str(resolved_path))
+                    current[norm_key] = _TrackedSourceFile(
+                        resolved_path=resolved_path,
+                        open_path=source_file.rel_path,
+                        lexical_name=os.path.basename(source_file.rel_path),
+                        is_project_file=True,
+                        external_root=None,
+                        stat_sig=(stat.st_mtime_ns, stat.st_size),
+                    )
+                except OSError:
+                    continue
+
+            self._collect_external_additional_folder_stats(project_root_resolved, language_servers, current)
+
+            previous = self._freshness_last_seen_stats
+            self._freshness_last_seen_stats = current
 
             if previous is None:
                 return 0
 
             # compute the set of individual events (created, changed, deleted)
-            events: list[tuple[str, FileChangeType]] = []
-            for rel_path, mtime in current.items():
-                prev_mtime = previous.get(rel_path)
-                if prev_mtime is None:
-                    events.append((rel_path, FileChangeType.Created))
-                elif mtime > prev_mtime:
-                    events.append((rel_path, FileChangeType.Changed))
-            events.extend((rel_path, FileChangeType.Deleted) for rel_path in previous if rel_path not in current)
+            events: list[tuple[_TrackedSourceFile, FileChangeType]] = []
+            for norm_key, tracked in current.items():
+                prev_entry = previous.get(norm_key)
+                if prev_entry is None:
+                    events.append((tracked, FileChangeType.Created))
+                elif tracked.stat_sig != prev_entry.stat_sig:
+                    events.append((tracked, FileChangeType.Changed))
+            for norm_key, prev_tracked in previous.items():
+                if norm_key not in current:
+                    events.append((prev_tracked, FileChangeType.Deleted))
 
-        if not events:
-            return 0
+            if not events:
+                return 0
 
-        # create the change didChangeWatchedFiles notification
-        changes: list[FileEvent] = [
-            {"uri": Path(self._project.project_root, rel_path).resolve().as_uri(), "type": change_type} for rel_path, change_type in events
-        ]
-        params: DidChangeWatchedFilesParams = {"changes": changes}
-        created_paths = [rel_path for rel_path, change_type in events if change_type == FileChangeType.Created]
+            # create the didChangeWatchedFiles notification
+            changes: list[FileEvent] = [{"uri": tracked.resolved_path.as_uri(), "type": change_type} for tracked, change_type in events]
+            params: DidChangeWatchedFilesParams = {"changes": changes}
+            created_entries = [tracked for tracked, change_type in events if change_type == FileChangeType.Created]
+            changed_paths = [tracked.resolved_path for tracked, change_type in events if change_type == FileChangeType.Changed]
 
-        for ls in self._language_server_manager.iter_language_servers():
-            # send the didChangeWatchedFiles notification to the language server
-            try:
-                ls.server.notify.did_change_watched_files(params)
-            except Exception as e:
-                log.error("Failed to notify language server of watched file changes", exc_info=e)
-
-            # A didChangeWatchedFiles(Created) notification alone is not enough for every backend
-            # (observed with pyright) to fold a brand-new file into its cross-file reference graph;
-            # an open/close cycle forces the parse+bind that Serena's own file tools trigger via
-            # SolidLanguageServer.open_file().
-            relevant_created_paths = [
-                rel_path for rel_path in created_paths if not ls.is_ignored_path(rel_path, ignore_unsupported_files=True)
-            ]
-            if relevant_created_paths:
+            for ls in language_servers:
+                # send the didChangeWatchedFiles notification to the language server
                 try:
-                    ls.notify_files_created(relevant_created_paths)
+                    ls.server.notify.did_change_watched_files(params)
                 except Exception as e:
-                    log.error("Failed to notify language server of newly created files", exc_info=e)
-            for rel_path in relevant_created_paths:
-                try:
-                    with ls.open_file(rel_path):
-                        pass
-                except Exception as e:
-                    log.error(f"Failed to refresh newly created file {rel_path!r} in language server", exc_info=e)
+                    log.error("Failed to notify language server of watched file changes", exc_info=e)
 
-        return len(events)
+                # Resync any open buffers whose backing files changed externally so servers that keep
+                # open documents authoritative over watched-file events (e.g. MATLAB LS, pyright)
+                # immediately receive textDocument/didChange.
+                for abs_path in changed_paths:
+                    try:
+                        ls.resync_open_buffer_for_path(abs_path)
+                    except Exception as e:
+                        log.error(f"Failed to resync open buffer for changed file {abs_path!r}", exc_info=e)
+
+                # A didChangeWatchedFiles(Created) notification alone is not enough for every backend
+                # (observed with pyright) to fold a brand-new file into its cross-file reference graph;
+                # an open/close cycle forces the parse+bind that Serena's own file tools trigger via
+                # SolidLanguageServer.open_file().
+                relevant_created_paths: list[str] = []
+                for tracked in created_entries:
+                    if tracked.is_project_file:
+                        if ls.is_ignored_path(tracked.open_path, ignore_unsupported_files=True):
+                            continue
+                    else:
+                        if tracked.external_root is None or not self._ls_owns_external_root(ls, tracked.external_root):
+                            continue
+                        if not ls.get_source_fn_matcher().is_relevant_filename(tracked.lexical_name):
+                            continue
+                    relevant_created_paths.append(tracked.open_path)
+
+                if relevant_created_paths:
+                    try:
+                        ls.notify_files_created(relevant_created_paths)
+                    except Exception as e:
+                        log.error("Failed to notify language server of newly created files", exc_info=e)
+                for open_path in relevant_created_paths:
+                    try:
+                        with ls.open_file(open_path):
+                            pass
+                    except Exception as e:
+                        log.error(f"Failed to refresh newly created file {open_path!r} in language server", exc_info=e)
+
+            return len(events)

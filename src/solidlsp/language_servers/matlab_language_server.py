@@ -39,11 +39,22 @@ import platform
 import re
 import shutil
 import threading
-from typing import Any
+from typing import Any, cast
 
-from solidlsp.ls import LanguageServerDependencyProvider, LSPFileBuffer, SolidLanguageServer
+from solidlsp import ls_types
+from solidlsp.ls import (
+    LanguageServerDependencyProvider,
+    LSPFileBuffer,
+    ReferenceCompletenessStatus,
+    ReferenceLocationsResult,
+    ReferenceSymbolScope,
+    SolidLanguageServer,
+    UnresolvedReferenceCandidate,
+)
 from solidlsp.ls_config import LanguageServerConfig
+from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import FileUtils
+from solidlsp.lsp_protocol_handler.lsp_constants import LSPConstants
 from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, SymbolInformation
 from solidlsp.settings import SolidLSPSettings
 
@@ -92,6 +103,8 @@ class MatlabLanguageServer(SolidLanguageServer):
         - matlab_path: Path to MATLAB installation (overrides MATLAB_PATH env var)
         - matlab_extension_version: Override the pinned MathWorks VS Code extension
           version downloaded by Serena (default: the bundled Serena version)
+        - index_workspace: Enable/disable MATLAB workspace indexing on servers that
+          advertise experimental.matlabCrossFileReferences v1 (default: True)
     """
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
@@ -113,6 +126,8 @@ class MatlabLanguageServer(SolidLanguageServer):
         self.server_ready = threading.Event()
         self.initialize_searcher_command_available = threading.Event()
         self._server_supports_pull_diagnostics = False
+        self._server_supports_cross_file_references = False
+        self._index_workspace_enabled = False
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
@@ -401,8 +416,19 @@ class MatlabLanguageServer(SolidLanguageServer):
                 },
                 "workspace": {
                     "workspaceFolders": True,
+                    "configuration": True,
                     "didChangeConfiguration": {"dynamicRegistration": True},
+                    "didChangeWatchedFiles": {"dynamicRegistration": True},
                     "symbol": {"dynamicRegistration": True},
+                },
+                "general": {
+                    "staleRequestSupport": {
+                        "cancel": False,
+                        "retryOnContentModified": [
+                            "textDocument/references",
+                            "matlab/referencesWithStatus",
+                        ],
+                    },
                 },
             },
         }
@@ -416,9 +442,196 @@ class MatlabLanguageServer(SolidLanguageServer):
         """A negotiated pull diagnostics report from MATLAB LS is complete on its own."""
         return self._supports_pull_diagnostics()
 
+    def _supports_cross_file_references(self) -> bool:
+        """Whether the connected MATLAB LS negotiated cross-file reference support v1."""
+        return bool(getattr(self, "_server_supports_cross_file_references", False))
+
+    def _is_index_workspace_enabled(self) -> bool:
+        """Whether workspace indexing is enabled on a server that supports cross-file references."""
+        return bool(getattr(self, "_index_workspace_enabled", False))
+
+    def _get_ordered_ignored_paths(self) -> list[str]:
+        """Return ordered repository-root-relative ignore patterns for MLS workspace discovery."""
+        config = getattr(self, "config", None)
+        ignored_paths = getattr(config, "ignored_paths", None) if config is not None else None
+        if not ignored_paths:
+            return []
+        return [str(pattern) for pattern in ignored_paths]
+
     def supports_reference_diagnostics(self) -> bool:
-        """MathWorks LS only resolves single-file / @Class references, so reference-wide diagnostics are unsupported."""
-        return False
+        """Reference-wide diagnostics require negotiated cross-file reference support with workspace indexing enabled."""
+        return self._supports_cross_file_references() and self._is_index_workspace_enabled()
+
+    def include_file_and_section_reference_diagnostics(self) -> bool:
+        """Retain MATLAB plain script (File) and %% section (Module) callers during reference diagnostics."""
+        return True
+
+    def _get_wait_time_for_cross_file_referencing(self) -> float:
+        """Servers with explicit cross-file indexing barriers do not require an artificial startup sleep."""
+        if self._supports_cross_file_references():
+            return 0.0
+        return super()._get_wait_time_for_cross_file_referencing()
+
+    class _MatlabReferencesWithStatusRequest(SolidLanguageServer.ReferencesLocationRequest):
+        def __init__(self, language_server: "MatlabLanguageServer", relative_file_path: str, line: int, column: int) -> None:
+            super().__init__(language_server, relative_file_path, line, column)
+            self.request_name = "matlab/referencesWithStatus"
+            self.status: ReferenceCompletenessStatus = "complete"
+            self.reason: str | None = None
+            self.failed_files: list[str] = []
+            self.skipped_files: list[str] = []
+            self.unresolved_candidates: list[UnresolvedReferenceCandidate] = []
+            self.symbol_scope: ReferenceSymbolScope = "workspace"
+
+        def send_request(self) -> object | None:
+            return self.language_server.server.send_request(
+                "matlab/referencesWithStatus",
+                {
+                    "textDocument": {"uri": self.language_server._resolve_file_uri(self.relative_file_path)},
+                    "position": {"line": self.line, "character": self.column},
+                    "context": {"includeDeclaration": False},
+                },
+            )
+
+        @staticmethod
+        def _validate_lsp_range(value: object, context: str) -> ls_types.Range:
+            if not isinstance(value, dict):
+                raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: malformed range in {context}")
+            range_dict = cast(dict[str, Any], value)
+            for endpoint in ("start", "end"):
+                pos = range_dict.get(endpoint)
+                if not isinstance(pos, dict):
+                    raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: malformed range.{endpoint} in {context}")
+                pos_dict = cast(dict[str, Any], pos)
+                line = pos_dict.get("line")
+                character = pos_dict.get("character")
+                if type(line) is not int or line < 0 or type(character) is not int or character < 0:
+                    raise SolidLSPException(
+                        f"Invalid matlab/referencesWithStatus response: invalid range.{endpoint} coordinates in {context}"
+                    )
+            return cast(ls_types.Range, range_dict)
+
+        @staticmethod
+        def _parse_string_list(value: object, field_name: str) -> list[str]:
+            if value is None:
+                return []
+            if not isinstance(value, list):
+                raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: '{field_name}' must be a list of strings")
+            parsed: list[str] = []
+            for item in value:
+                if not isinstance(item, str):
+                    raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: '{field_name}' must be a list of strings")
+                parsed.append(item)
+            return parsed
+
+        @classmethod
+        def _parse_unresolved_candidates(cls, value: object) -> list[UnresolvedReferenceCandidate]:
+            if value is None:
+                return []
+            if not isinstance(value, list):
+                raise SolidLSPException("Invalid matlab/referencesWithStatus response: 'unresolvedCandidates' must be a list")
+            parsed: list[UnresolvedReferenceCandidate] = []
+            for raw_item in value:
+                if not isinstance(raw_item, dict):
+                    raise SolidLSPException("Invalid matlab/referencesWithStatus response: unresolved candidate must be an object")
+                item = cast(dict[str, Any], raw_item)
+                uri = item.get("uri")
+                expression = item.get("expression")
+                reason = item.get("reason")
+                if not isinstance(uri, str) or not isinstance(expression, str) or not isinstance(reason, str):
+                    raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: malformed unresolved candidate {item!r}")
+                valid_range = cls._validate_lsp_range(item.get("range"), "unresolvedCandidates")
+                parsed.append(
+                    UnresolvedReferenceCandidate(
+                        uri=uri,
+                        range=valid_range,
+                        expression=expression,
+                        reason=reason,
+                    )
+                )
+            return parsed
+
+        def normalize_response(self, response: object | None) -> list[ls_types.Location]:
+            if not isinstance(response, dict):
+                raise SolidLSPException(f"Invalid matlab/referencesWithStatus response (expected object, got {type(response).__name__})")
+            payload = cast(dict[str, Any], response)
+
+            raw_locations = payload.get("locations")
+            if not isinstance(raw_locations, list):
+                raise SolidLSPException("Invalid matlab/referencesWithStatus response: 'locations' must be a list")
+
+            raw_status = payload.get("status")
+            if raw_status not in ("complete", "partial", "unsupported"):
+                raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: unsupported status {raw_status!r}")
+            self.status = cast(ReferenceCompletenessStatus, raw_status)
+
+            raw_symbol_scope = payload.get("symbolScope", "workspace")
+            if raw_symbol_scope not in ("file", "class", "workspace"):
+                raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: invalid symbolScope {raw_symbol_scope!r}")
+            self.symbol_scope = cast(ReferenceSymbolScope, raw_symbol_scope)
+
+            raw_reason = payload.get("reason")
+            if raw_reason is not None and not isinstance(raw_reason, str):
+                raise SolidLSPException("Invalid matlab/referencesWithStatus response: 'reason' must be a string")
+            self.reason = raw_reason
+
+            self.failed_files = self._parse_string_list(payload.get("failedFiles"), "failedFiles")
+            self.skipped_files = self._parse_string_list(payload.get("skippedFiles"), "skippedFiles")
+            self.unresolved_candidates = self._parse_unresolved_candidates(payload.get("unresolvedCandidates"))
+
+            ret: list[ls_types.Location] = []
+            for raw_item in raw_locations:
+                if not isinstance(raw_item, dict):
+                    raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: malformed location item {raw_item!r}")
+                item = cast(dict[str, Any], raw_item)
+                if not isinstance(item.get(LSPConstants.URI), str):
+                    raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: location uri must be a string in {item!r}")
+                self._validate_lsp_range(item.get(LSPConstants.RANGE), "locations")
+                if location := self.convert_location_item(cast(dict[str, object], item)):
+                    ret.append(location)
+            return ret
+
+    def request_references_with_status(self, relative_file_path: str, line: int, column: int) -> ReferenceLocationsResult:
+        if not self._supports_cross_file_references():
+            request = self.ReferencesLocationRequest(self, relative_file_path, line, column)
+            locations = request.execute()
+            return ReferenceLocationsResult(
+                locations=locations,
+                status="unsupported",
+                reason=(
+                    "Connected MATLAB language server does not advertise cross-file reference support "
+                    "(experimental.matlabCrossFileReferences v1 with supportsReferenceStatus=true); "
+                    "results may be limited to the current file or @Class folder."
+                ),
+                symbol_scope="file",
+                dropped_locations=list(request.dropped_locations),
+            )
+
+        if not self._is_index_workspace_enabled():
+            if not self.server_started:
+                log.error("request_references_with_status called before Language Server started")
+                raise SolidLSPException("Language Server not started")
+            return ReferenceLocationsResult(
+                locations=[],
+                status="unsupported",
+                reason="MATLAB workspace indexing (index_workspace) is disabled; cross-file reference search is unavailable.",
+                symbol_scope="workspace",
+            )
+
+        request = self._MatlabReferencesWithStatusRequest(self, relative_file_path, line, column)
+        locations = request.execute()
+        dropped = list(request.dropped_locations)
+        status, reason = self._downgrade_for_dropped_locations(request.status, request.reason, dropped)
+        return ReferenceLocationsResult(
+            locations=locations,
+            status=status,
+            reason=reason,
+            failed_files=list(request.failed_files),
+            skipped_files=list(request.skipped_files),
+            unresolved_candidates=list(request.unresolved_candidates),
+            symbol_scope=request.symbol_scope,
+            dropped_locations=dropped,
+        )
 
     def _start_server(self) -> None:
         """Start the MATLAB Language Server and wait for it to be ready."""
@@ -448,7 +661,15 @@ class MatlabLanguageServer(SolidLanguageServer):
                 section = item.get("section", "")
                 if section == "MATLAB":
                     # Return MATLAB configuration
-                    result.append({"installPath": self._matlab_path, "matlabConnectionTiming": "onStart"})
+                    result.append(
+                        {
+                            "installPath": self._matlab_path,
+                            "matlabConnectionTiming": "onStart",
+                            "indexWorkspace": self._is_index_workspace_enabled(),
+                            "ignoredPaths": self._get_ordered_ignored_paths(),
+                            "ignoredPathsBaseUri": pathlib.Path(self.repository_root_path).resolve().as_uri(),
+                        }
+                    )
                 else:
                     result.append({})
             return result
@@ -486,10 +707,27 @@ class MatlabLanguageServer(SolidLanguageServer):
         capabilities = init_response.get("capabilities", {})
         assert capabilities.get("textDocumentSync") in [1, 2], "Expected Full or Incremental text sync"
         self._server_supports_pull_diagnostics = bool(capabilities.get("diagnosticProvider"))
+        experimental_caps = capabilities.get("experimental")
+        cross_file_caps = experimental_caps.get("matlabCrossFileReferences") if isinstance(experimental_caps, dict) else None
+        cross_file_version = cross_file_caps.get("version") if isinstance(cross_file_caps, dict) else None
+        self._server_supports_cross_file_references = (
+            isinstance(cross_file_caps, dict)
+            and type(cross_file_version) is int
+            and cross_file_version == 1
+            and cross_file_caps.get("supportsReferenceStatus") is True
+        )
+        custom_settings = getattr(self, "_custom_settings", None)
+        index_workspace_setting = custom_settings.get("index_workspace", True) if custom_settings is not None else True
+        self._index_workspace_enabled = self._server_supports_cross_file_references and bool(index_workspace_setting)
 
         # Log available capabilities
         if self._server_supports_pull_diagnostics:
             log.info("MATLAB server supports pull diagnostics")
+        if self._server_supports_cross_file_references:
+            log.info(
+                "MATLAB server supports cross-file references v1 (indexWorkspace=%s)",
+                self._index_workspace_enabled,
+            )
         if "completionProvider" in capabilities:
             log.info("MATLAB server supports completions")
         if "definitionProvider" in capabilities:

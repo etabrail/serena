@@ -10,14 +10,20 @@ Requirements:
     - Node.js and npm must be installed
 """
 
+import os
+import shutil
 import time
+from pathlib import Path
 
 import pytest
 
+from serena.project import Project
+from serena.symbol import LanguageServerSymbolLocation, LanguageServerSymbolRetriever
 from solidlsp import SolidLanguageServer
 from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 from solidlsp.ls_config import LanguageServerId
-from test.conftest import language_server_tests_enabled, start_ls_context
+from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
+from test.conftest import create_default_serena_config, language_server_tests_enabled, start_ls_context
 from test.solidlsp.conftest import format_symbol_for_assert, has_malformed_name, request_all_symbols
 from test.solidlsp.util.diagnostics import assert_file_diagnostics
 
@@ -214,3 +220,195 @@ class TestMatlabLanguageServerReferences:
                 assert len(diagnostics) >= 1
                 assert any(d.get("code") in {"NOPAR2", "RESWD"} and d.get("severity") == 1 for d in diagnostics), diagnostics
                 assert all(d.get("severity") == 1 for d in diagnostics), diagnostics
+
+
+REFS_TEST_REPO = Path(__file__).parent.parent.parent / "resources" / "repos" / "matlab" / "refs_test_repo"
+
+
+def _location_tuples(locations: list[dict]) -> set[tuple[str, int, int, int, int]]:
+    return {
+        (
+            str(loc["relativePath"]).replace("\\", "/"),
+            loc["range"]["start"]["line"],
+            loc["range"]["start"]["character"],
+            loc["range"]["end"]["line"],
+            loc["range"]["end"]["character"],
+        )
+        for loc in locations
+    }
+
+
+def _create_matlab_refs_project(repo_root: Path) -> Project:
+    serena_dir = repo_root / ".serena"
+    serena_dir.mkdir(exist_ok=True)
+    (serena_dir / "project.yml").write_text(
+        "project_name: matlab-refs-test\n"
+        "language_servers:\n"
+        "  - matlab\n"
+        "ls_workspace_folders:\n"
+        '  - "."\n'
+        "ls_additional_workspace_folders:\n"
+        '  - "src"\n',
+        encoding="utf-8",
+    )
+    config = create_default_serena_config()
+    config.trusted_project_path_patterns = [str(repo_root)]
+    project = Project.load(str(repo_root), serena_config=config)
+    project.create_language_server_manager()
+    return project
+
+
+@pytest.mark.skipif(
+    not language_server_tests_enabled(LanguageServerId.MATLAB), reason="MATLAB tests are disabled (MATLAB installation not found)"
+)
+class TestMatlabCrossFileReferencesAndDiagnostics:
+    """Isolated clean live MATLAB R2026b acceptance tests for cross-file references and symbol diagnostics."""
+
+    def test_cross_file_references_diagnostics_and_live_sync(self, tmp_path: Path) -> None:
+        repo_root = tmp_path / "refs_repo"
+        shutil.copytree(REFS_TEST_REPO, repo_root)
+
+        project = _create_matlab_refs_project(repo_root)
+        try:
+            ls = project.get_language_server_manager_or_raise().get_language_server("Calculator.m")
+            assert isinstance(ls, MatlabLanguageServer)
+            if os.environ.get("MATLAB_EXTENSION_PATH"):
+                assert ls._supports_cross_file_references(), (
+                    "Configured MATLAB_EXTENSION_PATH must negotiate experimental.matlabCrossFileReferences v1"
+                )
+            elif not ls._supports_cross_file_references():
+                pytest.skip("Default upstream MATLAB language server does not advertise experimental.matlabCrossFileReferences v1")
+
+            assert ls._is_index_workspace_enabled() is True
+            assert ls.supports_reference_diagnostics() is True
+            retriever = LanguageServerSymbolRetriever(project)
+
+            # 1. Cross-tree function (includeDeclaration=False excludes src/crossTreeFunction.m:0:18-35)
+            fn_res = ls.request_references_with_status("src/crossTreeFunction.m", 0, 18)
+            assert fn_res.status == "complete", fn_res
+            assert fn_res.symbol_scope == "workspace"
+            assert _location_tuples(fn_res.locations) == {
+                ("tests/crossTreeCaller.m", 1, 9, 1, 26),
+                ("plainScriptCaller.m", 0, 12, 0, 29),
+            }
+
+            # 2. Class/constructor references (Calculator.m <-> main.m + Calculator.m static self-call)
+            class_res = ls.request_references_with_status("Calculator.m", 0, 9)
+            assert class_res.status == "complete", class_res
+            assert class_res.symbol_scope == "workspace"
+            assert _location_tuples(class_res.locations) == {
+                ("Calculator.m", 16, 21, 16, 31),
+                ("main.m", 1, 7, 1, 17),
+                ("main.m", 6, 15, 6, 25),
+                ("main.m", 7, 16, 7, 26),
+            }
+
+            # 3. Static method references (self-call, external call, @Calculator.power handle)
+            static_res = ls.request_references_with_status("Calculator.m", 28, 26)
+            assert static_res.status == "complete", static_res
+            assert static_res.symbol_scope == "workspace"
+            assert _location_tuples(static_res.locations) == {
+                ("Calculator.m", 16, 32, 16, 37),
+                ("main.m", 6, 26, 6, 31),
+                ("main.m", 7, 27, 7, 32),
+            }
+
+            # 4. Class-private method references (complete, class-scoped)
+            private_res = ls.request_references_with_status("Calculator.m", 22, 17)
+            assert private_res.status == "complete", private_res
+            assert private_res.symbol_scope == "class"
+            assert _location_tuples(private_res.locations) == {
+                ("Calculator.m", 12, 16, 12, 27),
+                ("Calculator.m", 17, 16, 17, 27),
+            }
+
+            # 5. Unsupported untyped instance method (Calculator.add -> unsupported, rejected by check_symbol_references)
+            add_res = ls.request_references_with_status("Calculator.m", 10, 26)
+            assert add_res.status == "unsupported", add_res
+            with pytest.raises(ValueError, match="unsupported"):
+                retriever.get_symbol_diagnostics_by_location(
+                    LanguageServerSymbolLocation("Calculator.m", 10, 26),
+                    check_symbol_references=True,
+                )
+
+            # 6. Script (SymbolKind.File) & %% section (SymbolKind.Module) caller diagnostics are included
+            fn_diags = retriever.get_symbol_diagnostics_by_location(
+                LanguageServerSymbolLocation("src/crossTreeFunction.m", 0, 18),
+                check_symbol_references=True,
+                min_severity=4,
+            )
+            script_diag_entries = [(sym, diags) for sym, diags in fn_diags.items() if sym.relative_path == "plainScriptCaller.m"]
+            assert len(script_diag_entries) == 1, fn_diags
+            assert script_diag_entries[0][0].symbol_kind == SymbolKind.File
+            assert any(d.get("code") == "NBRAK2" for d in script_diag_entries[0][1]), script_diag_entries
+
+            static_diags = retriever.get_symbol_diagnostics_by_location(
+                LanguageServerSymbolLocation("Calculator.m", 28, 26),
+                check_symbol_references=True,
+                min_severity=4,
+            )
+            section_diag_entries = [(sym, diags) for sym, diags in static_diags.items() if sym.relative_path == "main.m"]
+            assert len(section_diag_entries) == 1, static_diags
+            assert section_diag_entries[0][0].symbol_kind == SymbolKind.Module
+            assert any(d.get("code") == "NBRAK2" for d in section_diag_entries[0][1]), section_diag_entries
+
+            # 7. Immediate query-after-mutation via poll_and_notify (no sleeps!)
+            project.ls_sync_file_system_changes()
+            dynamic_caller = repo_root / "tests" / "newDynamicCaller.m"
+            dynamic_caller.write_text(
+                "function out = newDynamicCaller(v)\nout = crossTreeFunction(v);\nend\n",
+                encoding="utf-8",
+            )
+            assert project.ls_sync_file_system_changes() >= 1
+            after_create = ls.request_references_with_status("src/crossTreeFunction.m", 0, 18)
+            assert after_create.status == "complete", after_create
+            assert ("tests/newDynamicCaller.m", 1, 6, 1, 23) in _location_tuples(after_create.locations)
+
+            # Reverted-mtime edit on disk (no sleeps!)
+            prev_stat = dynamic_caller.stat()
+            dynamic_caller.write_text(
+                "function out = newDynamicCaller(v)\nout = crossTreeFunction(v) + crossTreeFunction(v + 1);\nend\n",
+                encoding="utf-8",
+            )
+            os.utime(dynamic_caller, ns=(prev_stat.st_atime_ns, prev_stat.st_mtime_ns - 60_000_000_000))
+            assert project.ls_sync_file_system_changes() >= 1
+            after_edit = ls.request_references_with_status("src/crossTreeFunction.m", 0, 18)
+            assert after_edit.status == "complete", after_edit
+            assert {
+                ("tests/newDynamicCaller.m", 1, 6, 1, 23),
+                ("tests/newDynamicCaller.m", 1, 29, 1, 46),
+            }.issubset(_location_tuples(after_edit.locations))
+
+            # 7b. Reverted-mtime edit on disk while the caller buffer remains OPEN in the LS (no sleeps!)
+            with ls.open_file("tests/newDynamicCaller.m"):
+                open_stat = dynamic_caller.stat()
+                dynamic_caller.write_text(
+                    "function out = newDynamicCaller(v)\n"
+                    "out = crossTreeFunction(v) + crossTreeFunction(v + 1) + crossTreeFunction(v + 2);\n"
+                    "end\n",
+                    encoding="utf-8",
+                )
+                os.utime(dynamic_caller, ns=(open_stat.st_atime_ns, open_stat.st_mtime_ns - 120_000_000_000))
+                assert project.ls_sync_file_system_changes() >= 1
+                after_open_edit = ls.request_references_with_status("src/crossTreeFunction.m", 0, 18)
+                assert after_open_edit.status == "complete", after_open_edit
+                assert {
+                    ("tests/newDynamicCaller.m", 1, 6, 1, 23),
+                    ("tests/newDynamicCaller.m", 1, 29, 1, 46),
+                    ("tests/newDynamicCaller.m", 1, 56, 1, 73),
+                }.issubset(_location_tuples(after_open_edit.locations))
+
+            # 8. Partial-index case: adding a syntax-broken .m file downgrades status to partial & blocks diagnostics
+            broken_file = repo_root / "broken_sibling.m"
+            broken_file.write_text("function bad(\n", encoding="utf-8")
+            assert project.ls_sync_file_system_changes() >= 1
+            partial_res = ls.request_references_with_status("src/crossTreeFunction.m", 0, 18)
+            assert partial_res.status == "partial", partial_res
+            assert any(uri.endswith("broken_sibling.m") for uri in partial_res.failed_files), partial_res.failed_files
+            with pytest.raises(ValueError, match="partial"):
+                retriever.get_symbol_diagnostics_by_location(
+                    LanguageServerSymbolLocation("src/crossTreeFunction.m", 0, 18),
+                    check_symbol_references=True,
+                )
+        finally:
+            project.get_language_server_manager_or_raise().stop_all()

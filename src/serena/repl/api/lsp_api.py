@@ -16,6 +16,7 @@ from serena.symbol import (
     LanguageServerSymbolDictGrouper,
     LanguageServerSymbolRetriever,
     ReferenceInLanguageServerSymbol,
+    ReferencingLanguageServerSymbolsResult,
     SymbolDictGrouper,
 )
 from serena.tools import (
@@ -218,21 +219,25 @@ class LspReferenceCollection(RepresentableViaRenderer):
     """
 
     references: list[ReferenceInLanguageServerSymbol]
+    completeness_warning: str | None
 
     def __init__(
         self,
         references: list[ReferenceInLanguageServerSymbol],
         contents_around_references: list[str],
         renderer: "LspReferenceCollectionRenderer",
+        completeness_warning: str | None = None,
     ):
         """
         :param references: the references
         :param contents_around_references: for each reference, the code around it (for display)
         :param renderer: the renderer to use for representing the collection
+        :param completeness_warning: optional warning surfaced when reference results are partial or unsupported
         """
         super().__init__(renderer)
         self.references = references
         self.contents_around_references_ = contents_around_references
+        self.completeness_warning = completeness_warning
 
     def __len__(self) -> int:
         return len(self.references)
@@ -264,20 +269,31 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
                 }
             )
 
-        result = self._to_json(self._grouper.group(reference_dicts))
+        warning = obj.completeness_warning
+        warning_prefix = f"{warning}\n" if warning else ""
+        result = f"{warning_prefix}{self._to_json(self._grouper.group(reference_dicts))}"
 
         # shortened result closures, from least to most aggressive shortening
         def make_refs_without_context() -> str:
-            return f"References without surrounding lines:\n{self._to_json(self._grouper.group([dict(s) for s in ref_summaries]))}"
+            return (
+                f"{warning_prefix}References without surrounding lines:\n"
+                f"{self._to_json(self._grouper.group([dict(s) for s in ref_summaries]))}"
+            )
 
         def make_per_file_counts() -> str:
             counts = Counter(str(r["relative_path"]) for r in ref_summaries)
-            return f"Reference counts per file:\n{self._to_json(counts)}"
+            return f"{warning_prefix}Reference counts per file:\n{self._to_json(counts)}"
 
         def make_summary() -> str:
-            return f"Found {len(ref_summaries)} references."
+            return f"{warning_prefix}Found {len(ref_summaries)} references."
 
-        return self._limit_length(result, shortened_result_factories=[make_refs_without_context, make_per_file_counts, make_summary])
+        rendered = self._limit_length(
+            result,
+            shortened_result_factories=[make_refs_without_context, make_per_file_counts, make_summary],
+        )
+        if warning and warning not in rendered:
+            return f"{warning}\n{rendered}"
+        return rendered
 
 
 class LspDiagnostics(RepresentableViaRenderer):
@@ -533,6 +549,25 @@ class LspApi(FacadeApi):
 
         return symbol_collection
 
+    @staticmethod
+    def _format_reference_completeness_warning(ref_result: ReferencingLanguageServerSymbolsResult) -> str | None:
+        if ref_result.status == "complete":
+            return None
+
+        details: list[str] = [f"scope: {ref_result.symbol_scope}"]
+        if ref_result.failed_files:
+            details.append(f"failed_files={len(ref_result.failed_files)}")
+        if ref_result.skipped_files:
+            details.append(f"skipped_files={len(ref_result.skipped_files)}")
+        if ref_result.unresolved_candidates:
+            details.append(f"unresolved_candidates={len(ref_result.unresolved_candidates)}")
+        if ref_result.dropped_locations:
+            details.append(f"dropped_locations={len(ref_result.dropped_locations)}")
+
+        detail_str = f" ({', '.join(details)})"
+        reason_str = f": {ref_result.reason}" if ref_result.reason else ""
+        return f"WARNING: Reference results are {ref_result.status}{detail_str}{reason_str}"
+
     @facade_method(uses_project_server=True, corresponding_tool=FindReferencingSymbolsTool)
     def find_referencing_symbols(
         self,
@@ -555,21 +590,27 @@ class LspApi(FacadeApi):
         """
         self._get_project().validate_relative_path(relative_path)
 
-        # file system sync needed for case where symbol finder does not perform a global search, updating everything
-        if relative_path:
-            self._get_project().ls_sync_file_system_changes()
+        # Synchronize external filesystem edits before querying cross-file references.
+        self._get_project().ls_sync_file_system_changes()
 
         symbol_retriever = self._create_symbol_retriever()
-        references = symbol_retriever.find_referencing_symbols(
+        ref_result = symbol_retriever.find_referencing_symbols_with_status(
             name_path,
             relative_file_path=relative_path,
             include_body=False,  # it is probably never a good idea to include the body of the referencing symbols
             include_kinds=self._parse_kinds(include_kinds),
             exclude_kinds=self._parse_kinds(exclude_kinds),
         )
+        references = ref_result.references
         contents_around_references = [self._retrieve_content_around_reference(ref) for ref in references]
         renderer = LspReferenceCollectionRenderer(self._agent, max_answer_chars, self.references_grouper_)
-        return LspReferenceCollection(references, contents_around_references, renderer)
+        completeness_warning = self._format_reference_completeness_warning(ref_result)
+        return LspReferenceCollection(
+            references,
+            contents_around_references,
+            renderer,
+            completeness_warning=completeness_warning,
+        )
 
     @facade_method(uses_project_server=True, corresponding_tool=FindImplementationsTool)
     def find_implementations(
@@ -791,15 +832,18 @@ class LspApi(FacadeApi):
             f"Symbol {name_path_pattern} has no identifier position, this is likely a bug."
         )
         lang_server = symbol_retriever.get_language_server(symbol_rel_path)
-        references_locations = lang_server.request_references(symbol_rel_path, symbol_line, symbol_col)
+        references_result = lang_server.request_references_with_status(symbol_rel_path, symbol_line, symbol_col)
         file_to_lines: dict[str, list[int]] = defaultdict(list)
-        for ref_loc in references_locations or []:
+        for ref_loc in references_result.locations or []:
             ref_relative_path = ref_loc.get("relativePath")
             if ref_relative_path is None:
                 continue
             file_to_lines[ref_relative_path].append(ref_loc["range"]["start"]["line"])
         if file_to_lines:
             return f"Cannot delete, the symbol {symbol_name_path} is referenced in: {TextOutputUtils.to_json(file_to_lines)}"
+        if references_result.status != "complete":
+            reason_suffix = f": {references_result.reason}" if references_result.reason else ""
+            return f"Cannot safely delete {symbol_name_path}: reference lookup was {references_result.status}{reason_suffix}"
 
         self._create_ls_code_editor(symbol_retriever).delete_symbol(symbol_name_path, relative_file_path=symbol_rel_path)
         return SUCCESS_RESULT
