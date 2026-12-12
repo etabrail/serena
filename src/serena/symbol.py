@@ -18,10 +18,13 @@ import serena.jetbrains.jetbrains_types as jb
 from solidlsp import SolidLanguageServer, ls_types
 from solidlsp.ls import (
     DroppedReferenceLocation,
+    HierarchyCycleInfo,
+    ImplementationCompletenessStatus,
     LSPFileBuffer,
     ReferenceCompletenessStatus,
     ReferenceSymbolScope,
     UnresolvedReferenceCandidate,
+    UnresolvedSuperclassInfo,
 )
 from solidlsp.ls import ReferenceInSymbol as LSPReferenceInSymbol
 from solidlsp.ls_exceptions import SolidLSPException
@@ -601,6 +604,21 @@ class ReferencingLanguageServerSymbolsResult:
     dropped_locations: list[DroppedReferenceLocation] = field(default_factory=list)
 
 
+@dataclass(kw_only=True)
+class ImplementingLanguageServerSymbolsResult:
+    """Implementing symbols together with tri-state completeness metadata from the language server."""
+
+    symbols: list[LanguageServerSymbol]
+    status: ImplementationCompletenessStatus = "complete"
+    reason: str | None = None
+    failed_files: list[str] = field(default_factory=list)
+    skipped_files: list[str] = field(default_factory=list)
+    unresolved_superclasses: list[UnresolvedSuperclassInfo] = field(default_factory=list)
+    cycles: list[HierarchyCycleInfo] = field(default_factory=list)
+    dropped_locations: list[DroppedReferenceLocation] = field(default_factory=list)
+    dropped_symbol_locations: list[str] = field(default_factory=list)
+
+
 class LanguageServerSymbolRetriever:
     def __init__(self, project: Project) -> None:
         """
@@ -951,6 +969,26 @@ class LanguageServerSymbolRetriever:
             dropped_locations=list(lsp_result.dropped_locations),
         )
 
+    def find_implementing_symbols_with_status(
+        self,
+        name_path: str,
+        relative_file_path: str,
+        include_body: bool = False,
+        include_kinds: Sequence[SymbolKind] | None = None,
+        exclude_kinds: Sequence[SymbolKind] | None = None,
+    ) -> ImplementingLanguageServerSymbolsResult:
+        """
+        Like :meth:`find_implementing_symbols`, but returns an
+        :class:`ImplementingLanguageServerSymbolsResult` carrying tri-state completeness metadata.
+        """
+        symbol = self.find_unique(name_path, substring_matching=False, within_relative_path=relative_file_path)
+        return self.find_implementing_symbols_by_location_with_status(
+            symbol.location,
+            include_body=include_body,
+            include_kinds=include_kinds,
+            exclude_kinds=exclude_kinds,
+        )
+
     def find_implementing_symbols(
         self,
         name_path: str,
@@ -969,12 +1007,61 @@ class LanguageServerSymbolRetriever:
         :param include_kinds: which kinds of symbols to include in the result.
         :param exclude_kinds: which kinds of symbols to exclude from the result.
         """
-        symbol = self.find_unique(name_path, substring_matching=False, within_relative_path=relative_file_path)
-        return self.find_implementing_symbols_by_location(
-            symbol.location,
+        return self.find_implementing_symbols_with_status(
+            name_path,
+            relative_file_path=relative_file_path,
             include_body=include_body,
             include_kinds=include_kinds,
             exclude_kinds=exclude_kinds,
+        ).symbols
+
+    def find_implementing_symbols_by_location_with_status(
+        self,
+        symbol_location: LanguageServerSymbolLocation,
+        include_body: bool = False,
+        include_kinds: Sequence[SymbolKind] | None = None,
+        exclude_kinds: Sequence[SymbolKind] | None = None,
+    ) -> ImplementingLanguageServerSymbolsResult:
+        """
+        Like :meth:`find_implementing_symbols_by_location`, but returns an
+        :class:`ImplementingLanguageServerSymbolsResult` carrying tri-state completeness metadata.
+        """
+        if not symbol_location.has_position_in_file():
+            raise ValueError("Symbol location does not contain a valid position in a file")
+        assert symbol_location.relative_path is not None
+        assert symbol_location.line is not None
+        assert symbol_location.column is not None
+        lang_server = self.get_language_server(symbol_location.relative_path)
+        if not lang_server.supports_implementation_request_for_server():
+            return ImplementingLanguageServerSymbolsResult(
+                symbols=[],
+                status="unsupported",
+                reason=lang_server.get_unsupported_implementation_reason(),
+            )
+        impl_result = lang_server.request_implementing_symbols_with_status(
+            relative_file_path=symbol_location.relative_path,
+            line=symbol_location.line,
+            column=symbol_location.column,
+            include_body=include_body,
+        )
+        implementing_symbols = impl_result.symbols
+
+        if include_kinds is not None:
+            implementing_symbols = [s for s in implementing_symbols if s["kind"] in include_kinds]
+
+        if exclude_kinds is not None:
+            implementing_symbols = [s for s in implementing_symbols if s["kind"] not in exclude_kinds]
+
+        return ImplementingLanguageServerSymbolsResult(
+            symbols=[LanguageServerSymbol(s) for s in implementing_symbols],
+            status=impl_result.status,
+            reason=impl_result.reason,
+            failed_files=list(impl_result.failed_files),
+            skipped_files=list(impl_result.skipped_files),
+            unresolved_superclasses=list(impl_result.unresolved_superclasses),
+            cycles=list(impl_result.cycles),
+            dropped_locations=list(impl_result.dropped_locations),
+            dropped_symbol_locations=list(impl_result.dropped_symbol_locations),
         )
 
     def find_implementing_symbols_by_location(
@@ -996,28 +1083,12 @@ class LanguageServerSymbolRetriever:
             Takes precedence over include_kinds.
         :return: a list of symbols that implement the given symbol
         """
-        if not symbol_location.has_position_in_file():
-            raise ValueError("Symbol location does not contain a valid position in a file")
-        assert symbol_location.relative_path is not None
-        assert symbol_location.line is not None
-        assert symbol_location.column is not None
-        lang_server = self.get_language_server(symbol_location.relative_path)
-        if not lang_server.supports_implementation_request():
-            return []
-        implementing_symbols = lang_server.request_implementing_symbols(
-            relative_file_path=symbol_location.relative_path,
-            line=symbol_location.line,
-            column=symbol_location.column,
+        return self.find_implementing_symbols_by_location_with_status(
+            symbol_location,
             include_body=include_body,
-        )
-
-        if include_kinds is not None:
-            implementing_symbols = [s for s in implementing_symbols if s["kind"] in include_kinds]
-
-        if exclude_kinds is not None:
-            implementing_symbols = [s for s in implementing_symbols if s["kind"] not in exclude_kinds]
-
-        return [LanguageServerSymbol(s) for s in implementing_symbols]
+            include_kinds=include_kinds,
+            exclude_kinds=exclude_kinds,
+        ).symbols
 
     def find_declaration(
         self,

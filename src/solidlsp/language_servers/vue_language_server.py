@@ -24,6 +24,7 @@ from solidlsp.language_servers.typescript_language_server import (
 )
 from solidlsp.ls import (
     DroppedReferenceLocation,
+    ImplementationLocationsResult,
     LanguageServerDependencyProvider,
     LSPFileBuffer,
     ReferenceLocationsResult,
@@ -508,6 +509,13 @@ class VueLanguageServer(SolidLanguageServer):
         assert self._ts_server is not None
         with self._ts_server.open_file(relative_file_path):
             return self._ts_server.request_implementation(relative_file_path, line, column)
+
+    @override
+    def request_implementation_with_status(self, relative_file_path: str, line: int, column: int) -> ImplementationLocationsResult:
+        self._ensure_ls_operational()
+        assert self._ts_server is not None
+        with self._ts_server.open_file(relative_file_path):
+            return self._ts_server.request_implementation_with_status(relative_file_path, line, column)
 
     @override
     def request_rename_symbol_edit(self, relative_file_path: str, line: int, column: int, new_name: str) -> ls_types.WorkspaceEdit | None:

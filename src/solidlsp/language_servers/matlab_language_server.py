@@ -43,6 +43,9 @@ from typing import Any, cast
 
 from solidlsp import ls_types
 from solidlsp.ls import (
+    HierarchyCycleInfo,
+    ImplementationCompletenessStatus,
+    ImplementationLocationsResult,
     LanguageServerDependencyProvider,
     LSPFileBuffer,
     ReferenceCompletenessStatus,
@@ -50,6 +53,7 @@ from solidlsp.ls import (
     ReferenceSymbolScope,
     SolidLanguageServer,
     UnresolvedReferenceCandidate,
+    UnresolvedSuperclassInfo,
 )
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
@@ -127,6 +131,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         self.initialize_searcher_command_available = threading.Event()
         self._server_supports_pull_diagnostics = False
         self._server_supports_cross_file_references = False
+        self._server_supports_implementations = False
         self._index_workspace_enabled = False
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
@@ -400,6 +405,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                         "completionItem": {"snippetSupport": True},
                     },
                     "definition": {"dynamicRegistration": True},
+                    "implementation": {"dynamicRegistration": True},
                     "references": {"dynamicRegistration": True},
                     "documentSymbol": {
                         "dynamicRegistration": True,
@@ -427,6 +433,8 @@ class MatlabLanguageServer(SolidLanguageServer):
                         "retryOnContentModified": [
                             "textDocument/references",
                             "matlab/referencesWithStatus",
+                            "textDocument/implementation",
+                            "matlab/implementationsWithStatus",
                         ],
                     },
                 },
@@ -446,9 +454,27 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Whether the connected MATLAB LS negotiated cross-file reference support v1."""
         return bool(getattr(self, "_server_supports_cross_file_references", False))
 
+    def _supports_implementations(self) -> bool:
+        """Whether the connected MATLAB LS negotiated implementation support v1."""
+        return bool(getattr(self, "_server_supports_implementations", False))
+
     def _is_index_workspace_enabled(self) -> bool:
-        """Whether workspace indexing is enabled on a server that supports cross-file references."""
+        """Whether workspace indexing is enabled on a server that supports cross-file analysis."""
         return bool(getattr(self, "_index_workspace_enabled", False))
+
+    def supports_implementation_request_for_server(self) -> bool:
+        """Implementation lookup requires negotiated implementation support v1 and enabled workspace indexing."""
+        return self._supports_implementations() and self._is_index_workspace_enabled()
+
+    def get_unsupported_implementation_reason(self) -> str:
+        if not self._supports_implementations():
+            return (
+                "Connected MATLAB language server does not advertise implementation support "
+                "(implementationProvider and experimental.matlabImplementations v1 with supportsImplementationStatus=true)."
+            )
+        if not self._is_index_workspace_enabled():
+            return "MATLAB workspace indexing (index_workspace) is disabled; find_implementations is unavailable."
+        return super().get_unsupported_implementation_reason()
 
     def _get_ordered_ignored_paths(self) -> list[str]:
         """Return ordered repository-root-relative ignore patterns for MLS workspace discovery."""
@@ -468,7 +494,7 @@ class MatlabLanguageServer(SolidLanguageServer):
 
     def _get_wait_time_for_cross_file_referencing(self) -> float:
         """Servers with explicit cross-file indexing barriers do not require an artificial startup sleep."""
-        if self._supports_cross_file_references():
+        if self._supports_cross_file_references() or self._supports_implementations():
             return 0.0
         return super()._get_wait_time_for_cross_file_referencing()
 
@@ -498,6 +524,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not isinstance(value, dict):
                 raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: malformed range in {context}")
             range_dict = cast(dict[str, Any], value)
+            coords: list[tuple[int, int]] = []
             for endpoint in ("start", "end"):
                 pos = range_dict.get(endpoint)
                 if not isinstance(pos, dict):
@@ -509,6 +536,9 @@ class MatlabLanguageServer(SolidLanguageServer):
                     raise SolidLSPException(
                         f"Invalid matlab/referencesWithStatus response: invalid range.{endpoint} coordinates in {context}"
                     )
+                coords.append((line, character))
+            if coords[0] > coords[1]:
+                raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: reversed range in {context}")
             return cast(ls_types.Range, range_dict)
 
         @staticmethod
@@ -633,6 +663,205 @@ class MatlabLanguageServer(SolidLanguageServer):
             dropped_locations=dropped,
         )
 
+    class _MatlabImplementationsWithStatusRequest(SolidLanguageServer.ImplementationLocationRequest):
+        def __init__(self, language_server: "MatlabLanguageServer", relative_file_path: str, line: int, column: int) -> None:
+            super().__init__(language_server, relative_file_path, line, column)
+            self.request_name = "matlab/implementationsWithStatus"
+            self.enforce_workspace_containment = True
+            self.status: ImplementationCompletenessStatus = "complete"
+            self.reason: str | None = None
+            self.failed_files: list[str] = []
+            self.skipped_files: list[str] = []
+            self.unresolved_superclasses: list[UnresolvedSuperclassInfo] = []
+            self.cycles: list[HierarchyCycleInfo] = []
+
+        def send_request(self) -> object | None:
+            return self.language_server.server.send_request(
+                "matlab/implementationsWithStatus",
+                {
+                    "textDocument": {"uri": self.language_server._resolve_file_uri(self.relative_file_path)},
+                    "position": {"line": self.line, "character": self.column},
+                },
+            )
+
+        @staticmethod
+        def _validate_lsp_range(value: object, context: str) -> ls_types.Range:
+            if not isinstance(value, dict):
+                raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: malformed range in {context}")
+            range_dict = cast(dict[str, Any], value)
+            coords: list[tuple[int, int]] = []
+            for endpoint in ("start", "end"):
+                pos = range_dict.get(endpoint)
+                if not isinstance(pos, dict):
+                    raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: malformed range.{endpoint} in {context}")
+                pos_dict = cast(dict[str, Any], pos)
+                line = pos_dict.get("line")
+                character = pos_dict.get("character")
+                if type(line) is not int or line < 0 or type(character) is not int or character < 0:
+                    raise SolidLSPException(
+                        f"Invalid matlab/implementationsWithStatus response: invalid range.{endpoint} coordinates in {context}"
+                    )
+                coords.append((line, character))
+            if coords[0] > coords[1]:
+                raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: reversed range in {context}")
+            return cast(ls_types.Range, range_dict)
+
+        @staticmethod
+        def _parse_string_list(value: object, field_name: str, *, allow_none: bool = False) -> list[str]:
+            if value is None:
+                if allow_none:
+                    return []
+                raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: '{field_name}' must be a list of strings")
+            if not isinstance(value, list):
+                raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: '{field_name}' must be a list of strings")
+            parsed: list[str] = []
+            for item in value:
+                if not isinstance(item, str):
+                    raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: '{field_name}' must be a list of strings")
+                parsed.append(item)
+            return parsed
+
+        @staticmethod
+        def _parse_unresolved_superclasses(value: object) -> list[UnresolvedSuperclassInfo]:
+            if not isinstance(value, list):
+                raise SolidLSPException("Invalid matlab/implementationsWithStatus response: 'unresolvedSuperclasses' must be a list")
+            parsed: list[UnresolvedSuperclassInfo] = []
+            for raw_item in value:
+                if not isinstance(raw_item, dict):
+                    raise SolidLSPException("Invalid matlab/implementationsWithStatus response: unresolved superclass must be an object")
+                item = cast(dict[str, Any], raw_item)
+                subclass_uri = item.get("subclassUri")
+                subclass_name = item.get("subclassName")
+                superclass_name = item.get("superclassName")
+                reason = item.get("reason")
+                if (
+                    not isinstance(subclass_uri, str)
+                    or not isinstance(subclass_name, str)
+                    or not isinstance(superclass_name, str)
+                    or not isinstance(reason, str)
+                ):
+                    raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: malformed unresolved superclass {item!r}")
+                parsed.append(
+                    UnresolvedSuperclassInfo(
+                        subclass_uri=subclass_uri,
+                        subclass_name=subclass_name,
+                        superclass_name=superclass_name,
+                        reason=reason,
+                    )
+                )
+            return parsed
+
+        @classmethod
+        def _parse_cycles(cls, value: object) -> list[HierarchyCycleInfo]:
+            if not isinstance(value, list):
+                raise SolidLSPException("Invalid matlab/implementationsWithStatus response: 'cycles' must be a list")
+            parsed: list[HierarchyCycleInfo] = []
+            for raw_item in value:
+                if not isinstance(raw_item, dict):
+                    raise SolidLSPException("Invalid matlab/implementationsWithStatus response: cycle entry must be an object")
+                item = cast(dict[str, Any], raw_item)
+                if "classes" not in item:
+                    raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: missing cycle classes {item!r}")
+                classes = cls._parse_string_list(item.get("classes"), "cycles.classes")
+                uris = cls._parse_string_list(item.get("uris"), "cycles.uris") if "uris" in item else []
+                if not classes:
+                    raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: empty cycle classes {item!r}")
+                parsed.append(HierarchyCycleInfo(classes=tuple(classes), uris=tuple(uris)))
+            return parsed
+
+        def normalize_response(self, response: object | None) -> list[ls_types.Location]:
+            if not isinstance(response, dict):
+                raise SolidLSPException(
+                    f"Invalid matlab/implementationsWithStatus response (expected object, got {type(response).__name__})"
+                )
+            payload = cast(dict[str, Any], response)
+
+            raw_locations = payload.get("locations")
+            if not isinstance(raw_locations, list):
+                raise SolidLSPException("Invalid matlab/implementationsWithStatus response: 'locations' must be a list")
+
+            raw_status = payload.get("status")
+            if raw_status not in ("complete", "partial", "unsupported"):
+                raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: unsupported status {raw_status!r}")
+            self.status = cast(ImplementationCompletenessStatus, raw_status)
+
+            if "reason" in payload:
+                raw_reason = payload.get("reason")
+                if not isinstance(raw_reason, str) or not raw_reason:
+                    raise SolidLSPException("Invalid matlab/implementationsWithStatus response: 'reason' must be a non-empty string")
+                self.reason = raw_reason
+            else:
+                self.reason = None
+
+            self.failed_files = self._parse_string_list(payload["failedFiles"], "failedFiles") if "failedFiles" in payload else []
+            self.skipped_files = self._parse_string_list(payload["skippedFiles"], "skippedFiles") if "skippedFiles" in payload else []
+            self.unresolved_superclasses = (
+                self._parse_unresolved_superclasses(payload["unresolvedSuperclasses"]) if "unresolvedSuperclasses" in payload else []
+            )
+            self.cycles = self._parse_cycles(payload["cycles"]) if "cycles" in payload else []
+
+            # Enforce strict cross-field invariants so contradictory server payloads never bypass warnings
+            if self.status == "complete" and (self.failed_files or self.skipped_files or self.unresolved_superclasses or self.cycles):
+                raise SolidLSPException(
+                    "Invalid matlab/implementationsWithStatus response: 'complete' status cannot carry "
+                    "failedFiles, skippedFiles, unresolvedSuperclasses, or cycles."
+                )
+            if self.status == "unsupported" and raw_locations:
+                raise SolidLSPException("Invalid matlab/implementationsWithStatus response: 'unsupported' status cannot carry locations.")
+
+            ret: list[ls_types.Location] = []
+            for raw_item in raw_locations:
+                if not isinstance(raw_item, dict):
+                    raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: malformed location item {raw_item!r}")
+                item = cast(dict[str, Any], raw_item)
+                if not isinstance(item.get(LSPConstants.URI), str):
+                    raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: location uri must be a string in {item!r}")
+                self._validate_lsp_range(item.get(LSPConstants.RANGE), "locations")
+                if location := self.convert_location_item(cast(dict[str, object], item)):
+                    ret.append(location)
+            return ret
+
+    def request_implementation(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
+        return self.request_implementation_with_status(relative_file_path, line, column).locations
+
+    def request_implementation_with_status(self, relative_file_path: str, line: int, column: int) -> ImplementationLocationsResult:
+        if not self._supports_implementations():
+            return ImplementationLocationsResult(
+                locations=[],
+                status="unsupported",
+                reason=self.get_unsupported_implementation_reason(),
+            )
+
+        if not self._is_index_workspace_enabled():
+            if not self.server_started:
+                log.error("request_implementation_with_status called before Language Server started")
+                raise SolidLSPException("Language Server not started")
+            return ImplementationLocationsResult(
+                locations=[],
+                status="unsupported",
+                reason=self.get_unsupported_implementation_reason(),
+            )
+
+        request = self._MatlabImplementationsWithStatusRequest(self, relative_file_path, line, column)
+        locations = request.execute()
+        dropped = list(request.dropped_locations)
+        status, reason = self._downgrade_for_dropped_locations(
+            request.status,
+            request.reason,
+            dropped,
+            kind_label="implementation",
+        )
+        return ImplementationLocationsResult(
+            locations=locations,
+            status=status,
+            reason=reason,
+            failed_files=list(request.failed_files),
+            skipped_files=list(request.skipped_files),
+            unresolved_superclasses=list(request.unresolved_superclasses),
+            cycles=list(request.cycles),
+            dropped_locations=dropped,
+        )
+
     def _start_server(self) -> None:
         """Start the MATLAB Language Server and wait for it to be ready."""
 
@@ -716,9 +945,22 @@ class MatlabLanguageServer(SolidLanguageServer):
             and cross_file_version == 1
             and cross_file_caps.get("supportsReferenceStatus") is True
         )
+        impl_provider_cap = capabilities.get("implementationProvider")
+        has_impl_provider = impl_provider_cap is True or isinstance(impl_provider_cap, dict)
+        impl_caps = experimental_caps.get("matlabImplementations") if isinstance(experimental_caps, dict) else None
+        impl_version = impl_caps.get("version") if isinstance(impl_caps, dict) else None
+        self._server_supports_implementations = (
+            has_impl_provider
+            and isinstance(impl_caps, dict)
+            and type(impl_version) is int
+            and impl_version == 1
+            and impl_caps.get("supportsImplementationStatus") is True
+        )
         custom_settings = getattr(self, "_custom_settings", None)
         index_workspace_setting = custom_settings.get("index_workspace", True) if custom_settings is not None else True
-        self._index_workspace_enabled = self._server_supports_cross_file_references and bool(index_workspace_setting)
+        self._index_workspace_enabled = (self._server_supports_cross_file_references or self._server_supports_implementations) and bool(
+            index_workspace_setting
+        )
 
         # Log available capabilities
         if self._server_supports_pull_diagnostics:
@@ -726,6 +968,11 @@ class MatlabLanguageServer(SolidLanguageServer):
         if self._server_supports_cross_file_references:
             log.info(
                 "MATLAB server supports cross-file references v1 (indexWorkspace=%s)",
+                self._index_workspace_enabled,
+            )
+        if self._server_supports_implementations:
+            log.info(
+                "MATLAB server supports implementations v1 (indexWorkspace=%s)",
                 self._index_workspace_enabled,
             )
         if "completionProvider" in capabilities:

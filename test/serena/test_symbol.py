@@ -305,15 +305,21 @@ class TestUnsupportedLanguageServerRequests:
         self, retriever_and_language_server: tuple[LanguageServerSymbolRetriever, MagicMock], monkeypatch: pytest.MonkeyPatch
     ) -> None:
         retriever, language_server = retriever_and_language_server
-        language_server.supports_implementation_request.return_value = False
+        language_server.supports_implementation_request_for_server.return_value = False
+        language_server.get_unsupported_implementation_reason.return_value = "Implementations unsupported."
         symbol = MagicMock()
         symbol.location = LanguageServerSymbolLocation("test_repo/services.py", 1, 0)
         monkeypatch.setattr(retriever, "find_unique", lambda *args, **kwargs: symbol)
 
         result = retriever.find_implementing_symbols("Service", "test_repo/services.py")
+        status_result = retriever.find_implementing_symbols_with_status("Service", "test_repo/services.py")
 
         assert result == []
+        assert status_result.symbols == []
+        assert status_result.status == "unsupported"
+        assert status_result.reason == "Implementations unsupported."
         language_server.request_implementing_symbols.assert_not_called()
+        language_server.request_implementing_symbols_with_status.assert_not_called()
 
     def test_hover_method_not_found_leaves_symbol_info_empty(
         self, retriever_and_language_server: tuple[LanguageServerSymbolRetriever, MagicMock]
@@ -646,3 +652,116 @@ class TestHoverBudget:
         # Global budget is 10s, all 3 should succeed
         assert call_count == 3
         assert all(info is not None for info in result.values())
+
+
+class TestImplementationCompletenessRendering:
+    @staticmethod
+    def _make_real_symbol(name: str = "SubA", rel_path: str = "SubA.m") -> LanguageServerSymbol:
+        rng: ls_types.Range = {
+            "start": {"line": 0, "character": 9},
+            "end": {"line": 0, "character": 9 + len(name)},
+        }
+        return LanguageServerSymbol(
+            {
+                "name": name,
+                "kind": SymbolKind.Class,
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+                "selectionRange": rng,
+                "location": {
+                    "uri": f"file:///repo/{rel_path}",
+                    "range": rng,
+                    "absolutePath": f"/repo/{rel_path}",
+                    "relativePath": rel_path,
+                },
+            }
+        )
+
+    def test_lsp_symbol_collection_renderer_renders_warning_on_empty_and_non_empty_collections(self) -> None:
+        from serena.repl.api.lsp_api import LspSymbolCollection, LspSymbolCollectionRenderer, SymbolOutputParams
+
+        agent = MagicMock()
+        agent.serena_config.default_max_tool_answer_chars = 10_000
+        output_params = SymbolOutputParams(kind=True, relative_path=True)
+        renderer = LspSymbolCollectionRenderer(agent, -1, output_params)
+
+        # Complete (no warning) stays pure JSON
+        clean_empty = LspSymbolCollection([], renderer)
+        assert clean_empty.represent() == "[]"
+
+        # Empty collection with unsupported warning renders warning + []
+        warn_msg = "WARNING: Implementation results are unsupported: stock MATLAB LS does not advertise implementation support."
+        empty_warn = LspSymbolCollection([], renderer, completeness_warning=warn_msg)
+        rendered_empty = empty_warn.represent()
+        assert rendered_empty.startswith(f"{warn_msg}\n")
+        assert rendered_empty.endswith("[]")
+
+        # Non-empty collection with partial warning renders warning + JSON
+        sym = self._make_real_symbol()
+        partial_msg = "WARNING: Implementation results are partial (cycles=1): 1 inheritance cycle detected."
+        non_empty_warn = LspSymbolCollection([sym], renderer, completeness_warning=partial_msg)
+        rendered_non_empty = non_empty_warn.represent()
+        assert rendered_non_empty.startswith(f"{partial_msg}\n")
+        assert '"SubA"' in rendered_non_empty
+
+        # Shortened fallback under tight max_answer_chars still preserves warning
+        tight_renderer = LspSymbolCollectionRenderer(agent, len(partial_msg) + 5, output_params)
+        tight_warn = LspSymbolCollection([sym], tight_renderer, completeness_warning=partial_msg)
+        assert partial_msg in tight_warn.represent()
+
+    def test_lsp_api_and_mcp_find_implementations_surface_tri_state_warnings(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from serena.repl.api.lsp_api import LspApi
+        from serena.symbol import ImplementingLanguageServerSymbolsResult
+        from serena.tools.symbol_tools import FindImplementationsTool
+        from solidlsp.ls import HierarchyCycleInfo, UnresolvedSuperclassInfo
+
+        agent = MagicMock()
+        agent.serena_config.default_max_tool_answer_chars = 10_000
+        agent.get_language_backend.return_value.is_lsp.return_value = True
+        project = MagicMock()
+        agent.get_active_project_or_raise.return_value = project
+
+        api = LspApi(agent)
+        retriever = MagicMock()
+        monkeypatch.setattr(api, "_create_symbol_retriever", lambda: retriever)
+
+        tool = object.__new__(FindImplementationsTool)
+        tool.agent = agent
+        monkeypatch.setattr(tool, "_api", lambda: api)
+
+        # 1. Unsupported result (e.g., stock MATLAB LS) -> identical warning across REPL and MCP
+        retriever.find_implementing_symbols_with_status.return_value = ImplementingLanguageServerSymbolsResult(
+            symbols=[],
+            status="unsupported",
+            reason="Connected MATLAB language server does not advertise implementation support.",
+        )
+        repl_unsupported = api.find_implementations("Base", "Base.m")
+        mcp_unsupported = tool.apply("Base", "Base.m")
+        assert repl_unsupported.completeness_warning is not None
+        assert "WARNING: Implementation results are unsupported" in repl_unsupported.completeness_warning
+        assert repl_unsupported.represent() == mcp_unsupported
+        assert mcp_unsupported.startswith("WARNING: Implementation results are unsupported")
+
+        # 2. Partial result with cycles + unresolved superclasses + dropped symbols
+        sym = self._make_real_symbol()
+        retriever.find_implementing_symbols_with_status.return_value = ImplementingLanguageServerSymbolsResult(
+            symbols=[sym],
+            status="partial",
+            reason="1 inheritance cycle detected",
+            unresolved_superclasses=[
+                UnresolvedSuperclassInfo(
+                    subclass_uri="file:///repo/Sub.m",
+                    subclass_name="Sub",
+                    superclass_name="MissingBase",
+                    reason="not found",
+                )
+            ],
+            cycles=[HierarchyCycleInfo(classes=("A", "B", "A"))],
+            dropped_symbol_locations=["Broken.m:1"],
+        )
+        repl_partial = api.find_implementations("Base", "Base.m")
+        mcp_partial = tool.apply("Base", "Base.m")
+        assert repl_partial.completeness_warning is not None
+        assert "unresolved_superclasses=1" in repl_partial.completeness_warning
+        assert "cycles=1" in repl_partial.completeness_warning
+        assert "dropped_symbols=1" in repl_partial.completeness_warning
+        assert repl_partial.represent() == mcp_partial

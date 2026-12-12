@@ -78,7 +78,13 @@ from solidlsp.language_servers.typescript_language_server import (
     prefer_non_node_modules_definition,
 )
 from solidlsp.language_servers.vscode_html_language_server import VsCodeHtmlLanguageServer
-from solidlsp.ls import LanguageServerDependencyProvider, LSPFileBuffer, ReferenceLocationsResult, SolidLanguageServer
+from solidlsp.ls import (
+    ImplementationLocationsResult,
+    LanguageServerDependencyProvider,
+    LSPFileBuffer,
+    ReferenceLocationsResult,
+    SolidLanguageServer,
+)
 from solidlsp.ls_config import FilenameMatcher, LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, SymbolInformation
@@ -870,6 +876,20 @@ class AngularLanguageServer(SolidLanguageServer):
             relative_file_path,
         )
         return []
+
+    @override
+    def request_implementation_with_status(self, relative_file_path: str, line: int, column: int) -> ImplementationLocationsResult:
+        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
+            with self._ts_server.open_file(relative_file_path):
+                return self._ts_server.request_implementation_with_status(relative_file_path, line, column)
+        return ImplementationLocationsResult(
+            locations=[],
+            status="unsupported",
+            reason=(
+                "Angular companion TypeScript server is unavailable or target path is not TypeScript; "
+                "ngserver does not support textDocument/implementation."
+            ),
+        )
 
     @override
     def get_published_diagnostics_generation(self, relative_file_path: str) -> int:

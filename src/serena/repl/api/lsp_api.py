@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from serena.code_editor import LanguageServerCodeEditor
 from serena.lsp.lsp_diagnostics import GroupedDiagnostics
 from serena.symbol import (
+    ImplementingLanguageServerSymbolsResult,
     LanguageServerSymbol,
     LanguageServerSymbolDictGrouper,
     LanguageServerSymbolRetriever,
@@ -47,21 +48,25 @@ class LspSymbolCollection(RepresentableViaRenderer):
     """
 
     symbols: list[LanguageServerSymbol]
+    completeness_warning: str | None
 
     def __init__(
         self,
         symbols: list[LanguageServerSymbol],
         renderer: "LspSymbolCollectionRenderer",
         info_by_symbol: dict[LanguageServerSymbol, str] | None = None,
+        completeness_warning: str | None = None,
     ):
         """
         :param symbols: the list of symbols
         :param renderer: the renderer to use for representing the collection
         :param info_by_symbol: additional (hover-like) info per symbol, if requested
+        :param completeness_warning: optional warning surfaced when symbol results are partial or unsupported
         """
         super().__init__(renderer)
         self.symbols = symbols
         self.info_by_symbol_ = info_by_symbol or {}
+        self.completeness_warning = completeness_warning
 
     def __len__(self) -> int:
         return len(self.symbols)
@@ -163,11 +168,17 @@ class LspSymbolCollectionRenderer(Renderer[LspSymbolCollection]):
         return self._grouper.group(symbol_dicts) if self._grouper is not None else symbol_dicts
 
     def render(self, obj: LspSymbolCollection) -> str:
-        def create_short_result_relative_path_to_name_paths() -> str:
-            return f"Shortened result:\n{TextOutputUtils.to_json(obj.relative_path_to_name_paths_())}"
+        warning = obj.completeness_warning
+        warning_prefix = f"{warning}\n" if warning else ""
 
-        result = self._to_json(self._group(self.symbol_dicts_(obj.symbols, obj.info_by_symbol_)))
-        return self._limit_length(result, shortened_result_factories=[create_short_result_relative_path_to_name_paths])
+        def create_short_result_relative_path_to_name_paths() -> str:
+            return f"{warning_prefix}Shortened result:\n{TextOutputUtils.to_json(obj.relative_path_to_name_paths_())}"
+
+        result = f"{warning_prefix}{self._to_json(self._group(self.symbol_dicts_(obj.symbols, obj.info_by_symbol_)))}"
+        rendered = self._limit_length(result, shortened_result_factories=[create_short_result_relative_path_to_name_paths])
+        if warning and warning not in rendered:
+            return f"{warning}\n{rendered}"
+        return rendered
 
 
 class LspSymbolRenderer(Renderer[LspSymbol]):
@@ -612,6 +623,29 @@ class LspApi(FacadeApi):
             completeness_warning=completeness_warning,
         )
 
+    @staticmethod
+    def _format_implementation_completeness_warning(impl_result: ImplementingLanguageServerSymbolsResult) -> str | None:
+        if impl_result.status == "complete":
+            return None
+
+        details: list[str] = []
+        if impl_result.failed_files:
+            details.append(f"failed_files={len(impl_result.failed_files)}")
+        if impl_result.skipped_files:
+            details.append(f"skipped_files={len(impl_result.skipped_files)}")
+        if impl_result.unresolved_superclasses:
+            details.append(f"unresolved_superclasses={len(impl_result.unresolved_superclasses)}")
+        if impl_result.cycles:
+            details.append(f"cycles={len(impl_result.cycles)}")
+        if impl_result.dropped_locations:
+            details.append(f"dropped_locations={len(impl_result.dropped_locations)}")
+        if impl_result.dropped_symbol_locations:
+            details.append(f"dropped_symbols={len(impl_result.dropped_symbol_locations)}")
+
+        detail_str = f" ({', '.join(details)})" if details else ""
+        reason_str = f": {impl_result.reason}" if impl_result.reason else ""
+        return f"WARNING: Implementation results are {impl_result.status}{detail_str}{reason_str}"
+
     @facade_method(uses_project_server=True, corresponding_tool=FindImplementationsTool)
     def find_implementations(
         self,
@@ -638,16 +672,23 @@ class LspApi(FacadeApi):
         self._get_project().ls_sync_file_system_changes()
 
         symbol_retriever = self._create_symbol_retriever()
-        symbols = symbol_retriever.find_implementing_symbols(
+        impl_result = symbol_retriever.find_implementing_symbols_with_status(
             name_path,
             relative_file_path=relative_path,
             include_body=False,
             include_kinds=self._parse_kinds(include_kinds),
             exclude_kinds=self._parse_kinds(exclude_kinds),
         )
+        symbols = impl_result.symbols
         output_params = SymbolOutputParams(kind=True, relative_path=True, body_location=True, include_info=include_info)
         renderer = LspSymbolCollectionRenderer(self._agent, max_answer_chars, output_params)
-        return LspSymbolCollection(symbols, renderer, self._request_info(symbol_retriever, symbols, output_params))
+        completeness_warning = self._format_implementation_completeness_warning(impl_result)
+        return LspSymbolCollection(
+            symbols,
+            renderer,
+            self._request_info(symbol_retriever, symbols, output_params),
+            completeness_warning=completeness_warning,
+        )
 
     @facade_method(uses_project_server=True, corresponding_tool=FindDeclarationTool)
     def find_declaration(

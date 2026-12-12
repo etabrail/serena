@@ -412,3 +412,326 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
                 )
         finally:
             project.get_language_server_manager_or_raise().stop_all()
+
+
+@pytest.mark.skipif(
+    not language_server_tests_enabled(LanguageServerId.MATLAB), reason="MATLAB tests are disabled (MATLAB installation not found)"
+)
+class TestMatlabLanguageServerImplementations:
+    """Live end-to-end Wave 4 tests for MATLAB find_implementations across SolidLSP, REPL, and MCP."""
+
+    def test_matlab_implementations_end_to_end_hierarchy_and_tri_state(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        import json
+
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.repl.api.lsp_api import LspApi
+        from serena.tools.symbol_tools import FindImplementationsTool
+
+        # External library folder outside the repo, placed on MATLABPATH to verify MVM external metadata
+        ext_lib = tmp_path / "external_lib"
+        ext_lib.mkdir()
+        (ext_lib / "CustomTestBase.m").write_text(
+            "classdef (Abstract) CustomTestBase < matlab.unittest.TestCase\n"
+            "    methods (Abstract)\n"
+            "        runCheck(testCase)\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        existing_matlabpath = os.environ.get("MATLABPATH", "")
+        new_matlabpath = f"{ext_lib}{os.pathsep}{existing_matlabpath}" if existing_matlabpath else str(ext_lib)
+        monkeypatch.setenv("MATLABPATH", new_matlabpath)
+
+        repo_root = tmp_path / "matlab_impl_repo"
+        repo_root.mkdir()
+
+        # 1. Core OOP hierarchy: Abstract Base -> Mid (re-declares Abstract) -> FriendSub -> GrandFriend,
+        #    Diamond (Left & Right), OutsiderSub (not in Access={?FriendSub}), SealedCls, EmptyAllowedCls,
+        #    AllowedSubclasses={?AllowedSub} -> AllowedSub -> AllowedGrandSub vs ForbiddenSub,
+        #    @ProtoBase/ProtoBase.m + @ProtoBase/compute.m + ProtoSub,
+        #    private/HiddenClass.m, standaloneFn.m, and CustomTestSub < CustomTestBase
+        (repo_root / "Base.m").write_text(
+            "classdef (Abstract) Base\n"
+            "    properties (Abstract)\n"
+            "        Label\n"
+            "    end\n"
+            "    properties\n"
+            "        ConcreteVal = 1\n"
+            "    end\n"
+            "    methods\n"
+            "        function obj = Base()\n"
+            "        end\n"
+            "    end\n"
+            "    methods (Abstract)\n"
+            "        y = run(obj, x)\n"
+            "    end\n"
+            "    methods (Access = {?FriendSub})\n"
+            "        function secretHook(obj)\n"
+            "        end\n"
+            "    end\n"
+            "    methods (Sealed)\n"
+            "        function finalOp(obj)\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "Mid.m").write_text(
+            "classdef (Abstract) Mid < Base\n"
+            "    properties (Abstract)\n"
+            "        Label\n"
+            "    end\n"
+            "    methods (Abstract)\n"
+            "        y = run(obj, x)\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "FriendSub.m").write_text(
+            "classdef FriendSub < Mid\n"
+            "    properties\n"
+            "        Label = 'friend'\n"
+            "    end\n"
+            "    methods\n"
+            "        function y = run(~, x)\n"
+            "            y = x + 1;\n"
+            "        end\n"
+            "        function secretHook(~)\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "GrandFriend.m").write_text(
+            "classdef GrandFriend < FriendSub\n    methods\n        function secretHook(~)\n        end\n    end\nend\n",
+            encoding="utf-8",
+        )
+        (repo_root / "LeftBranch.m").write_text(
+            "classdef LeftBranch < Base\n"
+            "    properties\n"
+            "        Label = 'left'\n"
+            "    end\n"
+            "    methods\n"
+            "        function y = run(~, x)\n"
+            "            y = x + 2;\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "RightBranch.m").write_text(
+            "classdef RightBranch < Base\n"
+            "    properties\n"
+            "        Label = 'right'\n"
+            "    end\n"
+            "    methods\n"
+            "        function y = run(~, x)\n"
+            "            y = x + 3;\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "DiamondLeaf.m").write_text(
+            "classdef DiamondLeaf < LeftBranch & RightBranch\nend\n",
+            encoding="utf-8",
+        )
+        (repo_root / "OutsiderSub.m").write_text(
+            "classdef OutsiderSub < Base\n"
+            "    properties\n"
+            "        Label = 'outsider'\n"
+            "    end\n"
+            "    methods\n"
+            "        function y = run(~, x)\n"
+            "            y = x + 4;\n"
+            "        end\n"
+            "        function secretHook(~)\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "SealedCls.m").write_text("classdef (Sealed) SealedCls\nend\n", encoding="utf-8")
+        (repo_root / "EmptyAllowedCls.m").write_text("classdef (AllowedSubclasses = {}) EmptyAllowedCls\nend\n", encoding="utf-8")
+        (repo_root / "RestrictedBase.m").write_text(
+            "classdef (AllowedSubclasses = {?AllowedSub}) RestrictedBase\nend\n",
+            encoding="utf-8",
+        )
+        (repo_root / "AllowedSub.m").write_text("classdef AllowedSub < RestrictedBase\nend\n", encoding="utf-8")
+        (repo_root / "AllowedGrandSub.m").write_text("classdef AllowedGrandSub < AllowedSub\nend\n", encoding="utf-8")
+        (repo_root / "ForbiddenSub.m").write_text("classdef ForbiddenSub < RestrictedBase\nend\n", encoding="utf-8")
+
+        proto_dir = repo_root / "@ProtoBase"
+        proto_dir.mkdir()
+        (proto_dir / "ProtoBase.m").write_text(
+            "classdef ProtoBase\n    methods\n        y = compute(obj, x)\n    end\nend\n",
+            encoding="utf-8",
+        )
+        (proto_dir / "compute.m").write_text("function y = compute(~, x)\n    y = x;\nend\n", encoding="utf-8")
+        (repo_root / "ProtoSub.m").write_text(
+            "classdef ProtoSub < ProtoBase\n"
+            "    methods\n"
+            "        function y = compute(~, x)\n"
+            "            y = 2 * x;\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+
+        priv_dir = repo_root / "private"
+        priv_dir.mkdir()
+        (priv_dir / "HiddenClass.m").write_text("classdef HiddenClass\nend\n", encoding="utf-8")
+        (repo_root / "standaloneFn.m").write_text("function y = standaloneFn(x)\n    y = x;\nend\n", encoding="utf-8")
+        (repo_root / "tCustomCheck.m").write_text(
+            "classdef tCustomCheck < CustomTestBase\n    methods\n        function runCheck(~)\n        end\n    end\nend\n",
+            encoding="utf-8",
+        )
+
+        serena_config = create_default_serena_config()
+        project = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(
+                project_name="matlab_wave4_impl_test",
+                language_servers=[LanguageServerId.MATLAB],
+            ),
+            serena_config=serena_config,
+        )
+        serena_config.projects = [RegisteredProject.from_project_instance(project)]
+        agent = SerenaAgent(project="matlab_wave4_impl_test", serena_config=serena_config)
+        try:
+            agent.execute_task(lambda: None)
+            ls = project.get_language_server_manager_or_raise().get_language_server("Base.m")
+            assert isinstance(ls, MatlabLanguageServer)
+            if not ls.supports_implementation_request_for_server():
+                pytest.skip("Connected MATLAB language server does not advertise Wave 4 experimental.matlabImplementations v1")
+
+            api = LspApi(agent)
+            tool = agent.get_tool(FindImplementationsTool)
+
+            # A. Classdef transitive subclasses including diamond (NO false cycle!)
+            base_coll = api.find_implementations("Base", "Base.m")
+            assert base_coll.completeness_warning is None
+            assert {s.name for s in base_coll.symbols} == {
+                "Mid",
+                "FriendSub",
+                "GrandFriend",
+                "LeftBranch",
+                "RightBranch",
+                "DiamondLeaf",
+                "OutsiderSub",
+            }
+            mcp_base = json.loads(tool.apply("Base", "Base.m"))
+            assert {item["name_path"] for item in mcp_base} == {s.name for s in base_coll.symbols}
+
+            # B. Abstract method `run`: concrete overrides only (Mid's Abstract re-declaration excluded)
+            run_coll = api.find_implementations("Base/run", "Base.m")
+            assert run_coll.completeness_warning is None
+            assert {Path(s.relative_path or "").name for s in run_coll.symbols} == {
+                "FriendSub.m",
+                "LeftBranch.m",
+                "RightBranch.m",
+                "OutsiderSub.m",
+            }
+
+            # C. Abstract property `Label`: concrete property declarations only (Mid excluded)
+            label_coll = api.find_implementations("Base/Label", "Base.m")
+            assert label_coll.completeness_warning is None
+            assert {Path(s.relative_path or "").name for s in label_coll.symbols} == {
+                "FriendSub.m",
+                "LeftBranch.m",
+                "RightBranch.m",
+                "OutsiderSub.m",
+            }
+
+            # D. Access = {?FriendSub} override legality: FriendSub & GrandFriend included, OutsiderSub excluded
+            secret_coll = api.find_implementations("Base/secretHook", "Base.m")
+            assert secret_coll.completeness_warning is None
+            assert {Path(s.relative_path or "").name for s in secret_coll.symbols} == {
+                "FriendSub.m",
+                "GrandFriend.m",
+            }
+
+            # E. Sealed method, Sealed class, AllowedSubclasses={}, Constructor -> complete []
+            for sym_name, file_name in [
+                ("Base/finalOp", "Base.m"),
+                ("Base/Base", "Base.m"),
+                ("SealedCls", "SealedCls.m"),
+                ("EmptyAllowedCls", "EmptyAllowedCls.m"),
+            ]:
+                empty_coll = api.find_implementations(sym_name, file_name)
+                assert empty_coll.completeness_warning is None, (sym_name, empty_coll.completeness_warning)
+                assert empty_coll.symbols == [], sym_name
+                assert json.loads(tool.apply(sym_name, file_name)) == []
+
+            # F. AllowedSubclasses = {?AllowedSub}: AllowedSub & AllowedGrandSub included, ForbiddenSub excluded
+            restricted_coll = api.find_implementations("RestrictedBase", "RestrictedBase.m")
+            assert restricted_coll.completeness_warning is None
+            assert {s.name for s in restricted_coll.symbols} == {"AllowedSub", "AllowedGrandSub"}
+
+            # G. @Class prototype -> external @ProtoBase/compute.m + ProtoSub override
+            proto_coll = api.find_implementations("ProtoBase/compute", "@ProtoBase/ProtoBase.m")
+            assert proto_coll.completeness_warning is None
+            assert {Path(s.relative_path or "").as_posix() for s in proto_coll.symbols} == {
+                "@ProtoBase/compute.m",
+                "ProtoSub.m",
+            }
+
+            # H. External intermediary metadata (cursor on `CustomTestBase` in `classdef tCustomCheck < CustomTestBase`)
+            ext_impl = ls.request_implementation_with_status("tCustomCheck.m", 0, 26)
+            assert ext_impl.status == "complete", ext_impl
+            assert {Path(loc["relativePath"] or "").name for loc in ext_impl.locations} == {"tCustomCheck.m"}
+
+            # I. Unsupported targets -> explicit warning on BOTH REPL & MCP
+            for sym_name, file_name in [
+                ("Base/ConcreteVal", "Base.m"),
+                ("standaloneFn", "standaloneFn.m"),
+                ("HiddenClass", "private/HiddenClass.m"),
+            ]:
+                unsup_coll = api.find_implementations(sym_name, file_name)
+                unsup_mcp = tool.apply(sym_name, file_name)
+                assert unsup_coll.completeness_warning is not None, sym_name
+                assert "WARNING: Implementation results are unsupported" in unsup_coll.completeness_warning
+                assert unsup_mcp == unsup_coll.represent()
+
+            # J. Reachable cycle -> status == 'partial' with cycles warning on both REPL & MCP
+            (repo_root / "CycleA.m").write_text("classdef CycleA < CycleB\nend\n", encoding="utf-8")
+            (repo_root / "CycleB.m").write_text("classdef CycleB < CycleA\nend\n", encoding="utf-8")
+            project.ls_sync_file_system_changes()
+            cycle_coll = api.find_implementations("CycleA", "CycleA.m")
+            cycle_mcp = tool.apply("CycleA", "CycleA.m")
+            assert cycle_coll.completeness_warning is not None
+            assert "WARNING: Implementation results are partial" in cycle_coll.completeness_warning
+            assert "cycles=" in cycle_coll.completeness_warning
+            assert cycle_mcp == cycle_coll.represent()
+        finally:
+            agent.on_shutdown()
+
+        # K. index_workspace=False fails closed with explicit unsupported warning on both REPL & MCP
+        disabled_config = create_default_serena_config()
+        disabled_config.ls_specific_settings = {LanguageServerId.MATLAB: {"index_workspace": False}}
+        disabled_project = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(
+                project_name="matlab_wave4_disabled_test",
+                language_servers=[LanguageServerId.MATLAB],
+            ),
+            serena_config=disabled_config,
+        )
+        disabled_config.projects = [RegisteredProject.from_project_instance(disabled_project)]
+        disabled_agent = SerenaAgent(project="matlab_wave4_disabled_test", serena_config=disabled_config)
+        try:
+            disabled_agent.execute_task(lambda: None)
+            disabled_api = LspApi(disabled_agent)
+            disabled_tool = disabled_agent.get_tool(FindImplementationsTool)
+
+            dis_coll = disabled_api.find_implementations("Base", "Base.m")
+            dis_mcp = disabled_tool.apply("Base", "Base.m")
+            assert dis_coll.symbols == []
+            assert dis_coll.completeness_warning is not None
+            assert "WARNING: Implementation results are unsupported" in dis_coll.completeness_warning
+            assert "index_workspace" in dis_coll.completeness_warning
+            assert dis_mcp == dis_coll.represent()
+        finally:
+            disabled_agent.on_shutdown()

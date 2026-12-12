@@ -8,7 +8,13 @@ from unittest.mock import Mock
 import pytest
 
 from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
-from solidlsp.ls import DroppedReferenceLocation, UnresolvedReferenceCandidate
+from solidlsp.ls import (
+    DroppedReferenceLocation,
+    HierarchyCycleInfo,
+    ImplementationLocationsResult,
+    UnresolvedReferenceCandidate,
+    UnresolvedSuperclassInfo,
+)
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes
@@ -336,9 +342,11 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
     language_server = object.__new__(MatlabLanguageServer)
 
     initialize_params = language_server._create_base_initialize_params()
+    text_doc_caps = initialize_params["capabilities"]["textDocument"]
     workspace_caps = initialize_params["capabilities"]["workspace"]
     general_caps = initialize_params["capabilities"]["general"]
 
+    assert text_doc_caps["implementation"] == {"dynamicRegistration": True}
     assert workspace_caps["configuration"] is True
     assert workspace_caps["didChangeWatchedFiles"] == {"dynamicRegistration": True}
     assert general_caps == {
@@ -347,6 +355,8 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
             "retryOnContentModified": [
                 "textDocument/references",
                 "matlab/referencesWithStatus",
+                "textDocument/implementation",
+                "matlab/implementationsWithStatus",
             ],
         }
     }
@@ -703,3 +713,400 @@ def test_matlab_references_with_status_disabled_index_workspace_returns_unsuppor
     assert "index_workspace" in (res.reason or "")
     server.send_request.assert_not_called()
     server.send.references.assert_not_called()
+
+
+def _setup_impl_with_status_server(
+    tmp_path: pathlib.Path,
+    *,
+    impl_supported: bool = True,
+    index_workspace: bool = True,
+    ignored_paths: list[str] | None = None,
+) -> tuple[MatlabLanguageServer, Mock, pathlib.Path]:
+    server_caps: dict = {"textDocumentSync": 2}
+    if impl_supported:
+        server_caps["implementationProvider"] = True
+        server_caps["experimental"] = {
+            "matlabCrossFileReferences": {"version": 1, "supportsReferenceStatus": True},
+            "matlabImplementations": {"version": 1, "supportsImplementationStatus": True},
+        }
+
+    language_server, server, _handlers = _start_mock_matlab_server(
+        tmp_path,
+        server_caps,
+        custom_settings={"index_workspace": index_workspace},
+        ignored_paths=ignored_paths,
+    )
+    root = tmp_path / "repo"
+
+    @contextmanager
+    def open_file(_relative_path: str):
+        yield Mock()
+
+    ls_any = cast(Any, language_server)
+    ls_any.open_file = open_file
+    ls_any.is_ignored_path = Mock(side_effect=lambda rel_path, **_kwargs: str(rel_path).replace("\\", "/").startswith("ignored/"))
+    return language_server, server, root
+
+
+@pytest.mark.parametrize(
+    ("server_caps", "index_workspace", "expected_supported"),
+    [
+        (
+            {
+                "textDocumentSync": 2,
+                "implementationProvider": True,
+                "experimental": {
+                    "matlabImplementations": {"version": 1, "supportsImplementationStatus": True},
+                },
+            },
+            True,
+            True,
+        ),
+        (
+            {
+                "textDocumentSync": 2,
+                "implementationProvider": True,
+                "experimental": {
+                    "matlabImplementations": {"version": 1, "supportsImplementationStatus": True},
+                },
+            },
+            False,
+            False,
+        ),
+        (
+            {
+                "textDocumentSync": 2,
+                "experimental": {
+                    "matlabImplementations": {"version": 1, "supportsImplementationStatus": True},
+                },
+            },
+            True,
+            False,
+        ),
+        (
+            {
+                "textDocumentSync": 2,
+                "implementationProvider": True,
+                "experimental": {
+                    "matlabImplementations": {"version": 2, "supportsImplementationStatus": True},
+                },
+            },
+            True,
+            False,
+        ),
+        (
+            {
+                "textDocumentSync": 2,
+                "implementationProvider": {},
+                "experimental": {
+                    "matlabImplementations": {"version": 1, "supportsImplementationStatus": True},
+                },
+            },
+            True,
+            True,
+        ),
+        (
+            {
+                "textDocumentSync": 2,
+                "implementationProvider": "false",
+                "experimental": {
+                    "matlabImplementations": {"version": 1, "supportsImplementationStatus": True},
+                },
+            },
+            True,
+            False,
+        ),
+        ({"textDocumentSync": 2}, True, False),
+    ],
+)
+def test_matlab_negotiates_implementation_capability_instance_level(
+    tmp_path: pathlib.Path, server_caps: dict, index_workspace: bool, expected_supported: bool
+) -> None:
+    # Class-level capability stays False for static callers (stock extension lacks implementation support)
+    assert MatlabLanguageServer.supports_implementation_request() is False
+
+    language_server, _server, _handlers = _start_mock_matlab_server(
+        tmp_path,
+        server_caps,
+        custom_settings={"index_workspace": index_workspace},
+    )
+    assert language_server.supports_implementation_request_for_server() is expected_supported
+
+
+def test_matlab_implementations_with_status_complete_partial_unsupported_and_dropped(tmp_path: pathlib.Path) -> None:
+    language_server, server, root = _setup_impl_with_status_server(tmp_path)
+    base_file = root / "Base.m"
+    sub_file = root / "Sub.m"
+    ignored_file = root / "ignored" / "IgnoredSub.m"
+    ignored_file.parent.mkdir(parents=True)
+    base_file.write_text("classdef Base\nend\n", encoding="utf-8")
+    sub_file.write_text("classdef Sub < Base\nend\n", encoding="utf-8")
+    ignored_file.write_text("classdef IgnoredSub < Base\nend\n", encoding="utf-8")
+
+    # 1. Complete response
+    server.send_request.return_value = {
+        "locations": [{"uri": sub_file.as_uri(), "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 12}}}],
+        "status": "complete",
+    }
+    res = language_server.request_implementation_with_status("Base.m", 0, 9)
+    assert res.status == "complete"
+    assert len(res.locations) == 1
+    assert res.locations[0]["relativePath"] == "Sub.m"
+    assert res.dropped_locations == []
+    server.send_request.assert_called_once_with(
+        "matlab/implementationsWithStatus",
+        {"textDocument": {"uri": base_file.as_uri()}, "position": {"line": 0, "character": 9}},
+    )
+
+    # 2. Partial response with unresolvedSuperclasses, cycles, failedFiles, skippedFiles
+    server.send_request.return_value = {
+        "locations": [],
+        "status": "partial",
+        "reason": "1 inheritance cycle detected",
+        "failedFiles": ["file:///repo/broken.m"],
+        "skippedFiles": ["file:///repo/huge.m"],
+        "unresolvedSuperclasses": [
+            {
+                "subclassUri": sub_file.as_uri(),
+                "subclassName": "Sub",
+                "superclassName": "MissingBase",
+                "reason": "not found",
+            }
+        ],
+        "cycles": [{"classes": ["A", "B", "A"], "uris": [base_file.as_uri(), sub_file.as_uri()]}],
+    }
+    partial_res = language_server.request_implementation_with_status("Base.m", 0, 9)
+    assert partial_res.status == "partial"
+    assert partial_res.failed_files == ["file:///repo/broken.m"]
+    assert partial_res.skipped_files == ["file:///repo/huge.m"]
+    assert partial_res.unresolved_superclasses == [
+        UnresolvedSuperclassInfo(
+            subclass_uri=sub_file.as_uri(),
+            subclass_name="Sub",
+            superclass_name="MissingBase",
+            reason="not found",
+        )
+    ]
+    assert partial_res.cycles == [HierarchyCycleInfo(classes=("A", "B", "A"), uris=(base_file.as_uri(), sub_file.as_uri()))]
+
+    # 3. Dropped location during normalization downgrades complete -> partial
+    server.send_request.return_value = {
+        "locations": [
+            {"uri": sub_file.as_uri(), "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 12}}},
+            {"uri": ignored_file.as_uri(), "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 19}}},
+        ],
+        "status": "complete",
+    }
+    dropped_res = language_server.request_implementation_with_status("Base.m", 0, 9)
+    assert dropped_res.status == "partial"
+    assert len(dropped_res.locations) == 1
+    assert len(dropped_res.dropped_locations) == 1
+    assert dropped_res.dropped_locations[0].reason == "ignored_path"
+    assert "Dropped 1 implementation location(s)" in (dropped_res.reason or "")
+
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        None,
+        [],
+        {"status": "complete"},
+        {"locations": [], "status": "bogus"},
+        {"locations": [], "status": "partial", "failedFiles": [123]},
+        {"locations": [], "status": "partial", "unresolvedSuperclasses": [{"subclassUri": "a"}]},
+        {"locations": [], "status": "partial", "cycles": [{"classes": [], "uris": []}]},
+        {"locations": [{"uri": "file:///a.m"}], "status": "complete"},
+        # Reversed range (start > end)
+        {
+            "locations": [
+                {
+                    "uri": "file:///a.m",
+                    "range": {"start": {"line": 2, "character": 0}, "end": {"line": 1, "character": 5}},
+                }
+            ],
+            "status": "complete",
+        },
+        # Contradictory complete status with diagnostics
+        {"locations": [], "status": "complete", "failedFiles": ["file:///repo/broken.m"]},
+        {"locations": [], "status": "complete", "skippedFiles": ["file:///repo/huge.m"]},
+        {"locations": [], "status": "complete", "cycles": [{"classes": ["A", "A"], "uris": []}]},
+        {
+            "locations": [],
+            "status": "complete",
+            "unresolvedSuperclasses": [{"subclassUri": "file:///a.m", "subclassName": "A", "superclassName": "B", "reason": "missing"}],
+        },
+        # Contradictory unsupported status with locations
+        {
+            "locations": [
+                {
+                    "uri": "file:///a.m",
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
+                }
+            ],
+            "status": "unsupported",
+            "reason": "unsupported target",
+        },
+        # Explicit null diagnostics must be rejected rather than silently defaulted
+        {"locations": [], "status": "partial", "failedFiles": None},
+        {"locations": [], "status": "partial", "reason": None},
+    ],
+)
+def test_matlab_implementations_with_status_malformed_payload_raises(tmp_path: pathlib.Path, bad_payload: object) -> None:
+    language_server, server, root = _setup_impl_with_status_server(tmp_path)
+    (root / "Base.m").write_text("classdef Base\nend\n", encoding="utf-8")
+    server.send_request.return_value = bad_payload
+
+    with pytest.raises(SolidLSPException, match="Invalid matlab/implementationsWithStatus response"):
+        language_server.request_implementation_with_status("Base.m", 0, 9)
+
+
+@pytest.mark.parametrize(("impl_supported", "index_workspace"), [(False, True), (True, False)])
+def test_matlab_implementations_with_status_fails_closed_when_unsupported_or_disabled(
+    tmp_path: pathlib.Path, impl_supported: bool, index_workspace: bool
+) -> None:
+    language_server, server, root = _setup_impl_with_status_server(tmp_path, impl_supported=impl_supported, index_workspace=index_workspace)
+    (root / "Base.m").write_text("classdef Base\nend\n", encoding="utf-8")
+
+    res = language_server.request_implementation_with_status("Base.m", 0, 9)
+    assert res.status == "unsupported"
+    assert res.locations == []
+    assert res.reason
+    server.send_request.assert_not_called()
+    server.send.implementation.assert_not_called()
+
+
+def test_request_implementing_symbols_downgrades_on_dropped_symbol_but_not_on_dedup(tmp_path: pathlib.Path) -> None:
+    language_server, _server, root = _setup_impl_with_status_server(tmp_path)
+    sub_a = root / "SubA.m"
+    sub_b = root / "SubB.m"
+    sub_a.write_text("classdef SubA < Base\nend\n", encoding="utf-8")
+    sub_b.write_text("classdef SubB < Base\nend\n", encoding="utf-8")
+
+    rng = {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}}
+    loc_a = {"uri": sub_a.as_uri(), "range": rng, "absolutePath": str(sub_a), "relativePath": "SubA.m"}
+    loc_b = {"uri": sub_b.as_uri(), "range": rng, "absolutePath": str(sub_b), "relativePath": "SubB.m"}
+
+    sym_a = {
+        "name": "SubA",
+        "kind": 5,
+        "range": rng,
+        "selectionRange": rng,
+        "location": loc_a,
+    }
+    sym_missing_loc = {
+        "name": "SubB",
+        "kind": 5,
+        "range": rng,
+        "selectionRange": rng,
+    }
+
+    ls_any = cast(Any, language_server)
+    # 1. Duplicate locations resolving to same symbol -> intentional dedup stays complete
+    ls_any.request_implementation_with_status = Mock(
+        return_value=ImplementationLocationsResult(locations=[loc_a, loc_a], status="complete")
+    )
+    ls_any._request_symbol_at_location = Mock(side_effect=lambda path, *_args, **_kwargs: sym_a if path == "SubA.m" else None)
+
+    dedup_res = language_server.request_implementing_symbols_with_status("Base.m", 0, 9)
+    assert dedup_res.status == "complete"
+    assert len(dedup_res.symbols) == 1
+    assert dedup_res.dropped_symbol_locations == []
+
+    # 2. Location -> None downgrades complete -> partial
+    ls_any.request_implementation_with_status = Mock(
+        return_value=ImplementationLocationsResult(locations=[loc_a, loc_b], status="complete")
+    )
+    dropped_none_res = language_server.request_implementing_symbols_with_status("Base.m", 0, 9)
+    assert dropped_none_res.status == "partial"
+    assert len(dropped_none_res.symbols) == 1
+    assert dropped_none_res.dropped_symbol_locations == ["SubB.m:1"]
+    assert "Failed to resolve implementing symbol" in (dropped_none_res.reason or "")
+
+    # 3. Location -> symbol missing 'location' downgrades complete -> partial
+    ls_any._request_symbol_at_location = Mock(side_effect=lambda path, *_args, **_kwargs: sym_a if path == "SubA.m" else sym_missing_loc)
+    dropped_noloc_res = language_server.request_implementing_symbols_with_status("Base.m", 0, 9)
+    assert dropped_noloc_res.status == "partial"
+    assert len(dropped_noloc_res.symbols) == 1
+    assert dropped_noloc_res.dropped_symbol_locations == ["SubB.m:1"]
+
+
+def test_cross_drive_additional_workspace_implementation_is_preserved(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    language_server, server, root = _setup_impl_with_status_server(tmp_path)
+    base_file = root / "Base.m"
+    base_file.write_text("classdef Base\nend\n", encoding="utf-8")
+
+    ext_root = tmp_path / "other_drive_ws"
+    ext_root.mkdir()
+    ext_sub = ext_root / "ExtSub.m"
+    ext_sub.write_text("classdef ExtSub < Base\nend\n", encoding="utf-8")
+
+    language_server._abs_workspace_folders_all = [str(root.resolve()), str(ext_root.resolve())]
+    language_server.is_ignored_dirname = Mock(return_value=False)  # type: ignore[method-assign]
+
+    from solidlsp.ls_utils import PathUtils
+
+    orig_rel = PathUtils.get_relative_path
+
+    def fake_rel(path: str, base_path: str) -> str | None:
+        if pathlib.Path(path).resolve() == ext_sub.resolve():
+            return None
+        return orig_rel(path, base_path)
+
+    monkeypatch.setattr(PathUtils, "get_relative_path", staticmethod(fake_rel))
+    server.send_request.return_value = {
+        "locations": [{"uri": ext_sub.as_uri(), "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}}}],
+        "status": "complete",
+    }
+
+    res = language_server.request_implementation_with_status("Base.m", 0, 9)
+    assert res.status == "complete"
+    assert len(res.locations) == 1
+    assert res.dropped_locations == []
+    assert pathlib.Path(res.locations[0]["absolutePath"]).resolve() == ext_sub.resolve()
+
+    # Cross-drive path matching configured ignored_paths (e.g., generated/**) MUST be dropped as ignored_path
+    import pathspec
+
+    gen_dir = ext_root / "generated"
+    gen_dir.mkdir()
+    gen_sub = gen_dir / "GenSub.m"
+    gen_sub.write_text("classdef GenSub < Base\nend\n", encoding="utf-8")
+
+    # Remove the instance-level mock so real SolidLanguageServer.is_ignored_path runs with configured ignore spec
+    del language_server.__dict__["is_ignored_path"]
+    language_server._ignore_spec = pathspec.PathSpec.from_lines(pathspec.patterns.GitWildMatchPattern, ["generated/**"])
+    language_server.get_ignore_spec = Mock(return_value=language_server._ignore_spec)  # type: ignore[method-assign]
+    fn_matcher = Mock()
+    fn_matcher.is_relevant_filename.return_value = True
+    language_server.get_source_fn_matcher = Mock(return_value=fn_matcher)  # type: ignore[method-assign]
+
+    def fake_rel_both(path: str, base_path: str) -> str | None:
+        resolved = pathlib.Path(path).resolve()
+        if resolved in (ext_sub.resolve(), gen_sub.resolve()):
+            return None
+        return orig_rel(path, base_path)
+
+    monkeypatch.setattr(PathUtils, "get_relative_path", staticmethod(fake_rel_both))
+    server.send_request.return_value = {
+        "locations": [
+            {"uri": ext_sub.as_uri(), "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}}},
+            {"uri": gen_sub.as_uri(), "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}}},
+        ],
+        "status": "complete",
+    }
+    res_ignored = language_server.request_implementation_with_status("Base.m", 0, 9)
+    assert res_ignored.status == "partial"
+    assert len(res_ignored.locations) == 1
+    assert len(res_ignored.dropped_locations) == 1
+    assert res_ignored.dropped_locations[0].reason == "ignored_path"
+
+
+def test_angular_request_implementation_with_status_reports_unsupported_for_non_ts() -> None:
+    from solidlsp.language_servers.angular_language_server import AngularLanguageServer
+
+    angular_ls = object.__new__(AngularLanguageServer)
+    angular_ls._ts_server = None
+    res = angular_ls.request_implementation_with_status("app/template.html", 0, 0)
+    assert res.status == "unsupported"
+    assert res.locations == []
+    assert res.reason

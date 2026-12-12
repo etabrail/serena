@@ -94,6 +94,7 @@ class ReferenceInSymbol:
 
 
 ReferenceCompletenessStatus = Literal["complete", "partial", "unsupported"]
+ImplementationCompletenessStatus = Literal["complete", "partial", "unsupported"]
 ReferenceSymbolScope = Literal["file", "class", "workspace"]
 DroppedLocationReason = Literal["outside_repository", "nonexistent_path", "ignored_path", "invalid_item"]
 
@@ -143,6 +144,53 @@ class ReferencingSymbolsResult:
     unresolved_candidates: list[UnresolvedReferenceCandidate] = dataclasses.field(default_factory=list)
     symbol_scope: ReferenceSymbolScope = "workspace"
     dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class UnresolvedSuperclassInfo:
+    """A superclass declaration that the language server could not resolve."""
+
+    subclass_uri: str
+    subclass_name: str
+    superclass_name: str
+    reason: str
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class HierarchyCycleInfo:
+    """An inheritance cycle detected during implementation lookup."""
+
+    classes: tuple[str, ...]
+    uris: tuple[str, ...] = ()
+
+
+@dataclasses.dataclass(kw_only=True)
+class ImplementationLocationsResult:
+    """Implementation locations together with tri-state completeness metadata."""
+
+    locations: list[ls_types.Location]
+    status: ImplementationCompletenessStatus = "complete"
+    reason: str | None = None
+    failed_files: list[str] = dataclasses.field(default_factory=list)
+    skipped_files: list[str] = dataclasses.field(default_factory=list)
+    unresolved_superclasses: list[UnresolvedSuperclassInfo] = dataclasses.field(default_factory=list)
+    cycles: list[HierarchyCycleInfo] = dataclasses.field(default_factory=list)
+    dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass(kw_only=True)
+class ImplementingSymbolsResult:
+    """Implementing symbols together with tri-state completeness metadata."""
+
+    symbols: list[ls_types.UnifiedSymbolInformation]
+    status: ImplementationCompletenessStatus = "complete"
+    reason: str | None = None
+    failed_files: list[str] = dataclasses.field(default_factory=list)
+    skipped_files: list[str] = dataclasses.field(default_factory=list)
+    unresolved_superclasses: list[UnresolvedSuperclassInfo] = dataclasses.field(default_factory=list)
+    cycles: list[HierarchyCycleInfo] = dataclasses.field(default_factory=list)
+    dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
+    dropped_symbol_locations: list[str] = dataclasses.field(default_factory=list)
 
 
 class LSPFileBuffer:
@@ -500,6 +548,21 @@ class SolidLanguageServer(ABC):
         Return whether this language server supports ``textDocument/implementation``.
         """
         return False
+
+    def supports_implementation_request_for_server(self) -> bool:
+        """
+        Return whether this running language server instance supports implementation requests.
+
+        Defaults to :meth:`supports_implementation_request`; language servers that negotiate
+        implementation support dynamically at runtime should override this method.
+        """
+        return self.supports_implementation_request()
+
+    def get_unsupported_implementation_reason(self) -> str:
+        """
+        Return a human-readable explanation when :meth:`supports_implementation_request_for_server` is ``False``.
+        """
+        return f"{type(self).__name__} does not support textDocument/implementation requests."
 
     @classmethod
     def ls_resources_dir(cls, solidlsp_settings: SolidLSPSettings, mkdir: bool = True) -> str:
@@ -1424,6 +1487,8 @@ class SolidLanguageServer(ABC):
         ignore_unsupported_files: bool = True,
         dir_entry: os.DirEntry | None = None,
         check_path_for_ignored_dirnames: bool = True,
+        *,
+        root_path: str | None = None,
     ) -> bool:
         """
         Determine if a path should be ignored based on file type
@@ -1441,11 +1506,13 @@ class SolidLanguageServer(ABC):
         :param check_path_for_ignored_dirnames: whether to check each directory component of the path against the always-ignored
             directory names (expensive, so disable this if it is known that the containing directories are not subject to
             the ignored directories rule)
+        :param root_path: optional workspace root path to evaluate relative_path against (defaults to repository_root_path)
 
         :return: True if the path should be ignored, False otherwise
         """
+        effective_root = root_path if root_path is not None else self.repository_root_path
         if dir_entry is None:
-            project_entry = self.ProjectEntryFromRelPath(relative_path, self.repository_root_path)
+            project_entry = self.ProjectEntryFromRelPath(relative_path, effective_root)
         else:
             project_entry = self.ProjectEntryFromDirEntry(dir_entry, relative_path)
 
@@ -1470,7 +1537,7 @@ class SolidLanguageServer(ABC):
             if not fn_matcher.is_relevant_filename(project_entry.get_abs_path()):
                 return True
 
-        return match_path(relative_path, self.get_ignore_spec(), root_path=self.repository_root_path, is_dir=project_entry.is_dir())
+        return match_path(relative_path, self.get_ignore_spec(), root_path=effective_root, is_dir=project_entry.is_dir())
 
     @contextmanager
     def start_server_context(self) -> Iterator["SolidLanguageServer"]:
@@ -1777,18 +1844,31 @@ class SolidLanguageServer(ABC):
                 return None
 
             rel_path_str = PathUtils.get_relative_path(abs_path, self.language_server.repository_root_path)
+            cross_drive_workspace_root: str | None = None
 
             if rel_path_str is None:
-                log.warning(
-                    "Found a %s in a path outside the repository, probably the LS is parsing things in installed packages or in the standardlib! "
-                    "Path: %s. This is a bug but we currently simply skip these locations.",
-                    self.request_name,
-                    abs_path,
-                )
-                self.dropped_locations.append(DroppedReferenceLocation(uri=uri, reason="outside_repository", path=abs_path))
-                return None
+                abs_resolved = pathlib.Path(abs_path).resolve()
+                workspace_folders = getattr(self.language_server, "_abs_workspace_folders_all", None)
+                if workspace_folders is not None:
+                    ws_status = self.language_server.PathWorkspaceStatus.from_abs_resolved_path(abs_resolved, self.language_server)
+                    if ws_status.is_in_workspace_folder and ws_status.workspace_root is not None:
+                        cross_drive_workspace_root = ws_status.workspace_root
+                        rel_path_str = str(abs_resolved)
+                if rel_path_str is None:
+                    log.warning(
+                        "Found a %s in a path outside the repository, probably the LS is parsing things in installed packages or in the standardlib! "
+                        "Path: %s. This is a bug but we currently simply skip these locations.",
+                        self.request_name,
+                        abs_path,
+                    )
+                    self.dropped_locations.append(DroppedReferenceLocation(uri=uri, reason="outside_repository", path=abs_path))
+                    return None
 
-            if self.enforce_workspace_containment and self.language_server._path_contains_dots(rel_path_str):
+            if (
+                cross_drive_workspace_root is None
+                and self.enforce_workspace_containment
+                and self.language_server._path_contains_dots(rel_path_str)
+            ):
                 abs_resolved = pathlib.Path(abs_path).resolve()
                 workspace_folders = getattr(self.language_server, "_abs_workspace_folders_all", None)
                 if workspace_folders is not None:
@@ -1813,10 +1893,28 @@ class SolidLanguageServer(ABC):
                 self.dropped_locations.append(DroppedReferenceLocation(uri=uri, reason="nonexistent_path", path=abs_path))
                 return None
 
-            if self.skip_ignored_paths and self.language_server.is_ignored_path(rel_path_str):
-                log.info("%s found symbol in ignored path: %s", self.request_name, rel_path_str)
-                self.dropped_locations.append(DroppedReferenceLocation(uri=uri, reason="ignored_path", path=rel_path_str))
-                return None
+            if self.skip_ignored_paths:
+                if cross_drive_workspace_root is not None:
+                    ws_rel_path = str(pathlib.Path(abs_path).resolve().relative_to(cross_drive_workspace_root))
+                    if (
+                        "is_ignored_path" not in self.language_server.__dict__
+                        and type(self.language_server).is_ignored_path is SolidLanguageServer.is_ignored_path
+                    ):
+                        is_ignored = self.language_server.is_ignored_path(ws_rel_path, root_path=cross_drive_workspace_root)
+                    elif "is_ignored_path" in self.language_server.__dict__:
+                        is_ignored = self.language_server.is_ignored_path(ws_rel_path)
+                    else:
+                        is_ignored = SolidLanguageServer.is_ignored_path(
+                            self.language_server, ws_rel_path, root_path=cross_drive_workspace_root
+                        ) or self.language_server.is_ignored_path(ws_rel_path)
+                    if is_ignored:
+                        log.info("%s found symbol in ignored path: %s", self.request_name, rel_path_str)
+                        self.dropped_locations.append(DroppedReferenceLocation(uri=uri, reason="ignored_path", path=rel_path_str))
+                        return None
+                elif self.language_server.is_ignored_path(rel_path_str):
+                    log.info("%s found symbol in ignored path: %s", self.request_name, rel_path_str)
+                    self.dropped_locations.append(DroppedReferenceLocation(uri=uri, reason="ignored_path", path=rel_path_str))
+                    return None
 
             return ls_types.Location(uri=uri, range=range_d, absolutePath=str(abs_path), relativePath=rel_path_str)
 
@@ -1944,6 +2042,46 @@ class SolidLanguageServer(ABC):
         request = self.ImplementationLocationRequest(self, relative_file_path, line, column)
         return request.execute()
 
+    def _execute_implementation_request_with_status(self, relative_file_path: str, line: int, column: int) -> ImplementationLocationsResult:
+        request = self.ImplementationLocationRequest(self, relative_file_path, line, column)
+        locations = request.execute()
+        dropped = list(request.dropped_locations)
+        status, reason = self._downgrade_for_dropped_locations("complete", None, dropped, kind_label="implementation")
+        return ImplementationLocationsResult(
+            locations=locations,
+            status=status,
+            reason=reason,
+            dropped_locations=dropped,
+        )
+
+    def request_implementation_with_status(self, relative_file_path: str, line: int, column: int) -> ImplementationLocationsResult:
+        """
+        Like :meth:`request_implementation`, but returns an :class:`ImplementationLocationsResult`
+        carrying tri-state completeness status and dropped-location accounting.
+        """
+        if "request_implementation" in self.__dict__:
+            locations = self.request_implementation(relative_file_path, line, column)
+            return ImplementationLocationsResult(
+                locations=locations,
+                status="complete",
+            )
+
+        if (
+            type(self).request_implementation is SolidLanguageServer.request_implementation
+            or type(self).request_implementation_with_status is not SolidLanguageServer.request_implementation_with_status
+        ):
+            return self._execute_implementation_request_with_status(relative_file_path, line, column)
+
+        locations = self.request_implementation(relative_file_path, line, column)
+        return ImplementationLocationsResult(
+            locations=locations,
+            status="partial",
+            reason=(
+                f"{type(self).__name__} overrides request_implementation() without implementing "
+                "request_implementation_with_status(); implementation completeness cannot be verified."
+            ),
+        )
+
     # Some LS cause problems with this, so the call is isolated from the rest to allow overriding in subclasses
     def _send_references_request(self, relative_file_path: str, line: int, column: int) -> list[lsp_types.Location] | None:
         return self.server.send.references(
@@ -2000,8 +2138,10 @@ class SolidLanguageServer(ABC):
         status: ReferenceCompletenessStatus,
         reason: str | None,
         dropped_locations: Sequence[DroppedReferenceLocation],
+        *,
+        kind_label: str = "reference",
     ) -> tuple[ReferenceCompletenessStatus, str | None]:
-        """Downgrade a ``complete`` reference result to ``partial`` when raw locations were dropped."""
+        """Downgrade a ``complete`` result to ``partial`` when raw locations were dropped."""
         if not dropped_locations:
             return status, reason
 
@@ -2009,10 +2149,37 @@ class SolidLanguageServer(ABC):
         for dropped in dropped_locations:
             counts_by_reason[dropped.reason] += 1
         breakdown = ", ".join(f"{drop_reason}={count}" for drop_reason, count in sorted(counts_by_reason.items()))
-        drop_summary = f"Dropped {len(dropped_locations)} reference location(s) during SolidLSP normalization ({breakdown})."
+        drop_summary = f"Dropped {len(dropped_locations)} {kind_label} location(s) during SolidLSP normalization ({breakdown})."
 
         if status == "complete":
             new_status: ReferenceCompletenessStatus = "partial"
+            new_reason = f"{reason}; {drop_summary}" if reason else drop_summary
+            return new_status, new_reason
+
+        if status == "partial":
+            new_reason = f"{reason}; {drop_summary}" if reason else drop_summary
+            return status, new_reason
+
+        return status, reason
+
+    @staticmethod
+    def _downgrade_for_dropped_implementation_symbols(
+        status: ImplementationCompletenessStatus,
+        reason: str | None,
+        dropped_symbol_locations: Sequence[str],
+    ) -> tuple[ImplementationCompletenessStatus, str | None]:
+        """Downgrade a ``complete`` implementation result to ``partial`` when location->symbol resolution fails."""
+        if not dropped_symbol_locations:
+            return status, reason
+
+        sample = ", ".join(dropped_symbol_locations[:3])
+        suffix = "..." if len(dropped_symbol_locations) > 3 else ""
+        drop_summary = (
+            f"Failed to resolve implementing symbol for {len(dropped_symbol_locations)} implementation location(s) ({sample}{suffix})."
+        )
+
+        if status == "complete":
+            new_status: ImplementationCompletenessStatus = "partial"
             new_reason = f"{reason}; {drop_summary}" if reason else drop_summary
             return new_status, new_reason
 
@@ -3356,6 +3523,94 @@ class SolidLanguageServer(ABC):
             include_body=include_body,
         )
 
+    def request_implementing_symbols_with_status(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+        include_body: bool = False,
+    ) -> ImplementingSymbolsResult:
+        """
+        Like :meth:`request_implementing_symbols`, but returns an :class:`ImplementingSymbolsResult`
+        preserving tri-state completeness metadata from the language server, SolidLSP location
+        normalization, and location-to-symbol resolution.
+
+        Intentional deduplication of multiple locations mapping to the same implementing symbol
+        does NOT downgrade completeness.
+        """
+        if not self.server_started:
+            log.error("request_implementing_symbols_with_status called before language server started")
+            raise SolidLSPException("Language Server not started")
+
+        impl_result = self.request_implementation_with_status(relative_file_path, line, column)
+        if not impl_result.locations:
+            return ImplementingSymbolsResult(
+                symbols=[],
+                status=impl_result.status,
+                reason=impl_result.reason,
+                failed_files=list(impl_result.failed_files),
+                skipped_files=list(impl_result.skipped_files),
+                unresolved_superclasses=list(impl_result.unresolved_superclasses),
+                cycles=list(impl_result.cycles),
+                dropped_locations=list(impl_result.dropped_locations),
+                dropped_symbol_locations=[],
+            )
+
+        target_symbol = self._request_symbol_at_location(relative_file_path, line, column, include_body=False)
+        result: list[ls_types.UnifiedSymbolInformation] = []
+        seen_keys: set[tuple[str, int, int, int]] = set()
+        dropped_symbol_locations: list[str] = []
+
+        for implementation in impl_result.locations:
+            implementation_path = implementation.get("relativePath")
+            implementation_line = implementation["range"]["start"]["line"]
+            implementation_col = implementation["range"]["start"]["character"]
+            if not implementation_path:
+                dropped_symbol_locations.append(f"{implementation.get('uri', '<unknown>')}:{implementation_line + 1}")
+                continue
+            implementing_symbol = self._request_symbol_at_location(
+                implementation_path,
+                implementation_line,
+                implementation_col,
+                include_body=include_body,
+                body_factory=None,
+            )
+            if implementing_symbol is None:
+                dropped_symbol_locations.append(f"{implementation_path}:{implementation_line + 1}")
+                continue
+            implementing_symbol = self._refine_implementing_symbol(target_symbol, implementing_symbol, include_body=include_body)
+            if "location" not in implementing_symbol:
+                dropped_symbol_locations.append(f"{implementation_path}:{implementation_line + 1}")
+                continue
+            symbol_location = implementing_symbol["location"]
+            symbol_key = (
+                cast(str, symbol_location["relativePath"]),
+                symbol_location["range"]["start"]["line"],
+                symbol_location["range"]["start"]["character"],
+                implementing_symbol["kind"],
+            )
+            if symbol_key in seen_keys:
+                continue
+            seen_keys.add(symbol_key)
+            result.append(implementing_symbol)
+
+        status, reason = self._downgrade_for_dropped_implementation_symbols(
+            impl_result.status,
+            impl_result.reason,
+            dropped_symbol_locations,
+        )
+        return ImplementingSymbolsResult(
+            symbols=result,
+            status=status,
+            reason=reason,
+            failed_files=list(impl_result.failed_files),
+            skipped_files=list(impl_result.skipped_files),
+            unresolved_superclasses=list(impl_result.unresolved_superclasses),
+            cycles=list(impl_result.cycles),
+            dropped_locations=list(impl_result.dropped_locations),
+            dropped_symbol_locations=dropped_symbol_locations,
+        )
+
     def request_implementing_symbols(
         self,
         relative_file_path: str,
@@ -3376,47 +3631,12 @@ class SolidLanguageServer(ABC):
         :param include_body: whether to include the body of the symbols in the result.
         :return: The symbol information for each implementation.
         """
-        if not self.server_started:
-            log.error("request_implementing_symbols called before language server started")
-            raise SolidLSPException("Language Server not started")
-
-        target_symbol = self._request_symbol_at_location(relative_file_path, line, column, include_body=False)
-        implementation_locations = self.request_implementation(relative_file_path, line, column)
-        if not implementation_locations:
-            return []
-
-        result: list[ls_types.UnifiedSymbolInformation] = []
-        seen_keys: set[tuple[str, int, int, int]] = set()
-        for implementation in implementation_locations:
-            implementation_path = implementation["relativePath"]
-            assert implementation_path is not None
-            implementation_line = implementation["range"]["start"]["line"]
-            implementation_col = implementation["range"]["start"]["character"]
-            implementing_symbol = self._request_symbol_at_location(
-                implementation_path,
-                implementation_line,
-                implementation_col,
-                include_body=include_body,
-                body_factory=None,
-            )
-            if implementing_symbol is None:
-                continue
-            implementing_symbol = self._refine_implementing_symbol(target_symbol, implementing_symbol, include_body=include_body)
-            if "location" not in implementing_symbol:
-                continue
-            symbol_location = implementing_symbol["location"]
-            symbol_key = (
-                cast(str, symbol_location["relativePath"]),
-                symbol_location["range"]["start"]["line"],
-                symbol_location["range"]["start"]["character"],
-                implementing_symbol["kind"],
-            )
-            if symbol_key in seen_keys:
-                continue
-            seen_keys.add(symbol_key)
-            result.append(implementing_symbol)
-
-        return result
+        return self.request_implementing_symbols_with_status(
+            relative_file_path=relative_file_path,
+            line=line,
+            column=column,
+            include_body=include_body,
+        ).symbols
 
     def _document_symbols_cache_fingerprint(self) -> Hashable | None:
         """
