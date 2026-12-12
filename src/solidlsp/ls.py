@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 
+import contextvars
 import dataclasses
 import hashlib
 import json
@@ -8,9 +9,10 @@ import os
 import pathlib
 import shutil
 import threading
+import uuid
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Callable, Hashable, Iterator, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass
@@ -193,6 +195,91 @@ class ImplementingSymbolsResult:
     dropped_symbol_locations: list[str] = dataclasses.field(default_factory=list)
 
 
+_ACTIVE_TRANSACTION_TOKEN: contextvars.ContextVar[str | None] = contextvars.ContextVar("solidlsp_active_transaction_token", default=None)
+
+
+class PathReservedError(SolidLSPException):
+    """Raised when a caller attempts to open a path currently reserved by an active workspace edit transaction."""
+
+
+class WorkspaceEditRollbackError(SolidLSPException):
+    """Raised when rollback after a failed transactional workspace edit encounters one or more errors."""
+
+    def __init__(self, original_error: Exception, rollback_errors: list[Exception]) -> None:
+        self.original_error = original_error
+        self.rollback_errors = rollback_errors
+        details = "; ".join(f"{type(e).__name__}: {e}" for e in rollback_errors)
+        super().__init__(f"Workspace edit failed ({type(original_error).__name__}: {original_error}) and rollback also failed: {details}")
+
+
+class CommittedSyncFailedError(SolidLSPException):
+    """Raised when disk mutations have already committed, but post-commit LS synchronization failed."""
+
+    def __init__(self, executed_operations: list[str], failed_uris: list[str], reason: str) -> None:
+        self.executed_operations = executed_operations
+        self.failed_uris = failed_uris
+        self.reason = reason
+        super().__init__(
+            f"Workspace edit committed to disk ({len(executed_operations)} operation(s): {', '.join(executed_operations)}), "
+            f"but post-commit language server synchronization failed: {reason} (retryable URIs: {', '.join(failed_uris)})"
+        )
+
+
+@dataclass(frozen=True)
+class MutationPlanToken:
+    """Opaque server-issued mutation plan binding for close-and-settle freshness sealing."""
+
+    plan_id: str
+    edit_digest: str
+    touched_file_hashes: dict[str, str] = dataclasses.field(default_factory=dict)
+    opened_for_planning_uris: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WorkspaceEditPlan:
+    """Typed plan carrying a WorkspaceEdit plus optional server-side freshness token."""
+
+    workspace_edit: ls_types.WorkspaceEdit
+    plan_token: MutationPlanToken | None = None
+    opened_for_planning_uris: tuple[str, ...] = ()
+    summary: str | None = None
+
+
+@dataclass(frozen=True)
+class SafeDeletePlanResult:
+    """Structured result from a server-backed safe-delete planner."""
+
+    can_delete: bool
+    status: Literal["complete", "partial", "unsupported"]
+    reason: str | None = None
+    blocking_references: list[ls_types.Location] = dataclasses.field(default_factory=list)
+    failed_files: list[str] = dataclasses.field(default_factory=list)
+    skipped_files: list[str] = dataclasses.field(default_factory=list)
+    unresolved_candidates: list[UnresolvedReferenceCandidate] = dataclasses.field(default_factory=list)
+    plan: WorkspaceEditPlan | None = None
+
+
+@dataclass(frozen=True)
+class FreshnessResult:
+    """Result of server-side close-and-settle plan freshness validation."""
+
+    fresh: bool
+    sealed_plan_id: str | None = None
+    reason: str | None = None
+    stale_uris: list[str] = dataclasses.field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class MutationSyncResult:
+    """Result of server-side post-mutation synchronization barrier."""
+
+    synced: bool
+    workspace_epoch: int | None = None
+    path_epoch: int | None = None
+    failed_uris: list[str] = dataclasses.field(default_factory=list)
+    reason: str | None = None
+
+
 class LSPFileBuffer:
     """
     This class is used to store the contents of an open LSP file in memory.
@@ -274,6 +361,7 @@ class LSPFileBuffer:
 
     def close(self) -> None:
         if self._is_open_in_ls:
+            self._is_open_in_ls = False
             self.language_server.server.notify.did_close_text_document(
                 {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
                     LSPConstants.TEXT_DOCUMENT: {
@@ -671,6 +759,11 @@ class SolidLanguageServer(ABC):
         default language identifier to be passed to the language server in `textDocument/didOpen` notifications.
         """
         self.open_file_buffers: dict[str, LSPFileBuffer] = {}
+        # Strict lock acquisition order: transaction_lock -> LanguageServerFileChangeNotifier._poll_lock -> buffer_reservation_lock
+        self._transaction_lock = threading.RLock()
+        self._buffer_reservation_lock = threading.Lock()
+        self._reserved_paths: dict[str, set[str]] = {}
+        self._reserved_prefixes: dict[str, set[str]] = {}
         self.ls_id = ls_id
         """
         identifies the language server (not to be confused with the language_id passed to the language server)
@@ -1566,8 +1659,282 @@ class SolidLanguageServer(ABC):
         """
         return self.language_id
 
+    def strips_utf8_bom_in_document_positions(self) -> bool:
+        """
+        Returns True if the underlying language server strips a leading UTF-8 BOM before
+        computing LSP character positions (even when the project encoding is plain ``utf-8``).
+        """
+        return False
+
+    @staticmethod
+    def _normalize_reservation_path(abs_path: Path | str) -> str:
+        return os.path.normcase(os.path.realpath(str(abs_path)))
+
+    @staticmethod
+    def _normalize_reservation_prefix(dir_path: Path | str) -> str:
+        norm = os.path.normcase(os.path.realpath(str(dir_path))).rstrip(os.sep)
+        return norm + os.sep
+
+    @staticmethod
+    def _reservation_path_identities(abs_path: Path | str) -> set[str]:
+        """Returns both lexical abspath and canonical realpath identities so symlink descendants never bypass reservations."""
+        raw = str(abs_path)
+        return {
+            os.path.normcase(os.path.abspath(raw)),
+            os.path.normcase(os.path.realpath(raw)),
+        }
+
+    @classmethod
+    def _reservation_prefix_identities(cls, dir_path: Path | str) -> set[str]:
+        return {p.rstrip(os.sep) + os.sep for p in cls._reservation_path_identities(dir_path)}
+
+    def _ensure_reservation_state(self) -> tuple[threading.RLock, threading.Lock, dict[str, set[str]], dict[str, set[str]]]:
+        """Lazily initializes transaction/reservation locks for test doubles created via ``object.__new__``."""
+        d = self.__dict__
+        tx_lock = d.get("_transaction_lock")
+        if tx_lock is None:
+            tx_lock = d.setdefault("_transaction_lock", threading.RLock())
+        res_lock = d.get("_buffer_reservation_lock")
+        if res_lock is None:
+            res_lock = d.setdefault("_buffer_reservation_lock", threading.Lock())
+        reserved_paths = d.get("_reserved_paths")
+        if reserved_paths is None:
+            reserved_paths = d.setdefault("_reserved_paths", {})
+        reserved_prefixes = d.get("_reserved_prefixes")
+        if reserved_prefixes is None:
+            reserved_prefixes = d.setdefault("_reserved_prefixes", {})
+        return tx_lock, res_lock, reserved_paths, reserved_prefixes
+
+    def _is_path_reserved_locked(
+        self,
+        norm: str,
+        reserved_paths: dict[str, set[str]],
+        reserved_prefixes: dict[str, set[str]],
+        effective_token: str | None,
+        *,
+        ignore_owner: bool = False,
+    ) -> bool:
+        norm_as_dir = norm.rstrip(os.sep) + os.sep
+        exact_owners = reserved_paths.get(norm)
+        if exact_owners and (ignore_owner or effective_token is None or any(t != effective_token for t in exact_owners)):
+            return True
+        for prefix, owners in reserved_prefixes.items():
+            if not owners:
+                continue
+            if not ignore_owner and effective_token is not None and all(t == effective_token for t in owners):
+                continue
+            if norm_as_dir == prefix or norm.startswith(prefix):
+                return True
+        return False
+
+    def is_path_reserved(
+        self,
+        abs_path: Path | str,
+        transaction_token: str | None = None,
+        *,
+        ignore_owner: bool = False,
+    ) -> bool:
+        """
+        Returns True if ``abs_path`` (via either its lexical abspath or canonical realpath
+        identity, or any ancestor directory prefix) is currently reserved by a workspace edit
+        transaction.
+
+        When ``ignore_owner=True`` (used by :class:`LanguageServerFileChangeNotifier`), returns
+        True if ANY transaction holds a reservation even on the same thread.
+
+        Acquires only ``_buffer_reservation_lock`` so callers holding ``_poll_lock`` obey
+        the strict lock order ``transaction_lock -> _poll_lock -> buffer_reservation_lock``.
+        """
+        _tx_lock, res_lock, reserved_paths, reserved_prefixes = self._ensure_reservation_state()
+        effective_token = transaction_token if transaction_token is not None else _ACTIVE_TRANSACTION_TOKEN.get()
+        identities = self._reservation_path_identities(abs_path)
+        with res_lock:
+            return any(
+                self._is_path_reserved_locked(
+                    norm,
+                    reserved_paths,
+                    reserved_prefixes,
+                    effective_token,
+                    ignore_owner=ignore_owner,
+                )
+                for norm in identities
+            )
+
+    def _get_open_buffers_affecting_locked(
+        self,
+        norm_exact: set[str],
+        norm_prefixes: set[str],
+    ) -> list[LSPFileBuffer]:
+        if not self.open_file_buffers:
+            return []
+        matched: list[LSPFileBuffer] = []
+        for fb in self.open_file_buffers.values():
+            if fb.ref_count <= 0:
+                continue
+            identities = self._reservation_path_identities(fb.abs_path)
+            if any(
+                ident in norm_exact or any((ident.rstrip(os.sep) + os.sep) == pfx or ident.startswith(pfx) for pfx in norm_prefixes)
+                for ident in identities
+            ):
+                matched.append(fb)
+        return matched
+
+    def add_reserved_prefix(self, transaction_token: str, dir_path: Path | str) -> tuple[str, ...]:
+        """Dynamically reserves lexical + realpath directory prefixes (e.g. a rollback staging dir) under ``transaction_token``."""
+        _tx_lock, res_lock, _reserved_paths, reserved_prefixes = self._ensure_reservation_state()
+        prefixes = tuple(sorted(self._reservation_prefix_identities(dir_path)))
+        with res_lock:
+            for prefix in prefixes:
+                reserved_prefixes.setdefault(prefix, set()).add(transaction_token)
+        return prefixes
+
+    def add_persistent_excluded_prefix(self, dir_path: Path | str) -> tuple[str, ...]:
+        """
+        Permanently excludes a surviving staging/backup directory prefix from polling and
+        external buffer opens (e.g. when a rollback backup must be preserved on disk after
+        a failed restore or cleanup).
+        """
+        return self.add_reserved_prefix("__persistent_excluded__", dir_path)
+
+    def remove_reserved_prefix(self, transaction_token: str, normalized_prefix: str | tuple[str, ...]) -> None:
+        """Releases dynamically reserved prefix(es) previously added via :meth:`add_reserved_prefix`."""
+        _tx_lock, res_lock, _reserved_paths, reserved_prefixes = self._ensure_reservation_state()
+        prefixes = (normalized_prefix,) if isinstance(normalized_prefix, str) else normalized_prefix
+        with res_lock:
+            for pfx in prefixes:
+                owners = reserved_prefixes.get(pfx)
+                if owners is not None:
+                    owners.discard(transaction_token)
+                    if not owners:
+                        reserved_prefixes.pop(pfx, None)
+
     @contextmanager
-    def open_file(self, relative_file_path: str, open_in_ls: bool = True) -> Iterator[LSPFileBuffer]:
+    def reserve_paths(
+        self,
+        exact_paths: Iterable[Path | str],
+        dir_prefixes: Iterable[Path | str] = (),
+        *,
+        require_no_open_buffers: bool = False,
+    ) -> Iterator[str]:
+        """
+        Atomically reserves exact file paths and directory descendant prefixes (both lexical
+        abspath and canonical realpath identities) under ``_buffer_reservation_lock``.
+        When ``require_no_open_buffers=True``, atomically verifies under the same lock that
+        zero matching ``open_file_buffers`` have ``ref_count > 0`` before installing the
+        reservation (preventing check-then-register races).
+        """
+        _tx_lock, res_lock, reserved_paths, reserved_prefixes = self._ensure_reservation_state()
+        token = uuid.uuid4().hex
+        norm_exact: set[str] = set()
+        for p in exact_paths:
+            norm_exact.update(self._reservation_path_identities(p))
+        norm_prefixes: set[str] = set()
+        for d in dir_prefixes:
+            norm_prefixes.update(self._reservation_prefix_identities(d))
+
+        with res_lock:
+            if require_no_open_buffers:
+                open_buffers = self._get_open_buffers_affecting_locked(norm_exact, norm_prefixes)
+                if open_buffers:
+                    open_paths = ", ".join(str(fb.abs_path) for fb in open_buffers)
+                    raise ValueError(
+                        f"Cannot apply workspace edit while affected file buffer(s) are still open (ref_count > 0): {open_paths}"
+                    )
+            for p in norm_exact:
+                reserved_paths.setdefault(p, set()).add(token)
+            for prefix in norm_prefixes:
+                reserved_prefixes.setdefault(prefix, set()).add(token)
+
+        ctx_token = _ACTIVE_TRANSACTION_TOKEN.set(token)
+        try:
+            yield token
+        finally:
+            _ACTIVE_TRANSACTION_TOKEN.reset(ctx_token)
+            with res_lock:
+                for p in norm_exact:
+                    owners = reserved_paths.get(p)
+                    if owners is not None:
+                        owners.discard(token)
+                        if not owners:
+                            reserved_paths.pop(p, None)
+                for prefix in norm_prefixes:
+                    owners = reserved_prefixes.get(prefix)
+                    if owners is not None:
+                        owners.discard(token)
+                        if not owners:
+                            reserved_prefixes.pop(prefix, None)
+
+    def get_open_buffers_affecting_paths(
+        self,
+        exact_paths: Iterable[Path | str],
+        dir_prefixes: Iterable[Path | str] = (),
+    ) -> list[LSPFileBuffer]:
+        """
+        Returns all currently open :class:`LSPFileBuffer` instances whose backing path
+        matches any path in ``exact_paths`` or resides inside any directory in ``dir_prefixes``.
+        """
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+        norm_exact: set[str] = set()
+        for p in exact_paths:
+            norm_exact.update(self._reservation_path_identities(p))
+        norm_prefixes: set[str] = set()
+        for d in dir_prefixes:
+            norm_prefixes.update(self._reservation_prefix_identities(d))
+        with res_lock:
+            return self._get_open_buffers_affecting_locked(norm_exact, norm_prefixes)
+
+    def invalidate_caches_for_paths(
+        self,
+        abs_paths: Iterable[Path | str],
+        dir_prefixes: Iterable[Path | str] = (),
+    ) -> None:
+        """
+        Purges raw/high-level document symbol caches and published diagnostics for every
+        exact path in ``abs_paths`` and every cached descendant under ``dir_prefixes``
+        (matching both lexical abspath and canonical realpath identities).
+        """
+        norm_exact: set[str] = set()
+        for p in abs_paths:
+            norm_exact.update(self._reservation_path_identities(p))
+        norm_prefixes: set[str] = set()
+        for d in dir_prefixes:
+            norm_prefixes.update(self._reservation_prefix_identities(d))
+
+        def _matches_path(candidate: Path) -> bool:
+            return any(
+                ident in norm_exact or any((ident.rstrip(os.sep) + os.sep) == pfx or ident.startswith(pfx) for pfx in norm_prefixes)
+                for ident in self._reservation_path_identities(candidate)
+            )
+
+        for cache_key in list(self._raw_document_symbols_cache.keys()):
+            if _matches_path(Path(self.repository_root_path, cache_key)):
+                self._raw_document_symbols_cache.pop(cache_key, None)
+                self._raw_document_symbols_cache_is_modified = True
+
+        for cache_key in list(self._document_symbols_cache.keys()):
+            if _matches_path(Path(self.repository_root_path, cache_key)):
+                self._document_symbols_cache.pop(cache_key, None)
+                self._document_symbols_cache_is_modified = True
+
+        with self._published_diagnostics_condition:
+            for diag_uri in list(self._published_diagnostics.keys()):
+                try:
+                    diag_path = Path(PathUtils.uri_to_path(diag_uri))
+                except Exception:
+                    continue
+                if _matches_path(diag_path):
+                    self._published_diagnostics.pop(diag_uri, None)
+                    self._published_diagnostics_generation_by_uri.pop(diag_uri, None)
+            self._published_diagnostics_generation += 1
+            self._published_diagnostics_condition.notify_all()
+
+    @contextmanager
+    def open_file(
+        self,
+        relative_file_path: str,
+        open_in_ls: bool = True,
+        transaction_token: str | None = None,
+    ) -> Iterator[LSPFileBuffer]:
         """
         Opens a file.
 
@@ -1580,6 +1947,8 @@ class SolidLanguageServer(ABC):
             an update notification is sent instead.
             Set this to False to read the local file buffer without notifying the LS; the file can
             be opened in the LS later by calling the `ensure_open_in_ls` method on the returned LSPFileBuffer.
+        :param transaction_token: optional reentrant token authorizing access to a path reserved
+            by the caller's active workspace edit transaction.
         """
         if not self.server_started:
             log.error("open_file called before Language Server started")
@@ -1589,65 +1958,89 @@ class SolidLanguageServer(ABC):
         if self._path_contains_dots(relative_file_path):
             absolute_file_path = absolute_file_path.resolve()
         uri = absolute_file_path.as_uri()
+        _tx_lock, res_lock, reserved_paths, reserved_prefixes = self._ensure_reservation_state()
+        effective_token = transaction_token if transaction_token is not None else _ACTIVE_TRANSACTION_TOKEN.get()
+        abs_identities = self._reservation_path_identities(absolute_file_path)
 
-        if uri in self.open_file_buffers:
-            fb = self.open_file_buffers[uri]
-            assert fb.uri == uri
-            assert fb.ref_count >= 1
+        # Atomically check reservations (both lexical and realpath identities), register/increment
+        # the buffer, AND send didOpen/didChange under `_buffer_reservation_lock` so final didClose,
+        # reopen didOpen, and resync didChange notifications can never be reordered across threads.
+        with res_lock:
+            if any(self._is_path_reserved_locked(ident, reserved_paths, reserved_prefixes, effective_token) for ident in abs_identities):
+                raise PathReservedError(f"Path '{absolute_file_path}' is reserved by an active workspace edit transaction.")
 
-            fb.ref_count += 1
-            if open_in_ls:
-                fb.ensure_open_in_ls()
-        else:
-            version = 0
-            language_id = self._get_language_id_for_file(relative_file_path)
-            fb = LSPFileBuffer(
-                abs_path=absolute_file_path,
-                uri=uri,
-                encoding=self._encoding,
-                version=version,
-                language_id=language_id,
-                ref_count=1,
-                language_server=self,
-                open_in_ls=open_in_ls,
-            )
-            self.open_file_buffers[uri] = fb
+            if uri in self.open_file_buffers:
+                fb = self.open_file_buffers[uri]
+                assert fb.uri == uri
+                assert fb.ref_count >= 1
+                fb.ref_count += 1
+            else:
+                version = 0
+                language_id = self._get_language_id_for_file(relative_file_path)
+                fb = LSPFileBuffer(
+                    abs_path=absolute_file_path,
+                    uri=uri,
+                    encoding=self._encoding,
+                    version=version,
+                    language_id=language_id,
+                    ref_count=1,
+                    language_server=self,
+                    open_in_ls=False,
+                )
+                self.open_file_buffers[uri] = fb
+
+            try:
+                if open_in_ls:
+                    fb.ensure_open_in_ls()
+            except BaseException:
+                fb.ref_count -= 1
+                if fb.ref_count == 0:
+                    if self.open_file_buffers.get(uri) is fb:
+                        del self.open_file_buffers[uri]
+                    fb.close()
+                raise
 
         try:
             yield fb
         finally:
-            fb.ref_count -= 1
-            if fb.ref_count == 0:
-                fb.close()
-                del self.open_file_buffers[uri]
+            with res_lock:
+                fb.ref_count -= 1
+                if fb.ref_count == 0:
+                    try:
+                        fb.close()
+                    finally:
+                        if self.open_file_buffers.get(uri) is fb:
+                            del self.open_file_buffers[uri]
 
     def resync_open_buffer_for_path(self, abs_path: Path) -> bool:
         """
-        If ``abs_path`` currently has an open buffer in this language server, re-check its on-disk
-        stat signature and send ``textDocument/didChange`` if the file changed externally.
+        If ``abs_path`` currently matches one or more open buffers in this language server
+        (across canonical realpath and lexical symlink/alias identities), re-check each
+        buffer's on-disk stat signature and send ``textDocument/didChange`` if changed.
 
         This is required for servers (such as MATLAB LS and pyright) that treat open client buffers
         as authoritative over ``workspace/didChangeWatchedFiles`` notifications.
 
-        :return: ``True`` if a matching open buffer was found and synced, ``False`` otherwise.
+        :return: ``True`` if at least one matching open buffer was found and synced, ``False`` otherwise.
         """
-        if not self.open_file_buffers:
-            return False
-
-        resolved = abs_path.resolve()
-        fb = self.open_file_buffers.get(resolved.as_uri()) or self.open_file_buffers.get(abs_path.as_uri())
-        if fb is None:
-            target_norm = os.path.normcase(str(resolved))
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+        target_identities = self._reservation_path_identities(abs_path)
+        with res_lock:
+            if not self.open_file_buffers:
+                return False
+            matched_buffers: list[LSPFileBuffer] = []
             for candidate in self.open_file_buffers.values():
-                if os.path.normcase(str(candidate.abs_path.resolve())) == target_norm:
-                    fb = candidate
-                    break
+                if candidate.ref_count <= 0 or not candidate._is_open_in_ls:
+                    continue
+                if self._reservation_path_identities(candidate.abs_path) & target_identities:
+                    matched_buffers.append(candidate)
 
-        if fb is None or not fb._is_open_in_ls:
-            return False
+            if not matched_buffers:
+                return False
 
-        fb.ensure_open_in_ls()
-        return True
+            for fb in matched_buffers:
+                fb.ensure_open_in_ls()
+            return True
 
     @contextmanager
     def _open_file_context(
@@ -1692,9 +2085,15 @@ class SolidLanguageServer(ABC):
         assert uri in self.open_file_buffers
 
         file_buffer = self.open_file_buffers[uri]
-        file_buffer.version += 1
+        old_contents = file_buffer.contents
+        abs_idx, _eff_line, _eff_cp, lsp_line, lsp_col, needs_leading_newline = TextUtils.canonicalize_codepoint_position(
+            old_contents, line, column, allow_past_eof_append=True
+        )
+        effective_text = ("\n" + text_to_be_inserted) if needs_leading_newline else text_to_be_inserted
+        new_contents = old_contents[:abs_idx] + effective_text + old_contents[abs_idx:]
+        new_l, new_c = TextUtils.get_line_col_from_index(new_contents, abs_idx + len(effective_text))
 
-        new_contents, new_l, new_c = TextUtils.insert_text_at_position(file_buffer.contents, line, column, text_to_be_inserted)
+        file_buffer.version += 1
         file_buffer.contents = new_contents
         self.server.notify.did_change_text_document(
             {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
@@ -1705,10 +2104,10 @@ class SolidLanguageServer(ABC):
                 LSPConstants.CONTENT_CHANGES: [
                     {
                         LSPConstants.RANGE: {
-                            "start": {"line": line, "character": column},
-                            "end": {"line": line, "character": column},
+                            "start": {"line": lsp_line, "character": lsp_col},
+                            "end": {"line": lsp_line, "character": lsp_col},
                         },
-                        "text": text_to_be_inserted,
+                        "text": effective_text,
                     }
                 ],
             }
@@ -1734,10 +2133,20 @@ class SolidLanguageServer(ABC):
         assert uri in self.open_file_buffers
 
         file_buffer = self.open_file_buffers[uri]
-        file_buffer.version += 1
-        new_contents, deleted_text = TextUtils.delete_text_between_positions(
-            file_buffer.contents, start_line=start["line"], start_col=start["character"], end_line=end["line"], end_col=end["character"]
+        old_contents = file_buffer.contents
+        start_idx, start_line, start_cp, lsp_start_line, lsp_start_col, _ = TextUtils.canonicalize_codepoint_position(
+            old_contents, start["line"], start["character"]
         )
+        end_idx, end_line, end_cp, lsp_end_line, lsp_end_col, _ = TextUtils.canonicalize_codepoint_position(
+            old_contents, end["line"], end["character"]
+        )
+        if start_idx > end_idx:
+            raise ValueError(f"Start position ({start_line=}, {start_cp=}) is after end position ({end_line=}, {end_cp=})")
+
+        deleted_text = old_contents[start_idx:end_idx]
+        new_contents = old_contents[:start_idx] + old_contents[end_idx:]
+
+        file_buffer.version += 1
         file_buffer.contents = new_contents
         self.server.notify.did_change_text_document(
             {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
@@ -1745,7 +2154,15 @@ class SolidLanguageServer(ABC):
                     LSPConstants.VERSION: file_buffer.version,
                     LSPConstants.URI: file_buffer.uri,
                 },
-                LSPConstants.CONTENT_CHANGES: [{LSPConstants.RANGE: {"start": start, "end": end}, "text": ""}],
+                LSPConstants.CONTENT_CHANGES: [
+                    {
+                        LSPConstants.RANGE: {
+                            "start": {"line": lsp_start_line, "character": lsp_start_col},
+                            "end": {"line": lsp_end_line, "character": lsp_end_col},
+                        },
+                        "text": "",
+                    }
+                ],
             }
         )
         return deleted_text
@@ -3835,24 +4252,101 @@ class SolidLanguageServer(ABC):
             self._wait_for_cross_file_references_if_needed()
             return self.server.send.rename(params)
 
+    def request_rename_symbol_plan(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+        new_name: str,
+    ) -> WorkspaceEditPlan | None:
+        """
+        Retrieves a typed :class:`WorkspaceEditPlan` for renaming a symbol.
+        Default implementation wraps :meth:`request_rename_symbol_edit` with ``plan_token=None``.
+        """
+        edit = self.request_rename_symbol_edit(
+            relative_file_path=relative_file_path,
+            line=line,
+            column=column,
+            new_name=new_name,
+        )
+        if edit is None:
+            return None
+        return WorkspaceEditPlan(workspace_edit=edit, plan_token=None)
+
+    def request_safe_delete_plan(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+    ) -> SafeDeletePlanResult | None:
+        """
+        Optional server-backed safe-delete planner.
+
+        Returns ``None`` by default so servers without a custom safe-delete RPC use Serena's
+        generic reference-check + text deletion path. Subclasses that implement sound server-side
+        safe-delete planning (e.g. MATLAB) override this method and MUST NOT return ``None``
+        when refusing a delete.
+        """
+        return None
+
+    def validate_plan_freshness(
+        self,
+        plan: WorkspaceEditPlan,
+        closed_planning_uris: list[str],
+    ) -> FreshnessResult:
+        """
+        Validates and seals a server-backed :class:`WorkspaceEditPlan` after planning buffers
+        have closed. Returns ``FreshnessResult(fresh=True)`` for tokenless plans.
+        """
+        if plan.plan_token is None:
+            return FreshnessResult(fresh=True)
+        return FreshnessResult(
+            fresh=False,
+            reason=f"Language server {self.ls_id} issued a plan token without implementing validate_plan_freshness.",
+        )
+
+    def sync_after_workspace_mutation(self, changed_uris: list[str]) -> MutationSyncResult:
+        """
+        Optional post-mutation synchronization barrier awaited after a transactional
+        workspace edit commits or rolls back.
+        """
+        return MutationSyncResult(synced=True)
+
     def apply_text_edits_to_file(self, relative_path: str, edits: list[ls_types.TextEdit]) -> None:
         """
-        Apply a list of text edits to a file.
+        Apply a list of LSP text edits (whose column offsets are UTF-16 code units) to a file.
+
+        Pre-validates ALL edit spans against the original buffer snapshot (rejecting overlaps,
+        reversed ranges, out-of-range lines, or split surrogate pairs BEFORE mutating the buffer
+        or emitting any ``textDocument/didChange`` notifications), preserves LSP array order for
+        same-position zero-width insertions, applies all edits atomically against the original
+        snapshot by absolute code-point indices (preventing bare-CR + LF merge divergence), and
+        emits a single atomic full-document ``textDocument/didChange`` notification.
 
         :param relative_path: The relative path of the file to edit
         :param edits: List of TextEdit dictionaries to apply
         """
-        with self.open_file(relative_path):
-            # Sort edits by position (latest first) to avoid position shifts
-            sorted_edits = sorted(edits, key=lambda e: (e["range"]["start"]["line"], e["range"]["start"]["character"]), reverse=True)
-
-            for edit in sorted_edits:
-                start_pos = ls_types.Position(line=edit["range"]["start"]["line"], character=edit["range"]["start"]["character"])
-                end_pos = ls_types.Position(line=edit["range"]["end"]["line"], character=edit["range"]["end"]["character"])
-
-                # Delete the old text and insert the new text
-                self.delete_text_between_positions(relative_path, start_pos, end_pos)
-                self.insert_text_at_position(relative_path, start_pos["line"], start_pos["character"], edit["newText"])
+        if not edits:
+            return
+        with self.open_file(relative_path) as fb:
+            # Resolve, validate, and apply every edit atomically against the original snapshot
+            # before mutating buffer state or notifying the language server.
+            new_contents = TextUtils.apply_lsp_text_edits(fb.contents, [cast(dict, e) for e in edits])
+            fb.version += 1
+            fb.contents = new_contents
+            self.server.notify.did_change_text_document(
+                {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
+                    LSPConstants.TEXT_DOCUMENT: {
+                        LSPConstants.VERSION: fb.version,
+                        LSPConstants.URI: fb.uri,
+                    },
+                    LSPConstants.CONTENT_CHANGES: [
+                        {
+                            LSPConstants.TEXT: new_contents,
+                        }
+                    ],
+                }
+            )
 
     def start(self) -> "SolidLanguageServer":
         """

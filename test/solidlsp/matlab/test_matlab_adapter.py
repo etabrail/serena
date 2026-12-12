@@ -349,6 +349,11 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
     assert text_doc_caps["implementation"] == {"dynamicRegistration": True}
     assert workspace_caps["configuration"] is True
     assert workspace_caps["didChangeWatchedFiles"] == {"dynamicRegistration": True}
+    assert workspace_caps["workspaceEdit"] == {
+        "documentChanges": True,
+        "resourceOperations": ["delete"],
+        "failureHandling": "transactional",
+    }
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -357,6 +362,9 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
                 "matlab/referencesWithStatus",
                 "textDocument/implementation",
                 "matlab/implementationsWithStatus",
+                "matlab/safeDelete",
+                "matlab/validatePlanFreshness",
+                "matlab/syncAfterWorkspaceMutation",
             ],
         }
     }

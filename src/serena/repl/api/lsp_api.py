@@ -33,6 +33,7 @@ from serena.tools import (
     SafeDeleteSymbol,
 )
 from serena.util.text_utils import TextOutputUtils, find_text_coordinates
+from solidlsp.ls import SafeDeletePlanResult
 from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
 
 from ..facade import SUCCESS_RESULT, FacadeApi, ReferencedType, facade_method
@@ -873,6 +874,17 @@ class LspApi(FacadeApi):
             f"Symbol {name_path_pattern} has no identifier position, this is likely a bug."
         )
         lang_server = symbol_retriever.get_language_server(symbol_rel_path)
+
+        # Prefer server-backed safe-delete planning when implemented (e.g., MATLAB), never
+        # falling back to text-only delete_symbol() when a server returns a SafeDeletePlanResult.
+        safe_delete_plan = lang_server.request_safe_delete_plan(symbol_rel_path, symbol_line, symbol_col)
+        if isinstance(safe_delete_plan, SafeDeletePlanResult):
+            return self._create_ls_code_editor(symbol_retriever).apply_safe_delete_plan(
+                lang_server=lang_server,
+                symbol_name_path=symbol_name_path,
+                plan_result=safe_delete_plan,
+            )
+
         references_result = lang_server.request_references_with_status(symbol_rel_path, symbol_line, symbol_col)
         file_to_lines: dict[str, list[int]] = defaultdict(list)
         for ref_loc in references_result.locations or []:

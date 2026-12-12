@@ -43,21 +43,26 @@ from typing import Any, cast
 
 from solidlsp import ls_types
 from solidlsp.ls import (
+    FreshnessResult,
     HierarchyCycleInfo,
     ImplementationCompletenessStatus,
     ImplementationLocationsResult,
     LanguageServerDependencyProvider,
     LSPFileBuffer,
+    MutationPlanToken,
+    MutationSyncResult,
     ReferenceCompletenessStatus,
     ReferenceLocationsResult,
     ReferenceSymbolScope,
+    SafeDeletePlanResult,
     SolidLanguageServer,
     UnresolvedReferenceCandidate,
     UnresolvedSuperclassInfo,
+    WorkspaceEditPlan,
 )
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.ls_utils import FileUtils
+from solidlsp.ls_utils import FileUtils, PathUtils
 from solidlsp.lsp_protocol_handler.lsp_constants import LSPConstants
 from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, SymbolInformation
 from solidlsp.settings import SolidLSPSettings
@@ -132,6 +137,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         self._server_supports_pull_diagnostics = False
         self._server_supports_cross_file_references = False
         self._server_supports_implementations = False
+        self._server_supports_safe_delete = False
         self._index_workspace_enabled = False
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
@@ -426,6 +432,11 @@ class MatlabLanguageServer(SolidLanguageServer):
                     "didChangeConfiguration": {"dynamicRegistration": True},
                     "didChangeWatchedFiles": {"dynamicRegistration": True},
                     "symbol": {"dynamicRegistration": True},
+                    "workspaceEdit": {
+                        "documentChanges": True,
+                        "resourceOperations": ["delete"],
+                        "failureHandling": "transactional",
+                    },
                 },
                 "general": {
                     "staleRequestSupport": {
@@ -435,6 +446,9 @@ class MatlabLanguageServer(SolidLanguageServer):
                             "matlab/referencesWithStatus",
                             "textDocument/implementation",
                             "matlab/implementationsWithStatus",
+                            "matlab/safeDelete",
+                            "matlab/validatePlanFreshness",
+                            "matlab/syncAfterWorkspaceMutation",
                         ],
                     },
                 },
@@ -458,9 +472,28 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Whether the connected MATLAB LS negotiated implementation support v1."""
         return bool(getattr(self, "_server_supports_implementations", False))
 
+    def strips_utf8_bom_in_document_positions(self) -> bool:
+        """MATLAB LS strips leading UTF-8 BOMs when normalizing MATLAB source text."""
+        return True
+
+    def _supports_safe_delete(self) -> bool:
+        """Whether the connected MATLAB LS negotiated safe-delete support v1."""
+        return bool(getattr(self, "_server_supports_safe_delete", False))
+
     def _is_index_workspace_enabled(self) -> bool:
         """Whether workspace indexing is enabled on a server that supports cross-file analysis."""
         return bool(getattr(self, "_index_workspace_enabled", False))
+
+    def get_unsupported_safe_delete_reason(self) -> str:
+        if not self._supports_safe_delete():
+            return (
+                "Connected MATLAB language server does not advertise safe-delete support "
+                "(experimental.matlabSafeDelete v1 with supportsDeletePlan, supportsFreshnessValidation, "
+                "and supportsMutationBarrier)."
+            )
+        if not self._is_index_workspace_enabled():
+            return "MATLAB workspace indexing (index_workspace) is disabled; safe_delete_symbol is unavailable."
+        return "MATLAB safe_delete_symbol is unavailable."
 
     def supports_implementation_request_for_server(self) -> bool:
         """Implementation lookup requires negotiated implementation support v1 and enabled workspace indexing."""
@@ -494,7 +527,7 @@ class MatlabLanguageServer(SolidLanguageServer):
 
     def _get_wait_time_for_cross_file_referencing(self) -> float:
         """Servers with explicit cross-file indexing barriers do not require an artificial startup sleep."""
-        if self._supports_cross_file_references() or self._supports_implementations():
+        if self._supports_cross_file_references() or self._supports_implementations() or self._supports_safe_delete():
             return 0.0
         return super()._get_wait_time_for_cross_file_referencing()
 
@@ -862,6 +895,339 @@ class MatlabLanguageServer(SolidLanguageServer):
             dropped_locations=dropped,
         )
 
+    @staticmethod
+    def _validate_sha256_hex(value: object, field_name: str) -> str:
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise SolidLSPException(f"Invalid MATLAB mutation response: '{field_name}' must be a 64-character lowercase SHA-256 hex digest")
+        return value
+
+    def _normalize_safe_delete_blocking_locations(self, raw_locations: object) -> list[ls_types.Location]:
+        if not isinstance(raw_locations, list):
+            raise SolidLSPException("Invalid matlab/safeDelete response: 'blockingReferences' must be a list")
+        parsed: list[ls_types.Location] = []
+        for raw_item in raw_locations:
+            if not isinstance(raw_item, dict):
+                raise SolidLSPException(f"Invalid matlab/safeDelete response: malformed blocking reference {raw_item!r}")
+            item = cast(dict[str, Any], raw_item)
+            uri = item.get(LSPConstants.URI)
+            if not isinstance(uri, str) or not uri:
+                raise SolidLSPException(
+                    f"Invalid matlab/safeDelete response: blocking reference uri must be a non-empty string in {item!r}"
+                )
+            range_val = self._MatlabReferencesWithStatusRequest._validate_lsp_range(item.get(LSPConstants.RANGE), "blockingReferences")
+            abs_path: str | None = None
+            rel_path: str | None = None
+            try:
+                abs_path = PathUtils.uri_to_path(uri)
+                rel_path = PathUtils.get_relative_path(abs_path, self.repository_root_path)
+            except Exception:
+                abs_path = None
+                rel_path = None
+            loc: dict[str, Any] = {
+                "uri": uri,
+                "range": range_val,
+                "absolutePath": abs_path or uri,
+                "relativePath": rel_path,
+            }
+            parsed.append(cast(ls_types.Location, loc))
+        return parsed
+
+    def _parse_safe_delete_response(
+        self,
+        response: object | None,
+        opened_for_planning_uris: tuple[str, ...],
+    ) -> SafeDeletePlanResult:
+        if not isinstance(response, dict):
+            raise SolidLSPException(f"Invalid matlab/safeDelete response (expected object, got {type(response).__name__})")
+        payload = cast(dict[str, Any], response)
+
+        can_delete = payload.get("canDelete")
+        if type(can_delete) is not bool:
+            raise SolidLSPException("Invalid matlab/safeDelete response: 'canDelete' must be a boolean")
+
+        raw_status = payload.get("status")
+        if raw_status not in ("complete", "partial", "unsupported"):
+            raise SolidLSPException(f"Invalid matlab/safeDelete response: unsupported status {raw_status!r}")
+        status = cast(ReferenceCompletenessStatus, raw_status)
+
+        reason: str | None = None
+        if "reason" in payload:
+            raw_reason = payload.get("reason")
+            if not isinstance(raw_reason, str) or not raw_reason:
+                raise SolidLSPException("Invalid matlab/safeDelete response: 'reason' must be a non-empty string")
+            reason = raw_reason
+
+        failed_files = (
+            self._MatlabReferencesWithStatusRequest._parse_string_list(payload["failedFiles"], "failedFiles")
+            if "failedFiles" in payload
+            else []
+        )
+        skipped_files = (
+            self._MatlabReferencesWithStatusRequest._parse_string_list(payload["skippedFiles"], "skippedFiles")
+            if "skippedFiles" in payload
+            else []
+        )
+        unresolved_candidates = (
+            self._MatlabReferencesWithStatusRequest._parse_unresolved_candidates(payload["unresolvedCandidates"])
+            if "unresolvedCandidates" in payload
+            else []
+        )
+        blocking_references = (
+            self._normalize_safe_delete_blocking_locations(payload["blockingReferences"]) if "blockingReferences" in payload else []
+        )
+
+        if can_delete:
+            if status != "complete":
+                raise SolidLSPException(f"Invalid matlab/safeDelete response: canDelete=True requires status='complete', got {status!r}")
+            if blocking_references or failed_files or skipped_files or unresolved_candidates:
+                raise SolidLSPException(
+                    "Invalid matlab/safeDelete response: canDelete=True cannot carry blockingReferences, "
+                    "failedFiles, skippedFiles, or unresolvedCandidates"
+                )
+            raw_edit = payload.get("workspaceEdit")
+            if not isinstance(raw_edit, dict) or not isinstance(raw_edit.get("documentChanges"), list) or not raw_edit["documentChanges"]:
+                raise SolidLSPException(
+                    "Invalid matlab/safeDelete response: canDelete=True requires workspaceEdit with non-empty documentChanges"
+                )
+            if "changes" in raw_edit and raw_edit["changes"] is not None:
+                raise SolidLSPException(
+                    "Invalid matlab/safeDelete response: workspaceEdit must use documentChanges rather than legacy changes map"
+                )
+            for raw_change in raw_edit["documentChanges"]:
+                if not isinstance(raw_change, dict):
+                    raise SolidLSPException("Invalid matlab/safeDelete response: documentChanges entries must be objects")
+                kind = raw_change.get("kind")
+                if kind == "delete":
+                    uri_val = raw_change.get("uri")
+                    if not isinstance(uri_val, str) or not uri_val:
+                        raise SolidLSPException("Invalid matlab/safeDelete response: DeleteFile entry must carry non-empty uri")
+                elif kind is None and "textDocument" in raw_change and "edits" in raw_change:
+                    text_doc = raw_change.get("textDocument")
+                    if not isinstance(text_doc, dict) or not isinstance(text_doc.get("uri"), str) or not text_doc.get("uri"):
+                        raise SolidLSPException("Invalid matlab/safeDelete response: TextDocumentEdit must carry textDocument.uri")
+                    if not isinstance(raw_change["edits"], list) or len(raw_change["edits"]) == 0:
+                        raise SolidLSPException(
+                            "Invalid matlab/safeDelete response: TextDocumentEdit inside canDelete=True must carry non-empty edits"
+                        )
+                else:
+                    raise SolidLSPException(
+                        f"Invalid matlab/safeDelete response: unsupported workspaceEdit operation kind={kind!r}; "
+                        "only TextDocumentEdit and DeleteFile operations are permitted."
+                    )
+            raw_token = payload.get("planToken")
+            if not isinstance(raw_token, dict):
+                raise SolidLSPException("Invalid matlab/safeDelete response: canDelete=True requires planToken object")
+            plan_id = raw_token.get("planId")
+            if not isinstance(plan_id, str) or not plan_id:
+                raise SolidLSPException("Invalid matlab/safeDelete response: planToken.planId must be a non-empty string")
+            edit_digest = self._validate_sha256_hex(raw_token.get("editDigest"), "planToken.editDigest")
+            raw_hashes = raw_token.get("touchedFileHashes")
+            if not isinstance(raw_hashes, dict):
+                raise SolidLSPException("Invalid matlab/safeDelete response: planToken.touchedFileHashes must be an object")
+            touched_file_hashes: dict[str, str] = {}
+            for uri_key, sha_val in raw_hashes.items():
+                if not isinstance(uri_key, str) or not uri_key:
+                    raise SolidLSPException("Invalid matlab/safeDelete response: touchedFileHashes keys must be non-empty URIs")
+                touched_file_hashes[uri_key] = self._validate_sha256_hex(sha_val, f"touchedFileHashes[{uri_key}]")
+            token_opened_uris = (
+                tuple(
+                    self._MatlabReferencesWithStatusRequest._parse_string_list(
+                        raw_token["openedForPlanningUris"], "planToken.openedForPlanningUris"
+                    )
+                )
+                if "openedForPlanningUris" in raw_token
+                else ()
+            )
+            summary: str | None = None
+            if "summary" in payload:
+                if not isinstance(payload["summary"], str):
+                    raise SolidLSPException("Invalid matlab/safeDelete response: 'summary' must be a string")
+                summary = payload["summary"]
+
+            plan_token = MutationPlanToken(
+                plan_id=plan_id,
+                edit_digest=edit_digest,
+                touched_file_hashes=touched_file_hashes,
+                opened_for_planning_uris=token_opened_uris,
+            )
+            plan = WorkspaceEditPlan(
+                workspace_edit=cast(ls_types.WorkspaceEdit, raw_edit),
+                plan_token=plan_token,
+                opened_for_planning_uris=opened_for_planning_uris,
+                summary=summary,
+            )
+            return SafeDeletePlanResult(can_delete=True, status="complete", plan=plan)
+
+        # canDelete is False: enforce refusal invariants (omit workspaceEdit/planToken; reason is optional per contract)
+        if "workspaceEdit" in payload or "planToken" in payload:
+            raise SolidLSPException("Invalid matlab/safeDelete response: canDelete=False cannot include workspaceEdit or planToken")
+
+        return SafeDeletePlanResult(
+            can_delete=False,
+            status=status,
+            reason=reason,
+            blocking_references=blocking_references,
+            failed_files=failed_files,
+            skipped_files=skipped_files,
+            unresolved_candidates=unresolved_candidates,
+            plan=None,
+        )
+
+    def request_safe_delete_plan(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+    ) -> SafeDeletePlanResult:
+        """
+        Requests a provably sound safe-delete plan from MATLAB Language Server (`matlab/safeDelete`).
+
+        NEVER returns ``None`` so MATLAB never falls back to Serena's generic text-only ``delete_symbol()``.
+        Fails closed on stock MathWorks LS or when ``index_workspace`` is disabled.
+        """
+        if not self._supports_safe_delete():
+            return SafeDeletePlanResult(
+                can_delete=False,
+                status="unsupported",
+                reason=self.get_unsupported_safe_delete_reason(),
+            )
+        if not self._is_index_workspace_enabled():
+            if not self.server_started:
+                log.error("request_safe_delete_plan called before Language Server started")
+                raise SolidLSPException("Language Server not started")
+            return SafeDeletePlanResult(
+                can_delete=False,
+                status="unsupported",
+                reason=self.get_unsupported_safe_delete_reason(),
+            )
+        if not self.server_started:
+            log.error("request_safe_delete_plan called before Language Server started")
+            raise SolidLSPException("Language Server not started")
+
+        target_uri = self._resolve_file_uri(relative_file_path)
+        was_already_open = target_uri in self.open_file_buffers
+        opened_uris: tuple[str, ...] = ()
+
+        with self.open_file(relative_file_path) as fb:
+            if not was_already_open:
+                opened_uris = (fb.uri,)
+            response = self.server.send_request(
+                "matlab/safeDelete",
+                {
+                    "textDocument": {"uri": fb.uri},
+                    "position": {"line": line, "character": column},
+                },
+            )
+
+        return self._parse_safe_delete_response(response, opened_uris)
+
+    def validate_plan_freshness(
+        self,
+        plan: WorkspaceEditPlan,
+        closed_planning_uris: list[str],
+    ) -> FreshnessResult:
+        """Seals a MATLAB mutation plan via ``matlab/validatePlanFreshness`` after planning buffers close."""
+        if plan.plan_token is None:
+            return FreshnessResult(fresh=True)
+        if not self._supports_safe_delete():
+            return FreshnessResult(fresh=False, reason=self.get_unsupported_safe_delete_reason())
+        if not self.server_started:
+            raise SolidLSPException("Language Server not started")
+
+        response = self.server.send_request(
+            "matlab/validatePlanFreshness",
+            {
+                "planId": plan.plan_token.plan_id,
+                "editDigest": plan.plan_token.edit_digest,
+                "closedPlanningUris": list(closed_planning_uris),
+            },
+        )
+        if not isinstance(response, dict):
+            raise SolidLSPException(f"Invalid matlab/validatePlanFreshness response (expected object, got {type(response).__name__})")
+        payload = cast(dict[str, Any], response)
+        fresh = payload.get("fresh")
+        if type(fresh) is not bool:
+            raise SolidLSPException("Invalid matlab/validatePlanFreshness response: 'fresh' must be a boolean")
+
+        # Parse ALL fields before branching so contradictory combinations never authorize mutation
+        reason: str | None = None
+        if "reason" in payload:
+            raw_reason = payload.get("reason")
+            if not isinstance(raw_reason, str) or not raw_reason:
+                raise SolidLSPException("Invalid matlab/validatePlanFreshness response: 'reason' must be a non-empty string")
+            reason = raw_reason
+        stale_uris = (
+            self._MatlabReferencesWithStatusRequest._parse_string_list(payload["staleUris"], "staleUris") if "staleUris" in payload else []
+        )
+        has_sealed_id = "sealedPlanId" in payload
+        sealed_id = payload.get("sealedPlanId")
+
+        if fresh:
+            if not isinstance(sealed_id, str) or sealed_id != plan.plan_token.plan_id:
+                raise SolidLSPException(
+                    f"Invalid matlab/validatePlanFreshness response: expected sealedPlanId={plan.plan_token.plan_id!r}, got {sealed_id!r}"
+                )
+            if stale_uris or reason is not None:
+                raise SolidLSPException("Invalid matlab/validatePlanFreshness response: fresh=True cannot carry staleUris or reason")
+            return FreshnessResult(fresh=True, sealed_plan_id=sealed_id)
+
+        if has_sealed_id:
+            raise SolidLSPException("Invalid matlab/validatePlanFreshness response: fresh=False cannot carry sealedPlanId")
+        if reason is None:
+            raise SolidLSPException("Invalid matlab/validatePlanFreshness response: fresh=False requires a non-empty 'reason'")
+        return FreshnessResult(fresh=False, reason=reason, stale_uris=stale_uris)
+
+    def sync_after_workspace_mutation(self, changed_uris: list[str]) -> MutationSyncResult:
+        """Awaits MATLAB LS post-mutation `rehash` and indexing convergence via ``matlab/syncAfterWorkspaceMutation``."""
+        if not self._supports_safe_delete():
+            return MutationSyncResult(synced=True)
+        if not self.server_started:
+            raise SolidLSPException("Language Server not started")
+
+        response = self.server.send_request(
+            "matlab/syncAfterWorkspaceMutation",
+            {"changedUris": list(changed_uris)},
+        )
+        if not isinstance(response, dict):
+            raise SolidLSPException(f"Invalid matlab/syncAfterWorkspaceMutation response (expected object, got {type(response).__name__})")
+        payload = cast(dict[str, Any], response)
+        synced = payload.get("synced")
+        if type(synced) is not bool:
+            raise SolidLSPException("Invalid matlab/syncAfterWorkspaceMutation response: 'synced' must be a boolean")
+
+        workspace_epoch = payload.get("workspaceEpoch")
+        if workspace_epoch is not None and type(workspace_epoch) is not int:
+            raise SolidLSPException("Invalid matlab/syncAfterWorkspaceMutation response: 'workspaceEpoch' must be an int")
+        path_epoch = payload.get("pathEpoch")
+        if path_epoch is not None and type(path_epoch) is not int:
+            raise SolidLSPException("Invalid matlab/syncAfterWorkspaceMutation response: 'pathEpoch' must be an int")
+        failed_uris = (
+            self._MatlabReferencesWithStatusRequest._parse_string_list(payload["failedUris"], "failedUris")
+            if "failedUris" in payload
+            else []
+        )
+        reason: str | None = None
+        if "reason" in payload:
+            raw_reason = payload.get("reason")
+            if not isinstance(raw_reason, str) or not raw_reason:
+                raise SolidLSPException("Invalid matlab/syncAfterWorkspaceMutation response: 'reason' must be a non-empty string")
+            reason = raw_reason
+
+        if synced:
+            if failed_uris or reason is not None:
+                raise SolidLSPException("Invalid matlab/syncAfterWorkspaceMutation response: synced=True cannot carry failedUris or reason")
+        else:
+            if reason is None:
+                raise SolidLSPException("Invalid matlab/syncAfterWorkspaceMutation response: synced=False requires a non-empty 'reason'")
+
+        return MutationSyncResult(
+            synced=synced,
+            workspace_epoch=workspace_epoch,
+            path_epoch=path_epoch,
+            failed_uris=failed_uris,
+            reason=reason,
+        )
+
     def _start_server(self) -> None:
         """Start the MATLAB Language Server and wait for it to be ready."""
 
@@ -956,11 +1322,21 @@ class MatlabLanguageServer(SolidLanguageServer):
             and impl_version == 1
             and impl_caps.get("supportsImplementationStatus") is True
         )
+        safe_delete_caps = experimental_caps.get("matlabSafeDelete") if isinstance(experimental_caps, dict) else None
+        safe_delete_version = safe_delete_caps.get("version") if isinstance(safe_delete_caps, dict) else None
+        self._server_supports_safe_delete = (
+            isinstance(safe_delete_caps, dict)
+            and type(safe_delete_version) is int
+            and safe_delete_version == 1
+            and safe_delete_caps.get("supportsDeletePlan") is True
+            and safe_delete_caps.get("supportsFreshnessValidation") is True
+            and safe_delete_caps.get("supportsMutationBarrier") is True
+        )
         custom_settings = getattr(self, "_custom_settings", None)
         index_workspace_setting = custom_settings.get("index_workspace", True) if custom_settings is not None else True
-        self._index_workspace_enabled = (self._server_supports_cross_file_references or self._server_supports_implementations) and bool(
-            index_workspace_setting
-        )
+        self._index_workspace_enabled = (
+            self._server_supports_cross_file_references or self._server_supports_implementations or self._server_supports_safe_delete
+        ) and bool(index_workspace_setting)
 
         # Log available capabilities
         if self._server_supports_pull_diagnostics:
@@ -973,6 +1349,11 @@ class MatlabLanguageServer(SolidLanguageServer):
         if self._server_supports_implementations:
             log.info(
                 "MATLAB server supports implementations v1 (indexWorkspace=%s)",
+                self._index_workspace_enabled,
+            )
+        if self._server_supports_safe_delete:
+            log.info(
+                "MATLAB server supports safe delete v1 (indexWorkspace=%s)",
                 self._index_workspace_enabled,
             )
         if "completionProvider" in capabilities:

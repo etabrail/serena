@@ -288,6 +288,197 @@ class TextUtils:
         return cls.get_line_col_from_index(text, index)[0]
 
     @staticmethod
+    def utf16_col_to_codepoint_col(line_text: str, utf16_col: int) -> int:
+        """
+        Converts a 0-based UTF-16 code-unit column offset (LSP protocol coordinate) on ``line_text``
+        into a 0-based Python string (Unicode code-point) column index.
+
+        Columns beyond the end of ``line_text`` clamp to ``len(line_text)`` per LSP specification.
+        Raises ``InvalidTextLocationError`` if ``utf16_col`` is negative or splits a surrogate pair.
+        """
+        if utf16_col < 0:
+            raise InvalidTextLocationError(f"Negative UTF-16 column: {utf16_col}")
+        units = 0
+        for idx, ch in enumerate(line_text):
+            if units == utf16_col:
+                return idx
+            ch_units = 2 if ord(ch) > 0xFFFF else 1
+            if units < utf16_col < units + ch_units:
+                raise InvalidTextLocationError(f"UTF-16 column {utf16_col} splits a surrogate pair in line")
+            units += ch_units
+        return len(line_text)
+
+    @staticmethod
+    def codepoint_col_to_utf16_col(line_text: str, codepoint_col: int) -> int:
+        """
+        Converts a 0-based Python string (Unicode code-point) column index on ``line_text``
+        into a 0-based UTF-16 code-unit column offset (LSP protocol coordinate).
+        """
+        if codepoint_col < 0:
+            raise InvalidTextLocationError(f"Negative code-point column: {codepoint_col}")
+        clamped = min(codepoint_col, len(line_text))
+        units = 0
+        for ch in line_text[:clamped]:
+            units += 2 if ord(ch) > 0xFFFF else 1
+        return units
+
+    @staticmethod
+    def get_line_text_at_line(text: str, line: int) -> str | None:
+        r"""
+        Returns the text of 0-based ``line`` excluding its line terminator (handling ``\r\n``,
+        ``\n``, and ``\r`` consistently with :class:`TextStepper`).
+
+        Returns ``""`` when ``line`` is the valid past-EOF line immediately following the final
+        line (used by LSP end-of-file ranges), or ``None`` if ``line`` is out of range.
+        """
+        if line < 0:
+            return None
+        stepper = TextStepper(text)
+        while stepper.line < line:
+            if not stepper.step_line():
+                if stepper.line + 1 == line:
+                    return ""
+                return None
+        if stepper.step_line():
+            if stepper.is_newline:
+                return stepper.get_last_line(with_end=False)
+            # Final line without trailing newline: TextStepper does not populate prev_line_*_idx
+            return text[stepper.line_start_idx : stepper.idx]
+        return ""
+
+    @staticmethod
+    def canonicalize_codepoint_position(
+        text: str,
+        line: int,
+        codepoint_col: int,
+        *,
+        allow_past_eof_append: bool = False,
+    ) -> tuple[int, int, int, int, int, bool]:
+        """
+        Resolves an internal Python code-point ``(line, codepoint_col)`` on ``text`` into a
+        single canonical tuple ``(abs_idx, eff_line, eff_cp_col, lsp_line, lsp_utf16_col, needs_leading_newline)``
+        so local string slicing and outbound LSP ``textDocument/didChange`` notifications always
+        agree (including clamping past-EOL columns, handling one-past-EOF positions for both
+        newline-terminated and unterminated documents, and avoiding splits inside CRLF terminators).
+        """
+        if line < 0 or codepoint_col < 0:
+            raise InvalidTextLocationError(f"{line=}, {codepoint_col=}")
+
+        stepper = TextStepper(text)
+        while stepper.line < line:
+            if not stepper.step_line():
+                if stepper.line + 1 == line and codepoint_col == 0:
+                    last_line_idx = stepper.line
+                    if stepper.is_newline:
+                        # Text already ends with a line terminator (\n, \r\n, or \r): the final
+                        # valid line `last_line_idx` is empty at column 0; insertion at one-past-EOF
+                        # appends a newline before the inserted text, while deletion resolves to EOF.
+                        return len(text), last_line_idx, 0, last_line_idx, 0, allow_past_eof_append
+                    last_line_text = text[stepper.line_start_idx : stepper.idx]
+                    last_cp = len(last_line_text)
+                    last_utf16 = TextUtils.codepoint_col_to_utf16_col(last_line_text, last_cp)
+                    return len(text), last_line_idx, last_cp, last_line_idx, last_utf16, allow_past_eof_append
+                raise InvalidTextLocationError(f"{line=}, {codepoint_col=}")
+
+        line_start = stepper.line_start_idx
+        if stepper.step_line():
+            line_text = stepper.get_last_line(with_end=False) if stepper.is_newline else text[line_start : stepper.idx]
+        else:
+            line_text = ""
+
+        eff_cp = min(codepoint_col, len(line_text))
+        abs_idx = line_start + eff_cp
+        lsp_utf16 = TextUtils.codepoint_col_to_utf16_col(line_text, eff_cp)
+        return abs_idx, line, eff_cp, line, lsp_utf16, False
+
+    @staticmethod
+    def lsp_position_to_codepoint_position(text: str, line: int, utf16_char: int) -> tuple[int, int]:
+        """
+        Converts an inbound LSP UTF-16 ``(line, character)`` position into a Python
+        code-point ``(line, column)`` position on ``text``.
+        """
+        line_text = TextUtils.get_line_text_at_line(text, line)
+        if line_text is None:
+            raise InvalidTextLocationError(f"{line=}, {utf16_char=}")
+        if line_text == "" and utf16_char == 0:
+            return line, 0
+        return line, TextUtils.utf16_col_to_codepoint_col(line_text, utf16_char)
+
+    @staticmethod
+    def codepoint_position_to_lsp_position(text: str, line: int, codepoint_col: int) -> tuple[int, int]:
+        """
+        Converts an internal Python code-point ``(line, column)`` position on ``text``
+        into an outbound LSP UTF-16 ``(line, character)`` position.
+        """
+        line_text = TextUtils.get_line_text_at_line(text, line)
+        if line_text is None:
+            raise InvalidTextLocationError(f"{line=}, {codepoint_col=}")
+        if line_text == "" and codepoint_col == 0:
+            return line, 0
+        return line, TextUtils.codepoint_col_to_utf16_col(line_text, codepoint_col)
+
+    @staticmethod
+    def resolve_lsp_text_edits(
+        text: str,
+        edits: list[dict],
+    ) -> list[tuple[int, int, str, int, int, int, int]]:
+        """
+        Resolves and validates a list of LSP ``TextEdit``s (whose columns are UTF-16 code units)
+        against ``text`` BEFORE any mutation occurs.
+
+        Returns spans in descending execution order ``(start_idx, end_idx, new_text, start_line,
+        start_cp, end_line, end_cp)`` with descending original array index as tie-breaker so
+        multiple zero-width insertions at the same offset are preserved in LSP array order.
+
+        Raises ``ValueError`` on reversed ranges or overlapping edits, and
+        ``InvalidTextLocationError`` on out-of-range lines or split surrogate pairs.
+        """
+        if not edits:
+            return []
+
+        resolved: list[tuple[int, int, int, str, int, int, int, int]] = []
+        for orig_idx, edit in enumerate(edits):
+            start = edit["range"]["start"]
+            end = edit["range"]["end"]
+            start_line, start_cp = TextUtils.lsp_position_to_codepoint_position(text, start["line"], start["character"])
+            end_line, end_cp = TextUtils.lsp_position_to_codepoint_position(text, end["line"], end["character"])
+            start_idx, s_line, s_cp, _, _, _ = TextUtils.canonicalize_codepoint_position(text, start_line, start_cp)
+            end_idx, e_line, e_cp, _, _, _ = TextUtils.canonicalize_codepoint_position(text, end_line, end_cp)
+            if start_idx > end_idx:
+                raise ValueError(f"TextEdit start ({s_line}, {s_cp}) is after end ({e_line}, {e_cp})")
+            resolved.append((start_idx, end_idx, orig_idx, edit["newText"], s_line, s_cp, e_line, e_cp))
+
+        resolved.sort(key=lambda item: (item[0], item[1], item[2]))
+        for idx in range(len(resolved) - 1):
+            cur_start, cur_end = resolved[idx][0], resolved[idx][1]
+            next_start, next_end = resolved[idx + 1][0], resolved[idx + 1][1]
+            if next_start < cur_end:
+                raise ValueError(f"Overlapping TextEdits detected: [{cur_start}, {cur_end}) overlaps [{next_start}, {next_end})")
+
+        return [
+            (s_idx, e_idx, new_text, s_line, s_cp, e_line, e_cp)
+            for s_idx, e_idx, _orig_idx, new_text, s_line, s_cp, e_line, e_cp in reversed(resolved)
+        ]
+
+    @staticmethod
+    def apply_lsp_text_edits(text: str, edits: list[dict]) -> str:
+        """
+        Validates non-overlapping LSP ``TextEdit``s (whose columns are UTF-16 code units)
+        and applies them cleanly in reverse document order, returning the updated text.
+
+        Converts inbound LSP UTF-16 coordinates to Python code-point offsets exactly once
+        at this boundary.
+        """
+        if not edits:
+            return text
+
+        resolved_desc = TextUtils.resolve_lsp_text_edits(text, edits)
+        updated = text
+        for start_idx, end_idx, new_text, _, _, _, _ in resolved_desc:
+            updated = updated[:start_idx] + new_text + updated[end_idx:]
+        return updated
+
+    @staticmethod
     def get_index_from_line_col(text: str, line: int, col: int) -> int:
         """
         :param text: the text in which the coordinates are to be located

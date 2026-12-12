@@ -1,23 +1,40 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import codecs
+import hashlib
 import json
 import logging
 import os
+import shutil
+import sys
+import tempfile
+import time
+import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator, Reversible
-from contextlib import contextmanager
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Iterator, Reversible
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field
+from pathlib import Path
 from types import TracebackType
-from typing import Any, Generic, Self, TypeVar, cast
+from typing import Any, Generic, Literal, Self, TypeVar, cast
 
 from serena.jetbrains.jetbrains_plugin_client import JetBrainsPluginClient, ServerNotFoundError
 from serena.symbol import JetBrainsSymbol, LanguageServerSymbol, LanguageServerSymbolRetriever, PositionInFile, Symbol
 from solidlsp import SolidLanguageServer, ls_types
-from solidlsp.ls import LSPFileBuffer
+from solidlsp.ls import (
+    CommittedSyncFailedError,
+    LSPFileBuffer,
+    SafeDeletePlanResult,
+    WorkspaceEditPlan,
+    WorkspaceEditRollbackError,
+)
 from solidlsp.ls_utils import PathUtils, TextStepper, TextUtils
+from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType, FileEvent
 
 from .project import Project
 from .util.file_proxy import FileProxy
-from .util.file_system import write_file_atomic
+from .util.file_system import write_bytes_atomic, write_file_atomic
 
 log = logging.getLogger(__name__)
 TSymbol = TypeVar("TSymbol", bound=Symbol)
@@ -346,65 +363,1462 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
     def _relative_path_from_uri(self, uri: str) -> str:
         return os.path.relpath(PathUtils.uri_to_path(uri), self.project_root)
 
-    class EditOperation(ABC):
-        @abstractmethod
-        def apply(self) -> None:
-            pass
+    @dataclass(frozen=True)
+    class _ParsedTextDocumentEdit:
+        uri: str
+        abs_path: str
+        edits: list[ls_types.TextEdit]
 
-    class EditOperationFileTextEdits(EditOperation):
-        def __init__(self, code_editor: "LanguageServerCodeEditor", file_uri: str, text_edits: list[ls_types.TextEdit]):
-            self._code_editor = code_editor
-            self._relative_path = code_editor._relative_path_from_uri(file_uri)
-            self._text_edits = text_edits
+    @dataclass(frozen=True)
+    class _ParsedDeleteFile:
+        uri: str
+        abs_path: str
+        recursive: bool
+        ignore_if_not_exists: bool
 
-        def apply(self) -> None:
-            with self._code_editor.edited_file_context(self._relative_path) as edited_file:
-                edited_file = cast(LanguageServerCodeEditor.EditedFile, edited_file)
-                edited_file.apply_text_edits(self._text_edits)
+    @dataclass(frozen=True)
+    class _ParsedRenameFile:
+        old_uri: str
+        old_abs_path: str
+        new_uri: str
+        new_abs_path: str
+        overwrite: bool
+        ignore_if_exists: bool
 
-    class EditOperationRenameFile(EditOperation):
-        def __init__(self, code_editor: "LanguageServerCodeEditor", old_uri: str, new_uri: str):
-            self._code_editor = code_editor
-            self._old_relative_path = code_editor._relative_path_from_uri(old_uri)
-            self._new_relative_path = code_editor._relative_path_from_uri(new_uri)
+    @dataclass(frozen=True)
+    class _ParsedCreateFile:
+        uri: str
+        abs_path: str
+        overwrite: bool
+        ignore_if_exists: bool
 
-        def apply(self) -> None:
-            old_abs_path = os.path.join(self._code_editor.project_root, self._old_relative_path)
-            new_abs_path = os.path.join(self._code_editor.project_root, self._new_relative_path)
-            os.rename(old_abs_path, new_abs_path)
+    @dataclass(frozen=True)
+    class WorkspaceEditApplyResult:
+        executed_operations: list[str] = field(default_factory=list)
+        changed_uris: list[str] = field(default_factory=list)
 
-    def _workspace_edit_to_edit_operations(self, workspace_edit: ls_types.WorkspaceEdit) -> list["LanguageServerCodeEditor.EditOperation"]:
-        operations: list[LanguageServerCodeEditor.EditOperation] = []
+    def _get_allowed_roots(self, lang_server: SolidLanguageServer | None) -> list[str]:
+        roots: list[str] = [os.path.realpath(self.project_root)]
+        seen = {os.path.normcase(roots[0])}
+        if lang_server is not None:
+            for folder in getattr(lang_server, "_abs_workspace_folders_all", ()) or ():
+                if not isinstance(folder, str):
+                    continue
+                resolved = os.path.realpath(folder)
+                key = os.path.normcase(resolved)
+                if key not in seen:
+                    seen.add(key)
+                    roots.append(resolved)
+        return roots
 
-        if "changes" in workspace_edit:
-            for uri, edits in workspace_edit["changes"].items():
-                operations.append(self.EditOperationFileTextEdits(self, uri, edits))
+    @staticmethod
+    def _is_within_root(target_real: str, root_real: str) -> bool:
+        try:
+            Path(os.path.normcase(target_real)).relative_to(Path(os.path.normcase(root_real)))
+            return True
+        except ValueError:
+            return False
 
-        if "documentChanges" in workspace_edit:
+    def _validate_and_resolve_uri(
+        self,
+        uri: str,
+        allowed_roots: list[str],
+        *,
+        forbid_root_itself: bool = False,
+        forbid_symlink: bool = False,
+    ) -> str:
+        if not isinstance(uri, str) or not uri.lower().startswith("file://"):
+            raise ValueError(f"WorkspaceEdit URI must be a canonical file:// URI, got: {uri!r}")
+        abs_path = PathUtils.uri_to_path(uri)
+        return self._validate_and_canonicalize_path(
+            abs_path,
+            allowed_roots,
+            forbid_root_itself=forbid_root_itself,
+            forbid_symlink=forbid_symlink,
+        )
+
+    def _validate_and_canonicalize_path(
+        self,
+        abs_path: str,
+        allowed_roots: list[str],
+        *,
+        forbid_root_itself: bool = False,
+        forbid_symlink: bool = False,
+    ) -> str:
+        if forbid_symlink and os.path.islink(abs_path):
+            raise ValueError(f"Refusing workspace mutation on symbolic link: {abs_path!r}")
+        # Check every existing ancestor component for symlink/reparse substitution
+        real_path = os.path.realpath(abs_path)
+        parent_dir = os.path.dirname(abs_path) or abs_path
+        parent_real = os.path.realpath(parent_dir)
+
+        target_contained = any(self._is_within_root(real_path, root) for root in allowed_roots)
+        parent_contained = any(self._is_within_root(parent_real, root) for root in allowed_roots)
+        if not (target_contained and parent_contained):
+            raise ValueError(f"WorkspaceEdit path {abs_path!r} (resolved {real_path!r}) escapes allowed workspace roots {allowed_roots!r}")
+
+        # Reject deleting/renaming ANY allowed root (including nested additional roots like P/lib inside P!)
+        if forbid_root_itself:
+            norm_real = os.path.normcase(real_path)
+            for root in allowed_roots:
+                if norm_real == os.path.normcase(root):
+                    raise ValueError(f"Refusing to delete or rename workspace root directory: {abs_path!r}")
+
+        # Bind the parent directory to its canonical real path while preserving the requested
+        # lexical basename (critical on case-insensitive Windows so `Foo.m -> foo.m` does not
+        # collapse into a no-op `Foo.m -> Foo.m` via `os.path.realpath()`!).
+        return os.path.join(parent_real, os.path.basename(abs_path))
+
+    @staticmethod
+    def _parse_strict_bool_option(options: object, key: str, default: bool = False) -> bool:
+        if options is None:
+            return default
+        if not isinstance(options, dict):
+            raise ValueError(f"WorkspaceEdit resource operation 'options' must be an object, got {type(options).__name__}")
+        options_dict = cast(dict[str, Any], options)
+        if key not in options_dict:
+            return default
+        value = options_dict[key]
+        if type(value) is not bool:
+            raise ValueError(f"WorkspaceEdit option '{key}' must be a boolean, got {value!r}")
+        return value
+
+    @staticmethod
+    def _rename_with_retry(src: str, dst: str, *, attempts: int = 10, delay_s: float = 0.05) -> None:
+        for attempt in range(attempts):
+            try:
+                os.rename(src, dst)
+                return
+            except PermissionError:
+                if attempt == attempts - 1:
+                    raise
+                time.sleep(delay_s)
+
+    def _parse_workspace_edit_ops(
+        self,
+        workspace_edit: ls_types.WorkspaceEdit,
+        allowed_roots: list[str],
+    ) -> list["_ParsedTextDocumentEdit | _ParsedDeleteFile | _ParsedRenameFile | _ParsedCreateFile"]:
+        ops: list[
+            LanguageServerCodeEditor._ParsedTextDocumentEdit
+            | LanguageServerCodeEditor._ParsedDeleteFile
+            | LanguageServerCodeEditor._ParsedRenameFile
+            | LanguageServerCodeEditor._ParsedCreateFile
+        ] = []
+
+        # Strict LSP 3.17 precedence: execute ONLY `documentChanges` in array order when present;
+        # `changes` is strictly a fallback when `documentChanges` is absent.
+        if "documentChanges" in workspace_edit and workspace_edit["documentChanges"] is not None:
             for change in workspace_edit["documentChanges"]:
+                if not isinstance(change, dict):
+                    raise ValueError(f"Invalid documentChange entry: {change!r}")
                 if "textDocument" in change and "edits" in change:
-                    operations.append(self.EditOperationFileTextEdits(self, change["textDocument"]["uri"], change["edits"]))
+                    edits_list = list(change["edits"])
+                    if not edits_list:
+                        continue
+                    uri = change["textDocument"]["uri"]
+                    abs_path = self._validate_and_resolve_uri(uri, allowed_roots, forbid_symlink=True)
+                    ops.append(self._ParsedTextDocumentEdit(uri=uri, abs_path=abs_path, edits=edits_list))
                 elif "kind" in change:
-                    if change["kind"] == "rename":
-                        operations.append(self.EditOperationRenameFile(self, change["oldUri"], change["newUri"]))
+                    kind = change["kind"]
+                    options = change.get("options")
+                    if kind == "delete":
+                        uri = change["uri"]
+                        abs_path = self._validate_and_resolve_uri(uri, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
+                        ops.append(
+                            self._ParsedDeleteFile(
+                                uri=uri,
+                                abs_path=abs_path,
+                                recursive=self._parse_strict_bool_option(options, "recursive", False),
+                                ignore_if_not_exists=self._parse_strict_bool_option(options, "ignoreIfNotExists", False),
+                            )
+                        )
+                    elif kind == "rename":
+                        old_uri = change["oldUri"]
+                        new_uri = change["newUri"]
+                        old_abs = self._validate_and_resolve_uri(old_uri, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
+                        new_abs = self._validate_and_resolve_uri(new_uri, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
+                        ops.append(
+                            self._ParsedRenameFile(
+                                old_uri=old_uri,
+                                old_abs_path=old_abs,
+                                new_uri=new_uri,
+                                new_abs_path=new_abs,
+                                overwrite=self._parse_strict_bool_option(options, "overwrite", False),
+                                ignore_if_exists=self._parse_strict_bool_option(options, "ignoreIfExists", False),
+                            )
+                        )
+                    elif kind == "create":
+                        uri = change["uri"]
+                        abs_path = self._validate_and_resolve_uri(uri, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
+                        ops.append(
+                            self._ParsedCreateFile(
+                                uri=uri,
+                                abs_path=abs_path,
+                                overwrite=self._parse_strict_bool_option(options, "overwrite", False),
+                                ignore_if_exists=self._parse_strict_bool_option(options, "ignoreIfExists", False),
+                            )
+                        )
                     else:
                         raise ValueError(f"Unhandled document change kind: {change}; Please report to Serena developers.")
                 else:
                     raise ValueError(f"Unhandled document change format: {change}; Please report to Serena developers.")
+        elif "changes" in workspace_edit and workspace_edit["changes"] is not None:
+            for uri, edits in workspace_edit["changes"].items():
+                edits_list = list(edits)
+                if not edits_list:
+                    continue
+                abs_path = self._validate_and_resolve_uri(uri, allowed_roots, forbid_symlink=True)
+                ops.append(self._ParsedTextDocumentEdit(uri=uri, abs_path=abs_path, edits=edits_list))
 
-        return operations
+        return ops
 
-    def _apply_workspace_edit(self, workspace_edit: ls_types.WorkspaceEdit) -> int:
+    def _apply_text_edits_to_raw_bytes(
+        self,
+        orig_bytes: bytes,
+        edits: list[ls_types.TextEdit],
+        *,
+        strip_utf8_bom: bool = False,
+    ) -> bytes:
+        # Preserve untouched CRLF/LF/CR line terminators + `newText` verbatim (TextStepper &
+        # TextUtils.apply_lsp_text_edits handle CRLF, CR, and LF natively).
+        # BOM coordinate policy:
+        # - `utf-8-sig` projects (and servers that explicitly strip UTF-8 BOM before computing
+        #   LSP positions, e.g. MATLAB LS): strip BOM before resolving positions, decode/encode
+        #   body as plain `utf-8`, and restore the BOM iff it was originally present.
+        # - Plain `utf-8` projects on generic LSP servers: keep U+FEFF in the decoded text so
+        #   first-line LSP column offsets match `FileUtils.read_file(..., "utf-8")` verbatim.
+        try:
+            codec_name = codecs.lookup(self.encoding).name
+        except LookupError:
+            codec_name = self.encoding.lower()
+        if codec_name == "utf-8-sig" or (codec_name == "utf-8" and strip_utf8_bom):
+            has_bom = orig_bytes.startswith(b"\xef\xbb\xbf")
+            body_bytes = orig_bytes[3:] if has_bom else orig_bytes
+            decoded = body_bytes.decode("utf-8")
+            updated = TextUtils.apply_lsp_text_edits(decoded, [cast(dict, e) for e in edits])
+            encoded = updated.encode("utf-8")
+            return (b"\xef\xbb\xbf" + encoded) if has_bom else encoded
+        decoded = orig_bytes.decode(self.encoding)
+        updated = TextUtils.apply_lsp_text_edits(decoded, [cast(dict, e) for e in edits])
+        return updated.encode(self.encoding)
+
+    @staticmethod
+    def _collect_descendant_file_paths_lexical(dir_path: str) -> list[str]:
+        """Collects lexical absolute paths of descendant entries without following symlinks; raises on walk errors."""
+        paths: list[str] = []
+        if not os.path.isdir(dir_path) or os.path.islink(dir_path):
+            return paths
+
+        def _raise_walk_error(err: OSError) -> None:
+            raise err
+
+        for root, _dirs, files in os.walk(dir_path, followlinks=False, onerror=_raise_walk_error):
+            for fname in sorted(files):
+                paths.append(os.path.abspath(os.path.join(root, fname)))
+        return paths
+
+    @staticmethod
+    def _exact_case_lexists(lex_path: str, *, _dir_cache: dict[str, set[str]] | None = None) -> bool:
+        """Full multi-component case-exact existence check (catches ancestor case-only renames on Windows)."""
+        if not os.path.lexists(lex_path):
+            return False
+        if sys.platform != "win32":
+            return True
+        abs_path = os.path.abspath(lex_path)
+        drive, tail = os.path.splitdrive(abs_path)
+        cur = (drive + os.sep) if drive else os.sep
+        parts = [p for p in tail.split(os.sep) if p]
+        for part in parts:
+            if _dir_cache is not None and cur in _dir_cache:
+                names = _dir_cache[cur]
+            else:
+                try:
+                    names = set(os.listdir(cur))
+                except OSError:
+                    return True
+                if _dir_cache is not None:
+                    _dir_cache[cur] = names
+            if part not in names:
+                return False
+            cur = os.path.join(cur, part)
+        return True
+
+    @staticmethod
+    def _resolve_actual_on_disk_casing(lex_path: str, *, preserve_basename: bool = False) -> str:
         """
-        Applies a WorkspaceEdit
+        Resolves the actual on-disk casing for every existing path component on Windows
+        (stopping at the first absent component, or preserving the final basename verbatim
+        when ``preserve_basename=True`` for case-only rename destinations).
+        """
+        abs_path = os.path.abspath(lex_path)
+        if sys.platform != "win32":
+            return abs_path
+        if preserve_basename:
+            parent, base = os.path.split(abs_path)
+            if not base:
+                return abs_path
+            return os.path.join(LanguageServerCodeEditor._resolve_actual_on_disk_casing(parent, preserve_basename=False), base)
+        drive, tail = os.path.splitdrive(abs_path)
+        cur = (drive.upper() + os.sep) if drive else os.sep
+        parts = [p for p in tail.split(os.sep) if p]
+        for idx, part in enumerate(parts):
+            try:
+                entries = os.listdir(cur)
+            except OSError:
+                return os.path.join(cur, *parts[idx:])
+            if part in entries:
+                cur = os.path.join(cur, part)
+            else:
+                part_cf = part.casefold()
+                matched = next((name for name in entries if name.casefold() == part_cf), None)
+                if matched is None:
+                    return os.path.join(cur, *parts[idx:])
+                cur = os.path.join(cur, matched)
+        return cur
+
+    @classmethod
+    def _exact_case_path_kind(
+        cls,
+        lex_path: str,
+        *,
+        _dir_cache: dict[str, set[str]] | None = None,
+    ) -> Literal["absent", "file", "dir"]:
+        if not cls._exact_case_lexists(lex_path, _dir_cache=_dir_cache):
+            return "absent"
+        return "dir" if (os.path.isdir(lex_path) and not os.path.islink(lex_path)) else "file"
+
+    @classmethod
+    def _derive_final_state_events(
+        cls,
+        initial_path_state: dict[str, tuple[str, Literal["absent", "file", "dir"]]],
+    ) -> tuple[list[str], list[str], list[str]]:
+        """
+        Derives exact (deleted_uris, created_uris, changed_uris) strictly by comparing
+        initial vs. final exact-case disk kind (``absent``, ``file``, ``dir``):
+        - absent -> absent: no event
+        - absent -> file|dir: Created
+        - file|dir -> absent: Deleted
+        - file <-> dir replacement: Deleted + Created
+        - file -> file: Changed
+        - dir -> dir: no event (descendants tracked individually)
+        """
+        deleted_uris: list[str] = []
+        created_uris: list[str] = []
+        changed_uris: list[str] = []
+        dir_cache: dict[str, set[str]] = {}
+        for lex_path, kind_before in initial_path_state.values():
+            uri_lex = Path(lex_path).as_uri()
+            kind_after = cls._exact_case_path_kind(lex_path, _dir_cache=dir_cache)
+            if kind_before == "absent" and kind_after == "absent":
+                continue
+            if kind_before == "absent" and kind_after != "absent":
+                created_uris.append(uri_lex)
+            elif kind_before != "absent" and kind_after == "absent":
+                deleted_uris.append(uri_lex)
+            elif kind_before != kind_after:
+                # Same-path file <-> directory replacement: emit BOTH Deleted and Created
+                deleted_uris.append(uri_lex)
+                created_uris.append(uri_lex)
+            elif kind_after == "file":
+                changed_uris.append(uri_lex)
+        return deleted_uris, created_uris, changed_uris
+
+    @staticmethod
+    def _restore_file_bytes_if_changed(target_path: str, orig_bytes: bytes) -> None:
+        """State-aware file restore: skips rewriting when current disk bytes already equal ``orig_bytes``."""
+        try:
+            if os.path.isfile(target_path) and not os.path.islink(target_path) and Path(target_path).read_bytes() == orig_bytes:
+                return
+        except OSError:
+            pass
+        write_bytes_atomic(target_path, orig_bytes, forbid_symlink=True)
+
+    @classmethod
+    def _collect_descendant_file_uris(cls, dir_path: str) -> list[str]:
+        return [Path(p).as_uri() for p in cls._collect_descendant_file_paths_lexical(dir_path)]
+
+    @staticmethod
+    def _makedirs_journaled(target_dir: str, rollback_actions: list[Callable[[], None]]) -> None:
+        """Creates missing parent directories top-down and journals removal of every directory actually created."""
+        if not target_dir or os.path.isdir(target_dir):
+            return
+        missing: list[str] = []
+        cur = os.path.abspath(target_dir)
+        while cur and not os.path.lexists(cur):
+            missing.append(cur)
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        if cur and os.path.lexists(cur) and not os.path.isdir(cur):
+            raise NotADirectoryError(f"Cannot create parent directory because ancestor is not a directory: {cur!r}")
+        for d in reversed(missing):
+            rollback_actions.append(lambda p=d: os.rmdir(p) if os.path.isdir(p) else None)
+            os.mkdir(d)
+
+    def _finalize_post_mutation_sync(
+        self,
+        lang_server: SolidLanguageServer,
+        mutated_abs_paths: set[Path],
+        dir_prefixes: list[str],
+        deleted_uris: list[str],
+        created_uris: list[str],
+        changed_uris: list[str],
+        *,
+        poll_lock_held: bool = False,
+    ) -> list[str]:
+        """
+        Shared final-state synchronization sequence used on BOTH commit and rollback:
+        1. Purge Serena raw/high-level symbol + diagnostic caches for all old/new paths.
+        2. Publish ONE single `workspace/didChangeWatchedFiles` batch (`Deleted` before `Created` before `Changed`).
+        3. Atomically update `LanguageServerFileChangeNotifier` polling baseline.
+        4. Await ONE `sync_after_workspace_mutation` barrier.
+        """
+        lang_server.invalidate_caches_for_paths(mutated_abs_paths, dir_prefixes)
+
+        # Build single ordered watched-file batch: Deleted -> Created -> Changed
+        changes: list[FileEvent] = []
+        seen_events: set[tuple[str, int]] = set()
+        for uri in deleted_uris:
+            key = (uri, int(FileChangeType.Deleted))
+            if key not in seen_events:
+                seen_events.add(key)
+                changes.append({"uri": uri, "type": FileChangeType.Deleted})
+        for uri in created_uris:
+            key = (uri, int(FileChangeType.Created))
+            if key not in seen_events:
+                seen_events.add(key)
+                changes.append({"uri": uri, "type": FileChangeType.Created})
+        for uri in changed_uris:
+            key = (uri, int(FileChangeType.Changed))
+            if key not in seen_events:
+                seen_events.add(key)
+                changes.append({"uri": uri, "type": FileChangeType.Changed})
+
+        if changes and lang_server.is_running():
+            lang_server.server.notify.did_change_watched_files({"changes": changes})
+
+        ls_manager = getattr(self.project, "language_server_manager", None)
+        if ls_manager is not None and hasattr(ls_manager, "update_file_change_baseline"):
+            if poll_lock_held:
+                try:
+                    ls_manager.update_file_change_baseline(list(mutated_abs_paths), _poll_lock_held=True)
+                except TypeError:
+                    ls_manager.update_file_change_baseline(list(mutated_abs_paths))
+            else:
+                ls_manager.update_file_change_baseline(list(mutated_abs_paths))
+
+        all_changed_uris = list(dict.fromkeys([*deleted_uris, *created_uris, *changed_uris]))
+        sync_res = lang_server.sync_after_workspace_mutation(all_changed_uris)
+        if not sync_res.synced:
+            raise CommittedSyncFailedError(
+                executed_operations=[],
+                failed_uris=list(sync_res.failed_uris) if sync_res.failed_uris else all_changed_uris,
+                reason=sync_res.reason or "Post-mutation server synchronization failed.",
+            )
+        return all_changed_uris
+
+    def _apply_workspace_edit_plan(
+        self,
+        lang_server: SolidLanguageServer,
+        plan: WorkspaceEditPlan,
+    ) -> "LanguageServerCodeEditor.WorkspaceEditApplyResult":
+        """
+        Applies a typed :class:`WorkspaceEditPlan` transactionally under
+        ``transaction_lock -> _poll_lock -> buffer_reservation_lock``, implementing the
+        close-and-settle freshness sealing protocol, full pre-write touched-file SHA-256
+        verification (with rename identity propagation), BaseException-safe mutation primitives
+        and case-only renames, exact initial-vs-final rollback event derivation, persistent
+        exclusion of surviving staging backups, and distinct :class:`CommittedSyncFailedError`
+        reporting.
+        """
+        allowed_roots = self._get_allowed_roots(lang_server)
+        ops = self._parse_workspace_edit_ops(plan.workspace_edit, allowed_roots)
+        if not ops:
+            return self.WorkspaceEditApplyResult()
+
+        # Reserve prefixes for EVERY RenameFile old/new path and EVERY recursive or existing-dir
+        # DeleteFile regardless of initial existence/type so chained directory ops (A->B, B->C)
+        # never leave destination descendants unreserved or evade require_no_open_buffers.
+        exact_paths: list[str] = []
+        dir_prefixes: list[str] = []
+        for op in ops:
+            if isinstance(op, self._ParsedTextDocumentEdit | self._ParsedCreateFile):
+                exact_paths.append(op.abs_path)
+            elif isinstance(op, self._ParsedDeleteFile):
+                exact_paths.append(op.abs_path)
+                if op.recursive or (os.path.isdir(op.abs_path) and not os.path.islink(op.abs_path)):
+                    dir_prefixes.append(op.abs_path)
+            elif isinstance(op, self._ParsedRenameFile):
+                exact_paths.append(op.old_abs_path)
+                exact_paths.append(op.new_abs_path)
+                dir_prefixes.append(op.old_abs_path)
+                dir_prefixes.append(op.new_abs_path)
+
+        tx_lock = lang_server._ensure_reservation_state()[0]
+        ls_manager = getattr(self.project, "language_server_manager", None)
+        if ls_manager is not None and hasattr(ls_manager, "hold_file_change_poll_lock"):
+            has_poll_lock_ctx = True
+            poll_lock_ctx = ls_manager.hold_file_change_poll_lock()
+        else:
+            has_poll_lock_ctx = False
+            poll_lock_ctx = nullcontext()
+
+        # Strict lock acquisition order: transaction_lock -> _poll_lock -> buffer_reservation_lock
+        with tx_lock, poll_lock_ctx, lang_server.reserve_paths(exact_paths, dir_prefixes, require_no_open_buffers=True) as tx_token:
+            # 1. Server-side close-and-settle freshness sealing (`validate_plan_freshness`)
+            expected_hashes_by_norm: dict[str, str] | None = None
+            if plan.plan_token is not None:
+                closed_planning_uris = list(dict.fromkeys([*plan.opened_for_planning_uris, *plan.plan_token.opened_for_planning_uris]))
+                freshness = lang_server.validate_plan_freshness(plan, closed_planning_uris)
+                if not freshness.fresh:
+                    stale_suffix = f" (stale: {', '.join(freshness.stale_uris)})" if freshness.stale_uris else ""
+                    raise ValueError(
+                        f"Mutation plan is stale and was not applied: {freshness.reason or 'workspace state changed'}{stale_suffix}"
+                    )
+
+                expected_hashes_by_norm = {}
+                for touched_uri, expected_sha in plan.plan_token.touched_file_hashes.items():
+                    touched_abs = self._validate_and_resolve_uri(touched_uri, allowed_roots, forbid_symlink=True)
+                    expected_hashes_by_norm[os.path.normcase(os.path.realpath(touched_abs))] = expected_sha
+
+            strip_bom_policy = bool(
+                lang_server.strips_utf8_bom_in_document_positions()
+                if hasattr(lang_server, "strips_utf8_bom_in_document_positions")
+                else False
+            )
+
+            # 2. Faithful ordered preflight simulation BEFORE mutating any byte on disk.
+            #    Simulates virtual file contents, path kinds (`absent`/`file`/`dir`), exact
+            #    `ignoreIfExists`/`ignoreIfNotExists` skip semantics, and full directory-tree
+            #    deletion/move/overwrite transitions across ordered `documentChanges`.
+            # norm_key -> (kind, bytes_if_file_else_None, is_from_disk_untouched)
+            sim_state: dict[str, tuple[Literal["absent", "file", "dir"], bytes | None, bool]] = {}
+            materialized_disk_dirs: set[str] = set()
+            required_existing_file_norms: set[str] = set()
+
+            def _sim_norm(abs_path: str) -> str:
+                return os.path.normcase(os.path.realpath(abs_path))
+
+            def _sim_materialize_dir_from_disk(dir_abs: str) -> None:
+                dir_norm = _sim_norm(dir_abs)
+                if dir_norm in materialized_disk_dirs:
+                    return
+                materialized_disk_dirs.add(dir_norm)
+                if not os.path.isdir(dir_abs) or os.path.islink(dir_abs):
+                    return
+                if dir_norm not in sim_state:
+                    sim_state[dir_norm] = ("dir", None, True)
+
+                def _raise_err(err: OSError) -> None:
+                    raise err
+
+                for walk_root, walk_dirs, walk_files in os.walk(dir_abs, followlinks=False, onerror=_raise_err):
+                    root_norm = _sim_norm(walk_root)
+                    if root_norm not in sim_state:
+                        sim_state[root_norm] = ("dir", None, True)
+                    materialized_disk_dirs.add(root_norm)
+                    for dname in walk_dirs:
+                        d_abs = os.path.join(walk_root, dname)
+                        d_norm = _sim_norm(d_abs)
+                        if d_norm not in sim_state:
+                            sim_state[d_norm] = ("dir", None, True)
+                    for fname in sorted(walk_files):
+                        f_abs = os.path.join(walk_root, fname)
+                        f_norm = _sim_norm(f_abs)
+                        if f_norm not in sim_state:
+                            if not os.path.islink(f_abs) and os.path.isfile(f_abs):
+                                sim_state[f_norm] = ("file", Path(f_abs).read_bytes(), True)
+                            else:
+                                sim_state[f_norm] = ("file", None, True)
+
+            def _sim_get(abs_path: str) -> tuple[Literal["absent", "file", "dir"], bytes | None, bool]:
+                norm = _sim_norm(abs_path)
+                if norm in sim_state:
+                    return sim_state[norm]
+                # Check if any ancestor was deleted/overwritten in simulation without re-creating this path
+                cur = os.path.dirname(os.path.abspath(abs_path))
+                while cur:
+                    cur_norm = _sim_norm(cur)
+                    cur_entry = sim_state.get(cur_norm)
+                    if cur_entry is not None and cur_entry[0] != "dir":
+                        return ("absent", None, False)
+                    if cur_norm in materialized_disk_dirs:
+                        # Ancestor was fully materialized from disk; absence from sim_state means absent!
+                        return ("absent", None, False)
+                    parent = os.path.dirname(cur)
+                    if parent == cur:
+                        break
+                    cur = parent
+                if not os.path.lexists(abs_path):
+                    return ("absent", None, False)
+                if os.path.isdir(abs_path) and not os.path.islink(abs_path):
+                    entry: tuple[Literal["absent", "file", "dir"], bytes | None, bool] = ("dir", None, True)
+                    sim_state[norm] = entry
+                    return entry
+                raw = Path(abs_path).read_bytes() if (not os.path.islink(abs_path) and os.path.isfile(abs_path)) else None
+                entry = ("file", raw, True)
+                sim_state[norm] = entry
+                return entry
+
+            def _sim_ensure_parent_dirs(abs_path: str) -> None:
+                ancestors: list[str] = []
+                cur = os.path.dirname(os.path.abspath(abs_path))
+                while cur:
+                    ancestors.append(cur)
+                    parent = os.path.dirname(cur)
+                    if parent == cur:
+                        break
+                    cur = parent
+                for anc in reversed(ancestors):
+                    anc_kind, _, _ = _sim_get(anc)
+                    if anc_kind == "file":
+                        raise NotADirectoryError(f"Cannot create parent directory because ancestor is a file: {anc!r}")
+                    if anc_kind == "absent":
+                        sim_state[_sim_norm(anc)] = ("dir", None, False)
+
+            def _sim_delete_tree(abs_path: str, *, record_required_hashes: bool) -> None:
+                _sim_materialize_dir_from_disk(abs_path)
+                norm = _sim_norm(abs_path)
+                pfx = norm.rstrip(os.sep) + os.sep
+                for k in list(sim_state.keys()):
+                    if k == norm or k.startswith(pfx):
+                        k_kind, k_bytes, k_from_disk = sim_state[k]
+                        if record_required_hashes and k_kind == "file" and k_from_disk and k_bytes is not None:
+                            required_existing_file_norms.add(k)
+                        sim_state[k] = ("absent", None, False)
+                materialized_disk_dirs.add(norm)
+
+            for op in ops:
+                if isinstance(op, self._ParsedTextDocumentEdit):
+                    self._validate_and_canonicalize_path(op.abs_path, allowed_roots, forbid_symlink=True)
+                    norm = _sim_norm(op.abs_path)
+                    kind, cur_bytes, from_disk = _sim_get(op.abs_path)
+                    if kind != "file" or cur_bytes is None:
+                        raise FileNotFoundError(f"TextDocumentEdit target does not exist: {op.abs_path!r}")
+                    if from_disk:
+                        required_existing_file_norms.add(norm)
+                    # Validate & apply edits sequentially against simulated bytes without mutating disk!
+                    updated_bytes = self._apply_text_edits_to_raw_bytes(cur_bytes, op.edits, strip_utf8_bom=strip_bom_policy)
+                    sim_state[norm] = ("file", updated_bytes, False)
+
+                elif isinstance(op, self._ParsedDeleteFile):
+                    self._validate_and_canonicalize_path(op.abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
+                    norm = _sim_norm(op.abs_path)
+                    kind, cur_bytes, from_disk = _sim_get(op.abs_path)
+                    if kind == "absent":
+                        if op.ignore_if_not_exists:
+                            continue
+                        raise FileNotFoundError(f"DeleteFile target does not exist: {op.abs_path!r}")
+                    if kind == "dir":
+                        _sim_materialize_dir_from_disk(op.abs_path)
+                        pfx = norm.rstrip(os.sep) + os.sep
+                        if not op.recursive:
+                            remaining_child = next(
+                                (k for k, v in sim_state.items() if k.startswith(pfx) and v[0] != "absent"),
+                                None,
+                            )
+                            if remaining_child is not None:
+                                raise OSError(
+                                    f"Refusing non-recursive DeleteFile on non-empty directory {op.abs_path!r} "
+                                    f"(remaining entry: {remaining_child!r})"
+                                )
+                            sim_state[norm] = ("absent", None, False)
+                        else:
+                            _sim_delete_tree(op.abs_path, record_required_hashes=True)
+                    else:
+                        if from_disk and cur_bytes is not None:
+                            required_existing_file_norms.add(norm)
+                        sim_state[norm] = ("absent", None, False)
+
+                elif isinstance(op, self._ParsedRenameFile):
+                    old_canonical = self._validate_and_canonicalize_path(
+                        op.old_abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True
+                    )
+                    new_canonical = self._validate_and_canonicalize_path(
+                        op.new_abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True
+                    )
+                    old_norm = _sim_norm(old_canonical)
+                    new_norm = _sim_norm(new_canonical)
+                    old_kind, old_bytes, old_from_disk = _sim_get(old_canonical)
+                    if old_kind == "absent":
+                        raise FileNotFoundError(f"RenameFile source does not exist: {op.old_abs_path!r}")
+                    old_drive, old_tail = os.path.splitdrive(old_canonical)
+                    new_drive, new_tail = os.path.splitdrive(new_canonical)
+                    if old_drive.upper() == new_drive.upper() and old_tail == new_tail:
+                        continue
+                    if (
+                        os.path.lexists(old_canonical)
+                        and os.path.lexists(new_canonical)
+                        and os.path.samefile(old_canonical, new_canonical)
+                        and os.path.basename(old_canonical) == os.path.basename(new_canonical)
+                        and os.path.samefile(os.path.dirname(old_canonical), os.path.dirname(new_canonical))
+                    ):
+                        continue
+                    is_same_file_case_only = old_norm == new_norm or (
+                        os.path.lexists(old_canonical) and os.path.lexists(new_canonical) and os.path.samefile(old_canonical, new_canonical)
+                    )
+                    if is_same_file_case_only:
+                        if old_kind == "file" and old_from_disk and old_bytes is not None:
+                            required_existing_file_norms.add(old_norm)
+                        elif old_kind == "dir":
+                            _sim_materialize_dir_from_disk(old_canonical)
+                            old_pfx = old_norm.rstrip(os.sep) + os.sep
+                            for k, (k_kind, k_bytes, k_from_disk) in sim_state.items():
+                                if k.startswith(old_pfx) and k_kind == "file" and k_from_disk and k_bytes is not None:
+                                    required_existing_file_norms.add(k)
+                        continue
+
+                    if old_kind == "dir" and new_norm.startswith(old_norm.rstrip(os.sep) + os.sep):
+                        raise OSError(f"Cannot rename directory {old_canonical!r} into its own descendant {new_canonical!r}")
+
+                    new_kind, new_bytes, new_from_disk = _sim_get(new_canonical)
+                    if new_kind != "absent":
+                        if op.ignore_if_exists and not op.overwrite:
+                            # Exact execution parity: skip rename completely without deleting source!
+                            continue
+                        if not op.overwrite:
+                            raise FileExistsError(f"RenameFile destination already exists: {op.new_abs_path!r}")
+                        if new_kind == "dir":
+                            _sim_delete_tree(new_canonical, record_required_hashes=True)
+                        else:
+                            if new_from_disk and new_bytes is not None:
+                                required_existing_file_norms.add(new_norm)
+                            sim_state[new_norm] = ("absent", None, False)
+
+                    _sim_ensure_parent_dirs(new_canonical)
+                    if old_kind == "dir":
+                        _sim_materialize_dir_from_disk(old_canonical)
+                        old_pfx = old_norm.rstrip(os.sep) + os.sep
+                        new_pfx = new_norm.rstrip(os.sep) + os.sep
+                        moved_entries: list[tuple[str, tuple[Literal["absent", "file", "dir"], bytes | None, bool]]] = []
+                        for k in list(sim_state.keys()):
+                            if k == old_norm or k.startswith(old_pfx):
+                                k_kind, k_bytes, k_from_disk = sim_state[k]
+                                if k_kind == "file" and k_from_disk and k_bytes is not None:
+                                    required_existing_file_norms.add(k)
+                                if k_kind != "absent":
+                                    rel = k[len(old_pfx) :] if k.startswith(old_pfx) else ""
+                                    dest_k = new_norm if k == old_norm else (new_pfx + rel)
+                                    moved_entries.append((dest_k, (k_kind, k_bytes, False)))
+                                sim_state[k] = ("absent", None, False)
+                        materialized_disk_dirs.add(old_norm)
+                        materialized_disk_dirs.add(new_norm)
+                        for dest_k, dest_val in moved_entries:
+                            sim_state[dest_k] = dest_val
+                    else:
+                        if old_from_disk and old_bytes is not None:
+                            required_existing_file_norms.add(old_norm)
+                        sim_state[old_norm] = ("absent", None, False)
+                        sim_state[new_norm] = ("file", old_bytes, False)
+
+                elif isinstance(op, self._ParsedCreateFile):
+                    self._validate_and_canonicalize_path(op.abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
+                    norm = _sim_norm(op.abs_path)
+                    kind, cur_bytes, from_disk = _sim_get(op.abs_path)
+                    if kind != "absent":
+                        if kind == "dir":
+                            raise IsADirectoryError(f"CreateFile destination is an existing directory: {op.abs_path!r}")
+                        if op.ignore_if_exists and not op.overwrite:
+                            continue
+                        if not op.overwrite:
+                            raise FileExistsError(f"CreateFile destination already exists: {op.abs_path!r}")
+                        if from_disk and cur_bytes is not None:
+                            required_existing_file_norms.add(norm)
+                    _sim_ensure_parent_dirs(op.abs_path)
+                    sim_state[norm] = ("file", b"", False)
+
+            # Enforce complete touchedFileHashes coverage for every existing file touched by a token-bound plan
+            if expected_hashes_by_norm is not None:
+                missing_hashes = required_existing_file_norms - set(expected_hashes_by_norm.keys())
+                if missing_hashes:
+                    raise ValueError(
+                        f"Pre-write verification failed: planToken.touchedFileHashes is missing {len(missing_hashes)} touched file(s)."
+                    )
+
+            # Active expected-current SHA-256 map: every mutation verifies against the current expected
+            # digest (never suppressing later checks) and updates the expected digest after transaction-
+            # owned writes, creates, deletes, and renames (including directory descendants).
+            current_expected_hashes: dict[str, str] | None = dict(expected_hashes_by_norm) if expected_hashes_by_norm is not None else None
+
+            def _verify_file_bytes(abs_path: str, raw_bytes: bytes) -> str:
+                actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+                if current_expected_hashes is None:
+                    return actual_sha
+                norm = os.path.normcase(os.path.realpath(abs_path))
+                expected_sha = current_expected_hashes.get(norm)
+                if expected_sha is None:
+                    raise ValueError(f"Pre-write verification failed: no expected SHA-256 hash recorded for {abs_path!r}.")
+                if actual_sha != expected_sha:
+                    raise ValueError(
+                        f"Pre-write content hash mismatch for {abs_path!r}; file changed externally, aborting without modifying disk."
+                    )
+                return actual_sha
+
+            def _set_expected_hash(abs_path: str, sha_hex: str) -> None:
+                if current_expected_hashes is None:
+                    return
+                current_expected_hashes[os.path.normcase(os.path.realpath(abs_path))] = sha_hex
+
+            def _clear_expected_hash(abs_path: str, *, is_dir: bool = False) -> None:
+                if current_expected_hashes is None:
+                    return
+                norm = os.path.normcase(os.path.realpath(abs_path))
+                current_expected_hashes.pop(norm, None)
+                if is_dir:
+                    pfx = norm.rstrip(os.sep) + os.sep
+                    for k in [key for key in current_expected_hashes if key.startswith(pfx)]:
+                        current_expected_hashes.pop(k, None)
+
+            # 3. Execute disk mutations sequentially with BaseException-safe pre-installed rollback
+            #    primitives & exact per-path initial-state snapshots (for BOTH commit and rollback events).
+            rollback_actions: list[Callable[[], None]] = []
+            # (backup_dir_raw, normalized_reserved_prefix_key) cleaned up ONLY after commit or successful restore
+            commit_cleanup_backups: list[tuple[str, str | tuple[str, ...]]] = []
+            # (raw_path, normalized_reserved_prefix_key) for every dynamic reservation; promoted to persistent
+            # exclusion if the backing staging path still exists on disk when the transaction exits!
+            dynamic_reserved_entries: list[tuple[str, str | tuple[str, ...]]] = []
+            executed_ops_desc: list[str] = []
+            mutated_abs_paths: set[Path] = set()
+            # exact lexical abs_path -> (lexical_abs_path, initial_kind) for exact initial-vs-final event derivation
+            initial_path_state: dict[str, tuple[str, Literal["absent", "file", "dir"]]] = {}
+
+            def _record_initial_path(abs_path: str, *, preserve_basename: bool = False) -> str:
+                lex = self._resolve_actual_on_disk_casing(abs_path, preserve_basename=preserve_basename)
+                if lex not in initial_path_state:
+                    initial_path_state[lex] = (lex, self._exact_case_path_kind(lex))
+                return lex
+
+            def _make_dir_restore_action(
+                backup_dir: str,
+                backup_target: str,
+                dst_path: str,
+                res_prefix: str | tuple[str, ...],
+            ) -> Callable[[], None]:
+                def _restore() -> None:
+                    if os.path.lexists(backup_target):
+                        try:
+                            self._rename_with_retry(backup_target, dst_path)
+                        except BaseException as err:
+                            # Keep surviving backup permanently excluded from polling so duplicate sources are never indexed
+                            lang_server.add_persistent_excluded_prefix(backup_dir)
+                            raise OSError(
+                                f"Failed to restore backup for {dst_path!r} (backup preserved at {backup_target!r}): {err}"
+                            ) from err
+                    if os.path.lexists(backup_dir):
+                        try:
+                            shutil.rmtree(backup_dir)
+                        except BaseException as rm_err:
+                            lang_server.add_persistent_excluded_prefix(backup_dir)
+                            raise OSError(f"Restored {dst_path!r} but failed to remove staging dir {backup_dir!r}: {rm_err}") from rm_err
+                    lang_server.remove_reserved_prefix(tx_token, res_prefix)
+
+                return _restore
+
+            def _stage_dir_for_rollback_and_journal(dir_abs: str) -> None:
+                backup_parent = os.path.dirname(dir_abs) or "."
+                backup_dir = tempfile.mkdtemp(prefix=".serena_rollback_", dir=backup_parent)
+                res_prefix = lang_server.add_reserved_prefix(tx_token, backup_dir)
+                dynamic_reserved_entries.append((backup_dir, res_prefix))
+                backup_target = os.path.join(backup_dir, os.path.basename(dir_abs))
+                # Install state-aware rollback action BEFORE performing the rename so BaseException
+                # at any point after the syscall is guaranteed to restore `dir_abs`.
+                rollback_actions.append(_make_dir_restore_action(backup_dir, backup_target, dir_abs, res_prefix))
+                commit_cleanup_backups.append((backup_dir, res_prefix))
+                self._rename_with_retry(dir_abs, backup_target)
+
+            try:
+                for op in ops:
+                    if isinstance(op, self._ParsedTextDocumentEdit):
+                        target_path = self._validate_and_canonicalize_path(op.abs_path, allowed_roots, forbid_symlink=True)
+                        orig_bytes = Path(target_path).read_bytes()
+                        _verify_file_bytes(target_path, orig_bytes)
+                        new_bytes = self._apply_text_edits_to_raw_bytes(orig_bytes, op.edits, strip_utf8_bom=strip_bom_policy)
+                        _record_initial_path(target_path)
+                        # Install state-aware rollback BEFORE atomic write (immune to BaseException after syscall,
+                        # and skips no-op rewrite if the write failed before modifying disk).
+                        rollback_actions.append(lambda p=target_path, b=orig_bytes: self._restore_file_bytes_if_changed(p, b))
+                        write_bytes_atomic(target_path, new_bytes, forbid_symlink=True)
+                        _set_expected_hash(target_path, hashlib.sha256(new_bytes).hexdigest())
+                        mutated_abs_paths.add(Path(target_path))
+                        executed_ops_desc.append(f"edit:{target_path}")
+
+                    elif isinstance(op, self._ParsedDeleteFile):
+                        target_path = self._validate_and_canonicalize_path(
+                            op.abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True
+                        )
+                        if not os.path.lexists(target_path):
+                            if op.ignore_if_not_exists:
+                                continue
+                            raise FileNotFoundError(f"DeleteFile target does not exist: {target_path!r}")
+                        if os.path.islink(target_path):
+                            raise ValueError(f"Refusing to delete symbolic link: {target_path!r}")
+
+                        if os.path.isdir(target_path):
+                            desc_paths = self._collect_descendant_file_paths_lexical(target_path)
+                            for dp in desc_paths:
+                                if not os.path.islink(dp) and os.path.isfile(dp):
+                                    _verify_file_bytes(dp, Path(dp).read_bytes())
+                            for dp in desc_paths:
+                                _record_initial_path(dp)
+                            _record_initial_path(target_path)
+                            if op.recursive:
+                                _stage_dir_for_rollback_and_journal(target_path)
+                            else:
+                                rollback_actions.append(
+                                    lambda p=target_path: os.makedirs(p, exist_ok=True) if not os.path.lexists(p) else None
+                                )
+                                os.rmdir(target_path)
+                            _clear_expected_hash(target_path, is_dir=True)
+                            mutated_abs_paths.add(Path(target_path))
+                            executed_ops_desc.append(f"delete_dir:{target_path}")
+                        else:
+                            orig_bytes = Path(target_path).read_bytes()
+                            _verify_file_bytes(target_path, orig_bytes)
+                            _record_initial_path(target_path)
+                            rollback_actions.append(
+                                lambda p=target_path, b=orig_bytes: write_bytes_atomic(p, b, forbid_symlink=True)
+                                if not os.path.lexists(p)
+                                else None
+                            )
+                            os.unlink(target_path)
+                            _clear_expected_hash(target_path)
+                            mutated_abs_paths.add(Path(target_path))
+                            executed_ops_desc.append(f"delete:{target_path}")
+
+                    elif isinstance(op, self._ParsedRenameFile):
+                        old_path = self._validate_and_canonicalize_path(
+                            op.old_abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True
+                        )
+                        new_path = self._validate_and_canonicalize_path(
+                            op.new_abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True
+                        )
+                        if not os.path.lexists(old_path):
+                            raise FileNotFoundError(f"RenameFile source does not exist: {old_path!r}")
+
+                        # Detect identical lexical old/new URIs BEFORE source-casing resolution so
+                        # `RenameFile(foo.m -> foo.m)` on Windows with disk casing `Foo.m` is a true no-op.
+                        old_drive, old_tail = os.path.splitdrive(old_path)
+                        new_drive, new_tail = os.path.splitdrive(new_path)
+                        if old_drive.upper() == new_drive.upper() and old_tail == new_tail:
+                            continue
+                        if (
+                            os.path.lexists(new_path)
+                            and os.path.samefile(old_path, new_path)
+                            and os.path.basename(old_path) == os.path.basename(new_path)
+                            and os.path.samefile(os.path.dirname(old_path), os.path.dirname(new_path))
+                        ):
+                            continue
+
+                        # Detect exact no-op & Windows case-only rename BEFORE overwrite handling
+                        old_path = self._resolve_actual_on_disk_casing(old_path, preserve_basename=False)
+                        new_path_target = self._resolve_actual_on_disk_casing(new_path, preserve_basename=True)
+                        is_same_file = os.path.lexists(new_path_target) and os.path.samefile(old_path, new_path_target)
+                        if is_same_file:
+                            old_parent, old_base = os.path.dirname(old_path), os.path.basename(old_path)
+                            new_parent, new_base = os.path.dirname(new_path_target), os.path.basename(new_path_target)
+                            if os.path.samefile(old_parent, new_parent) and old_base == new_base:
+                                continue
+                            if (
+                                os.path.samefile(old_parent, new_parent)
+                                and old_base.casefold() == new_base.casefold()
+                                and not os.path.islink(old_path)
+                                and not os.path.islink(new_path_target)
+                            ):
+                                new_path = new_path_target
+                                is_dir_rename = os.path.isdir(old_path)
+                                old_desc_paths = self._collect_descendant_file_paths_lexical(old_path) if is_dir_rename else []
+                                verified_file_sha: str | None = None
+                                verified_desc_shas: list[tuple[str, str]] = []
+                                if not is_dir_rename and os.path.isfile(old_path):
+                                    verified_file_sha = _verify_file_bytes(old_path, Path(old_path).read_bytes())
+                                elif is_dir_rename:
+                                    for dp in old_desc_paths:
+                                        if not os.path.islink(dp) and os.path.isfile(dp):
+                                            dp_sha = _verify_file_bytes(dp, Path(dp).read_bytes())
+                                            verified_desc_shas.append((os.path.relpath(dp, old_path), dp_sha))
+
+                                _record_initial_path(old_path, preserve_basename=True)
+                                _record_initial_path(new_path, preserve_basename=True)
+                                if is_dir_rename:
+                                    for dp in old_desc_paths:
+                                        dp_actual = self._resolve_actual_on_disk_casing(dp)
+                                        if dp_actual not in initial_path_state:
+                                            initial_path_state[dp_actual] = (dp_actual, self._exact_case_path_kind(dp_actual))
+                                        rel_dp = os.path.relpath(dp_actual, old_path)
+                                        dest_dp = os.path.join(new_path, rel_dp)
+                                        if dest_dp not in initial_path_state:
+                                            initial_path_state[dest_dp] = (dest_dp, self._exact_case_path_kind(dest_dp))
+
+                                tmp_sibling = os.path.join(old_parent, f".serena_caserename_{uuid.uuid4().hex}_{new_base}")
+                                tmp_prefix = lang_server.add_reserved_prefix(tx_token, tmp_sibling)
+                                dynamic_reserved_entries.append((tmp_sibling, tmp_prefix))
+                                step2_state = {"attempted": False}
+
+                                # Pre-install BaseException-safe state-aware rollback BEFORE the first rename.
+                                # `step2_state["attempted"]` is set BEFORE step 2 syscall so an interrupt
+                                # right after step 2 completes still detects `dest` on disk and restores `orig`.
+                                def _rollback_case_only(
+                                    orig: str = old_path,
+                                    dest: str = new_path,
+                                    tmp: str = tmp_sibling,
+                                    t_pfx: str | tuple[str, ...] = tmp_prefix,
+                                    parent: str = old_parent,
+                                    state: dict[str, bool] = step2_state,
+                                ) -> None:
+                                    if os.path.lexists(tmp):
+                                        try:
+                                            self._rename_with_retry(tmp, orig)
+                                        except BaseException as err:
+                                            lang_server.add_persistent_excluded_prefix(tmp)
+                                            raise OSError(
+                                                f"Failed to restore case-only rename source {orig!r} from {tmp!r}: {err}"
+                                            ) from err
+                                        if not os.path.lexists(tmp):
+                                            lang_server.remove_reserved_prefix(tx_token, t_pfx)
+                                        return
+                                    if state["attempted"] and self._exact_case_lexists(dest) and not self._exact_case_lexists(orig):
+                                        undo_tmp = os.path.join(parent, f".serena_caseundo_{uuid.uuid4().hex}_{os.path.basename(orig)}")
+                                        undo_pfx = lang_server.add_reserved_prefix(tx_token, undo_tmp)
+                                        dynamic_reserved_entries.append((undo_tmp, undo_pfx))
+                                        try:
+                                            self._rename_with_retry(dest, undo_tmp)
+                                            self._rename_with_retry(undo_tmp, orig)
+                                        except BaseException as err:
+                                            if os.path.lexists(undo_tmp):
+                                                lang_server.add_persistent_excluded_prefix(undo_tmp)
+                                                raise OSError(
+                                                    f"Failed to undo case-only rename {dest!r} -> {orig!r} (staged at {undo_tmp!r}): {err}"
+                                                ) from err
+                                            raise
+                                        if not os.path.lexists(undo_tmp):
+                                            lang_server.remove_reserved_prefix(tx_token, undo_pfx)
+
+                                rollback_actions.append(_rollback_case_only)
+                                self._rename_with_retry(old_path, tmp_sibling)
+                                if os.path.lexists(new_path):
+                                    # Hardlink alias! Raising triggers outer rollback (`tmp_sibling -> old_path`)
+                                    # with full WorkspaceEditRollbackError protection if restore also fails.
+                                    raise FileExistsError(
+                                        f"Refusing case-only rename {old_path!r} -> {new_path!r}: destination is a distinct hardlink alias."
+                                    )
+                                step2_state["attempted"] = True
+                                self._rename_with_retry(tmp_sibling, new_path)
+                                if not os.path.lexists(tmp_sibling):
+                                    lang_server.remove_reserved_prefix(tx_token, tmp_prefix)
+
+                                # Propagate verified current SHA-256 digests to destination
+                                _clear_expected_hash(old_path, is_dir=is_dir_rename)
+                                if verified_file_sha is not None:
+                                    _set_expected_hash(new_path, verified_file_sha)
+                                elif is_dir_rename:
+                                    for rel_dp, dp_sha in verified_desc_shas:
+                                        _set_expected_hash(os.path.join(new_path, rel_dp), dp_sha)
+
+                                mutated_abs_paths.add(Path(old_path))
+                                mutated_abs_paths.add(Path(new_path))
+                                executed_ops_desc.append(f"rename:{old_path}->{new_path}")
+                                continue
+
+                        # Use resolved existing parent casing + exact requested destination basename so
+                        # Windows case-alias overwrites (`a.m -> b.m` over `B.m`) track BOTH `B.m` and `b.m`.
+                        new_path = new_path_target
+                        if os.path.lexists(new_path):
+                            if op.ignore_if_exists and not op.overwrite:
+                                continue
+                            if not op.overwrite:
+                                raise FileExistsError(f"RenameFile destination already exists: {new_path!r}")
+                            existing_new_path = self._resolve_actual_on_disk_casing(new_path, preserve_basename=False)
+                            if os.path.isdir(existing_new_path):
+                                new_existing_descs = self._collect_descendant_file_paths_lexical(existing_new_path)
+                                for dp in new_existing_descs:
+                                    if not os.path.islink(dp) and os.path.isfile(dp):
+                                        _verify_file_bytes(dp, Path(dp).read_bytes())
+                                for dp in new_existing_descs:
+                                    _record_initial_path(dp)
+                                _record_initial_path(existing_new_path)
+                                _record_initial_path(new_path, preserve_basename=True)
+                                _stage_dir_for_rollback_and_journal(existing_new_path)
+                                _clear_expected_hash(existing_new_path, is_dir=True)
+                                mutated_abs_paths.add(Path(existing_new_path))
+                            else:
+                                overwritten_bytes = Path(existing_new_path).read_bytes()
+                                _verify_file_bytes(existing_new_path, overwritten_bytes)
+                                _record_initial_path(existing_new_path)
+                                _record_initial_path(new_path, preserve_basename=True)
+                                rollback_actions.append(
+                                    lambda p=existing_new_path, b=overwritten_bytes: write_bytes_atomic(p, b, forbid_symlink=True)
+                                    if not os.path.lexists(p)
+                                    else None
+                                )
+                                os.unlink(existing_new_path)
+                                _clear_expected_hash(existing_new_path)
+                                mutated_abs_paths.add(Path(existing_new_path))
+                        else:
+                            _record_initial_path(new_path, preserve_basename=True)
+
+                        is_dir_rename = os.path.isdir(old_path)
+                        old_desc_paths = self._collect_descendant_file_paths_lexical(old_path) if is_dir_rename else []
+                        verified_file_sha = None
+                        verified_desc_shas = []
+                        if not is_dir_rename and os.path.isfile(old_path):
+                            verified_file_sha = _verify_file_bytes(old_path, Path(old_path).read_bytes())
+                        elif is_dir_rename:
+                            for dp in old_desc_paths:
+                                if not os.path.islink(dp) and os.path.isfile(dp):
+                                    dp_sha = _verify_file_bytes(dp, Path(dp).read_bytes())
+                                    verified_desc_shas.append((os.path.relpath(dp, old_path), dp_sha))
+
+                        _record_initial_path(old_path, preserve_basename=True)
+                        if is_dir_rename:
+                            for dp in old_desc_paths:
+                                dp_actual = self._resolve_actual_on_disk_casing(dp)
+                                if dp_actual not in initial_path_state:
+                                    initial_path_state[dp_actual] = (dp_actual, self._exact_case_path_kind(dp_actual))
+                                # Record planned destination descendant initial state BEFORE the rename
+                                # using exact planned casing so absent or case-differing destinations
+                                # record `absent` while pre-existing same-case overwritten entries keep `file`.
+                                rel_dp = os.path.relpath(dp_actual, old_path)
+                                dest_dp = os.path.join(new_path, rel_dp)
+                                if dest_dp not in initial_path_state:
+                                    initial_path_state[dest_dp] = (dest_dp, self._exact_case_path_kind(dest_dp))
+
+                        self._makedirs_journaled(os.path.dirname(new_path) or ".", rollback_actions)
+
+                        # Install rollback BEFORE rename (immune to BaseException after syscall)
+                        rollback_actions.append(
+                            lambda src=new_path, dst=old_path: self._rename_with_retry(src, dst)
+                            if os.path.lexists(src) and not os.path.lexists(dst)
+                            else None
+                        )
+                        self._rename_with_retry(old_path, new_path)
+
+                        # Propagate verified current SHA-256 digests through rename destinations (file & dir descendants)
+                        _clear_expected_hash(old_path, is_dir=is_dir_rename)
+                        if verified_file_sha is not None:
+                            _set_expected_hash(new_path, verified_file_sha)
+                        elif is_dir_rename:
+                            for rel_dp, dp_sha in verified_desc_shas:
+                                _set_expected_hash(os.path.join(new_path, rel_dp), dp_sha)
+
+                        mutated_abs_paths.add(Path(old_path))
+                        mutated_abs_paths.add(Path(new_path))
+                        executed_ops_desc.append(f"rename:{old_path}->{new_path}")
+
+                    elif isinstance(op, self._ParsedCreateFile):
+                        target_path = self._validate_and_canonicalize_path(
+                            op.abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True
+                        )
+                        if os.path.lexists(target_path):
+                            if os.path.isdir(target_path):
+                                raise IsADirectoryError(f"CreateFile destination is an existing directory: {target_path!r}")
+                            if op.ignore_if_exists and not op.overwrite:
+                                continue
+                            if not op.overwrite:
+                                raise FileExistsError(f"CreateFile destination already exists: {target_path!r}")
+                            existing_target = self._resolve_actual_on_disk_casing(target_path, preserve_basename=False)
+                            req_target = self._resolve_actual_on_disk_casing(target_path, preserve_basename=True)
+                            overwritten_bytes = Path(existing_target).read_bytes()
+                            _verify_file_bytes(existing_target, overwritten_bytes)
+                            _record_initial_path(existing_target)
+                            _record_initial_path(req_target, preserve_basename=True)
+                            rollback_actions.append(
+                                lambda p=existing_target, b=overwritten_bytes: self._restore_file_bytes_if_changed(p, b)
+                            )
+                            write_bytes_atomic(existing_target, b"", forbid_symlink=True)
+                            mutated_abs_paths.add(Path(existing_target))
+                            mutated_abs_paths.add(Path(req_target))
+                            target_path = existing_target
+                        else:
+                            req_target = self._resolve_actual_on_disk_casing(target_path, preserve_basename=True)
+                            _record_initial_path(req_target, preserve_basename=True)
+                            self._makedirs_journaled(os.path.dirname(req_target) or ".", rollback_actions)
+                            rollback_actions.append(lambda p=req_target: os.unlink(p) if os.path.lexists(p) else None)
+                            write_bytes_atomic(req_target, b"", forbid_symlink=True)
+                            mutated_abs_paths.add(Path(req_target))
+                            target_path = req_target
+                        _set_expected_hash(target_path, hashlib.sha256(b"").hexdigest())
+                        executed_ops_desc.append(f"create:{target_path}")
+
+            except BaseException as orig_exc:
+                # Pre-commit error (including KeyboardInterrupt/SystemExit): reverse-apply EVERY rollback action
+                # catching BaseException so an interrupted undo never skips remaining compensations, final-state
+                # synchronization, or persistent exclusion of surviving staging directories.
+                rollback_errors: list[Exception] = []
+                try:
+                    for undo in reversed(rollback_actions):
+                        try:
+                            undo()
+                        except BaseException as rb_exc:
+                            rollback_errors.append(
+                                rb_exc if isinstance(rb_exc, Exception) else RuntimeError(f"{type(rb_exc).__name__}: {rb_exc}")
+                            )
+
+                    if mutated_abs_paths or initial_path_state:
+                        try:
+                            rb_deleted_uris, rb_created_uris, rb_changed_uris = self._derive_final_state_events(initial_path_state)
+                            rb_sync_paths = set(mutated_abs_paths) | {Path(lex_path) for lex_path, _ in initial_path_state.values()}
+                            self._finalize_post_mutation_sync(
+                                lang_server=lang_server,
+                                mutated_abs_paths=rb_sync_paths,
+                                dir_prefixes=dir_prefixes,
+                                deleted_uris=rb_deleted_uris,
+                                created_uris=rb_created_uris,
+                                changed_uris=rb_changed_uris,
+                                poll_lock_held=has_poll_lock_ctx,
+                            )
+                        except BaseException as rb_sync_exc:
+                            rollback_errors.append(
+                                rb_sync_exc
+                                if isinstance(rb_sync_exc, Exception)
+                                else RuntimeError(f"{type(rb_sync_exc).__name__}: {rb_sync_exc}")
+                            )
+                finally:
+                    for raw_staging, res_prefix in dynamic_reserved_entries:
+                        try:
+                            if os.path.lexists(raw_staging):
+                                # Never unreserve a surviving staging/backup tree!
+                                lang_server.add_persistent_excluded_prefix(raw_staging)
+                            lang_server.remove_reserved_prefix(tx_token, res_prefix)
+                        except BaseException as res_rb_exc:
+                            rollback_errors.append(
+                                res_rb_exc
+                                if isinstance(res_rb_exc, Exception)
+                                else RuntimeError(f"{type(res_rb_exc).__name__}: {res_rb_exc}")
+                            )
+
+                if rollback_errors:
+                    wrapped_orig = orig_exc if isinstance(orig_exc, Exception) else RuntimeError(f"{type(orig_exc).__name__}: {orig_exc}")
+                    raise WorkspaceEditRollbackError(wrapped_orig, rollback_errors) from orig_exc
+                raise
+
+            # Disk commit point succeeded: precompute pure-memory fallback retry URIs immediately
+            # so even if cleanup, reservation finalization, `_derive_final_state_events()`, or
+            # `_finalize_post_mutation_sync()` fails or is interrupted (`BaseException`), EVERY
+            # surviving staging directory stays persistently excluded and the caller always receives
+            # `CommittedSyncFailedError` with all committed operations and retryable URIs.
+            fallback_sync_paths: set[Path] = set(mutated_abs_paths) | {Path(lex_path) for lex_path, _ in initial_path_state.values()}
+            fallback_retry_uris: list[str] = list(
+                dict.fromkeys(Path(p).as_uri() for p in sorted(fallback_sync_paths, key=lambda x: str(x)))
+            )
+
+            cleanup_errors: list[str] = []
+            post_commit_cause: BaseException | None = None
+            derived_retry_uris: list[str] = fallback_retry_uris
+            all_changed_uris: list[str] = fallback_retry_uris
+            try:
+                try:
+                    for backup_dir, res_prefix in commit_cleanup_backups:
+                        try:
+                            if os.path.lexists(backup_dir):
+                                shutil.rmtree(backup_dir)
+                        except BaseException as clean_exc:
+                            if post_commit_cause is None:
+                                post_commit_cause = clean_exc
+                            cleanup_errors.append(
+                                f"Failed to remove rollback backup {backup_dir!r}: {type(clean_exc).__name__}: {clean_exc}"
+                            )
+                        finally:
+                            try:
+                                if os.path.lexists(backup_dir):
+                                    lang_server.add_persistent_excluded_prefix(backup_dir)
+                            except BaseException as excl_exc:
+                                if post_commit_cause is None:
+                                    post_commit_cause = excl_exc
+                                cleanup_errors.append(
+                                    f"Failed to persistently exclude backup {backup_dir!r}: {type(excl_exc).__name__}: {excl_exc}"
+                                )
+                            try:
+                                lang_server.remove_reserved_prefix(tx_token, res_prefix)
+                            except BaseException as rel_exc:
+                                if post_commit_cause is None:
+                                    post_commit_cause = rel_exc
+                                cleanup_errors.append(
+                                    f"Failed to release backup reservation {backup_dir!r}: {type(rel_exc).__name__}: {rel_exc}"
+                                )
+                finally:
+                    for raw_staging, res_prefix in dynamic_reserved_entries:
+                        try:
+                            if os.path.lexists(raw_staging):
+                                lang_server.add_persistent_excluded_prefix(raw_staging)
+                        except BaseException as excl_exc:
+                            if post_commit_cause is None:
+                                post_commit_cause = excl_exc
+                            cleanup_errors.append(
+                                f"Failed to persistently exclude staging path {raw_staging!r}: {type(excl_exc).__name__}: {excl_exc}"
+                            )
+                        try:
+                            lang_server.remove_reserved_prefix(tx_token, res_prefix)
+                        except BaseException as res_exc:
+                            if post_commit_cause is None:
+                                post_commit_cause = res_exc
+                            cleanup_errors.append(
+                                f"Failed to finalize staging reservation {raw_staging!r}: {type(res_exc).__name__}: {res_exc}"
+                            )
+
+                # 4. Post-commit final-state synchronization: derive watched-file events strictly by comparing
+                #    initial vs. actual final disk kind (handling absent/file/dir and file<->dir transitions).
+                commit_deleted_uris, commit_created_uris, commit_changed_uris = self._derive_final_state_events(initial_path_state)
+                derived_retry_uris = (
+                    list(dict.fromkeys([*commit_deleted_uris, *commit_created_uris, *commit_changed_uris])) or fallback_retry_uris
+                )
+                all_changed_uris = self._finalize_post_mutation_sync(
+                    lang_server=lang_server,
+                    mutated_abs_paths=fallback_sync_paths,
+                    dir_prefixes=dir_prefixes,
+                    deleted_uris=commit_deleted_uris,
+                    created_uris=commit_created_uris,
+                    changed_uris=commit_changed_uris,
+                    poll_lock_held=has_poll_lock_ctx,
+                )
+            except CommittedSyncFailedError as sync_err:
+                combined_reason = "; ".join([sync_err.reason, *cleanup_errors]) if cleanup_errors else sync_err.reason
+                raise CommittedSyncFailedError(
+                    executed_operations=executed_ops_desc,
+                    failed_uris=list(sync_err.failed_uris) if sync_err.failed_uris else derived_retry_uris,
+                    reason=combined_reason,
+                ) from (post_commit_cause or sync_err)
+            except BaseException as sync_exc:
+                combined_reason = (
+                    "; ".join([f"{type(sync_exc).__name__}: {sync_exc}", *cleanup_errors])
+                    if cleanup_errors
+                    else f"{type(sync_exc).__name__}: {sync_exc}"
+                )
+                raise CommittedSyncFailedError(
+                    executed_operations=executed_ops_desc,
+                    failed_uris=derived_retry_uris,
+                    reason=combined_reason,
+                ) from sync_exc
+
+            if cleanup_errors:
+                raise CommittedSyncFailedError(
+                    executed_operations=executed_ops_desc,
+                    failed_uris=all_changed_uris or fallback_retry_uris,
+                    reason="; ".join(cleanup_errors),
+                ) from post_commit_cause
+
+            return self.WorkspaceEditApplyResult(
+                executed_operations=executed_ops_desc,
+                changed_uris=all_changed_uris,
+            )
+
+    def _apply_workspace_edit(
+        self,
+        workspace_edit: ls_types.WorkspaceEdit,
+        lang_server: SolidLanguageServer | None = None,
+    ) -> int:
+        """
+        Applies a WorkspaceEdit transactionally.
 
         :param workspace_edit: the edit to apply
+        :param lang_server: optional target language server (inferred from first edit URI if omitted)
         :return: number of edit operations applied
         """
-        operations = self._workspace_edit_to_edit_operations(workspace_edit)
-        for operation in operations:
-            operation.apply()
-        return len(operations)
+        if lang_server is None:
+            # Infer language server from the first file URI present in the WorkspaceEdit
+            first_uri: str | None = None
+            doc_changes = workspace_edit.get("documentChanges")
+            changes_map = workspace_edit.get("changes")
+            if doc_changes:
+                first_change = doc_changes[0]
+                if isinstance(first_change, dict):
+                    if "textDocument" in first_change:
+                        first_uri = first_change["textDocument"]["uri"]
+                    elif "uri" in first_change:
+                        first_uri = first_change["uri"]
+                    elif "oldUri" in first_change:
+                        first_uri = first_change["oldUri"]
+            elif changes_map:
+                first_uri = next(iter(changes_map.keys()), None)
+            if first_uri is None:
+                return 0
+            lang_server = self._get_language_server(self._relative_path_from_uri(first_uri))
+
+        apply_res = self._apply_workspace_edit_plan(lang_server, WorkspaceEditPlan(workspace_edit=workspace_edit))
+        return len(apply_res.executed_operations)
+
+    def apply_safe_delete_plan(
+        self,
+        lang_server: SolidLanguageServer,
+        symbol_name_path: str,
+        plan_result: SafeDeletePlanResult,
+    ) -> str:
+        """
+        Applies a server-returned :class:`SafeDeletePlanResult` (or formats its structured refusal).
+        """
+        if not plan_result.can_delete:
+            if plan_result.blocking_references:
+                file_to_lines: dict[str, list[int]] = defaultdict(list)
+                for ref_loc in plan_result.blocking_references:
+                    ref_rel = ref_loc.get("relativePath")
+                    if ref_rel is None:
+                        uri = ref_loc.get("uri")
+                        if isinstance(uri, str):
+                            try:
+                                ref_rel = self._relative_path_from_uri(uri)
+                            except Exception:
+                                ref_rel = uri
+                    if ref_rel is not None:
+                        file_to_lines[ref_rel].append(ref_loc["range"]["start"]["line"])
+                if file_to_lines:
+                    return f"Cannot delete, the symbol {symbol_name_path} is referenced in: {json.dumps(dict(file_to_lines))}"
+            reason_parts: list[str] = []
+            if plan_result.reason:
+                reason_parts.append(plan_result.reason)
+            if plan_result.failed_files:
+                reason_parts.append(f"failed files: {', '.join(plan_result.failed_files[:5])}")
+            if plan_result.skipped_files:
+                reason_parts.append(f"skipped files: {', '.join(plan_result.skipped_files[:5])}")
+            if plan_result.unresolved_candidates:
+                first_cand = plan_result.unresolved_candidates[0]
+                reason_parts.append(f"unresolved candidate ({first_cand.expression}): {first_cand.reason}")
+            detail = "; ".join(reason_parts) if reason_parts else f"status was {plan_result.status}"
+            return f"Cannot safely delete {symbol_name_path} ({plan_result.status}): {detail}"
+
+        if plan_result.plan is None:
+            raise ValueError(f"Language server returned can_delete=True without a WorkspaceEditPlan for {symbol_name_path}.")
+
+        apply_res = self._apply_workspace_edit_plan(lang_server, plan_result.plan)
+        if not apply_res.executed_operations:
+            raise ValueError(f"Safe delete of '{symbol_name_path}' resulted in no executed filesystem operations.")
+        ops_summary = ", ".join(apply_res.executed_operations)
+        return f"OK ({len(apply_res.executed_operations)} operation(s) applied: {ops_summary})"
+
+    def safe_delete_symbol(self, name_path_pattern: str, relative_path: str) -> str:
+        """
+        Safely deletes a symbol using server-backed safe-delete planning when available
+        (via :meth:`SolidLanguageServer.request_safe_delete_plan`), or falls back to
+        generic reference verification + :meth:`delete_symbol` when the server returns ``None``.
+        """
+        symbol = self._symbol_retriever.find_unique(name_path_pattern, substring_matching=False, within_relative_path=relative_path)
+        symbol_rel_path = symbol.relative_path
+        assert symbol_rel_path is not None, f"Symbol {name_path_pattern} has no relative path."
+        symbol_name_path = symbol.get_name_path()
+        symbol_line = symbol.line
+        symbol_col = symbol.column
+        assert symbol_line is not None and symbol_col is not None, f"Symbol {name_path_pattern} has no identifier position."
+
+        lang_server = self._get_language_server(symbol_rel_path)
+        plan_result = lang_server.request_safe_delete_plan(symbol_rel_path, symbol_line, symbol_col)
+        if isinstance(plan_result, SafeDeletePlanResult):
+            return self.apply_safe_delete_plan(lang_server, symbol_name_path, plan_result)
+
+        references_result = lang_server.request_references_with_status(symbol_rel_path, symbol_line, symbol_col)
+        file_to_lines: dict[str, list[int]] = defaultdict(list)
+        for ref_loc in references_result.locations or []:
+            ref_relative_path = ref_loc.get("relativePath")
+            if ref_relative_path is None:
+                continue
+            file_to_lines[ref_relative_path].append(ref_loc["range"]["start"]["line"])
+        if file_to_lines:
+            return f"Cannot delete, the symbol {symbol_name_path} is referenced in: {json.dumps(dict(file_to_lines))}"
+        if references_result.status != "complete":
+            reason_suffix = f": {references_result.reason}" if references_result.reason else ""
+            return f"Cannot safely delete {symbol_name_path}: reference lookup was {references_result.status}{reason_suffix}"
+
+        self.delete_symbol(symbol_name_path, relative_file_path=symbol_rel_path)
+        return "OK"
 
     def rename_symbol(self, name_path: str, relative_path: str, new_name: str) -> str:
         """
@@ -424,15 +1838,16 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         assert symbol.location.column is not None
 
         lang_server = self._get_language_server(relative_path)
-        rename_result = lang_server.request_rename_symbol_edit(
+        plan = lang_server.request_rename_symbol_plan(
             relative_file_path=relative_path, line=symbol.location.line, column=symbol.location.column, new_name=new_name
         )
-        if rename_result is None:
+        if plan is None:
             raise ValueError(
                 f"Language server for {lang_server.language_id} returned no rename edits for symbol '{name_path}'. "
                 f"The symbol might not support renaming."
             )
-        num_changes = self._apply_workspace_edit(rename_result)
+        apply_res = self._apply_workspace_edit_plan(lang_server, plan)
+        num_changes = len(apply_res.executed_operations)
 
         if num_changes == 0:
             raise ValueError(

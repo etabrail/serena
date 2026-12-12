@@ -735,3 +735,284 @@ class TestMatlabLanguageServerImplementations:
             assert dis_mcp == dis_coll.represent()
         finally:
             disabled_agent.on_shutdown()
+
+
+@pytest.mark.skipif(
+    not language_server_tests_enabled(LanguageServerId.MATLAB), reason="MATLAB tests are disabled (MATLAB installation not found)"
+)
+class TestMatlabLanguageServerSafeDelete:
+    @pytest.mark.matlab
+    def test_wave5_safe_delete_end_to_end_repl_and_mcp(self, tmp_path: Path) -> None:
+        """
+        End-to-end live MATLAB R2026b verification of Wave 5 `safe_delete_symbol`:
+        - Clean deletions: sole primary function (with CRLF), unreferenced local helper,
+          `@Class/Class.m` with empty `@Class/private/`, prototyped static external `@Class/method.m`,
+          strictly-private inline property with `get.`/`set.` accessors, astral UTF-16 line edit.
+        - Refusals: referenced `+pkg` function, `TestCase` subclass, indirect `functiontests(localfunctions)`,
+          unprototyped external `@Class/pub.m`, primary fn with local helpers, `Base.staticFn` called via
+          `Sub.staticFn()` and untyped `obj.staticFn()`, `import pkg.fn`-only ref, `?MetaCls` meta-class ref,
+          unobserved external caller created after poll (watcher suppressed), active open buffer (`ref_count > 0`),
+          and `index_workspace=False` via both REPL (`lsp.safe_delete_symbol`) and MCP (`SafeDeleteSymbol`).
+        """
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.project import Project
+        from serena.repl.api.lsp_api import LspApi
+        from serena.tools import SafeDeleteSymbol
+
+        repo_root = tmp_path / "matlab_wave5_repo"
+        repo_root.mkdir()
+        (repo_root / "+pkg").mkdir()
+        (repo_root / "@SoloCls" / "private").mkdir(parents=True)
+        (repo_root / "@ExtCls").mkdir()
+
+        # 1. Clean sole primary function (CRLF)
+        dead_fn = repo_root / "+pkg" / "deadFn.m"
+        dead_fn.write_bytes(b"function y = deadFn(x)\r\n    y = x + 1;\r\nend\r\n")
+
+        # 2. Referenced +pkg function (via import-only statement!)
+        imp_only_target = repo_root / "+pkg" / "importedOnly.m"
+        imp_only_target.write_text("function importedOnly()\nend\n", encoding="utf-8")
+        (repo_root / "impHolder.m").write_text("function impHolder()\n    import pkg.importedOnly\nend\n", encoding="utf-8")
+
+        # 3. Meta-class `?MetaCls` referenced class
+        meta_cls = repo_root / "MetaCls.m"
+        meta_cls.write_text("classdef MetaCls\nend\n", encoding="utf-8")
+        (repo_root / "metaReader.m").write_text("function mc = metaReader()\n    mc = ?MetaCls;\nend\n", encoding="utf-8")
+
+        # 4. Primary function WITH local helper (primary refused, dead local helper deleted!) + astral emoji comment
+        with_helper = repo_root / "withHelper.m"
+        with_helper.write_text(
+            "function y = withHelper(x)\n"
+            "    % 😀 astral prefix before code\n"
+            "    y = x * 2;\n"
+            "end\n"
+            "\n"
+            "function z = unusedLocal(w)\n"
+            "    z = w + 1;\n"
+            "end\n",
+            encoding="utf-8",
+        )
+
+        # 5. @SoloCls/SoloCls.m with empty @SoloCls/private/ subdir (constructor refused, classdef deleted bottom-up!)
+        solo_cls = repo_root / "@SoloCls" / "SoloCls.m"
+        solo_cls.write_text(
+            "classdef SoloCls\n    methods\n        function obj = SoloCls()\n        end\n    end\nend\n",
+            encoding="utf-8",
+        )
+
+        # 6. @ExtCls with prototyped Static external method (deletable!) + unprototyped external instance method (REFUSED!)
+        ext_cls = repo_root / "@ExtCls" / "ExtCls.m"
+        ext_cls.write_text(
+            "classdef ExtCls\n    methods (Static)\n        y = deadStaticExt(x)\n    end\nend\n",
+            encoding="utf-8",
+        )
+        dead_static_ext = repo_root / "@ExtCls" / "deadStaticExt.m"
+        dead_static_ext.write_text("function y = deadStaticExt(x)\n    y = x;\nend\n", encoding="utf-8")
+        unproto_ext = repo_root / "@ExtCls" / "unprotoPub.m"
+        unproto_ext.write_text("function y = unprotoPub(obj)\n    y = obj;\nend\n", encoding="utf-8")
+
+        # 7. Strictly-private inline property WITH get.Secret & set.Secret accessors (atomic co-deletion!)
+        prop_cls = repo_root / "PropHost.m"
+        prop_cls.write_text(
+            "classdef PropHost\n"
+            "    properties (Access = private)\n"
+            "        Secret (1,1) double = 0\n"
+            "    end\n"
+            "    methods\n"
+            "        function v = get.Secret(obj)\n"
+            "            v = obj.Secret;\n"
+            "        end\n"
+            "        function obj = set.Secret(obj, v)\n"
+            "            obj.Secret = v;\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+
+        # 8. Unit tests: matlab.unittest.TestCase subclass + indirect functiontests(localfunctions)
+        unit_test_cls = repo_root / "SampleUnitTest.m"
+        unit_test_cls.write_text(
+            "classdef SampleUnitTest < matlab.unittest.TestCase\n"
+            "    methods (Test)\n"
+            "        function checkOne(tc)\n"
+            "            tc.verifyTrue(true);\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        fn_test_file = repo_root / "indirectFnTest.m"
+        fn_test_file.write_text(
+            "function tests = indirectFnTest\n"
+            "    handles = localfunctions;\n"
+            "    tests = functiontests(handles);\n"
+            "end\n"
+            "\n"
+            "function testCaseA(tc)\n"
+            "    verifyEqual(tc, 1, 1);\n"
+            "end\n",
+            encoding="utf-8",
+        )
+
+        # 9. Inherited static method called via Sub.baseStatic() AND via untyped obj.otherStatic()
+        base_static = repo_root / "BaseStatic.m"
+        base_static.write_text(
+            "classdef BaseStatic\n"
+            "    methods (Static)\n"
+            "        function y = viaSub(x)\n"
+            "            y = x;\n"
+            "        end\n"
+            "        function y = viaObj(x)\n"
+            "            y = x;\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "SubStatic.m").write_text("classdef SubStatic < BaseStatic\nend\n", encoding="utf-8")
+        (repo_root / "callStatic.m").write_text(
+            "function y = callStatic(obj)\n    y = SubStatic.viaSub(1) + obj.viaObj(2);\nend\n",
+            encoding="utf-8",
+        )
+
+        # 10. Clean TOCTOU target for unobserved disk file creation test
+        toctou_fn = repo_root / "toctouFn.m"
+        toctou_fn.write_text("function toctouFn()\nend\n", encoding="utf-8")
+
+        serena_config = create_default_serena_config()
+        project = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(
+                project_name="matlab_wave5_test",
+                language_servers=[LanguageServerId.MATLAB],
+            ),
+            serena_config=serena_config,
+        )
+        serena_config.projects = [RegisteredProject.from_project_instance(project)]
+        agent = SerenaAgent(project="matlab_wave5_test", serena_config=serena_config)
+        try:
+            agent.execute_task(lambda: None)
+            ls = project.get_language_server_manager_or_raise().get_language_server("+pkg/deadFn.m")
+            assert isinstance(ls, MatlabLanguageServer)
+            if not ls._supports_safe_delete():
+                pytest.skip("Connected MATLAB LS does not advertise experimental.matlabSafeDelete v1")
+
+            api = LspApi(agent)
+            tool = agent.get_tool(SafeDeleteSymbol)
+
+            # A. Refusals (REPL & MCP parity)
+            imp_refusal = api.safe_delete_symbol("importedOnly", "+pkg/importedOnly.m")
+            assert "Cannot delete" in imp_refusal and "impHolder.m" in imp_refusal
+            assert imp_only_target.exists()
+
+            meta_refusal = tool.apply("MetaCls", "MetaCls.m")
+            assert "Cannot delete" in meta_refusal and "metaReader.m" in meta_refusal
+            assert meta_cls.exists()
+
+            helper_primary_refusal = api.safe_delete_symbol("withHelper", "withHelper.m")
+            assert "Cannot safely delete" in helper_primary_refusal
+            assert with_helper.exists()
+
+            ctor_refusal = api.safe_delete_symbol("SoloCls/SoloCls", "@SoloCls/SoloCls.m")
+            assert "Cannot safely delete" in ctor_refusal and "constructor" in ctor_refusal.lower()
+            assert solo_cls.exists()
+
+            unproto_refusal = api.safe_delete_symbol("unprotoPub", "@ExtCls/unprotoPub.m")
+            assert "Cannot safely delete" in unproto_refusal
+            assert unproto_ext.exists()
+
+            test_cls_refusal = tool.apply("SampleUnitTest", "SampleUnitTest.m")
+            assert "Cannot safely delete" in test_cls_refusal
+            assert unit_test_cls.exists()
+
+            fn_test_refusal = api.safe_delete_symbol("testCaseA", "indirectFnTest.m")
+            assert "Cannot safely delete" in fn_test_refusal
+            assert fn_test_file.exists()
+
+            via_sub_refusal = api.safe_delete_symbol("BaseStatic/viaSub", "BaseStatic.m")
+            assert "Cannot delete" in via_sub_refusal and "callStatic.m" in via_sub_refusal
+
+            via_obj_refusal = api.safe_delete_symbol("BaseStatic/viaObj", "BaseStatic.m")
+            assert "Cannot safely delete" in via_obj_refusal and "partial" in via_obj_refusal
+
+            # B. Clean deletions (REPL & MCP)
+            # B1. Sole primary function (CRLF) via MCP
+            mcp_del = tool.apply("deadFn", "+pkg/deadFn.m")
+            assert mcp_del.startswith("OK"), mcp_del
+            assert not dead_fn.exists()
+
+            # B2. Unreferenced local helper inside file with astral emoji comment
+            local_del = api.safe_delete_symbol("unusedLocal", "withHelper.m")
+            assert local_del.startswith("OK"), local_del
+            remaining_helper_src = with_helper.read_text(encoding="utf-8")
+            assert "unusedLocal" not in remaining_helper_src
+            assert "😀" in remaining_helper_src and "function y = withHelper" in remaining_helper_src
+
+            # B3. @SoloCls/SoloCls.m + empty @SoloCls/private/ -> bottom-up folder removal!
+            solo_del = api.safe_delete_symbol("SoloCls", "@SoloCls/SoloCls.m")
+            assert solo_del.startswith("OK"), solo_del
+            assert not (repo_root / "@SoloCls").exists()
+
+            # B4. Prototyped static external @ExtCls/deadStaticExt.m -> removes prototype in ExtCls.m + deletes file!
+            ext_del = api.safe_delete_symbol("deadStaticExt", "@ExtCls/deadStaticExt.m")
+            assert ext_del.startswith("OK"), ext_del
+            assert not dead_static_ext.exists()
+            assert "deadStaticExt" not in ext_cls.read_text(encoding="utf-8")
+
+            # B5. Strictly-private inline property WITH get.Secret & set.Secret -> atomic co-deletion!
+            prop_del = api.safe_delete_symbol("PropHost/Secret", "PropHost.m")
+            assert prop_del.startswith("OK"), prop_del
+            prop_after = prop_cls.read_text(encoding="utf-8")
+            assert "Secret" not in prop_after
+            assert "get.Secret" not in prop_after
+            assert "set.Secret" not in prop_after
+
+            # C. Unobserved external caller created AFTER planning (watcher suppressed) -> caught by validatePlanFreshness!
+            plan_res = ls.request_safe_delete_plan("toctouFn.m", 0, 10)
+            assert plan_res.can_delete is True and plan_res.plan is not None
+            sneaky_caller = repo_root / "sneakyCaller.m"
+            sneaky_caller.write_text("function sneakyCaller()\n    toctouFn();\nend\n", encoding="utf-8")
+            editor = api._create_ls_code_editor()
+            with pytest.raises(ValueError, match="Mutation plan is stale"):
+                editor._apply_workspace_edit_plan(ls, plan_res.plan)
+            assert toctou_fn.exists()
+            sneaky_caller.unlink()
+            project.ls_sync_file_system_changes()
+
+            # D. Active concurrent buffer (ref_count > 0) refuses cleanly before writing any byte
+            plan_res_2 = ls.request_safe_delete_plan("toctouFn.m", 0, 10)
+            assert plan_res_2.can_delete is True and plan_res_2.plan is not None
+            with ls.open_file("toctouFn.m"):
+                with pytest.raises(ValueError, match="still open"):
+                    editor._apply_workspace_edit_plan(ls, plan_res_2.plan)
+            assert toctou_fn.exists()
+        finally:
+            agent.on_shutdown()
+
+        # E. index_workspace=False fails closed via both REPL & MCP (never falls back to text-only delete!)
+        disabled_config = create_default_serena_config()
+        disabled_config.ls_specific_settings = {LanguageServerId.MATLAB: {"index_workspace": False}}
+        disabled_project = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(
+                project_name="matlab_wave5_disabled_test",
+                language_servers=[LanguageServerId.MATLAB],
+            ),
+            serena_config=disabled_config,
+        )
+        disabled_config.projects = [RegisteredProject.from_project_instance(disabled_project)]
+        disabled_agent = SerenaAgent(project="matlab_wave5_disabled_test", serena_config=disabled_config)
+        try:
+            disabled_agent.execute_task(lambda: None)
+            disabled_api = LspApi(disabled_agent)
+            disabled_tool = disabled_agent.get_tool(SafeDeleteSymbol)
+
+            dis_repl = disabled_api.safe_delete_symbol("toctouFn", "toctouFn.m")
+            dis_mcp = disabled_tool.apply("toctouFn", "toctouFn.m")
+            assert "Cannot safely delete" in dis_repl and "index_workspace" in dis_repl
+            assert dis_mcp == dis_repl
+            assert toctou_fn.exists()
+        finally:
+            disabled_agent.on_shutdown()

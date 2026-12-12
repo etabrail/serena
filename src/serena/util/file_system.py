@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import stat
+import sys
 import tempfile
 import time
 from collections import deque
@@ -50,6 +51,33 @@ def write_file_atomic(path: str, content: str, *, encoding: str, newline: str | 
         # tighten an existing file's permissions (e.g. 0644 -> 0600) on replace. Restore the
         # original mode, or fall back to what a plain open(path, "w") would have produced for a
         # new file (0666 masked by the process umask).
+        os.chmod(tmp_path, existing_mode if existing_mode is not None else _new_file_mode())
+        _replace_with_retry(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def write_bytes_atomic(path: str, data: bytes, *, forbid_symlink: bool = False) -> None:
+    """
+    Write raw ``data`` bytes to ``path`` atomically via temp file + ``os.replace``,
+    preserving existing file permissions and retrying brief Windows sharing violations.
+    """
+    if forbid_symlink and os.path.islink(path):
+        raise ValueError(f"Refusing atomic byte write to symbolic link: {path!r}")
+    path = os.path.realpath(path)
+    target_dir = os.path.dirname(path) or "."
+    try:
+        existing_mode: int | None = stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError:
+        existing_mode = None
+    fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
         os.chmod(tmp_path, existing_mode if existing_mode is not None else _new_file_mode())
         _replace_with_retry(tmp_path, path)
     except BaseException:
@@ -186,6 +214,41 @@ def dir_entry_from_path(path: str) -> os.DirEntry:
     raise FileNotFoundError(f"No such file or directory: '{path}'")
 
 
+def is_symlink_or_junction(path_or_entry: Path | str | os.DirEntry[str]) -> bool:
+    """
+    Returns ``True`` if ``path_or_entry`` is a symbolic link or a Windows NTFS junction
+    (mount-point reparse point), working across Python 3.11+ on all platforms.
+    """
+    if isinstance(path_or_entry, os.DirEntry):
+        if path_or_entry.is_symlink():
+            return True
+        if sys.platform != "win32":
+            return False
+        is_junc = getattr(path_or_entry, "is_junction", None)
+        if callable(is_junc):
+            return bool(is_junc())
+        try:
+            st = path_or_entry.stat(follow_symlinks=False)
+        except OSError:
+            return False
+        mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+        return bool(getattr(st, "st_reparse_tag", 0) == mount_tag)
+    p_str = str(path_or_entry)
+    if os.path.islink(p_str):
+        return True
+    if sys.platform != "win32":
+        return False
+    is_junc_fn = getattr(os.path, "isjunction", None)
+    if callable(is_junc_fn):
+        return bool(is_junc_fn(p_str))
+    try:
+        st = os.lstat(p_str)
+    except OSError:
+        return False
+    mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+    return bool(getattr(st, "st_reparse_tag", 0) == mount_tag)
+
+
 def walk_dir_entries(
     top, topdown=True, onerror=None, followlinks=False, recursive=True, is_ignored_dir: Callable[[os.DirEntry], bool] = lambda x: False
 ) -> Iterator[tuple[str, list[os.DirEntry], list[os.DirEntry]]]:
@@ -224,7 +287,7 @@ def walk_dir_entries(
 
         if not is_dir:
             files.append(entry)
-        elif (followlinks or not entry.is_symlink()) and not is_ignored_dir(entry):
+        elif (followlinks or not is_symlink_or_junction(entry)) and not is_ignored_dir(entry):
             dirs.append(entry)
 
     if topdown:
