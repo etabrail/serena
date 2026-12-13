@@ -1809,3 +1809,190 @@ class TestMatlabLanguageServerWave8:
             assert "verifyEqual" in ve_msg.split("\n\nInfo:\n", 1)[1]
         finally:
             agent.on_shutdown()
+
+
+@pytest.mark.skipif(
+    not language_server_tests_enabled(LanguageServerId.MATLAB), reason="MATLAB tests are disabled (MATLAB installation not found)"
+)
+class TestMatlabLanguageServerWave9a:
+    @pytest.mark.matlab
+    def test_matlab_wave9a_field_path_usages_live(self, tmp_path: Path) -> None:
+        """
+        Live end-to-end Wave 9a test against MATLAB LS + local MATLAB:
+          1. Clean cross-file struct flow (defaultConfig -> pipeline -> estimateCfo + local literal-key helper `getField` + `isfield`)
+             returns `complete` across producers, readers, and existence_checks.
+          2. Value-version isolation: copy + overwrite (`alt = cfg; alt.channel.cfoMax = 999`) and disjoint struct (`other.channel.cfoMax`)
+             do not pollute `cfg.channel.cfoMax`, while `validateCfg` return replacement is tracked.
+          3. Dynamic introspection (`fieldnames` / `.()`) downgrades `readers` and `existence_checks` to `partial`
+             while keeping `producers` `complete`.
+          4. Class instance property (`obj.cfoMax`) returns `unsupported`.
+        """
+        import json
+
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.project import Project
+        from serena.repl.api.lsp_api import LspApi
+        from serena.tools import FindFieldPathUsagesTool
+        from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+        from solidlsp.ls_config import LanguageServerId
+        from test.conftest import create_default_serena_config
+
+        repo_root = tmp_path / "matlab_wave9a_live"
+        (repo_root / "+cfg").mkdir(parents=True)
+        (repo_root / "+proc").mkdir(parents=True)
+
+        (repo_root / "+cfg" / "defaultConfig.m").write_text(
+            "function c = defaultConfig()\n    c = struct();\n    c.channel.cfoMax = 100;\n    c.channel.snrDb = 15;\nend\n",
+            encoding="utf-8",
+        )
+        (repo_root / "+proc" / "estimateCfo.m").write_text(
+            "function y = estimateCfo(c)\n"
+            "    if isfield(c.channel, 'cfoMax')\n"
+            "        lim = c.channel.cfoMax;\n"
+            "    else\n"
+            "        lim = getField(c.channel, 'cfoMax', 50);\n"
+            "    end\n"
+            "    snr = c.channel.snrDb;\n"
+            "    y = lim + snr;\n"
+            "end\n"
+            "\n"
+            "function v = getField(s, key, defaultVal)\n"
+            "    if isfield(s, key)\n"
+            "        v = s.(key);\n"
+            "    else\n"
+            "        v = defaultVal;\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "+proc" / "validateCfg.m").write_text(
+            "function out = validateCfg(in)\n"
+            "    out = in;\n"
+            "    if ~isfield(out.channel, 'cfoMax')\n"
+            "        out.channel.cfoMax = 0;\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "+proc" / "inspectDynamic.m").write_text(
+            "function vals = inspectDynamic(d)\n    names = fieldnames(d.channel);\n    vals = d.channel.(names{1});\nend\n",
+            encoding="utf-8",
+        )
+        (repo_root / "+proc" / "runPipeline.m").write_text(
+            "function [y1, y2, yAlt, yOther, yDyn] = runPipeline()\n"
+            "    c = cfg.defaultConfig();\n"
+            "    y1 = proc.estimateCfo(c);\n"
+            "    alt = c;\n"
+            "    alt.channel.cfoMax = 999;\n"
+            "    yAlt = alt.channel.cfoMax;\n"
+            "    other.channel.cfoMax = -5;\n"
+            "    yOther = other.channel.cfoMax;\n"
+            "    c2 = proc.validateCfg(c);\n"
+            "    y2 = c2.channel.cfoMax;\n"
+            "    dyn = struct();\n"
+            "    dyn.channel.gain = 2;\n"
+            "    yDyn = proc.inspectDynamic(dyn);\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "SensorNode.m").write_text(
+            "classdef SensorNode\n"
+            "    properties\n"
+            "        cfoMax (1, 1) double = 10\n"
+            "    end\n"
+            "    methods\n"
+            "        function v = readMax(obj)\n"
+            "            v = obj.cfoMax;\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+
+        cfg_serena = create_default_serena_config()
+        cfg_serena.ls_specific_settings = {LanguageServerId.MATLAB: {"index_workspace": True}}
+        proj = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(
+                project_name="matlab_wave9a_live",
+                language_servers=[LanguageServerId.MATLAB],
+                included_optional_tools=["find_field_path_usages"],
+                included_apis=["lsp.find_field_path_usages"],
+            ),
+            serena_config=cfg_serena,
+        )
+        cfg_serena.projects = [RegisteredProject.from_project_instance(proj)]
+        agent = SerenaAgent(project="matlab_wave9a_live", serena_config=cfg_serena)
+        try:
+            agent.execute_task(lambda: None)
+            ls = agent.get_active_project_or_raise().get_language_server_manager_or_raise().get_language_server("+cfg/defaultConfig.m")
+            assert isinstance(ls, MatlabLanguageServer)
+            if os.environ.get("MATLAB_EXTENSION_PATH"):
+                assert ls._supports_field_paths(), "Configured MATLAB_EXTENSION_PATH must negotiate experimental.matlabFieldPaths v1"
+            elif not ls._supports_field_paths():
+                pytest.skip("Default upstream MATLAB language server does not advertise experimental.matlabFieldPaths v1")
+
+            api = LspApi(agent)
+            tool = agent.get_tool(FindFieldPathUsagesTool)
+
+            # 1. Clean cross-file flow on `c.channel.cfoMax` with `getField` helper, `isfield`, copy isolation, and disjoint exclusion
+            cfo_tool_out = tool.apply(
+                relative_path="+proc/estimateCfo.m",
+                regex=r"lim = c\.channel\.(cfoMax);",
+                include_snippets=True,
+            )
+            assert not cfo_tool_out.startswith("WARNING:"), cfo_tool_out
+            cfo_json = json.loads(cfo_tool_out)
+            assert cfo_json["status"] == "complete", cfo_json
+            assert cfo_json["producers"]["status"] == "complete"
+            assert cfo_json["readers"]["status"] == "complete"
+            assert cfo_json["existence_checks"]["status"] == "complete"
+
+            prod_files = {p.replace("\\", "/") for p in cfo_json["producers"]["by_file"]}
+            assert "+cfg/defaultConfig.m" in prod_files
+            assert "+proc/runPipeline.m" not in prod_files, f"alt/other writes leaked into c.channel.cfoMax producers: {cfo_json}"
+
+            reader_entries = [
+                (path.replace("\\", "/"), entry) for path, entries in cfo_json["readers"]["by_file"].items() for entry in entries
+            ]
+            assert any(p == "+proc/estimateCfo.m" and e["syntax_kind"] == "dotted_read" for p, e in reader_entries)
+            assert any(
+                p == "+proc/estimateCfo.m" and e["syntax_kind"] == "helper_read" and (e.get("via_helper") or "").endswith("getField")
+                for p, e in reader_entries
+            )
+            assert not any("yAlt" in (e.get("snippet") or "") or "yOther" in (e.get("snippet") or "") for _, e in reader_entries)
+
+            check_entries = [
+                (path.replace("\\", "/"), entry) for path, entries in cfo_json["existence_checks"]["by_file"].items() for entry in entries
+            ]
+            assert any(p == "+proc/estimateCfo.m" and e["syntax_kind"] == "isfield_literal" for p, e in check_entries)
+            assert any(
+                p == "+proc/estimateCfo.m"
+                and e["syntax_kind"] == "helper_existence_check"
+                and (e.get("via_helper") or "").endswith("getField")
+                for p, e in check_entries
+            )
+
+            # 2. Querying `c2.channel.cfoMax` after `validateCfg(c)` sees both defaultConfig AND validateCfg producers
+            c2_res = api.find_field_path_usages("+proc/runPipeline.m", r"y2 = c2\.channel\.(cfoMax);").result
+            assert c2_res.status == "complete"
+            c2_prod_files = {(o.relative_path or "").replace("\\", "/") for o in c2_res.producers.items}
+            assert "+cfg/defaultConfig.m" in c2_prod_files
+            assert "+proc/validateCfg.m" in c2_prod_files
+
+            # 3. Dynamic introspection on `dyn.channel.gain` keeps producers complete while downgrading readers & existence_checks
+            dyn_out = tool.apply("+proc/runPipeline.m", r"dyn\.channel\.(gain) = 2;")
+            assert dyn_out.startswith("WARNING: Field-path results are partial"), dyn_out
+            dyn_json = json.loads(dyn_out.split("\n", 1)[1])
+            assert dyn_json["status"] == "partial"
+            assert dyn_json["producers"]["status"] == "complete"
+            assert dyn_json["readers"]["status"] == "partial"
+            assert dyn_json["existence_checks"]["status"] == "partial"
+            assert dyn_json["unresolved_candidates"], dyn_json
+
+            # 4. Class instance property (`obj.cfoMax`) returns unsupported
+            cls_res = api.find_field_path_usages("SensorNode.m", r"v = obj\.(cfoMax);").result
+            assert cls_res.status == "unsupported"
+        finally:
+            agent.on_shutdown()

@@ -364,6 +364,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
                 "matlab/referencesWithStatus",
                 "textDocument/implementation",
                 "matlab/implementationsWithStatus",
+                "matlab/fieldPathUsagesWithStatus",
                 "textDocument/prepareRename",
                 "textDocument/rename",
                 "matlab/renameWithStatus",
@@ -2300,3 +2301,355 @@ def test_matlab_hover_static_and_dynamic_capability_negotiation(
     ls._start_server()
     assert ls._dynamic_hover_registration_ids == set()
     assert ls._supports_hover() is expected_static
+
+
+def test_field_path_capability_negotiation_and_guards(tmp_path: pathlib.Path) -> None:
+    # 1. Valid v1 negotiation enables field paths, workspace indexing, and 0s wait-time bypass
+    ls, mock_server, _ = _start_mock_matlab_server(
+        tmp_path,
+        {
+            "textDocumentSync": 1,
+            "experimental": {
+                "matlabFieldPaths": {"version": 1, "supportsFieldPathStatus": True},
+            },
+        },
+    )
+    assert ls._supports_field_paths() is True
+    assert ls._is_index_workspace_enabled() is True
+    assert ls.supports_field_path_usages_for_server() is True
+    assert ls._get_wait_time_for_cross_file_referencing() == 0.0
+
+    # 2. Restarting against stock server resets _server_supports_field_paths to False
+    mock_server.send.initialize.return_value = {"capabilities": {"textDocumentSync": 1}}
+    ls._start_server()
+    assert ls._supports_field_paths() is False
+    assert ls.supports_field_path_usages_for_server() is False
+    unsupported = ls.request_field_path_usages_with_status("foo.m", 0, 0)
+    assert unsupported.status == "unsupported"
+    assert unsupported.producers.status == "unsupported"
+    assert unsupported.readers.status == "unsupported"
+    assert unsupported.existence_checks.status == "unsupported"
+    assert "matlabFieldPaths" in (unsupported.reason or "")
+    mock_server.send_request.assert_not_called()
+
+    # Pre-start server_started=False must raise SolidLSPException BEFORE capability checks (#22)
+    ls.server_started = False
+    with pytest.raises(SolidLSPException, match="Language Server not started"):
+        ls.request_field_path_usages_with_status("foo.m", 0, 0)
+    ls.server_started = True
+
+    # 3. Invalid capability versions / flags must not negotiate
+    for bad_cap in (
+        {"version": 2, "supportsFieldPathStatus": True},
+        {"version": True, "supportsFieldPathStatus": True},
+        {"version": 1, "supportsFieldPathStatus": False},
+        {"version": 1},
+    ):
+        ls_bad, _, _ = _start_mock_matlab_server(
+            tmp_path,
+            {"textDocumentSync": 1, "experimental": {"matlabFieldPaths": bad_cap}},
+        )
+        assert ls_bad._supports_field_paths() is False, bad_cap
+
+    # 4. index_workspace=False disables field-path requests with clear unsupported status (and checks server_started)
+    ls_no_idx, mock_no_idx, _ = _start_mock_matlab_server(
+        tmp_path,
+        {
+            "textDocumentSync": 1,
+            "experimental": {"matlabFieldPaths": {"version": 1, "supportsFieldPathStatus": True}},
+        },
+        custom_settings={"index_workspace": False},
+    )
+    assert ls_no_idx._supports_field_paths() is True
+    assert ls_no_idx._is_index_workspace_enabled() is False
+    res_no_idx = ls_no_idx.request_field_path_usages_with_status("foo.m", 0, 0)
+    assert res_no_idx.status == "unsupported"
+    assert "index_workspace" in (res_no_idx.reason or "")
+    mock_no_idx.send_request.assert_not_called()
+
+    ls_no_idx.server_started = False
+    with pytest.raises(SolidLSPException, match="Language Server not started"):
+        ls_no_idx.request_field_path_usages_with_status("foo.m", 0, 0)
+
+
+def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) -> None:
+    ls, mock_server, _ = _start_mock_matlab_server(
+        tmp_path,
+        {
+            "textDocumentSync": 1,
+            "experimental": {"matlabFieldPaths": {"version": 1, "supportsFieldPathStatus": True}},
+        },
+        ignored_paths=["ignored/**"],
+    )
+    repo_root = pathlib.Path(ls.repository_root_path)
+    src_file = repo_root / "cfg.m"
+    src_file.write_text("function c = cfg()\nc.a = 1;\nend\n", encoding="utf-8")
+    ignored_dir = repo_root / "ignored"
+    ignored_dir.mkdir()
+    ignored_file = ignored_dir / "hidden.m"
+    ignored_file.write_text("function f(c)\nx = c.a;\nend\n", encoding="utf-8")
+    outside_file = tmp_path / "outside.m"
+    outside_file.write_text("function g(c)\ny = c.a;\nend\n", encoding="utf-8")
+
+    src_uri = src_file.resolve().as_uri()
+    ignored_uri = ignored_file.resolve().as_uri()
+    outside_uri = outside_file.resolve().as_uri()
+
+    # Stub open_file so _MatlabFieldPathUsagesRequest.execute() runs without spawning a real server
+    from contextlib import nullcontext
+
+    ls_any = cast(Any, ls)
+    ls_any.open_file = Mock(return_value=nullcontext())
+    ls_any.is_ignored_path = Mock(side_effect=lambda rel_path, **_kwargs: str(rel_path).replace("\\", "/").startswith("ignored/"))
+
+    valid_range = {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 3}}
+    base_payload = {
+        "status": "complete",
+        "workspaceScope": "closed_world_indexed_workspace",
+        "query": {
+            "uri": src_uri,
+            "range": valid_range,
+            "rootVariable": "c",
+            "fieldPath": ["a"],
+            "canonicalPath": "c.a",
+            "enclosingScope": "cfg",
+            "origins": ["cfg:c"],
+        },
+        "producers": {
+            "status": "complete",
+            "reasons": [],
+            "items": [
+                {
+                    "uri": src_uri,
+                    "range": valid_range,
+                    "expression": "c.a = 1",
+                    "enclosingScope": "cfg",
+                    "syntaxKind": "dotted_write",
+                    "matchRole": "exact",
+                    "conditional": False,
+                }
+            ],
+        },
+        "readers": {"status": "complete", "reasons": [], "items": []},
+        "existenceChecks": {"status": "complete", "reasons": [], "items": []},
+        "unresolvedCandidates": [],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+
+    # 1. Valid complete payload converts URIs to relative paths
+    mock_server.send_request.return_value = base_payload
+    res = ls.request_field_path_usages_with_status("cfg.m", 1, 2)
+    assert res.status == "complete"
+    assert res.query is not None
+    assert res.query.relative_path == "cfg.m"
+    assert res.query.canonical_path == "c.a"
+    assert len(res.producers.items) == 1
+    assert res.producers.items[0].relative_path == "cfg.m"
+    assert res.dropped_locations == []
+
+    # 2. Dropped reader occurrence (outside repo / ignored) downgrades ONLY readers + overall to partial;
+    #    producers and existence_checks remain complete!
+    payload_with_drops = {
+        **base_payload,
+        "readers": {
+            "status": "complete",
+            "reasons": [],
+            "items": [
+                {
+                    "uri": outside_uri,
+                    "range": valid_range,
+                    "expression": "c.a",
+                    "enclosingScope": "g",
+                    "syntaxKind": "dotted_read",
+                    "matchRole": "exact",
+                    "conditional": False,
+                },
+                {
+                    "uri": ignored_uri,
+                    "range": valid_range,
+                    "expression": "c.a",
+                    "enclosingScope": "f",
+                    "syntaxKind": "dotted_read",
+                    "matchRole": "exact",
+                    "conditional": False,
+                },
+            ],
+        },
+    }
+    mock_server.send_request.return_value = payload_with_drops
+    res_dropped = ls.request_field_path_usages_with_status("cfg.m", 1, 2)
+    assert res_dropped.status == "partial"
+    assert res_dropped.producers.status == "complete"
+    assert res_dropped.existence_checks.status == "complete"
+    assert res_dropped.readers.status == "partial"
+    assert res_dropped.readers.items == []
+    assert len(res_dropped.dropped_locations) == 2
+
+    # 3. Dropped query location -> unsupported with dropped_locations populated
+    payload_outside_query = {
+        **base_payload,
+        "query": {**base_payload["query"], "uri": outside_uri},
+    }
+    mock_server.send_request.return_value = payload_outside_query
+    res_q_drop = ls.request_field_path_usages_with_status("cfg.m", 1, 2)
+    assert res_q_drop.status == "unsupported"
+    assert len(res_q_drop.dropped_locations) == 1
+    assert res_q_drop.dropped_locations[0].reason == "outside_repository"
+
+    # 3b. Dropped unresolved candidate on an already-partial response appends containment loss to overall reason (#21)
+    payload_partial_cand_drop = {
+        **base_payload,
+        "status": "partial",
+        "reason": "Dynamic field read detected.",
+        "readers": {"status": "partial", "reasons": ["Dynamic field read."], "items": []},
+        "unresolvedCandidates": [
+            {
+                "uri": outside_uri,
+                "range": valid_range,
+                "expression": "c.(k)",
+                "category": "reader",
+                "kind": "dynamic_field_access",
+                "reason": "Dynamic field read outside repo.",
+            }
+        ],
+    }
+    mock_server.send_request.return_value = payload_partial_cand_drop
+    res_p_drop = ls.request_field_path_usages_with_status("cfg.m", 1, 2)
+    assert res_p_drop.status == "partial"
+    assert res_p_drop.producers.status == "complete"
+    assert res_p_drop.existence_checks.status == "complete"
+    assert res_p_drop.readers.status == "partial"
+    assert res_p_drop.unresolved_candidates == []
+    assert len(res_p_drop.dropped_locations) == 1
+    assert "Filtered out 1 location(s)" in (res_p_drop.reason or "")
+
+    # 4. Strict schema validation rejects contradictory / malformed payloads (#20)
+    bad_payloads: list[object] = [
+        "not-a-dict",
+        {**base_payload, "status": "bogus"},
+        {**base_payload, "workspaceScope": "open_world"},
+        {**base_payload, "status": "complete", "reason": "should not have reason"},
+        {**base_payload, "status": "complete", "failedFiles": ["a.m"]},
+        {**base_payload, "failedFiles": None},
+        {k: v for k, v in base_payload.items() if k != "skippedFiles"},
+        {**base_payload, "status": "partial", "reason": "no concrete cause"},
+        {**base_payload, "status": "partial", "reason": "missing cat reason", "readers": {"status": "partial", "reasons": [], "items": []}},
+        {
+            **base_payload,
+            "status": "unsupported",
+            "reason": "bad",
+            "producers": base_payload["producers"],
+        },
+        {
+            **base_payload,
+            "status": "unsupported",
+            "reason": "mixed unsupported and complete",
+            "producers": {"status": "unsupported", "reasons": ["bad"], "items": []},
+            "readers": {"status": "complete", "reasons": [], "items": []},
+            "existenceChecks": {"status": "unsupported", "reasons": ["bad"], "items": []},
+        },
+        {
+            **base_payload,
+            "producers": {
+                "status": "complete",
+                "reasons": [],
+                "items": [{**base_payload["producers"]["items"][0], "conditional": 1}],
+            },
+        },
+        {
+            **base_payload,
+            "producers": {
+                "status": "complete",
+                "reasons": [],
+                "items": [{**base_payload["producers"]["items"][0], "syntaxKind": "bogus_syntax"}],
+            },
+        },
+        {
+            **base_payload,
+            "producers": {
+                "status": "complete",
+                "reasons": [],
+                "items": [{**base_payload["producers"]["items"][0], "matchRole": "bogus_role"}],
+            },
+        },
+        {
+            **base_payload,
+            "status": "partial",
+            "reason": "bad cand kind",
+            "readers": {"status": "partial", "reasons": ["bad"], "items": []},
+            "unresolvedCandidates": [
+                {
+                    "uri": src_uri,
+                    "range": valid_range,
+                    "expression": "c.(k)",
+                    "category": "reader",
+                    "kind": "not_a_v1_kind",
+                    "reason": "bad",
+                }
+            ],
+        },
+        {
+            **base_payload,
+            "status": ["unhashable_list"],
+        },
+        {
+            **base_payload,
+            "producers": {
+                **base_payload["producers"],
+                "status": {"unhashable": True},
+            },
+        },
+        {
+            **base_payload,
+            "producers": {
+                "status": "complete",
+                "reasons": [],
+                "items": [{**base_payload["producers"]["items"][0], "syntaxKind": ["bad"]}],
+            },
+        },
+        {
+            **base_payload,
+            "producers": {
+                "status": "complete",
+                "reasons": [],
+                "items": [{**base_payload["producers"]["items"][0], "matchRole": {"bad": 1}}],
+            },
+        },
+        {
+            **base_payload,
+            "status": "partial",
+            "reason": "bad unhashable cand category",
+            "readers": {"status": "partial", "reasons": ["bad"], "items": []},
+            "unresolvedCandidates": [
+                {
+                    "uri": src_uri,
+                    "range": valid_range,
+                    "expression": "c.(k)",
+                    "category": ["reader"],
+                    "kind": "dynamic_field",
+                    "reason": "bad",
+                }
+            ],
+        },
+        {
+            **base_payload,
+            "status": "partial",
+            "reason": "bad unhashable cand kind",
+            "readers": {"status": "partial", "reasons": ["bad"], "items": []},
+            "unresolvedCandidates": [
+                {
+                    "uri": src_uri,
+                    "range": valid_range,
+                    "expression": "c.(k)",
+                    "category": "reader",
+                    "kind": {"bad": 1},
+                    "reason": "bad",
+                }
+            ],
+        },
+    ]
+    for bad in bad_payloads:
+        mock_server.send_request.return_value = bad
+        with pytest.raises(SolidLSPException, match="Invalid matlab/fieldPathUsagesWithStatus response"):
+            ls.request_field_path_usages_with_status("cfg.m", 1, 2)

@@ -97,6 +97,7 @@ class ReferenceInSymbol:
 
 ReferenceCompletenessStatus = Literal["complete", "partial", "unsupported"]
 ImplementationCompletenessStatus = Literal["complete", "partial", "unsupported"]
+FieldPathCompletenessStatus = Literal["complete", "partial", "unsupported"]
 DefinitionResolutionStatus = Literal["resolved", "external", "ambiguous", "unsupported", "not_found"]
 ReferenceSymbolScope = Literal["file", "class", "workspace"]
 DroppedLocationReason = Literal["outside_repository", "nonexistent_path", "ignored_path", "invalid_item"]
@@ -237,6 +238,95 @@ class DefiningSymbolResult:
     external_target: ExternalDefinitionTarget | None = None
     candidates: list[DefinitionCandidate] = dataclasses.field(default_factory=list)
     dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class FieldPathOccurrence:
+    """A single producer, reader, or existence-check site for a struct field path."""
+
+    uri: str
+    relative_path: str | None
+    range: ls_types.Range
+    expression: str
+    enclosing_scope: str
+    syntax_kind: str
+    match_role: str = "exact"
+    conditional: bool = False
+    origin_label: str | None = None
+    via_helper: str | None = None
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class FieldPathUnresolvedCandidate:
+    """An unresolved dynamic, aggregate, or unknown-origin site that may affect struct field-path completeness."""
+
+    uri: str
+    relative_path: str | None
+    range: ls_types.Range
+    expression: str
+    category: Literal["producer", "reader", "existence_check", "all"]
+    kind: str
+    reason: str
+
+
+@dataclasses.dataclass(kw_only=True)
+class FieldPathCategoryResult:
+    """Per-category completeness status, reasons, and occurrences for a field-path query."""
+
+    status: FieldPathCompletenessStatus = "unsupported"
+    reasons: list[str] = dataclasses.field(default_factory=list)
+    items: list[FieldPathOccurrence] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class FieldPathQueryInfo:
+    """Resolved query metadata for a struct field-path usage request."""
+
+    uri: str
+    relative_path: str | None
+    range: ls_types.Range
+    root_variable: str
+    field_path: list[str]
+    canonical_path: str
+    enclosing_scope: str
+    origins: list[str] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass(kw_only=True)
+class FieldPathUsagesResult:
+    """Cross-file struct field-path producers, readers, and existence checks with per-category tri-state completeness."""
+
+    status: FieldPathCompletenessStatus = "unsupported"
+    reason: str | None = None
+    workspace_scope: str = "closed_world_indexed_workspace"
+    query: FieldPathQueryInfo | None = None
+    producers: FieldPathCategoryResult = dataclasses.field(default_factory=FieldPathCategoryResult)
+    readers: FieldPathCategoryResult = dataclasses.field(default_factory=FieldPathCategoryResult)
+    existence_checks: FieldPathCategoryResult = dataclasses.field(default_factory=FieldPathCategoryResult)
+    unresolved_candidates: list[FieldPathUnresolvedCandidate] = dataclasses.field(default_factory=list)
+    failed_files: list[str] = dataclasses.field(default_factory=list)
+    skipped_files: list[str] = dataclasses.field(default_factory=list)
+    dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
+
+    @classmethod
+    def unsupported(
+        cls,
+        reason: str,
+        *,
+        failed_files: list[str] | None = None,
+        skipped_files: list[str] | None = None,
+        dropped_locations: list[DroppedReferenceLocation] | None = None,
+    ) -> "FieldPathUsagesResult":
+        return cls(
+            status="unsupported",
+            reason=reason,
+            producers=FieldPathCategoryResult(status="unsupported", reasons=[reason], items=[]),
+            readers=FieldPathCategoryResult(status="unsupported", reasons=[reason], items=[]),
+            existence_checks=FieldPathCategoryResult(status="unsupported", reasons=[reason], items=[]),
+            failed_files=list(failed_files or ()),
+            skipped_files=list(skipped_files or ()),
+            dropped_locations=list(dropped_locations or ()),
+        )
 
 
 _ACTIVE_TRANSACTION_TOKEN: contextvars.ContextVar[str | None] = contextvars.ContextVar("solidlsp_active_transaction_token", default=None)
@@ -4099,6 +4189,18 @@ class SolidLanguageServer(ABC):
             column,
             include_body=include_body,
         )
+
+    def request_field_path_usages_with_status(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+    ) -> FieldPathUsagesResult:
+        """
+        Requests cross-file struct field-path producers, readers, and existence checks with
+        per-category tri-state completeness. Unsupported by default unless overridden.
+        """
+        return FieldPathUsagesResult.unsupported(f"Struct field-path usage analysis is not supported by {type(self).__name__}.")
 
     def request_defining_symbol(
         self,

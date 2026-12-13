@@ -1105,3 +1105,174 @@ class TestWave8HoverCacheOverviewAndExternalDeclaration:
         assert _bound_external_declaration_info(open_with_4space_inner, 512) == "```matlab\n    ```\n```"
         indented_4space_outside = "Summary:\n    ```matlab\n    code"
         assert _bound_external_declaration_info(indented_4space_outside, 512) == indented_4space_outside
+
+
+def test_find_field_path_usages_optional_tool_registration_and_jetbrains_exclusion() -> None:
+    from serena.config.context_mode import SerenaAgentMode
+    from serena.tools import FindFieldPathUsagesTool, ToolRegistry
+    from serena.tools.tools_base import ToolMarkerOptional
+
+    registry = ToolRegistry()
+    assert registry.get_tool_class_by_name("find_field_path_usages") is FindFieldPathUsagesTool
+    assert issubclass(FindFieldPathUsagesTool, ToolMarkerOptional)
+    assert FindFieldPathUsagesTool.get_name_from_cls() == "find_field_path_usages"
+    assert FindFieldPathUsagesTool in registry.get_tool_classes_optional()
+
+    jetbrains_mode = SerenaAgentMode.from_name_internal("jetbrains")
+    assert "find_field_path_usages" in jetbrains_mode.excluded_tools
+
+
+def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation() -> None:
+    import json
+    from unittest.mock import MagicMock, patch
+
+    from serena.repl.api.lsp_api import LspApi, LspFieldPathUsages, LspFieldPathUsagesRenderer
+    from solidlsp.ls import (
+        FieldPathCategoryResult,
+        FieldPathOccurrence,
+        FieldPathQueryInfo,
+        FieldPathUnresolvedCandidate,
+        FieldPathUsagesResult,
+        SolidLanguageServer,
+    )
+
+    # 1. Default SolidLanguageServer returns unsupported for non-MATLAB language servers
+    class _DummyLS(SolidLanguageServer):
+        def _create_base_initialize_params(self) -> dict:
+            return {}
+
+        def _start_server(self) -> None:
+            pass
+
+    dummy_ls = object.__new__(_DummyLS)
+    default_res = dummy_ls.request_field_path_usages_with_status("foo.py", 0, 0)
+    assert default_res.status == "unsupported"
+    assert default_res.producers.status == "unsupported"
+    assert default_res.readers.status == "unsupported"
+    assert default_res.existence_checks.status == "unsupported"
+
+    # 2. LspFieldPathUsagesRenderer groups occurrences by file (0-based line) and preserves WARNING even under tiny budget
+    mock_agent = MagicMock()
+    mock_agent.serena_config.default_max_tool_answer_chars = 10000
+
+    partial_res = FieldPathUsagesResult(
+        status="partial",
+        reason="Dynamic field read detected.",
+        query=FieldPathQueryInfo(
+            uri="file:///repo/run.m",
+            relative_path="run.m",
+            range={"start": {"line": 4, "character": 10}, "end": {"line": 4, "character": 16}},
+            root_variable="cfg",
+            field_path=["channel", "cfoMax"],
+            canonical_path="cfg.channel.cfoMax",
+            enclosing_scope="run",
+            origins=["defaultConfig:cfg"],
+        ),
+        producers=FieldPathCategoryResult(
+            status="complete",
+            items=[
+                FieldPathOccurrence(
+                    uri="file:///repo/defaultConfig.m",
+                    relative_path="defaultConfig.m",
+                    range={"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 22}},
+                    expression="cfg.channel.cfoMax = 100",
+                    enclosing_scope="defaultConfig",
+                    syntax_kind="dotted_write",
+                    match_role="exact",
+                    conditional=False,
+                )
+            ],
+        ),
+        readers=FieldPathCategoryResult(
+            status="partial",
+            reasons=["Dynamic field read at inspect.m:3"],
+            items=[
+                FieldPathOccurrence(
+                    uri="file:///repo/run.m",
+                    relative_path="run.m",
+                    range={"start": {"line": 4, "character": 4}, "end": {"line": 4, "character": 22}},
+                    expression="cfg.channel.cfoMax",
+                    enclosing_scope="run",
+                    syntax_kind="dotted_read",
+                    match_role="exact",
+                    conditional=False,
+                    via_helper="getField",
+                )
+            ],
+        ),
+        existence_checks=FieldPathCategoryResult(status="complete", items=[]),
+        unresolved_candidates=[
+            FieldPathUnresolvedCandidate(
+                uri="file:///repo/inspect.m",
+                relative_path="inspect.m",
+                range={"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 15}},
+                expression="cfg.channel.(k)",
+                category="reader",
+                kind="dynamic_field_access",
+                reason="Dynamic field name",
+            )
+        ],
+    )
+    warning = LspApi._format_field_path_completeness_warning(partial_res)
+    assert warning is not None
+    assert warning.startswith("WARNING: Field-path results are partial")
+    assert "producers=complete[1]" in warning
+    assert "readers=partial[1]" in warning
+
+    full_renderer = LspFieldPathUsagesRenderer(mock_agent, max_answer_chars=-1)
+    full_obj = LspFieldPathUsages(
+        partial_res,
+        full_renderer,
+        snippets_by_location={("defaultConfig.m", 2): "cfg.channel.cfoMax = 100;"},
+        completeness_warning=warning,
+    )
+    rendered_full = full_obj.represent()
+    assert rendered_full.startswith(warning + "\n")
+    parsed = json.loads(rendered_full.split("\n", 1)[1])
+    assert parsed["query"]["line"] == 4
+    assert parsed["query"]["canonical_path"] == "cfg.channel.cfoMax"
+    assert parsed["producers"]["by_file"]["defaultConfig.m"][0]["line"] == 2
+    assert parsed["producers"]["by_file"]["defaultConfig.m"][0]["snippet"] == "cfg.channel.cfoMax = 100;"
+    assert parsed["readers"]["by_file"]["run.m"][0]["via_helper"] == "getField"
+    assert len(parsed["unresolved_candidates"]) == 1
+
+    # Tiny max_answer_chars must still preserve the WARNING banner
+    tiny_renderer = LspFieldPathUsagesRenderer(mock_agent, max_answer_chars=60)
+    rendered_tiny = LspFieldPathUsages(partial_res, tiny_renderer, completeness_warning=warning).represent()
+    assert warning in rendered_tiny
+
+    # 3. LspApi.find_field_path_usages converts emoji UTF-16 columns and applies containing_symbol_name_path offset
+    mock_project = MagicMock()
+    mock_agent.get_active_project_or_raise.return_value = mock_project
+    mock_agent.get_language_backend.return_value.is_lsp.return_value = True
+
+    retriever = MagicMock()
+    captured_calls: list[tuple[str, int, int]] = []
+
+    def fake_find_fp(relative_file_path: str, line: int, column: int) -> FieldPathUsagesResult:
+        captured_calls.append((relative_file_path, line, column))
+        return partial_res
+
+    retriever.find_field_path_usages.side_effect = fake_find_fp
+    fake_symbol = MagicMock()
+    fake_symbol.get_body_line_numbers_or_raise.return_value = (10, 14)
+    retriever.find_unique.return_value = fake_symbol
+
+    fake_editor = MagicMock()
+    # Line 10 = header, Line 11 = blank, Line 12 = '    "😀"; v = cfg.channel.cfoMax;'
+    # Code points before cfoMax: len('    "😀"; v = cfg.channel.') == 25 -> UTF-16 col = 26
+    fake_editor.read_file.return_value = 'function demo(cfg)\n\n    "😀"; v = cfg.channel.cfoMax;\nend\n'
+
+    api = LspApi(mock_agent)
+    with (
+        patch.object(api, "_create_symbol_retriever", return_value=retriever),
+        patch.object(api, "_create_ls_code_editor", return_value=fake_editor),
+    ):
+        res_obj = api.find_field_path_usages(
+            relative_path="run.m",
+            regex=r"cfg\.channel\.(cfoMax)",
+            containing_symbol_name_path="demo",
+            include_snippets=False,
+        )
+    assert captured_calls == [("run.m", 12, 26)]
+    assert res_obj.result is partial_res

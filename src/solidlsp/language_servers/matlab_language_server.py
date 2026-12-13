@@ -47,6 +47,12 @@ from solidlsp.ls import (
     DefinitionLocationsResult,
     DefinitionResolutionStatus,
     ExternalDefinitionTarget,
+    FieldPathCategoryResult,
+    FieldPathCompletenessStatus,
+    FieldPathOccurrence,
+    FieldPathQueryInfo,
+    FieldPathUnresolvedCandidate,
+    FieldPathUsagesResult,
     FreshnessResult,
     HierarchyCycleInfo,
     ImplementationCompletenessStatus,
@@ -147,6 +153,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         self._server_supports_safe_delete = False
         self._server_supports_cross_file_rename = False
         self._server_supports_definition_status = False
+        self._server_supports_field_paths = False
         self._static_hover_support = False
         self._dynamic_hover_registration_ids: set[str] = set()
         self._index_workspace_enabled = False
@@ -459,6 +466,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                             "matlab/referencesWithStatus",
                             "textDocument/implementation",
                             "matlab/implementationsWithStatus",
+                            "matlab/fieldPathUsagesWithStatus",
                             "textDocument/prepareRename",
                             "textDocument/rename",
                             "matlab/renameWithStatus",
@@ -503,6 +511,24 @@ class MatlabLanguageServer(SolidLanguageServer):
     def _supports_definition_status(self) -> bool:
         """Whether the connected MATLAB LS negotiated semantic definition status support v1."""
         return bool(getattr(self, "_server_supports_definition_status", False))
+
+    def _supports_field_paths(self) -> bool:
+        """Whether the connected MATLAB LS negotiated struct field-path analysis support v1."""
+        return bool(getattr(self, "_server_supports_field_paths", False))
+
+    def supports_field_path_usages_for_server(self) -> bool:
+        """Field-path usage lookup requires negotiated field-path support v1 and enabled workspace indexing."""
+        return self._supports_field_paths() and self._is_index_workspace_enabled()
+
+    def get_unsupported_field_paths_reason(self) -> str:
+        if not self._supports_field_paths():
+            return (
+                "Connected MATLAB language server does not advertise struct field-path support "
+                "(experimental.matlabFieldPaths v1 with supportsFieldPathStatus=true)."
+            )
+        if not self._is_index_workspace_enabled():
+            return "MATLAB workspace indexing (index_workspace) is disabled; find_field_path_usages is unavailable."
+        return "MATLAB struct field-path analysis is unavailable."
 
     def _supports_hover(self) -> bool:
         """Whether the connected MATLAB LS negotiated hover support statically or dynamically."""
@@ -585,6 +611,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             or self._supports_implementations()
             or self._supports_safe_delete()
             or self._supports_cross_file_rename()
+            or self._supports_field_paths()
         ):
             return 0.0
         return super()._get_wait_time_for_cross_file_referencing()
@@ -1295,6 +1322,412 @@ class MatlabLanguageServer(SolidLanguageServer):
             dropped_locations=dropped,
         )
 
+    class _MatlabFieldPathUsagesRequest(SolidLanguageServer.SymbolLocationRequest):
+        _RPC_NAME = "matlab/fieldPathUsagesWithStatus"
+        _VALID_STATUSES = frozenset({"complete", "partial", "unsupported"})
+        _VALID_WORKSPACE_SCOPE = "closed_world_indexed_workspace"
+        _VALID_CANDIDATE_CATEGORIES = frozenset({"producer", "reader", "existence_check", "all"})
+        _VALID_SYNTAX_KINDS = frozenset(
+            {
+                "dotted_write",
+                "struct_literal",
+                "setfield_literal",
+                "dotted_read",
+                "getfield_literal",
+                "isfield_literal",
+                "helper_read",
+                "helper_existence_check",
+                "helper_write",
+            }
+        )
+        _VALID_MATCH_ROLES = frozenset({"exact", "ancestor_write", "descendant_write", "ancestor_access", "descendant_access"})
+        _VALID_UNRESOLVED_KINDS = frozenset(
+            {
+                "dynamic_field_access",
+                "fieldnames_introspection",
+                "dynamic_rmfield",
+                "dynamic_setfield_getfield",
+                "non_scalar_indexing",
+                "unresolved_call_edge",
+                "unknown_origin_access",
+                "eval_or_assignin_taint",
+                "nested_shared_mutation",
+                "recursive_cycle",
+                "fixed_point_not_converged",
+                "mutated_persistent_storage",
+                "loop_carried_taint",
+                "try_catch_ambiguous",
+                "unsupported_syntax",
+            }
+        )
+
+        def __init__(self, language_server: "MatlabLanguageServer", relative_file_path: str, line: int, column: int) -> None:
+            super().__init__(language_server, relative_file_path, line, column, request_name=self._RPC_NAME)
+            self.enforce_workspace_containment = True
+            self.parsed_result: FieldPathUsagesResult | None = None
+            self.query_dropped: bool = False
+
+        def send_request(self) -> object | None:
+            return self.language_server.server.send_request(
+                self._RPC_NAME,
+                {
+                    "textDocument": {"uri": self.language_server._resolve_file_uri(self.relative_file_path)},
+                    "position": {"line": self.line, "character": self.column},
+                },
+            )
+
+        @classmethod
+        def _validate_range(cls, value: object, context: str) -> ls_types.Range:
+            return MatlabLanguageServer._MatlabReferencesWithStatusRequest._validate_lsp_range(value, context, rpc_name=cls._RPC_NAME)
+
+        @classmethod
+        def _parse_string_list(cls, value: object, field_name: str, *, allow_none: bool = False) -> list[str]:
+            return MatlabLanguageServer._MatlabReferencesWithStatusRequest._parse_string_list(
+                value, field_name, allow_none=allow_none, rpc_name=cls._RPC_NAME
+            )
+
+        def _parse_query(self, raw_query: object) -> tuple[FieldPathQueryInfo | None, ls_types.Location | None]:
+            if not isinstance(raw_query, dict):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'query' must be an object")
+            item = cast(dict[str, Any], raw_query)
+            uri = item.get("uri")
+            if not isinstance(uri, str) or not uri:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query.uri must be a non-empty string")
+            valid_range = self._validate_range(item.get("range"), "query")
+            root_variable = item.get("rootVariable")
+            if not isinstance(root_variable, str) or not root_variable:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query.rootVariable must be a non-empty string")
+            field_path = self._parse_string_list(item.get("fieldPath"), "query.fieldPath")
+            if not field_path or any(not seg for seg in field_path):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query.fieldPath must be a non-empty list of non-empty strings")
+            canonical_path = item.get("canonicalPath")
+            if not isinstance(canonical_path, str) or not canonical_path:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query.canonicalPath must be a non-empty string")
+            enclosing_scope = item.get("enclosingScope")
+            if not isinstance(enclosing_scope, str):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query.enclosingScope must be a string")
+            origins = self._parse_string_list(item.get("origins"), "query.origins")
+
+            loc = self.convert_location_item({"uri": uri, "range": valid_range})
+            if loc is None:
+                self.query_dropped = True
+                return None, None
+
+            return (
+                FieldPathQueryInfo(
+                    uri=uri,
+                    relative_path=loc.get("relativePath"),
+                    range=valid_range,
+                    root_variable=root_variable,
+                    field_path=field_path,
+                    canonical_path=canonical_path,
+                    enclosing_scope=enclosing_scope,
+                    origins=origins,
+                ),
+                loc,
+            )
+
+        def _parse_category(self, raw_category: object, field_name: str) -> tuple[FieldPathCategoryResult, list[ls_types.Location], int]:
+            if not isinstance(raw_category, dict):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: '{field_name}' must be an object")
+            cat = cast(dict[str, Any], raw_category)
+            raw_status = cat.get("status")
+            if not isinstance(raw_status, str) or raw_status not in self._VALID_STATUSES:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: '{field_name}.status' has unsupported value {raw_status!r}")
+            status = cast(FieldPathCompletenessStatus, raw_status)
+            reasons = self._parse_string_list(cat.get("reasons"), f"{field_name}.reasons", allow_none=False)
+            raw_items = cat.get("items")
+            if not isinstance(raw_items, list):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: '{field_name}.items' must be a list")
+
+            if status == "complete" and reasons:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: '{field_name}' with status='complete' cannot carry reasons.")
+            if status == "partial" and not reasons:
+                raise SolidLSPException(
+                    f"Invalid {self._RPC_NAME} response: '{field_name}' with status='partial' requires non-empty reasons."
+                )
+            if status == "unsupported" and raw_items:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: '{field_name}' with status='unsupported' cannot carry items.")
+
+            items: list[FieldPathOccurrence] = []
+            converted_locations: list[ls_types.Location] = []
+            dropped_count = 0
+            for raw_item in raw_items:
+                if not isinstance(raw_item, dict):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed item in {field_name}.items")
+                occ = cast(dict[str, Any], raw_item)
+                uri = occ.get("uri")
+                expression = occ.get("expression")
+                enclosing_scope = occ.get("enclosingScope")
+                syntax_kind = occ.get("syntaxKind")
+                match_role = occ.get("matchRole")
+                conditional = occ.get("conditional")
+                if (
+                    not isinstance(uri, str)
+                    or not uri
+                    or not isinstance(expression, str)
+                    or not isinstance(enclosing_scope, str)
+                    or not isinstance(syntax_kind, str)
+                    or syntax_kind not in self._VALID_SYNTAX_KINDS
+                    or not isinstance(match_role, str)
+                    or match_role not in self._VALID_MATCH_ROLES
+                    or type(conditional) is not bool
+                ):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed occurrence in {field_name}.items: {occ!r}")
+                origin_label = occ.get("originLabel")
+                if origin_label is not None and not isinstance(origin_label, str):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: {field_name}.items[].originLabel must be a string")
+                via_helper = occ.get("viaHelper")
+                if via_helper is not None and not isinstance(via_helper, str):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: {field_name}.items[].viaHelper must be a string")
+                valid_range = self._validate_range(occ.get("range"), f"{field_name}.items")
+                loc = self.convert_location_item({"uri": uri, "range": valid_range})
+                if loc is None:
+                    dropped_count += 1
+                    continue
+                converted_locations.append(loc)
+                items.append(
+                    FieldPathOccurrence(
+                        uri=uri,
+                        relative_path=loc.get("relativePath"),
+                        range=valid_range,
+                        expression=expression,
+                        enclosing_scope=enclosing_scope,
+                        syntax_kind=syntax_kind,
+                        match_role=match_role,
+                        conditional=conditional,
+                        origin_label=origin_label,
+                        via_helper=via_helper,
+                    )
+                )
+
+            if dropped_count > 0 and status == "complete":
+                status = "partial"
+            if dropped_count > 0:
+                reasons = [
+                    *reasons,
+                    f"Filtered out {dropped_count} {field_name} location(s) (outside repository, ignored, or nonexistent path).",
+                ]
+
+            return FieldPathCategoryResult(status=status, reasons=reasons, items=items), converted_locations, dropped_count
+
+        def _parse_unresolved_candidates(
+            self, raw_candidates: object
+        ) -> tuple[list[FieldPathUnresolvedCandidate], list[ls_types.Location], dict[str, int]]:
+            if not isinstance(raw_candidates, list):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'unresolvedCandidates' must be a list")
+            parsed: list[FieldPathUnresolvedCandidate] = []
+            converted_locations: list[ls_types.Location] = []
+            dropped_by_category: dict[str, int] = {"producer": 0, "reader": 0, "existence_check": 0}
+            for raw_item in raw_candidates:
+                if not isinstance(raw_item, dict):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: unresolved candidate must be an object")
+                item = cast(dict[str, Any], raw_item)
+                uri = item.get("uri")
+                expression = item.get("expression")
+                category = item.get("category")
+                kind = item.get("kind")
+                reason = item.get("reason")
+                if (
+                    not isinstance(uri, str)
+                    or not uri
+                    or not isinstance(expression, str)
+                    or not isinstance(category, str)
+                    or category not in self._VALID_CANDIDATE_CATEGORIES
+                    or not isinstance(kind, str)
+                    or kind not in self._VALID_UNRESOLVED_KINDS
+                    or not isinstance(reason, str)
+                    or not reason
+                ):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed unresolved candidate {item!r}")
+                valid_range = self._validate_range(item.get("range"), "unresolvedCandidates")
+                loc = self.convert_location_item({"uri": uri, "range": valid_range})
+                if loc is None:
+                    if category == "all":
+                        for cat_key in dropped_by_category:
+                            dropped_by_category[cat_key] += 1
+                    else:
+                        dropped_by_category[str(category)] += 1
+                    continue
+                converted_locations.append(loc)
+                parsed.append(
+                    FieldPathUnresolvedCandidate(
+                        uri=uri,
+                        relative_path=loc.get("relativePath"),
+                        range=valid_range,
+                        expression=expression,
+                        category=category,
+                        kind=kind,
+                        reason=reason,
+                    )
+                )
+            return parsed, converted_locations, dropped_by_category
+
+        def normalize_response(self, response: object | None) -> list[ls_types.Location]:
+            if not isinstance(response, dict):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response (expected object, got {type(response).__name__})")
+            payload = cast(dict[str, Any], response)
+
+            raw_status = payload.get("status")
+            if not isinstance(raw_status, str) or raw_status not in self._VALID_STATUSES:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: unsupported status {raw_status!r}")
+            status = cast(FieldPathCompletenessStatus, raw_status)
+
+            reason: str | None = None
+            if "reason" in payload and payload["reason"] is not None:
+                raw_reason = payload["reason"]
+                if not isinstance(raw_reason, str) or not raw_reason:
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'reason' must be a non-empty string")
+                reason = raw_reason
+
+            raw_workspace_scope = payload.get("workspaceScope")
+            if raw_workspace_scope != self._VALID_WORKSPACE_SCOPE:
+                raise SolidLSPException(
+                    f"Invalid {self._RPC_NAME} response: 'workspaceScope' must be {self._VALID_WORKSPACE_SCOPE!r}, got {raw_workspace_scope!r}"
+                )
+            workspace_scope: str = self._VALID_WORKSPACE_SCOPE
+
+            if "failedFiles" not in payload or "skippedFiles" not in payload or "unresolvedCandidates" not in payload:
+                raise SolidLSPException(
+                    f"Invalid {self._RPC_NAME} response: 'failedFiles', 'skippedFiles', and 'unresolvedCandidates' are required."
+                )
+            failed_files = self._parse_string_list(payload.get("failedFiles"), "failedFiles", allow_none=False)
+            skipped_files = self._parse_string_list(payload.get("skippedFiles"), "skippedFiles", allow_none=False)
+
+            # Validate cross-field invariants before location filtering
+            if status == "unsupported" and reason is None:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'unsupported' status requires a non-empty reason.")
+            if status == "complete" and reason is not None:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'complete' status cannot carry a reason.")
+            if status == "partial" and reason is None:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'partial' status requires a non-empty reason.")
+
+            query_info: FieldPathQueryInfo | None = None
+            all_locations: list[ls_types.Location] = []
+            if "query" in payload and payload["query"] is not None:
+                query_info, query_loc = self._parse_query(payload["query"])
+                if query_loc is not None:
+                    all_locations.append(query_loc)
+            elif status != "unsupported":
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: status={status!r} requires 'query'.")
+
+            raw_producers = payload.get("producers")
+            raw_readers = payload.get("readers")
+            raw_checks = payload.get("existenceChecks")
+            raw_candidates = payload.get("unresolvedCandidates")
+
+            producers, prod_locs, prod_drops = self._parse_category(raw_producers, "producers")
+            readers, read_locs, read_drops = self._parse_category(raw_readers, "readers")
+            checks, check_locs, check_drops = self._parse_category(raw_checks, "existenceChecks")
+            candidates, cand_locs, cand_drops = self._parse_unresolved_candidates(raw_candidates)
+            all_locations.extend(prod_locs)
+            all_locations.extend(read_locs)
+            all_locations.extend(check_locs)
+            all_locations.extend(cand_locs)
+
+            # Enforce pre-drop server contract invariants across overall and per-category statuses
+            raw_prod_status = cast(dict[str, Any], raw_producers).get("status")
+            raw_read_status = cast(dict[str, Any], raw_readers).get("status")
+            raw_check_status = cast(dict[str, Any], raw_checks).get("status")
+            if status == "unsupported":
+                if (
+                    raw_prod_status != "unsupported"
+                    or raw_read_status != "unsupported"
+                    or raw_check_status != "unsupported"
+                    or cast(dict[str, Any], raw_producers).get("items")
+                    or cast(dict[str, Any], raw_readers).get("items")
+                    or cast(dict[str, Any], raw_checks).get("items")
+                ):
+                    raise SolidLSPException(
+                        f"Invalid {self._RPC_NAME} response: 'unsupported' status requires all categories to be 'unsupported' with no items."
+                    )
+            elif status == "complete":
+                if (
+                    failed_files
+                    or skipped_files
+                    or cast(list[Any], raw_candidates)
+                    or raw_prod_status != "complete"
+                    or raw_read_status != "complete"
+                    or raw_check_status != "complete"
+                ):
+                    raise SolidLSPException(
+                        f"Invalid {self._RPC_NAME} response: 'complete' status cannot carry failedFiles, skippedFiles, "
+                        "unresolvedCandidates, or non-complete categories."
+                    )
+            elif status == "partial":
+                if "unsupported" in (raw_prod_status, raw_read_status, raw_check_status):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'partial' status cannot contain 'unsupported' categories.")
+                if (
+                    raw_prod_status == "complete"
+                    and raw_read_status == "complete"
+                    and raw_check_status == "complete"
+                    and not failed_files
+                    and not skipped_files
+                    and not cast(list[Any], raw_candidates)
+                ):
+                    raise SolidLSPException(
+                        f"Invalid {self._RPC_NAME} response: 'partial' status requires at least one partial category, "
+                        "unresolved candidate, failed file, or skipped file."
+                    )
+
+            # Apply candidate-drop downgrades to affected categories
+            for cat_result, cand_key, label in (
+                (producers, "producer", "producers"),
+                (readers, "reader", "readers"),
+                (checks, "existence_check", "existenceChecks"),
+            ):
+                dropped_cands = cand_drops[cand_key]
+                if dropped_cands > 0:
+                    if cat_result.status == "complete":
+                        cat_result.status = "partial"
+                    cat_result.reasons.append(
+                        f"Filtered out {dropped_cands} unresolved {label} candidate(s) (outside repository, ignored, or nonexistent path)."
+                    )
+
+            total_non_query_drops = prod_drops + read_drops + check_drops + sum(cand_drops.values())
+            if total_non_query_drops > 0 and status in ("complete", "partial"):
+                if status == "complete":
+                    status = "partial"
+                drop_msg = f"Filtered out {len(self.dropped_locations)} location(s) (outside repository, ignored, or nonexistent path)."
+                reason = f"{reason}; {drop_msg}" if reason else drop_msg
+
+            self.parsed_result = FieldPathUsagesResult(
+                status=status,
+                reason=reason,
+                workspace_scope=workspace_scope,
+                query=query_info,
+                producers=producers,
+                readers=readers,
+                existence_checks=checks,
+                unresolved_candidates=candidates,
+                failed_files=failed_files,
+                skipped_files=skipped_files,
+                dropped_locations=list(self.dropped_locations),
+            )
+            return all_locations
+
+    def request_field_path_usages_with_status(self, relative_file_path: str, line: int, column: int) -> FieldPathUsagesResult:
+        if not self.server_started:
+            log.error("request_field_path_usages_with_status called before Language Server started")
+            raise SolidLSPException("Language Server not started")
+
+        if not self._supports_field_paths():
+            return FieldPathUsagesResult.unsupported(self.get_unsupported_field_paths_reason())
+
+        if not self._is_index_workspace_enabled():
+            return FieldPathUsagesResult.unsupported(self.get_unsupported_field_paths_reason())
+
+        request = self._MatlabFieldPathUsagesRequest(self, relative_file_path, line, column)
+        request.execute()
+        dropped = list(request.dropped_locations)
+        if request.query_dropped:
+            return FieldPathUsagesResult.unsupported(
+                "Query location was filtered out (outside repository, ignored, or nonexistent path).",
+                dropped_locations=dropped,
+            )
+        assert request.parsed_result is not None
+        return request.parsed_result
+
     @staticmethod
     def _validate_sha256_hex(value: object, field_name: str) -> str:
         if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
@@ -1913,6 +2346,7 @@ class MatlabLanguageServer(SolidLanguageServer):
 
     def _start_server(self) -> None:
         """Start the MATLAB Language Server and wait for it to be ready."""
+        self._server_supports_field_paths = False
         self._static_hover_support = False
         self._dynamic_hover_registration_ids = set()
 
@@ -2063,6 +2497,14 @@ class MatlabLanguageServer(SolidLanguageServer):
             and def_version == 1
             and def_caps.get("supportsDefinitionStatus") is True
         )
+        field_path_caps = experimental_caps.get("matlabFieldPaths") if isinstance(experimental_caps, dict) else None
+        field_path_version = field_path_caps.get("version") if isinstance(field_path_caps, dict) else None
+        self._server_supports_field_paths = (
+            isinstance(field_path_caps, dict)
+            and type(field_path_version) is int
+            and field_path_version == 1
+            and field_path_caps.get("supportsFieldPathStatus") is True
+        )
         hover_cap = capabilities.get("hoverProvider")
         self._static_hover_support = hover_cap is True or isinstance(hover_cap, dict)
         custom_settings = getattr(self, "_custom_settings", None)
@@ -2072,6 +2514,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             or self._server_supports_implementations
             or self._server_supports_safe_delete
             or self._server_supports_cross_file_rename
+            or self._server_supports_field_paths
         ) and bool(index_workspace_setting)
 
         # Log available capabilities
@@ -2099,6 +2542,11 @@ class MatlabLanguageServer(SolidLanguageServer):
             )
         if self._server_supports_definition_status:
             log.info("MATLAB server supports semantic definition status v1")
+        if self._server_supports_field_paths:
+            log.info(
+                "MATLAB server supports field paths v1 (indexWorkspace=%s)",
+                self._index_workspace_enabled,
+            )
         if "completionProvider" in capabilities:
             log.info("MATLAB server supports completions")
         if "definitionProvider" in capabilities:

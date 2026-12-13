@@ -278,6 +278,51 @@ class FindDeclarationTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         )
 
 
+class FindFieldPathUsagesTool(Tool, ToolMarkerSymbolicRead, ToolMarkerOptional, LspApiMixin):
+    """
+    Finds cross-file producers, readers, and existence checks for a struct field path.
+    """
+
+    def apply(
+        self,
+        relative_path: str,
+        regex: str,
+        containing_symbol_name_path: str | None = None,
+        include_snippets: bool = False,
+        max_answer_chars: int = -1,
+    ) -> str:
+        r"""
+        Finds cross-file struct field-path producers (writes/constructors), readers, and existence checks
+        (such as `isfield`) for a struct field access matched by `regex`, together with per-category
+        completeness statuses (`complete`, `partial`, or `unsupported`).
+
+        :param relative_path: the relative path to the source file containing the struct field access to trace.
+        :param regex: a regular expression with one capturing group matching the target field segment (or literal key)
+            in the file, e.g. `cfg\.channel\.(cfoMax)` or `getField\(cfg,\s*'([^']+)'\)`.
+            Prefer regexes with enough surrounding context to uniquely identify one occurrence.
+            Uses Python syntax with MULTILINE and DOTALL flags enabled.
+        :param containing_symbol_name_path: optional name path of a containing symbol whose body shall be searched
+            instead of the full file.
+        :param include_snippets: whether to include a 1-line source snippet for each reported occurrence. Default False.
+        :param max_answer_chars: max result length; -1 for default.
+        :return: compact JSON grouped by category (`producers`, `readers`, `existence_checks`) and file with
+            0-based line numbers and explicit completeness metadata.
+        """
+        relative_path = self._sanitize_input_param(relative_path)
+        regex = self._sanitize_input_param(regex)
+        return (
+            self._api()
+            .find_field_path_usages(
+                relative_path,
+                regex,
+                containing_symbol_name_path=containing_symbol_name_path,
+                include_snippets=include_snippets,
+                max_answer_chars=max_answer_chars,
+            )
+            .represent()
+        )
+
+
 class GetDiagnosticsForFileTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
     """
     Gets diagnostics for a file, grouped by symbol.

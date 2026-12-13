@@ -9,6 +9,7 @@ excluded_tools:
   - rename_symbol
   - find_declaration
   - find_implementations
+  - find_field_path_usages
   - get_diagnostics_for_file
   - get_diagnostics_for_symbol
 included_optional_tools:

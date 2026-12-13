@@ -24,6 +24,7 @@ from serena.symbol import (
 )
 from serena.tools import (
     FindDeclarationTool,
+    FindFieldPathUsagesTool,
     FindImplementationsTool,
     FindReferencingSymbolsTool,
     FindSymbolTool,
@@ -35,7 +36,7 @@ from serena.tools import (
     SafeDeleteSymbol,
 )
 from serena.util.text_utils import TextOutputUtils, find_text_coordinates
-from solidlsp.ls import SafeDeletePlanResult
+from solidlsp.ls import FieldPathCategoryResult, FieldPathOccurrence, FieldPathUsagesResult, SafeDeletePlanResult
 from solidlsp.ls_utils import TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
 
@@ -414,6 +415,214 @@ class LspDiagnostics(RepresentableViaRenderer):
 class LspDiagnosticsRenderer(Renderer[LspDiagnostics]):
     def render(self, obj: LspDiagnostics) -> str:
         return self._limit_length(self._to_json(obj.grouped.get_dict()))
+
+
+class LspFieldPathUsages(RepresentableViaRenderer):
+    """
+    Cross-file struct field-path producers, readers, and existence checks with per-category completeness metadata.
+    """
+
+    result: FieldPathUsagesResult
+    completeness_warning: str | None
+
+    def __init__(
+        self,
+        result: FieldPathUsagesResult,
+        renderer: "LspFieldPathUsagesRenderer",
+        snippets_by_location: dict[tuple[str, int], str] | None = None,
+        completeness_warning: str | None = None,
+    ):
+        super().__init__(renderer)
+        self.result = result
+        self.snippets_by_location_ = snippets_by_location or {}
+        self.completeness_warning = completeness_warning
+
+
+class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
+    """
+    Renders struct field-path usages as compact grouped JSON (0-based line numbers) with explicit
+    completeness banners and progressive length-limiting fallbacks that always preserve warnings.
+    """
+
+    def __init__(self, agent: "SerenaAgent", max_answer_chars: int):
+        super().__init__(agent, max_answer_chars)
+
+    @staticmethod
+    def _serialize_occurrence(
+        occ: FieldPathOccurrence,
+        *,
+        snippets_by_location: dict[tuple[str, int], str],
+        include_expression: bool,
+        include_snippets: bool,
+    ) -> dict[str, Any]:
+        line = occ.range["start"]["line"]
+        entry: dict[str, Any] = {
+            "line": line,
+            "scope": occ.enclosing_scope,
+            "syntax_kind": occ.syntax_kind,
+            "match_role": occ.match_role,
+            "conditional": occ.conditional,
+        }
+        if include_expression:
+            entry["expression"] = occ.expression
+        if occ.origin_label:
+            entry["origin_label"] = occ.origin_label
+        if occ.via_helper:
+            entry["via_helper"] = occ.via_helper
+        if include_snippets and occ.relative_path is not None:
+            snippet = snippets_by_location.get((occ.relative_path, line))
+            if snippet is not None:
+                entry["snippet"] = snippet
+        return entry
+
+    def _serialize_category(
+        self,
+        category: FieldPathCategoryResult,
+        *,
+        snippets_by_location: dict[tuple[str, int], str],
+        include_expression: bool,
+        include_snippets: bool,
+    ) -> dict[str, Any]:
+        by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for occ in category.items:
+            file_key = occ.relative_path or occ.uri
+            by_file[file_key].append(
+                self._serialize_occurrence(
+                    occ,
+                    snippets_by_location=snippets_by_location,
+                    include_expression=include_expression,
+                    include_snippets=include_snippets,
+                )
+            )
+        cat_dict: dict[str, Any] = {
+            "status": category.status,
+            "count": len(category.items),
+            "by_file": dict(by_file),
+        }
+        if category.reasons:
+            cat_dict["reasons"] = list(category.reasons)
+        return cat_dict
+
+    def _build_payload(
+        self,
+        obj: LspFieldPathUsages,
+        *,
+        include_expression: bool,
+        include_snippets: bool,
+    ) -> dict[str, Any]:
+        res = obj.result
+        payload: dict[str, Any] = {
+            "status": res.status,
+            "workspace_scope": res.workspace_scope,
+        }
+        if res.reason:
+            payload["reason"] = res.reason
+        if res.query is not None:
+            payload["query"] = {
+                "relative_path": res.query.relative_path or res.query.uri,
+                "line": res.query.range["start"]["line"],
+                "root_variable": res.query.root_variable,
+                "field_path": list(res.query.field_path),
+                "canonical_path": res.query.canonical_path,
+                "enclosing_scope": res.query.enclosing_scope,
+                "origins": list(res.query.origins),
+            }
+        payload["producers"] = self._serialize_category(
+            res.producers,
+            snippets_by_location=obj.snippets_by_location_,
+            include_expression=include_expression,
+            include_snippets=include_snippets,
+        )
+        payload["readers"] = self._serialize_category(
+            res.readers,
+            snippets_by_location=obj.snippets_by_location_,
+            include_expression=include_expression,
+            include_snippets=include_snippets,
+        )
+        payload["existence_checks"] = self._serialize_category(
+            res.existence_checks,
+            snippets_by_location=obj.snippets_by_location_,
+            include_expression=include_expression,
+            include_snippets=include_snippets,
+        )
+        if res.unresolved_candidates:
+            cands: list[dict[str, Any]] = []
+            for cand in res.unresolved_candidates:
+                c_dict: dict[str, Any] = {
+                    "relative_path": cand.relative_path or cand.uri,
+                    "line": cand.range["start"]["line"],
+                    "category": cand.category,
+                    "kind": cand.kind,
+                    "reason": cand.reason,
+                }
+                if include_expression:
+                    c_dict["expression"] = cand.expression
+                cands.append(c_dict)
+            payload["unresolved_candidates"] = cands
+        if res.failed_files:
+            payload["failed_files"] = list(res.failed_files)
+        if res.skipped_files:
+            payload["skipped_files"] = list(res.skipped_files)
+        if res.dropped_locations:
+            payload["dropped_locations"] = [{"path": d.path or d.uri, "reason": d.reason} for d in res.dropped_locations]
+        return payload
+
+    def render(self, obj: LspFieldPathUsages) -> str:
+        res = obj.result
+        warning = obj.completeness_warning
+        warning_prefix = f"{warning}\n" if warning else ""
+
+        full_json = self._to_json(self._build_payload(obj, include_expression=True, include_snippets=bool(obj.snippets_by_location_)))
+        result = f"{warning_prefix}{full_json}"
+
+        def make_compact_without_snippets_and_expressions() -> str:
+            compact_json = self._to_json(self._build_payload(obj, include_expression=False, include_snippets=False))
+            return f"{warning_prefix}Compact field-path usages:\n{compact_json}"
+
+        def make_per_file_counts() -> str:
+            def _counts(cat: FieldPathCategoryResult) -> dict[str, Any]:
+                out: dict[str, Any] = {
+                    "status": cat.status,
+                    "count": len(cat.items),
+                    "per_file": dict(Counter(occ.relative_path or occ.uri for occ in cat.items)),
+                }
+                if cat.reasons:
+                    out["top_reasons"] = list(cat.reasons[:3])
+                return out
+
+            summary_payload: dict[str, Any] = {
+                "status": res.status,
+                "canonical_path": res.query.canonical_path if res.query is not None else None,
+                "producers": _counts(res.producers),
+                "readers": _counts(res.readers),
+                "existence_checks": _counts(res.existence_checks),
+                "unresolved_candidates": len(res.unresolved_candidates),
+            }
+            if res.reason:
+                summary_payload["reason"] = res.reason
+            return f"{warning_prefix}Field-path usage counts per file:\n{self._to_json(summary_payload)}"
+
+        def make_minimal_summary() -> str:
+            path_part = f" for {res.query.canonical_path}" if res.query is not None else ""
+            return (
+                f"{warning_prefix}Field-path usages{path_part} (status={res.status}): "
+                f"producers={len(res.producers.items)} ({res.producers.status}), "
+                f"readers={len(res.readers.items)} ({res.readers.status}), "
+                f"existence_checks={len(res.existence_checks.items)} ({res.existence_checks.status}), "
+                f"unresolved={len(res.unresolved_candidates)}."
+            )
+
+        rendered = self._limit_length(
+            result,
+            shortened_result_factories=[
+                make_compact_without_snippets_and_expressions,
+                make_per_file_counts,
+                make_minimal_summary,
+            ],
+        )
+        if warning and warning not in rendered:
+            return f"{warning}\n{rendered}"
+        return rendered
 
 
 def _is_not_low_level(symbol: LanguageServerSymbol) -> bool:
@@ -807,6 +1016,134 @@ class LspApi(FacadeApi):
         reason_suffix = f" ({result.reason})" if result.reason else ""
         return f"No symbol declaration found at the location of the regex match. Location: {loc}.{reason_suffix}"
 
+    def _resolve_regex_to_lsp_position(
+        self,
+        symbol_retriever: LanguageServerSymbolRetriever,
+        relative_path: str,
+        regex: str,
+        containing_symbol_name_path: str | None = None,
+    ) -> tuple[int, int]:
+        """Resolve a single-group regex match in `relative_path` to a 0-based `(line, utf16_col)` LSP position."""
+        editor = self._create_ls_code_editor(symbol_retriever)
+        if not containing_symbol_name_path:
+            content = editor.read_file(relative_path)
+            coords = find_text_coordinates(content, regex, require_unique=True)
+            assert coords is not None
+            line_text = TextUtils.get_line_text_at_line(content, coords.line) or ""
+            lsp_col = TextUtils.codepoint_col_to_utf16_col(line_text, coords.col)
+            return coords.line, lsp_col
+
+        symbol = symbol_retriever.find_unique(name_path_pattern=containing_symbol_name_path, within_relative_path=relative_path)
+        body_line_numbers = symbol.get_body_line_numbers_or_raise()
+        content = editor.read_file(relative_path, lines=body_line_numbers)
+        coords = find_text_coordinates(content, regex, require_unique=True)
+        assert coords is not None
+        line_text = TextUtils.get_line_text_at_line(content, coords.line) or ""
+        lsp_col = TextUtils.codepoint_col_to_utf16_col(line_text, coords.col)
+        return coords.line + body_line_numbers[0], lsp_col
+
+    @staticmethod
+    def _format_field_path_completeness_warning(result: FieldPathUsagesResult) -> str | None:
+        if (
+            result.status == "complete"
+            and result.producers.status == "complete"
+            and result.readers.status == "complete"
+            and result.existence_checks.status == "complete"
+        ):
+            return None
+
+        details: list[str] = [
+            f"producers={result.producers.status}[{len(result.producers.items)}]",
+            f"readers={result.readers.status}[{len(result.readers.items)}]",
+            f"existence_checks={result.existence_checks.status}[{len(result.existence_checks.items)}]",
+        ]
+        if result.unresolved_candidates:
+            details.append(f"unresolved_candidates={len(result.unresolved_candidates)}")
+        if result.failed_files:
+            details.append(f"failed_files={len(result.failed_files)}")
+        if result.skipped_files:
+            details.append(f"skipped_files={len(result.skipped_files)}")
+        if result.dropped_locations:
+            details.append(f"dropped_locations={len(result.dropped_locations)}")
+
+        reason_str = ""
+        if result.reason:
+            compact_reason = " ".join(result.reason.split())
+            if len(compact_reason) > 240:
+                compact_reason = f"{compact_reason[:237]}..."
+            reason_str = f": {compact_reason}"
+        return f"WARNING: Field-path results are {result.status} ({', '.join(details)}){reason_str}"
+
+    @facade_method(uses_project_server=True, optional=True, corresponding_tool=FindFieldPathUsagesTool)
+    def find_field_path_usages(
+        self,
+        relative_path: str,
+        regex: str,
+        containing_symbol_name_path: str | None = None,
+        include_snippets: bool = False,
+        max_answer_chars: int = -1,
+    ) -> LspFieldPathUsages:
+        r"""
+        Finds cross-file struct field-path producers, readers, and existence checks for the field access matched by `regex`.
+
+        :param relative_path: the relative path to the source file containing the struct field access to trace.
+        :param regex: a regular expression with one capturing group matching the target field segment (or literal key).
+            Uses Python syntax with MULTILINE and DOTALL flags enabled.
+        :param containing_symbol_name_path: optional name path of a containing symbol whose body shall be searched
+            instead of the full file.
+        :param include_snippets: whether to include a 1-line source snippet for each reported occurrence. Default False.
+        :param max_answer_chars: max result length; -1 for default.
+        :return: structured field-path usages grouped by category and file with completeness metadata
+        """
+        self._get_project().validate_relative_path(relative_path)
+        self._get_project().ls_sync_file_system_changes()
+        symbol_retriever = self._create_symbol_retriever()
+
+        line, lsp_col = self._resolve_regex_to_lsp_position(
+            symbol_retriever,
+            relative_path,
+            regex,
+            containing_symbol_name_path=containing_symbol_name_path,
+        )
+        result = symbol_retriever.find_field_path_usages(
+            relative_file_path=relative_path,
+            line=line,
+            column=lsp_col,
+        )
+
+        snippets_by_location: dict[tuple[str, int], str] = {}
+        if include_snippets:
+            project = self._get_project()
+            seen_keys: set[tuple[str, int]] = set()
+            for cat in (result.producers, result.readers, result.existence_checks):
+                for occ in cat.items:
+                    if occ.relative_path is None:
+                        continue
+                    occ_line = occ.range["start"]["line"]
+                    key = (occ.relative_path, occ_line)
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    try:
+                        content = project.retrieve_content_around_line(
+                            relative_file_path=occ.relative_path,
+                            line=occ_line,
+                            context_lines_before=0,
+                            context_lines_after=0,
+                        )
+                        snippets_by_location[key] = content.to_display_string().strip()
+                    except Exception as exc:
+                        log.debug("Failed to retrieve snippet for %s:%d: %s", occ.relative_path, occ_line, exc)
+
+        renderer = LspFieldPathUsagesRenderer(self._agent, max_answer_chars)
+        completeness_warning = self._format_field_path_completeness_warning(result)
+        return LspFieldPathUsages(
+            result,
+            renderer,
+            snippets_by_location=snippets_by_location,
+            completeness_warning=completeness_warning,
+        )
+
     @facade_method(uses_project_server=True, corresponding_tool=FindDeclarationTool)
     def find_declaration(
         self,
@@ -837,35 +1174,25 @@ class LspApi(FacadeApi):
         symbol_retriever = self._create_symbol_retriever()
 
         # find relevant location for lookup (converting Python code-point col -> LSP UTF-16 col)
-        editor = self._create_ls_code_editor(symbol_retriever)
-        if not containing_symbol_name_path:
-            content = editor.read_file(relative_path)
-            coords = find_text_coordinates(content, regex, require_unique=True)
-            assert coords is not None
-            line_text = TextUtils.get_line_text_at_line(content, coords.line) or ""
-            lsp_col = TextUtils.codepoint_col_to_utf16_col(line_text, coords.col)
-        else:
-            symbol = symbol_retriever.find_unique(name_path_pattern=containing_symbol_name_path, within_relative_path=relative_path)
-            body_line_numbers = symbol.get_body_line_numbers_or_raise()
-            content = editor.read_file(relative_path, lines=body_line_numbers)
-            coords = find_text_coordinates(content, regex, require_unique=True)
-            assert coords is not None
-            line_text = TextUtils.get_line_text_at_line(content, coords.line) or ""
-            lsp_col = TextUtils.codepoint_col_to_utf16_col(line_text, coords.col)
-            coords.line += body_line_numbers[0]
+        line, lsp_col = self._resolve_regex_to_lsp_position(
+            symbol_retriever,
+            relative_path,
+            regex,
+            containing_symbol_name_path=containing_symbol_name_path,
+        )
 
         # retrieve declaration
         defining_result = symbol_retriever.find_declaration_with_status(
-            relative_file_path=relative_path, line=coords.line, column=lsp_col, include_body=include_body
+            relative_file_path=relative_path, line=line, column=lsp_col, include_body=include_body
         )
         defining_symbol = defining_result.symbol
         if defining_symbol is None:
-            base_msg = self._format_unresolved_declaration_error(defining_result, relative_path, coords.line, lsp_col)
+            base_msg = self._format_unresolved_declaration_error(defining_result, relative_path, line, lsp_col)
             if defining_result.status == "external" and include_info and not include_body:
                 try:
-                    ext_info = symbol_retriever.request_info_at_position(relative_path, coords.line, lsp_col)
+                    ext_info = symbol_retriever.request_info_at_position(relative_path, line, lsp_col)
                 except Exception as exc:
-                    log.debug("Failed to retrieve external hover info for %s:%d:%d: %s", relative_path, coords.line, lsp_col, exc)
+                    log.debug("Failed to retrieve external hover info for %s:%d:%d: %s", relative_path, line, lsp_col, exc)
                     ext_info = None
                 if ext_info:
                     max_info_chars = min(4096, max(512, self._agent.serena_config.default_max_tool_answer_chars // 2))

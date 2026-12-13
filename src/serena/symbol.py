@@ -21,6 +21,7 @@ from solidlsp.ls import (
     DefinitionResolutionStatus,
     DroppedReferenceLocation,
     ExternalDefinitionTarget,
+    FieldPathUsagesResult,
     HierarchyCycleInfo,
     ImplementationCompletenessStatus,
     LSPFileBuffer,
@@ -1165,6 +1166,27 @@ class LanguageServerSymbolRetriever:
             column=column,
             include_body=include_body,
         ).symbol
+
+    def find_field_path_usages(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+    ) -> FieldPathUsagesResult:
+        """
+        Find cross-file struct field-path producers, readers, and existence checks at the given position.
+
+        :param relative_file_path: the relative path to the file containing the struct field expression.
+        :param line: the 0-based line number of the target field segment or literal key.
+        :param column: the 0-based UTF-16 column number of the target field segment or literal key.
+        :return: structured per-category usage results and tri-state completeness metadata.
+        """
+        lang_server = self.get_language_server(relative_file_path)
+        return lang_server.request_field_path_usages_with_status(
+            relative_file_path=relative_file_path,
+            line=line,
+            column=column,
+        )
 
     def get_file_diagnostics(
         self,
