@@ -137,7 +137,19 @@ class TestMatlabLanguageServerReferences:
         all_symbols = request_all_symbols(language_server)
         malformed_symbols = []
         for s in all_symbols:
-            if has_malformed_name(s):
+            # MATLAB cell-mode script sections (`%% Section 1: ...`) are emitted as SymbolKind.Module
+            # with free-form prose titles; all code symbols (Class, Method, Function, Property, Event,
+            # EnumMember) must have strict bare identifier names without block-header pollution.
+            is_script_section = s.get("kind") == SymbolKind.Module
+            if has_malformed_name(
+                s,
+                whitespace_allowed=is_script_section,
+                period_allowed=is_script_section,
+                colon_allowed=is_script_section,
+                brace_allowed=is_script_section,
+                parenthesis_allowed=is_script_section,
+                comma_allowed=is_script_section,
+            ):
                 malformed_symbols.append(s)
         if malformed_symbols:
             pytest.fail(
@@ -1584,3 +1596,216 @@ class TestMatlabLanguageServerDefinitionWave7:
                 _assert_wave7_on_agent(agent)
             finally:
                 agent.on_shutdown()
+
+
+@pytest.mark.skipif(
+    not language_server_tests_enabled(LanguageServerId.MATLAB), reason="MATLAB tests are disabled (MATLAB installation not found)"
+)
+class TestMatlabLanguageServerWave8:
+    @pytest.mark.matlab
+    def test_wave8_hierarchy_diagnostics_overview_and_hover_end_to_end(self, tmp_path: Path) -> None:
+        """
+        End-to-end live MATLAB R2026b verification of Wave 8a, 8b, and 8c:
+        - Wave 8a: hierarchical `classdef` excludes synthetic `methods (...)`, `properties (...)`, and
+          `enumeration` pseudo-symbols; diagnostics inside a `classdef` method body attribute to
+          `ClassName/methodName` (never `ClassName/methods (...)`) across `get_diagnostics_for_file`
+          and `get_diagnostics_for_symbol(..., check_symbol_references=True)`; default `depth=-1`
+          `get_symbols_overview` on `.m` expands immediate `Method`/`Constructor` children while
+          excluding low-level properties/events/enums and deeper nested functions.
+        - Wave 8b: `find_symbol(..., include_info=True)`, `find_implementations(..., include_info=True)`,
+          and in-repo `find_declaration(..., include_info=True)` return rich MATLAB hover Markdown
+          (headers, `~` placeholders, `arguments` blocks, attributes, `%` help).
+        - Wave 8c: external `find_declaration(..., include_info=True)` on `matlab.unittest.TestCase` and
+          `testCase.verifyEqual(...)` preserves the base `ValueError` message and appends real MATLAB help.
+        """
+        import json
+
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.project import Project
+        from serena.repl.api.lsp_api import LspApi
+        from serena.tools import (
+            FindDeclarationTool,
+            FindImplementationsTool,
+            FindSymbolTool,
+            GetDiagnosticsForFileTool,
+            GetDiagnosticsForSymbolTool,
+            GetSymbolsOverviewTool,
+        )
+
+        repo_root = tmp_path / "matlab_wave8_repo"
+        repo_root.mkdir()
+        (repo_root / "+pkg").mkdir()
+
+        # 1. Package function with duplicate ~ input placeholders, arguments block, and % help
+        (repo_root / "+pkg" / "scaleSignal.m").write_text(
+            "function [scaled, gainUsed] = scaleSignal(~, x, ~, gain)\n"
+            "%SCALESIGNAL Scale input signal vector by gain.\n"
+            "    arguments\n"
+            "        ~\n"
+            "        x (1, :) double\n"
+            "        ~\n"
+            "        gain (1, 1) double = 2.0\n"
+            "    end\n"
+            "    scaled = x .* gain;\n"
+            "    gainUsed = gain;\n"
+            "end\n",
+            encoding="utf-8",
+        )
+
+        # 2. Abstract base + concrete subclass with properties, enumeration, events, nested helper,
+        #    and an intentional mlint diagnostic inside `SubProcessor.process` referencing `pkg.scaleSignal`!
+        (repo_root / "BaseProcessor.m").write_text(
+            "classdef (Abstract) BaseProcessor < handle\n"
+            "%BASEPROCESSOR Abstract signal processor interface.\n"
+            "    methods (Abstract)\n"
+            "        y = process(obj, x)\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+
+        (repo_root / "SubProcessor.m").write_text(
+            "classdef SubProcessor < BaseProcessor\n"
+            "%SUBPROCESSOR Concrete processor implementation.\n"
+            "    properties (Constant)\n"
+            "        DefaultGain (1, 1) double = 3.0\n"
+            "    end\n"
+            "    events\n"
+            "        Processed\n"
+            "    end\n"
+            "    methods\n"
+            "        function obj = SubProcessor()\n"
+            "        %SUBPROCESSOR Construct processor.\n"
+            "        end\n"
+            "        function y = process(obj, x)\n"
+            "        %PROCESS Apply calibrated scaling.\n"
+            "            unusedInMethod = 123;\n"
+            "            [y, ~] = pkg.scaleSignal(0, x, 0, obj.DefaultGain);\n"
+            "            y = innerClamp(y);\n"
+            "            function out = innerClamp(v)\n"
+            "                out = v;\n"
+            "            end\n"
+            "        end\n"
+            "    end\n"
+            "end\n"
+            "\n"
+            "function z = fileLocalUtil(a)\n"
+            "%FILELOCALUTIL Local helper in SubProcessor.m.\n"
+            "    z = a;\n"
+            "end\n",
+            encoding="utf-8",
+        )
+
+        # 3. External matlab.unittest.TestCase usage file
+        (repo_root / "TestProcessor.m").write_text(
+            "classdef TestProcessor < matlab.unittest.TestCase\n"
+            "    methods (Test)\n"
+            "        function testScale(testCase)\n"
+            "            p = SubProcessor();\n"
+            "            y = p.process([1, 2]);\n"
+            "            testCase.verifyEqual(y, [3, 6]);\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+
+        cfg = create_default_serena_config()
+        cfg.symbol_info_budget = 10.0
+        cfg.ls_specific_settings = {LanguageServerId.MATLAB: {"index_workspace": True}}
+        proj = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(
+                project_name="matlab_wave8_live",
+                language_servers=[LanguageServerId.MATLAB],
+                included_optional_tools=["get_diagnostics_for_symbol"],
+            ),
+            serena_config=cfg,
+        )
+        cfg.projects = [RegisteredProject.from_project_instance(proj)]
+        agent = SerenaAgent(project="matlab_wave8_live", serena_config=cfg)
+        try:
+            agent.execute_task(lambda: None)
+            api = LspApi(agent)
+            overview_tool = agent.get_tool(GetSymbolsOverviewTool)
+            find_sym_tool = agent.get_tool(FindSymbolTool)
+            find_impl_tool = agent.get_tool(FindImplementationsTool)
+            find_decl_tool = agent.get_tool(FindDeclarationTool)
+            diag_file_tool = agent.get_tool(GetDiagnosticsForFileTool)
+            diag_sym_tool = agent.get_tool(GetDiagnosticsForSymbolTool)
+
+            # --- Wave 8a: Overview default depth=1 on .m & zero synthetic block pseudo-symbols ---
+            overview_json = json.loads(overview_tool.apply("SubProcessor.m"))
+            assert "Class" in overview_json and isinstance(overview_json["Class"], list) and len(overview_json["Class"]) == 1
+            assert "SubProcessor" in overview_json["Class"][0]
+            sub_children = overview_json["Class"][0]["SubProcessor"]
+            assert "Method" in sub_children and "process" in sub_children["Method"]
+            assert "Function" in overview_json and "fileLocalUtil" in overview_json["Function"]
+            raw_overview_str = json.dumps(overview_json)
+            for forbidden in ("methods", "properties", "enumeration", "DefaultGain", "Processed", "innerClamp"):
+                assert forbidden not in raw_overview_str, f"Unexpected {forbidden!r} in depth=1 overview: {raw_overview_str}"
+
+            # --- Wave 8a: Method-body diagnostic maps to SubProcessor/process (NEVER SubProcessor/methods*) ---
+            file_diags = json.loads(diag_file_tool.apply("SubProcessor.m"))
+            assert "SubProcessor.m" in file_diags
+            all_owner_paths = {owner_path for sev_group in file_diags["SubProcessor.m"].values() for owner_path in sev_group}
+            assert "SubProcessor/process" in all_owner_paths, all_owner_paths
+            assert not any("methods" in p.lower() for p in all_owner_paths), all_owner_paths
+
+            # Cross-file reference diagnostics on `scaleSignal` rolls up caller diagnostic under `SubProcessor/process`!
+            ref_diags = json.loads(
+                diag_sym_tool.apply(
+                    name_path="scaleSignal",
+                    reference_file="+pkg/scaleSignal.m",
+                    check_symbol_references=True,
+                )
+            )
+            assert "SubProcessor.m" in ref_diags, ref_diags
+            ref_owner_paths = {owner_path for sev_group in ref_diags["SubProcessor.m"].values() for owner_path in sev_group}
+            assert "SubProcessor/process" in ref_owner_paths, ref_owner_paths
+            assert not any("methods" in p.lower() for p in ref_owner_paths), ref_owner_paths
+
+            # --- Wave 8b: Live include_info=True across find_symbol, find_implementations, and in-repo find_declaration ---
+            sym_res = json.loads(
+                find_sym_tool.apply(name_path_pattern="scaleSignal", relative_path="+pkg/scaleSignal.m", include_info=True)
+            )
+            assert len(sym_res) == 1
+            scale_info = sym_res[0].get("info", "")
+            assert "function [scaled, gainUsed] = scaleSignal(~, x, ~, gain)" in scale_info
+            assert "arguments" in scale_info
+            assert "SCALESIGNAL Scale input signal vector by gain." in scale_info
+
+            impl_res = json.loads(
+                find_impl_tool.apply(name_path="BaseProcessor/process", relative_path="BaseProcessor.m", include_info=True)
+            )
+            assert len(impl_res) == 1
+            assert impl_res[0]["name_path"] == "SubProcessor/process"
+            assert "PROCESS Apply calibrated scaling." in impl_res[0].get("info", "")
+
+            decl_res = json.loads(
+                find_decl_tool.apply(
+                    relative_path="SubProcessor.m",
+                    regex=r"pkg\.(scaleSignal)\(0, x",
+                    include_info=True,
+                )
+            )
+            assert decl_res["name_path"] == "scaleSignal"
+            assert "SCALESIGNAL Scale input signal vector by gain." in decl_res.get("info", "")
+
+            # --- Wave 8c: External find_declaration(..., include_info=True) preserves ValueError + appends MATLAB help ---
+            with pytest.raises(ValueError) as exc_tc:
+                api.find_declaration("TestProcessor.m", r"matlab\.unittest\.(TestCase)", include_info=True)
+            tc_msg = str(exc_tc.value)
+            assert "outside the repository" in tc_msg
+            assert "\n\nInfo:\n" in tc_msg
+            assert "TestCase" in tc_msg.split("\n\nInfo:\n", 1)[1]
+
+            with pytest.raises(ValueError) as exc_ve:
+                api.find_declaration("TestProcessor.m", r"testCase\.(verifyEqual)\(y", include_info=True)
+            ve_msg = str(exc_ve.value)
+            assert "outside the repository" in ve_msg
+            assert "\n\nInfo:\n" in ve_msg
+            assert "verifyEqual" in ve_msg.split("\n\nInfo:\n", 1)[1]
+        finally:
+            agent.on_shutdown()

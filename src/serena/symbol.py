@@ -680,6 +680,11 @@ class LanguageServerSymbolRetriever:
 
         return None
 
+    def request_info_at_position(
+        self, relative_file_path: str, line: int, column: int, file_buffer: LSPFileBuffer | None = None
+    ) -> str | None:
+        return self._request_info(relative_file_path=relative_file_path, line=line, column=column, file_buffer=file_buffer)
+
     def request_info_for_symbol(self, symbol: LanguageServerSymbol) -> str | None:
         if None in [symbol.relative_path, symbol.line, symbol.column]:
             return None
@@ -743,25 +748,31 @@ class LanguageServerSymbolRetriever:
         for file_path, file_symbols in symbols_by_file.items():
             t0_file = perf_counter() if debug_enabled else 0.0
             file_hover_lookups = 0
+            file_hover_cache: dict[tuple[int, int], str | None] = {}
 
             ls = self.get_language_server(file_path)
             with ls.open_file(file_path) as file_buffer:
                 for sym in file_symbols:
-                    # Check budget before starting a new hover request
-                    # symbol_info_budget_seconds=0 disables the budget mechanism (the first inequality)
-                    if 0 < symbol_info_budget_seconds <= hover_spent_seconds:
+                    line = sym.line
+                    column = sym.column
+                    assert line is not None and column is not None  # for mypy, we filtered invalid symbols above
+                    coord_key = (line, column)
+                    if coord_key in file_hover_cache:
+                        hover_cache_hits += 1
+                        info = file_hover_cache[coord_key]
+                    elif 0 < symbol_info_budget_seconds <= hover_spent_seconds:
+                        # Check budget before starting a new hover request
+                        # symbol_info_budget_seconds=0 disables the budget mechanism (the first inequality)
                         skipped_due_to_budget += 1
                         info = None
                         # log once when budget exceeded
                         if skipped_due_to_budget == 1:
                             log.debug("Skipping further hover operations due to budget exceeded")
                     else:
-                        line = sym.line
-                        column = sym.column
-                        assert line is not None and column is not None  # for mypy, we filtered invalid symbols above
                         t0_hover = perf_counter()
                         info = self._request_info(file_path, line, column, file_buffer=file_buffer)
                         hover_spent_seconds += perf_counter() - t0_hover
+                        file_hover_cache[coord_key] = info
                         file_hover_lookups += 1
                         total_hover_lookups += 1
 

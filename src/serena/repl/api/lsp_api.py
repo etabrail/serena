@@ -3,6 +3,7 @@
 The implementation of language server (LSP)-backed operations.
 """
 
+import logging
 import os
 from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
@@ -43,6 +44,90 @@ from ..representable import Renderer, RepresentableViaRenderer
 
 if TYPE_CHECKING:
     from serena.agent import SerenaAgent
+
+log = logging.getLogger(__name__)
+
+
+def _match_commonmark_backtick_fence(line: str) -> tuple[int, str] | None:
+    """
+    Matches a CommonMark backtick fence candidate line (0-3 leading ASCII spaces followed
+    by >= 3 backticks), returning `(run_len, rest_after_backticks)` or `None`.
+    """
+    raw = line.rstrip("\r")
+    indent = 0
+    while indent < len(raw) and raw[indent] == " ":
+        indent += 1
+    if indent > 3:
+        return None
+    after_indent = raw[indent:]
+    if not after_indent.startswith("```"):
+        return None
+    run_len = len(after_indent) - len(after_indent.lstrip("`"))
+    return run_len, after_indent[run_len:]
+
+
+def _find_unclosed_backtick_fence(markdown: str) -> str | None:
+    """
+    Returns the closing backtick delimiter required to balance an unclosed CommonMark
+    backtick code fence in `markdown`, or `None` if all fences are closed.
+    """
+    open_len: int | None = None
+    for line in markdown.splitlines():
+        candidate = _match_commonmark_backtick_fence(line)
+        if candidate is None:
+            continue
+        run_len, rest = candidate
+        if open_len is None:
+            # Per CommonMark, backtick fence info strings cannot contain backticks
+            if "`" not in rest:
+                open_len = run_len
+        elif run_len >= open_len and rest.strip() == "":
+            open_len = None
+    return ("`" * open_len) if open_len is not None else None
+
+
+def _bound_external_declaration_info(info: str, max_chars: int) -> str:
+    """
+    Bounds appended external declaration hover info to at most `max_chars` UTF-16 code units
+    without splitting surrogate pairs or leaving unclosed Markdown code fences.
+    """
+    # Strip any lone UTF-16 surrogate code points so output is always valid UTF-8/UTF-16
+    sanitized_chars = [ch for ch in info.strip() if not (0xD800 <= ord(ch) <= 0xDFFF)]
+    cleaned = "".join(sanitized_chars)
+    if not cleaned:
+        return ""
+
+    total_utf16_units = sum(2 if ord(ch) > 0xFFFF else 1 for ch in cleaned)
+    unclosed_delim = _find_unclosed_backtick_fence(cleaned)
+    fence_repair_suffix = f"\n{unclosed_delim}" if unclosed_delim is not None else ""
+    if total_utf16_units + len(fence_repair_suffix) <= max_chars:
+        return f"{cleaned}{fence_repair_suffix}"
+
+    suffix = "\n\n...(truncated)"
+    max_fence_run = max(
+        (cand[0] for ln in cleaned.splitlines() if (cand := _match_commonmark_backtick_fence(ln)) is not None),
+        default=3,
+    )
+    worst_case_close_len = 1 + max_fence_run + len(suffix)
+    budget = max(0, max_chars - worst_case_close_len)
+
+    kept: list[str] = []
+    used_units = 0
+    for ch in cleaned:
+        ch_units = 2 if ord(ch) > 0xFFFF else 1
+        if used_units + ch_units > budget:
+            break
+        kept.append(ch)
+        used_units += ch_units
+
+    prefix = "".join(kept).rstrip()
+    nl_idx = prefix.rfind("\n")
+    if nl_idx >= int(len(prefix) * 0.65):
+        prefix = prefix[:nl_idx].rstrip()
+
+    open_after = _find_unclosed_backtick_fence(prefix)
+    final_suffix = f"\n{open_after}{suffix}" if open_after is not None else suffix
+    return f"{prefix}{final_suffix}"
 
 
 class LspSymbolCollection(RepresentableViaRenderer):
@@ -432,7 +517,7 @@ class LspApi(FacadeApi):
 
         :param relative_path: the relative path to the file to get the overview of
         :param depth: depth up to which descendants shall be retrieved.
-            Default (-1) results in a language specific choice: 1 for java and kotlin and 0 for other languages
+            Default (-1) results in a language specific choice: 1 for java, kotlin, and matlab and 0 for other languages
         :return: the top-level symbols of the file
         """
         # Note: file system sync not required (relevant file is opened in the language server explicitly)
@@ -440,7 +525,7 @@ class LspApi(FacadeApi):
         self._get_project().validate_relative_path(relative_path)
 
         if depth == -1:
-            depth = 1 if relative_path.endswith((".java", ".kt")) else 0
+            depth = 1 if relative_path.endswith((".java", ".kt", ".m", ".M")) else 0
 
         symbol_retriever = self._create_symbol_retriever()
 
@@ -743,6 +828,8 @@ class LspApi(FacadeApi):
         :param containing_symbol_name_path: optional name path of a containing symbol whose body shall be searched instead of the full file.
         :param include_body: whether to include the symbol's body in the result. Default False.
         :param include_info: whether to include additional info (hover-like). Default False.
+            When True (and include_body is False), unresolved external declarations also append
+            available external hover/help info to the raised ValueError.
         :return: the declaring symbol
         """
         self._get_project().validate_relative_path(relative_path)
@@ -773,7 +860,19 @@ class LspApi(FacadeApi):
         )
         defining_symbol = defining_result.symbol
         if defining_symbol is None:
-            raise ValueError(self._format_unresolved_declaration_error(defining_result, relative_path, coords.line, lsp_col))
+            base_msg = self._format_unresolved_declaration_error(defining_result, relative_path, coords.line, lsp_col)
+            if defining_result.status == "external" and include_info and not include_body:
+                try:
+                    ext_info = symbol_retriever.request_info_at_position(relative_path, coords.line, lsp_col)
+                except Exception as exc:
+                    log.debug("Failed to retrieve external hover info for %s:%d:%d: %s", relative_path, coords.line, lsp_col, exc)
+                    ext_info = None
+                if ext_info:
+                    max_info_chars = min(4096, max(512, self._agent.serena_config.default_max_tool_answer_chars // 2))
+                    bounded_info = _bound_external_declaration_info(ext_info, max_info_chars)
+                    if bounded_info:
+                        raise ValueError(f"{base_msg}\n\nInfo:\n{bounded_info}")
+            raise ValueError(base_msg)
 
         output_params = SymbolOutputParams(
             kind=True, relative_path=True, body_location=True, include_body=include_body, include_info=include_info

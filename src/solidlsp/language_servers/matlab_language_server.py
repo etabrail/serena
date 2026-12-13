@@ -131,8 +131,9 @@ class MatlabLanguageServer(SolidLanguageServer):
             None,
             "matlab",
             solidlsp_settings,
-            # Bumped to 2 in Wave 7 so existing caches invalidate and include SymbolKind.Event symbols.
-            cache_version_raw_document_symbols=2,
+            # Bumped to 3 in Wave 8a so existing raw (2, 3) and high-level (6, (2, 3)) caches invalidate
+            # and purge synthetic classdef methods/properties/enumeration block pseudo-symbols.
+            cache_version_raw_document_symbols=3,
         )
 
         assert isinstance(self._dependency_provider, self.DependencyProvider)
@@ -146,6 +147,8 @@ class MatlabLanguageServer(SolidLanguageServer):
         self._server_supports_safe_delete = False
         self._server_supports_cross_file_rename = False
         self._server_supports_definition_status = False
+        self._static_hover_support = False
+        self._dynamic_hover_registration_ids: set[str] = set()
         self._index_workspace_enabled = False
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
@@ -500,6 +503,19 @@ class MatlabLanguageServer(SolidLanguageServer):
     def _supports_definition_status(self) -> bool:
         """Whether the connected MATLAB LS negotiated semantic definition status support v1."""
         return bool(getattr(self, "_server_supports_definition_status", False))
+
+    def _supports_hover(self) -> bool:
+        """Whether the connected MATLAB LS negotiated hover support statically or dynamically."""
+        static_hover = bool(getattr(self, "_static_hover_support", False))
+        dynamic_ids = getattr(self, "_dynamic_hover_registration_ids", None)
+        return static_hover or bool(dynamic_ids)
+
+    def request_hover(
+        self, relative_file_path: str, line: int, column: int, file_buffer: LSPFileBuffer | None = None
+    ) -> ls_types.Hover | None:
+        if not self._supports_hover():
+            return None
+        return super().request_hover(relative_file_path, line, column, file_buffer=file_buffer)
 
     def _supports_mutation_protocol(self) -> bool:
         """Whether the connected MATLAB LS negotiated Wave 5/6 plan-freshness & mutation-barrier RPCs."""
@@ -1897,12 +1913,34 @@ class MatlabLanguageServer(SolidLanguageServer):
 
     def _start_server(self) -> None:
         """Start the MATLAB Language Server and wait for it to be ready."""
+        self._static_hover_support = False
+        self._dynamic_hover_registration_ids = set()
 
         def register_capability_handler(params: dict) -> None:
             assert "registrations" in params
             for registration in params["registrations"]:
-                if registration["method"] == "workspace/executeCommand":
+                if not isinstance(registration, dict):
+                    continue
+                method = registration.get("method")
+                if method == "workspace/executeCommand":
                     self.initialize_searcher_command_available.set()
+                elif method == "textDocument/hover":
+                    reg_id = registration.get("id")
+                    if isinstance(reg_id, str) and reg_id:
+                        self._dynamic_hover_registration_ids.add(reg_id)
+            return
+
+        def unregister_capability_handler(params: dict) -> None:
+            unregistrations = params.get("unregisterations", [])
+            if not isinstance(unregistrations, list):
+                return
+            for unregistration in unregistrations:
+                if not isinstance(unregistration, dict):
+                    continue
+                reg_id = unregistration.get("id")
+                method = unregistration.get("method")
+                if isinstance(reg_id, str) and reg_id and (method is None or method == "textDocument/hover"):
+                    self._dynamic_hover_registration_ids.discard(reg_id)
             return
 
         def execute_client_command_handler(params: dict) -> list:
@@ -1950,6 +1988,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                 self.server_ready.set()
 
         self.server.on_request("client/registerCapability", register_capability_handler)
+        self.server.on_request("client/unregisterCapability", unregister_capability_handler)
         self.server.on_notification("window/logMessage", window_log_message)
         self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)
         self.server.on_request("workspace/workspaceFolders", workspace_folders_handler)
@@ -2024,6 +2063,8 @@ class MatlabLanguageServer(SolidLanguageServer):
             and def_version == 1
             and def_caps.get("supportsDefinitionStatus") is True
         )
+        hover_cap = capabilities.get("hoverProvider")
+        self._static_hover_support = hover_cap is True or isinstance(hover_cap, dict)
         custom_settings = getattr(self, "_custom_settings", None)
         index_workspace_setting = custom_settings.get("index_workspace", True) if custom_settings is not None else True
         self._index_workspace_enabled = (
@@ -2070,6 +2111,8 @@ class MatlabLanguageServer(SolidLanguageServer):
             log.info("MATLAB server supports document formatting")
         if "renameProvider" in capabilities:
             log.info("MATLAB server supports rename")
+        if self._supports_hover():
+            log.info("MATLAB server supports hover")
 
         self.server.notify.initialized({})
 

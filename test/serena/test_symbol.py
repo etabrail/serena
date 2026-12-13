@@ -765,3 +765,343 @@ class TestImplementationCompletenessRendering:
         assert "cycles=1" in repl_partial.completeness_warning
         assert "dropped_symbols=1" in repl_partial.completeness_warning
         assert repl_partial.represent() == mcp_partial
+
+
+class TestWave8HoverCacheOverviewAndExternalDeclaration:
+    @staticmethod
+    def _make_coord_symbol(name: str, rel_path: str, line: int, col: int, kind: SymbolKind = SymbolKind.Function) -> LanguageServerSymbol:
+        rng: ls_types.Range = {
+            "start": {"line": line, "character": col},
+            "end": {"line": line, "character": col + len(name)},
+        }
+        return LanguageServerSymbol(
+            {
+                "name": name,
+                "kind": kind,
+                "children": [],
+                "range": rng,
+                "selectionRange": rng,
+                "location": {
+                    "uri": f"file:///repo/{rel_path}",
+                    "range": rng,
+                    "absolutePath": f"/repo/{rel_path}",
+                    "relativePath": rel_path,
+                },
+            }
+        )
+
+    def test_per_file_hover_cache_handles_duplicates_none_budget_cross_file_and_exceptions(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        project = MagicMock(spec=Project)
+        project.serena_config = MagicMock()
+        project.serena_config.symbol_info_budget = 0.05
+        project.project_config = MagicMock()
+        project.project_config.symbol_info_budget = 0.05
+
+        fake_ls = MagicMock()
+        fake_ls.open_file.side_effect = lambda _path: nullcontext(MagicMock())
+        ls_manager = MagicMock()
+        ls_manager.get_language_server.return_value = fake_ls
+        project.get_language_server_manager_or_raise.return_value = ls_manager
+
+        retriever = LanguageServerSymbolRetriever(project)
+
+        # 1. Duplicate (line, col) in same file, cached None, hit AFTER budget exhaustion, and cross-file isolation
+        simulated_time = [0.0]
+        monkeypatch.setattr("serena.symbol.perf_counter", lambda: simulated_time[0])
+
+        calls: list[tuple[str, int, int]] = []
+
+        def fake_request_info(file_path: str, line: int, column: int, **_kwargs: object) -> str | None:
+            calls.append((file_path, line, column))
+            simulated_time[0] += 0.03
+            if (file_path, line, column) == ("a.m", 10, 4):
+                return None
+            return f"{file_path}:{line}:{column}"
+
+        monkeypatch.setattr(retriever, "_request_info", fake_request_info)
+
+        sym_a1 = self._make_coord_symbol("fn1", "a.m", 1, 2)
+        sym_a1_dup_before_budget = self._make_coord_symbol("fn1_alias", "a.m", 1, 2)
+        sym_a_none = self._make_coord_symbol("noDoc", "a.m", 10, 4)
+        sym_a_none_dup_after_budget = self._make_coord_symbol("noDoc2", "a.m", 10, 4)
+        sym_a1_dup_after_budget = self._make_coord_symbol("fn1_late", "a.m", 1, 2)
+        sym_a_budget_skipped = self._make_coord_symbol("skippedFn", "a.m", 20, 0)
+        sym_b_same_coords = self._make_coord_symbol("otherFileFn", "b.m", 1, 2)
+
+        # Ordering inside a.m:
+        # - sym_a1: miss -> RPC #1 (spent = 0.03 < 0.05) -> caches "a.m:1:2"
+        # - sym_a1_dup_before_budget: cache hit -> "a.m:1:2" (no RPC, spent stays 0.03)
+        # - sym_a_none: miss -> RPC #2 (spent = 0.06 >= 0.05) -> caches None
+        # - sym_a_none_dup_after_budget: cache hit AFTER budget exceeded -> None (no RPC!)
+        # - sym_a1_dup_after_budget: cache hit AFTER budget exceeded -> "a.m:1:2" (no RPC!)
+        # - sym_a_budget_skipped: miss AFTER budget exceeded -> budget-skipped None (no RPC, NOT cached!)
+        # And in b.m:
+        # - sym_b_same_coords: different file (spent = 0.06 >= 0.05) -> does NOT collide with a.m's (1, 2) cache!
+        batch_result = retriever.request_info_for_symbol_batch(
+            [
+                sym_a1,
+                sym_a1_dup_before_budget,
+                sym_a_none,
+                sym_a_none_dup_after_budget,
+                sym_a1_dup_after_budget,
+                sym_a_budget_skipped,
+                sym_b_same_coords,
+            ]
+        )
+
+        assert calls == [("a.m", 1, 2), ("a.m", 10, 4)]
+        assert batch_result[sym_a1] == "a.m:1:2"
+        assert batch_result[sym_a1_dup_before_budget] == "a.m:1:2"
+        assert batch_result[sym_a1_dup_after_budget] == "a.m:1:2"
+        assert batch_result[sym_a_none] is None
+        assert batch_result[sym_a_none_dup_after_budget] is None
+        assert batch_result[sym_a_budget_skipped] is None
+        assert batch_result[sym_b_same_coords] is None
+
+        # Cross-file isolation with ample budget: (1, 2) in a.m and b.m each trigger their own lookup
+        project.serena_config.symbol_info_budget = 10.0
+        project.project_config.symbol_info_budget = 10.0
+        calls.clear()
+        cross_res = retriever.request_info_for_symbol_batch([sym_a1, sym_b_same_coords])
+        assert calls == [("a.m", 1, 2), ("b.m", 1, 2)]
+        assert cross_res[sym_a1] == "a.m:1:2"
+        assert cross_res[sym_b_same_coords] == "b.m:1:2"
+
+        # Exceptions propagate and never poison subsequent lookups
+        err_calls = 0
+
+        def flaky_info(_fp: str, _l: int, _c: int, **_kw: object) -> str | None:
+            nonlocal err_calls
+            err_calls += 1
+            if err_calls == 1:
+                raise RuntimeError("transient hover error")
+            return "recovered"
+
+        monkeypatch.setattr(retriever, "_request_info", flaky_info)
+        with pytest.raises(RuntimeError, match="transient hover error"):
+            retriever.request_info_for_symbol_batch([sym_a1, sym_a1_dup_before_budget])
+        recovered = retriever.request_info_for_symbol_batch([sym_a1])
+        assert recovered[sym_a1] == "recovered"
+
+    @pytest.mark.parametrize(
+        ("rel_path", "requested_depth", "expected_depth"),
+        [
+            ("Widget.m", -1, 1),
+            ("UPPER.M", -1, 1),
+            ("Widget.m", 0, 0),
+            ("Main.java", -1, 1),
+            ("Main.kt", -1, 1),
+            ("Main.JAVA", -1, 0),
+            ("module.py", -1, 0),
+            ("index.ts", -1, 0),
+        ],
+    )
+    def test_get_symbols_overview_default_depth_and_matlab_class_children_filtering(
+        self,
+        tmp_path,
+        monkeypatch: pytest.MonkeyPatch,
+        rel_path: str,
+        requested_depth: int,
+        expected_depth: int,
+    ) -> None:
+        import json
+
+        from serena.repl.api.lsp_api import LspApi
+
+        target_file = tmp_path / rel_path
+        target_file.write_text("% stub\n", encoding="utf-8")
+
+        agent = MagicMock()
+        agent.serena_config.default_max_tool_answer_chars = 10_000
+        agent.get_language_backend.return_value.is_lsp.return_value = True
+        project = MagicMock()
+        project.project_root = str(tmp_path)
+        agent.get_active_project_or_raise.return_value = project
+
+        # Build a classdef hierarchy with Method, Constructor, Property, Event, EnumMember, and nested fn inside Method
+        nested_fn_raw: ls_types.UnifiedSymbolInformation = {
+            "name": "nestedClosure",
+            "kind": SymbolKind.Function,
+            "children": [],
+        }
+        method_raw: ls_types.UnifiedSymbolInformation = {
+            "name": "doWork",
+            "kind": SymbolKind.Method,
+            "children": [nested_fn_raw],
+        }
+        nested_fn_raw["parent"] = method_raw
+        ctor_raw: ls_types.UnifiedSymbolInformation = {"name": "Widget", "kind": SymbolKind.Constructor, "children": []}
+        prop_raw: ls_types.UnifiedSymbolInformation = {"name": "Gain", "kind": SymbolKind.Property, "children": []}
+        ev_raw: ls_types.UnifiedSymbolInformation = {"name": "Updated", "kind": SymbolKind.Event, "children": []}
+        enum_raw: ls_types.UnifiedSymbolInformation = {"name": "Idle", "kind": SymbolKind.EnumMember, "children": []}
+        cls_raw: ls_types.UnifiedSymbolInformation = {
+            "name": "Widget",
+            "kind": SymbolKind.Class,
+            "children": [method_raw, ctor_raw, prop_raw, ev_raw, enum_raw],
+        }
+        for child in cls_raw["children"]:
+            child["parent"] = cls_raw
+        local_fn_raw: ls_types.UnifiedSymbolInformation = {
+            "name": "fileLocalHelper",
+            "kind": SymbolKind.Function,
+            "children": [],
+            "parent": None,
+        }
+
+        retriever = MagicMock()
+        retriever.can_analyze_file.return_value = True
+        retriever.get_symbol_overview.return_value = {rel_path: [LanguageServerSymbol(cls_raw), LanguageServerSymbol(local_fn_raw)]}
+
+        api = LspApi(agent)
+        monkeypatch.setattr(api, "_create_symbol_retriever", lambda: retriever)
+
+        overview = api.get_symbols_overview(rel_path, depth=requested_depth)
+        rendered = json.loads(overview.represent())
+        assert "Function" in rendered and "fileLocalHelper" in rendered["Function"]
+        if expected_depth == 1:
+            # At depth=1, Class list item is {"Widget": {"Method": [...], "Constructor": [...]}},
+            # excluding Property/Event/EnumMember and depth-2 nestedClosure
+            assert isinstance(rendered["Class"], list) and len(rendered["Class"]) == 1
+            cls_children = rendered["Class"][0]["Widget"]
+            assert "Method" in cls_children and "doWork" in cls_children["Method"]
+            assert "Constructor" in cls_children and "Widget" in cls_children["Constructor"]
+            assert "Property" not in cls_children
+            assert "Event" not in cls_children
+            assert "EnumMember" not in cls_children
+            assert "nestedClosure" not in json.dumps(cls_children)
+        else:
+            assert rendered["Class"] == ["Widget"]
+
+    def test_external_find_declaration_appends_bounded_info_preserving_base_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from serena.repl.api.lsp_api import LspApi
+        from serena.symbol import DefiningLanguageServerSymbolResult
+        from serena.tools.symbol_tools import FindDeclarationTool
+        from solidlsp.ls import ExternalDefinitionTarget
+
+        agent = MagicMock()
+        agent.serena_config.default_max_tool_answer_chars = 2_000  # max_info_chars = max(512, 1000) = 1000
+        agent.get_language_backend.return_value.is_lsp.return_value = True
+        project = MagicMock()
+        agent.get_active_project_or_raise.return_value = project
+
+        api = LspApi(agent)
+        retriever = MagicMock()
+        editor = MagicMock()
+        monkeypatch.setattr(api, "_create_symbol_retriever", lambda: retriever)
+        monkeypatch.setattr(api, "_create_ls_code_editor", lambda _r: editor)
+
+        tool = object.__new__(FindDeclarationTool)
+        tool.agent = agent
+        monkeypatch.setattr(tool, "_api", lambda: api)
+
+        # Containing symbol starts at 0-based line 10, and line has a non-BMP emoji '😀' (2 UTF-16 code units!)
+        containing_sym = MagicMock()
+        containing_sym.get_body_line_numbers_or_raise.return_value = (10, 15)
+        retriever.find_unique.return_value = containing_sym
+        editor.read_file.return_value = 'function demo()\n    % 😀\n    y = "😀" + rcosdesign(0.25, 6, 4);\nend\n'
+
+        long_fs_path = ("C:/Program_Files/MATLAB/" * 15) + "rcosdesign.m"
+        retriever.find_declaration_with_status.return_value = DefiningLanguageServerSymbolResult(
+            symbol=None,
+            status="external",
+            reason=f"Symbol 'rcosdesign' is declared outside the repository ({long_fs_path}).",
+            external_target=ExternalDefinitionTarget(
+                qualified_name="rcosdesign",
+                fs_path=long_fs_path,
+                kind="function",
+            ),
+        )
+
+        # Oversized external hover with open ```matlab fence and astral emojis
+        oversized_hover = "```matlab\n% external function — rcosdesign\n" + ("% 😀 raised cosine line\n" * 80) + "```"
+        hover_pos_calls: list[tuple[str, int, int]] = []
+
+        def fake_info_at_pos(rel_path: str, line: int, col: int) -> str | None:
+            hover_pos_calls.append((rel_path, line, col))
+            return oversized_hover
+
+        retriever.request_info_at_position.side_effect = fake_info_at_pos
+
+        # 1. include_info=True (with include_body=False) queries exact offset-adjusted line (10 + 2 = 12)
+        #    and UTF-16 column ('    y = "😀" + ' is 14 code points = 15 UTF-16 code units!)
+        with pytest.raises(ValueError) as exc_info:
+            tool.apply(
+                relative_path="iqRrcChain.m",
+                regex=r'"😀" \+ (rcosdesign)\(',
+                containing_symbol_name_path="demo",
+                include_info=True,
+                include_body=False,
+            )
+
+        msg = str(exc_info.value)
+        assert hover_pos_calls == [("iqRrcChain.m", 12, 15)]
+        # Full base error message MUST be preserved verbatim at the start
+        assert msg.startswith("Symbol 'rcosdesign' is declared outside the repository")
+        assert long_fs_path in msg
+        assert "Location: iqRrcChain.m:12:15." in msg
+        assert "\n\nInfo:\n```matlab\n% external function — rcosdesign" in msg
+        info_tail = msg.split("\n\nInfo:\n", 1)[1]
+        assert sum(2 if ord(ch) > 0xFFFF else 1 for ch in info_tail) <= 1000
+        # Open ```matlab fence must be closed cleanly and no lone surrogates may exist
+        fence_lines = [ln for ln in info_tail.splitlines() if ln.lstrip().startswith("```")]
+        assert len(fence_lines) % 2 == 0
+        assert not any(0xD800 <= ord(ch) <= 0xDFFF for ch in msg)
+
+        # 2. Zero hover calls when include_info=False or include_body=True
+        hover_pos_calls.clear()
+        with pytest.raises(ValueError) as exc_no_info:
+            api.find_declaration("iqRrcChain.m", r'"😀" \+ (rcosdesign)\(', containing_symbol_name_path="demo", include_info=False)
+        assert "\n\nInfo:\n" not in str(exc_no_info.value)
+        assert hover_pos_calls == []
+
+        with pytest.raises(ValueError) as exc_with_body:
+            api.find_declaration(
+                "iqRrcChain.m",
+                r'"😀" \+ (rcosdesign)\(',
+                containing_symbol_name_path="demo",
+                include_body=True,
+                include_info=True,
+            )
+        assert "\n\nInfo:\n" not in str(exc_with_body.value)
+        assert hover_pos_calls == []
+
+        # 3. Enrichment exception never masks the base ValueError
+        retriever.request_info_at_position.side_effect = RuntimeError("hover broken")
+        with pytest.raises(ValueError) as exc_err:
+            api.find_declaration("iqRrcChain.m", r'"😀" \+ (rcosdesign)\(', containing_symbol_name_path="demo", include_info=True)
+        assert str(exc_err.value).startswith("Symbol 'rcosdesign' is declared outside the repository")
+        assert "\n\nInfo:\n" not in str(exc_err.value)
+
+        # 4. Short and boundary-sized external Markdown with an unclosed fence is repaired within UTF-16 budget (Low #10)
+        from serena.repl.api.lsp_api import _bound_external_declaration_info
+
+        short_unclosed = "```matlab\nfunction y = f(x)"
+        repaired_short = _bound_external_declaration_info(short_unclosed, 512)
+        assert repaired_short == "```matlab\nfunction y = f(x)\n```"
+        assert sum(1 for ln in repaired_short.splitlines() if ln.lstrip().startswith("```")) % 2 == 0
+
+        # Boundary case: len(content) == 510 <= 512, but adding "\n```" (4 chars) would exceed 512 -> truncates & closes within 512!
+        near_cap_unclosed = "```matlab\n" + ("a" * 500)
+        assert len(near_cap_unclosed) == 510
+        repaired_near_cap = _bound_external_declaration_info(near_cap_unclosed, 512)
+        assert sum(2 if ord(ch) > 0xFFFF else 1 for ch in repaired_near_cap) <= 512
+        assert sum(1 for ln in repaired_near_cap.splitlines() if ln.lstrip().startswith("```")) % 2 == 0
+
+        # Valid 4-backtick outer fence containing a 3-backtick inner line is ALREADY balanced and left untouched (Re-audit Low #5)
+        four_tick_balanced = "````markdown\n```matlab\nfunction f()\n````"
+        assert _bound_external_declaration_info(four_tick_balanced, 512) == four_tick_balanced
+
+        # Unclosed 4-backtick outer fence containing a 3-backtick inner line repairs with ```` (4 backticks), NOT ```!
+        four_tick_unclosed = "````markdown\n```matlab\nfunction f()"
+        assert _bound_external_declaration_info(four_tick_unclosed, 512) == f"{four_tick_unclosed}\n````"
+
+        # Delimiter-like line with info string inside an already-open 3-backtick fence does NOT close the fence!
+        inner_info_fence = "```matlab\n```not_a_closing_fence\nx = 1;"
+        assert _bound_external_declaration_info(inner_info_fence, 512) == f"{inner_info_fence}\n```"
+
+        # CommonMark 0-3 leading spaces rule: 4-space-indented ``` inside open fence is code content (does NOT close it),
+        # and 4-space-indented ``` outside any fence is an indented code block (does NOT open a fence!)
+        open_with_4space_inner = "```matlab\n    ```"
+        assert _bound_external_declaration_info(open_with_4space_inner, 512) == "```matlab\n    ```\n```"
+        indented_4space_outside = "Summary:\n    ```matlab\n    code"
+        assert _bound_external_declaration_info(indented_4space_outside, 512) == indented_4space_outside

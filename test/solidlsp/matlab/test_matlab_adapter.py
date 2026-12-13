@@ -1843,11 +1843,9 @@ def test_matlab_definition_error_formatting_and_script_file_fallback(tmp_path: p
             str(root),
             SolidLSPSettings(),
         )
-    assert real_init_ls._ls_specific_raw_document_symbols_cache_version == 2
-    assert real_init_ls._raw_document_symbols_cache_version() != (
-        real_init_ls.RAW_DOCUMENT_SYMBOLS_CACHE_VERSION,
-        1,
-    )
+    assert real_init_ls._ls_specific_raw_document_symbols_cache_version == 3
+    assert real_init_ls._raw_document_symbols_cache_version() == (2, 3)
+    assert real_init_ls._document_symbols_cache_version() == (6, (2, 3))
 
     # Verify _fallback_defining_symbol_for_location synthesizes SymbolKind.File ONLY for (0,0)-(0,0)
     # script targets (including scripts with non-BMP chars or local functions), NEVER for script variables!
@@ -2184,3 +2182,121 @@ def test_matlab_stock_server_does_not_treat_zero_width_location_as_script_sentin
     ls_any._request_symbol_at_location = Mock(return_value=None)
     res_plain = ls.request_defining_symbol_with_status("caller.m", 0, 4, include_body=False)
     assert res_plain.symbol is None
+
+
+@pytest.mark.parametrize(
+    ("hover_cap", "expected_static"),
+    [
+        (True, True),
+        ({}, True),
+        ({"workDoneProgress": False}, True),
+        (False, False),
+        (None, False),
+    ],
+)
+def test_matlab_hover_static_and_dynamic_capability_negotiation(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hover_cap: object,
+    expected_static: bool,
+) -> None:
+    """Wave 8b: Verify static (True and {} HoverOptions) vs dynamic (client/registerCapability
+    and client/unregisterCapability 'unregisterations') hover tracking, preservation of
+    workspace/executeCommand dynamic registration, and zero RPCs when unsupported.
+    """
+    from solidlsp import SolidLanguageServer, ls_types
+
+    root = tmp_path / "repo"
+    root.mkdir()
+
+    caps: dict[str, Any] = {"textDocumentSync": 2}
+    if hover_cap is not None:
+        caps["hoverProvider"] = hover_cap
+
+    server = Mock()
+    server.send.initialize.return_value = {"capabilities": caps}
+    request_handlers: dict[str, Any] = {}
+    server.on_request.side_effect = lambda method, handler: request_handlers.__setitem__(method, handler)
+
+    ls = object.__new__(MatlabLanguageServer)
+    ls.repository_root_path = str(root)
+    ls._abs_workspace_folders_all = [str(root)]
+    ls._matlab_path = "matlab"
+    ls.server = server
+    ls.server_ready = threading.Event()
+    ls.server_ready.set()
+    ls.initialize_searcher_command_available = threading.Event()
+    ls._static_hover_support = False
+    ls._dynamic_hover_registration_ids = set()
+    cast(Any, ls)._create_initialize_params = Mock(return_value={})
+
+    ls._start_server()
+
+    assert ls._static_hover_support is expected_static
+    assert ls._supports_hover() is expected_static
+    assert "client/registerCapability" in request_handlers
+    assert "client/unregisterCapability" in request_handlers
+
+    base_hover_calls: list[tuple[str, int, int]] = []
+    mock_hover: ls_types.Hover = {"contents": {"kind": ls_types.MarkupKind.Markdown, "value": "```matlab\nfunction f()\n```"}}
+
+    def fake_super_hover(
+        _self: SolidLanguageServer,
+        relative_file_path: str,
+        line: int,
+        column: int,
+        file_buffer: Any = None,
+    ) -> ls_types.Hover | None:
+        base_hover_calls.append((relative_file_path, line, column))
+        return mock_hover
+
+    monkeypatch.setattr(SolidLanguageServer, "request_hover", fake_super_hover)
+
+    if not expected_static:
+        # Unsupported server (e.g., stock MathWorks LS) must short-circuit with zero RPCs
+        assert ls.request_hover("foo.m", 1, 2) is None
+        assert base_hover_calls == []
+    else:
+        assert ls.request_hover("foo.m", 1, 2) == mock_hover
+        assert base_hover_calls == [("foo.m", 1, 2)]
+
+    # Dynamic registration: verify workspace/executeCommand STILL sets event AND multiple hover IDs are tracked
+    reg_handler = request_handlers["client/registerCapability"]
+    unreg_handler = request_handlers["client/unregisterCapability"]
+
+    assert not ls.initialize_searcher_command_available.is_set()
+    reg_handler(
+        {
+            "registrations": [
+                {"id": "cmd-reg-1", "method": "workspace/executeCommand"},
+                {"id": "hover-reg-1", "method": "textDocument/hover"},
+                {"id": "hover-reg-2", "method": "textDocument/hover"},
+            ]
+        }
+    )
+    assert ls.initialize_searcher_command_available.is_set()
+    assert ls._supports_hover() is True
+    assert ls.request_hover("bar.m", 3, 4) == mock_hover
+
+    # Partial unregistration (using LSP's misspelled "unregisterations" key!) keeps hover active via hover-reg-2
+    unreg_handler({"unregisterations": [{"id": "hover-reg-1", "method": "textDocument/hover"}]})
+    assert ls._supports_hover() is True
+
+    # Unregistering remaining dynamic ID disables hover ONLY when static support was absent,
+    # while static support survives dynamic unregistration intact!
+    unreg_handler({"unregisterations": [{"id": "hover-reg-2", "method": "textDocument/hover"}]})
+    assert ls._supports_hover() is expected_static
+    if not expected_static:
+        prev_len = len(base_hover_calls)
+        assert ls.request_hover("bar.m", 3, 4) is None
+        assert len(base_hover_calls) == prev_len
+    else:
+        assert ls.request_hover("bar.m", 3, 4) == mock_hover
+
+    # Restarting the same MatlabLanguageServer object clears any prior dynamic hover registration IDs
+    # before the restarted process sends new registrations (Medium #6)
+    reg_handler({"registrations": [{"id": "hover-before-restart", "method": "textDocument/hover"}]})
+    assert ls._supports_hover() is True
+    ls._start_server()
+    assert ls._dynamic_hover_registration_ids == set()
+    assert ls._supports_hover() is expected_static
