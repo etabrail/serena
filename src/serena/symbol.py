@@ -17,7 +17,10 @@ from sensai.util.string import ToStringMixin
 import serena.jetbrains.jetbrains_types as jb
 from solidlsp import SolidLanguageServer, ls_types
 from solidlsp.ls import (
+    DefinitionCandidate,
+    DefinitionResolutionStatus,
     DroppedReferenceLocation,
+    ExternalDefinitionTarget,
     HierarchyCycleInfo,
     ImplementationCompletenessStatus,
     LSPFileBuffer,
@@ -619,6 +622,18 @@ class ImplementingLanguageServerSymbolsResult:
     dropped_symbol_locations: list[str] = field(default_factory=list)
 
 
+@dataclass(kw_only=True)
+class DefiningLanguageServerSymbolResult:
+    """Defining symbol together with structured resolution status and external/ambiguity metadata."""
+
+    symbol: LanguageServerSymbol | None
+    status: DefinitionResolutionStatus = "resolved"
+    reason: str | None = None
+    external_target: ExternalDefinitionTarget | None = None
+    candidates: list[DefinitionCandidate] = field(default_factory=list)
+    dropped_locations: list[DroppedReferenceLocation] = field(default_factory=list)
+
+
 class LanguageServerSymbolRetriever:
     def __init__(self, project: Project) -> None:
         """
@@ -1090,6 +1105,33 @@ class LanguageServerSymbolRetriever:
             exclude_kinds=exclude_kinds,
         ).symbols
 
+    def find_declaration_with_status(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+        include_body: bool = False,
+    ) -> DefiningLanguageServerSymbolResult:
+        """
+        Like :meth:`find_declaration`, but returns a :class:`DefiningLanguageServerSymbolResult`
+        preserving structured resolution status and external/ambiguity/unsupported diagnostics.
+        """
+        lang_server = self.get_language_server(relative_file_path)
+        res = lang_server.request_defining_symbol_with_status(
+            relative_file_path=relative_file_path,
+            line=line,
+            column=column,
+            include_body=include_body,
+        )
+        return DefiningLanguageServerSymbolResult(
+            symbol=LanguageServerSymbol(res.symbol) if res.symbol is not None else None,
+            status=res.status,
+            reason=res.reason,
+            external_target=res.external_target,
+            candidates=list(res.candidates),
+            dropped_locations=list(res.dropped_locations),
+        )
+
     def find_declaration(
         self,
         relative_file_path: str,
@@ -1106,16 +1148,12 @@ class LanguageServerSymbolRetriever:
         :param include_body: whether to include the body of the defining symbol in the result.
         :return: the defining symbol, or None if no definition could be resolved.
         """
-        lang_server = self.get_language_server(relative_file_path)
-        defining_symbol = lang_server.request_defining_symbol(
+        return self.find_declaration_with_status(
             relative_file_path=relative_file_path,
             line=line,
             column=column,
             include_body=include_body,
-        )
-        if defining_symbol is None:
-            return None
-        return LanguageServerSymbol(defining_symbol)
+        ).symbol
 
     def get_file_diagnostics(
         self,

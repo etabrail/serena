@@ -1289,3 +1289,298 @@ class TestMatlabLanguageServerRename:
             assert toctou_rename.exists()
         finally:
             disabled_agent.on_shutdown()
+
+
+@pytest.mark.skipif(
+    not language_server_tests_enabled(LanguageServerId.MATLAB), reason="MATLAB tests are disabled (MATLAB installation not found)"
+)
+class TestMatlabLanguageServerDefinitionWave7:
+    """Live end-to-end Wave 7 tests for semantic MATLAB find_declaration / matlab/definitionWithStatus."""
+
+    def test_matlab_find_declaration_semantic_parity_and_no_workspace_index_mode(self, tmp_path: Path) -> None:
+        import json
+
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.repl.api.lsp_api import LspApi
+        from serena.tools.symbol_tools import FindDeclarationTool
+
+        repo_root = tmp_path / "matlab_wave7_def_repo"
+        repo_root.mkdir()
+
+        # 1. Static method class in nested package `+aa/+internal/validate.m`
+        aa_internal = repo_root / "+aa" / "+internal"
+        aa_internal.mkdir(parents=True)
+        (aa_internal / "validate.m").write_text(
+            "classdef validate\n"
+            "    methods (Static)\n"
+            "        function finiteRealScalar(v)\n"
+            "            assert(isfinite(v));\n"
+            "        end\n"
+            "        function checkRange(v)\n"
+            "            aa.internal.validate.finiteRealScalar(v);\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+
+        # 2. `@AtWidget` folder with prototype + concrete external method + constructor + private helper
+        at_dir = repo_root / "@AtWidget"
+        (at_dir / "private").mkdir(parents=True)
+        (at_dir / "AtWidget.m").write_text(
+            "classdef AtWidget\n"
+            "    properties\n"
+            "        Value double = 0\n"
+            "    end\n"
+            "    methods\n"
+            "        function obj = AtWidget(v)\n"
+            "            if nargin > 0\n"
+            "                obj.Value = atPrivateHelper(v);\n"
+            "            end\n"
+            "        end\n"
+            "    end\n"
+            "    methods (Static)\n"
+            "        y = extHelper(x)\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (at_dir / "extHelper.m").write_text(
+            "function y = extHelper(x)\n    y = x + 1;\nend\n",
+            encoding="utf-8",
+        )
+        (at_dir / "private" / "atPrivateHelper.m").write_text(
+            "function y = atPrivateHelper(x)\n    y = x * 2;\nend\n",
+            encoding="utf-8",
+        )
+
+        # 3. Inheritance + events + typed properties + Constant + enum + obj.step@Base()
+        (repo_root / "BaseNode.m").write_text(
+            "classdef BaseNode < handle\n"
+            "    properties (Constant)\n"
+            "        DefaultScale = 10\n"
+            "    end\n"
+            "    events\n"
+            "        StateChanged\n"
+            "    end\n"
+            "    methods\n"
+            "        function y = step(obj, x)\n"
+            "            y = x + obj.DefaultScale;\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "SubNode.m").write_text(
+            "classdef SubNode < BaseNode\n"
+            "    methods\n"
+            "        function y = step(obj, x)\n"
+            "            y = obj.step@BaseNode(x);\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "HolderNode.m").write_text(
+            "classdef HolderNode\n    properties\n        child (1,1) SubNode = SubNode()\n    end\nend\n",
+            encoding="utf-8",
+        )
+        (repo_root / "SignalMode.m").write_text(
+            "classdef SignalMode\n    enumeration\n        Clean, Jammed\n    end\nend\n",
+            encoding="utf-8",
+        )
+
+        # 4. Packages for exact/wildcard/ambiguous import tests
+        (repo_root / "+pkgA").mkdir()
+        (repo_root / "+pkgB").mkdir()
+        (repo_root / "+pkgA" / "compute.m").write_text("function y = compute(x)\n    y = x + 1;\nend\n", encoding="utf-8")
+        (repo_root / "+pkgB" / "compute.m").write_text("function y = compute(x)\n    y = x + 2;\nend\n", encoding="utf-8")
+
+        # 5. Symbol-less plain script
+        (repo_root / "initScript.m").write_text("xInit = 42;\n", encoding="utf-8")
+
+        # 6. Main caller exercising every Wave 7 target
+        (repo_root / "runNavigation.m").write_text(
+            "function runNavigation(h, u)\n"
+            "    arguments\n"
+            "        h (1,1) HolderNode\n"
+            "        u\n"
+            "    end\n"
+            "    import pkgA.compute\n"
+            "    aa.internal.validate.finiteRealScalar(1);\n"
+            "    w = AtWidget(3);\n"
+            "    y1 = AtWidget.extHelper(w.Value);\n"
+            "    y2 = compute(y1);\n"
+            "    y3 = h.child.step(y2);\n"
+            "    s = SubNode();\n"
+            "    ev = s.StateChanged;\n"
+            "    c = BaseNode.DefaultScale;\n"
+            "    m = SignalMode.Jammed;\n"
+            "    mc = ?SubNode;\n"
+            "    fh = @aa.internal.validate.finiteRealScalar;\n"
+            "    initScript;\n"
+            "    scriptWithLocal;\n"
+            "    scriptWithLeadingSection;\n"
+            '    emojiPrefix = "😀"; aa.internal.validate.finiteRealScalar(2);\n'
+            "    r = SubNode();\n"
+            "    r = BaseNode();\n"
+            "    r.step(1);\n"
+            "    u.step(1);\n"
+            "    disp(ev); disp(c); disp(m); disp(mc); disp(fh); disp(y3);\n"
+            "end\n"
+            "function ambImportCaller()\n"
+            "    import pkgA.*\n"
+            "    import pkgB.*\n"
+            "    compute(1);\n"
+            "end\n",
+            encoding="utf-8",
+        )
+
+        # 7. Script with local helper function (must ALSO support file-level SymbolKind.File fallback!)
+        (repo_root / "scriptWithLocal.m").write_text(
+            "xLocal = localHelper(2);\ndisp(xLocal);\nfunction y = localHelper(x)\n    y = x + 1;\nend\n",
+            encoding="utf-8",
+        )
+
+        # 7b. Script beginning with a leading `%%` section (must return SymbolKind.File, NOT Module!)
+        (repo_root / "scriptWithLeadingSection.m").write_text(
+            "%% Leading Section\nxSec = 7;\ndisp(xSec);\n",
+            encoding="utf-8",
+        )
+
+        # 8. External MATLAB superclass test file
+        (repo_root / "TestExternalBase.m").write_text(
+            "classdef TestExternalBase < matlab.unittest.TestCase\n"
+            "    methods (Test)\n"
+            "        function checkExternal(testCase)\n"
+            "            testCase.verifyEqual(1, 1);\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+
+        def _assert_wave7_on_agent(agent: SerenaAgent) -> None:
+            api = LspApi(agent)
+            tool = agent.get_tool(FindDeclarationTool)
+
+            ls = agent.get_active_project_or_raise().get_language_server_manager_or_raise().get_language_server("runNavigation.m")
+            assert isinstance(ls, MatlabLanguageServer)
+            if os.environ.get("MATLAB_EXTENSION_PATH"):
+                assert ls._supports_definition_status(), "Configured MATLAB_EXTENSION_PATH must negotiate experimental.matlabDefinition v1"
+            elif not ls._supports_definition_status():
+                pytest.skip("Default upstream MATLAB language server does not advertise experimental.matlabDefinition v1")
+
+            # A. Static method call -> exact Method symbol (NOT enclosing Class!)
+            static_sym = api.find_declaration("runNavigation.m", r"aa\.internal\.validate\.(finiteRealScalar)\(1\)").symbol
+            assert static_sym.get_name_path() == "validate/finiteRealScalar"
+            assert static_sym.symbol_kind == SymbolKind.Method
+
+            # B. `@AtWidget.extHelper` -> concrete `@AtWidget/extHelper.m` (NOT prototype in AtWidget.m)
+            at_method = api.find_declaration("runNavigation.m", r"AtWidget\.(extHelper)\(w\.Value\)").symbol
+            assert at_method.get_name_path() == "extHelper"
+            assert at_method.relative_path is not None and at_method.relative_path.replace("\\", "/") == "@AtWidget/extHelper.m"
+
+            # C. Cursor on prototype in `@AtWidget/AtWidget.m` -> concrete `@AtWidget/extHelper.m`
+            proto_jump = api.find_declaration("@AtWidget/AtWidget.m", r"y = (extHelper)\(x\)").symbol
+            assert proto_jump.relative_path is not None and proto_jump.relative_path.replace("\\", "/") == "@AtWidget/extHelper.m"
+
+            # D. Constructor usage `w = AtWidget(3)` -> `classdef AtWidget`; constructor declaration -> constructor itself
+            cls_sym = api.find_declaration("runNavigation.m", r"w = (AtWidget)\(3\)").symbol
+            assert cls_sym.get_name_path() == "AtWidget"
+            assert cls_sym.symbol_kind == SymbolKind.Class
+            ctor_self = api.find_declaration("@AtWidget/AtWidget.m", r"function obj = (AtWidget)\(v\)").symbol
+            assert ctor_self.get_name_path() == "AtWidget/AtWidget"
+
+            # E. `@AtWidget/private/atPrivateHelper.m` resolved from `@AtWidget/AtWidget.m`
+            priv_sym = api.find_declaration("@AtWidget/AtWidget.m", r"obj\.Value = (atPrivateHelper)\(v\)").symbol
+            assert priv_sym.get_name_path() == "atPrivateHelper"
+            assert priv_sym.relative_path is not None and priv_sym.relative_path.replace("\\", "/") == "@AtWidget/private/atPrivateHelper.m"
+
+            # F. Exact import (`compute(y1)`) AND cursor on `import pkgA.compute` line
+            imp_call = api.find_declaration("runNavigation.m", r"y2 = (compute)\(y1\)").symbol
+            assert imp_call.relative_path is not None and imp_call.relative_path.replace("\\", "/") == "+pkgA/compute.m"
+            imp_line = api.find_declaration("runNavigation.m", r"import pkgA\.(compute)").symbol
+            assert imp_line.relative_path is not None and imp_line.relative_path.replace("\\", "/") == "+pkgA/compute.m"
+
+            # G. Chained arguments type + typed property `h.child.step(y2)` -> `SubNode/step`
+            chained = api.find_declaration("runNavigation.m", r"h\.child\.(step)\(y2\)").symbol
+            assert chained.get_name_path() == "SubNode/step"
+
+            # H. Explicit superclass dispatch `obj.step@BaseNode(x)` -> `BaseNode/step` and `classdef BaseNode`
+            super_m = api.find_declaration("SubNode.m", r"obj\.(step)@BaseNode\(x\)").symbol
+            assert super_m.get_name_path() == "BaseNode/step"
+            super_c = api.find_declaration("SubNode.m", r"obj\.step@(BaseNode)\(x\)").symbol
+            assert super_c.get_name_path() == "BaseNode"
+            assert super_c.symbol_kind == SymbolKind.Class
+
+            # I. Single-assignment constructor + inherited event `s.StateChanged` -> `BaseNode/StateChanged` (Event)
+            ev_sym = api.find_declaration("runNavigation.m", r"ev = s\.(StateChanged);").symbol
+            assert ev_sym.get_name_path() == "BaseNode/StateChanged"
+            assert ev_sym.symbol_kind == SymbolKind.Event
+
+            # J. Constant property, enum member, meta-class `?SubNode`, named handle `@aa.internal.validate.finiteRealScalar`
+            const_sym = api.find_declaration("runNavigation.m", r"BaseNode\.(DefaultScale)").symbol
+            assert const_sym.get_name_path() == "BaseNode/DefaultScale"
+            enum_sym = api.find_declaration("runNavigation.m", r"SignalMode\.(Jammed)").symbol
+            assert enum_sym.get_name_path() == "SignalMode/Jammed"
+            meta_sym = api.find_declaration("runNavigation.m", r"mc = \?(SubNode);").symbol
+            assert meta_sym.get_name_path() == "SubNode"
+            handle_sym = api.find_declaration("runNavigation.m", r"@aa\.internal\.validate\.(finiteRealScalar);").symbol
+            assert handle_sym.get_name_path() == "validate/finiteRealScalar"
+
+            # K. Plain scripts (`initScript` symbol-less AND `scriptWithLocal` with local fn) -> SymbolKind.File;
+            #    in-script variable `xLocal` MUST NOT be turned into a File symbol; non-BMP emoji col converts to UTF-16!
+            script_json = json.loads(tool.apply(relative_path="runNavigation.m", regex=r"    (initScript);", include_body=True))
+            assert script_json["name_path"] == "initScript"
+            assert script_json["kind"] == "File"
+            assert "xInit = 42;" in script_json["body"]
+
+            script_local_sym = api.find_declaration("runNavigation.m", r"    (scriptWithLocal);", include_body=True).symbol
+            assert script_local_sym.get_name_path() == "scriptWithLocal"
+            assert script_local_sym.symbol_kind == SymbolKind.File
+
+            script_sec_sym = api.find_declaration("runNavigation.m", r"    (scriptWithLeadingSection);", include_body=True).symbol
+            assert script_sec_sym.get_name_path() == "scriptWithLeadingSection"
+            assert script_sec_sym.symbol_kind == SymbolKind.File
+            assert "%% Leading Section" in (script_sec_sym.body or "")
+
+            with pytest.raises(ValueError, match="No symbol declaration found"):
+                api.find_declaration("scriptWithLocal.m", r"disp\((xLocal)\)")
+
+            emoji_sym = api.find_declaration("runNavigation.m", r'"😀"; aa\.internal\.validate\.(finiteRealScalar)\(2\)').symbol
+            assert emoji_sym.get_name_path() == "validate/finiteRealScalar"
+            assert emoji_sym.symbol_kind == SymbolKind.Method
+
+            # L. Categorized ValueError on untyped receiver, reassigned receiver, ambiguous wildcard, and external MATLAB targets
+            with pytest.raises(ValueError, match=r"\(unsupported\)"):
+                api.find_declaration("runNavigation.m", r"u\.(step)\(1\)")
+            with pytest.raises(ValueError, match=r"\(unsupported\)"):
+                api.find_declaration("runNavigation.m", r"r\.(step)\(1\)")
+            with pytest.raises(ValueError, match=r"\(ambiguous\)"):
+                api.find_declaration("runNavigation.m", r"    (compute)\(1\);")
+            with pytest.raises(ValueError, match=r"TestCase.*outside the repository"):
+                api.find_declaration("TestExternalBase.m", r"matlab\.unittest\.(TestCase)")
+            with pytest.raises(ValueError, match=r"verifyEqual.*outside the repository"):
+                api.find_declaration("TestExternalBase.m", r"testCase\.(verifyEqual)\(1, 1\)")
+
+        # Run BOTH with index_workspace=True AND index_workspace=False (verifying targeted on-demand mode!)
+        for idx_enabled, proj_name in [(True, "matlab_wave7_def_on"), (False, "matlab_wave7_def_off")]:
+            cfg = create_default_serena_config()
+            cfg.ls_specific_settings = {LanguageServerId.MATLAB: {"index_workspace": idx_enabled}}
+            proj = Project(
+                project_root=str(repo_root),
+                project_config=ProjectConfig(
+                    project_name=proj_name,
+                    language_servers=[LanguageServerId.MATLAB],
+                ),
+                serena_config=cfg,
+            )
+            cfg.projects = [RegisteredProject.from_project_instance(proj)]
+            agent = SerenaAgent(project=proj_name, serena_config=cfg)
+            try:
+                agent.execute_task(lambda: None)
+                _assert_wave7_on_agent(agent)
+            finally:
+                agent.on_shutdown()

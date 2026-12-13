@@ -358,6 +358,8 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "staleRequestSupport": {
             "cancel": False,
             "retryOnContentModified": [
+                "textDocument/definition",
+                "matlab/definitionWithStatus",
                 "textDocument/references",
                 "matlab/referencesWithStatus",
                 "textDocument/implementation",
@@ -1476,3 +1478,709 @@ def test_matlab_rename_with_status_surfaces_collisions_and_rejects_malformed_pay
         server.send_request.return_value = bad_payload
         with pytest.raises(SolidLSPException, match="Invalid matlab/renameWithStatus response"):
             ls.request_rename_symbol_plan("oldFn.m", 0, 10, "newFn")
+
+
+def _setup_definition_with_status_server(
+    tmp_path: pathlib.Path,
+    *,
+    definition_supported: bool = True,
+    index_workspace: bool = True,
+) -> tuple[MatlabLanguageServer, Mock, pathlib.Path]:
+    server_caps: dict[str, Any] = {"textDocumentSync": 2, "definitionProvider": True}
+    if definition_supported:
+        server_caps["experimental"] = {
+            "matlabDefinition": {"version": 1, "supportsDefinitionStatus": True},
+        }
+
+    language_server, server, _handlers = _start_mock_matlab_server(
+        tmp_path,
+        server_caps,
+        custom_settings={"index_workspace": index_workspace},
+    )
+    root = tmp_path / "repo"
+
+    @contextmanager
+    def open_file(_relative_path: str):
+        yield Mock()
+
+    ls_any = cast(Any, language_server)
+    ls_any.open_file = open_file
+    ls_any.is_ignored_path = Mock(side_effect=lambda rel_path, **_kwargs: str(rel_path).replace("\\", "/").startswith("ignored/"))
+    return language_server, server, root
+
+
+@pytest.mark.parametrize(
+    ("server_caps", "expected_supported"),
+    [
+        (
+            {
+                "textDocumentSync": 2,
+                "definitionProvider": True,
+                "experimental": {"matlabDefinition": {"version": 1, "supportsDefinitionStatus": True}},
+            },
+            True,
+        ),
+        (
+            {
+                "textDocumentSync": 2,
+                "experimental": {"matlabDefinition": {"version": 1, "supportsDefinitionStatus": True}},
+            },
+            False,
+        ),
+        (
+            {
+                "textDocumentSync": 2,
+                "definitionProvider": True,
+                "experimental": {"matlabDefinition": {"version": 2, "supportsDefinitionStatus": True}},
+            },
+            False,
+        ),
+        (
+            {
+                "textDocumentSync": 2,
+                "definitionProvider": True,
+                "experimental": {"matlabDefinition": {"version": 1, "supportsDefinitionStatus": False}},
+            },
+            False,
+        ),
+        ({"textDocumentSync": 2, "definitionProvider": True}, False),
+    ],
+)
+def test_matlab_definition_capability_negotiation(tmp_path: pathlib.Path, server_caps: dict[str, Any], expected_supported: bool) -> None:
+    ls, _server, _handlers = _start_mock_matlab_server(tmp_path, server_caps)
+    assert ls._supports_definition_status() is expected_supported
+
+
+def test_matlab_definition_with_status_parses_all_statuses_and_validates_invariants(tmp_path: pathlib.Path) -> None:
+    ls, server, root = _setup_definition_with_status_server(tmp_path, definition_supported=True, index_workspace=False)
+    target_file = root / "validate.m"
+    target_file.write_text("classdef validate\nend\n", encoding="utf-8")
+    caller_file = root / "caller.m"
+    caller_file.write_text("validate.finiteRealScalar(1);\n", encoding="utf-8")
+
+    # 1. Resolved in-repo location (works even when index_workspace=False!)
+    server.send_request.return_value = {
+        "status": "resolved",
+        "locations": [
+            {
+                "uri": target_file.as_uri(),
+                "range": {"start": {"line": 2, "character": 17}, "end": {"line": 2, "character": 33}},
+            }
+        ],
+    }
+    res = ls.request_definition_with_status("caller.m", 0, 12)
+    assert res.status == "resolved"
+    assert len(res.locations) == 1
+    assert res.locations[0]["relativePath"] == "validate.m"
+    assert res.locations[0]["range"]["start"]["line"] == 2
+
+    # 2. External MATLAB/toolbox target
+    server.send_request.return_value = {
+        "status": "external",
+        "locations": [
+            {
+                "uri": (tmp_path / "toolbox" / "TestCase.m").as_uri(),
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+            }
+        ],
+        "externalTarget": {
+            "qualifiedName": "matlab.unittest.TestCase",
+            "fsPath": str(tmp_path / "toolbox" / "TestCase.m"),
+            "kind": "class",
+        },
+        "reason": "Superclass matlab.unittest.TestCase is declared outside the workspace.",
+    }
+    ext_res = ls.request_definition_with_status("caller.m", 0, 12)
+    assert ext_res.status == "external"
+    assert ext_res.locations == []
+    assert ext_res.external_target is not None
+    assert ext_res.external_target.qualified_name == "matlab.unittest.TestCase"
+    assert ext_res.external_target.kind == "class"
+
+    # 3. Unsupported dynamic receiver
+    server.send_request.return_value = {
+        "status": "unsupported",
+        "locations": [],
+        "reason": "Receiver 'u' has no statically known class type.",
+    }
+    unsup_res = ls.request_definition_with_status("caller.m", 0, 12)
+    assert unsup_res.status == "unsupported"
+    assert unsup_res.locations == []
+    assert "statically known" in (unsup_res.reason or "")
+
+    # 4. Ambiguous wildcard/superclass resolution
+    server.send_request.return_value = {
+        "status": "ambiguous",
+        "locations": [],
+        "reason": "Multiple wildcard imports match 'compute'.",
+        "candidates": [
+            {"label": "pkgA.compute", "uri": target_file.as_uri()},
+            {"label": "pkgB.compute", "uri": caller_file.as_uri()},
+        ],
+    }
+    amb_res = ls.request_definition_with_status("caller.m", 0, 12)
+    assert amb_res.status == "ambiguous"
+    assert [c.label for c in amb_res.candidates] == ["pkgA.compute", "pkgB.compute"]
+
+    # 5. Resolved payload whose location is outside repository auto-downgrades to external
+    outside_file = tmp_path / "outside_toolbox.m"
+    outside_file.write_text("function outside_toolbox()\nend\n", encoding="utf-8")
+    server.send_request.return_value = {
+        "status": "resolved",
+        "locations": [
+            {
+                "uri": outside_file.as_uri(),
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+            }
+        ],
+    }
+    drop_ext = ls.request_definition_with_status("caller.m", 0, 12)
+    assert drop_ext.status == "external"
+    assert drop_ext.external_target is not None
+    assert drop_ext.external_target.fs_path == str(outside_file)
+
+    # 6. Malformed payloads MUST raise SolidLSPException
+    bad_payloads: list[Any] = [
+        None,
+        [],
+        {"status": "bogus", "locations": []},
+        {"status": "resolved", "locations": []},
+        {
+            "status": "resolved",
+            "locations": [
+                {"uri": target_file.as_uri(), "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}
+            ],
+            "externalTarget": {"qualifiedName": "foo"},
+        },
+        {"status": "external", "locations": [], "reason": "missing externalTarget"},
+        {"status": "external", "locations": [], "externalTarget": {"qualifiedName": "foo"}},
+        {"status": "unsupported", "locations": []},
+        {
+            "status": "unsupported",
+            "locations": [
+                {"uri": target_file.as_uri(), "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}
+            ],
+            "reason": "cannot carry locations",
+        },
+        {"status": "ambiguous", "locations": []},
+        {
+            "status": "not_found",
+            "locations": [
+                {"uri": target_file.as_uri(), "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}
+            ],
+        },
+        # Finding #17: malformed location items on `external` MUST be rejected before returning []
+        {
+            "status": "external",
+            "locations": [None],
+            "externalTarget": {"qualifiedName": "plot"},
+            "reason": "External function",
+        },
+        {
+            "status": "external",
+            "locations": [
+                {"uri": target_file.as_uri(), "range": {"start": {"line": 2, "character": 0}, "end": {"line": 1, "character": 0}}}
+            ],
+            "externalTarget": {"qualifiedName": "plot"},
+            "reason": "Reversed range on external location",
+        },
+        # Finding #17: externalTarget exclusive to `external`, candidates exclusive to `ambiguous`
+        {
+            "status": "not_found",
+            "locations": [],
+            "externalTarget": {"qualifiedName": "plot"},
+        },
+        {
+            "status": "unsupported",
+            "locations": [],
+            "reason": "Dynamic receiver",
+            "externalTarget": {"qualifiedName": "plot"},
+        },
+        {
+            "status": "external",
+            "locations": [],
+            "externalTarget": {"qualifiedName": "plot"},
+            "reason": "External function",
+            "candidates": [{"label": "pkgA.plot"}],
+        },
+        {
+            "status": "unsupported",
+            "locations": [],
+            "reason": "Dynamic receiver",
+            "candidates": [],
+        },
+    ]
+    for bad in bad_payloads:
+        server.send_request.return_value = bad
+        with pytest.raises(SolidLSPException, match="Invalid matlab/definitionWithStatus response"):
+            ls.request_definition_with_status("caller.m", 0, 12)
+
+    # Candidate-free ambiguous remains valid
+    server.send_request.return_value = {"status": "ambiguous", "locations": [], "reason": "Conflicting import"}
+    amb_no_cands = ls.request_definition_with_status("caller.m", 0, 12)
+    assert amb_no_cands.status == "ambiguous"
+    assert amb_no_cands.candidates == []
+
+
+def test_matlab_definition_stock_ls_fallback_and_preferred_definition(tmp_path: pathlib.Path) -> None:
+    ls, server, root = _setup_definition_with_status_server(tmp_path, definition_supported=False)
+    outside_file = tmp_path / "external_builtin.m"
+    outside_file.write_text("function external_builtin()\nend\n", encoding="utf-8")
+    in_repo_file = root / "helper.m"
+    in_repo_file.write_text("function helper()\nend\n", encoding="utf-8")
+
+    # Stock fallback: ordinary in-repo, external, and not_found (never sends custom RPC)
+    server.send.definition.return_value = [
+        {
+            "uri": in_repo_file.as_uri(),
+            "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}},
+        }
+    ]
+    in_repo_res = ls.request_definition_with_status("caller.m", 0, 0)
+    assert in_repo_res.status == "resolved"
+    assert len(in_repo_res.locations) == 1
+    assert in_repo_res.locations[0]["relativePath"] == "helper.m"
+
+    server.send.definition.return_value = []
+    nf_res = ls.request_definition_with_status("caller.m", 0, 0)
+    assert nf_res.status == "not_found"
+
+    server.send.definition.return_value = [
+        {
+            "uri": outside_file.as_uri(),
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+        }
+    ]
+    fallback_res = ls.request_definition_with_status("caller.m", 0, 0)
+    assert fallback_res.status == "external"
+    assert fallback_res.external_target is not None
+    assert fallback_res.external_target.fs_path == str(outside_file)
+    server.send_request.assert_not_called()
+
+    # _get_preferred_definition prefers concrete @Widget/helper.m over @Widget/Widget.m prototype
+    proto_loc: Any = {
+        "uri": (root / "@Widget" / "Widget.m").as_uri(),
+        "relativePath": os.path.join("@Widget", "Widget.m"),
+        "absolutePath": str(root / "@Widget" / "Widget.m"),
+        "range": {"start": {"line": 5, "character": 8}, "end": {"line": 5, "character": 14}},
+    }
+    impl_loc: Any = {
+        "uri": (root / "@Widget" / "helper.m").as_uri(),
+        "relativePath": os.path.join("@Widget", "helper.m"),
+        "absolutePath": str(root / "@Widget" / "helper.m"),
+        "range": {"start": {"line": 0, "character": 13}, "end": {"line": 0, "character": 19}},
+    }
+    assert ls._get_preferred_definition([proto_loc, impl_loc]) == impl_loc
+
+
+def test_matlab_definition_error_formatting_and_script_file_fallback(tmp_path: pathlib.Path) -> None:
+    from serena.repl.api.lsp_api import LspApi
+    from serena.symbol import DefiningLanguageServerSymbolResult
+    from solidlsp.ls import DefinitionCandidate, ExternalDefinitionTarget, LSPFileBuffer
+    from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
+
+    ext_msg = LspApi._format_unresolved_declaration_error(
+        DefiningLanguageServerSymbolResult(
+            symbol=None,
+            status="external",
+            external_target=ExternalDefinitionTarget(
+                qualified_name="matlab.unittest.TestCase",
+                fs_path="C:/MATLAB/toolbox/TestCase.m",
+                kind="class",
+            ),
+            reason="External class",
+        ),
+        "tests/TestA.m",
+        0,
+        22,
+    )
+    assert "matlab.unittest.TestCase" in ext_msg
+    assert "outside the repository" in ext_msg
+    assert "TestCase.m" in ext_msg
+
+    unsup_msg = LspApi._format_unresolved_declaration_error(
+        DefiningLanguageServerSymbolResult(symbol=None, status="unsupported", reason="Dynamic receiver u.step"),
+        "caller.m",
+        3,
+        6,
+    )
+    assert "(unsupported)" in unsup_msg and "Dynamic receiver" in unsup_msg
+
+    amb_msg = LspApi._format_unresolved_declaration_error(
+        DefiningLanguageServerSymbolResult(
+            symbol=None,
+            status="ambiguous",
+            reason="Multiple wildcard imports",
+            candidates=[DefinitionCandidate(label="pkgA.f"), DefinitionCandidate(label="pkgB.f")],
+        ),
+        "caller.m",
+        4,
+        4,
+    )
+    assert "(ambiguous)" in amb_msg and "pkgA.f, pkgB.f" in amb_msg
+
+    not_found_msg = LspApi._format_unresolved_declaration_error(
+        DefiningLanguageServerSymbolResult(symbol=None, status="not_found"),
+        "caller.m",
+        1,
+        2,
+    )
+    assert "No symbol declaration found at the location of the regex match." in not_found_msg
+
+    # Verify raw-symbol cache version bumped for Wave 7 SymbolKind.Event invalidation (Finding #10)
+    from unittest.mock import patch
+
+    from solidlsp.ls_config import LanguageServerId
+
+    ls, _server, root = _setup_definition_with_status_server(tmp_path, definition_supported=True)
+    with (
+        patch.object(MatlabLanguageServer.DependencyProvider, "create_launch_command", return_value=["node", "dummy.js"]),
+        patch.object(MatlabLanguageServer.DependencyProvider, "create_launch_command_env", return_value={}),
+        patch.object(MatlabLanguageServer.DependencyProvider, "get_matlab_path", return_value="C:/MATLAB"),
+    ):
+        real_init_ls = MatlabLanguageServer(
+            LanguageServerConfig(ls_id=LanguageServerId.MATLAB),
+            str(root),
+            SolidLSPSettings(),
+        )
+    assert real_init_ls._ls_specific_raw_document_symbols_cache_version == 2
+    assert real_init_ls._raw_document_symbols_cache_version() != (
+        real_init_ls.RAW_DOCUMENT_SYMBOLS_CACHE_VERSION,
+        1,
+    )
+
+    # Verify _fallback_defining_symbol_for_location synthesizes SymbolKind.File ONLY for (0,0)-(0,0)
+    # script targets (including scripts with non-BMP chars or local functions), NEVER for script variables!
+    script_file = root / "startup.m"
+    script_text = "addpath('src'); % 😀\n"
+    script_file.write_text(script_text, encoding="utf-8")
+
+    ls_any = cast(Any, ls)
+
+    @contextmanager
+    def real_open_file(_rel_path: str):
+        yield LSPFileBuffer(
+            abs_path=script_file,
+            uri=script_file.as_uri(),
+            encoding="utf-8",
+            version=1,
+            language_id="matlab",
+            ref_count=1,
+            language_server=ls,
+            open_in_ls=False,
+        )
+
+    ls_any.open_file = real_open_file
+    ls_any._open_file_context = lambda rel_path, file_buffer=None, open_in_ls=True: real_open_file(rel_path)
+
+    # Non-zero-width range (e.g. script variable assignment `xInit = 42`) MUST NOT become a File symbol!
+    var_sym = ls._fallback_defining_symbol_for_location(
+        {
+            "uri": script_file.as_uri(),
+            "relativePath": "startup.m",
+            "absolutePath": str(script_file),
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}},
+        },
+        include_body=True,
+    )
+    assert var_sym is None
+
+    # Canonical file-level `(0,0)-(0,0)` target synthesizes File with UTF-16 end_char (emoji = 2 UTF-16 units)
+    sym = ls._fallback_defining_symbol_for_location(
+        {
+            "uri": script_file.as_uri(),
+            "relativePath": "startup.m",
+            "absolutePath": str(script_file),
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+        },
+        include_body=True,
+    )
+    assert sym is not None
+    assert sym["name"] == "startup"
+    assert sym["kind"] == SymbolKind.File
+    assert sym["range"]["end"]["character"] == len("addpath('src'); % ") + 2
+    assert sym["body"].get_text() == "addpath('src'); % 😀"
+
+
+def test_pyrefly_request_defining_symbol_no_recursion_and_normalizes_init() -> None:
+    """Regression test for Finding #1: PyreflyLanguageServer.request_defining_symbol must not recurse."""
+    from solidlsp.language_servers.pyrefly_server import PyreflyLanguageServer
+    from solidlsp.ls import DefinitionLocationsResult
+    from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
+
+    pyrefly = object.__new__(PyreflyLanguageServer)
+    pyrefly_any = cast(Any, pyrefly)
+    pyrefly_any.server_started = True
+
+    cls_sym: dict[str, Any] = {
+        "name": "User",
+        "kind": SymbolKind.Class,
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 3, "character": 0}},
+        "selectionRange": {"start": {"line": 0, "character": 6}, "end": {"line": 0, "character": 10}},
+        "location": {
+            "uri": "file:///repo/models.py",
+            "relativePath": "models.py",
+            "absolutePath": "/repo/models.py",
+            "range": {"start": {"line": 0, "character": 6}, "end": {"line": 0, "character": 10}},
+        },
+        "children": [],
+        "parent": None,
+    }
+    init_sym: dict[str, Any] = {
+        "name": "__init__",
+        "kind": SymbolKind.Method,
+        "range": {"start": {"line": 1, "character": 4}, "end": {"line": 2, "character": 12}},
+        "selectionRange": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 16}},
+        "location": {
+            "uri": "file:///repo/models.py",
+            "relativePath": "models.py",
+            "absolutePath": "/repo/models.py",
+            "range": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 16}},
+        },
+        "children": [],
+        "parent": cls_sym,
+    }
+    cls_sym["children"] = [init_sym]
+
+    pyrefly_any.request_definition_with_status = Mock(
+        return_value=DefinitionLocationsResult(
+            locations=[init_sym["location"]],
+            status="resolved",
+        )
+    )
+    pyrefly_any._request_symbol_at_location = Mock(return_value=init_sym)
+
+    # Both legacy and status entry points MUST succeed without RecursionError and normalize __init__ -> User!
+    sym = pyrefly.request_defining_symbol("caller.py", 5, 10)
+    assert sym is not None and sym["name"] == "User"
+
+    status_res = pyrefly.request_defining_symbol_with_status("caller.py", 5, 10)
+    assert status_res.status == "resolved"
+    assert status_res.symbol is not None and status_res.symbol["name"] == "User"
+
+
+def test_matlab_definition_symlink_or_junction_escape_rejected_as_external(tmp_path: pathlib.Path) -> None:
+    """Regression test for Finding #7: in-repo symlink/junction escaping workspace root is classified external."""
+    import subprocess
+
+    ls, server, root = _setup_definition_with_status_server(tmp_path, definition_supported=True)
+    ext_dir = tmp_path / "outside_toolbox"
+    ext_dir.mkdir()
+    ext_file = ext_dir / "secret.m"
+    ext_file.write_text("function secret()\nend\n", encoding="utf-8")
+
+    link_dir = root / "linked_ext"
+    created = False
+    try:
+        link_dir.symlink_to(ext_dir, target_is_directory=True)
+        created = True
+    except OSError:
+        if os.name == "nt":
+            proc = subprocess.run(["cmd", "/c", "mklink", "/J", str(link_dir), str(ext_dir)], capture_output=True, check=False)
+            created = proc.returncode == 0
+    if not created:
+        pytest.skip("Neither symlinks nor Windows junctions can be created in this environment")
+
+    escaped_path = link_dir / "secret.m"
+    server.send_request.return_value = {
+        "status": "resolved",
+        "locations": [
+            {
+                "uri": escaped_path.as_uri(),
+                "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}},
+            }
+        ],
+    }
+
+    res = ls.request_definition_with_status("caller.m", 0, 4)
+    assert res.status == "external"
+    assert res.locations == []
+    assert any(d.reason == "outside_repository" for d in res.dropped_locations)
+
+
+def test_lsp_api_find_declaration_converts_non_bmp_column_to_utf16() -> None:
+    """Regression test for Finding #16: LspApi.find_declaration converts code-point col -> UTF-16 col."""
+    from serena.repl.api.lsp_api import LspApi
+    from serena.symbol import DefiningLanguageServerSymbolResult
+
+    api = object.__new__(LspApi)
+    api_any = cast(Any, api)
+    mock_project = Mock()
+    api_any._get_project = Mock(return_value=mock_project)
+
+    # Line has astral emoji `😀` (1 Python code point, 2 UTF-16 code units) before `foo()`
+    file_text = 'x = "😀"; foo();\n'
+    mock_editor = Mock()
+    mock_editor.read_file = Mock(return_value=file_text)
+    api_any._create_ls_code_editor = Mock(return_value=mock_editor)
+
+    captured: dict[str, Any] = {}
+
+    def fake_find_decl(*, relative_file_path: str, line: int, column: int, include_body: bool):
+        captured["line"] = line
+        captured["column"] = column
+        return DefiningLanguageServerSymbolResult(symbol=None, status="not_found")
+
+    mock_retriever = Mock()
+    mock_retriever.find_declaration_with_status = fake_find_decl
+    api_any._create_symbol_retriever = Mock(return_value=mock_retriever)
+
+    with pytest.raises(ValueError, match="No symbol declaration found"):
+        api.find_declaration("emoji.m", r"(foo)\(\)")
+
+    # Python code-point index of `foo` is 9 (`x = "😀"; ` = 9 code points), UTF-16 offset is 10!
+    assert captured == {"line": 0, "column": 10}
+
+
+def test_matlab_script_fallback_supersedes_leading_section_and_handles_unicode_line_separators(tmp_path: pathlib.Path) -> None:
+    r"""Regression tests for Round 2 Findings #5 and #6:
+    - Canonical (0,0)-(0,0) script target supersedes a leading `%%` section (`SymbolKind.Module`).
+    - Script fallback uses LSP/SymbolBody line semantics for U+2028, form-feed (\f), and CR-only files.
+    """
+    from solidlsp.ls import DefinitionLocationsResult, LSPFileBuffer
+    from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
+
+    ls, _server, root = _setup_definition_with_status_server(tmp_path, definition_supported=True)
+    ls_any = cast(Any, ls)
+
+    # 1. Leading `%%` section script: `_request_symbol_at_location` returns SymbolKind.Module,
+    #    but `request_defining_symbol_with_status` MUST return synthesized SymbolKind.File!
+    sec_script = root / "sectionScript.m"
+    sec_text = "%% Leading Section\nx = 1;\n"
+    sec_script.write_text(sec_text, encoding="utf-8")
+
+    sec_loc: Any = {
+        "uri": sec_script.as_uri(),
+        "relativePath": "sectionScript.m",
+        "absolutePath": str(sec_script),
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+    }
+    section_module_sym: Any = {
+        "name": "Leading Section",
+        "kind": SymbolKind.Module,
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 6}},
+        "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 18}},
+        "location": sec_loc,
+        "children": [],
+        "parent": None,
+    }
+
+    @contextmanager
+    def open_real_file(rel_path: str):
+        p = root / rel_path
+        yield LSPFileBuffer(
+            abs_path=p,
+            uri=p.as_uri(),
+            encoding="utf-8",
+            version=1,
+            language_id="matlab",
+            ref_count=1,
+            language_server=ls,
+            open_in_ls=False,
+        )
+
+    ls_any.open_file = open_real_file
+    ls_any._open_file_context = lambda rel_path, file_buffer=None, open_in_ls=True: open_real_file(rel_path)
+    ls_any.request_definition_with_status = Mock(return_value=DefinitionLocationsResult(locations=[sec_loc], status="resolved"))
+    ls_any._request_symbol_at_location = Mock(return_value=section_module_sym)
+
+    res = ls.request_defining_symbol_with_status("caller.m", 1, 4, include_body=True)
+    assert res.status == "resolved"
+    assert res.symbol is not None
+    assert res.symbol["name"] == "sectionScript"
+    assert res.symbol["kind"] == SymbolKind.File
+    assert res.symbol["body"].get_text() == "%% Leading Section\nx = 1;"
+
+    # 2. U+2028 line separator, form-feed (\f), and CR-only (\r) scripts MUST NOT raise InvalidTextLocationError!
+    for fname, raw_bytes, expected_text in [
+        ("u2028Script.m", "x = 1; % A\u2028B".encode(), "x = 1; % A\u2028B"),
+        ("ffScript.m", b"x = 1;\fnext = 2;", "x = 1;\fnext = 2;"),
+        ("crScript.m", b"a = 1;\rb = 2;", "a = 1;\nb = 2;"),
+    ]:
+        f = root / fname
+        f.write_bytes(raw_bytes)
+        sym = ls._fallback_defining_symbol_for_location(
+            {
+                "uri": f.as_uri(),
+                "relativePath": fname,
+                "absolutePath": str(f),
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+            },
+            include_body=True,
+        )
+        assert sym is not None
+        assert sym["kind"] == SymbolKind.File
+        assert sym["body"].get_text() == expected_text
+
+
+def test_matlab_stock_server_does_not_treat_zero_width_location_as_script_sentinel(tmp_path: pathlib.Path) -> None:
+    """Regression test for Round 3 Finding #6: stock LS (definition_supported=False) zero-width (0,0)-(0,0)
+    locations MUST NOT trigger synthesized SymbolKind.File fallback or override leading Module symbols.
+    """
+    from solidlsp.ls import DefinitionLocationsResult, LSPFileBuffer
+    from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
+
+    ls, _server, root = _setup_definition_with_status_server(tmp_path, definition_supported=False)
+    ls_any = cast(Any, ls)
+
+    sec_file = root / "stockTarget.m"
+    sec_file.write_text("%% Section Header\nfunction helper()\nend\n", encoding="utf-8")
+    plain_file = root / "stockPlain.m"
+    plain_file.write_text("x = 1;\n", encoding="utf-8")
+
+    sec_loc: Any = {
+        "uri": sec_file.as_uri(),
+        "relativePath": "stockTarget.m",
+        "absolutePath": str(sec_file),
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+    }
+    plain_loc: Any = {
+        "uri": plain_file.as_uri(),
+        "relativePath": "stockPlain.m",
+        "absolutePath": str(plain_file),
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+    }
+    section_module_sym: Any = {
+        "name": "Section Header",
+        "kind": SymbolKind.Module,
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+        "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 17}},
+        "location": sec_loc,
+        "children": [],
+        "parent": None,
+    }
+
+    @contextmanager
+    def open_real_file(rel_path: str):
+        p = root / rel_path
+        yield LSPFileBuffer(
+            abs_path=p,
+            uri=p.as_uri(),
+            encoding="utf-8",
+            version=1,
+            language_id="matlab",
+            ref_count=1,
+            language_server=ls,
+            open_in_ls=False,
+        )
+
+    ls_any.open_file = open_real_file
+    ls_any._open_file_context = lambda rel_path, file_buffer=None, open_in_ls=True: open_real_file(rel_path)
+
+    # 1. Direct guard checks
+    assert ls._should_override_defining_symbol_with_fallback(sec_loc, section_module_sym) is False
+    assert ls._fallback_defining_symbol_for_location(plain_loc, include_body=True) is None
+
+    # 2. End-to-end request_defining_symbol_with_status on stock server preserves Module (does NOT replace with File)
+    ls_any.request_definition_with_status = Mock(return_value=DefinitionLocationsResult(locations=[sec_loc], status="resolved"))
+    ls_any._request_symbol_at_location = Mock(return_value=section_module_sym)
+    res_mod = ls.request_defining_symbol_with_status("caller.m", 0, 4, include_body=False)
+    assert res_mod.status == "resolved"
+    assert res_mod.symbol is section_module_sym
+    assert res_mod.symbol["kind"] == SymbolKind.Module
+
+    # 3. End-to-end on symbol-less target returns symbol=None instead of fabricating SymbolKind.File
+    ls_any.request_definition_with_status = Mock(return_value=DefinitionLocationsResult(locations=[plain_loc], status="resolved"))
+    ls_any._request_symbol_at_location = Mock(return_value=None)
+    res_plain = ls.request_defining_symbol_with_status("caller.m", 0, 4, include_body=False)
+    assert res_plain.symbol is None

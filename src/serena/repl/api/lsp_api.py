@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from serena.code_editor import LanguageServerCodeEditor
 from serena.lsp.lsp_diagnostics import GroupedDiagnostics
 from serena.symbol import (
+    DefiningLanguageServerSymbolResult,
     ImplementingLanguageServerSymbolsResult,
     LanguageServerSymbol,
     LanguageServerSymbolDictGrouper,
@@ -34,6 +35,7 @@ from serena.tools import (
 )
 from serena.util.text_utils import TextOutputUtils, find_text_coordinates
 from solidlsp.ls import SafeDeletePlanResult
+from solidlsp.ls_utils import TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
 
 from ..facade import SUCCESS_RESULT, FacadeApi, ReferencedType, facade_method
@@ -691,6 +693,35 @@ class LspApi(FacadeApi):
             completeness_warning=completeness_warning,
         )
 
+    @staticmethod
+    def _format_unresolved_declaration_error(
+        result: DefiningLanguageServerSymbolResult,
+        relative_path: str,
+        line: int,
+        column: int,
+    ) -> str:
+        loc = f"{relative_path}:{line}:{column}"
+        if result.status == "external":
+            ext = result.external_target
+            if ext is not None:
+                kind_str = f"external {ext.kind}" if ext.kind else "external target"
+                path_detail = f", {ext.fs_path}" if ext.fs_path else (f", {ext.uri}" if ext.uri else "")
+                return f"Symbol '{ext.qualified_name}' is declared outside the repository ({kind_str}{path_detail}). Location: {loc}."
+            reason = result.reason or "Symbol is declared outside the repository."
+            return f"Symbol is declared outside the repository: {reason} Location: {loc}."
+        if result.status == "unsupported":
+            reason = result.reason or "Declaration lookup is not supported for this target."
+            return f"Cannot resolve declaration at {loc} (unsupported): {reason}"
+        if result.status == "ambiguous":
+            reason = result.reason or "Multiple conflicting declarations match this target."
+            cand_suffix = ""
+            if result.candidates:
+                cand_labels = ", ".join(c.label for c in result.candidates[:5])
+                cand_suffix = f" Candidates: {cand_labels}."
+            return f"Cannot uniquely resolve declaration at {loc} (ambiguous): {reason}{cand_suffix}"
+        reason_suffix = f" ({result.reason})" if result.reason else ""
+        return f"No symbol declaration found at the location of the regex match. Location: {loc}.{reason_suffix}"
+
     @facade_method(uses_project_server=True, corresponding_tool=FindDeclarationTool)
     def find_declaration(
         self,
@@ -718,28 +749,31 @@ class LspApi(FacadeApi):
         self._get_project().ls_sync_file_system_changes()
         symbol_retriever = self._create_symbol_retriever()
 
-        # find relevant location for lookup
+        # find relevant location for lookup (converting Python code-point col -> LSP UTF-16 col)
         editor = self._create_ls_code_editor(symbol_retriever)
         if not containing_symbol_name_path:
             content = editor.read_file(relative_path)
             coords = find_text_coordinates(content, regex, require_unique=True)
             assert coords is not None
+            line_text = TextUtils.get_line_text_at_line(content, coords.line) or ""
+            lsp_col = TextUtils.codepoint_col_to_utf16_col(line_text, coords.col)
         else:
             symbol = symbol_retriever.find_unique(name_path_pattern=containing_symbol_name_path, within_relative_path=relative_path)
             body_line_numbers = symbol.get_body_line_numbers_or_raise()
             content = editor.read_file(relative_path, lines=body_line_numbers)
             coords = find_text_coordinates(content, regex, require_unique=True)
             assert coords is not None
+            line_text = TextUtils.get_line_text_at_line(content, coords.line) or ""
+            lsp_col = TextUtils.codepoint_col_to_utf16_col(line_text, coords.col)
             coords.line += body_line_numbers[0]
 
         # retrieve declaration
-        defining_symbol = symbol_retriever.find_declaration(
-            relative_file_path=relative_path, line=coords.line, column=coords.col, include_body=include_body
+        defining_result = symbol_retriever.find_declaration_with_status(
+            relative_file_path=relative_path, line=coords.line, column=lsp_col, include_body=include_body
         )
+        defining_symbol = defining_result.symbol
         if defining_symbol is None:
-            raise ValueError(
-                f"No symbol declaration found at the location of the regex match. Location: {relative_path}:{coords.line}:{coords.col}."
-            )
+            raise ValueError(self._format_unresolved_declaration_error(defining_result, relative_path, coords.line, lsp_col))
 
         output_params = SymbolOutputParams(
             kind=True, relative_path=True, body_location=True, include_body=include_body, include_info=include_info

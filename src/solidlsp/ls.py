@@ -97,6 +97,7 @@ class ReferenceInSymbol:
 
 ReferenceCompletenessStatus = Literal["complete", "partial", "unsupported"]
 ImplementationCompletenessStatus = Literal["complete", "partial", "unsupported"]
+DefinitionResolutionStatus = Literal["resolved", "external", "ambiguous", "unsupported", "not_found"]
 ReferenceSymbolScope = Literal["file", "class", "workspace"]
 DroppedLocationReason = Literal["outside_repository", "nonexistent_path", "ignored_path", "invalid_item"]
 
@@ -193,6 +194,49 @@ class ImplementingSymbolsResult:
     cycles: list[HierarchyCycleInfo] = dataclasses.field(default_factory=list)
     dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
     dropped_symbol_locations: list[str] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ExternalDefinitionTarget:
+    """Metadata for a symbol whose declaration resolves outside the repository (e.g., MATLAB toolbox/built-in)."""
+
+    qualified_name: str
+    uri: str | None = None
+    fs_path: str | None = None
+    kind: str | None = None
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class DefinitionCandidate:
+    """A candidate declaration returned when a definition lookup is ambiguous."""
+
+    label: str
+    uri: str | None = None
+    range: ls_types.Range | None = None
+
+
+@dataclasses.dataclass(kw_only=True)
+class DefinitionLocationsResult:
+    """Definition locations together with structured resolution status and external/ambiguity metadata."""
+
+    locations: list[ls_types.Location]
+    status: DefinitionResolutionStatus = "resolved"
+    reason: str | None = None
+    external_target: ExternalDefinitionTarget | None = None
+    candidates: list[DefinitionCandidate] = dataclasses.field(default_factory=list)
+    dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass(kw_only=True)
+class DefiningSymbolResult:
+    """Defining symbol together with structured resolution status and external/ambiguity metadata."""
+
+    symbol: ls_types.UnifiedSymbolInformation | None
+    status: DefinitionResolutionStatus = "resolved"
+    reason: str | None = None
+    external_target: ExternalDefinitionTarget | None = None
+    candidates: list[DefinitionCandidate] = dataclasses.field(default_factory=list)
+    dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
 
 
 _ACTIVE_TRANSACTION_TOKEN: contextvars.ContextVar[str | None] = contextvars.ContextVar("solidlsp_active_transaction_token", default=None)
@@ -2281,17 +2325,11 @@ class SolidLanguageServer(ABC):
                     self.dropped_locations.append(DroppedReferenceLocation(uri=uri, reason="outside_repository", path=abs_path))
                     return None
 
-            if (
-                cross_drive_workspace_root is None
-                and self.enforce_workspace_containment
-                and self.language_server._path_contains_dots(rel_path_str)
-            ):
+            if cross_drive_workspace_root is None and self.enforce_workspace_containment:
                 abs_resolved = pathlib.Path(abs_path).resolve()
                 workspace_folders = getattr(self.language_server, "_abs_workspace_folders_all", None)
                 if workspace_folders is not None:
-                    is_in_workspace = self.language_server.PathWorkspaceStatus.from_abs_resolved_path(
-                        abs_resolved, self.language_server
-                    ).is_in_workspace_folder
+                    is_in_workspace = any(abs_resolved.is_relative_to(pathlib.Path(ws).resolve()) for ws in workspace_folders)
                 else:
                     is_in_workspace = abs_resolved.is_relative_to(pathlib.Path(self.language_server.repository_root_path).resolve())
                 if not is_in_workspace:
@@ -2400,6 +2438,54 @@ class SolidLanguageServer(ABC):
         """
         request = self.DefinitionLocationRequest(self, relative_file_path, line, column)
         return request.execute()
+
+    def request_definition_with_status(self, relative_file_path: str, line: int, column: int) -> DefinitionLocationsResult:
+        """
+        Like :meth:`request_definition`, but returns a :class:`DefinitionLocationsResult`
+        preserving structured resolution status (`resolved`, `external`, `ambiguous`, `unsupported`,
+        `not_found`) and dropped-location accounting.
+        """
+        if "request_definition" in self.__dict__ or (
+            type(self).request_definition is not SolidLanguageServer.request_definition
+            and type(self).request_definition_with_status is SolidLanguageServer.request_definition_with_status
+        ):
+            locations = self.request_definition(relative_file_path, line, column)
+            return DefinitionLocationsResult(
+                locations=locations,
+                status="resolved" if locations else "not_found",
+            )
+
+        request = self.DefinitionLocationRequest(self, relative_file_path, line, column)
+        locations = request.execute()
+        dropped = list(request.dropped_locations)
+        if locations:
+            return DefinitionLocationsResult(
+                locations=locations,
+                status="resolved",
+                dropped_locations=dropped,
+            )
+
+        outside_drop = next((d for d in dropped if d.reason == "outside_repository"), None)
+        if outside_drop is not None:
+            ext_path = outside_drop.path
+            ext_label = os.path.basename(ext_path) if ext_path else outside_drop.uri
+            return DefinitionLocationsResult(
+                locations=[],
+                status="external",
+                reason=f"Symbol is declared outside the repository ({ext_path or outside_drop.uri}).",
+                external_target=ExternalDefinitionTarget(
+                    qualified_name=ext_label,
+                    uri=outside_drop.uri,
+                    fs_path=ext_path,
+                ),
+                dropped_locations=dropped,
+            )
+
+        return DefinitionLocationsResult(
+            locations=[],
+            status="not_found",
+            dropped_locations=dropped,
+        )
 
     def _send_implementation_request(self, implementation_params: ImplementationParams) -> Definition | list[LocationLink] | None:
         return self.server.send.implementation(implementation_params)
@@ -3897,6 +3983,123 @@ class SolidLanguageServer(ABC):
             raise SolidLSPException("Language Server not started")
         return self._request_symbol_at_location(relative_file_path, line, column, include_body=include_body)
 
+    def _should_override_defining_symbol_with_fallback(
+        self,
+        definition: ls_types.Location,
+        symbol: ls_types.UnifiedSymbolInformation,
+    ) -> bool:
+        """
+        Optional hook allowing subclasses to prefer ``_fallback_defining_symbol_for_location``
+        over a mapped document symbol (e.g., preferring ``SymbolKind.File`` over a leading
+        ``%%`` section ``SymbolKind.Module`` for a canonical MATLAB script target).
+        """
+        return False
+
+    def _fallback_defining_symbol_for_location(
+        self,
+        definition: ls_types.Location,
+        include_body: bool = False,
+    ) -> ls_types.UnifiedSymbolInformation | None:
+        """
+        Optional hook for subclasses to synthesize a defining symbol when ``textDocument/definition``
+        resolved to an in-repo file location that has no matching document symbol (e.g., symbol-less
+        MATLAB script files).
+        """
+        return None
+
+    def _request_defining_symbol_with_status_default(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+        include_body: bool = False,
+    ) -> DefiningSymbolResult:
+        """
+        Default non-redispatching implementation of defining-symbol lookup with status.
+        Subclasses overriding ``request_defining_symbol`` (such as ``PyreflyServer``) safely call
+        ``super().request_defining_symbol(...)`` without re-entering virtual status dispatch.
+        """
+        def_result = self.request_definition_with_status(relative_file_path, line, column)
+        if def_result.status != "resolved" or not def_result.locations:
+            return DefiningSymbolResult(
+                symbol=None,
+                status=def_result.status if def_result.status != "resolved" else "not_found",
+                reason=def_result.reason,
+                external_target=def_result.external_target,
+                candidates=list(def_result.candidates),
+                dropped_locations=list(def_result.dropped_locations),
+            )
+
+        definition = self._get_preferred_definition(def_result.locations)
+        def_path = definition["relativePath"]
+        if def_path is None:
+            return DefiningSymbolResult(
+                symbol=None,
+                status="not_found",
+                reason=def_result.reason,
+                dropped_locations=list(def_result.dropped_locations),
+            )
+        def_line = definition["range"]["start"]["line"]
+        def_col = definition["range"]["start"]["character"]
+
+        symbol = self._request_symbol_at_location(
+            def_path,
+            def_line,
+            def_col,
+            include_body=include_body,
+        )
+        if symbol is None or self._should_override_defining_symbol_with_fallback(definition, symbol):
+            fallback_symbol = self._fallback_defining_symbol_for_location(definition, include_body=include_body)
+            if fallback_symbol is not None:
+                symbol = fallback_symbol
+
+        if symbol is None:
+            return DefiningSymbolResult(
+                symbol=None,
+                status="not_found",
+                reason=f"Definition resolved to {def_path}:{def_line + 1}, but no symbol could be mapped at that location.",
+                dropped_locations=list(def_result.dropped_locations),
+            )
+
+        return DefiningSymbolResult(
+            symbol=symbol,
+            status="resolved",
+            dropped_locations=list(def_result.dropped_locations),
+        )
+
+    def request_defining_symbol_with_status(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+        include_body: bool = False,
+    ) -> DefiningSymbolResult:
+        """
+        Like :meth:`request_defining_symbol`, but returns a :class:`DefiningSymbolResult`
+        preserving structured resolution status and external/ambiguity/unsupported diagnostics.
+        """
+        if not self.server_started:
+            log.error("request_defining_symbol_with_status called before language server started")
+            raise SolidLSPException("Language Server not started")
+
+        # Respect subclasses (e.g., PyreflyServer) that override request_defining_symbol directly
+        if "request_defining_symbol" in self.__dict__ or (
+            type(self).request_defining_symbol is not SolidLanguageServer.request_defining_symbol
+            and type(self).request_defining_symbol_with_status is SolidLanguageServer.request_defining_symbol_with_status
+        ):
+            symbol = self.request_defining_symbol(relative_file_path, line, column, include_body=include_body)
+            return DefiningSymbolResult(
+                symbol=symbol,
+                status="resolved" if symbol is not None else "not_found",
+            )
+
+        return self._request_defining_symbol_with_status_default(
+            relative_file_path,
+            line,
+            column,
+            include_body=include_body,
+        )
+
     def request_defining_symbol(
         self,
         relative_file_path: str,
@@ -3920,25 +4123,23 @@ class SolidLanguageServer(ABC):
             log.error("request_defining_symbol called before language server started")
             raise SolidLSPException("Language Server not started")
 
-        # Get the definition location(s)
-        definitions = self.request_definition(relative_file_path, line, column)
-        if not definitions:
-            return None
+        if (
+            "request_defining_symbol_with_status" in self.__dict__
+            or type(self).request_defining_symbol_with_status is not SolidLanguageServer.request_defining_symbol_with_status
+        ):
+            return self.request_defining_symbol_with_status(
+                relative_file_path,
+                line,
+                column,
+                include_body=include_body,
+            ).symbol
 
-        # Select the preferred definition (subclasses can override _get_preferred_definition)
-        definition = self._get_preferred_definition(definitions)
-        def_path = definition["relativePath"]
-        if def_path is None:
-            return None
-        def_line = definition["range"]["start"]["line"]
-        def_col = definition["range"]["start"]["character"]
-
-        return self._request_symbol_at_location(
-            def_path,
-            def_line,
-            def_col,
+        return self._request_defining_symbol_with_status_default(
+            relative_file_path,
+            line,
+            column,
             include_body=include_body,
-        )
+        ).symbol
 
     def request_implementing_symbols_with_status(
         self,
