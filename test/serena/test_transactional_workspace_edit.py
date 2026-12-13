@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from serena.code_editor import LanguageServerCodeEditor
+from serena.config.serena_config import LineEnding
 from serena.ls_manager import LanguageServerFileChangeNotifier
 from serena.repl.api.lsp_api import LspApi
 from solidlsp import SolidLanguageServer, ls_types
@@ -77,7 +78,7 @@ def _make_code_editor(tmp_path: pathlib.Path, ls: SolidLanguageServer) -> tuple[
     project = MagicMock()
     project.project_root = str(tmp_path)
     project.project_config.encoding = "utf-8"
-    project.line_ending.newline_str = "\n"
+    project.line_ending = LineEnding.LF
     project.language_server_manager = MagicMock()
 
     retriever = MagicMock()

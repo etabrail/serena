@@ -59,7 +59,8 @@ activation_command:
 activation_command_timeout: 180
 
 # line ending convention to use when writing source files.
-# Possible values: unset (use global setting), "lf", "crlf", or "native" (platform default)
+# Possible values: unset (use global setting), "lf", "crlf", or "native" (preserve an existing file's
+# line endings; use the platform default for new files). Explicit "lf" and "crlf" override existing line endings.
 # This does not affect Serena's own files (e.g. memories and configuration files), which always use native line endings.
 line_ending:
 

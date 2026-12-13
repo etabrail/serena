@@ -386,6 +386,7 @@ class TestFacade:
         info = lsp_facade.get_method("find_symbol").info
         assert info.corresponding_tool is FindSymbolTool
         assert info.get_corresponding_tool_name() == "find_symbol"
+        assert "get_diagnostics_for_symbol" in lsp_facade.enabled_method_names
 
     def test_method_info_mirrors_decorator(self) -> None:
         facade = Facade.from_api(self.DummyApi(MagicMock()), ApiScope(), stats=ReplFacadeMethodUsageStats())

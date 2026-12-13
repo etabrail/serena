@@ -45,7 +45,7 @@ class CodeEditor(Generic[TSymbol], ABC):
         self.project = project
         self.project_root = project.project_root
         self.encoding = project.project_config.encoding
-        self.newline = project.line_ending.newline_str
+        self.line_ending = project.line_ending
 
     class EditedFile(ABC):
         def __init__(self, relative_path: str) -> None:
@@ -104,14 +104,16 @@ class CodeEditor(Generic[TSymbol], ABC):
         if FileProxy.is_external_path(relative_path, self.project):
             raise ValueError(f"Cannot edit external file: {relative_path}")
         with self._open_file_context(relative_path) as edited_file:
+            original_contents = edited_file.get_contents()
             yield edited_file
-            # save the file
-            self._save_edited_file(edited_file)
+            if edited_file.get_contents() != original_contents:
+                self._save_edited_file(edited_file)
 
     def _save_edited_file(self, edited_file: "CodeEditor.EditedFile") -> None:
         abs_path = os.path.join(self.project_root, edited_file.relative_path)
         new_contents = edited_file.get_contents()
-        write_file_atomic(abs_path, new_contents, encoding=self.encoding, newline=self.newline)
+        newline = self.line_ending.get_newline_str_for_write(abs_path)
+        write_file_atomic(abs_path, new_contents, encoding=self.encoding, newline=newline)
 
     @abstractmethod
     def _find_unique_symbol(self, name_path: str, relative_file_path: str) -> TSymbol:

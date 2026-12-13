@@ -312,7 +312,7 @@ class GetDiagnosticsForFileTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         )
 
 
-class GetDiagnosticsForSymbolTool(Tool, ToolMarkerSymbolicRead, ToolMarkerOptional, LspApiMixin):
+class GetDiagnosticsForSymbolTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
     """
     Gets diagnostics for a symbol and, optionally, for symbols that reference it.
     """

@@ -18,6 +18,7 @@ from serena.project import Project
 from serena.repl.api.edit_api import SUCCESS_RESULT, EditApi, ReplacementPreview
 from serena.repl.facade import ApiScope, Facade
 from serena.symbol import PositionInFile
+from serena.util import file_system
 from solidlsp.ls_utils import TextUtils
 
 
@@ -131,6 +132,23 @@ def line_editing_api(tmp_path: Path) -> tuple[EditApi, _LineEditingCodeEditor]:
     agent.serena_config.default_max_tool_answer_chars = 10000
     agent.get_language_backend.return_value.create_code_editor.return_value = editor
     return EditApi(agent), editor
+
+
+def test_replace_content_with_identical_replacement_does_not_rewrite_the_file(
+    line_editing_api: tuple[EditApi, _LineEditingCodeEditor], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api, _ = line_editing_api
+    source = tmp_path / "a.py"
+    original_bytes = b"one\ntwo\nthree\nfour\n"
+    source.write_bytes(original_bytes)
+
+    def unexpected_replace(*args: Any) -> None:
+        raise AssertionError("an identity edit must not replace the file")
+
+    monkeypatch.setattr(file_system.os, "replace", unexpected_replace)
+
+    assert api.replace_content("a.py", "two", "two", mode="literal") == SUCCESS_RESULT
+    assert source.read_bytes() == original_bytes
 
 
 def test_replace_lines_replaces_the_range(line_editing_api: tuple[EditApi, _LineEditingCodeEditor], tmp_path: Path) -> None:

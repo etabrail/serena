@@ -2,6 +2,7 @@
 Tests for the file system facade API.
 """
 
+import os
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -66,12 +67,23 @@ def test_create_text_file(api: FsApi, project: Project) -> None:
     result = api.create_text_file("sub/new.txt", "hello\n")
     assert "new.txt" in result
     assert (Path(project.project_root) / "sub" / "new.txt").read_text(encoding="utf-8") == "hello\n"
+    assert (Path(project.project_root) / "sub" / "new.txt").read_bytes() == f"hello{os.linesep}".encode()
 
     result = api.create_text_file("sub/new.txt", "changed\n")
     assert "Overwrote" in result
 
     with pytest.raises(ValueError, match="outside the project root"):
         api.create_text_file("../outside.txt", "nope")
+
+
+@pytest.mark.parametrize("existing_newline", ["\n", "\r\n"])
+def test_create_text_file_preserves_existing_line_endings(api: FsApi, project: Project, existing_newline: str) -> None:
+    source = Path(project.project_root) / "src" / "existing.txt"
+    source.write_bytes(f"before{existing_newline}".encode())
+
+    api.create_text_file("src/existing.txt", "after\n")
+
+    assert source.read_bytes() == f"after{existing_newline}".encode()
 
 
 def test_list_dir_and_find_file(api: FsApi) -> None:

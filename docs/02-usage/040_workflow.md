@@ -153,18 +153,11 @@ this make it easier for you to inspect the changes, but also the model itself wi
 have a chance of seeing what it has changed by calling `git diff` and thereby
 correct itself or continue working in a followup conversation if needed.
 
-### Use Platform-Native Line Endings
+### Line Endings
 
-**Important**: since Serena will write to files using the system-native line endings
-and it might want to look at the git diff, it is important to
-set `git config core.autocrlf` to `true` on Windows.
-With `git config core.autocrlf` set to `false` on Windows, you may end up with huge diffs
-due to line endings only. 
-It is generally a good idea to globally enable this git setting on Windows:
-
-```shell
-git config --global core.autocrlf true
-```
+By default (`line_ending: native`), Serena preserves an existing file's line-ending convention and uses
+platform-native line endings for new files. Set `line_ending` to `lf` or `crlf`, globally or per project,
+to override the line endings of existing files.
 
 ### Logging, Linting, and Automated Tests
 

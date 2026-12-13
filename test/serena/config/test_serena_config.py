@@ -309,6 +309,19 @@ def _make_config_with_project(
     return config, project_name
 
 
+def test_symbol_diagnostics_is_active_and_exposed_after_late_project_activation():
+    config, name = _make_config_with_project("test_proj")
+    config.projects[0].project_config.included_optional_tools = ["get_diagnostics_for_symbol"]
+    agent = SerenaAgent(project=None, serena_config=config)
+    try:
+        agent.activate_project_from_path_or_name(name)
+
+        assert "get_diagnostics_for_symbol" in agent.get_active_tool_names()
+        assert "get_diagnostics_for_symbol" in {tool.get_name() for tool in agent.get_exposed_tool_instances()}
+    finally:
+        agent.on_shutdown(timeout=5)
+
+
 class TestEffectiveLanguageBackend:
     """Tests for per-project language_backend override logic in SerenaAgent."""
 

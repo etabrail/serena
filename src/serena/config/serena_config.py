@@ -184,6 +184,33 @@ class LineEnding(Enum):
             return "\r\n"
         return None
 
+    def get_newline_str_for_write(self, path: str) -> str | None:
+        """Return the newline parameter for writing ``path``.
+
+        Explicit LF and CRLF settings take precedence over the existing file. Native mode preserves the first
+        line-ending convention found in an existing file and uses the platform default for new files and files
+        without line breaks.
+        """
+        # honor explicit conversion settings
+        if self is not LineEnding.NATIVE:
+            return self.newline_str
+
+        # detect the first existing line ending without loading the whole file
+        try:
+            with open(path, "rb") as f:
+                previous_byte = b""
+                while chunk := f.read(65536):
+                    newline_index = chunk.find(b"\n")
+                    if newline_index >= 0:
+                        preceding_byte = chunk[newline_index - 1 : newline_index] if newline_index > 0 else previous_byte
+                        return "\r\n" if preceding_byte == b"\r" else "\n"
+                    previous_byte = chunk[-1:]
+        except FileNotFoundError:
+            pass
+
+        # fall back for new files and files without line breaks
+        return self.newline_str
+
     @classmethod
     def from_str(cls, value: str) -> "LineEnding":
         """Parse a string value into a :class:`LineEnding`."""

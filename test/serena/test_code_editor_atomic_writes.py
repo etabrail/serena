@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 from serena.code_editor import CodeEditor
+from serena.config.serena_config import LineEnding
 from serena.language_backend import BuiltinLanguageBackend
 from serena.util import file_system
 
@@ -51,11 +52,11 @@ class _StubCodeEditor(CodeEditor[Any]):
         def __init__(self) -> None:
             self.language_backend = BuiltinLanguageBackend.LSP.get_instance()
 
-    def __init__(self, project_root: str, encoding: str = "utf-8", newline: str | None = None) -> None:
+    def __init__(self, project_root: str, encoding: str = "utf-8", line_ending: LineEnding = LineEnding.NATIVE) -> None:
         self.project = self.DummyProject()
         self.project_root = project_root
         self.encoding = encoding
-        self.newline = newline
+        self.line_ending = line_ending
 
     @contextmanager
     def _open_file_context(self, relative_path: str) -> Iterator[CodeEditor.EditedFile]:
@@ -176,23 +177,38 @@ class TestSourceFileSaveIsAtomic:
 
         assert stat.S_IMODE(os.stat(script).st_mode) == 0o755
 
-    def test_save_respects_the_configured_newline(self, tmp_path):
+    @pytest.mark.parametrize("existing_newline", ["\n", "\r\n"])
+    def test_save_preserves_the_existing_newline_in_native_mode(self, tmp_path, existing_newline: str):
         source = tmp_path / "module.py"
-        source.write_bytes(b"old\n")
+        source.write_bytes(f"old{existing_newline}".encode())
 
-        editor = self._editor(tmp_path, newline="\r\n")
+        editor = self._editor(tmp_path)
         with editor.edited_file_context("module.py") as edited:
             edited.set_contents("a\nb\n")
 
-        assert source.read_bytes() == b"a\r\nb\r\n"
+        assert source.read_bytes() == f"a{existing_newline}b{existing_newline}".encode()
+
+    @pytest.mark.parametrize(
+        ("line_ending", "expected_newline"),
+        [(LineEnding.LF, "\n"), (LineEnding.CRLF, "\r\n")],
+    )
+    def test_save_respects_the_configured_newline(self, tmp_path, line_ending: LineEnding, expected_newline: str):
+        source = tmp_path / "module.py"
+        original_newline = "\r\n" if line_ending is LineEnding.LF else "\n"
+        source.write_bytes(f"old{original_newline}".encode())
+
+        editor = self._editor(tmp_path, line_ending=line_ending)
+        with editor.edited_file_context("module.py") as edited:
+            edited.set_contents("a\nb\n")
+
+        assert source.read_bytes() == f"a{expected_newline}b{expected_newline}".encode()
 
     def test_save_respects_the_configured_encoding(self, tmp_path):
         source = tmp_path / "module.py"
         source.write_text("alt\n", encoding="latin-1")
 
-        # newline is pinned so this test is about the encoding alone: LineEnding.NATIVE yields
-        # newline=None, under which Python translates "\n" to os.linesep on write
-        editor = self._editor(tmp_path, encoding="latin-1", newline="\n")
+        # newline is pinned so this test is about the encoding alone
+        editor = self._editor(tmp_path, encoding="latin-1", line_ending=LineEnding.LF)
         with editor.edited_file_context("module.py") as edited:
             edited.set_contents("café\n")
 
