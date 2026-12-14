@@ -130,7 +130,7 @@ Some languages require additional installations or setup steps, as noted.
 * **Markdown**  
   (must explicitly enable language `markdown`, primarily useful for documentation-heavy projects)
 * **MATLAB**  
-  (requires Node.js and a licensed local MATLAB installation, R2021b or later; Serena automatically downloads version 1.3.9 of the VS Code MATLAB extension, which bundles the language server)
+  (requires Node.js, a licensed local MATLAB installation R2021b or later, and `ls_specific_settings.matlab.server_script` pointing to a built maintained MATLAB Language Server implementing `experimental.matlabAnalysisProtocol` v1; Serena does not auto-download stock VS Code extensions)
 * **mSL** (mIRC Scripting Language)  
   (auto-installed; no external dependencies required — uses a custom pygls-based LSP server shipped with Serena;
   supports document symbols, workspace symbols, references, and go-to-definition for aliases, events, menus, dialogs, and CTCP handlers in `.mrc` files)

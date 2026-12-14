@@ -375,7 +375,7 @@ markers = [
   "cpp: language server running for C/C++",
   "slow: tests that require additional Expert instances and have long startup times (~60-90s each)",
   "toml: language server running for TOML",
-  "matlab: language server running for MATLAB (requires MATLAB R2021b+)",
+  "matlab: language server running for MATLAB (requires MATLAB R2021b+ and SERENA_TEST_MATLAB_SERVER_SCRIPT)",
   "systemverilog: language server running for SystemVerilog (uses verible-verilog-ls)",
   "hlsl: language server running for HLSL shaders (uses shader-language-server)",
   "lean4: language server running for Lean 4",

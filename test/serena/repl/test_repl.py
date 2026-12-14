@@ -207,6 +207,8 @@ class TestReplExecution:
         first = repl.execute('s.info("LspReferenceCollection")', session)
         assert "type LspReferenceCollection" in first
         assert "type ReferenceInLanguageServerSymbol" in first and "type LanguageServerSymbol" in first
+        assert "type ReferencingLanguageServerSymbolsResult" in first
+        assert "type UnresolvedReferenceCandidate" in first
 
         # a contained type documented earlier in the session is only pointed to; an explicit request yields it again
         second = repl.execute('s.info("LspSymbolCollection")', session)
@@ -387,6 +389,10 @@ class TestFacade:
         assert info.corresponding_tool is FindSymbolTool
         assert info.get_corresponding_tool_name() == "find_symbol"
         assert "get_diagnostics_for_symbol" in lsp_facade.enabled_method_names
+        assert "find_field_path_usages" in lsp_facade.enabled_method_names
+        assert "find_outgoing_calls" in lsp_facade.enabled_method_names
+        assert "get_struct_shape" in lsp_facade.enabled_method_names
+        assert lsp_facade.get_method("get_struct_shape").info.get_corresponding_tool_name() == "get_struct_shape"
 
     def test_method_info_mirrors_decorator(self) -> None:
         facade = Facade.from_api(self.DummyApi(MagicMock()), ApiScope(), stats=ReplFacadeMethodUsageStats())

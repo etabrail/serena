@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import shutil
 import threading
 import uuid
@@ -122,6 +123,7 @@ class UnresolvedReferenceCandidate:
     range: ls_types.Range
     expression: str
     reason: str
+    relative_path: str | None = None
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -325,6 +327,102 @@ class FieldPathUsagesResult:
             producers=FieldPathCategoryResult(status="unsupported", reasons=[reason], items=[]),
             readers=FieldPathCategoryResult(status="unsupported", reasons=[reason], items=[]),
             existence_checks=FieldPathCategoryResult(status="unsupported", reasons=[reason], items=[]),
+            failed_files=list(failed_files or ()),
+            skipped_files=list(skipped_files or ()),
+            dropped_locations=list(dropped_locations or ()),
+        )
+
+
+StructFieldPresence = Literal["always", "conditional", "never"]
+StructFieldConsumption = Literal["required", "optional", "never"]
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class StructShapeSite:
+    """A representative producer, reader, or existence-check site on a struct field node."""
+
+    uri: str
+    relative_path: str | None
+    range: ls_types.Range
+    expression: str
+    enclosing_scope: str
+    syntax_kind: str
+    conditional: bool = False
+    via_helper: str | None = None
+
+
+@dataclasses.dataclass(kw_only=True)
+class StructShapeFieldNode:
+    """A single node in the unified produced/consumed nested struct field tree."""
+
+    name: str
+    path: str
+    produced: StructFieldPresence
+    consumed: StructFieldConsumption
+    has_existence_check: bool
+    status: FieldPathCompletenessStatus
+    truncated_by_depth: bool = False
+    producer_count: int = 0
+    reader_count: int = 0
+    existence_check_count: int = 0
+    producers: list[StructShapeSite] = dataclasses.field(default_factory=list)
+    readers: list[StructShapeSite] = dataclasses.field(default_factory=list)
+    existence_checks: list[StructShapeSite] = dataclasses.field(default_factory=list)
+    children: dict[str, "StructShapeFieldNode"] = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class StructShapeQueryInfo:
+    """Resolved query metadata for a cross-file struct shape request."""
+
+    uri: str
+    relative_path: str | None
+    range: ls_types.Range
+    root_variable: str
+    prefix_path: list[str]
+    canonical_prefix: str
+    enclosing_scope: str
+    origins: list[str] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass(kw_only=True)
+class StructShapeResult:
+    """Cross-file unified produced & consumed struct contract tree with tri-state completeness."""
+
+    status: FieldPathCompletenessStatus = "unsupported"
+    reason: str | None = None
+    workspace_scope: str = "closed_world_indexed_workspace"
+    query: StructShapeQueryInfo | None = None
+    produced_status: FieldPathCompletenessStatus = "unsupported"
+    consumed_status: FieldPathCompletenessStatus = "unsupported"
+    max_depth: int = 4
+    truncated_by_depth: bool = False
+    field_count: int = 0
+    fields: dict[str, StructShapeFieldNode] = dataclasses.field(default_factory=dict)
+    unresolved_candidates: list[FieldPathUnresolvedCandidate] = dataclasses.field(default_factory=list)
+    failed_files: list[str] = dataclasses.field(default_factory=list)
+    skipped_files: list[str] = dataclasses.field(default_factory=list)
+    dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
+
+    @classmethod
+    def unsupported(
+        cls,
+        reason: str,
+        *,
+        max_depth: int = 4,
+        failed_files: list[str] | None = None,
+        skipped_files: list[str] | None = None,
+        dropped_locations: list[DroppedReferenceLocation] | None = None,
+    ) -> "StructShapeResult":
+        return cls(
+            status="unsupported",
+            reason=reason,
+            produced_status="unsupported",
+            consumed_status="unsupported",
+            max_depth=max_depth,
+            truncated_by_depth=False,
+            field_count=0,
+            fields={},
             failed_files=list(failed_files or ()),
             skipped_files=list(skipped_files or ()),
             dropped_locations=list(dropped_locations or ()),
@@ -2855,6 +2953,402 @@ class SolidLanguageServer(ABC):
                 unique_files,
             )
 
+    _REASON_FILE_URI_RE = re.compile(r"file://[^\s\"'<>()\[\]{}]+", re.IGNORECASE)
+    _REASON_OPAQUE_FILE_URI_RE = re.compile(r"\bfile:(?!//)[^\s\"'<>()\[\]{}]+", re.IGNORECASE)
+    _REASON_QUOTED_ABS_PATH_RE = re.compile(r"""(["'])((?:[A-Za-z]:[\\/]|\\\\|/(?=[^/\s"']+/)[^"']+)[^"']*)\1""")
+
+    @classmethod
+    def _is_path_within_folder(cls, abs_path: str, folder_abs: str) -> bool:
+        try:
+            norm_path = os.path.normcase(os.path.normpath(abs_path.replace("\\", os.sep).replace("/", os.sep)))
+            norm_folder = os.path.normcase(os.path.normpath(folder_abs.replace("\\", os.sep).replace("/", os.sep)))
+            return os.path.commonpath([norm_path, norm_folder]) == norm_folder
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _extract_unc_authority(path: str) -> str | None:
+        norm = path.replace("/", "\\")
+        if norm.lower().startswith("\\\\?\\unc\\"):
+            rest = norm[8:]
+            parts = rest.split("\\", 1)
+            return parts[0].lower() if parts and parts[0] else None
+        if norm.startswith("\\\\") and not norm.startswith("\\\\?\\"):
+            parts = norm.lstrip("\\").split("\\", 1)
+            return parts[0].lower() if parts and parts[0] else None
+        return None
+
+    def _is_symlink_or_junction(self, path: str | Path) -> bool:
+        """Hookable symlink/junction check so language-server subclasses can share containment logic."""
+        return is_symlink_or_junction(path)
+
+    def _has_symlink_or_junction_below_root(self, root_abs: str, target_abs: str) -> bool:
+        """Checks whether any path segment strictly below ``root_abs`` up to ``target_abs`` is a symlink or junction."""
+        try:
+            rel = os.path.relpath(target_abs, root_abs)
+        except ValueError:
+            return True
+        if rel.startswith(".."):
+            return True
+        if rel == ".":
+            return False
+        cur = root_abs
+        for part in Path(rel).parts:
+            if part in ("", "."):
+                continue
+            cur = os.path.join(cur, part)
+            if self._is_symlink_or_junction(cur):
+                return True
+        return False
+
+    def _get_configured_workspace_folders(self) -> list[str]:
+        folders = list(getattr(self, "_abs_workspace_folders_all", None) or [self.repository_root_path])
+        if self.repository_root_path and self.repository_root_path not in folders:
+            folders.insert(0, self.repository_root_path)
+        return folders
+
+    def _get_configured_unc_authorities(self) -> set[str]:
+        authorities: set[str] = set()
+        for folder in self._get_configured_workspace_folders():
+            if authority := self._extract_unc_authority(folder):
+                authorities.add(authority)
+        return authorities
+
+    def _match_workspace_folder(self, abs_path: str) -> tuple[str | None, str]:
+        """
+        Match ``abs_path`` against configured workspace folders, accounting for Windows 8.3 short paths
+        or OS-level symlinked root ancestors (e.g., ``/var`` vs ``/private/var``) without resolving symlinks
+        below the matched workspace root.
+        """
+        folders = self._get_configured_workspace_folders()
+        norm_abs = os.path.normpath(abs_path)
+        for folder in folders:
+            if self._is_path_within_folder(norm_abs, folder):
+                return folder, norm_abs
+
+        abs_parts = Path(norm_abs).parts
+        for folder in folders:
+            try:
+                resolved_folder = str(Path(folder).resolve())
+            except OSError:
+                continue
+            if self._is_path_within_folder(norm_abs, resolved_folder):
+                return resolved_folder, norm_abs
+            folder_parts = Path(os.path.normpath(folder)).parts
+            resolved_parts = Path(resolved_folder).parts
+            for ref_parts in (folder_parts, resolved_parts):
+                if len(abs_parts) >= len(ref_parts):
+                    candidate_prefix = str(Path(*abs_parts[: len(ref_parts)]))
+                    try:
+                        resolved_prefix = str(Path(candidate_prefix).resolve())
+                    except OSError:
+                        continue
+                    if os.path.normcase(os.path.normpath(resolved_prefix)) == os.path.normcase(os.path.normpath(resolved_folder)):
+                        tail = abs_parts[len(ref_parts) :]
+                        rebased = os.path.join(resolved_folder, *tail) if tail else resolved_folder
+                        return resolved_folder, os.path.normpath(rebased)
+        return None, norm_abs
+
+    def _is_ignored_in_workspace_folder(self, abs_path: str, matched_folder: str) -> bool:
+        try:
+            ws_rel_path = os.path.relpath(abs_path, matched_folder)
+        except ValueError:
+            return True
+        if ws_rel_path == ".":
+            return False
+        is_same_as_repo_root = os.path.normcase(os.path.normpath(matched_folder)) == os.path.normcase(
+            os.path.normpath(self.repository_root_path)
+        )
+        if not is_same_as_repo_root:
+            if "is_ignored_path" not in self.__dict__ and type(self).is_ignored_path is SolidLanguageServer.is_ignored_path:
+                return self.is_ignored_path(ws_rel_path, root_path=matched_folder)
+            if "is_ignored_path" in self.__dict__:
+                return bool(self.is_ignored_path(ws_rel_path))
+            return SolidLanguageServer.is_ignored_path(self, ws_rel_path, root_path=matched_folder) or self.is_ignored_path(ws_rel_path)
+        return bool(self.is_ignored_path(ws_rel_path))
+
+    def _normalize_workspace_abs_path(
+        self,
+        abs_path: str,
+        *,
+        require_exists: bool,
+        skip_ignored: bool = True,
+    ) -> tuple[str | None, str | None, DroppedLocationReason | None]:
+        """
+        Validate an absolute filesystem path against configured workspace folders, project trust
+        (untrusted symlink/junction containment before existence/ignore probes), optional existence,
+        and root-relative ignore rules.
+        """
+        unc_authority = self._extract_unc_authority(abs_path)
+        if unc_authority is not None and unc_authority not in self._get_configured_unc_authorities():
+            return None, None, "outside_repository"
+
+        matched_folder, matched_abs = self._match_workspace_folder(abs_path)
+        if matched_folder is None:
+            return None, None, "outside_repository"
+
+        config = getattr(self, "config", None)
+        is_trusted = bool(getattr(config, "is_project_trusted", False)) if config is not None else False
+        if not is_trusted:
+            if self._has_symlink_or_junction_below_root(matched_folder, matched_abs):
+                return None, None, "outside_repository"
+            try:
+                resolved_abs = str(Path(matched_abs).resolve())
+                resolved_folder = str(Path(matched_folder).resolve())
+                if not self._is_path_within_folder(resolved_abs, resolved_folder):
+                    return None, None, "outside_repository"
+            except OSError:
+                return None, None, "outside_repository"
+        else:
+            # Even in trusted projects, enforce workspace containment on the resolved target
+            try:
+                resolved_abs = str(Path(matched_abs).resolve())
+            except OSError:
+                return None, None, "nonexistent_path" if require_exists else "outside_repository"
+            folders = self._get_configured_workspace_folders()
+            in_any_workspace = False
+            for folder in folders:
+                try:
+                    resolved_ws = str(Path(folder).resolve())
+                except OSError:
+                    continue
+                if self._is_path_within_folder(resolved_abs, resolved_ws):
+                    in_any_workspace = True
+                    break
+            if not in_any_workspace:
+                return None, None, "outside_repository"
+
+        if require_exists and not os.path.exists(matched_abs):
+            return None, None, "nonexistent_path"
+
+        if skip_ignored and self._is_ignored_in_workspace_folder(matched_abs, matched_folder):
+            return None, None, "ignored_path"
+
+        rel_path = PathUtils.get_relative_path(matched_abs, self.repository_root_path)
+        if rel_path is None:
+            try:
+                rel_path = str(Path(matched_abs).resolve())
+            except OSError:
+                rel_path = matched_abs
+        return matched_abs, rel_path, None
+
+    def _normalize_workspace_file_uri(
+        self,
+        raw_uri: str,
+        *,
+        require_exists: bool,
+        skip_ignored: bool = True,
+    ) -> tuple[str | None, str | None, DroppedLocationReason | None]:
+        """
+        Validate and normalize a ``file://`` URI against configured workspace folders, project trust,
+        optional existence, and ignore rules without probing non-local SMB/UNC hosts.
+        """
+        if not isinstance(raw_uri, str) or not raw_uri.lower().startswith("file://"):
+            return None, None, "invalid_item"
+
+        parsed = urlparse(raw_uri)
+        if parsed.scheme.lower() != "file":
+            return None, None, "invalid_item"
+
+        netloc = parsed.netloc
+        if netloc and netloc.lower() != "localhost" and netloc.lower() not in self._get_configured_unc_authorities():
+            return None, None, "outside_repository"
+
+        try:
+            abs_path = PathUtils.uri_to_path(raw_uri)
+        except (ValueError, OSError):
+            return None, None, "invalid_item"
+
+        if not abs_path:
+            return None, None, "invalid_item"
+
+        return self._normalize_workspace_abs_path(
+            abs_path,
+            require_exists=require_exists,
+            skip_ignored=skip_ignored,
+        )
+
+    def _normalize_diagnostic_file_entry(self, entry: str) -> tuple[str | None, DroppedLocationReason | None]:
+        """
+        Idempotently normalize a ``failed_files`` / ``skipped_files`` entry (either a ``file://`` URI
+        or an already-normalized workspace-relative / cross-drive workspace path).
+        """
+        if not isinstance(entry, str) or not entry:
+            return None, "invalid_item"
+        lowered = entry.lower()
+        if lowered.startswith("file://"):
+            _abs, rel_path, drop_reason = self._normalize_workspace_file_uri(entry, require_exists=False)
+            return rel_path, drop_reason
+        if lowered.startswith("file:"):
+            return None, "invalid_item"
+        parsed = urlparse(entry)
+        # Reject non-file URI schemes (len > 1 avoids misclassifying Windows drive letters like "C:\...")
+        if parsed.scheme and len(parsed.scheme) > 1:
+            return None, "invalid_item"
+
+        if os.path.isabs(entry) or self._extract_unc_authority(entry) is not None:
+            abs_candidate = entry
+        else:
+            abs_candidate = os.path.normpath(os.path.join(self.repository_root_path, entry))
+        _abs, rel_path, drop_reason = self._normalize_workspace_abs_path(abs_candidate, require_exists=False)
+        return rel_path, drop_reason
+
+    def _sanitize_reference_reason_text(self, text: str) -> str:
+        """
+        Rewrite allowed in-workspace ``file://`` URIs and quoted absolute paths embedded inside
+        reference reasons to repository-relative paths, and redact disallowed paths/URIs.
+        """
+        if not text:
+            return text
+
+        def _replace_file_uri(match: re.Match[str]) -> str:
+            raw = match.group(0)
+            trimmed = raw.rstrip(".,;:")
+            suffix = raw[len(trimmed) :]
+            _abs, rel_path, drop_reason = self._normalize_workspace_file_uri(trimmed, require_exists=False)
+            replacement = rel_path if drop_reason is None and rel_path is not None else "<redacted_path>"
+            return f"{replacement}{suffix}"
+
+        def _replace_opaque_file_uri(match: re.Match[str]) -> str:
+            raw = match.group(0)
+            trimmed = raw.rstrip(".,;:")
+            suffix = raw[len(trimmed) :]
+            return f"<redacted_path>{suffix}"
+
+        def _replace_quoted_abs_path(match: re.Match[str]) -> str:
+            quote = match.group(1)
+            raw_path = match.group(2)
+            _abs, rel_path, drop_reason = self._normalize_workspace_abs_path(raw_path, require_exists=False)
+            replacement = rel_path if drop_reason is None and rel_path is not None else "<redacted_path>"
+            return f"{quote}{replacement}{quote}"
+
+        sanitized = self._REASON_FILE_URI_RE.sub(_replace_file_uri, text)
+        sanitized = self._REASON_OPAQUE_FILE_URI_RE.sub(_replace_opaque_file_uri, sanitized)
+        sanitized = self._REASON_QUOTED_ABS_PATH_RE.sub(_replace_quoted_abs_path, sanitized)
+        return sanitized
+
+    @staticmethod
+    def _reconstruct_partial_reference_reason(
+        *,
+        retained_candidates: Sequence[UnresolvedReferenceCandidate],
+        retained_failed_files: Sequence[str],
+        retained_skipped_files: Sequence[str],
+        dropped_locations: Sequence[DroppedReferenceLocation],
+    ) -> str:
+        """Build a clean, non-disclosing summary reason from retained metadata and drop counts."""
+        counts_by_reason: dict[str, int] = defaultdict(int)
+        for dropped in dropped_locations:
+            counts_by_reason[dropped.reason] += 1
+        breakdown = ", ".join(f"{drop_reason}={count}" for drop_reason, count in sorted(counts_by_reason.items()))
+        parts: list[str] = []
+        if dropped_locations:
+            parts.append(f"Dropped {len(dropped_locations)} reference location(s) during SolidLSP normalization ({breakdown}).")
+        if retained_failed_files:
+            parts.append(f"{len(retained_failed_files)} file(s) failed to index.")
+        if retained_skipped_files:
+            parts.append(f"{len(retained_skipped_files)} file(s) skipped due to size limits.")
+        if retained_candidates:
+            parts.append(f"{len(retained_candidates)} candidate reference(s) unresolved or ambiguous.")
+        return " ".join(parts) if parts else "Reference search is partial."
+
+    def _normalize_reference_locations_result_metadata(
+        self,
+        ref_result: ReferenceLocationsResult,
+    ) -> ReferenceLocationsResult:
+        """
+        Central, idempotent containment and reason sanitization for ``unresolved_candidates``,
+        ``failed_files``, and ``skipped_files`` across all language servers.
+        """
+        if not ref_result.unresolved_candidates and not ref_result.failed_files and not ref_result.skipped_files:
+            if ref_result.reason:
+                sanitized_reason = self._sanitize_reference_reason_text(ref_result.reason)
+                if sanitized_reason != ref_result.reason:
+                    return dataclasses.replace(ref_result, reason=sanitized_reason)
+            return ref_result
+
+        new_drops: list[DroppedReferenceLocation] = []
+        retained_candidates: list[UnresolvedReferenceCandidate] = []
+        for cand in ref_result.unresolved_candidates:
+            if cand.relative_path is not None:
+                rel_path, drop_reason = self._normalize_diagnostic_file_entry(cand.relative_path)
+                if drop_reason is None and rel_path is not None:
+                    # Also enforce existence when verifying already-relativized candidates
+                    abs_check = rel_path if os.path.isabs(rel_path) else os.path.normpath(os.path.join(self.repository_root_path, rel_path))
+                    _abs, rel_path, drop_reason = self._normalize_workspace_abs_path(abs_check, require_exists=True)
+            else:
+                _abs, rel_path, drop_reason = self._normalize_workspace_file_uri(cand.uri, require_exists=True)
+            if drop_reason is not None or rel_path is None:
+                new_drops.append(DroppedReferenceLocation(uri="", reason=drop_reason or "invalid_item"))
+                continue
+            retained_candidates.append(
+                UnresolvedReferenceCandidate(
+                    uri=cand.uri,
+                    relative_path=rel_path,
+                    range=cand.range,
+                    expression=cand.expression,
+                    reason=self._sanitize_reference_reason_text(cand.reason),
+                )
+            )
+
+        retained_failed: list[str] = []
+        seen_failed: set[str] = set()
+        for entry in ref_result.failed_files:
+            rel_path, drop_reason = self._normalize_diagnostic_file_entry(entry)
+            if drop_reason is not None or rel_path is None:
+                new_drops.append(DroppedReferenceLocation(uri="", reason=drop_reason or "invalid_item"))
+                continue
+            key = os.path.normcase(rel_path)
+            if key not in seen_failed:
+                seen_failed.add(key)
+                retained_failed.append(rel_path)
+
+        retained_skipped: list[str] = []
+        seen_skipped: set[str] = set()
+        for entry in ref_result.skipped_files:
+            rel_path, drop_reason = self._normalize_diagnostic_file_entry(entry)
+            if drop_reason is not None or rel_path is None:
+                new_drops.append(DroppedReferenceLocation(uri="", reason=drop_reason or "invalid_item"))
+                continue
+            key = os.path.normcase(rel_path)
+            if key not in seen_skipped:
+                seen_skipped.add(key)
+                retained_skipped.append(rel_path)
+
+        all_drops = [*ref_result.dropped_locations, *new_drops]
+        status = ref_result.status
+        if status == "complete" and (retained_candidates or retained_failed or retained_skipped or all_drops):
+            status = "partial"
+
+        if new_drops and status == "partial":
+            reason: str | None = self._reconstruct_partial_reference_reason(
+                retained_candidates=retained_candidates,
+                retained_failed_files=retained_failed,
+                retained_skipped_files=retained_skipped,
+                dropped_locations=all_drops,
+            )
+        elif ref_result.reason is not None:
+            reason = self._sanitize_reference_reason_text(ref_result.reason)
+        elif status == "partial":
+            reason = self._reconstruct_partial_reference_reason(
+                retained_candidates=retained_candidates,
+                retained_failed_files=retained_failed,
+                retained_skipped_files=retained_skipped,
+                dropped_locations=all_drops,
+            )
+        else:
+            reason = None
+
+        return ReferenceLocationsResult(
+            locations=list(ref_result.locations),
+            status=status,
+            reason=reason,
+            failed_files=retained_failed,
+            skipped_files=retained_skipped,
+            unresolved_candidates=retained_candidates,
+            symbol_scope=ref_result.symbol_scope,
+            dropped_locations=all_drops,
+        )
+
     @staticmethod
     def _downgrade_for_dropped_locations(
         status: ReferenceCompletenessStatus,
@@ -3883,7 +4377,9 @@ class SolidLanguageServer(ABC):
             raise SolidLSPException("Language Server not started")
 
         # First, get all references and completeness metadata for the symbol
-        ref_result = self.request_references_with_status(relative_file_path, line, column)
+        ref_result = self._normalize_reference_locations_result_metadata(
+            self.request_references_with_status(relative_file_path, line, column)
+        )
         references = ref_result.locations
         if not references:
             return ReferencingSymbolsResult(
@@ -4463,6 +4959,27 @@ class SolidLanguageServer(ABC):
         per-category tri-state completeness. Unsupported by default unless overridden.
         """
         return FieldPathUsagesResult.unsupported(f"Struct field-path usage analysis is not supported by {type(self).__name__}.")
+
+    def supports_struct_shape_for_server(self) -> bool:
+        """Whether this language server supports cross-file struct shape discovery."""
+        return False
+
+    def get_unsupported_struct_shape_reason(self) -> str:
+        """Human-readable reason why struct shape discovery is unavailable on this server."""
+        return f"Struct shape discovery is not supported by {type(self).__name__}."
+
+    def request_struct_shape_with_status(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+        max_depth: int = 4,
+    ) -> StructShapeResult:
+        """
+        Requests the cross-file produced & consumed struct contract tree at the given position.
+        Unsupported by default unless overridden.
+        """
+        return StructShapeResult.unsupported(self.get_unsupported_struct_shape_reason(), max_depth=max_depth)
 
     def request_outgoing_calls_with_status(
         self,

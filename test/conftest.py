@@ -129,13 +129,27 @@ def _create_ls(
     )
     effective_solidlsp_dir = solidlsp_dir if solidlsp_dir is not None else SerenaPaths().serena_user_home_dir
     project_data_path = os.path.join(repo_path, SERENA_MANAGED_DIR_NAME)
+    effective_ls_specific_settings: dict[str | LanguageServerId, dict[str, Any]] = dict(ls_specific_settings or {})
+    if ls_id == LanguageServerId.MATLAB:
+        test_matlab_script = _get_test_matlab_server_script()
+        if test_matlab_script is not None:
+            if LanguageServerId.MATLAB in effective_ls_specific_settings:
+                matlab_cfg = dict(effective_ls_specific_settings[LanguageServerId.MATLAB])
+                matlab_cfg.setdefault("server_script", test_matlab_script)
+                effective_ls_specific_settings[LanguageServerId.MATLAB] = matlab_cfg
+            elif "matlab" in effective_ls_specific_settings:
+                matlab_cfg = dict(effective_ls_specific_settings["matlab"])
+                matlab_cfg.setdefault("server_script", test_matlab_script)
+                effective_ls_specific_settings["matlab"] = matlab_cfg
+            else:
+                effective_ls_specific_settings[LanguageServerId.MATLAB] = {"server_script": test_matlab_script}
     return SolidLanguageServer.create(
         config,
         repo_path,
         solidlsp_settings=SolidLSPSettings(
             solidlsp_dir=effective_solidlsp_dir,
             project_data_path=project_data_path,
-            ls_specific_settings=ls_specific_settings or {},
+            ls_specific_settings=effective_ls_specific_settings,
         ),
     )
 
@@ -384,8 +398,15 @@ def _is_perl_language_server_available() -> bool:
         return False
 
 
+def _get_test_matlab_server_script() -> str | None:
+    """Return the configured test-only MATLAB server script env var (or ``None`` if unset)."""
+    return os.environ.get("SERENA_TEST_MATLAB_SERVER_SCRIPT")
+
+
 def _is_matlab_available() -> bool:
-    """Whether a MATLAB installation can be located (env var or a known install path)."""
+    """Whether a MATLAB installation and test server script env var are configured."""
+    if _get_test_matlab_server_script() is None:
+        return False
     if os.environ.get("MATLAB_PATH") is not None:
         return True
     return any(

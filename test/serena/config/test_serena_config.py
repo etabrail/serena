@@ -322,6 +322,22 @@ def test_symbol_diagnostics_is_active_and_exposed_after_late_project_activation(
         agent.on_shutdown(timeout=5)
 
 
+def test_matlab_navigation_tools_active_and_exposed_after_late_project_activation():
+    config, name = _make_config_with_project("test_proj")
+    agent = SerenaAgent(project=None, serena_config=config)
+    try:
+        expected = {"find_field_path_usages", "find_outgoing_calls", "get_struct_shape"}
+        assert expected.issubset(set(agent.get_active_tool_names()))
+        assert expected.issubset({tool.get_name() for tool in agent.get_exposed_tool_instances()})
+
+        agent.activate_project_from_path_or_name(name)
+
+        assert expected.issubset(set(agent.get_active_tool_names()))
+        assert expected.issubset({tool.get_name() for tool in agent.get_exposed_tool_instances()})
+    finally:
+        agent.on_shutdown(timeout=5)
+
+
 class TestEffectiveLanguageBackend:
     """Tests for per-project language_backend override logic in SerenaAgent."""
 

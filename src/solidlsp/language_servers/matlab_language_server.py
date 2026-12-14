@@ -1,33 +1,19 @@
 """
-MATLAB language server integration using the official MathWorks MATLAB Language Server.
+MATLAB language server integration using the maintained MATLAB Language Server fork.
 
 Architecture:
-    This module uses the MathWorks MATLAB VS Code extension (mathworks.language-matlab)
-    which contains a Node.js-based language server. The extension is downloaded from the
-    VS Code Marketplace and extracted locally. The language server spawns a real MATLAB
-    process to provide code intelligence - it is NOT a standalone static analyzer.
+    This module launches a Node.js-based MATLAB Language Server configured via
+    ``ls_specific_settings.matlab.server_script`` and validates exact agreement on
+    ``experimental.matlabAnalysisProtocol`` v1 during LSP initialization. The server
+    spawns a local MATLAB session to perform semantic analysis, diagnostics, and
+    cross-file refactoring.
 
-    Flow: Serena -> Node.js LSP Server -> MATLAB Process -> Code Analysis
-
-Why MATLAB installation is required:
-    The language server launches an actual MATLAB session (via MatlabSession.js) to perform
-    code analysis, diagnostics, and other features. Without MATLAB, the LSP cannot function.
-    This is different from purely static analyzers that parse code without execution.
+    Flow: Serena -> Node.js Maintained LSP Server -> MATLAB Process -> Code Analysis
 
 Requirements:
-    - MATLAB R2021b or later must be installed and licensed
-    - Node.js must be installed (for running the language server)
-    - MATLAB path can be specified via MATLAB_PATH environment variable or auto-detected
-
-The MATLAB language server provides:
-    - Code diagnostics (publishDiagnostics)
-    - Code completions (completionProvider)
-    - Go to definition (definitionProvider)
-    - Find references (referencesProvider)
-    - Document symbols (documentSymbol)
-    - Document formatting (documentFormattingProvider)
-    - Function signature help (signatureHelpProvider)
-    - Symbol rename (renameProvider)
+    - MATLAB R2021b or later installed and licensed (``MATLAB_PATH`` or ``matlab_path``)
+    - Node.js installed on PATH
+    - ``ls_specific_settings.matlab.server_script`` pointing to the built maintained server entry script
 """
 # SPDX-License-Identifier: MIT
 
@@ -39,7 +25,8 @@ import platform
 import re
 import shutil
 import threading
-from typing import Any, cast
+from dataclasses import dataclass
+from typing import Any, ClassVar, cast
 
 from serena.util.file_system import is_symlink_or_junction
 from solidlsp import ls_types
@@ -74,6 +61,12 @@ from solidlsp.ls import (
     ReferenceSymbolScope,
     SafeDeletePlanResult,
     SolidLanguageServer,
+    StructFieldConsumption,
+    StructFieldPresence,
+    StructShapeFieldNode,
+    StructShapeQueryInfo,
+    StructShapeResult,
+    StructShapeSite,
     UnresolvedReferenceCandidate,
     UnresolvedSuperclassInfo,
     WorkspaceEditPlan,
@@ -83,7 +76,7 @@ from solidlsp.ls import (
 )
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.ls_utils import FileUtils, PathUtils, TextUtils
+from solidlsp.ls_utils import PathUtils, TextUtils
 from solidlsp.lsp_protocol_handler.lsp_constants import LSPConstants
 from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, LSPErrorCodes, SymbolInformation
 from solidlsp.lsp_protocol_handler.server import LSPError
@@ -94,49 +87,129 @@ log = logging.getLogger(__name__)
 # Environment variable for MATLAB installation path
 MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
 
-MATLAB_EXTENSION_ALLOWED_HOSTS = ("marketplace.visualstudio.com",)
-
-# Version pinning convention (see eclipse_jdtls.py for the full spec):
-#   INITIAL_* — frozen forever; legacy unversioned install dir is reserved for it.
-#   DEFAULT_* — bumped on upgrades; goes into a versioned subdir.
-INITIAL_MATLAB_EXTENSION_VERSION = "1.3.9"
-INITIAL_MATLAB_EXTENSION_SHA256 = "1da3add2c3a593fa0ebcdf1d15231faee8014de10f549c36915ab9d4f18390f2"
-DEFAULT_MATLAB_EXTENSION_VERSION = "1.3.9"
-DEFAULT_MATLAB_EXTENSION_SHA256 = "1da3add2c3a593fa0ebcdf1d15231faee8014de10f549c36915ab9d4f18390f2"
-
-
-def _matlab_extension_sha(version: str) -> str | None:
-    if version == INITIAL_MATLAB_EXTENSION_VERSION:
-        return INITIAL_MATLAB_EXTENSION_SHA256
-    if version == DEFAULT_MATLAB_EXTENSION_VERSION:
-        return DEFAULT_MATLAB_EXTENSION_SHA256
-    return None
-
-
-def _matlab_extension_dirname(version: str) -> str:
-    # legacy unversioned dir reserved for INITIAL; every other version goes into a versioned subdir
-    return "matlab-extension" if version == INITIAL_MATLAB_EXTENSION_VERSION else f"matlab-extension-{version}"
-
 
 class MatlabLanguageServer(SolidLanguageServer):
     """
-    Provides MATLAB specific instantiation of the LanguageServer class using the official
-    MathWorks MATLAB Language Server.
+    MATLAB-specific instantiation of :class:`SolidLanguageServer` targeting the maintained
+    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v1).
 
-    The MATLAB language server requires:
+    Requirements:
         - MATLAB R2021b or later installed on the system
-        - Node.js for running the language server
+        - Node.js installed on PATH
+        - ``ls_specific_settings["matlab"]["server_script"]`` configured to the built server entry script
 
-    The language server is automatically downloaded from the VS Code marketplace
-    (MathWorks.language-matlab extension) and extracted.
-
-    You can pass the following entries in ls_specific_settings["matlab"]:
-        - matlab_path: Path to MATLAB installation (overrides MATLAB_PATH env var)
-        - matlab_extension_version: Override the pinned MathWorks VS Code extension
-          version downloaded by Serena (default: the bundled Serena version)
-        - index_workspace: Enable/disable MATLAB workspace indexing on servers that
-          advertise experimental.matlabCrossFileReferences v1 (default: True)
+    Supported entries in ``ls_specific_settings["matlab"]``:
+        - ``server_script`` (required): Absolute path to the maintained MATLAB Language Server script
+          (e.g. ``/path/to/MATLAB-language-server/out/index.js``; leading ``~`` is expanded).
+        - ``matlab_path`` (optional): Path to MATLAB installation directory (overrides ``MATLAB_PATH``
+          and auto-detection; leading ``~`` is expanded).
+        - ``index_workspace`` (optional, default ``True``): Boolean controlling MATLAB workspace
+          indexing for cross-file analysis and mutation operations.
     """
+
+    @dataclass(frozen=True)
+    class _MatlabAnalysisProtocolSession:
+        """Validated maintained MATLAB analysis protocol session."""
+
+        PROTOCOL_KEY: ClassVar[str] = "matlabAnalysisProtocol"
+        PROTOCOL_VERSION: ClassVar[int] = 1
+
+        version: int
+        index_workspace: bool
+
+        @classmethod
+        def client_experimental_capabilities(cls) -> dict[str, dict[str, int]]:
+            return {cls.PROTOCOL_KEY: {"version": cls.PROTOCOL_VERSION}}
+
+        @classmethod
+        def from_initialize_response(
+            cls,
+            init_response: object,
+            *,
+            index_workspace: bool,
+        ) -> "MatlabLanguageServer._MatlabAnalysisProtocolSession":
+            # validate local session flag
+            if type(index_workspace) is not bool:
+                raise ValueError(f"ls_specific_settings.matlab.index_workspace must be a boolean; got {index_workspace!r}")
+
+            # validate top-level LSP initialize result shape
+            if not isinstance(init_response, dict):
+                raise SolidLSPException(f"Invalid MATLAB initialize response: expected object, got {type(init_response).__name__}.")
+            init_dict = cast(dict[str, Any], init_response)
+            raw_capabilities = init_dict.get("capabilities")
+            if not isinstance(raw_capabilities, dict):
+                raise SolidLSPException("Invalid MATLAB initialize response: missing 'capabilities' object.")
+            capabilities = cast(dict[str, Any], raw_capabilities)
+
+            # validate textDocumentSync (numeric Full/Incremental or TextDocumentSyncOptions object)
+            sync = capabilities.get("textDocumentSync")
+            sync_dict = cast(dict[str, Any], sync) if isinstance(sync, dict) else None
+            valid_sync = (type(sync) is int and sync in (1, 2)) or (
+                sync_dict is not None
+                and type(sync_dict.get("change")) is int
+                and sync_dict["change"] in (1, 2)
+                and sync_dict.get("openClose") is not False
+            )
+            if not valid_sync:
+                raise SolidLSPException(f"MATLAB language server does not advertise valid Full or Incremental textDocumentSync: {sync!r}.")
+
+            # validate exact experimental.matlabAnalysisProtocol v1 agreement
+            raw_experimental = capabilities.get("experimental")
+            if not isinstance(raw_experimental, dict) or cls.PROTOCOL_KEY not in raw_experimental:
+                raise SolidLSPException(
+                    f"Connected MATLAB language server does not support required experimental.{cls.PROTOCOL_KEY} "
+                    f"v{cls.PROTOCOL_VERSION}. Point ls_specific_settings.matlab.server_script to a built maintained server."
+                )
+            experimental = cast(dict[str, Any], raw_experimental)
+            raw_protocol_cap = experimental[cls.PROTOCOL_KEY]
+            if not isinstance(raw_protocol_cap, dict) or set(raw_protocol_cap.keys()) != {"version"}:
+                raise SolidLSPException(
+                    f"Connected MATLAB language server returned malformed experimental.{cls.PROTOCOL_KEY}: {raw_protocol_cap!r}; "
+                    f"expected {{'version': {cls.PROTOCOL_VERSION}}}."
+                )
+            protocol_cap = cast(dict[str, Any], raw_protocol_cap)
+            version = protocol_cap.get("version")
+            if type(version) is not int or version != cls.PROTOCOL_VERSION:
+                raise SolidLSPException(
+                    f"Connected MATLAB language server returned unsupported experimental.{cls.PROTOCOL_KEY} "
+                    f"version {version!r}; expected exact version {cls.PROTOCOL_VERSION}."
+                )
+
+            # validate required standard LSP capabilities of the maintained contract
+            if not isinstance(capabilities.get("diagnosticProvider"), dict):
+                raise SolidLSPException(
+                    f"Connected MATLAB language server accepted experimental.{cls.PROTOCOL_KEY} v{cls.PROTOCOL_VERSION} "
+                    "but did not advertise diagnosticProvider options."
+                )
+            hover_cap = capabilities.get("hoverProvider")
+            if hover_cap is not True and not isinstance(hover_cap, dict):
+                raise SolidLSPException(
+                    f"Connected MATLAB language server accepted experimental.{cls.PROTOCOL_KEY} v{cls.PROTOCOL_VERSION} "
+                    "but did not advertise hoverProvider."
+                )
+            doc_sym_cap = capabilities.get("documentSymbolProvider")
+            if doc_sym_cap is not True and not isinstance(doc_sym_cap, dict):
+                raise SolidLSPException(
+                    f"Connected MATLAB language server accepted experimental.{cls.PROTOCOL_KEY} v{cls.PROTOCOL_VERSION} "
+                    "but did not advertise documentSymbolProvider."
+                )
+
+            return cls(version=cls.PROTOCOL_VERSION, index_workspace=index_workspace)
+
+    @staticmethod
+    def _parse_index_workspace_setting(custom_settings: SolidLSPSettings.CustomLSSettings | None) -> bool:
+        """Validate and return ``index_workspace`` from MATLAB custom settings (default ``True``)."""
+        if custom_settings is None:
+            return True
+        raw_settings = custom_settings.settings
+        if not isinstance(raw_settings, dict):
+            raise ValueError(f"ls_specific_settings.matlab must be a mapping; got {type(raw_settings).__name__}.")
+        if "index_workspace" not in raw_settings:
+            return True
+        val = custom_settings.get("index_workspace")
+        if type(val) is not bool:
+            raise ValueError(f"ls_specific_settings.matlab.index_workspace must be a boolean; got {val!r}.")
+        return val
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
@@ -149,8 +222,6 @@ class MatlabLanguageServer(SolidLanguageServer):
             None,
             "matlab",
             solidlsp_settings,
-            # Bumped to 3 in Wave 8a so existing raw (2, 3) and high-level (6, (2, 3)) caches invalidate
-            # and purge synthetic classdef methods/properties/enumeration block pseudo-symbols.
             cache_version_raw_document_symbols=3,
         )
 
@@ -158,152 +229,75 @@ class MatlabLanguageServer(SolidLanguageServer):
         self._matlab_path = self._dependency_provider.get_matlab_path()
 
         self.server_ready = threading.Event()
-        self.initialize_searcher_command_available = threading.Event()
-        self._server_supports_pull_diagnostics = False
-        self._server_supports_cross_file_references = False
-        self._server_supports_implementations = False
-        self._server_supports_safe_delete = False
-        self._server_supports_cross_file_rename = False
-        self._server_supports_definition_status = False
-        self._server_supports_field_paths = False
-        self._server_supports_outgoing_calls = False
-        self._server_supports_workspace_symbols = False
-        self._static_hover_support = False
-        self._dynamic_hover_registration_ids: set[str] = set()
-        self._index_workspace_enabled = False
+        self._protocol_session: MatlabLanguageServer._MatlabAnalysisProtocolSession | None = None
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
 
     class DependencyProvider(LanguageServerDependencyProvider):
+        _ALLOWED_SETTINGS: ClassVar[frozenset[str]] = frozenset(
+            {"server_script", "matlab_path", "index_workspace", "initializationOptions"}
+        )
+        _OBSOLETE_SETTINGS: ClassVar[frozenset[str]] = frozenset({"matlab_extension_version"})
+
         def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str):
             super().__init__(custom_settings, ls_resources_dir)
             self._matlab_path: str | None = None
 
-        @classmethod
-        def _download_matlab_extension(cls, url: str, target_dir: str, expected_sha256: str | None) -> bool:
-            """
-            Download and extract the MATLAB extension from VS Code marketplace.
+        def _validate_and_resolve_server_script(self) -> str:
+            """Validate MATLAB settings and return the normalized absolute ``server_script`` path."""
+            raw_settings = self._custom_settings.settings
+            if not isinstance(raw_settings, dict):
+                raise ValueError(f"ls_specific_settings.matlab must be a mapping; got {type(raw_settings).__name__}.")
 
-            The VS Code marketplace packages extensions as .vsix files (which are ZIP archives).
-            This method downloads the VSIX file and extracts it to get the language server.
-            """
-            try:
-                log.info(f"Downloading MATLAB extension from {url}")
-                os.makedirs(target_dir, exist_ok=True)
-                FileUtils.download_and_extract_archive_verified(
-                    url,
-                    target_dir,
-                    "zip",
-                    expected_sha256=expected_sha256,
-                    allowed_hosts=MATLAB_EXTENSION_ALLOWED_HOSTS,
+            # reject obsolete settings before checking missing required settings
+            for obsolete_key in sorted(self._OBSOLETE_SETTINGS):
+                if obsolete_key in raw_settings:
+                    raise ValueError(
+                        f"Obsolete MATLAB setting '{obsolete_key}' is not supported. "
+                        "Configure 'ls_specific_settings.matlab.server_script' to the built maintained "
+                        "MATLAB Language Server entry script (e.g. out/index.js)."
+                    )
+
+            # reject unrecognized keys
+            unknown_keys = sorted(set(raw_settings.keys()) - self._ALLOWED_SETTINGS)
+            if unknown_keys:
+                raise ValueError(
+                    f"Unsupported MATLAB setting(s) in ls_specific_settings.matlab: {', '.join(unknown_keys)}. "
+                    "Supported settings: server_script, matlab_path, index_workspace."
                 )
-                log.info("MATLAB extension extracted successfully")
-                return True
 
-            except Exception as e:
-                log.error(f"Error downloading/extracting MATLAB extension: {e}")
-                return False
+            # validate optional settings eagerly
+            MatlabLanguageServer._parse_index_workspace_setting(self._custom_settings)
+            if "initializationOptions" in raw_settings and raw_settings["initializationOptions"] is not None:
+                if not isinstance(raw_settings["initializationOptions"], dict):
+                    raise ValueError(
+                        "ls_specific_settings.matlab.initializationOptions must be a mapping; "
+                        f"got {type(raw_settings['initializationOptions']).__name__}."
+                    )
+            if "matlab_path" in raw_settings and raw_settings["matlab_path"] is not None:
+                raw_matlab_path = raw_settings["matlab_path"]
+                if not isinstance(raw_matlab_path, str) or not raw_matlab_path.strip():
+                    raise ValueError(f"ls_specific_settings.matlab.matlab_path must be a non-empty string path; got {raw_matlab_path!r}.")
 
-        def _find_matlab_extension(self) -> str | None:
-            """
-            Find MATLAB extension in various locations.
-
-            Search order:
-            1. Environment variable (MATLAB_EXTENSION_PATH)
-            2. Default download location (~/.serena/ls_resources/matlab-extension)
-            3. VS Code installed extensions
-
-            Returns:
-                Path to MATLAB extension directory or None if not found
-
-            """
-            # Check environment variable
-            env_path = os.environ.get("MATLAB_EXTENSION_PATH")
-            if env_path and os.path.exists(env_path):
-                log.debug(f"Found MATLAB extension via MATLAB_EXTENSION_PATH: {env_path}")
-                return env_path
-            elif env_path:
-                log.warning(f"MATLAB_EXTENSION_PATH set but directory not found: {env_path}")
-
-            # Check the resolved-version download location (versioned for non-INITIAL, legacy "matlab-extension" for INITIAL)
-            matlab_extension_version = self._custom_settings.get("matlab_extension_version", DEFAULT_MATLAB_EXTENSION_VERSION)
-            default_path = os.path.join(self._ls_resources_dir, _matlab_extension_dirname(matlab_extension_version), "extension")
-            if os.path.exists(default_path):
-                log.debug(f"Found MATLAB extension in default location: {default_path}")
-                return default_path
-
-            # Search VS Code extensions, selecting the newest valid semantic version deterministically
-            vscode_extensions_dir = os.path.expanduser("~/.vscode/extensions")
-            if os.path.exists(vscode_extensions_dir):
-                newest_extension: tuple[tuple[int, ...], str] | None = None
-                for entry in os.listdir(vscode_extensions_dir):
-                    match = re.fullmatch(r"mathworks\.language-matlab-(\d+\.\d+\.\d+)", entry)
-                    if match is None:
-                        continue
-                    ext_path = os.path.join(vscode_extensions_dir, entry)
-                    if os.path.isdir(ext_path):
-                        version = tuple(int(part) for part in match.group(1).split("."))
-                        candidate = (version, ext_path)
-                        if newest_extension is None or candidate > newest_extension:
-                            newest_extension = candidate
-                if newest_extension is not None:
-                    _, ext_path = newest_extension
-                    log.debug(f"Found MATLAB extension in VS Code: {ext_path}")
-                    return ext_path
-
-            log.debug("MATLAB extension not found in any known location")
-            return None
-
-        def _download_and_install_matlab_extension(self) -> str | None:
-            """
-            Download and install MATLAB extension from VS Code marketplace.
-
-            Returns:
-                Path to installed extension or None if download failed
-
-            """
-            matlab_extension_version = self._custom_settings.get("matlab_extension_version", DEFAULT_MATLAB_EXTENSION_VERSION)
-            matlab_extension_dir = os.path.join(self._ls_resources_dir, _matlab_extension_dirname(matlab_extension_version))
-            matlab_extension_url = (
-                "https://marketplace.visualstudio.com/_apis/public/gallery/publishers/MathWorks/"
-                f"vsextensions/language-matlab/{matlab_extension_version}/vspackage"
-            )
-
-            log.info(f"Downloading MATLAB extension from: {matlab_extension_url}")
-
-            if self._download_matlab_extension(matlab_extension_url, matlab_extension_dir, _matlab_extension_sha(matlab_extension_version)):
-                extension_path = os.path.join(matlab_extension_dir, "extension")
-                if os.path.exists(extension_path):
-                    log.info("MATLAB extension downloaded and installed successfully")
-                    return extension_path
-                else:
-                    log.error(f"Download completed but extension not found at: {extension_path}")
-            else:
-                log.error("Failed to download MATLAB extension from marketplace")
-
-            return None
-
-        @classmethod
-        def _get_executable_path(cls, extension_path: str) -> str:
-            """
-            Get the path to the MATLAB language server executable based on platform.
-
-            The language server is a Node.js script located in the extension's server directory.
-            """
-            # The MATLAB extension bundles the language server in the 'server' directory
-            server_dir = os.path.join(extension_path, "server", "out")
-            main_script = os.path.join(server_dir, "index.js")
-
-            if os.path.exists(main_script):
-                return main_script
-
-            # Alternative location
-            alt_script = os.path.join(extension_path, "out", "index.js")
-            if os.path.exists(alt_script):
-                return alt_script
-
-            raise RuntimeError(f"MATLAB language server script not found in extension at {extension_path}")
+            # validate required server_script path
+            raw_script = self._custom_settings.get("server_script")
+            if not isinstance(raw_script, str) or not raw_script.strip():
+                raise ValueError(
+                    "MATLAB language server requires 'ls_specific_settings.matlab.server_script' to be set to the "
+                    "absolute path of the built maintained MATLAB Language Server entry script (e.g. out/index.js)."
+                )
+            expanded_script = os.path.expanduser(raw_script)
+            if not os.path.isabs(expanded_script):
+                raise ValueError(f"ls_specific_settings.matlab.server_script must be an absolute path; got relative path {raw_script!r}.")
+            normalized_script = os.path.normpath(expanded_script)
+            if not os.path.exists(normalized_script):
+                raise ValueError(f"Configured MATLAB language server script does not exist: {normalized_script}")
+            if not os.path.isfile(normalized_script):
+                raise ValueError(
+                    f"Configured MATLAB language server script must be a file (e.g. out/index.js), not a directory: {normalized_script}"
+                )
+            return normalized_script
 
         @staticmethod
         def _find_matlab_installation() -> str:
@@ -381,10 +375,13 @@ class MatlabLanguageServer(SolidLanguageServer):
             if self._matlab_path is not None:
                 return self._matlab_path
 
-            matlab_path = self._custom_settings.get("matlab_path")
-
-            if not matlab_path:
-                matlab_path = self._find_matlab_installation()  # Raises RuntimeError if not found
+            raw_matlab_path = self._custom_settings.get("matlab_path")
+            if raw_matlab_path is not None:
+                if not isinstance(raw_matlab_path, str) or not raw_matlab_path.strip():
+                    raise ValueError(f"ls_specific_settings.matlab.matlab_path must be a non-empty string path; got {raw_matlab_path!r}.")
+                matlab_path = os.path.normpath(os.path.expanduser(raw_matlab_path))
+            else:
+                matlab_path = self._find_matlab_installation()
 
             # Verify MATLAB path exists
             if not os.path.isdir(matlab_path):
@@ -396,35 +393,15 @@ class MatlabLanguageServer(SolidLanguageServer):
             return matlab_path
 
         def create_launch_command(self) -> list[str]:
-            # Verify node is installed
+            # validate server configuration before checking external runtime binaries
+            server_script = self._validate_and_resolve_server_script()
+
+            # verify node is installed
             node_path = shutil.which("node")
             if node_path is None:
                 raise RuntimeError("Node.js is not installed or isn't in PATH. Please install Node.js and try again.")
 
-            # Find existing extension or download if needed
-            extension_path = self._find_matlab_extension()
-            if extension_path is None:
-                log.info("MATLAB extension not found on disk, attempting to download...")
-                extension_path = self._download_and_install_matlab_extension()
-
-            if extension_path is None:
-                raise RuntimeError(
-                    "Failed to locate or download MATLAB Language Server. Please either:\n"
-                    "1. Set MATLAB_EXTENSION_PATH environment variable to the MATLAB extension directory\n"
-                    "2. Install the MATLAB extension in VS Code (MathWorks.language-matlab)\n"
-                    "3. Ensure internet connection for automatic download"
-                )
-
-            # Get the language server script path
-            server_script = self._get_executable_path(extension_path)
-
-            if not os.path.exists(server_script):
-                raise RuntimeError(f"MATLAB Language Server script not found at: {server_script}")
-
-            # Build the command to run the language server
-            # The MATLAB language server is run via Node.js with the --stdio flag
-            cmd = [node_path, server_script, "--stdio"]
-            return cmd
+            return [node_path, server_script, "--stdio"]
 
         def create_launch_command_env(self) -> dict[str, str]:
             return {
@@ -474,17 +451,13 @@ class MatlabLanguageServer(SolidLanguageServer):
                     "staleRequestSupport": {
                         "cancel": False,
                         "retryOnContentModified": [
-                            "textDocument/definition",
                             "matlab/definitionWithStatus",
-                            "textDocument/references",
                             "matlab/referencesWithStatus",
-                            "textDocument/implementation",
                             "matlab/implementationsWithStatus",
                             "matlab/fieldPathUsagesWithStatus",
-                            "workspace/symbol",
+                            "matlab/structShapeWithStatus",
+                            "matlab/outgoingCallsWithStatus",
                             "matlab/workspaceSymbolsWithStatus",
-                            "textDocument/prepareRename",
-                            "textDocument/rename",
                             "matlab/renameWithStatus",
                             "matlab/safeDelete",
                             "matlab/validatePlanFreshness",
@@ -492,152 +465,58 @@ class MatlabLanguageServer(SolidLanguageServer):
                         ],
                     },
                 },
+                "experimental": self._MatlabAnalysisProtocolSession.client_experimental_capabilities(),
             },
         }
         return initialize_params
 
-    def _supports_pull_diagnostics(self) -> bool:
-        """Use pull diagnostics when negotiated via the server's diagnosticProvider capability."""
-        return bool(getattr(self, "_server_supports_pull_diagnostics", False))
+    def _require_protocol_session(self) -> _MatlabAnalysisProtocolSession:
+        """Return the active validated protocol session or raise if the server is not ready."""
+        if not self.server_started:
+            raise SolidLSPException("Language Server not started")
+        session = getattr(self, "_protocol_session", None)
+        if session is None:
+            raise SolidLSPException("MATLAB analysis protocol session is not ready.")
+        return session
 
     def _is_pull_diagnostics_authoritative(self) -> bool:
-        """A negotiated pull diagnostics report from MATLAB LS is complete on its own."""
-        return self._supports_pull_diagnostics()
-
-    def _supports_cross_file_references(self) -> bool:
-        """Whether the connected MATLAB LS negotiated cross-file reference support v1."""
-        return bool(getattr(self, "_server_supports_cross_file_references", False))
-
-    def _supports_implementations(self) -> bool:
-        """Whether the connected MATLAB LS negotiated implementation support v1."""
-        return bool(getattr(self, "_server_supports_implementations", False))
+        """Pull diagnostics from the maintained MATLAB server are authoritative on their own."""
+        return True
 
     def strips_utf8_bom_in_document_positions(self) -> bool:
         """MATLAB LS strips leading UTF-8 BOMs when normalizing MATLAB source text."""
         return True
 
-    def _supports_safe_delete(self) -> bool:
-        """Whether the connected MATLAB LS negotiated safe-delete support v1."""
-        return bool(getattr(self, "_server_supports_safe_delete", False))
-
-    def _supports_cross_file_rename(self) -> bool:
-        """Whether the connected MATLAB LS negotiated cross-file rename support v1."""
-        return bool(getattr(self, "_server_supports_cross_file_rename", False))
-
-    def _supports_definition_status(self) -> bool:
-        """Whether the connected MATLAB LS negotiated semantic definition status support v1."""
-        return bool(getattr(self, "_server_supports_definition_status", False))
-
-    def _supports_field_paths(self) -> bool:
-        """Whether the connected MATLAB LS negotiated struct field-path analysis support v1."""
-        return bool(getattr(self, "_server_supports_field_paths", False))
-
-    def supports_field_path_usages_for_server(self) -> bool:
-        """Field-path usage lookup requires negotiated field-path support v1 and enabled workspace indexing."""
-        return self._supports_field_paths() and self._is_index_workspace_enabled()
-
-    def get_unsupported_field_paths_reason(self) -> str:
-        if not self._supports_field_paths():
-            return (
-                "Connected MATLAB language server does not advertise struct field-path support "
-                "(experimental.matlabFieldPaths v1 with supportsFieldPathStatus=true)."
-            )
-        if not self._is_index_workspace_enabled():
-            return "MATLAB workspace indexing (index_workspace) is disabled; find_field_path_usages is unavailable."
-        return "MATLAB struct field-path analysis is unavailable."
-
-    def _supports_outgoing_calls(self) -> bool:
-        """Whether the connected MATLAB LS negotiated depth-1 outgoing calls support v1."""
-        return bool(getattr(self, "_server_supports_outgoing_calls", False))
-
-    def supports_outgoing_calls_for_server(self) -> bool:
-        """Outgoing-calls analysis requires negotiated matlabCallHierarchy v1 (works with or without index_workspace)."""
-        return self._supports_outgoing_calls()
-
-    def get_unsupported_outgoing_calls_reason(self) -> str:
-        if not self._supports_outgoing_calls():
-            return (
-                "Connected MATLAB language server does not advertise outgoing-calls support "
-                "(experimental.matlabCallHierarchy v1 with supportsOutgoingCallsStatus=true)."
-            )
-        return "MATLAB outgoing-calls analysis is unavailable."
-
-    def _supports_workspace_symbols(self) -> bool:
-        """Whether the connected MATLAB LS negotiated workspaceSymbolProvider + matlabWorkspaceSymbols v1."""
-        return bool(getattr(self, "_server_supports_workspace_symbols", False))
-
-    def supports_workspace_symbols_narrowing(self) -> bool:
-        """Workspace-symbol narrowing requires negotiated matlabWorkspaceSymbols v1 and enabled workspace indexing."""
-        return self._supports_workspace_symbols() and self._is_index_workspace_enabled()
-
-    def get_unsupported_workspace_symbols_reason(self) -> str:
-        if not self._supports_workspace_symbols():
-            return (
-                "Connected MATLAB language server does not advertise workspace-symbol support "
-                "(workspaceSymbolProvider and experimental.matlabWorkspaceSymbols v1 with "
-                "supportsWorkspaceSymbolStatus=true)."
-            )
-        if not self._is_index_workspace_enabled():
-            return "MATLAB workspace indexing (index_workspace) is disabled; workspace-symbol narrowing is unavailable."
-        return "MATLAB workspace-symbol narrowing is unavailable."
-
-    def _supports_hover(self) -> bool:
-        """Whether the connected MATLAB LS negotiated hover support statically or dynamically."""
-        static_hover = bool(getattr(self, "_static_hover_support", False))
-        dynamic_ids = getattr(self, "_dynamic_hover_registration_ids", None)
-        return static_hover or bool(dynamic_ids)
-
-    def request_hover(
-        self, relative_file_path: str, line: int, column: int, file_buffer: LSPFileBuffer | None = None
-    ) -> ls_types.Hover | None:
-        if not self._supports_hover():
-            return None
-        return super().request_hover(relative_file_path, line, column, file_buffer=file_buffer)
-
-    def _supports_mutation_protocol(self) -> bool:
-        """Whether the connected MATLAB LS negotiated Wave 5/6 plan-freshness & mutation-barrier RPCs."""
-        return self._supports_safe_delete() or self._supports_cross_file_rename()
-
     def _is_index_workspace_enabled(self) -> bool:
-        """Whether workspace indexing is enabled on a server that supports cross-file analysis."""
-        return bool(getattr(self, "_index_workspace_enabled", False))
+        """Whether workspace indexing is enabled on the active MATLAB protocol session."""
+        session = getattr(self, "_protocol_session", None)
+        return session is not None and session.index_workspace
 
-    def get_unsupported_safe_delete_reason(self) -> str:
-        if not self._supports_safe_delete():
-            return (
-                "Connected MATLAB language server does not advertise safe-delete support "
-                "(experimental.matlabSafeDelete v1 with supportsDeletePlan, supportsFreshnessValidation, "
-                "and supportsMutationBarrier)."
-            )
-        if not self._is_index_workspace_enabled():
-            return "MATLAB workspace indexing (index_workspace) is disabled; safe_delete_symbol is unavailable."
-        return "MATLAB safe_delete_symbol is unavailable."
-
-    def get_unsupported_rename_reason(self) -> str:
-        if not self._supports_cross_file_rename():
-            return (
-                "Connected MATLAB language server does not advertise cross-file rename support "
-                "(renameProvider and experimental.matlabCrossFileRename v1 with "
-                "supportsFileAndClassFolderRename, supportsRenameStatus, "
-                "supportsFreshnessValidation, and supportsMutationBarrier)."
-            )
-        if not self._is_index_workspace_enabled():
-            return "MATLAB workspace indexing (index_workspace) is disabled; rename_symbol is unavailable."
-        return "MATLAB rename_symbol is unavailable."
+    @classmethod
+    def supports_implementation_request(cls) -> bool:
+        return True
 
     def supports_implementation_request_for_server(self) -> bool:
-        """Implementation lookup requires negotiated implementation support v1 and enabled workspace indexing."""
-        return self._supports_implementations() and self._is_index_workspace_enabled()
+        """Implementation lookup requires enabled workspace indexing on the active MATLAB session."""
+        return self._is_index_workspace_enabled()
 
     def get_unsupported_implementation_reason(self) -> str:
-        if not self._supports_implementations():
-            return (
-                "Connected MATLAB language server does not advertise implementation support "
-                "(implementationProvider and experimental.matlabImplementations v1 with supportsImplementationStatus=true)."
-            )
-        if not self._is_index_workspace_enabled():
-            return "MATLAB workspace indexing (index_workspace) is disabled; find_implementations is unavailable."
-        return super().get_unsupported_implementation_reason()
+        if getattr(self, "_protocol_session", None) is None:
+            return "MATLAB analysis protocol session is not ready."
+        return "MATLAB workspace indexing (index_workspace) is disabled; find_implementations is unavailable."
+
+    def supports_struct_shape_for_server(self) -> bool:
+        """Struct shape lookup requires enabled workspace indexing on the active MATLAB session."""
+        return self._is_index_workspace_enabled()
+
+    def get_unsupported_struct_shape_reason(self) -> str:
+        if getattr(self, "_protocol_session", None) is None:
+            return "MATLAB analysis protocol session is not ready."
+        return "MATLAB workspace indexing (index_workspace) is disabled; get_struct_shape is unavailable."
+
+    def supports_workspace_symbols_narrowing(self) -> bool:
+        """Workspace-symbol narrowing requires enabled workspace indexing on the active MATLAB session."""
+        return self._is_index_workspace_enabled()
 
     def _get_ordered_ignored_paths(self) -> list[str]:
         """Return ordered repository-root-relative ignore patterns for MLS workspace discovery."""
@@ -648,25 +527,16 @@ class MatlabLanguageServer(SolidLanguageServer):
         return [str(pattern) for pattern in ignored_paths]
 
     def supports_reference_diagnostics(self) -> bool:
-        """Reference-wide diagnostics require negotiated cross-file reference support with workspace indexing enabled."""
-        return self._supports_cross_file_references() and self._is_index_workspace_enabled()
+        """Reference-wide diagnostics require enabled workspace indexing on the active MATLAB session."""
+        return self._is_index_workspace_enabled()
 
     def include_file_and_section_reference_diagnostics(self) -> bool:
         """Retain MATLAB plain script (File) and %% section (Module) callers during reference diagnostics."""
         return True
 
     def _get_wait_time_for_cross_file_referencing(self) -> float:
-        """Servers with explicit cross-file indexing barriers do not require an artificial startup sleep."""
-        if (
-            self._supports_cross_file_references()
-            or self._supports_implementations()
-            or self._supports_safe_delete()
-            or self._supports_cross_file_rename()
-            or self._supports_field_paths()
-            or self._supports_workspace_symbols()
-        ):
-            return 0.0
-        return super()._get_wait_time_for_cross_file_referencing()
+        """Maintained MATLAB protocol provides explicit indexing barriers without startup sleep."""
+        return 0.0
 
     class _MatlabDefinitionWithStatusRequest(SolidLanguageServer.DefinitionLocationRequest):
         def __init__(self, language_server: "MatlabLanguageServer", relative_file_path: str, line: int, column: int) -> None:
@@ -823,30 +693,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         return self.request_definition_with_status(relative_file_path, line, column).locations
 
     def request_definition_with_status(self, relative_file_path: str, line: int, column: int) -> DefinitionLocationsResult:
-        if not self._supports_definition_status():
-            request = self.DefinitionLocationRequest(self, relative_file_path, line, column)
-            request.enforce_workspace_containment = True
-            locations = request.execute()
-            dropped = list(request.dropped_locations)
-            if locations:
-                return DefinitionLocationsResult(locations=locations, status="resolved", dropped_locations=dropped)
-            outside_drop = next((d for d in dropped if d.reason == "outside_repository"), None)
-            if outside_drop is not None:
-                ext_path = outside_drop.path
-                ext_label = os.path.basename(ext_path) if ext_path else outside_drop.uri
-                return DefinitionLocationsResult(
-                    locations=[],
-                    status="external",
-                    reason=f"Symbol is declared outside the repository ({ext_path or outside_drop.uri}).",
-                    external_target=ExternalDefinitionTarget(
-                        qualified_name=ext_label,
-                        uri=outside_drop.uri,
-                        fs_path=ext_path,
-                    ),
-                    dropped_locations=dropped,
-                )
-            return DefinitionLocationsResult(locations=[], status="not_found", dropped_locations=dropped)
-
+        self._require_protocol_session()
         status_request = self._MatlabDefinitionWithStatusRequest(self, relative_file_path, line, column)
         locations = status_request.execute()
         dropped = list(status_request.dropped_locations)
@@ -919,11 +766,9 @@ class MatlabLanguageServer(SolidLanguageServer):
     ) -> bool:
         """
         Prefer the synthesized ``SymbolKind.File`` script symbol over a leading ``%%`` section
-        (``SymbolKind.Module``) when the negotiated Wave 7 server returned the canonical
-        file-level script sentinel ``(0,0)-(0,0)``.
+        (``SymbolKind.Module``) when the server returned the canonical file-level script sentinel
+        ``(0,0)-(0,0)``.
         """
-        if not self._supports_definition_status():
-            return False
         def_path = definition.get("relativePath")
         if not def_path or not def_path.lower().endswith(".m"):
             return False
@@ -940,15 +785,9 @@ class MatlabLanguageServer(SolidLanguageServer):
         include_body: bool = False,
     ) -> ls_types.UnifiedSymbolInformation | None:
         """
-        Synthesize a ``SymbolKind.File`` symbol when the negotiated Wave 7 server resolves
-        a definition to the canonical file-level MATLAB script sentinel ``(0,0)-(0,0)``
-        (including both symbol-less scripts like ``matlab/startup.m`` and scripts containing
-        ``%%`` sections or local helper functions), without misclassifying stock-server
-        whole-file ``(0,0)-(0,0)`` locations or variable assignments inside scripts as
-        ``File`` symbols.
+        Synthesize a ``SymbolKind.File`` symbol when the server resolves a definition to the
+        canonical file-level MATLAB script sentinel ``(0,0)-(0,0)``.
         """
-        if not self._supports_definition_status():
-            return None
         def_path = definition.get("relativePath")
         if not def_path or not def_path.lower().endswith(".m"):
             return None
@@ -1117,42 +956,84 @@ class MatlabLanguageServer(SolidLanguageServer):
                 raise SolidLSPException("Invalid matlab/referencesWithStatus response: 'reason' must be a string")
             self.reason = raw_reason
 
-            self.failed_files = self._parse_string_list(payload.get("failedFiles"), "failedFiles")
-            self.skipped_files = self._parse_string_list(payload.get("skippedFiles"), "skippedFiles")
-            self.unresolved_candidates = self._parse_unresolved_candidates(payload.get("unresolvedCandidates"))
+            raw_failed_files = self._parse_string_list(payload.get("failedFiles"), "failedFiles")
+            raw_skipped_files = self._parse_string_list(payload.get("skippedFiles"), "skippedFiles")
+            raw_candidates = self._parse_unresolved_candidates(payload.get("unresolvedCandidates"))
+
+            if self.status == "complete" and (raw_reason is not None or raw_failed_files or raw_skipped_files or raw_candidates):
+                raise SolidLSPException(
+                    "Invalid matlab/referencesWithStatus response: 'complete' status cannot carry "
+                    "reason, failedFiles, skippedFiles, or unresolvedCandidates"
+                )
+
+            ls = cast(MatlabLanguageServer, self.language_server)
+
+            normalized_failed: list[str] = []
+            seen_failed: set[str] = set()
+            for raw_entry in raw_failed_files:
+                _abs, rel_path, drop_reason = ls._normalize_workspace_file_uri(raw_entry, require_exists=False)
+                if drop_reason is not None or rel_path is None:
+                    self.dropped_locations.append(DroppedReferenceLocation(uri="", reason=drop_reason or "invalid_item"))
+                    continue
+                key = os.path.normcase(rel_path)
+                if key not in seen_failed:
+                    seen_failed.add(key)
+                    normalized_failed.append(rel_path)
+            self.failed_files = normalized_failed
+
+            normalized_skipped: list[str] = []
+            seen_skipped: set[str] = set()
+            for raw_entry in raw_skipped_files:
+                _abs, rel_path, drop_reason = ls._normalize_workspace_file_uri(raw_entry, require_exists=False)
+                if drop_reason is not None or rel_path is None:
+                    self.dropped_locations.append(DroppedReferenceLocation(uri="", reason=drop_reason or "invalid_item"))
+                    continue
+                key = os.path.normcase(rel_path)
+                if key not in seen_skipped:
+                    seen_skipped.add(key)
+                    normalized_skipped.append(rel_path)
+            self.skipped_files = normalized_skipped
+
+            normalized_candidates: list[UnresolvedReferenceCandidate] = []
+            for cand in raw_candidates:
+                _abs, rel_path, drop_reason = ls._normalize_workspace_file_uri(cand.uri, require_exists=True)
+                if drop_reason is not None or rel_path is None:
+                    self.dropped_locations.append(DroppedReferenceLocation(uri="", reason=drop_reason or "invalid_item"))
+                    continue
+                normalized_candidates.append(
+                    UnresolvedReferenceCandidate(
+                        uri=cand.uri,
+                        relative_path=rel_path,
+                        range=cand.range,
+                        expression=cand.expression,
+                        reason=ls._sanitize_reference_reason_text(cand.reason),
+                    )
+                )
+            self.unresolved_candidates = normalized_candidates
 
             ret: list[ls_types.Location] = []
             for raw_item in raw_locations:
                 if not isinstance(raw_item, dict):
                     raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: malformed location item {raw_item!r}")
                 item = cast(dict[str, Any], raw_item)
-                if not isinstance(item.get(LSPConstants.URI), str):
+                uri = item.get(LSPConstants.URI)
+                if not isinstance(uri, str):
                     raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: location uri must be a string in {item!r}")
-                self._validate_lsp_range(item.get(LSPConstants.RANGE), "locations")
-                if location := self.convert_location_item(cast(dict[str, object], item)):
-                    ret.append(location)
+                valid_range = self._validate_lsp_range(item.get(LSPConstants.RANGE), "locations")
+                abs_path, rel_path, drop_reason = ls._normalize_workspace_file_uri(uri, require_exists=True)
+                if drop_reason is not None or abs_path is None or rel_path is None:
+                    dropped_uri = uri if drop_reason == "invalid_item" else ""
+                    self.dropped_locations.append(DroppedReferenceLocation(uri=dropped_uri, reason=drop_reason or "invalid_item"))
+                    continue
+                ret.append(ls_types.Location(uri=uri, range=valid_range, absolutePath=abs_path, relativePath=rel_path))
             return ret
 
-    def request_references_with_status(self, relative_file_path: str, line: int, column: int) -> ReferenceLocationsResult:
-        if not self._supports_cross_file_references():
-            request = self.ReferencesLocationRequest(self, relative_file_path, line, column)
-            locations = request.execute()
-            return ReferenceLocationsResult(
-                locations=locations,
-                status="unsupported",
-                reason=(
-                    "Connected MATLAB language server does not advertise cross-file reference support "
-                    "(experimental.matlabCrossFileReferences v1 with supportsReferenceStatus=true); "
-                    "results may be limited to the current file or @Class folder."
-                ),
-                symbol_scope="file",
-                dropped_locations=list(request.dropped_locations),
-            )
+    def request_references(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
+        return self.request_references_with_status(relative_file_path, line, column).locations
 
-        if not self._is_index_workspace_enabled():
-            if not self.server_started:
-                log.error("request_references_with_status called before Language Server started")
-                raise SolidLSPException("Language Server not started")
+    def request_references_with_status(self, relative_file_path: str, line: int, column: int) -> ReferenceLocationsResult:
+        session = self._require_protocol_session()
+        if not session.index_workspace:
             return ReferenceLocationsResult(
                 locations=[],
                 status="unsupported",
@@ -1163,7 +1044,21 @@ class MatlabLanguageServer(SolidLanguageServer):
         request = self._MatlabReferencesWithStatusRequest(self, relative_file_path, line, column)
         locations = request.execute()
         dropped = list(request.dropped_locations)
-        status, reason = self._downgrade_for_dropped_locations(request.status, request.reason, dropped)
+        if dropped:
+            if request.status == "unsupported":
+                status: ReferenceCompletenessStatus = "unsupported"
+                reason = self._sanitize_reference_reason_text(request.reason) if request.reason else None
+            else:
+                status = "partial"
+                reason = self._reconstruct_partial_reference_reason(
+                    retained_candidates=request.unresolved_candidates,
+                    retained_failed_files=request.failed_files,
+                    retained_skipped_files=request.skipped_files,
+                    dropped_locations=dropped,
+                )
+        else:
+            status = request.status
+            reason = self._sanitize_reference_reason_text(request.reason) if request.reason else None
         return ReferenceLocationsResult(
             locations=locations,
             status=status,
@@ -1337,17 +1232,8 @@ class MatlabLanguageServer(SolidLanguageServer):
         return self.request_implementation_with_status(relative_file_path, line, column).locations
 
     def request_implementation_with_status(self, relative_file_path: str, line: int, column: int) -> ImplementationLocationsResult:
-        if not self._supports_implementations():
-            return ImplementationLocationsResult(
-                locations=[],
-                status="unsupported",
-                reason=self.get_unsupported_implementation_reason(),
-            )
-
-        if not self._is_index_workspace_enabled():
-            if not self.server_started:
-                log.error("request_implementation_with_status called before Language Server started")
-                raise SolidLSPException("Language Server not started")
+        session = self._require_protocol_session()
+        if not session.index_workspace:
             return ImplementationLocationsResult(
                 locations=[],
                 status="unsupported",
@@ -1410,6 +1296,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                 "loop_carried_taint",
                 "try_catch_ambiguous",
                 "unsupported_syntax",
+                "unbound_param",
             }
         )
 
@@ -1759,15 +1646,11 @@ class MatlabLanguageServer(SolidLanguageServer):
             return all_locations
 
     def request_field_path_usages_with_status(self, relative_file_path: str, line: int, column: int) -> FieldPathUsagesResult:
-        if not self.server_started:
-            log.error("request_field_path_usages_with_status called before Language Server started")
-            raise SolidLSPException("Language Server not started")
-
-        if not self._supports_field_paths():
-            return FieldPathUsagesResult.unsupported(self.get_unsupported_field_paths_reason())
-
-        if not self._is_index_workspace_enabled():
-            return FieldPathUsagesResult.unsupported(self.get_unsupported_field_paths_reason())
+        session = self._require_protocol_session()
+        if not session.index_workspace:
+            return FieldPathUsagesResult.unsupported(
+                "MATLAB workspace indexing (index_workspace) is disabled; find_field_path_usages is unavailable."
+            )
 
         request = self._MatlabFieldPathUsagesRequest(self, relative_file_path, line, column)
         request.execute()
@@ -1775,6 +1658,633 @@ class MatlabLanguageServer(SolidLanguageServer):
         if request.query_dropped:
             return FieldPathUsagesResult.unsupported(
                 "Query location was filtered out (outside repository, ignored, or nonexistent path).",
+                dropped_locations=dropped,
+            )
+        assert request.parsed_result is not None
+        return request.parsed_result
+
+    class _MatlabStructShapeRequest(SolidLanguageServer.SymbolLocationRequest):
+        _RPC_NAME = "matlab/structShapeWithStatus"
+        _VALID_STATUSES = frozenset({"complete", "partial", "unsupported"})
+        _VALID_NODE_STATUSES = frozenset({"complete", "partial"})
+        _VALID_WORKSPACE_SCOPE = "closed_world_indexed_workspace"
+        _VALID_PRESENCE = frozenset({"always", "conditional", "never"})
+        _VALID_CONSUMPTION = frozenset({"required", "optional", "never"})
+        _VALID_CANDIDATE_CATEGORIES = frozenset({"producer", "reader", "existence_check", "all"})
+        _MAX_DEPTH_CAP = 8
+        _MAX_NODE_CAP = 2000
+
+        def __init__(
+            self,
+            language_server: "MatlabLanguageServer",
+            relative_file_path: str,
+            line: int,
+            column: int,
+            *,
+            max_depth: int = 4,
+        ) -> None:
+            super().__init__(language_server, relative_file_path, line, column, request_name=self._RPC_NAME)
+            self.enforce_workspace_containment = True
+            self.max_depth = max_depth
+            self.parsed_result: StructShapeResult | None = None
+            self.query_dropped: bool = False
+
+        def send_request(self) -> object | None:
+            return self.language_server.server.send_request(
+                self._RPC_NAME,
+                {
+                    "textDocument": {"uri": self.language_server._resolve_file_uri(self.relative_file_path)},
+                    "position": {"line": self.line, "character": self.column},
+                    "maxDepth": self.max_depth,
+                },
+            )
+
+        @classmethod
+        def _validate_range(cls, value: object, context: str) -> ls_types.Range:
+            return MatlabLanguageServer._MatlabReferencesWithStatusRequest._validate_lsp_range(value, context, rpc_name=cls._RPC_NAME)
+
+        @classmethod
+        def _parse_string_list(cls, value: object, field_name: str, *, allow_none: bool = False) -> list[str]:
+            return MatlabLanguageServer._MatlabReferencesWithStatusRequest._parse_string_list(
+                value, field_name, allow_none=allow_none, rpc_name=cls._RPC_NAME
+            )
+
+        def _convert_and_validate_location(self, uri: str, valid_range: ls_types.Range) -> ls_types.Location | None:
+            ls = cast(MatlabLanguageServer, self.language_server)
+            abs_path, rel_path, drop_reason = ls._normalize_workspace_file_uri(uri, require_exists=True)
+            if drop_reason is not None or abs_path is None or rel_path is None:
+                self.dropped_locations.append(DroppedReferenceLocation(uri="", reason=drop_reason or "invalid_item"))
+                return None
+            return ls_types.Location(uri=uri, range=valid_range, absolutePath=abs_path, relativePath=rel_path)
+
+        def _parse_query(self, raw_query: object) -> tuple[StructShapeQueryInfo | None, ls_types.Location | None]:
+            if not isinstance(raw_query, dict):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'query' must be an object")
+            item = cast(dict[str, Any], raw_query)
+            uri = item.get("uri")
+            if not isinstance(uri, str) or not uri:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query.uri must be a non-empty string")
+            valid_range = self._validate_range(item.get("range"), "query")
+            root_variable = item.get("rootVariable")
+            if not isinstance(root_variable, str) or not root_variable:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query.rootVariable must be a non-empty string")
+            prefix_path = self._parse_string_list(item.get("prefixPath"), "query.prefixPath")
+            if any(not seg for seg in prefix_path):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query.prefixPath cannot contain empty segments")
+            canonical_prefix = item.get("canonicalPrefix")
+            expected_canonical_prefix = ".".join(prefix_path)
+            if not isinstance(canonical_prefix, str) or canonical_prefix != expected_canonical_prefix:
+                raise SolidLSPException(
+                    f"Invalid {self._RPC_NAME} response: query.canonicalPrefix must be {expected_canonical_prefix!r}, got {canonical_prefix!r}"
+                )
+            enclosing_scope = item.get("enclosingScope")
+            if not isinstance(enclosing_scope, str):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query.enclosingScope must be a string")
+            origins = self._parse_string_list(item.get("origins"), "query.origins")
+
+            loc = self._convert_and_validate_location(uri, valid_range)
+            if loc is None:
+                self.query_dropped = True
+                return None, None
+
+            ls = cast(MatlabLanguageServer, self.language_server)
+            expected_abs = os.path.normpath(os.path.join(ls.repository_root_path, self.relative_file_path))
+            actual_abs = loc.get("absolutePath")
+            matches_expected = isinstance(actual_abs, str) and (ls._norm_platform_path(actual_abs) == ls._norm_platform_path(expected_abs))
+            if not matches_expected and isinstance(actual_abs, str):
+                try:
+                    matches_expected = ls._norm_platform_path(str(pathlib.Path(actual_abs).resolve())) == ls._norm_platform_path(
+                        str(pathlib.Path(expected_abs).resolve())
+                    )
+                except OSError:
+                    matches_expected = False
+            if not matches_expected:
+                raise SolidLSPException(
+                    f"Invalid {self._RPC_NAME} response: query URI {uri!r} does not match requested file {self.relative_file_path!r}"
+                )
+
+            return (
+                StructShapeQueryInfo(
+                    uri=uri,
+                    relative_path=loc.get("relativePath"),
+                    range=valid_range,
+                    root_variable=root_variable,
+                    prefix_path=prefix_path,
+                    canonical_prefix=canonical_prefix,
+                    enclosing_scope=enclosing_scope,
+                    origins=origins,
+                ),
+                loc,
+            )
+
+        def _parse_sites(self, raw_sites: object, field_name: str) -> tuple[list[StructShapeSite], list[ls_types.Location], int]:
+            if not isinstance(raw_sites, list):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: '{field_name}' must be a list")
+            valid_syntax_kinds = MatlabLanguageServer._MatlabFieldPathUsagesRequest._VALID_SYNTAX_KINDS
+            sites: list[StructShapeSite] = []
+            locs: list[ls_types.Location] = []
+            dropped_count = 0
+            for raw_item in raw_sites:
+                if not isinstance(raw_item, dict):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed site in {field_name}")
+                occ = cast(dict[str, Any], raw_item)
+                uri = occ.get("uri")
+                expression = occ.get("expression")
+                enclosing_scope = occ.get("enclosingScope")
+                syntax_kind = occ.get("syntaxKind")
+                conditional = occ.get("conditional")
+                if (
+                    not isinstance(uri, str)
+                    or not uri
+                    or not isinstance(expression, str)
+                    or not isinstance(enclosing_scope, str)
+                    or not isinstance(syntax_kind, str)
+                    or syntax_kind not in valid_syntax_kinds
+                    or type(conditional) is not bool
+                ):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed site in {field_name}: {occ!r}")
+                via_helper = occ.get("viaHelper")
+                if via_helper is not None and not isinstance(via_helper, str):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: {field_name}[].viaHelper must be a string")
+                valid_range = self._validate_range(occ.get("range"), field_name)
+                loc = self._convert_and_validate_location(uri, valid_range)
+                if loc is None:
+                    dropped_count += 1
+                    continue
+                locs.append(loc)
+                sites.append(
+                    StructShapeSite(
+                        uri=uri,
+                        relative_path=loc.get("relativePath"),
+                        range=valid_range,
+                        expression=expression,
+                        enclosing_scope=enclosing_scope,
+                        syntax_kind=syntax_kind,
+                        conditional=conditional,
+                        via_helper=via_helper,
+                    )
+                )
+            return sites, locs, dropped_count
+
+        def _parse_fields(
+            self,
+            raw_fields: object,
+            *,
+            expected_prefix: list[str],
+            depth: int,
+            max_depth: int,
+            node_counter: list[int],
+        ) -> tuple[dict[str, StructShapeFieldNode], list[ls_types.Location], bool, int, int]:
+            if not isinstance(raw_fields, dict):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'fields'/'children' must be an object")
+            if raw_fields and (depth > self._MAX_DEPTH_CAP or depth > max_depth):
+                raise SolidLSPException(
+                    f"Invalid {self._RPC_NAME} response: field tree depth {depth} exceeds allowed limit {min(self._MAX_DEPTH_CAP, max_depth)}"
+                )
+
+            parsed: dict[str, StructShapeFieldNode] = {}
+            all_locs: list[ls_types.Location] = []
+            raw_any_node_partial = False
+            dropped_producers_total = 0
+            dropped_consumed_total = 0
+
+            for key, raw_node in raw_fields.items():
+                if not isinstance(key, str) or not key:
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: field map key must be a non-empty string")
+                node_counter[0] += 1
+                if node_counter[0] > self._MAX_NODE_CAP:
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: field node count exceeds cap ({self._MAX_NODE_CAP})")
+                if not isinstance(raw_node, dict):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: field node {key!r} must be an object")
+                node = cast(dict[str, Any], raw_node)
+
+                expected_path_parts = [*expected_prefix, key]
+                expected_path = ".".join(expected_path_parts)
+                name = node.get("name")
+                path_str = node.get("path")
+                if not isinstance(name, str) or name != key:
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: field node name {name!r} does not match key {key!r}")
+                if not isinstance(path_str, str) or path_str != expected_path:
+                    raise SolidLSPException(
+                        f"Invalid {self._RPC_NAME} response: field node path {path_str!r} does not match expected {expected_path!r}"
+                    )
+
+                raw_produced = node.get("produced")
+                raw_consumed = node.get("consumed")
+                has_existence_check = node.get("hasExistenceCheck")
+                raw_node_status = node.get("status")
+                if (
+                    not isinstance(raw_produced, str)
+                    or raw_produced not in self._VALID_PRESENCE
+                    or not isinstance(raw_consumed, str)
+                    or raw_consumed not in self._VALID_CONSUMPTION
+                    or type(has_existence_check) is not bool
+                    or not isinstance(raw_node_status, str)
+                    or raw_node_status not in self._VALID_NODE_STATUSES
+                ):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed field node metadata at {expected_path!r}")
+
+                truncated_by_depth = False
+                if "truncatedByDepth" in node and node["truncatedByDepth"] is not None:
+                    raw_trunc = node["truncatedByDepth"]
+                    if type(raw_trunc) is not bool:
+                        raise SolidLSPException(f"Invalid {self._RPC_NAME} response: {expected_path}.truncatedByDepth must be a boolean")
+                    truncated_by_depth = raw_trunc
+
+                producer_count = node.get("producerCount")
+                reader_count = node.get("readerCount")
+                existence_check_count = node.get("existenceCheckCount")
+                if (
+                    type(producer_count) is not int
+                    or producer_count < 0
+                    or type(reader_count) is not int
+                    or reader_count < 0
+                    or type(existence_check_count) is not int
+                    or existence_check_count < 0
+                ):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: negative or non-int counts at {expected_path!r}")
+
+                raw_producers = node.get("producers")
+                raw_readers = node.get("readers")
+                raw_checks = node.get("existenceChecks")
+                if not isinstance(raw_producers, list) or not isinstance(raw_readers, list) or not isinstance(raw_checks, list):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: site arrays must be lists at {expected_path!r}")
+
+                if len(raw_producers) > producer_count:
+                    raise SolidLSPException(
+                        f"Invalid {self._RPC_NAME} response: len(producers)={len(raw_producers)} > producerCount={producer_count} at {expected_path!r}"
+                    )
+                if len(raw_readers) > reader_count:
+                    raise SolidLSPException(
+                        f"Invalid {self._RPC_NAME} response: len(readers)={len(raw_readers)} > readerCount={reader_count} at {expected_path!r}"
+                    )
+                if len(raw_checks) > existence_check_count:
+                    raise SolidLSPException(
+                        f"Invalid {self._RPC_NAME} response: len(existenceChecks)={len(raw_checks)} > existenceCheckCount={existence_check_count} at {expected_path!r}"
+                    )
+
+                if raw_produced == "never" and (producer_count > 0 or len(raw_producers) > 0):
+                    raise SolidLSPException(
+                        f"Invalid {self._RPC_NAME} response: produced='never' forbids producers/producerCount at {expected_path!r}"
+                    )
+                if raw_consumed == "never" and (reader_count > 0 or len(raw_readers) > 0):
+                    raise SolidLSPException(
+                        f"Invalid {self._RPC_NAME} response: consumed='never' forbids readers/readerCount at {expected_path!r}"
+                    )
+                if not has_existence_check and (existence_check_count > 0 or len(raw_checks) > 0):
+                    raise SolidLSPException(
+                        f"Invalid {self._RPC_NAME} response: hasExistenceCheck=False forbids existenceChecks/existenceCheckCount at {expected_path!r}"
+                    )
+
+                producers, p_locs, p_drops = self._parse_sites(raw_producers, f"{expected_path}.producers")
+                readers, r_locs, r_drops = self._parse_sites(raw_readers, f"{expected_path}.readers")
+                checks, c_locs, c_drops = self._parse_sites(raw_checks, f"{expected_path}.existenceChecks")
+                all_locs.extend(p_locs)
+                all_locs.extend(r_locs)
+                all_locs.extend(c_locs)
+
+                children, child_locs, child_raw_partial, child_p_drops, child_c_drops = self._parse_fields(
+                    node.get("children"),
+                    expected_prefix=expected_path_parts,
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                    node_counter=node_counter,
+                )
+                all_locs.extend(child_locs)
+
+                if raw_node_status == "partial" or child_raw_partial:
+                    raw_any_node_partial = True
+
+                subtree_p_drops = p_drops + child_p_drops
+                subtree_c_drops = r_drops + c_drops + child_c_drops
+                dropped_producers_total += subtree_p_drops
+                dropped_consumed_total += subtree_c_drops
+
+                effective_node_status: FieldPathCompletenessStatus = (
+                    "partial" if (raw_node_status == "partial" or subtree_p_drops > 0 or subtree_c_drops > 0) else "complete"
+                )
+                parsed[key] = StructShapeFieldNode(
+                    name=name,
+                    path=path_str,
+                    produced=cast(StructFieldPresence, raw_produced),
+                    consumed=cast(StructFieldConsumption, raw_consumed),
+                    has_existence_check=has_existence_check,
+                    status=effective_node_status,
+                    truncated_by_depth=truncated_by_depth,
+                    producer_count=producer_count,
+                    reader_count=reader_count,
+                    existence_check_count=existence_check_count,
+                    producers=producers,
+                    readers=readers,
+                    existence_checks=checks,
+                    children=children,
+                )
+
+            return parsed, all_locs, raw_any_node_partial, dropped_producers_total, dropped_consumed_total
+
+        def _parse_unresolved_candidates(
+            self, raw_candidates: object
+        ) -> tuple[list[FieldPathUnresolvedCandidate], list[ls_types.Location], dict[str, int]]:
+            if not isinstance(raw_candidates, list):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'unresolvedCandidates' must be a list")
+            valid_kinds = MatlabLanguageServer._MatlabFieldPathUsagesRequest._VALID_UNRESOLVED_KINDS
+            parsed: list[FieldPathUnresolvedCandidate] = []
+            converted_locations: list[ls_types.Location] = []
+            dropped_by_category: dict[str, int] = {"producer": 0, "reader": 0, "existence_check": 0, "all": 0}
+            for raw_item in raw_candidates:
+                if not isinstance(raw_item, dict):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: unresolved candidate must be an object")
+                item = cast(dict[str, Any], raw_item)
+                uri = item.get("uri")
+                expression = item.get("expression")
+                category = item.get("category")
+                kind = item.get("kind")
+                reason = item.get("reason")
+                if (
+                    not isinstance(uri, str)
+                    or not uri
+                    or not isinstance(expression, str)
+                    or not isinstance(category, str)
+                    or category not in self._VALID_CANDIDATE_CATEGORIES
+                    or not isinstance(kind, str)
+                    or kind not in valid_kinds
+                    or not isinstance(reason, str)
+                    or not reason
+                ):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed unresolved candidate {item!r}")
+                valid_range = self._validate_range(item.get("range"), "unresolvedCandidates")
+                loc = self._convert_and_validate_location(uri, valid_range)
+                if loc is None:
+                    dropped_by_category[str(category)] += 1
+                    continue
+                converted_locations.append(loc)
+                parsed.append(
+                    FieldPathUnresolvedCandidate(
+                        uri=uri,
+                        relative_path=loc.get("relativePath"),
+                        range=valid_range,
+                        expression=expression,
+                        category=category,
+                        kind=kind,
+                        reason=reason,
+                    )
+                )
+            return parsed, converted_locations, dropped_by_category
+
+        def normalize_response(self, response: object | None) -> list[ls_types.Location]:
+            if not isinstance(response, dict):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response (expected object, got {type(response).__name__})")
+            payload = cast(dict[str, Any], response)
+
+            raw_status = payload.get("status")
+            if not isinstance(raw_status, str) or raw_status not in self._VALID_STATUSES:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: unsupported status {raw_status!r}")
+            status = cast(FieldPathCompletenessStatus, raw_status)
+
+            reason: str | None = None
+            if "reason" in payload and payload["reason"] is not None:
+                raw_reason = payload["reason"]
+                if not isinstance(raw_reason, str) or not raw_reason:
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'reason' must be a non-empty string")
+                reason = raw_reason
+
+            raw_workspace_scope = payload.get("workspaceScope")
+            if raw_workspace_scope != self._VALID_WORKSPACE_SCOPE:
+                raise SolidLSPException(
+                    f"Invalid {self._RPC_NAME} response: 'workspaceScope' must be {self._VALID_WORKSPACE_SCOPE!r}, got {raw_workspace_scope!r}"
+                )
+            workspace_scope: str = self._VALID_WORKSPACE_SCOPE
+
+            raw_produced_status = payload.get("producedStatus")
+            raw_consumed_status = payload.get("consumedStatus")
+            if not isinstance(raw_produced_status, str) or raw_produced_status not in self._VALID_STATUSES:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: invalid producedStatus {raw_produced_status!r}")
+            if not isinstance(raw_consumed_status, str) or raw_consumed_status not in self._VALID_STATUSES:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: invalid consumedStatus {raw_consumed_status!r}")
+            produced_status = cast(FieldPathCompletenessStatus, raw_produced_status)
+            consumed_status = cast(FieldPathCompletenessStatus, raw_consumed_status)
+
+            raw_max_depth = payload.get("maxDepth")
+            if type(raw_max_depth) is not int or not (1 <= raw_max_depth <= self._MAX_DEPTH_CAP):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'maxDepth' must be an int in 1..{self._MAX_DEPTH_CAP}")
+            if raw_max_depth != self.max_depth:
+                raise SolidLSPException(
+                    f"Invalid {self._RPC_NAME} response: returned maxDepth={raw_max_depth} does not match requested maxDepth={self.max_depth}"
+                )
+            raw_truncated_by_depth = payload.get("truncatedByDepth")
+            if type(raw_truncated_by_depth) is not bool:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'truncatedByDepth' must be a boolean")
+            raw_field_count = payload.get("fieldCount")
+            if type(raw_field_count) is not int or not (0 <= raw_field_count <= self._MAX_NODE_CAP):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'fieldCount' must be an int in 0..{self._MAX_NODE_CAP}")
+
+            if "failedFiles" not in payload or "skippedFiles" not in payload or "unresolvedCandidates" not in payload:
+                raise SolidLSPException(
+                    f"Invalid {self._RPC_NAME} response: 'failedFiles', 'skippedFiles', and 'unresolvedCandidates' are required."
+                )
+            failed_files = self._parse_string_list(payload.get("failedFiles"), "failedFiles", allow_none=False)
+            skipped_files = self._parse_string_list(payload.get("skippedFiles"), "skippedFiles", allow_none=False)
+
+            if status == "unsupported" and reason is None:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'unsupported' status requires a non-empty reason.")
+            if status == "complete" and reason is not None:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'complete' status cannot carry a reason.")
+            if status == "partial" and reason is None:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'partial' status requires a non-empty reason.")
+
+            all_locations: list[ls_types.Location] = []
+            query_info: StructShapeQueryInfo | None = None
+            if "query" in payload and payload["query"] is not None:
+                query_info, query_loc = self._parse_query(payload["query"])
+                if query_loc is not None:
+                    all_locations.append(query_loc)
+            elif status != "unsupported":
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: status={status!r} requires 'query'.")
+
+            node_counter = [0]
+            fields, field_locs, raw_any_node_partial, dropped_prod_sites, dropped_cons_sites = self._parse_fields(
+                payload.get("fields"),
+                expected_prefix=[],
+                depth=1,
+                max_depth=raw_max_depth,
+                node_counter=node_counter,
+            )
+            all_locations.extend(field_locs)
+
+            if raw_field_count != node_counter[0]:
+                raise SolidLSPException(
+                    f"Invalid {self._RPC_NAME} response: fieldCount={raw_field_count} does not match actual recursive node count {node_counter[0]}."
+                )
+
+            raw_candidates = payload.get("unresolvedCandidates")
+            candidates, cand_locs, cand_drops = self._parse_unresolved_candidates(raw_candidates)
+            all_locations.extend(cand_locs)
+
+            # Enforce strict pre-drop cross-field invariants
+            if status == "unsupported":
+                if (
+                    raw_produced_status != "unsupported"
+                    or raw_consumed_status != "unsupported"
+                    or bool(fields)
+                    or raw_field_count != 0
+                    or raw_truncated_by_depth is not False
+                ):
+                    raise SolidLSPException(
+                        f"Invalid {self._RPC_NAME} response: 'unsupported' status requires producedStatus='unsupported', "
+                        "consumedStatus='unsupported', empty fields, fieldCount=0, and truncatedByDepth=False."
+                    )
+            elif status == "complete":
+                if (
+                    failed_files
+                    or skipped_files
+                    or cast(list[Any], raw_candidates)
+                    or raw_produced_status != "complete"
+                    or raw_consumed_status != "complete"
+                    or raw_any_node_partial
+                ):
+                    raise SolidLSPException(
+                        f"Invalid {self._RPC_NAME} response: 'complete' status cannot carry failedFiles, skippedFiles, "
+                        "unresolvedCandidates, non-complete producedStatus/consumedStatus, or partial field nodes."
+                    )
+            elif status == "partial":
+                if "unsupported" in (raw_produced_status, raw_consumed_status):
+                    raise SolidLSPException(
+                        f"Invalid {self._RPC_NAME} response: 'partial' status cannot contain 'unsupported' producedStatus/consumedStatus."
+                    )
+                if (
+                    raw_produced_status == "complete"
+                    and raw_consumed_status == "complete"
+                    and not raw_any_node_partial
+                    and not cast(list[Any], raw_candidates)
+                    and not failed_files
+                    and not skipped_files
+                ):
+                    raise SolidLSPException(
+                        f"Invalid {self._RPC_NAME} response: 'partial' status requires at least one partial category/node, "
+                        "unresolved candidate, failed file, or skipped file."
+                    )
+
+            # Category-scoped post-drop downgrades
+            producer_impacted = dropped_prod_sites > 0 or cand_drops["producer"] > 0 or cand_drops["all"] > 0
+            consumed_impacted = (
+                dropped_cons_sites > 0 or cand_drops["reader"] > 0 or cand_drops["existence_check"] > 0 or cand_drops["all"] > 0
+            )
+            if producer_impacted and produced_status == "complete":
+                produced_status = "partial"
+            if consumed_impacted and consumed_status == "complete":
+                consumed_status = "partial"
+
+            total_non_query_drops = dropped_prod_sites + dropped_cons_sites + sum(cand_drops.values())
+            if total_non_query_drops > 0:
+                if status == "complete":
+                    status = "partial"
+                # Reconstruct a sanitized summary from retained metadata rather than forwarding raw
+                # MLS free-text reasons that may quote source fragments from filtered locations.
+                safe_parts: list[str] = [
+                    f"Filtered out {total_non_query_drops} location(s) (outside repository, ignored, symlinked, or nonexistent path)."
+                ]
+                if candidates:
+                    retained_kinds = sorted({c.kind for c in candidates})
+                    safe_parts.append(f"Retained {len(candidates)} unresolved candidate(s) ({', '.join(retained_kinds)}).")
+                if failed_files:
+                    safe_parts.append(f"{len(failed_files)} workspace file(s) failed to index.")
+                if skipped_files:
+                    safe_parts.append(f"{len(skipped_files)} workspace file(s) were skipped due to size limits.")
+                reason = " ".join(safe_parts)
+
+            self.parsed_result = StructShapeResult(
+                status=status,
+                reason=reason,
+                workspace_scope=workspace_scope,
+                query=query_info,
+                produced_status=produced_status,
+                consumed_status=consumed_status,
+                max_depth=raw_max_depth,
+                truncated_by_depth=raw_truncated_by_depth,
+                field_count=raw_field_count,
+                fields=fields,
+                unresolved_candidates=candidates,
+                failed_files=failed_files,
+                skipped_files=skipped_files,
+                dropped_locations=list(self.dropped_locations),
+            )
+            return all_locations
+
+    def _validate_struct_shape_query_path(self, relative_file_path: str) -> tuple[str | None, DroppedReferenceLocation | None]:
+        """Validate a struct-shape query target BEFORE opening the file or sending didOpen/RPC."""
+        if not isinstance(relative_file_path, str) or not relative_file_path:
+            return None, DroppedReferenceLocation(uri="", reason="invalid_item")
+        raw_posix = relative_file_path.replace("\\", "/")
+        if os.path.isabs(relative_file_path) or ".." in pathlib.PurePosixPath(raw_posix).parts:
+            return None, DroppedReferenceLocation(uri="", reason="outside_repository")
+
+        abs_path = os.path.normpath(os.path.join(self.repository_root_path, relative_file_path))
+        workspace_folders = list(getattr(self, "_abs_workspace_folders_all", None) or [self.repository_root_path])
+        matched_folder = next(
+            (folder for folder in workspace_folders if self._is_path_within_folder(abs_path, folder)),
+            None,
+        )
+        if matched_folder is None:
+            return None, DroppedReferenceLocation(uri="", reason="outside_repository")
+
+        config = getattr(self, "config", None)
+        is_trusted = bool(getattr(config, "is_project_trusted", False)) if config is not None else False
+        if not is_trusted:
+            if self._has_symlink_or_junction_on_path(matched_folder, abs_path):
+                return None, DroppedReferenceLocation(uri="", reason="outside_repository")
+            try:
+                resolved_abs = str(pathlib.Path(abs_path).resolve())
+                resolved_folder = str(pathlib.Path(matched_folder).resolve())
+                if not self._is_path_within_folder(resolved_abs, resolved_folder):
+                    return None, DroppedReferenceLocation(uri="", reason="outside_repository")
+            except OSError:
+                return None, DroppedReferenceLocation(uri="", reason="nonexistent_path")
+
+        try:
+            rel_from_root = os.path.relpath(abs_path, self.repository_root_path)
+        except ValueError:
+            return None, DroppedReferenceLocation(uri="", reason="outside_repository")
+
+        if self.is_ignored_path(relative_file_path, check_path_for_ignored_dirnames=True) or (
+            not rel_from_root.startswith("..") and self.is_ignored_path(rel_from_root, check_path_for_ignored_dirnames=True)
+        ):
+            return None, DroppedReferenceLocation(uri="", reason="ignored_path")
+
+        if not os.path.exists(abs_path):
+            return None, DroppedReferenceLocation(uri="", reason="nonexistent_path")
+
+        return abs_path, None
+
+    def request_struct_shape_with_status(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+        max_depth: int = 4,
+    ) -> StructShapeResult:
+        session = self._require_protocol_session()
+
+        if type(max_depth) is not int or not (1 <= max_depth <= 8):
+            raise ValueError(f"max_depth must be an integer between 1 and 8; got {max_depth!r}")
+
+        if not session.index_workspace:
+            return StructShapeResult.unsupported(self.get_unsupported_struct_shape_reason(), max_depth=max_depth)
+
+        validated_abs_path, rejected_drop = self._validate_struct_shape_query_path(relative_file_path)
+        if rejected_drop is not None or validated_abs_path is None:
+            return StructShapeResult.unsupported(
+                "Query location was rejected before opening (outside repository, ignored, symlinked, or nonexistent path).",
+                max_depth=max_depth,
+                dropped_locations=[rejected_drop] if rejected_drop is not None else [],
+            )
+
+        request = self._MatlabStructShapeRequest(self, relative_file_path, line, column, max_depth=max_depth)
+        request.execute()
+        dropped = list(request.dropped_locations)
+        if request.query_dropped:
+            return StructShapeResult.unsupported(
+                "Query location was filtered out (outside repository, ignored, symlinked, or nonexistent path).",
+                max_depth=max_depth,
                 dropped_locations=dropped,
             )
         assert request.parsed_result is not None
@@ -1894,9 +2404,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                 loc,
             )
 
-        def _parse_workspace_callees(
-            self, raw_callees: object
-        ) -> tuple[list[OutgoingWorkspaceCallee], list[ls_types.Location], int]:
+        def _parse_workspace_callees(self, raw_callees: object) -> tuple[list[OutgoingWorkspaceCallee], list[ls_types.Location], int]:
             if not isinstance(raw_callees, list):
                 raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'workspaceCallees' must be a list")
             parsed: list[OutgoingWorkspaceCallee] = []
@@ -2104,7 +2612,9 @@ class MatlabLanguageServer(SolidLanguageServer):
             if dropped_callees > 0 and status in ("complete", "partial"):
                 if status == "complete":
                     status = "partial"
-                drop_msg = f"Filtered out {dropped_callees} workspace callee location(s) (outside repository, ignored, or nonexistent path)."
+                drop_msg = (
+                    f"Filtered out {dropped_callees} workspace callee location(s) (outside repository, ignored, or nonexistent path)."
+                )
                 reason = f"{reason}; {drop_msg}" if reason else drop_msg
 
             self.parsed_result = OutgoingCallsResult(
@@ -2120,12 +2630,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             return all_locations
 
     def request_outgoing_calls_with_status(self, relative_file_path: str, line: int, column: int) -> OutgoingCallsResult:
-        if not self.server_started:
-            log.error("request_outgoing_calls_with_status called before Language Server started")
-            raise SolidLSPException("Language Server not started")
-
-        if not self._supports_outgoing_calls():
-            return OutgoingCallsResult.unsupported(self.get_unsupported_outgoing_calls_reason())
+        self._require_protocol_session()
 
         request = self._MatlabOutgoingCallsRequest(self, relative_file_path, line, column)
         request.execute()
@@ -2142,14 +2647,8 @@ class MatlabLanguageServer(SolidLanguageServer):
     def _norm_platform_path(path: str) -> str:
         return os.path.normcase(os.path.normpath(path.replace("\\", os.sep).replace("/", os.sep)))
 
-    @classmethod
-    def _is_path_within_folder(cls, abs_path: str, folder_abs: str) -> bool:
-        norm_path = cls._norm_platform_path(abs_path)
-        norm_folder = cls._norm_platform_path(folder_abs)
-        try:
-            return os.path.commonpath([norm_path, norm_folder]) == norm_folder
-        except ValueError:
-            return False
+    def _is_symlink_or_junction(self, path: str | pathlib.Path) -> bool:
+        return is_symlink_or_junction(path)
 
     @classmethod
     def _has_symlink_or_junction_on_path(cls, root_abs: str, target_abs: str) -> bool:
@@ -2172,12 +2671,23 @@ class MatlabLanguageServer(SolidLanguageServer):
                 return True
         return False
 
-    def request_workspace_symbols_with_status(self, query: str = "") -> WorkspaceSymbolsResult:
-        if not self.server_started:
-            return WorkspaceSymbolsResult.unsupported("Language Server not started.")
+    def request_workspace_symbol(self, query: str) -> list[ls_types.UnifiedSymbolInformation] | None:
+        """
+        Refuse raw ``workspace/symbol`` requests so callers cannot bypass maintained-protocol
+        readiness, ``index_workspace`` limits, or containment and trust filtering.
+        Call :meth:`request_workspace_symbols_with_status` instead.
+        """
+        raise SolidLSPException(
+            "MATLAB workspace symbol search requires the maintained status protocol; "
+            "call request_workspace_symbols_with_status() instead of request_workspace_symbol()."
+        )
 
-        if not self.supports_workspace_symbols_narrowing():
-            return WorkspaceSymbolsResult.unsupported(self.get_unsupported_workspace_symbols_reason())
+    def request_workspace_symbols_with_status(self, query: str = "") -> WorkspaceSymbolsResult:
+        session = self._require_protocol_session()
+        if not session.index_workspace:
+            return WorkspaceSymbolsResult.unsupported(
+                "MATLAB workspace indexing (index_workspace) is disabled; workspace-symbol narrowing is unavailable."
+            )
 
         response: object | None = None
         last_error: Exception | None = None
@@ -2215,12 +2725,10 @@ class MatlabLanguageServer(SolidLanguageServer):
                 reason=f"Unsupported status in matlab/workspaceSymbolsWithStatus response: {raw_status!r}",
             )
         status = cast(WorkspaceSymbolCompletenessStatus, raw_status)
-        reason = payload.get("reason") if isinstance(payload.get("reason"), str) else None
-        workspace_scope = (
-            payload.get("workspaceScope")
-            if isinstance(payload.get("workspaceScope"), str)
-            else "closed_world_indexed_workspace"
-        )
+        raw_reason = payload.get("reason")
+        reason = raw_reason if isinstance(raw_reason, str) else None
+        raw_workspace_scope = payload.get("workspaceScope")
+        workspace_scope = raw_workspace_scope if isinstance(raw_workspace_scope, str) else "closed_world_indexed_workspace"
         raw_failed = payload.get("failedFiles")
         failed_files = [str(f) for f in raw_failed] if isinstance(raw_failed, list) else []
         raw_skipped = payload.get("skippedFiles")
@@ -2335,8 +2843,10 @@ class MatlabLanguageServer(SolidLanguageServer):
                 has_unexpected_drops = True
                 continue
 
-            qualified_name = item.get("qualifiedName") if isinstance(item.get("qualifiedName"), str) else None
-            container_name = item.get("containerName") if isinstance(item.get("containerName"), str) else ""
+            raw_qualified_name = item.get("qualifiedName")
+            qualified_name = raw_qualified_name if isinstance(raw_qualified_name, str) else None
+            raw_container_name = item.get("containerName")
+            container_name = raw_container_name if isinstance(raw_container_name, str) else ""
             valid_entries.append(
                 WorkspaceSymbolEntry(
                     uri=uri,
@@ -2556,29 +3066,18 @@ class MatlabLanguageServer(SolidLanguageServer):
         column: int,
     ) -> SafeDeletePlanResult:
         """
-        Requests a provably sound safe-delete plan from MATLAB Language Server (`matlab/safeDelete`).
+        Requests a provably sound safe-delete plan from MATLAB Language Server (``matlab/safeDelete``).
 
-        NEVER returns ``None`` so MATLAB never falls back to Serena's generic text-only ``delete_symbol()``.
-        Fails closed on stock MathWorks LS or when ``index_workspace`` is disabled.
+        Never returns ``None`` so MATLAB never falls back to Serena's generic text-only ``delete_symbol()``.
+        Fails closed when ``index_workspace`` is disabled.
         """
-        if not self._supports_safe_delete():
+        session = self._require_protocol_session()
+        if not session.index_workspace:
             return SafeDeletePlanResult(
                 can_delete=False,
                 status="unsupported",
-                reason=self.get_unsupported_safe_delete_reason(),
+                reason="MATLAB workspace indexing (index_workspace) is disabled; safe_delete_symbol is unavailable.",
             )
-        if not self._is_index_workspace_enabled():
-            if not self.server_started:
-                log.error("request_safe_delete_plan called before Language Server started")
-                raise SolidLSPException("Language Server not started")
-            return SafeDeletePlanResult(
-                can_delete=False,
-                status="unsupported",
-                reason=self.get_unsupported_safe_delete_reason(),
-            )
-        if not self.server_started:
-            log.error("request_safe_delete_plan called before Language Server started")
-            raise SolidLSPException("Language Server not started")
 
         target_uri = self._resolve_file_uri(relative_file_path)
         was_already_open = target_uri in self.open_file_buffers
@@ -2828,19 +3327,12 @@ class MatlabLanguageServer(SolidLanguageServer):
         """
         Requests a validated, cross-file MATLAB rename plan via ``matlab/renameWithStatus``.
 
-        Fails closed on stock MathWorks LS or when ``index_workspace`` is disabled, never falling
-        back to stock file-local ``textDocument/rename``.
+        Fails closed when ``index_workspace`` is disabled, never falling back to file-local
+        ``textDocument/rename``.
         """
-        if not self._supports_cross_file_rename():
-            raise SolidLSPException(self.get_unsupported_rename_reason())
-        if not self._is_index_workspace_enabled():
-            if not self.server_started:
-                log.error("request_rename_symbol_plan called before Language Server started")
-                raise SolidLSPException("Language Server not started")
-            raise SolidLSPException(self.get_unsupported_rename_reason())
-        if not self.server_started:
-            log.error("request_rename_symbol_plan called before Language Server started")
-            raise SolidLSPException("Language Server not started")
+        session = self._require_protocol_session()
+        if not session.index_workspace:
+            raise SolidLSPException("MATLAB workspace indexing (index_workspace) is disabled; rename_symbol is unavailable.")
 
         target_uri = self._resolve_file_uri(relative_file_path)
         was_already_open = target_uri in self.open_file_buffers
@@ -2885,13 +3377,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Seals a MATLAB mutation plan via ``matlab/validatePlanFreshness`` after planning buffers close."""
         if plan.plan_token is None:
             return FreshnessResult(fresh=True)
-        if not self._supports_mutation_protocol():
-            return FreshnessResult(
-                fresh=False,
-                reason="Connected MATLAB language server does not advertise mutation plan freshness validation.",
-            )
-        if not self.server_started:
-            raise SolidLSPException("Language Server not started")
+        self._require_protocol_session()
 
         response = self.server.send_request(
             "matlab/validatePlanFreshness",
@@ -2938,10 +3424,7 @@ class MatlabLanguageServer(SolidLanguageServer):
 
     def sync_after_workspace_mutation(self, changed_uris: list[str]) -> MutationSyncResult:
         """Awaits MATLAB LS post-mutation `rehash` and indexing convergence via ``matlab/syncAfterWorkspaceMutation``."""
-        if not self._supports_mutation_protocol():
-            return MutationSyncResult(synced=True)
-        if not self.server_started:
-            raise SolidLSPException("Language Server not started")
+        self._require_protocol_session()
 
         response = self.server.send_request(
             "matlab/syncAfterWorkspaceMutation",
@@ -2987,38 +3470,18 @@ class MatlabLanguageServer(SolidLanguageServer):
             reason=reason,
         )
 
+    def stop(self, shutdown_timeout: float = 2.0) -> None:
+        """Stop the MATLAB language server process and clear protocol readiness."""
+        try:
+            super().stop(shutdown_timeout=shutdown_timeout)
+        finally:
+            self._protocol_session = None
+            self.server_ready.clear()
+
     def _start_server(self) -> None:
-        """Start the MATLAB Language Server and wait for it to be ready."""
-        self._server_supports_field_paths = False
-        self._static_hover_support = False
-        self._dynamic_hover_registration_ids = set()
-
-        def register_capability_handler(params: dict) -> None:
-            assert "registrations" in params
-            for registration in params["registrations"]:
-                if not isinstance(registration, dict):
-                    continue
-                method = registration.get("method")
-                if method == "workspace/executeCommand":
-                    self.initialize_searcher_command_available.set()
-                elif method == "textDocument/hover":
-                    reg_id = registration.get("id")
-                    if isinstance(reg_id, str) and reg_id:
-                        self._dynamic_hover_registration_ids.add(reg_id)
-            return
-
-        def unregister_capability_handler(params: dict) -> None:
-            unregistrations = params.get("unregisterations", [])
-            if not isinstance(unregistrations, list):
-                return
-            for unregistration in unregistrations:
-                if not isinstance(unregistration, dict):
-                    continue
-                reg_id = unregistration.get("id")
-                method = unregistration.get("method")
-                if isinstance(reg_id, str) and reg_id and (method is None or method == "textDocument/hover"):
-                    self._dynamic_hover_registration_ids.discard(reg_id)
-            return
+        """Start the MATLAB Language Server, validate protocol v1, and wait for readiness."""
+        self._protocol_session = None
+        index_workspace = self._parse_index_workspace_setting(getattr(self, "_custom_settings", None))
 
         def execute_client_command_handler(params: dict) -> list:
             return []
@@ -3037,7 +3500,6 @@ class MatlabLanguageServer(SolidLanguageServer):
             for item in items:
                 section = item.get("section", "")
                 if section == "MATLAB":
-                    # Return MATLAB configuration
                     result.append(
                         {
                             "installPath": self._matlab_path,
@@ -3056,16 +3518,15 @@ class MatlabLanguageServer(SolidLanguageServer):
 
         def window_log_message(msg: dict) -> None:
             log.info(f"LSP: window/logMessage: {msg}")
+            if self._protocol_session is None:
+                return
             message_text = msg.get("message", "")
-            # Check for MATLAB language server ready signals
-            # Wait for "MVM attach success" or "Adding workspace folder" which indicates MATLAB is fully ready
-            # Note: "connected to" comes earlier but the server isn't fully ready at that point
+            # wait for MVM attachment before marking the MATLAB session ready
             if "mvm attach success" in message_text.lower() or "adding workspace folder" in message_text.lower():
                 log.info("MATLAB language server ready signal detected (MVM attached)")
                 self.server_ready.set()
 
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_request("client/unregisterCapability", unregister_capability_handler)
+        self.server.on_request("client/registerCapability", do_nothing)
         self.server.on_notification("window/logMessage", window_log_message)
         self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)
         self.server.on_request("workspace/workspaceFolders", workspace_folders_handler)
@@ -3073,174 +3534,41 @@ class MatlabLanguageServer(SolidLanguageServer):
         self.server.on_notification("$/progress", do_nothing)
         self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
 
-        log.info("Starting MATLAB server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
+        try:
+            log.info("Starting MATLAB server process")
+            self.server.start()
+            initialize_params = self._create_initialize_params()
 
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-        log.debug(f"Received initialize response from MATLAB server: {init_response}")
+            log.info("Sending initialize request from LSP client to LSP server and awaiting response")
+            init_response = self.server.send.initialize(initialize_params)
+            log.debug(f"Received initialize response from MATLAB server: {init_response}")
 
-        # Verify basic capabilities
-        capabilities = init_response.get("capabilities", {})
-        assert capabilities.get("textDocumentSync") in [1, 2], "Expected Full or Incremental text sync"
-        self._server_supports_pull_diagnostics = bool(capabilities.get("diagnosticProvider"))
-        experimental_caps = capabilities.get("experimental")
-        cross_file_caps = experimental_caps.get("matlabCrossFileReferences") if isinstance(experimental_caps, dict) else None
-        cross_file_version = cross_file_caps.get("version") if isinstance(cross_file_caps, dict) else None
-        self._server_supports_cross_file_references = (
-            isinstance(cross_file_caps, dict)
-            and type(cross_file_version) is int
-            and cross_file_version == 1
-            and cross_file_caps.get("supportsReferenceStatus") is True
-        )
-        impl_provider_cap = capabilities.get("implementationProvider")
-        has_impl_provider = impl_provider_cap is True or isinstance(impl_provider_cap, dict)
-        impl_caps = experimental_caps.get("matlabImplementations") if isinstance(experimental_caps, dict) else None
-        impl_version = impl_caps.get("version") if isinstance(impl_caps, dict) else None
-        self._server_supports_implementations = (
-            has_impl_provider
-            and isinstance(impl_caps, dict)
-            and type(impl_version) is int
-            and impl_version == 1
-            and impl_caps.get("supportsImplementationStatus") is True
-        )
-        safe_delete_caps = experimental_caps.get("matlabSafeDelete") if isinstance(experimental_caps, dict) else None
-        safe_delete_version = safe_delete_caps.get("version") if isinstance(safe_delete_caps, dict) else None
-        self._server_supports_safe_delete = (
-            isinstance(safe_delete_caps, dict)
-            and type(safe_delete_version) is int
-            and safe_delete_version == 1
-            and safe_delete_caps.get("supportsDeletePlan") is True
-            and safe_delete_caps.get("supportsFreshnessValidation") is True
-            and safe_delete_caps.get("supportsMutationBarrier") is True
-        )
-        rename_provider_cap = capabilities.get("renameProvider")
-        has_rename_provider = rename_provider_cap is True or isinstance(rename_provider_cap, dict)
-        rename_caps = experimental_caps.get("matlabCrossFileRename") if isinstance(experimental_caps, dict) else None
-        rename_version = rename_caps.get("version") if isinstance(rename_caps, dict) else None
-        self._server_supports_cross_file_rename = (
-            has_rename_provider
-            and isinstance(rename_caps, dict)
-            and type(rename_version) is int
-            and rename_version == 1
-            and rename_caps.get("supportsFileAndClassFolderRename") is True
-            and rename_caps.get("supportsRenameStatus") is True
-            and rename_caps.get("supportsFreshnessValidation") is True
-            and rename_caps.get("supportsMutationBarrier") is True
-        )
-        def_provider_cap = capabilities.get("definitionProvider")
-        has_def_provider = def_provider_cap is True or isinstance(def_provider_cap, dict)
-        def_caps = experimental_caps.get("matlabDefinition") if isinstance(experimental_caps, dict) else None
-        def_version = def_caps.get("version") if isinstance(def_caps, dict) else None
-        self._server_supports_definition_status = (
-            has_def_provider
-            and isinstance(def_caps, dict)
-            and type(def_version) is int
-            and def_version == 1
-            and def_caps.get("supportsDefinitionStatus") is True
-        )
-        field_path_caps = experimental_caps.get("matlabFieldPaths") if isinstance(experimental_caps, dict) else None
-        field_path_version = field_path_caps.get("version") if isinstance(field_path_caps, dict) else None
-        self._server_supports_field_paths = (
-            isinstance(field_path_caps, dict)
-            and type(field_path_version) is int
-            and field_path_version == 1
-            and field_path_caps.get("supportsFieldPathStatus") is True
-        )
-        call_hierarchy_caps = experimental_caps.get("matlabCallHierarchy") if isinstance(experimental_caps, dict) else None
-        call_hierarchy_version = call_hierarchy_caps.get("version") if isinstance(call_hierarchy_caps, dict) else None
-        self._server_supports_outgoing_calls = (
-            isinstance(call_hierarchy_caps, dict)
-            and type(call_hierarchy_version) is int
-            and call_hierarchy_version == 1
-            and call_hierarchy_caps.get("supportsOutgoingCallsStatus") is True
-        )
-        ws_sym_provider = capabilities.get("workspaceSymbolProvider")
-        has_ws_sym_provider = ws_sym_provider is True or isinstance(ws_sym_provider, dict)
-        ws_sym_caps = experimental_caps.get("matlabWorkspaceSymbols") if isinstance(experimental_caps, dict) else None
-        ws_sym_version = ws_sym_caps.get("version") if isinstance(ws_sym_caps, dict) else None
-        self._server_supports_workspace_symbols = (
-            has_ws_sym_provider
-            and isinstance(ws_sym_caps, dict)
-            and type(ws_sym_version) is int
-            and ws_sym_version == 1
-            and ws_sym_caps.get("supportsWorkspaceSymbolStatus") is True
-        )
-        hover_cap = capabilities.get("hoverProvider")
-        self._static_hover_support = hover_cap is True or isinstance(hover_cap, dict)
-        custom_settings = getattr(self, "_custom_settings", None)
-        index_workspace_setting = custom_settings.get("index_workspace", True) if custom_settings is not None else True
-        self._index_workspace_enabled = (
-            self._server_supports_cross_file_references
-            or self._server_supports_implementations
-            or self._server_supports_safe_delete
-            or self._server_supports_cross_file_rename
-            or self._server_supports_field_paths
-            or self._server_supports_workspace_symbols
-        ) and bool(index_workspace_setting)
+            # validate single maintained analysis protocol before marking session ready
+            session = self._MatlabAnalysisProtocolSession.from_initialize_response(
+                init_response,
+                index_workspace=index_workspace,
+            )
+            self._protocol_session = session
+            log.info(
+                "MATLAB server accepted %s v%s (indexWorkspace=%s)",
+                session.PROTOCOL_KEY,
+                session.version,
+                session.index_workspace,
+            )
 
-        # Log available capabilities
-        if self._server_supports_pull_diagnostics:
-            log.info("MATLAB server supports pull diagnostics")
-        if self._server_supports_cross_file_references:
-            log.info(
-                "MATLAB server supports cross-file references v1 (indexWorkspace=%s)",
-                self._index_workspace_enabled,
-            )
-        if self._server_supports_implementations:
-            log.info(
-                "MATLAB server supports implementations v1 (indexWorkspace=%s)",
-                self._index_workspace_enabled,
-            )
-        if self._server_supports_safe_delete:
-            log.info(
-                "MATLAB server supports safe delete v1 (indexWorkspace=%s)",
-                self._index_workspace_enabled,
-            )
-        if self._server_supports_cross_file_rename:
-            log.info(
-                "MATLAB server supports cross-file rename v1 (indexWorkspace=%s)",
-                self._index_workspace_enabled,
-            )
-        if self._server_supports_definition_status:
-            log.info("MATLAB server supports semantic definition status v1")
-        if self._server_supports_field_paths:
-            log.info(
-                "MATLAB server supports field paths v1 (indexWorkspace=%s)",
-                self._index_workspace_enabled,
-            )
-        if self._server_supports_workspace_symbols:
-            log.info(
-                "MATLAB server supports workspace symbols v1 (indexWorkspace=%s)",
-                self._index_workspace_enabled,
-            )
-        if "completionProvider" in capabilities:
-            log.info("MATLAB server supports completions")
-        if "definitionProvider" in capabilities:
-            log.info("MATLAB server supports go-to-definition")
-        if "referencesProvider" in capabilities:
-            log.info("MATLAB server supports find-references")
-        if "documentSymbolProvider" in capabilities:
-            log.info("MATLAB server supports document symbols")
-        if "documentFormattingProvider" in capabilities:
-            log.info("MATLAB server supports document formatting")
-        if "renameProvider" in capabilities:
-            log.info("MATLAB server supports rename")
-        if self._supports_hover():
-            log.info("MATLAB server supports hover")
+            self.server.notify.initialized({})
 
-        self.server.notify.initialized({})
-
-        # Wait for server readiness with timeout
-        # MATLAB takes longer to start than most language servers (typically 10-30 seconds)
-        log.info("Waiting for MATLAB language server to be ready (this may take up to 60 seconds)...")
-        if not self.server_ready.wait(timeout=60.0):
-            # Fallback: assume server is ready after timeout
-            log.info("Timeout waiting for MATLAB server ready signal, proceeding anyway")
-            self.server_ready.set()
-        else:
-            log.info("MATLAB server initialization complete")
+            # wait for MATLAB MVM readiness with bounded timeout
+            log.info("Waiting for MATLAB language server to be ready (this may take up to 60 seconds)...")
+            if not self.server_ready.wait(timeout=60.0):
+                log.info("Timeout waiting for MATLAB server ready signal, proceeding anyway")
+                self.server_ready.set()
+            else:
+                log.info("MATLAB server initialization complete")
+        except Exception:
+            self._protocol_session = None
+            self.server_ready.clear()
+            raise
 
     def is_ignored_dirname(self, dirname: str) -> bool:
         """Define MATLAB-specific directories to ignore."""

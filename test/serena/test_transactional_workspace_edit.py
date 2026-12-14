@@ -436,38 +436,62 @@ def test_transactional_applier_rollback_symmetry_and_committed_sync_failed_error
 
 
 # =============================================================================
-# 4. MatlabLanguageServer Capability Gate, Strict Schema Validation, & Stock Fail-Closed
+# 4. MatlabLanguageServer Protocol Gate, Strict Schema Validation, & Index-Disabled Fail-Closed
 # =============================================================================
+
+
+def _make_started_matlab_ls(
+    tmp_path: pathlib.Path,
+    *,
+    index_workspace: bool = True,
+) -> tuple[MatlabLanguageServer, MagicMock]:
+    from solidlsp.settings import SolidLSPSettings
+
+    server = MagicMock()
+    server.notify = MagicMock()
+    server.send_request = MagicMock()
+    server.is_running.return_value = True
+    server.send.initialize.return_value = {
+        "capabilities": {
+            "textDocumentSync": 2,
+            "documentSymbolProvider": True,
+            "hoverProvider": True,
+            "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
+            "experimental": {"matlabAnalysisProtocol": {"version": 1}},
+        }
+    }
+
+    ls = object.__new__(MatlabLanguageServer)
+    ls.repository_root_path = str(tmp_path)
+    ls._abs_workspace_folders_all = [str(tmp_path.resolve())]
+    ls._matlab_path = "matlab"
+    ls._custom_settings = SolidLSPSettings.CustomLSSettings({"index_workspace": index_workspace})
+    ls.server_started = True
+    ls.open_file_buffers = {}
+    ls._encoding = "utf-8"
+    ls.language_id = "matlab"
+    ls.server = server
+    ls.server_ready = threading.Event()
+    ls.server_ready.set()
+    ls._create_initialize_params = MagicMock(return_value={})
+    ls._ensure_reservation_state()
+    ls._start_server()
+    return ls, server
 
 
 def test_matlab_safe_delete_capability_gate_and_strict_schema_validation(tmp_path: pathlib.Path) -> None:
     target = tmp_path / "unused.m"
     target.write_text("function unused()\nend\n", encoding="utf-8")
 
-    server = MagicMock()
-    server.notify = MagicMock()
-    server.send_request = MagicMock()
-    server.is_running.return_value = True
+    # 1. index_workspace=False -> returns SafeDeletePlanResult(can_delete=False), NEVER None!
+    ls, server = _make_started_matlab_ls(tmp_path, index_workspace=False)
+    disabled_res = ls.request_safe_delete_plan("unused.m", 0, 9)
+    assert isinstance(disabled_res, SafeDeletePlanResult)
+    assert disabled_res.can_delete is False
+    assert disabled_res.status == "unsupported"
+    assert "index_workspace" in (disabled_res.reason or "")
 
-    ls = object.__new__(MatlabLanguageServer)
-    ls.repository_root_path = str(tmp_path)
-    ls.server_started = True
-    ls.open_file_buffers = {}
-    ls._encoding = "utf-8"
-    ls.language_id = "matlab"
-    ls.server = server
-    ls._server_supports_safe_delete = False
-    ls._index_workspace_enabled = False
-    ls._ensure_reservation_state()
-
-    # 1. Stock LS (no experimental.matlabSafeDelete v1) -> returns SafeDeletePlanResult(can_delete=False), NEVER None!
-    stock_res = ls.request_safe_delete_plan("unused.m", 0, 9)
-    assert isinstance(stock_res, SafeDeletePlanResult)
-    assert stock_res.can_delete is False
-    assert stock_res.status == "unsupported"
-    assert "matlabSafeDelete" in (stock_res.reason or "")
-
-    # Verify LspApi.safe_delete_symbol refuses cleanly on stock MATLAB LS and NEVER calls generic delete_symbol()!
+    # Verify LspApi.safe_delete_symbol refuses cleanly when index_workspace=False and NEVER calls generic delete_symbol()!
     agent = MagicMock()
     project = MagicMock()
     project.project_root = str(tmp_path)
@@ -491,19 +515,11 @@ def test_matlab_safe_delete_capability_gate_and_strict_schema_validation(tmp_pat
 
     msg = api.safe_delete_symbol("unused", relative_path="unused.m")
     assert "Cannot safely delete" in msg
-    assert "matlabSafeDelete" in msg
+    assert "index_workspace" in msg
     delete_spy.assert_not_called()
 
-    # 2. Fork LS with index_workspace=False -> refuses cleanly!
-    ls._server_supports_safe_delete = True
-    ls._index_workspace_enabled = False
-    disabled_res = ls.request_safe_delete_plan("unused.m", 0, 9)
-    assert disabled_res.can_delete is False
-    assert disabled_res.status == "unsupported"
-    assert "index_workspace" in (disabled_res.reason or "")
-
-    # 3. Strict cross-field schema validation rejects contradictory server responses!
-    ls._index_workspace_enabled = True
+    # 2. Strict cross-field schema validation rejects contradictory server responses!
+    ls, server = _make_started_matlab_ls(tmp_path, index_workspace=True)
 
     bad_payloads: list[dict[str, Any]] = [
         {
@@ -784,21 +800,7 @@ def test_review_r1_rollback_preserves_failed_backup_and_emits_changed_for_restor
 
 
 def test_review_r1_matlab_freshness_and_sync_strict_validation_and_ignore_owner_reservation(tmp_path: pathlib.Path) -> None:
-    server = MagicMock()
-    server.notify = MagicMock()
-    server.send_request = MagicMock()
-    server.is_running.return_value = True
-
-    ls = object.__new__(MatlabLanguageServer)
-    ls.repository_root_path = str(tmp_path)
-    ls.server_started = True
-    ls.open_file_buffers = {}
-    ls._encoding = "utf-8"
-    ls.language_id = "matlab"
-    ls.server = server
-    ls._server_supports_safe_delete = True
-    ls._index_workspace_enabled = True
-    ls._ensure_reservation_state()
+    ls, server = _make_started_matlab_ls(tmp_path, index_workspace=True)
 
     # Med #8: ignore_owner=True sees reservations even on the transaction's own thread
     f = tmp_path / "own.m"
@@ -1047,21 +1049,7 @@ def test_review_r2_utf8_sig_bom_fidelity_rollback_events_and_baseexception_safet
 
 
 def test_review_r2_freshness_null_sealed_id_and_missing_reason_rejected(tmp_path: pathlib.Path) -> None:
-    server = MagicMock()
-    server.notify = MagicMock()
-    server.send_request = MagicMock()
-    server.is_running.return_value = True
-
-    ls = object.__new__(MatlabLanguageServer)
-    ls.repository_root_path = str(tmp_path)
-    ls.server_started = True
-    ls.open_file_buffers = {}
-    ls._encoding = "utf-8"
-    ls.language_id = "matlab"
-    ls.server = server
-    ls._server_supports_safe_delete = True
-    ls._index_workspace_enabled = True
-    ls._ensure_reservation_state()
+    ls, server = _make_started_matlab_ls(tmp_path, index_workspace=True)
 
     f = tmp_path / "a.m"
     f.write_text("function a()\nend\n", encoding="utf-8")
@@ -1154,23 +1142,13 @@ def test_review_r3_bom_coordinates_generic_vs_matlab_and_safedelete_op_whitelist
     assert f_gen.read_bytes() == b"\xef\xbb\xbfXbc\n"
 
     # High #1: MATLAB LS strips UTF-8 BOM in document positions (so col 0..1 replaces 'a' -> BOM+"Xbc")
-    ls_matlab = object.__new__(MatlabLanguageServer)
-    ls_matlab.repository_root_path = str(tmp_path)
-    ls_matlab.server_started = True
-    ls_matlab.open_file_buffers = {}
-    ls_matlab._encoding = "utf-8"
-    ls_matlab.language_id = "matlab"
-    ls_matlab.server = MagicMock()
-    ls_matlab.server.is_running.return_value = True
-    ls_matlab._server_supports_safe_delete = True
-    ls_matlab._index_workspace_enabled = True
+    ls_matlab, _ = _make_started_matlab_ls(tmp_path, index_workspace=True)
     ls_matlab._raw_document_symbols_cache = {}
     ls_matlab._document_symbols_cache = {}
     ls_matlab._published_diagnostics = {}
     ls_matlab._published_diagnostics_generation_by_uri = {}
     ls_matlab._published_diagnostics_generation = 0
     ls_matlab._published_diagnostics_condition = threading.Condition()
-    ls_matlab._ensure_reservation_state()
     ls_matlab.sync_after_workspace_mutation = MagicMock(return_value=MutationSyncResult(synced=True))
 
     f_mat = tmp_path / "matlab_bom.m"

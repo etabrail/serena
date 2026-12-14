@@ -1107,16 +1107,17 @@ class TestWave8HoverCacheOverviewAndExternalDeclaration:
         assert _bound_external_declaration_info(indented_4space_outside, 512) == indented_4space_outside
 
 
-def test_find_field_path_usages_optional_tool_registration_and_jetbrains_exclusion() -> None:
+def test_find_field_path_usages_default_tool_registration_and_jetbrains_exclusion() -> None:
     from serena.config.context_mode import SerenaAgentMode
     from serena.tools import FindFieldPathUsagesTool, ToolRegistry
     from serena.tools.tools_base import ToolMarkerOptional
 
     registry = ToolRegistry()
     assert registry.get_tool_class_by_name("find_field_path_usages") is FindFieldPathUsagesTool
-    assert issubclass(FindFieldPathUsagesTool, ToolMarkerOptional)
+    assert not issubclass(FindFieldPathUsagesTool, ToolMarkerOptional)
     assert FindFieldPathUsagesTool.get_name_from_cls() == "find_field_path_usages"
-    assert FindFieldPathUsagesTool in registry.get_tool_classes_optional()
+    assert FindFieldPathUsagesTool not in registry.get_tool_classes_optional()
+    assert FindFieldPathUsagesTool in registry.get_tool_classes_default_enabled()
 
     jetbrains_mode = SerenaAgentMode.from_name_internal("jetbrains")
     assert "find_field_path_usages" in jetbrains_mode.excluded_tools
@@ -1294,11 +1295,12 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
         OutgoingWorkspaceCallee,
     )
 
-    # 1. Optional tool registration and JetBrains mode exclusion
+    # 1. Default tool registration (non-optional) and JetBrains mode exclusion
     registry = ToolRegistry()
     assert registry.get_tool_class_by_name("find_outgoing_calls") is FindOutgoingCallsTool
-    assert issubclass(FindOutgoingCallsTool, ToolMarkerOptional)
-    assert FindOutgoingCallsTool in registry.get_tool_classes_optional()
+    assert not issubclass(FindOutgoingCallsTool, ToolMarkerOptional)
+    assert FindOutgoingCallsTool not in registry.get_tool_classes_optional()
+    assert FindOutgoingCallsTool in registry.get_tool_classes_default_enabled()
     assert FindOutgoingCallsTool.get_name_from_cls() == "find_outgoing_calls"
     jb_mode = SerenaAgentMode.from_name_internal("jetbrains")
     assert "find_outgoing_calls" in jb_mode.excluded_tools
@@ -1736,3 +1738,482 @@ class TestWave11MatlabQualificationAndAtClassProjection:
         with patch.object(api, "_create_symbol_retriever", return_value=retriever):
             with pytest.raises(ValueError, match="belongs to"):
                 api.safe_delete_symbol("helper", "src/@Widget/Widget.m")
+
+
+def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion() -> None:
+    import json
+    from unittest.mock import MagicMock, patch
+
+    from serena.config.context_mode import SerenaAgentMode
+    from serena.repl.api.lsp_api import LspApi, LspStructShape, LspStructShapeRenderer
+    from serena.tools import GetStructShapeTool, ToolRegistry
+    from serena.tools.tools_base import ToolMarkerOptional
+    from solidlsp.ls import (
+        FieldPathUnresolvedCandidate,
+        SolidLanguageServer,
+        StructShapeFieldNode,
+        StructShapeQueryInfo,
+        StructShapeResult,
+        StructShapeSite,
+    )
+
+    # 1. Default tool registration (non-optional) and JetBrains exclusion
+    registry = ToolRegistry()
+    assert registry.get_tool_class_by_name("get_struct_shape") is GetStructShapeTool
+    assert not issubclass(GetStructShapeTool, ToolMarkerOptional)
+    assert GetStructShapeTool not in registry.get_tool_classes_optional()
+    assert GetStructShapeTool in registry.get_tool_classes_default_enabled()
+    assert GetStructShapeTool.get_name_from_cls() == "get_struct_shape"
+
+    jb_mode = SerenaAgentMode.from_name_internal("jetbrains")
+    assert "get_struct_shape" in jb_mode.excluded_tools
+
+    # 2. Default SolidLanguageServer returns unsupported for non-MATLAB language servers
+    class _DummyLS(SolidLanguageServer):
+        def _create_base_initialize_params(self) -> dict:
+            return {}
+
+        def _start_server(self) -> None:
+            pass
+
+    dummy_ls = object.__new__(_DummyLS)
+    assert dummy_ls.supports_struct_shape_for_server() is False
+    default_res = dummy_ls.request_struct_shape_with_status("foo.py", 0, 0, max_depth=3)
+    assert default_res.status == "unsupported"
+    assert default_res.produced_status == "unsupported"
+    assert default_res.consumed_status == "unsupported"
+    assert default_res.max_depth == 3
+    assert default_res.fields == {}
+
+    # 3. Build a rich partial StructShapeResult for renderer tests
+    r_q = {"start": {"line": 2, "character": 10}, "end": {"line": 2, "character": 13}}
+    r_p = {"start": {"line": 5, "character": 4}, "end": {"line": 5, "character": 32}}
+    r_r = {"start": {"line": 12, "character": 8}, "end": {"line": 12, "character": 30}}
+    r_c = {"start": {"line": 11, "character": 7}, "end": {"line": 11, "character": 31}}
+
+    leaf_node = StructShapeFieldNode(
+        name="cfoMax",
+        path="channel.cfoMax",
+        produced="always",
+        consumed="optional",
+        has_existence_check=True,
+        status="complete",
+        producer_count=1,
+        reader_count=1,
+        existence_check_count=1,
+        producers=[
+            StructShapeSite(
+                uri="file:///repo/config.m",
+                relative_path="config.m",
+                range=r_p,
+                expression="cfg.channel.cfoMax = 100",
+                enclosing_scope="config",
+                syntax_kind="dotted_write",
+                conditional=False,
+            )
+        ],
+        readers=[
+            StructShapeSite(
+                uri="file:///repo/run.m",
+                relative_path="run.m",
+                range=r_r,
+                expression="cfg.channel.cfoMax",
+                enclosing_scope="run",
+                syntax_kind="helper_read",
+                conditional=True,
+                via_helper="getField",
+            )
+        ],
+        existence_checks=[
+            StructShapeSite(
+                uri="file:///repo/run.m",
+                relative_path="run.m",
+                range=r_c,
+                expression="isfield(cfg.channel, 'cfoMax')",
+                enclosing_scope="run",
+                syntax_kind="isfield_literal",
+                conditional=False,
+            )
+        ],
+    )
+    container_node = StructShapeFieldNode(
+        name="channel",
+        path="channel",
+        produced="always",
+        consumed="required",
+        has_existence_check=False,
+        status="complete",
+        producer_count=0,
+        reader_count=0,
+        existence_check_count=0,
+        children={"cfoMax": leaf_node},
+    )
+    partial_res = StructShapeResult(
+        status="partial",
+        reason="Dynamic field read cfg.channel.(k) detected in inspect.m while traversing consumer graph.",
+        query=StructShapeQueryInfo(
+            uri="file:///repo/config.m",
+            relative_path="config.m",
+            range=r_q,
+            root_variable="cfg",
+            prefix_path=[],
+            canonical_prefix="",
+            enclosing_scope="config",
+            origins=["config:cfg"],
+        ),
+        produced_status="complete",
+        consumed_status="partial",
+        max_depth=4,
+        truncated_by_depth=False,
+        field_count=2,
+        fields={"channel": container_node},
+        unresolved_candidates=[
+            FieldPathUnresolvedCandidate(
+                uri="file:///repo/inspect.m",
+                relative_path="inspect.m",
+                range=r_r,
+                expression="cfg.channel.(k)",
+                category="reader",
+                kind="dynamic_field_access",
+                reason="Dynamic key",
+            )
+        ],
+    )
+
+    mock_agent = MagicMock()
+    mock_agent.serena_config.default_max_tool_answer_chars = 100_000
+
+    # Complete status emits no WARNING
+    complete_res = StructShapeResult(
+        status="complete",
+        query=partial_res.query,
+        produced_status="complete",
+        consumed_status="complete",
+        max_depth=4,
+        truncated_by_depth=False,
+        field_count=2,
+        fields={"channel": container_node},
+    )
+    assert LspApi._format_struct_shape_completeness_warning(complete_res) is None
+    complete_rendered = LspStructShape(
+        complete_res, LspStructShapeRenderer(mock_agent, -1), include_sites=True, completeness_warning=None
+    ).represent()
+    assert not complete_rendered.startswith("WARNING:")
+    assert json.loads(complete_rendered)["status"] == "complete"
+
+    # Partial status: full render with sites vs include_sites=False (starts at tier 2 without sites)
+    warning = LspApi._format_struct_shape_completeness_warning(partial_res)
+    assert warning is not None and warning.startswith("WARNING: Struct-shape results are partial")
+    assert "produced=complete" in warning and "consumed=partial" in warning
+
+    full_rendered = LspStructShape(
+        partial_res, LspStructShapeRenderer(mock_agent, -1), include_sites=True, completeness_warning=warning
+    ).represent()
+    assert full_rendered.startswith(warning + "\n")
+    full_parsed = json.loads(full_rendered.split("\n", 1)[1])
+    leaf_json = full_parsed["fields"]["channel"]["children"]["cfoMax"]
+    assert leaf_json["producers"][0]["relative_path"] == "config.m"
+    assert leaf_json["readers"][0]["via_helper"] == "getField"
+    assert leaf_json["existence_checks"][0]["syntax_kind"] == "isfield_literal"
+
+    no_sites_rendered = LspStructShape(
+        partial_res, LspStructShapeRenderer(mock_agent, -1), include_sites=False, completeness_warning=warning
+    ).represent()
+    assert no_sites_rendered.startswith(warning + "\n")
+    no_sites_parsed = json.loads(no_sites_rendered.split("\n", 1)[1])
+    leaf_no_sites = no_sites_parsed["fields"]["channel"]["children"]["cfoMax"]
+    assert "producers" not in leaf_no_sites
+    assert "readers" not in leaf_no_sites
+    assert "existence_checks" not in leaf_no_sites
+    assert leaf_no_sites["producer_count"] == 1
+    assert len(no_sites_rendered) < len(full_rendered)
+
+    # 4. Progressive tier truncation & budget-aware WARNING reservation (NEVER exceeds max_answer_chars)
+    tier2_budget = len(no_sites_rendered) + 60
+    assert tier2_budget < len(full_rendered)
+    rendered_t2 = LspStructShape(
+        partial_res, LspStructShapeRenderer(mock_agent, tier2_budget), include_sites=True, completeness_warning=warning
+    ).represent()
+    assert rendered_t2.startswith("WARNING:")
+    assert "Compact struct shape (sites omitted):" in rendered_t2
+    assert len(rendered_t2) <= tier2_budget
+
+    # Flat path map tier
+    flat_budget = len(no_sites_rendered) - 10
+    rendered_t3 = LspStructShape(
+        partial_res, LspStructShapeRenderer(mock_agent, flat_budget), include_sites=True, completeness_warning=warning
+    ).represent()
+    assert rendered_t3.startswith("WARNING:")
+    assert "Flat struct shape map:" in rendered_t3
+    assert "channel.cfoMax" in rendered_t3
+    assert len(rendered_t3) <= flat_budget
+
+    # Tight / tiny budgets must ALWAYS preserve WARNING: AND satisfy len(rendered) <= budget
+    for small_budget in (260, 180, 120, 80, 40, 20, 8):
+        rendered_small = LspStructShape(
+            partial_res,
+            LspStructShapeRenderer(mock_agent, small_budget),
+            include_sites=True,
+            completeness_warning=warning,
+        ).represent()
+        assert rendered_small.startswith("WARNING:"), f"budget={small_budget}: {rendered_small!r}"
+        assert len(rendered_small) <= small_budget, f"budget={small_budget}, len={len(rendered_small)}: {rendered_small!r}"
+    assert (
+        LspStructShape(
+            partial_res,
+            LspStructShapeRenderer(mock_agent, 8),
+            include_sites=True,
+            completeness_warning=warning,
+        ).represent()
+        == "WARNING:"
+    )
+
+    # L1: budgets <= 0 (other than -1 default) and 1..7 for warning-bearing results raise ValueError
+    for invalid_budget in (-2, 0, 1, 7):
+        with pytest.raises(ValueError, match="max_answer_chars"):
+            LspStructShape(
+                partial_res,
+                LspStructShapeRenderer(mock_agent, invalid_budget),
+                include_sites=True,
+                completeness_warning=warning,
+            ).represent()
+
+    # L2: minimal summary tier preserves truncated_by_depth=true
+    trunc_complete = StructShapeResult(
+        status="complete",
+        workspace_scope="closed_world_indexed_workspace",
+        query=partial_res.query,
+        produced_status="complete",
+        consumed_status="complete",
+        max_depth=1,
+        truncated_by_depth=True,
+        field_count=2,
+        fields={"channel": container_node},
+    )
+    minimal_rendered = LspStructShape(
+        trunc_complete,
+        LspStructShapeRenderer(mock_agent, 160),
+        include_sites=True,
+        completeness_warning=None,
+    ).represent()
+    assert "truncated_by_depth=true" in minimal_rendered
+    assert len(minimal_rendered) <= 160
+
+    # M9: rendered dropped_locations omits raw outside/symlinked filesystem paths
+    from solidlsp.ls import DroppedReferenceLocation
+
+    dropped_res = StructShapeResult(
+        status="partial",
+        reason="Filtered out 1 location(s).",
+        workspace_scope="closed_world_indexed_workspace",
+        query=partial_res.query,
+        produced_status="partial",
+        consumed_status="complete",
+        max_depth=4,
+        truncated_by_depth=False,
+        field_count=0,
+        fields={},
+        dropped_locations=[DroppedReferenceLocation(uri="file:///secret/outside.m", path="/secret/outside.m", reason="outside_repository")],
+    )
+    dropped_warning = LspApi._format_struct_shape_completeness_warning(dropped_res)
+    dropped_rendered = LspStructShape(
+        dropped_res,
+        LspStructShapeRenderer(mock_agent, -1),
+        include_sites=True,
+        completeness_warning=dropped_warning,
+    ).represent()
+    assert "/secret/outside.m" not in dropped_rendered
+    dropped_json = json.loads(dropped_rendered.split("\n", 1)[1])
+    assert dropped_json["dropped_locations_count"] == 1
+    assert dropped_json["dropped_locations"] == [{"reason": "outside_repository"}]
+
+    # 5. LspApi.get_struct_shape: UTF-16 emoji offset + containing_symbol_name_path + strict max_depth validation
+    mock_project = MagicMock()
+    mock_agent.get_active_project_or_raise.return_value = mock_project
+    mock_agent.get_language_backend.return_value.is_lsp.return_value = True
+
+    retriever = MagicMock()
+    captured: list[tuple[str, int, int, int]] = []
+
+    def fake_get_shape(relative_file_path: str, line: int, column: int, max_depth: int = 4) -> StructShapeResult:
+        captured.append((relative_file_path, line, column, max_depth))
+        return partial_res
+
+    retriever.get_struct_shape.side_effect = fake_get_shape
+    fake_symbol = MagicMock()
+    fake_symbol.get_body_line_numbers_or_raise.return_value = (10, 14)
+    retriever.find_unique.return_value = fake_symbol
+
+    fake_editor = MagicMock()
+    # Line 10 = header, Line 11 = blank, Line 12 = '    "😀"; s = cfg.channel;'
+    # Code points before channel: len('    "😀"; s = cfg.') == 17 -> UTF-16 col = 18
+    fake_editor.read_file.return_value = 'function demo(cfg)\n\n    "😀"; s = cfg.channel;\nend\n'
+
+    api = LspApi(mock_agent)
+    for bad_depth in (1.5, True, False, 0, -1, 9, "4"):
+        with pytest.raises(ValueError, match="max_depth"):
+            api.get_struct_shape(relative_path="run.m", regex=r"(cfg)", max_depth=bad_depth)  # type: ignore[arg-type]
+
+    with (
+        patch.object(api, "_create_symbol_retriever", return_value=retriever),
+        patch.object(api, "_create_ls_code_editor", return_value=fake_editor),
+    ):
+        shape_obj = api.get_struct_shape(
+            relative_path="run.m",
+            regex=r"s = cfg\.(channel);",
+            containing_symbol_name_path="demo",
+            max_depth=3,
+            include_sites=False,
+        )
+    assert captured == [("run.m", 12, 18, 3)]
+    assert shape_obj.result is partial_res
+    assert shape_obj.include_sites is False
+    mock_project.validate_relative_path.assert_called_with("run.m", require_not_ignored=True)
+
+    # H4: LspApi.get_struct_shape rejects '..' traversal, absolute paths, and ignored/untrusted symlinked paths BEFORE read_file!
+    import os
+
+    fake_editor.read_file.reset_mock()
+    retriever.get_struct_shape.reset_mock()
+    for bad_rel in ("../outside.m", "sub/../run.m", os.path.abspath("run.m")):
+        with pytest.raises(ValueError):
+            api.get_struct_shape(relative_path=bad_rel, regex=r"(cfg)")
+    assert fake_editor.read_file.call_count == 0
+    assert retriever.get_struct_shape.call_count == 0
+
+    mock_project.validate_relative_path.side_effect = ValueError("Path ignored/secret.m is ignored")
+    with (
+        patch.object(api, "_create_symbol_retriever", return_value=retriever),
+        patch.object(api, "_create_ls_code_editor", return_value=fake_editor),
+        pytest.raises(ValueError, match="ignored"),
+    ):
+        api.get_struct_shape(relative_path="ignored/secret.m", regex=r"(cfg)")
+    assert fake_editor.read_file.call_count == 0
+    assert retriever.get_struct_shape.call_count == 0
+
+
+def test_lsp_api_get_struct_shape_rejects_untrusted_symlink_before_read(tmp_path) -> None:
+    """H4: Real filesystem untrusted internal symlink/junction is rejected by LspApi.get_struct_shape before reading/opening."""
+    import os
+    import subprocess
+    import sys
+    from unittest.mock import patch
+
+    from serena.repl.api.lsp_api import LspApi
+
+    repo_root = tmp_path / "repo"
+    real_dir = repo_root / "real_dir"
+    real_dir.mkdir(parents=True)
+    (real_dir / "ok.m").write_text("function s = ok()\ns = struct('a', 1);\nend\n", encoding="utf-8")
+
+    link_dir = repo_root / "linked_dir"
+    created_link = False
+    try:
+        if sys.platform == "win32":
+            proc = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link_dir), str(real_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            created_link = proc.returncode == 0 and link_dir.exists()
+        else:
+            os.symlink(str(real_dir), str(link_dir), target_is_directory=True)
+            created_link = link_dir.exists()
+    except OSError:
+        created_link = False
+
+    if not created_link:
+        pytest.skip("Unable to create directory symlink or junction on this host")
+
+    mock_project = MagicMock()
+    mock_project.project_root = str(repo_root)
+    mock_project.is_trusted.return_value = False
+    mock_project.validate_relative_path.return_value = None
+
+    mock_agent = MagicMock()
+    mock_agent.get_active_project_or_raise.return_value = mock_project
+    mock_agent.get_language_backend.return_value.is_lsp.return_value = True
+
+    fake_editor = MagicMock()
+    fake_retriever = MagicMock()
+    api = LspApi(mock_agent)
+
+    with (
+        patch.object(api, "_create_symbol_retriever", return_value=fake_retriever),
+        patch.object(api, "_create_ls_code_editor", return_value=fake_editor),
+        pytest.raises(ValueError, match="symlink/junction"),
+    ):
+        api.get_struct_shape(relative_path="linked_dir/ok.m", regex=r"(s)")
+
+    assert fake_editor.read_file.call_count == 0
+    assert fake_retriever.get_struct_shape.call_count == 0
+
+
+def test_find_referencing_symbols_with_status_preserves_uncertainty_when_kind_filter_empties_references() -> None:
+    from solidlsp.ls import (
+        DroppedReferenceLocation,
+        ReferencingSymbolsResult,
+        UnresolvedReferenceCandidate,
+    )
+    from solidlsp.ls import ReferenceInSymbol as LSPReferenceInSymbol
+
+    project = MagicMock()
+    ls_manager = MagicMock()
+    lang_server = MagicMock()
+    ls_manager.get_language_server.return_value = lang_server
+    project.get_language_server_manager_or_raise.return_value = ls_manager
+    retriever = LanguageServerSymbolRetriever(project)
+
+    rng: ls_types.Range = {"start": {"line": 4, "character": 8}, "end": {"line": 4, "character": 16}}
+    fn_symbol: ls_types.UnifiedSymbolInformation = {
+        "name": "callerFn",
+        "kind": SymbolKind.Function,
+        "range": rng,
+        "selectionRange": rng,
+        "location": {
+            "uri": "file:///repo/caller.m",
+            "range": rng,
+            "absolutePath": "/repo/caller.m",
+            "relativePath": "caller.m",
+        },
+        "children": [],
+    }
+    cand = UnresolvedReferenceCandidate(
+        uri="file:///repo/condCaller.m",
+        relative_path="condCaller.m",
+        range=rng,
+        expression="sharedFn",
+        reason="Unresolved conditional import",
+    )
+    dropped = DroppedReferenceLocation(uri="", reason="ignored_path")
+    lang_server.request_referencing_symbols_with_status.return_value = ReferencingSymbolsResult(
+        references=[LSPReferenceInSymbol(symbol=fn_symbol, line=4, character=8)],
+        status="partial",
+        reason="1 candidate reference unresolved",
+        failed_files=["broken.m"],
+        skipped_files=["huge.m"],
+        unresolved_candidates=[cand],
+        symbol_scope="workspace",
+        dropped_locations=[dropped],
+    )
+
+    target_loc = LanguageServerSymbolLocation("src/sharedFn.m", 0, 9)
+
+    filtered_include = retriever.find_referencing_symbols_with_status_by_location(target_loc, include_kinds=[SymbolKind.Class])
+    assert filtered_include.references == []
+    assert filtered_include.status == "partial"
+    assert filtered_include.symbol_scope == "workspace"
+    assert filtered_include.reason == "1 candidate reference unresolved"
+    assert filtered_include.unresolved_candidates == [cand]
+    assert filtered_include.failed_files == ["broken.m"]
+    assert filtered_include.skipped_files == ["huge.m"]
+    assert filtered_include.dropped_locations == [dropped]
+
+    filtered_exclude = retriever.find_referencing_symbols_with_status_by_location(target_loc, exclude_kinds=[SymbolKind.Function])
+    assert filtered_exclude.references == []
+    assert filtered_exclude.status == "partial"
+    assert filtered_exclude.unresolved_candidates == [cand]
+    assert filtered_exclude.failed_files == ["broken.m"]
+    assert filtered_exclude.skipped_files == ["huge.m"]
+    assert filtered_exclude.dropped_locations == [dropped]

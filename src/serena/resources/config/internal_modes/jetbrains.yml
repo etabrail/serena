@@ -10,6 +10,7 @@ excluded_tools:
   - find_declaration
   - find_implementations
   - find_field_path_usages
+  - get_struct_shape
   - find_outgoing_calls
   - get_diagnostics_for_file
   - get_diagnostics_for_symbol

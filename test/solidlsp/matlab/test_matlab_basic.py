@@ -7,13 +7,15 @@ like request_document_symbols using the MATLAB test repository.
 Requirements:
     - MATLAB R2021b or later must be installed
     - MATLAB_PATH environment variable should be set to MATLAB installation directory
-    - Node.js and npm must be installed
+    - SERENA_TEST_MATLAB_SERVER_SCRIPT must point to the built maintained server script (out/index.js)
+    - Node.js must be installed
 """
 
 import os
 import shutil
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -27,13 +29,23 @@ from test.conftest import create_default_serena_config, language_server_tests_en
 from test.solidlsp.conftest import format_symbol_for_assert, has_malformed_name, request_all_symbols
 from test.solidlsp.util.diagnostics import assert_file_diagnostics
 
-# Skip all tests if MATLAB is not available
+# Skip all tests if MATLAB or SERENA_TEST_MATLAB_SERVER_SCRIPT is not configured
 pytestmark = pytest.mark.matlab
 
+_MATLAB_SKIP_REASON = "MATLAB tests are disabled (MATLAB installation or SERENA_TEST_MATLAB_SERVER_SCRIPT not configured)"
 
-@pytest.mark.skipif(
-    not language_server_tests_enabled(LanguageServerId.MATLAB), reason="MATLAB tests are disabled (MATLAB installation not found)"
-)
+
+def _matlab_test_ls_settings(**overrides: Any) -> dict[LanguageServerId, dict[str, Any]]:
+    server_script = os.environ.get("SERENA_TEST_MATLAB_SERVER_SCRIPT")
+    assert server_script is not None and server_script.strip(), (
+        "SERENA_TEST_MATLAB_SERVER_SCRIPT must be set to run live MATLAB integration tests"
+    )
+    settings: dict[str, Any] = {"server_script": server_script}
+    settings.update(overrides)
+    return {LanguageServerId.MATLAB: settings}
+
+
+@pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.MATLAB), reason=_MATLAB_SKIP_REASON)
 class TestMatlabLanguageServerBasics:
     """Test basic functionality of the MATLAB language server."""
 
@@ -107,9 +119,7 @@ class TestMatlabLanguageServerBasics:
         assert definitions[0]["uri"].endswith("crossTreeFunction.m")
 
 
-@pytest.mark.skipif(
-    not language_server_tests_enabled(LanguageServerId.MATLAB), reason="MATLAB tests are disabled (MATLAB installation not found)"
-)
+@pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.MATLAB), reason=_MATLAB_SKIP_REASON)
 class TestMatlabLanguageServerReferences:
     """Test find references functionality of the MATLAB language server."""
 
@@ -175,9 +185,6 @@ class TestMatlabLanguageServerReferences:
         language_server: SolidLanguageServer,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        if not language_server._supports_pull_diagnostics():
-            pytest.skip("MATLAB language server did not negotiate pull diagnostics")
-
         # Real warm-up call before measuring timing and spying on published fallback.
         warmup_diagnostics = language_server.request_text_document_diagnostics("src/crossTreeFunction.m", min_severity=4)
         assert warmup_diagnostics == []
@@ -200,38 +207,6 @@ class TestMatlabLanguageServerReferences:
         assert language_server._is_pull_diagnostics_authoritative()
         assert wait_calls == 0
         assert elapsed < 2.0, f"Clean file pull diagnostics unexpectedly stalled for {elapsed:.2f}s"
-
-    @pytest.mark.parametrize("repo_path", [LanguageServerId.MATLAB], indirect=True)
-    def test_non_pull_diagnostics_uses_published_fallback(self, repo_path, monkeypatch: pytest.MonkeyPatch) -> None:
-        orig_create_base_initialize_params = MatlabLanguageServer._create_base_initialize_params
-
-        def create_legacy_initialize_params(ls_self: MatlabLanguageServer) -> dict:
-            params = orig_create_base_initialize_params(ls_self)
-            params["capabilities"]["textDocument"].pop("diagnostic", None)
-            return params
-
-        with monkeypatch.context() as mp:
-            mp.setattr(MatlabLanguageServer, "_create_base_initialize_params", create_legacy_initialize_params)
-            with start_ls_context(LanguageServerId.MATLAB, repo_path=str(repo_path)) as language_server:
-                assert not language_server._supports_pull_diagnostics()
-                assert not language_server._is_pull_diagnostics_authoritative()
-
-                pull_calls = 0
-                orig_pull = language_server.server.send.text_document_diagnostic
-
-                def spy_pull(*args, **kwargs):
-                    nonlocal pull_calls
-                    pull_calls += 1
-                    return orig_pull(*args, **kwargs)
-
-                mp.setattr(language_server.server.send, "text_document_diagnostic", spy_pull)
-
-                diagnostics = language_server.request_text_document_diagnostics("diagnostics_sample.m", min_severity=1)
-
-                assert pull_calls == 0
-                assert len(diagnostics) >= 1
-                assert any(d.get("code") in {"NOPAR2", "RESWD"} and d.get("severity") == 1 for d in diagnostics), diagnostics
-                assert all(d.get("severity") == 1 for d in diagnostics), diagnostics
 
 
 REFS_TEST_REPO = Path(__file__).parent.parent.parent / "resources" / "repos" / "matlab" / "refs_test_repo"
@@ -264,15 +239,14 @@ def _create_matlab_refs_project(repo_root: Path) -> Project:
         encoding="utf-8",
     )
     config = create_default_serena_config()
+    config.ls_specific_settings = _matlab_test_ls_settings()
     config.trusted_project_path_patterns = [str(repo_root)]
     project = Project.load(str(repo_root), serena_config=config)
     project.create_language_server_manager()
     return project
 
 
-@pytest.mark.skipif(
-    not language_server_tests_enabled(LanguageServerId.MATLAB), reason="MATLAB tests are disabled (MATLAB installation not found)"
-)
+@pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.MATLAB), reason=_MATLAB_SKIP_REASON)
 class TestMatlabCrossFileReferencesAndDiagnostics:
     """Isolated clean live MATLAB R2026b acceptance tests for cross-file references and symbol diagnostics."""
 
@@ -284,12 +258,6 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
         try:
             ls = project.get_language_server_manager_or_raise().get_language_server("Calculator.m")
             assert isinstance(ls, MatlabLanguageServer)
-            if os.environ.get("MATLAB_EXTENSION_PATH"):
-                assert ls._supports_cross_file_references(), (
-                    "Configured MATLAB_EXTENSION_PATH must negotiate experimental.matlabCrossFileReferences v1"
-                )
-            elif not ls._supports_cross_file_references():
-                pytest.skip("Default upstream MATLAB language server does not advertise experimental.matlabCrossFileReferences v1")
 
             assert ls._is_index_workspace_enabled() is True
             assert ls.supports_reference_diagnostics() is True
@@ -426,9 +394,7 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
             project.get_language_server_manager_or_raise().stop_all()
 
 
-@pytest.mark.skipif(
-    not language_server_tests_enabled(LanguageServerId.MATLAB), reason="MATLAB tests are disabled (MATLAB installation not found)"
-)
+@pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.MATLAB), reason=_MATLAB_SKIP_REASON)
 class TestMatlabLanguageServerImplementations:
     """Live end-to-end Wave 4 tests for MATLAB find_implementations across SolidLSP, REPL, and MCP."""
 
@@ -602,6 +568,7 @@ class TestMatlabLanguageServerImplementations:
         )
 
         serena_config = create_default_serena_config()
+        serena_config.ls_specific_settings = _matlab_test_ls_settings()
         project = Project(
             project_root=str(repo_root),
             project_config=ProjectConfig(
@@ -616,8 +583,7 @@ class TestMatlabLanguageServerImplementations:
             agent.execute_task(lambda: None)
             ls = project.get_language_server_manager_or_raise().get_language_server("Base.m")
             assert isinstance(ls, MatlabLanguageServer)
-            if not ls.supports_implementation_request_for_server():
-                pytest.skip("Connected MATLAB language server does not advertise Wave 4 experimental.matlabImplementations v1")
+            assert ls.supports_implementation_request_for_server() is True
 
             api = LspApi(agent)
             tool = agent.get_tool(FindImplementationsTool)
@@ -722,7 +688,7 @@ class TestMatlabLanguageServerImplementations:
 
         # K. index_workspace=False fails closed with explicit unsupported warning on both REPL & MCP
         disabled_config = create_default_serena_config()
-        disabled_config.ls_specific_settings = {LanguageServerId.MATLAB: {"index_workspace": False}}
+        disabled_config.ls_specific_settings = _matlab_test_ls_settings(index_workspace=False)
         disabled_project = Project(
             project_root=str(repo_root),
             project_config=ProjectConfig(
@@ -749,9 +715,7 @@ class TestMatlabLanguageServerImplementations:
             disabled_agent.on_shutdown()
 
 
-@pytest.mark.skipif(
-    not language_server_tests_enabled(LanguageServerId.MATLAB), reason="MATLAB tests are disabled (MATLAB installation not found)"
-)
+@pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.MATLAB), reason=_MATLAB_SKIP_REASON)
 class TestMatlabLanguageServerSafeDelete:
     @pytest.mark.matlab
     def test_wave5_safe_delete_end_to_end_repl_and_mcp(self, tmp_path: Path) -> None:
@@ -894,6 +858,7 @@ class TestMatlabLanguageServerSafeDelete:
         toctou_fn.write_text("function toctouFn()\nend\n", encoding="utf-8")
 
         serena_config = create_default_serena_config()
+        serena_config.ls_specific_settings = _matlab_test_ls_settings()
         project = Project(
             project_root=str(repo_root),
             project_config=ProjectConfig(
@@ -908,8 +873,7 @@ class TestMatlabLanguageServerSafeDelete:
             agent.execute_task(lambda: None)
             ls = project.get_language_server_manager_or_raise().get_language_server("+pkg/deadFn.m")
             assert isinstance(ls, MatlabLanguageServer)
-            if not ls._supports_safe_delete():
-                pytest.skip("Connected MATLAB LS does not advertise experimental.matlabSafeDelete v1")
+            assert ls._is_index_workspace_enabled() is True
 
             api = LspApi(agent)
             tool = agent.get_tool(SafeDeleteSymbol)
@@ -1005,7 +969,7 @@ class TestMatlabLanguageServerSafeDelete:
 
         # E. index_workspace=False fails closed via both REPL & MCP (never falls back to text-only delete!)
         disabled_config = create_default_serena_config()
-        disabled_config.ls_specific_settings = {LanguageServerId.MATLAB: {"index_workspace": False}}
+        disabled_config.ls_specific_settings = _matlab_test_ls_settings(index_workspace=False)
         disabled_project = Project(
             project_root=str(repo_root),
             project_config=ProjectConfig(
@@ -1030,9 +994,7 @@ class TestMatlabLanguageServerSafeDelete:
             disabled_agent.on_shutdown()
 
 
-@pytest.mark.skipif(
-    not language_server_tests_enabled(LanguageServerId.MATLAB), reason="MATLAB tests are disabled (MATLAB installation not found)"
-)
+@pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.MATLAB), reason=_MATLAB_SKIP_REASON)
 class TestMatlabLanguageServerRename:
     """Live end-to-end Wave 6 tests for MATLAB rename_symbol, @Class folder rename, & MathWorks 10-step validator."""
 
@@ -1168,6 +1130,7 @@ class TestMatlabLanguageServerRename:
         toctou_rename.write_text("function y = toctouRename(x)\n    y = x;\nend\n", encoding="utf-8")
 
         serena_config = create_default_serena_config()
+        serena_config.ls_specific_settings = _matlab_test_ls_settings()
         project = Project(
             project_root=str(repo_root),
             project_config=ProjectConfig(
@@ -1182,8 +1145,7 @@ class TestMatlabLanguageServerRename:
             agent.execute_task(lambda: None)
             ls = project.get_language_server_manager_or_raise().get_language_server("+pkg/oldFn.m")
             assert isinstance(ls, MatlabLanguageServer)
-            if not ls._supports_cross_file_rename():
-                pytest.skip("Connected MATLAB LS does not advertise experimental.matlabCrossFileRename v1")
+            assert ls._is_index_workspace_enabled() is True
 
             api = LspApi(agent)
             tool = agent.get_tool(RenameSymbolTool)
@@ -1278,7 +1240,7 @@ class TestMatlabLanguageServerRename:
 
         # I. index_workspace=False fails closed via BOTH REPL and MCP (never falls back to stock textDocument/rename!)
         disabled_config = create_default_serena_config()
-        disabled_config.ls_specific_settings = {LanguageServerId.MATLAB: {"index_workspace": False}}
+        disabled_config.ls_specific_settings = _matlab_test_ls_settings(index_workspace=False)
         disabled_project = Project(
             project_root=str(repo_root),
             project_config=ProjectConfig(
@@ -1303,9 +1265,7 @@ class TestMatlabLanguageServerRename:
             disabled_agent.on_shutdown()
 
 
-@pytest.mark.skipif(
-    not language_server_tests_enabled(LanguageServerId.MATLAB), reason="MATLAB tests are disabled (MATLAB installation not found)"
-)
+@pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.MATLAB), reason=_MATLAB_SKIP_REASON)
 class TestMatlabLanguageServerDefinitionWave7:
     """Live end-to-end Wave 7 tests for semantic MATLAB find_declaration / matlab/definitionWithStatus."""
 
@@ -1479,10 +1439,6 @@ class TestMatlabLanguageServerDefinitionWave7:
 
             ls = agent.get_active_project_or_raise().get_language_server_manager_or_raise().get_language_server("runNavigation.m")
             assert isinstance(ls, MatlabLanguageServer)
-            if os.environ.get("MATLAB_EXTENSION_PATH"):
-                assert ls._supports_definition_status(), "Configured MATLAB_EXTENSION_PATH must negotiate experimental.matlabDefinition v1"
-            elif not ls._supports_definition_status():
-                pytest.skip("Default upstream MATLAB language server does not advertise experimental.matlabDefinition v1")
 
             # A. Static method call -> exact Method symbol (NOT enclosing Class!)
             static_sym = api.find_declaration("runNavigation.m", r"aa\.internal\.validate\.(finiteRealScalar)\(1\)").symbol
@@ -1580,7 +1536,7 @@ class TestMatlabLanguageServerDefinitionWave7:
         # Run BOTH with index_workspace=True AND index_workspace=False (verifying targeted on-demand mode!)
         for idx_enabled, proj_name in [(True, "matlab_wave7_def_on"), (False, "matlab_wave7_def_off")]:
             cfg = create_default_serena_config()
-            cfg.ls_specific_settings = {LanguageServerId.MATLAB: {"index_workspace": idx_enabled}}
+            cfg.ls_specific_settings = _matlab_test_ls_settings(index_workspace=idx_enabled)
             proj = Project(
                 project_root=str(repo_root),
                 project_config=ProjectConfig(
@@ -1598,9 +1554,7 @@ class TestMatlabLanguageServerDefinitionWave7:
                 agent.on_shutdown()
 
 
-@pytest.mark.skipif(
-    not language_server_tests_enabled(LanguageServerId.MATLAB), reason="MATLAB tests are disabled (MATLAB installation not found)"
-)
+@pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.MATLAB), reason=_MATLAB_SKIP_REASON)
 class TestMatlabLanguageServerWave8:
     @pytest.mark.matlab
     def test_wave8_hierarchy_diagnostics_overview_and_hover_end_to_end(self, tmp_path: Path) -> None:
@@ -1713,7 +1667,7 @@ class TestMatlabLanguageServerWave8:
 
         cfg = create_default_serena_config()
         cfg.symbol_info_budget = 10.0
-        cfg.ls_specific_settings = {LanguageServerId.MATLAB: {"index_workspace": True}}
+        cfg.ls_specific_settings = _matlab_test_ls_settings(index_workspace=True)
         proj = Project(
             project_root=str(repo_root),
             project_config=ProjectConfig(
@@ -1811,9 +1765,7 @@ class TestMatlabLanguageServerWave8:
             agent.on_shutdown()
 
 
-@pytest.mark.skipif(
-    not language_server_tests_enabled(LanguageServerId.MATLAB), reason="MATLAB tests are disabled (MATLAB installation not found)"
-)
+@pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.MATLAB), reason=_MATLAB_SKIP_REASON)
 class TestMatlabLanguageServerWave9a:
     @pytest.mark.matlab
     def test_matlab_wave9a_field_path_usages_live(self, tmp_path: Path) -> None:
@@ -1911,14 +1863,12 @@ class TestMatlabLanguageServerWave9a:
         )
 
         cfg_serena = create_default_serena_config()
-        cfg_serena.ls_specific_settings = {LanguageServerId.MATLAB: {"index_workspace": True}}
+        cfg_serena.ls_specific_settings = _matlab_test_ls_settings(index_workspace=True)
         proj = Project(
             project_root=str(repo_root),
             project_config=ProjectConfig(
                 project_name="matlab_wave9a_live",
                 language_servers=[LanguageServerId.MATLAB],
-                included_optional_tools=["find_field_path_usages"],
-                included_apis=["lsp.find_field_path_usages"],
             ),
             serena_config=cfg_serena,
         )
@@ -1928,12 +1878,10 @@ class TestMatlabLanguageServerWave9a:
             agent.execute_task(lambda: None)
             ls = agent.get_active_project_or_raise().get_language_server_manager_or_raise().get_language_server("+cfg/defaultConfig.m")
             assert isinstance(ls, MatlabLanguageServer)
-            if os.environ.get("MATLAB_EXTENSION_PATH"):
-                assert ls._supports_field_paths(), "Configured MATLAB_EXTENSION_PATH must negotiate experimental.matlabFieldPaths v1"
-            elif not ls._supports_field_paths():
-                pytest.skip("Default upstream MATLAB language server does not advertise experimental.matlabFieldPaths v1")
+            assert ls._is_index_workspace_enabled() is True
 
             api = LspApi(agent)
+            assert "find_field_path_usages" in {t.get_name() for t in agent.get_exposed_tool_instances()}
             tool = agent.get_tool(FindFieldPathUsagesTool)
 
             # 1. Clean cross-file flow on `c.channel.cfoMax` with `getField` helper, `isfield`, copy isolation, and disjoint exclusion
@@ -1998,9 +1946,7 @@ class TestMatlabLanguageServerWave9a:
             agent.on_shutdown()
 
 
-@pytest.mark.skipif(
-    not language_server_tests_enabled(LanguageServerId.MATLAB), reason="MATLAB tests are disabled (MATLAB installation not found)"
-)
+@pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.MATLAB), reason=_MATLAB_SKIP_REASON)
 class TestMatlabLanguageServerWave10:
     @pytest.mark.matlab
     def test_matlab_wave10_outgoing_calls_live(self, tmp_path: Path) -> None:
@@ -2080,14 +2026,12 @@ class TestMatlabLanguageServerWave10:
         )
 
         serena_cfg = create_default_serena_config()
-        serena_cfg.ls_specific_settings = {LanguageServerId.MATLAB: {"index_workspace": False}}
+        serena_cfg.ls_specific_settings = _matlab_test_ls_settings(index_workspace=False)
         project = Project(
             project_root=str(repo_root),
             project_config=ProjectConfig(
                 project_name="matlab_wave10_live",
                 language_servers=[LanguageServerId.MATLAB],
-                included_optional_tools=["find_outgoing_calls"],
-                included_apis=["lsp.find_outgoing_calls"],
             ),
             serena_config=serena_cfg,
         )
@@ -2098,14 +2042,10 @@ class TestMatlabLanguageServerWave10:
             agent.execute_task(lambda: None)
             ls = agent.get_active_project_or_raise().get_language_server_manager_or_raise().get_language_server("+pkg/orchestrate.m")
             assert isinstance(ls, MatlabLanguageServer)
-            if os.environ.get("MATLAB_EXTENSION_PATH"):
-                assert ls.supports_outgoing_calls_for_server(), (
-                    "Configured MATLAB_EXTENSION_PATH must negotiate experimental.matlabCallHierarchy v1"
-                )
-            elif not ls.supports_outgoing_calls_for_server():
-                pytest.skip("Connected MATLAB LS does not advertise experimental.matlabCallHierarchy v1")
+            assert ls._is_index_workspace_enabled() is False
 
             api = LspApi(agent)
+            assert "find_outgoing_calls" in {t.get_name() for t in agent.get_exposed_tool_instances()}
             tool = agent.get_tool(FindOutgoingCallsTool)
 
             # 1. Clean depth-1 outgoing calls on `pkg.orchestrate` with include_external=False
@@ -2152,6 +2092,7 @@ class TestMatlabLanguageServerWave10:
 
 
 @pytest.mark.matlab
+@pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.MATLAB), reason=_MATLAB_SKIP_REASON)
 class TestMatlabLanguageServerWave11:
     """Live end-to-end Wave 11 tests: MATLAB package-qualified & @Class-unified find_symbol,
     forced fast-path vs. forced fallback equivalence, and zero unrelated documentSymbol hydration.
@@ -2250,25 +2191,20 @@ class TestMatlabLanguageServerWave11:
             encoding="utf-8",
         )
         (repo_root / "matlab" / "src" / "+pkg" / "@Widget" / "unprototyped.m").write_text(
-            "function out = unprototyped(obj, x)\n"
-            "    out = obj.Prop - x;\n"
-            "end\n",
+            "function out = unprototyped(obj, x)\n    out = obj.Prop - x;\nend\n",
             encoding="utf-8",
         )
         (repo_root / "matlab" / "src" / "+pkg" / "private" / "secret.m").write_text(
-            "function y = secret(x)\n"
-            "    y = x + 42;\n"
-            "end\n",
+            "function y = secret(x)\n    y = x + 42;\nend\n",
             encoding="utf-8",
         )
         (repo_root / "matlab" / "startup.m").write_text(
-            "% symbol-less startup script\n"
-            "disp('ready');\n",
+            "% symbol-less startup script\ndisp('ready');\n",
             encoding="utf-8",
         )
 
         serena_cfg = create_default_serena_config()
-        serena_cfg.ls_specific_settings = {LanguageServerId.MATLAB: {"index_workspace": True}}
+        serena_cfg.ls_specific_settings = _matlab_test_ls_settings(index_workspace=True)
         project = Project(
             project_root=str(repo_root),
             project_config=ProjectConfig(
@@ -2288,12 +2224,7 @@ class TestMatlabLanguageServerWave11:
                 .get_language_server("matlab/src/+aa/+scenario/compile.m")
             )
             assert isinstance(ls, MatlabLanguageServer)
-            if os.environ.get("MATLAB_EXTENSION_PATH"):
-                assert ls.supports_workspace_symbols_narrowing(), (
-                    "Configured MATLAB_EXTENSION_PATH must negotiate experimental.matlabWorkspaceSymbols v1"
-                )
-            elif not ls.supports_workspace_symbols_narrowing():
-                pytest.skip("Connected MATLAB LS does not advertise experimental.matlabWorkspaceSymbols v1")
+            assert ls.supports_workspace_symbols_narrowing() is True
 
             api = LspApi(agent)
             find_tool = agent.get_tool(FindSymbolTool)
@@ -2368,9 +2299,7 @@ class TestMatlabLanguageServerWave11:
             assert len(helper_unscoped) == 1
             assert helper_unscoped[0]["relative_path"].replace("\\", "/") == "matlab/src/+pkg/@Widget/helper.m"
 
-            helper_in_classdef = json.loads(
-                find_tool.apply("helper", relative_path="matlab/src/+pkg/@Widget/Widget.m")
-            )
+            helper_in_classdef = json.loads(find_tool.apply("helper", relative_path="matlab/src/+pkg/@Widget/Widget.m"))
             assert len(helper_in_classdef) == 1
             assert helper_in_classdef[0]["relative_path"].replace("\\", "/") == "matlab/src/+pkg/@Widget/Widget.m"
 
@@ -2383,5 +2312,221 @@ class TestMatlabLanguageServerWave11:
             assert ext_methods["helper"] == "matlab/src/+pkg/@Widget/helper.m"
             assert ext_methods["unprototyped"] == "matlab/src/+pkg/@Widget/unprototyped.m"
             assert api.find_symbol("pkg.Widget", depth=1, max_matches=1).symbols[0].name == "Widget"
+        finally:
+            agent.on_shutdown()
+
+
+@pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.MATLAB), reason=_MATLAB_SKIP_REASON)
+class TestMatlabLanguageServerWave9b:
+    @pytest.mark.matlab
+    def test_matlab_wave9b_struct_shape_live(self, tmp_path: Path) -> None:
+        """
+        Live end-to-end Wave 9b test against MATLAB LS + local MATLAB:
+          1. Default exposure of get_struct_shape without included_optional_tools.
+          2. Complete multi-file produced/consumed shape with always vs conditional (absent branch),
+             required vs optional (early return vs alwaysThrows vs &&), call-site conditionality
+             across functions (optional on outer cfg vs required on inner callee param),
+             shallow copyKnobs merge + consumption, row-string-array for-loop unrolling, and rmfield kill.
+          3. Dynamic taint isolation (unrelated dynamic struct does not taint cfg; dynamic read on dyn
+             keeps produced_status='complete' while downgrading consumed_status='partial').
+          4. Class instance and projected scalar leaf both return status='unsupported'.
+        """
+        import json
+
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.project import Project
+        from serena.repl.api.lsp_api import LspApi
+        from serena.tools import GetStructShapeTool
+        from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+        from solidlsp.ls_config import LanguageServerId
+        from test.conftest import create_default_serena_config
+
+        repo_root = tmp_path / "matlab_wave9b_live"
+        (repo_root / "+cfg").mkdir(parents=True)
+        (repo_root / "+proc").mkdir(parents=True)
+
+        (repo_root / "+cfg" / "makeConfig.m").write_text(
+            "function c = makeConfig(mode)\n"
+            "    c = struct();\n"
+            "    c.waveform.sps = 4;\n"
+            "    c.waveform.rrcBeta = 0.25;\n"
+            "    c.channel.cfoMax = 100;\n"
+            "    c.channel.tempDrop = 999;\n"
+            "    c.channel = rmfield(c.channel, 'tempDrop');\n"
+            "    c.jammer.tone = struct('freq', 0.1);\n"
+            "    if strcmp(mode, 'targeted')\n"
+            "        c.jammer.tone.jitter = 0.02;\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "+proc" / "shapePulse.m").write_text(
+            "function y = shapePulse(wf)\n    y = wf.rrcBeta * 2;\nend\n",
+            encoding="utf-8",
+        )
+        (repo_root / "+proc" / "copyKnobs.m").write_text(
+            "function dst = copyKnobs(dst, src)\n"
+            "    fn = fieldnames(src);\n"
+            "    for fi = 1:numel(fn)\n"
+            "        if ~isfield(dst, fn{fi})\n"
+            "            dst.(fn{fi}) = src.(fn{fi});\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "+proc" / "copySelected.m").write_text(
+            "function dst = copySelected(dst, src, keys)\n"
+            "    for k = keys\n"
+            "        key = char(k);\n"
+            "        if isfield(src, key)\n"
+            "            dst.(key) = src.(key);\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "+proc" / "validateSpec.m").write_text(
+            "function out = validateSpec(spec)\n"
+            "    if ~isfield(spec, 'mustExist') || isempty(spec.mustExist)\n"
+            "        error('Missing mustExist');\n"
+            "    end\n"
+            "    out = spec.mustExist;\n"
+            "    if isfield(spec, 'optFlag') && spec.optFlag\n"
+            "        out = out + 1;\n"
+            "    end\n"
+            '    for k = ["snr", "snrDb"]\n'
+            "        key = char(k);\n"
+            "        if isfield(spec, key)\n"
+            "            out = out + spec.(key);\n"
+            "        end\n"
+            "    end\n"
+            "    if ~isfield(spec, 'afterEarly')\n"
+            "        return;\n"
+            "    end\n"
+            "    out = out + spec.afterEarly;\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "+proc" / "runPipeline.m").write_text(
+            "function out = runPipeline(mode)\n"
+            "    c = cfg.makeConfig(mode);\n"
+            "    x = c.channel.cfoMax;\n"
+            "    if c.waveform.sps ~= 1\n"
+            "        x = x + proc.shapePulse(c.waveform);\n"
+            "    end\n"
+            "    toneCopy = struct();\n"
+            "    toneCopy = proc.copyKnobs(toneCopy, c.jammer.tone);\n"
+            '    toneSel = proc.copySelected(struct(), c.jammer.tone, ["freq", "jitter"]);\n'
+            "    out = x + toneCopy.freq + toneSel.freq;\n"
+            "    if isfield(toneCopy, 'jitter')\n"
+            "        out = out + toneCopy.jitter;\n"
+            "    end\n"
+            "\n"
+            "    spec = struct('mustExist', 1, 'snr', 5);\n"
+            "    out = out + proc.validateSpec(spec);\n"
+            "\n"
+            "    dyn = struct('gain', 2);\n"
+            "    kDyn = mode;\n"
+            "    out = out + dyn.(kDyn);\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "SensorNode.m").write_text(
+            "classdef SensorNode\n"
+            "    properties\n"
+            "        cfoMax (1, 1) double = 10\n"
+            "    end\n"
+            "    methods\n"
+            "        function v = readMax(obj)\n"
+            "            v = obj.cfoMax;\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+
+        cfg_serena = create_default_serena_config()
+        cfg_serena.ls_specific_settings = _matlab_test_ls_settings(index_workspace=True)
+        proj = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(
+                project_name="matlab_wave9b_live",
+                language_servers=[LanguageServerId.MATLAB],
+            ),
+            serena_config=cfg_serena,
+        )
+        cfg_serena.projects = [RegisteredProject.from_project_instance(proj)]
+        agent = SerenaAgent(project="matlab_wave9b_live", serena_config=cfg_serena)
+        try:
+            agent.execute_task(lambda: None)
+            ls = agent.get_active_project_or_raise().get_language_server_manager_or_raise().get_language_server("+cfg/makeConfig.m")
+            assert isinstance(ls, MatlabLanguageServer)
+            assert ls.supports_struct_shape_for_server() is True
+
+            assert "get_struct_shape" in {t.get_name() for t in agent.get_exposed_tool_instances()}
+            api = LspApi(agent)
+            tool = agent.get_tool(GetStructShapeTool)
+
+            # 1. Clean complete shape on `c` in makeConfig.m (isolated from `dyn`)
+            cfg_out = tool.apply(relative_path="+cfg/makeConfig.m", regex=r"function (c) = makeConfig")
+            assert not cfg_out.startswith("WARNING:"), cfg_out
+            cfg_json = json.loads(cfg_out)
+            assert cfg_json["status"] == "complete", cfg_json
+            assert cfg_json["produced_status"] == "complete"
+            assert cfg_json["consumed_status"] == "complete"
+
+            ch_children = cfg_json["fields"]["channel"]["children"]
+            assert ch_children["cfoMax"]["produced"] == "always"
+            assert ch_children["cfoMax"]["consumed"] == "required"
+            assert "tempDrop" not in ch_children, f"rmfield-killed field leaked into shape: {ch_children}"
+
+            wf_children = cfg_json["fields"]["waveform"]["children"]
+            assert wf_children["sps"]["produced"] == "always"
+            assert wf_children["sps"]["consumed"] == "required"
+            # Called under `if c.waveform.sps ~= 1`, so rrcBeta is optional on outer `c`
+            assert wf_children["rrcBeta"]["produced"] == "always"
+            assert wf_children["rrcBeta"]["consumed"] == "optional"
+
+            tone_children = cfg_json["fields"]["jammer"]["children"]["tone"]["children"]
+            assert tone_children["freq"]["produced"] == "always"
+            assert tone_children["freq"]["consumed"] == "required"
+            assert tone_children["jitter"]["produced"] == "conditional"
+            assert tone_children["jitter"]["consumed"] == "optional"
+            assert tone_children["jitter"]["has_existence_check"] is True
+
+            # 2. Inner callee param `wf` in shapePulse.m sees `rrcBeta` as `required`
+            wf_res = api.get_struct_shape("+proc/shapePulse.m", r"function y = shapePulse\((wf)\)").result
+            assert wf_res.status == "complete"
+            assert wf_res.fields["rrcBeta"].consumed == "required"
+
+            # 3. validateSpec `spec` tests alwaysThrows enforcement (required), && guard (optional),
+            #    row-string-array loop unrolling (snr/snrDb optional+checked), and early return (optional)
+            spec_res = api.get_struct_shape("+proc/validateSpec.m", r"function out = validateSpec\((spec)\)").result
+            assert spec_res.status == "complete", spec_res
+            assert spec_res.fields["mustExist"].consumed == "required"
+            assert spec_res.fields["mustExist"].has_existence_check is True
+            assert spec_res.fields["optFlag"].consumed == "optional"
+            assert spec_res.fields["optFlag"].has_existence_check is True
+            assert spec_res.fields["snr"].consumed == "optional"
+            assert spec_res.fields["snr"].has_existence_check is True
+            assert spec_res.fields["snrDb"].consumed == "optional"
+            assert spec_res.fields["snrDb"].has_existence_check is True
+            assert spec_res.fields["afterEarly"].consumed == "optional"
+
+            # 4. Dynamic read on `dyn` keeps produced_status='complete' while downgrading consumed_status='partial'
+            dyn_out = tool.apply("+proc/runPipeline.m", r"(dyn) = struct\('gain', 2\);")
+            assert dyn_out.startswith("WARNING: Struct-shape results are partial"), dyn_out
+            dyn_json = json.loads(dyn_out.split("\n", 1)[1])
+            assert dyn_json["produced_status"] == "complete"
+            assert dyn_json["consumed_status"] == "partial"
+            assert dyn_json["fields"]["gain"]["produced"] == "always"
+
+            # 5. Class instance (`obj` in SensorNode.m) and projected scalar leaf (`c.channel.cfoMax`) return unsupported
+            cls_res = api.get_struct_shape("SensorNode.m", r"function v = readMax\((obj)\)").result
+            assert cls_res.status == "unsupported"
+            leaf_res = api.get_struct_shape("+proc/runPipeline.m", r"x = c\.channel\.(cfoMax);").result
+            assert leaf_res.status == "unsupported"
         finally:
             agent.on_shutdown()

@@ -980,14 +980,26 @@ Supported settings:
 
 #### MATLAB
 
-Serena uses the official MathWorks MATLAB language server from the VS Code extension.
+Serena requires a built maintained MATLAB Language Server implementing `experimental.matlabAnalysisProtocol` v1. Serena does not discover installed VS Code extensions or download stock VSIX packages, and `serena project download-ls-dependencies matlab` only validates configuration and prerequisites.
 
-Supported settings:
+Supported settings (note: use `server_script`, not `ls_path`):
 
 | Setting | Default | Description |
 |---|---|---|
-| `matlab_path` | auto-detected | Path to the MATLAB installation. This overrides `MATLAB_PATH` and auto-detection, but not Serena's managed extension download. |
-| `matlab_extension_version` | `1.3.9` | Override the MathWorks VS Code extension version Serena downloads. |
+| `server_script` | **required** | Absolute path to the built maintained MATLAB Language Server entry script (for example `.../MATLAB-language-server/out/index.js`). A leading `~` is expanded. |
+| `matlab_path` | auto-detected | Path to the local MATLAB installation directory (overrides `MATLAB_PATH` and platform auto-detection). A leading `~` is expanded. |
+| `index_workspace` | `true` | Boolean controlling MATLAB workspace indexing. When `false`, on-demand operations (`find_declaration`, `find_outgoing_calls`) still work while workspace-dependent analysis and mutation operations report their documented limit. |
+
+Example (recommended in global `~/.serena/serena_config.yml` so it applies across all MATLAB projects and worktrees):
+
+```yaml
+ls_specific_settings:
+  matlab:
+    server_script: /absolute/path/to/MATLAB-language-server/out/index.js
+    index_workspace: true
+```
+
+Note that setting `ls_specific_settings.matlab` in a project's `.serena/project.yml` replaces the global `matlab` block completely (per-language replacement rather than per-key merge), so any project-level override must repeat `server_script`.
 
 #### Nix
 

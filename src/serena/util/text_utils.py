@@ -986,7 +986,12 @@ class TextOutputUtils:
         return json.dumps(x, ensure_ascii=False)
 
     @staticmethod
+    def format_too_long_message(n_chars: int) -> str:
+        return f"The answer is too long ({n_chars} characters). You can adjust your query or raise the max_answer_chars parameter."
+
+    @classmethod
     def limit_length(
+        cls,
         result: str,
         max_answer_chars: int,
         shortened_result_factories: list[Callable[[], str]] | None = None,
@@ -1002,9 +1007,7 @@ class TextOutputUtils:
         if max_answer_chars <= 0:
             raise ValueError(f"max_answer_chars must be positive; got: {max_answer_chars=}")
         if (n_chars := len(result)) > max_answer_chars:
-            too_long_msg = (
-                f"The answer is too long ({n_chars} characters). " + "You can adjust your query or raise the max_answer_chars parameter."
-            )
+            too_long_msg = cls.format_too_long_message(n_chars)
             if shortened_result_factories is not None:
                 # try each shortening closure in order;
                 for make_shorter in shortened_result_factories:

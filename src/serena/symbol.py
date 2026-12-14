@@ -39,6 +39,7 @@ from solidlsp.ls import (
     OutgoingCallsResult,
     ReferenceCompletenessStatus,
     ReferenceSymbolScope,
+    StructShapeResult,
     UnresolvedReferenceCandidate,
     UnresolvedSuperclassInfo,
 )
@@ -865,9 +866,7 @@ class LanguageServerSymbolRetriever:
             if not within_relative_path and lang_server.supports_workspace_symbols_narrowing():
                 ws_result = lang_server.request_workspace_symbols_with_status(query=name_path_pattern)
                 if ws_result.status == "complete" and not ws_result.has_unexpected_drops:
-                    candidate_rel_paths = {
-                        entry.relative_path for entry in ws_result.symbols if entry.relative_path is not None
-                    }
+                    candidate_rel_paths = {entry.relative_path for entry in ws_result.symbols if entry.relative_path is not None}
                     file_allowed = (include_kinds is None or SymbolKind.File in include_kinds) and (
                         exclude_kinds is None or SymbolKind.File not in exclude_kinds
                     )
@@ -902,11 +901,7 @@ class LanguageServerSymbolRetriever:
         if within_is_file:
             assert within_relative_path is not None
             expected_norm_path = normalize_platform_path(within_relative_path)
-            symbols = [
-                s
-                for s in symbols
-                if s.relative_path is not None and normalize_platform_path(s.relative_path) == expected_norm_path
-            ]
+            symbols = [s for s in symbols if s.relative_path is not None and normalize_platform_path(s.relative_path) == expected_norm_path]
         return deduplicate_matlab_at_class_prototypes(
             symbols,
             within_relative_path=within_relative_path,
@@ -940,10 +935,7 @@ class LanguageServerSymbolRetriever:
                 s
                 for s in symbol_candidates
                 if s.get_name_path() == name_path_pattern
-                or (
-                    (qname := compute_matlab_qualified_name(s)) is not None
-                    and qname in (name_path_pattern, normalized_pattern)
-                )
+                or ((qname := compute_matlab_qualified_name(s)) is not None and qname in (name_path_pattern, normalized_pattern))
             ]
             if len(exact_matches) == 1:
                 return exact_matches[0]
@@ -954,10 +946,7 @@ class LanguageServerSymbolRetriever:
                 f"Found multiple {len(symbol_candidates)} symbols matching '{name_path_pattern}'. "
                 "They are: \n"
                 + json.dumps(
-                    [
-                        s.to_dict(kind=True, relative_path=include_rel_path, qualified_name=has_matlab_candidates)
-                        for s in symbol_candidates
-                    ],
+                    [s.to_dict(kind=True, relative_path=include_rel_path, qualified_name=has_matlab_candidates) for s in symbol_candidates],
                     indent=2,
                 )
             )
@@ -1077,10 +1066,7 @@ class LanguageServerSymbolRetriever:
             new_children = [
                 child
                 for child in sym.symbol_root["children"]
-                if not (
-                    child["kind"] in (SymbolKind.Method, SymbolKind.Constructor)
-                    and child["name"] in concrete_method_names
-                )
+                if not (child["kind"] in (SymbolKind.Method, SymbolKind.Constructor) and child["name"] in concrete_method_names)
             ]
             new_children.extend(sibling_method_roots)
             projected_root = sym.symbol_root.copy()
@@ -1404,6 +1390,31 @@ class LanguageServerSymbolRetriever:
             relative_file_path=relative_file_path,
             line=line,
             column=column,
+        )
+
+    def get_struct_shape(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+        max_depth: int = 4,
+    ) -> StructShapeResult:
+        """
+        Inspect the cross-file produced and consumed struct field shape for the struct variable
+        or struct prefix expression at (line, column) in `relative_file_path`.
+
+        :param relative_file_path: the relative path to the file containing the struct reference.
+        :param line: 0-based line number of the target identifier or field segment.
+        :param column: 0-based UTF-16 character column of the target identifier or field segment.
+        :param max_depth: maximum nested field depth to expand (1..8, default 4).
+        :return: unified produced/consumed struct contract tree with tri-state completeness metadata.
+        """
+        lang_server = self.get_language_server(relative_file_path)
+        return lang_server.request_struct_shape_with_status(
+            relative_file_path=relative_file_path,
+            line=line,
+            column=column,
+            max_depth=max_depth,
         )
 
     def find_outgoing_calls(

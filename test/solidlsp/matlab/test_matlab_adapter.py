@@ -1,5 +1,7 @@
+import logging
 import os
 import pathlib
+import shutil
 import threading
 from contextlib import contextmanager
 from typing import Any, cast
@@ -12,8 +14,10 @@ from solidlsp.ls import (
     DroppedReferenceLocation,
     HierarchyCycleInfo,
     ImplementationLocationsResult,
+    MutationPlanToken,
     UnresolvedReferenceCandidate,
     UnresolvedSuperclassInfo,
+    WorkspaceEditPlan,
 )
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
@@ -22,35 +26,101 @@ from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.settings import SolidLSPSettings
 
 
-def test_vscode_extension_discovery_selects_newest_valid_version(monkeypatch, tmp_path) -> None:
-    home = tmp_path / "home"
-    extensions_dir = home / ".vscode" / "extensions"
-    extension_names = [
-        "mathworks.language-matlab-1.3.9",
-        "mathworks.language-matlab-1.3.16",
-        "mathworks.language-matlab-1.3.10",
-        "mathworks.language-matlab-1.10.0-alpha",
-    ]
-    for name in extension_names:
-        (extensions_dir / name).mkdir(parents=True)
-    (extensions_dir / "mathworks.language-matlab-2.0.0").write_text("not an extension directory")
+def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
+    caps: dict[str, Any] = {
+        "textDocumentSync": 2,
+        "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
+        "hoverProvider": True,
+        "documentSymbolProvider": True,
+        "experimental": {"matlabAnalysisProtocol": {"version": 1}},
+    }
+    caps.update(overrides)
+    return caps
+
+
+def test_matlab_dependency_provider_resolves_explicit_server_script(monkeypatch, tmp_path) -> None:
+    script = tmp_path / "server" / "out" / "index.js"
+    script.parent.mkdir(parents=True)
+    script.write_text("// stub\n", encoding="utf-8")
 
     monkeypatch.delenv("MATLAB_EXTENSION_PATH", raising=False)
+    monkeypatch.setattr("solidlsp.language_servers.matlab_language_server.shutil.which", lambda name: "/usr/bin/node")
+
+    provider = MatlabLanguageServer.DependencyProvider(
+        SolidLSPSettings.CustomLSSettings({"server_script": str(script)}),
+        str(tmp_path / "ls-resources"),
+    )
+    assert provider.create_launch_command() == ["/usr/bin/node", os.path.normpath(str(script)), "--stdio"]
+
+    # Verify leading tilde expansion
+    home = tmp_path / "home"
+    tilde_script = home / "matlab-ls" / "out" / "index.js"
+    tilde_script.parent.mkdir(parents=True)
+    tilde_script.write_text("// stub\n", encoding="utf-8")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setattr(
-        "solidlsp.language_servers.matlab_language_server.os.listdir",
-        lambda path: [
-            "mathworks.language-matlab-2.0.0",
-            "mathworks.language-matlab-1.3.9",
-            "mathworks.language-matlab-1.10.0-alpha",
-            "mathworks.language-matlab-1.3.16",
-            "mathworks.language-matlab-1.3.10",
-        ],
-    )
-    provider = MatlabLanguageServer.DependencyProvider(SolidLSPSettings.CustomLSSettings({}), str(tmp_path / "ls-resources"))
 
-    assert os.path.normpath(provider._find_matlab_extension()) == os.path.normpath(str(extensions_dir / "mathworks.language-matlab-1.3.16"))
+    tilde_provider = MatlabLanguageServer.DependencyProvider(
+        SolidLSPSettings.CustomLSSettings({"server_script": "~/matlab-ls/out/index.js"}),
+        str(tmp_path / "ls-resources"),
+    )
+    assert tilde_provider.create_launch_command() == ["/usr/bin/node", os.path.normpath(str(tilde_script)), "--stdio"]
+
+
+def test_matlab_dependency_provider_rejects_invalid_and_obsolete_settings(monkeypatch, tmp_path) -> None:
+    valid_script = tmp_path / "out" / "index.js"
+    valid_script.parent.mkdir(parents=True)
+    valid_script.write_text("// stub\n", encoding="utf-8")
+    script_dir = tmp_path / "server_dir"
+    script_dir.mkdir()
+
+    # Even if legacy env var or VS Code stock extension directory exists, missing server_script must fail
+    home = tmp_path / "home"
+    (home / ".vscode" / "extensions" / "mathworks.language-matlab-1.3.16").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("MATLAB_EXTENSION_PATH", str(tmp_path))
+
+    # Validation must fail BEFORE checking Node.js so configuration errors are reported directly
+    monkeypatch.setattr("solidlsp.language_servers.matlab_language_server.shutil.which", lambda _name: None)
+
+    invalid_cases: list[tuple[Any, str]] = [
+        ({}, "server_script"),
+        ({"server_script": ""}, "server_script"),
+        ({"server_script": "   "}, "server_script"),
+        ({"server_script": 123}, "server_script"),
+        ({"server_script": "out/index.js"}, "absolute path"),
+        ({"server_script": str(tmp_path / "missing" / "index.js")}, "does not exist"),
+        ({"server_script": str(script_dir)}, "must be a file"),
+        ({"matlab_extension_version": "1.3.9"}, "Obsolete MATLAB setting 'matlab_extension_version'"),
+        ({"matlab_extension_version": None, "server_script": str(valid_script)}, "Obsolete MATLAB setting 'matlab_extension_version'"),
+        ({"ls_path": str(valid_script), "server_script": str(valid_script)}, "Unsupported MATLAB setting"),
+        ({"extension_path": str(tmp_path), "server_script": str(valid_script)}, "Unsupported MATLAB setting"),
+        ({"matlab_extension_path": str(tmp_path), "server_script": str(valid_script)}, "Unsupported MATLAB setting"),
+        ({"server_script": str(valid_script), "index_workspace": "false"}, "index_workspace must be a boolean"),
+        ({"server_script": str(valid_script), "index_workspace": None}, "index_workspace must be a boolean"),
+        ({"server_script": str(valid_script), "index_workspace": 1}, "index_workspace must be a boolean"),
+        ({"server_script": str(valid_script), "matlab_path": ""}, "matlab_path must be a non-empty string"),
+        ({"server_script": str(valid_script), "matlab_path": 42}, "matlab_path must be a non-empty string"),
+        ({"server_script": str(valid_script), "initializationOptions": ["bad"]}, "initializationOptions must be a mapping"),
+        ("not-a-mapping", "must be a mapping"),
+    ]
+
+    for raw_settings, match_text in invalid_cases:
+        provider = MatlabLanguageServer.DependencyProvider(
+            SolidLSPSettings.CustomLSSettings(raw_settings),
+            str(tmp_path / "ls-resources"),
+        )
+        with pytest.raises(ValueError, match=match_text):
+            provider.create_launch_command()
+
+    # Valid script still checks Node.js availability
+    ok_provider = MatlabLanguageServer.DependencyProvider(
+        SolidLSPSettings.CustomLSSettings({"server_script": str(valid_script)}),
+        str(tmp_path / "ls-resources"),
+    )
+    with pytest.raises(RuntimeError, match="Node.js"):
+        ok_provider.create_launch_command()
 
 
 def test_workspace_folders_request_returns_indexed_and_additional_roots(tmp_path) -> None:
@@ -61,7 +131,7 @@ def test_workspace_folders_request_returns_indexed_and_additional_roots(tmp_path
     src.mkdir(parents=True)
 
     server = Mock()
-    server.send.initialize.return_value = {"capabilities": {"textDocumentSync": 2}}
+    server.send.initialize.return_value = {"capabilities": _valid_protocol_capabilities()}
     request_handlers = {}
     server.on_request.side_effect = lambda method, handler: request_handlers.__setitem__(method, handler)
 
@@ -69,10 +139,12 @@ def test_workspace_folders_request_returns_indexed_and_additional_roots(tmp_path
     language_server.repository_root_path = str(root)
     language_server._abs_workspace_folders_all = [str(root), str(src), str(config)]
     language_server._matlab_path = "matlab"
+    language_server._custom_settings = SolidLSPSettings.CustomLSSettings({})
     language_server.server = server
     language_server.server_ready = threading.Event()
     language_server.server_ready.set()
-    language_server.initialize_searcher_command_available = threading.Event()
+    language_server._protocol_session = None
+    language_server._has_waited_for_cross_file_references = False
     language_server._create_initialize_params = Mock(return_value={})
 
     language_server._start_server()
@@ -84,14 +156,6 @@ def test_workspace_folders_request_returns_indexed_and_additional_roots(tmp_path
     ]
 
 
-def test_matlab_uses_published_diagnostics_without_pull_request() -> None:
-    language_server = object.__new__(MatlabLanguageServer)
-
-    assert not language_server._supports_pull_diagnostics()
-    assert not language_server._is_pull_diagnostics_authoritative()
-    assert not language_server.supports_reference_diagnostics()
-
-
 def test_matlab_client_capabilities_declare_pull_diagnostics() -> None:
     language_server = object.__new__(MatlabLanguageServer)
 
@@ -101,40 +165,8 @@ def test_matlab_client_capabilities_declare_pull_diagnostics() -> None:
     assert diagnostic_cap == {"dynamicRegistration": False, "relatedDocumentSupport": False}
 
 
-@pytest.mark.parametrize(
-    ("server_capabilities", "expected_pull"),
-    [
-        ({"textDocumentSync": 2, "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False}}, True),
-        ({"textDocumentSync": 2}, False),
-    ],
-)
-def test_matlab_negotiates_pull_diagnostics_capability(tmp_path, server_capabilities: dict, expected_pull: bool) -> None:
-    root = tmp_path / "repo"
-    root.mkdir()
-
-    server = Mock()
-    server.send.initialize.return_value = {"capabilities": server_capabilities}
-
-    language_server = object.__new__(MatlabLanguageServer)
-    language_server.repository_root_path = str(root)
-    language_server._abs_workspace_folders_all = [str(root)]
-    language_server._matlab_path = "matlab"
-    language_server.server = server
-    language_server.server_ready = threading.Event()
-    language_server.server_ready.set()
-    language_server.initialize_searcher_command_available = threading.Event()
-    language_server._server_supports_pull_diagnostics = False
-    language_server._create_initialize_params = Mock(return_value={})
-
-    language_server._start_server()
-
-    assert language_server._supports_pull_diagnostics() is expected_pull
-    assert language_server._is_pull_diagnostics_authoritative() is expected_pull
-
-
 def _make_diagnostics_test_server(authoritative: bool, *, mock_filter: bool = True) -> tuple[MatlabLanguageServer, Mock, Mock]:
     language_server = object.__new__(MatlabLanguageServer)
-    language_server._server_supports_pull_diagnostics = True
     wait_mock = Mock(return_value=[])
     server_mock = Mock()
     language_server._is_pull_diagnostics_authoritative = Mock(return_value=authoritative)
@@ -220,58 +252,6 @@ def test_non_authoritative_pull_diagnostics_method_not_found_falls_back_to_publi
     wait_mock.assert_called_once()
 
 
-def test_upstream_no_diagnostic_provider_skips_pull_and_uses_published(tmp_path) -> None:
-    root = tmp_path / "repo"
-    root.mkdir()
-
-    server = Mock()
-    server.send.initialize.return_value = {"capabilities": {"textDocumentSync": 2}}
-
-    language_server = object.__new__(MatlabLanguageServer)
-    language_server.repository_root_path = str(root)
-    language_server._abs_workspace_folders_all = [str(root)]
-    language_server._matlab_path = "matlab"
-    language_server.server = server
-    language_server.server_started = True
-    language_server.server_ready = threading.Event()
-    language_server.server_ready.set()
-    language_server.initialize_searcher_command_available = threading.Event()
-    language_server._server_supports_pull_diagnostics = False
-    language_server._published_diagnostics = {}
-    language_server._published_diagnostics_generation_by_uri = {}
-    language_server._published_diagnostics_generation = 0
-    language_server._published_diagnostics_condition = threading.Condition()
-    language_server._create_initialize_params = Mock(return_value={})
-
-    @contextmanager
-    def open_file(_relative_path: str):
-        yield Mock()
-
-    language_server.open_file = open_file
-
-    published = [
-        {
-            "uri": (root / "sample.m").as_uri(),
-            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
-            "severity": 1,
-            "message": "Published error",
-        }
-    ]
-    wait_mock = Mock(return_value=published)
-    language_server._wait_for_relevant_published_diagnostics = wait_mock
-
-    language_server._start_server()
-
-    assert language_server._supports_pull_diagnostics() is False
-    assert language_server._is_pull_diagnostics_authoritative() is False
-
-    result = language_server.request_text_document_diagnostics("sample.m")
-
-    assert result == published
-    server.send.text_document_diagnostic.assert_not_called()
-    wait_mock.assert_called_once()
-
-
 @pytest.mark.parametrize("authoritative", [True, False])
 @pytest.mark.parametrize("invalid_code", [None, True, False, {"value": "X"}])
 def test_pull_diagnostics_with_omitted_optional_fields_and_invalid_code(authoritative: bool, invalid_code: object) -> None:
@@ -345,6 +325,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
     text_doc_caps = initialize_params["capabilities"]["textDocument"]
     workspace_caps = initialize_params["capabilities"]["workspace"]
     general_caps = initialize_params["capabilities"]["general"]
+    experimental_caps = initialize_params["capabilities"]["experimental"]
 
     assert text_doc_caps["implementation"] == {"dynamicRegistration": True}
     assert workspace_caps["configuration"] is True
@@ -354,21 +335,18 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 1}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
             "retryOnContentModified": [
-                "textDocument/definition",
                 "matlab/definitionWithStatus",
-                "textDocument/references",
                 "matlab/referencesWithStatus",
-                "textDocument/implementation",
                 "matlab/implementationsWithStatus",
                 "matlab/fieldPathUsagesWithStatus",
-                "workspace/symbol",
+                "matlab/structShapeWithStatus",
+                "matlab/outgoingCallsWithStatus",
                 "matlab/workspaceSymbolsWithStatus",
-                "textDocument/prepareRename",
-                "textDocument/rename",
                 "matlab/renameWithStatus",
                 "matlab/safeDelete",
                 "matlab/validatePlanFreshness",
@@ -380,7 +358,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
 
 def _start_mock_matlab_server(
     tmp_path: pathlib.Path,
-    server_capabilities: dict,
+    server_capabilities: dict | None = None,
     *,
     custom_settings: dict | None = None,
     ignored_paths: list[str] | None = None,
@@ -388,8 +366,9 @@ def _start_mock_matlab_server(
     root = tmp_path / "repo"
     root.mkdir(exist_ok=True)
 
+    caps = _valid_protocol_capabilities() if server_capabilities is None else server_capabilities
     server = Mock()
-    server.send.initialize.return_value = {"capabilities": server_capabilities}
+    server.send.initialize.return_value = {"capabilities": caps}
     request_handlers: dict = {}
     server.on_request.side_effect = lambda method, handler: request_handlers.__setitem__(method, handler)
 
@@ -406,10 +385,7 @@ def _start_mock_matlab_server(
     language_server.server_started = True
     language_server.server_ready = threading.Event()
     language_server.server_ready.set()
-    language_server.initialize_searcher_command_available = threading.Event()
-    language_server._server_supports_pull_diagnostics = False
-    language_server._server_supports_cross_file_references = False
-    language_server._index_workspace_enabled = False
+    language_server._protocol_session = None
     language_server._has_waited_for_cross_file_references = False
     language_server._create_initialize_params = Mock(return_value={})
 
@@ -418,70 +394,44 @@ def _start_mock_matlab_server(
 
 
 @pytest.mark.parametrize(
-    ("experimental", "custom_settings", "expected_cross_file", "expected_index_workspace"),
+    "sync_cap",
     [
-        (
-            {"matlabCrossFileReferences": {"version": 1, "supportsReferenceStatus": True}},
-            {},
-            True,
-            True,
-        ),
-        (
-            {"matlabCrossFileReferences": {"version": 1, "supportsReferenceStatus": True}},
-            {"index_workspace": False},
-            True,
-            False,
-        ),
-        (
-            {"matlabCrossFileReferences": {"version": 1, "supportsReferenceStatus": False}},
-            {"index_workspace": True},
-            False,
-            False,
-        ),
-        (
-            {"matlabCrossFileReferences": {"version": 2, "supportsReferenceStatus": True}},
-            {"index_workspace": True},
-            False,
-            False,
-        ),
-        (
-            {"matlabCrossFileReferences": {"version": True, "supportsReferenceStatus": True}},
-            {"index_workspace": True},
-            False,
-            False,
-        ),
-        (
-            None,
-            {"index_workspace": True},
-            False,
-            False,
-        ),
+        1,
+        2,
+        {"openClose": True, "change": 2},
+        {"change": 1},
     ],
 )
-def test_matlab_cross_file_capability_negotiation_and_workspace_configuration(
+@pytest.mark.parametrize(
+    ("custom_settings", "expected_index_workspace"),
+    [
+        ({}, True),
+        ({"index_workspace": True}, True),
+        ({"index_workspace": False}, False),
+    ],
+)
+def test_matlab_protocol_handshake_accepts_v1_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
-    experimental: dict | None,
+    sync_cap: object,
     custom_settings: dict,
-    expected_cross_file: bool,
     expected_index_workspace: bool,
 ) -> None:
-    server_caps: dict = {"textDocumentSync": 2}
-    if experimental is not None:
-        server_caps["experimental"] = experimental
-
     ignored_patterns = ["build/", "!build/keep.m", "benchmarks/**"]
     language_server, _server, request_handlers = _start_mock_matlab_server(
         tmp_path,
-        server_caps,
+        _valid_protocol_capabilities(textDocumentSync=sync_cap, hoverProvider={}, documentSymbolProvider={}),
         custom_settings=custom_settings,
         ignored_paths=ignored_patterns,
     )
 
-    assert language_server._supports_cross_file_references() is expected_cross_file
     assert language_server._is_index_workspace_enabled() is expected_index_workspace
-    assert language_server.supports_reference_diagnostics() is (expected_cross_file and expected_index_workspace)
+    assert language_server.supports_reference_diagnostics() is expected_index_workspace
+    assert language_server.supports_implementation_request_for_server() is expected_index_workspace
+    assert language_server.supports_struct_shape_for_server() is expected_index_workspace
+    assert language_server.supports_workspace_symbols_narrowing() is expected_index_workspace
+    assert language_server._is_pull_diagnostics_authoritative() is True
     assert language_server.include_file_and_section_reference_diagnostics() is True
-    assert language_server._get_wait_time_for_cross_file_referencing() == (0.0 if expected_cross_file else 2)
+    assert language_server._get_wait_time_for_cross_file_referencing() == 0.0
 
     config_response = request_handlers["workspace/configuration"]({"items": [{"section": "MATLAB"}, {"section": "other"}]})
     assert config_response == [
@@ -496,20 +446,188 @@ def test_matlab_cross_file_capability_negotiation_and_workspace_configuration(
     ]
 
 
+@pytest.mark.parametrize(
+    ("init_response", "match_text"),
+    [
+        ("not-a-dict", "expected object"),
+        ({}, "missing 'capabilities'"),
+        ({"capabilities": {"textDocumentSync": 2}}, "matlabAnalysisProtocol"),
+        (
+            {
+                "capabilities": {
+                    "textDocumentSync": 2,
+                    "diagnosticProvider": {},
+                    "hoverProvider": True,
+                    "documentSymbolProvider": True,
+                    "experimental": {
+                        "matlabDefinition": {"version": 1, "supportsDefinitionStatus": True},
+                        "matlabCrossFileReferences": {"version": 1, "supportsReferenceStatus": True},
+                    },
+                }
+            },
+            "matlabAnalysisProtocol",
+        ),
+        (
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 2}})},
+            "expected exact version 1",
+        ),
+        (
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": True}})},
+            "expected exact version 1",
+        ),
+        (
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "1"}})},
+            "expected exact version 1",
+        ),
+        (
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 1, "extra": True}})},
+            "malformed",
+        ),
+        (
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": None})},
+            "malformed",
+        ),
+        ({"capabilities": _valid_protocol_capabilities(textDocumentSync=0)}, "textDocumentSync"),
+        ({"capabilities": _valid_protocol_capabilities(textDocumentSync=True)}, "textDocumentSync"),
+        (
+            {"capabilities": _valid_protocol_capabilities(textDocumentSync={"openClose": False, "change": 2})},
+            "textDocumentSync",
+        ),
+        ({"capabilities": _valid_protocol_capabilities(textDocumentSync={"change": 0})}, "textDocumentSync"),
+        ({"capabilities": _valid_protocol_capabilities(diagnosticProvider=True)}, "diagnosticProvider"),
+        ({"capabilities": _valid_protocol_capabilities(diagnosticProvider=None)}, "diagnosticProvider"),
+        ({"capabilities": _valid_protocol_capabilities(hoverProvider=False)}, "hoverProvider"),
+        ({"capabilities": _valid_protocol_capabilities(hoverProvider=None)}, "hoverProvider"),
+        ({"capabilities": _valid_protocol_capabilities(documentSymbolProvider=False)}, "documentSymbolProvider"),
+        ({"capabilities": _valid_protocol_capabilities(documentSymbolProvider=None)}, "documentSymbolProvider"),
+    ],
+)
+def test_matlab_protocol_handshake_rejects_missing_malformed_or_mismatched_capabilities(
+    tmp_path: pathlib.Path,
+    init_response: object,
+    match_text: str,
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    server = Mock()
+    server.send.initialize.return_value = init_response
+
+    language_server = object.__new__(MatlabLanguageServer)
+    language_server.repository_root_path = str(root)
+    language_server._abs_workspace_folders_all = [str(root)]
+    language_server._matlab_path = "matlab"
+    language_server._custom_settings = SolidLSPSettings.CustomLSSettings({})
+    language_server.server = server
+    language_server.server_ready = threading.Event()
+    language_server._protocol_session = None
+    language_server._create_initialize_params = Mock(return_value={})
+
+    with pytest.raises(SolidLSPException, match=match_text):
+        language_server._start_server()
+
+    assert language_server._protocol_session is None
+    assert not language_server.server_ready.is_set()
+    server.notify.initialized.assert_not_called()
+
+
+@pytest.mark.parametrize("is_running", [True, False])
+def test_matlab_start_failure_stops_process_and_clears_readiness(tmp_path: pathlib.Path, is_running: bool) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+
+    notification_handlers: dict[str, Any] = {}
+    server = Mock()
+    server.is_running.return_value = is_running
+    server.on_notification.side_effect = lambda method, handler: notification_handlers.__setitem__(method, handler)
+
+    def initialize_with_early_ready_log(_params: dict) -> dict:
+        # Early MVM log before protocol validation completes must not leave server_ready set
+        notification_handlers["window/logMessage"]({"message": "MVM attach success"})
+        return {"capabilities": {"textDocumentSync": 2}}
+
+    server.send.initialize.side_effect = initialize_with_early_ready_log
+
+    language_server = object.__new__(MatlabLanguageServer)
+    language_server.ls_id = LanguageServerId.MATLAB
+    language_server.repository_root_path = str(root)
+    language_server._abs_workspace_folders_all = [str(root)]
+    language_server._matlab_path = "matlab"
+    language_server._custom_settings = SolidLSPSettings.CustomLSSettings({})
+    language_server.server = server
+    language_server.server_started = False
+    language_server.server_ready = threading.Event()
+    language_server._protocol_session = None
+    language_server._create_initialize_params = Mock(return_value={})
+
+    with pytest.raises(SolidLSPException, match="matlabAnalysisProtocol"):
+        language_server.start()
+
+    if is_running:
+        server.stop.assert_called_once()
+    else:
+        server.stop.assert_not_called()
+    assert language_server.server_started is False
+    assert language_server._protocol_session is None
+    assert not language_server.server_ready.is_set()
+
+
+def test_matlab_stop_clears_protocol_session_and_blocks_custom_requests(tmp_path: pathlib.Path) -> None:
+    ls, server, _handlers = _start_mock_matlab_server(tmp_path)
+    ls.open_file_buffers = {}
+
+    # Direct standard workspace/symbol bypass fails closed even while running
+    with pytest.raises(SolidLSPException, match="request_workspace_symbols_with_status"):
+        ls.request_workspace_symbol("foo")
+
+    ls.stop()
+
+    assert ls.server_started is False
+    assert ls._protocol_session is None
+    assert not ls.server_ready.is_set()
+    assert ls.supports_reference_diagnostics() is False
+    assert ls.supports_implementation_request_for_server() is False
+    assert ls.supports_struct_shape_for_server() is False
+    assert ls.supports_workspace_symbols_narrowing() is False
+
+    token_plan = WorkspaceEditPlan(
+        workspace_edit={"documentChanges": []},
+        plan_token=MutationPlanToken(plan_id="p1", edit_digest="a" * 64, touched_file_hashes={}),
+    )
+
+    for call in (
+        lambda: ls.request_definition_with_status("foo.m", 0, 0),
+        lambda: ls.request_references("foo.m", 0, 0),
+        lambda: ls.request_references_with_status("foo.m", 0, 0),
+        lambda: ls.request_implementation_with_status("foo.m", 0, 0),
+        lambda: ls.request_field_path_usages_with_status("foo.m", 0, 0),
+        lambda: ls.request_struct_shape_with_status("foo.m", 0, 0),
+        lambda: ls.request_outgoing_calls_with_status("foo.m", 0, 0),
+        lambda: ls.request_workspace_symbols_with_status("foo"),
+        lambda: ls.request_safe_delete_plan("foo.m", 0, 0),
+        lambda: ls.request_rename_symbol_plan("foo.m", 0, 0, "bar"),
+        lambda: ls.validate_plan_freshness(token_plan, []),
+        lambda: ls.sync_after_workspace_mutation([]),
+    ):
+        with pytest.raises(SolidLSPException, match="Language Server not started"):
+            call()
+
+    # Started server without validated protocol session also fails closed
+    ls.server_started = True
+    with pytest.raises(SolidLSPException, match="protocol session is not ready"):
+        ls.request_workspace_symbols_with_status("foo")
+
+    server.send_request.assert_not_called()
+
+
 def _setup_refs_with_status_server(
     tmp_path: pathlib.Path,
     *,
-    cross_file_supported: bool = True,
     index_workspace: bool = True,
     ignored_paths: list[str] | None = None,
 ) -> tuple[MatlabLanguageServer, Mock, pathlib.Path]:
-    server_caps: dict = {"textDocumentSync": 2}
-    if cross_file_supported:
-        server_caps["experimental"] = {"matlabCrossFileReferences": {"version": 1, "supportsReferenceStatus": True}}
-
     language_server, server, _handlers = _start_mock_matlab_server(
         tmp_path,
-        server_caps,
+        _valid_protocol_capabilities(),
         custom_settings={"index_workspace": index_workspace},
         ignored_paths=ignored_paths,
     )
@@ -560,12 +678,14 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
     )
 
     # Partial response with structured diagnostics
+    broken = root / "broken.m"
+    huge = root / "huge.m"
     server.send_request.return_value = {
         "locations": [],
         "status": "partial",
         "reason": "1 workspace file failed to parse",
-        "failedFiles": ["file:///repo/broken.m"],
-        "skippedFiles": ["file:///repo/huge.m"],
+        "failedFiles": [broken.as_uri()],
+        "skippedFiles": [huge.as_uri()],
         "unresolvedCandidates": [
             {
                 "uri": caller.as_uri(),
@@ -579,11 +699,12 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
     partial_res = language_server.request_references_with_status("foo.m", 0, 9)
     assert partial_res.status == "partial"
     assert partial_res.reason == "1 workspace file failed to parse"
-    assert partial_res.failed_files == ["file:///repo/broken.m"]
-    assert partial_res.skipped_files == ["file:///repo/huge.m"]
+    assert partial_res.failed_files == ["broken.m"]
+    assert partial_res.skipped_files == ["huge.m"]
     assert partial_res.unresolved_candidates == [
         UnresolvedReferenceCandidate(
             uri=caller.as_uri(),
+            relative_path="caller.m",
             range={"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
             expression="foo",
             reason="unresolved",
@@ -700,26 +821,241 @@ def test_matlab_references_with_status_malformed_payload_raises(tmp_path: pathli
         language_server.request_references_with_status("foo.m", 0, 9)
 
 
-def test_matlab_references_with_status_upstream_fallback_returns_unsupported(tmp_path: pathlib.Path) -> None:
-    language_server, server, root = _setup_refs_with_status_server(tmp_path, cross_file_supported=False)
+@pytest.mark.parametrize(
+    "incomplete_field",
+    [
+        {"reason": "unexpected complete reason"},
+        {"failedFiles": ["file:///repo/broken.m"]},
+        {"skippedFiles": ["file:///repo/huge.m"]},
+        {
+            "unresolvedCandidates": [
+                {
+                    "uri": "file:///repo/caller.m",
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
+                    "expression": "foo",
+                    "reason": "unresolved",
+                }
+            ]
+        },
+    ],
+)
+def test_matlab_references_with_status_rejects_complete_with_incomplete_metadata(
+    tmp_path: pathlib.Path,
+    incomplete_field: dict[str, object],
+) -> None:
+    language_server, server, root = _setup_refs_with_status_server(tmp_path)
+    (root / "foo.m").write_text("function foo()\nend\n", encoding="utf-8")
+    server.send_request.return_value = {
+        "locations": [],
+        "status": "complete",
+        "symbolScope": "workspace",
+        **incomplete_field,
+    }
+
+    with pytest.raises(SolidLSPException, match="complete"):
+        language_server.request_references_with_status("foo.m", 0, 9)
+
+
+def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reasons(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import dataclasses
+
+    from solidlsp.language_servers import matlab_language_server as mls_mod
+
+    server_caps: dict[str, Any] = _valid_protocol_capabilities(textDocumentSync=1, referencesProvider=True)
+    sibling = tmp_path / "sibling_pkg"
+    sibling.mkdir()
+    (sibling / "ignored").mkdir()
+    sibling_valid = sibling / "ext_caller.m"
+    sibling_valid.write_text("foo();\n", encoding="utf-8")
+    sibling_ignored = sibling / "ignored" / "secret.m"
+    sibling_ignored.write_text("foo();\n", encoding="utf-8")
+
+    # Use real SolidLanguageServer.is_ignored_path (not the lambda mock) with ignored_paths=["ignored/**"]
+    language_server, server, _handlers = _start_mock_matlab_server(
+        tmp_path,
+        server_caps,
+        custom_settings={"index_workspace": True},
+        ignored_paths=["ignored/**"],
+    )
+    language_server.config = dataclasses.replace(language_server.config, is_project_trusted=False)
+    import pathspec
+
+    language_server.ls_id = LanguageServerId.MATLAB
+    language_server._ignore_spec = pathspec.PathSpec.from_lines(pathspec.patterns.GitWildMatchPattern, ["ignored/**"])
+    root = tmp_path / "repo"
+    language_server._abs_workspace_folders_all = [str(root.resolve()), str(sibling.resolve())]
+
+    @contextmanager
+    def open_file(_relative_path: str):
+        yield Mock()
+
+    cast(Any, language_server).open_file = open_file
+
     target = root / "foo.m"
-    target.write_text("function foo()\nfoo();\nend\n", encoding="utf-8")
-    server.send.references.return_value = [
-        {"uri": target.as_uri(), "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 3}}}
-    ]
+    target.write_text("function foo()\nend\n", encoding="utf-8")
+    caller = root / "condCaller.m"
+    caller.write_text("sharedFn();\n", encoding="utf-8")
+    helper = root / "helper.m"
+    helper.write_text("x = 1;\n", encoding="utf-8")
+    linked = root / "linked_caller.m"
+    linked.write_text("sharedFn();\n", encoding="utf-8")
+    ignored_existing = root / "ignored" / "hidden.m"
+    ignored_existing.parent.mkdir(parents=True)
+    ignored_existing.write_text("sharedFn();\n", encoding="utf-8")
+    ignored_missing = root / "ignored" / "missing.m"
+    outside = tmp_path / "outside" / "secret.m"
+    outside.parent.mkdir(parents=True)
+    outside.write_text("sharedFn();\n", encoding="utf-8")
+    broken_in_repo = root / "broken.m"
+
+    monkeypatch.setattr(mls_mod, "is_symlink_or_junction", lambda p: str(p).endswith("linked_caller.m"))
+
+    rng = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 8}}
+
+    # 1. Mixed allowed + disallowed candidates, failed/skipped files, UNC/opaque/untitled URIs, and embedded reason paths
+    server.send_request.return_value = {
+        "locations": [],
+        "status": "partial",
+        "reason": f"Reference search is partial: secret in {outside.as_uri()}",
+        "failedFiles": [
+            broken_in_repo.as_uri(),
+            ignored_missing.as_uri(),  # non-existent file inside ignored dir must still be ignored
+            sibling_ignored.as_uri(),  # same-drive additional workspace folder anchored ignore
+            outside.as_uri(),
+            "file:c:\\outside\\opaque.m",
+            "file://evil-host/share/remote.m",
+            "untitled:Untitled-1.m",
+        ],
+        "skippedFiles": [
+            sibling_valid.as_uri(),
+            linked.as_uri(),  # untrusted symlink must be dropped as outside_repository
+        ],
+        "unresolvedCandidates": [
+            {
+                "uri": caller.as_uri(),
+                "range": rng,
+                "expression": "sharedFn",
+                "reason": (
+                    f'Resolved run(...) script "{helper.as_uri()}" and outside "{outside.as_uri()}" '
+                    f'plus "{outside!s}" cannot be statically verified.'
+                ),
+            },
+            {
+                "uri": linked.as_uri(),
+                "range": rng,
+                "expression": "secretLinked",
+                "reason": "untrusted symlink candidate",
+            },
+            {
+                "uri": ignored_existing.as_uri(),
+                "range": rng,
+                "expression": "secretIgnored",
+                "reason": "ignored candidate",
+            },
+            {
+                "uri": outside.as_uri(),
+                "range": rng,
+                "expression": "secretOutside",
+                "reason": "outside candidate",
+            },
+            {
+                "uri": "file://evil-host/share/unc.m",
+                "range": rng,
+                "expression": "secretUnc",
+                "reason": "unc candidate",
+            },
+        ],
+        "symbolScope": "workspace",
+    }
 
     res = language_server.request_references_with_status("foo.m", 0, 9)
+    assert res.status == "partial"
+    assert res.failed_files == ["broken.m"]
+    assert res.skipped_files == [os.path.join("..", "sibling_pkg", "ext_caller.m")]
+    assert len(res.unresolved_candidates) == 1
+    retained = res.unresolved_candidates[0]
+    assert retained.relative_path == "condCaller.m"
+    assert retained.expression == "sharedFn"
+    # In-repo URI rewritten to relative path; outside URI & absolute path redacted
+    assert "helper.m" in retained.reason
+    assert outside.as_uri() not in retained.reason
+    assert str(outside) not in retained.reason
+    assert "<redacted_path>" in retained.reason
 
-    assert res.status == "unsupported"
-    assert res.symbol_scope == "file"
-    assert len(res.locations) == 1
-    assert res.locations[0]["relativePath"] == "foo.m"
-    server.send_request.assert_not_called()
-    server.send.references.assert_called_once()
+    # Disallowed items dropped without disclosing raw outside/ignored/symlink paths or URIs
+    assert len(res.dropped_locations) == 11
+    assert all(d.uri == "" and d.path is None for d in res.dropped_locations)
+    drop_reasons = {d.reason for d in res.dropped_locations}
+    assert {"ignored_path", "outside_repository", "invalid_item"} <= drop_reasons
+    # Reconstructed reason contains no dropped paths and matches retained counts
+    assert res.reason is not None
+    assert str(outside) not in res.reason
+    assert outside.as_uri() not in res.reason
+    assert "1 file(s) failed to index." in res.reason
+    assert "1 file(s) skipped due to size limits." in res.reason
+    assert "1 candidate reference(s) unresolved or ambiguous." in res.reason
+
+    # 2. Central SolidLSP metadata normalization is idempotent on already-normalized relative/sibling paths
+    res_idempotent = language_server._normalize_reference_locations_result_metadata(res)
+    assert res_idempotent.failed_files == res.failed_files
+    assert res_idempotent.skipped_files == res.skipped_files
+    assert res_idempotent.unresolved_candidates == res.unresolved_candidates
+    assert res_idempotent.dropped_locations == res.dropped_locations
+
+    # 3. All candidates and failed files dropped -> empty retained lists, partial status, clean reconstructed reason
+    server.send_request.return_value = {
+        "locations": [],
+        "status": "partial",
+        "reason": "Reference search is partial: 1 file(s) failed to index; 1 candidate reference(s) unresolved or ambiguous.",
+        "failedFiles": [outside.as_uri()],
+        "skippedFiles": [],
+        "unresolvedCandidates": [
+            {
+                "uri": ignored_existing.as_uri(),
+                "range": rng,
+                "expression": "hiddenExpr",
+                "reason": "hidden reason",
+            }
+        ],
+        "symbolScope": "workspace",
+    }
+    res_all_dropped = language_server.request_references_with_status("foo.m", 0, 9)
+    assert res_all_dropped.status == "partial"
+    assert res_all_dropped.unresolved_candidates == []
+    assert res_all_dropped.failed_files == []
+    assert len(res_all_dropped.dropped_locations) == 2
+    assert res_all_dropped.reason is not None
+    assert "Dropped 2 reference location(s)" in res_all_dropped.reason
+    assert "1 file(s) failed" not in res_all_dropped.reason
+    assert "1 candidate reference(s)" not in res_all_dropped.reason
+    assert "hiddenExpr" not in res_all_dropped.reason
+
+
+def test_matlab_request_references_delegates_to_references_with_status(tmp_path: pathlib.Path) -> None:
+    language_server, server, root = _setup_refs_with_status_server(tmp_path)
+    target = root / "foo.m"
+    caller = root / "caller.m"
+    target.write_text("function foo()\nend\n", encoding="utf-8")
+    caller.write_text("foo();\n", encoding="utf-8")
+    server.send_request.return_value = {
+        "locations": [{"uri": caller.as_uri(), "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}}],
+        "status": "complete",
+        "symbolScope": "workspace",
+    }
+
+    locations = language_server.request_references("foo.m", 0, 9)
+
+    assert len(locations) == 1
+    assert locations[0]["relativePath"] == "caller.m"
+    server.send_request.assert_called_once()
+    server.send.references.assert_not_called()
 
 
 def test_matlab_references_with_status_disabled_index_workspace_returns_unsupported(tmp_path: pathlib.Path) -> None:
-    language_server, server, root = _setup_refs_with_status_server(tmp_path, cross_file_supported=True, index_workspace=False)
+    language_server, server, root = _setup_refs_with_status_server(tmp_path, index_workspace=False)
     (root / "foo.m").write_text("function foo()\nend\n", encoding="utf-8")
 
     res = language_server.request_references_with_status("foo.m", 0, 9)
@@ -727,6 +1063,7 @@ def test_matlab_references_with_status_disabled_index_workspace_returns_unsuppor
     assert res.status == "unsupported"
     assert res.locations == []
     assert "index_workspace" in (res.reason or "")
+    assert language_server.request_references("foo.m", 0, 9) == []
     server.send_request.assert_not_called()
     server.send.references.assert_not_called()
 
@@ -734,21 +1071,12 @@ def test_matlab_references_with_status_disabled_index_workspace_returns_unsuppor
 def _setup_impl_with_status_server(
     tmp_path: pathlib.Path,
     *,
-    impl_supported: bool = True,
     index_workspace: bool = True,
     ignored_paths: list[str] | None = None,
 ) -> tuple[MatlabLanguageServer, Mock, pathlib.Path]:
-    server_caps: dict = {"textDocumentSync": 2}
-    if impl_supported:
-        server_caps["implementationProvider"] = True
-        server_caps["experimental"] = {
-            "matlabCrossFileReferences": {"version": 1, "supportsReferenceStatus": True},
-            "matlabImplementations": {"version": 1, "supportsImplementationStatus": True},
-        }
-
     language_server, server, _handlers = _start_mock_matlab_server(
         tmp_path,
-        server_caps,
+        _valid_protocol_capabilities(),
         custom_settings={"index_workspace": index_workspace},
         ignored_paths=ignored_paths,
     )
@@ -764,86 +1092,17 @@ def _setup_impl_with_status_server(
     return language_server, server, root
 
 
-@pytest.mark.parametrize(
-    ("server_caps", "index_workspace", "expected_supported"),
-    [
-        (
-            {
-                "textDocumentSync": 2,
-                "implementationProvider": True,
-                "experimental": {
-                    "matlabImplementations": {"version": 1, "supportsImplementationStatus": True},
-                },
-            },
-            True,
-            True,
-        ),
-        (
-            {
-                "textDocumentSync": 2,
-                "implementationProvider": True,
-                "experimental": {
-                    "matlabImplementations": {"version": 1, "supportsImplementationStatus": True},
-                },
-            },
-            False,
-            False,
-        ),
-        (
-            {
-                "textDocumentSync": 2,
-                "experimental": {
-                    "matlabImplementations": {"version": 1, "supportsImplementationStatus": True},
-                },
-            },
-            True,
-            False,
-        ),
-        (
-            {
-                "textDocumentSync": 2,
-                "implementationProvider": True,
-                "experimental": {
-                    "matlabImplementations": {"version": 2, "supportsImplementationStatus": True},
-                },
-            },
-            True,
-            False,
-        ),
-        (
-            {
-                "textDocumentSync": 2,
-                "implementationProvider": {},
-                "experimental": {
-                    "matlabImplementations": {"version": 1, "supportsImplementationStatus": True},
-                },
-            },
-            True,
-            True,
-        ),
-        (
-            {
-                "textDocumentSync": 2,
-                "implementationProvider": "false",
-                "experimental": {
-                    "matlabImplementations": {"version": 1, "supportsImplementationStatus": True},
-                },
-            },
-            True,
-            False,
-        ),
-        ({"textDocumentSync": 2}, True, False),
-    ],
-)
-def test_matlab_negotiates_implementation_capability_instance_level(
-    tmp_path: pathlib.Path, server_caps: dict, index_workspace: bool, expected_supported: bool
+@pytest.mark.parametrize(("index_workspace", "expected_supported"), [(True, True), (False, False)])
+def test_matlab_implementation_support_tracks_index_workspace(
+    tmp_path: pathlib.Path,
+    index_workspace: bool,
+    expected_supported: bool,
 ) -> None:
-    # Class-level capability stays False for static callers (stock extension lacks implementation support)
-    assert MatlabLanguageServer.supports_implementation_request() is False
+    assert MatlabLanguageServer.supports_implementation_request() is True
 
     language_server, _server, _handlers = _start_mock_matlab_server(
         tmp_path,
-        server_caps,
+        _valid_protocol_capabilities(),
         custom_settings={"index_workspace": index_workspace},
     )
     assert language_server.supports_implementation_request_for_server() is expected_supported
@@ -976,17 +1235,14 @@ def test_matlab_implementations_with_status_malformed_payload_raises(tmp_path: p
         language_server.request_implementation_with_status("Base.m", 0, 9)
 
 
-@pytest.mark.parametrize(("impl_supported", "index_workspace"), [(False, True), (True, False)])
-def test_matlab_implementations_with_status_fails_closed_when_unsupported_or_disabled(
-    tmp_path: pathlib.Path, impl_supported: bool, index_workspace: bool
-) -> None:
-    language_server, server, root = _setup_impl_with_status_server(tmp_path, impl_supported=impl_supported, index_workspace=index_workspace)
+def test_matlab_implementations_with_status_fails_closed_when_index_workspace_disabled(tmp_path: pathlib.Path) -> None:
+    language_server, server, root = _setup_impl_with_status_server(tmp_path, index_workspace=False)
     (root / "Base.m").write_text("classdef Base\nend\n", encoding="utf-8")
 
     res = language_server.request_implementation_with_status("Base.m", 0, 9)
     assert res.status == "unsupported"
     assert res.locations == []
-    assert res.reason
+    assert "index_workspace" in (res.reason or "")
     server.send_request.assert_not_called()
     server.send.implementation.assert_not_called()
 
@@ -1131,8 +1387,6 @@ def test_angular_request_implementation_with_status_reports_unsupported_for_non_
 def _setup_rename_with_status_server(
     tmp_path: pathlib.Path,
     *,
-    rename_supported: bool = True,
-    safe_delete_supported: bool = False,
     index_workspace: bool = True,
 ) -> tuple[MatlabLanguageServer, Mock, pathlib.Path]:
     root = tmp_path / "repo"
@@ -1148,96 +1402,32 @@ def _setup_rename_with_status_server(
     ls.open_file_buffers = {}
     ls._encoding = "utf-8"
     ls.language_id = "matlab"
-    ls._server_supports_cross_file_references = False
-    ls._server_supports_implementations = False
-    ls._server_supports_safe_delete = safe_delete_supported
-    ls._server_supports_cross_file_rename = rename_supported
-    ls._index_workspace_enabled = index_workspace
+    ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(version=1, index_workspace=index_workspace)
     ls._ensure_reservation_state()
     return ls, server, root
 
 
-def test_matlab_cross_file_rename_capability_negotiation(tmp_path: pathlib.Path) -> None:
-    full_caps = {
-        "textDocumentSync": 2,
-        "renameProvider": {"prepareProvider": True},
-        "experimental": {
-            "matlabCrossFileRename": {
-                "version": 1,
-                "supportsFileAndClassFolderRename": True,
-                "supportsRenameStatus": True,
-                "supportsFreshnessValidation": True,
-                "supportsMutationBarrier": True,
-            }
-        },
-    }
-    ok_dir = tmp_path / "ok"
-    ok_dir.mkdir()
-    ls_ok, _srv, _handlers = _start_mock_matlab_server(ok_dir, full_caps)
-    assert ls_ok._supports_cross_file_rename() is True
-    assert ls_ok._supports_safe_delete() is False
-    assert ls_ok._supports_mutation_protocol() is True
-    assert ls_ok._is_index_workspace_enabled() is True
-    assert ls_ok._get_wait_time_for_cross_file_referencing() == 0.0
-
-    # Missing renameProvider or any required flag or wrong version MUST fail closed
-    for idx, bad_caps in enumerate(
-        [
-            {"textDocumentSync": 2, "experimental": full_caps["experimental"]},
-            {
-                "textDocumentSync": 2,
-                "renameProvider": True,
-                "experimental": {
-                    "matlabCrossFileRename": {
-                        "version": 2,
-                        "supportsFileAndClassFolderRename": True,
-                        "supportsRenameStatus": True,
-                        "supportsFreshnessValidation": True,
-                        "supportsMutationBarrier": True,
-                    }
-                },
-            },
-            {
-                "textDocumentSync": 2,
-                "renameProvider": True,
-                "experimental": {
-                    "matlabCrossFileRename": {
-                        "version": 1,
-                        "supportsFileAndClassFolderRename": True,
-                        "supportsRenameStatus": True,
-                        "supportsFreshnessValidation": False,
-                        "supportsMutationBarrier": True,
-                    }
-                },
-            },
-            {"textDocumentSync": 2, "renameProvider": True},
-        ]
-    ):
-        bad_dir = tmp_path / f"bad_{idx}"
-        bad_dir.mkdir()
-        ls_bad, _srv_bad, _h = _start_mock_matlab_server(bad_dir, bad_caps)
-        assert ls_bad._supports_cross_file_rename() is False
-
-
-@pytest.mark.parametrize(("rename_supported", "index_workspace"), [(False, True), (True, False)])
-def test_matlab_rename_fails_closed_when_unsupported_or_index_workspace_disabled(
-    tmp_path: pathlib.Path, rename_supported: bool, index_workspace: bool
-) -> None:
-    ls, server, root = _setup_rename_with_status_server(tmp_path, rename_supported=rename_supported, index_workspace=index_workspace)
+def test_matlab_mutations_fail_closed_when_index_workspace_disabled(tmp_path: pathlib.Path) -> None:
+    ls, server, root = _setup_rename_with_status_server(tmp_path, index_workspace=False)
     (root / "foo.m").write_text("function foo()\nend\n", encoding="utf-8")
 
-    with pytest.raises(SolidLSPException):
+    with pytest.raises(SolidLSPException, match="index_workspace"):
         ls.request_rename_symbol_plan("foo.m", 0, 10, "bar")
     with pytest.raises(SolidLSPException, match="request_rename_symbol_plan"):
         ls.request_rename_symbol_edit("foo.m", 0, 10, "bar")
+
+    delete_res = ls.request_safe_delete_plan("foo.m", 0, 10)
+    assert delete_res.can_delete is False
+    assert delete_res.status == "unsupported"
+    assert "index_workspace" in (delete_res.reason or "")
 
     server.send_request.assert_not_called()
     server.send.rename.assert_not_called()
 
 
 def test_matlab_request_rename_symbol_edit_refuses_even_when_supported(tmp_path: pathlib.Path) -> None:
-    """High #1: legacy tokenless request_rename_symbol_edit MUST refuse on MATLAB so freshness checks cannot be bypassed."""
-    ls, server, root = _setup_rename_with_status_server(tmp_path, rename_supported=True, index_workspace=True)
+    """Legacy tokenless request_rename_symbol_edit must refuse on MATLAB so freshness checks cannot be bypassed."""
+    ls, server, root = _setup_rename_with_status_server(tmp_path, index_workspace=True)
     (root / "foo.m").write_text("function foo()\nend\n", encoding="utf-8")
 
     with pytest.raises(SolidLSPException, match="freshness-sealed WorkspaceEditPlan"):
@@ -1247,56 +1437,8 @@ def test_matlab_request_rename_symbol_edit_refuses_even_when_supported(tmp_path:
     server.send.rename.assert_not_called()
 
 
-def test_matlab_stock_server_mcp_and_repl_rename_fail_closed(tmp_path: pathlib.Path) -> None:
-    """Low #5: mocked stock MathWorks LS fails closed across BOTH MCP (RenameSymbolTool) and REPL (LspApi.rename_symbol)."""
-    from serena.agent import SerenaAgent
-    from serena.config.serena_config import ProjectConfig, RegisteredProject, SerenaConfig
-    from serena.project import Project
-    from serena.repl.api.lsp_api import LspApi
-    from serena.tools.symbol_tools import RenameSymbolTool
-    from solidlsp.ls_config import LanguageServerId
-
-    ls, server, root = _setup_rename_with_status_server(tmp_path, rename_supported=False, index_workspace=False)
-    target_file = root / "stockFn.m"
-    target_file.write_text("function stockFn()\nend\n", encoding="utf-8")
-
-    serena_config = SerenaConfig(gui_log_window=False, web_dashboard=False)
-    project = Project(
-        project_root=str(root),
-        project_config=ProjectConfig(project_name="stock_matlab_rename", language_servers=[LanguageServerId.MATLAB]),
-        serena_config=serena_config,
-    )
-    serena_config.projects = [RegisteredProject.from_project_instance(project)]
-    agent = SerenaAgent(project="stock_matlab_rename", serena_config=serena_config)
-
-    # Wire mocked stock MatlabLanguageServer returning a valid document symbol for `stockFn`
-    ls._raw_document_symbols_cache = {}
-    ls._document_symbols_cache = {}
-    sym_range = {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 16}}
-    ls._request_raw_document_symbols = Mock(  # type: ignore[method-assign]
-        return_value=[{"name": "stockFn", "kind": 12, "range": sym_range, "selectionRange": sym_range}]
-    )
-    ls.is_ignored_path = Mock(return_value=False)  # type: ignore[method-assign]
-    mock_ls_mgr = Mock()
-    mock_ls_mgr.get_language_server.return_value = ls
-    mock_ls_mgr.sync_file_system_changes.return_value = 0
-    project.language_server_manager = mock_ls_mgr
-
-    api = LspApi(agent)
-    tool = agent.get_tool(RenameSymbolTool)
-
-    with pytest.raises(SolidLSPException, match="experimental.matlabCrossFileRename"):
-        api.rename_symbol("stockFn", "stockFn.m", "stockFnV2")
-    with pytest.raises(SolidLSPException, match="experimental.matlabCrossFileRename"):
-        tool.apply("stockFn", "stockFn.m", "stockFnV2")
-
-    server.send_request.assert_not_called()
-    server.send.rename.assert_not_called()
-    assert target_file.read_text(encoding="utf-8") == "function stockFn()\nend\n"
-
-
-def test_matlab_rename_with_status_valid_plan_and_freshness_without_safe_delete_flag(tmp_path: pathlib.Path) -> None:
-    ls, server, root = _setup_rename_with_status_server(tmp_path, rename_supported=True, safe_delete_supported=False)
+def test_matlab_rename_with_status_valid_plan_and_freshness(tmp_path: pathlib.Path) -> None:
+    ls, server, root = _setup_rename_with_status_server(tmp_path)
     old_file = root / "oldFn.m"
     new_file = root / "newFn.m"
     old_file.write_text("function oldFn()\nend\n", encoding="utf-8")
@@ -1339,7 +1481,7 @@ def test_matlab_rename_with_status_valid_plan_and_freshness_without_safe_delete_
     assert plan.summary == "Rename oldFn to newFn"
     assert plan.opened_for_planning_uris == (old_file.as_uri(),)
 
-    # Freshness and mutation barrier MUST work when ONLY matlabCrossFileRename (not safeDelete) is advertised!
+    # Freshness and mutation barrier work under the validated protocol session
     server.send_request.return_value = {"fresh": True, "sealedPlanId": "rename-plan-1"}
     fresh = ls.validate_plan_freshness(plan, [old_file.as_uri()])
     assert fresh.fresh is True
@@ -1486,18 +1628,11 @@ def test_matlab_rename_with_status_surfaces_collisions_and_rejects_malformed_pay
 def _setup_definition_with_status_server(
     tmp_path: pathlib.Path,
     *,
-    definition_supported: bool = True,
     index_workspace: bool = True,
 ) -> tuple[MatlabLanguageServer, Mock, pathlib.Path]:
-    server_caps: dict[str, Any] = {"textDocumentSync": 2, "definitionProvider": True}
-    if definition_supported:
-        server_caps["experimental"] = {
-            "matlabDefinition": {"version": 1, "supportsDefinitionStatus": True},
-        }
-
     language_server, server, _handlers = _start_mock_matlab_server(
         tmp_path,
-        server_caps,
+        _valid_protocol_capabilities(),
         custom_settings={"index_workspace": index_workspace},
     )
     root = tmp_path / "repo"
@@ -1512,50 +1647,8 @@ def _setup_definition_with_status_server(
     return language_server, server, root
 
 
-@pytest.mark.parametrize(
-    ("server_caps", "expected_supported"),
-    [
-        (
-            {
-                "textDocumentSync": 2,
-                "definitionProvider": True,
-                "experimental": {"matlabDefinition": {"version": 1, "supportsDefinitionStatus": True}},
-            },
-            True,
-        ),
-        (
-            {
-                "textDocumentSync": 2,
-                "experimental": {"matlabDefinition": {"version": 1, "supportsDefinitionStatus": True}},
-            },
-            False,
-        ),
-        (
-            {
-                "textDocumentSync": 2,
-                "definitionProvider": True,
-                "experimental": {"matlabDefinition": {"version": 2, "supportsDefinitionStatus": True}},
-            },
-            False,
-        ),
-        (
-            {
-                "textDocumentSync": 2,
-                "definitionProvider": True,
-                "experimental": {"matlabDefinition": {"version": 1, "supportsDefinitionStatus": False}},
-            },
-            False,
-        ),
-        ({"textDocumentSync": 2, "definitionProvider": True}, False),
-    ],
-)
-def test_matlab_definition_capability_negotiation(tmp_path: pathlib.Path, server_caps: dict[str, Any], expected_supported: bool) -> None:
-    ls, _server, _handlers = _start_mock_matlab_server(tmp_path, server_caps)
-    assert ls._supports_definition_status() is expected_supported
-
-
 def test_matlab_definition_with_status_parses_all_statuses_and_validates_invariants(tmp_path: pathlib.Path) -> None:
-    ls, server, root = _setup_definition_with_status_server(tmp_path, definition_supported=True, index_workspace=False)
+    ls, server, root = _setup_definition_with_status_server(tmp_path, index_workspace=False)
     target_file = root / "validate.m"
     target_file.write_text("classdef validate\nend\n", encoding="utf-8")
     caller_file = root / "caller.m"
@@ -1725,40 +1818,8 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
     assert amb_no_cands.candidates == []
 
 
-def test_matlab_definition_stock_ls_fallback_and_preferred_definition(tmp_path: pathlib.Path) -> None:
-    ls, server, root = _setup_definition_with_status_server(tmp_path, definition_supported=False)
-    outside_file = tmp_path / "external_builtin.m"
-    outside_file.write_text("function external_builtin()\nend\n", encoding="utf-8")
-    in_repo_file = root / "helper.m"
-    in_repo_file.write_text("function helper()\nend\n", encoding="utf-8")
-
-    # Stock fallback: ordinary in-repo, external, and not_found (never sends custom RPC)
-    server.send.definition.return_value = [
-        {
-            "uri": in_repo_file.as_uri(),
-            "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}},
-        }
-    ]
-    in_repo_res = ls.request_definition_with_status("caller.m", 0, 0)
-    assert in_repo_res.status == "resolved"
-    assert len(in_repo_res.locations) == 1
-    assert in_repo_res.locations[0]["relativePath"] == "helper.m"
-
-    server.send.definition.return_value = []
-    nf_res = ls.request_definition_with_status("caller.m", 0, 0)
-    assert nf_res.status == "not_found"
-
-    server.send.definition.return_value = [
-        {
-            "uri": outside_file.as_uri(),
-            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
-        }
-    ]
-    fallback_res = ls.request_definition_with_status("caller.m", 0, 0)
-    assert fallback_res.status == "external"
-    assert fallback_res.external_target is not None
-    assert fallback_res.external_target.fs_path == str(outside_file)
-    server.send_request.assert_not_called()
+def test_matlab_preferred_definition_prefers_class_folder_method_over_prototype(tmp_path: pathlib.Path) -> None:
+    ls, _server, root = _setup_definition_with_status_server(tmp_path)
 
     # _get_preferred_definition prefers concrete @Widget/helper.m over @Widget/Widget.m prototype
     proto_loc: Any = {
@@ -1835,7 +1896,7 @@ def test_matlab_definition_error_formatting_and_script_file_fallback(tmp_path: p
 
     from solidlsp.ls_config import LanguageServerId
 
-    ls, _server, root = _setup_definition_with_status_server(tmp_path, definition_supported=True)
+    ls, _server, root = _setup_definition_with_status_server(tmp_path)
     with (
         patch.object(MatlabLanguageServer.DependencyProvider, "create_launch_command", return_value=["node", "dummy.js"]),
         patch.object(MatlabLanguageServer.DependencyProvider, "create_launch_command_env", return_value={}),
@@ -1964,7 +2025,7 @@ def test_matlab_definition_symlink_or_junction_escape_rejected_as_external(tmp_p
     """Regression test for Finding #7: in-repo symlink/junction escaping workspace root is classified external."""
     import subprocess
 
-    ls, server, root = _setup_definition_with_status_server(tmp_path, definition_supported=True)
+    ls, server, root = _setup_definition_with_status_server(tmp_path)
     ext_dir = tmp_path / "outside_toolbox"
     ext_dir.mkdir()
     ext_file = ext_dir / "secret.m"
@@ -2041,7 +2102,7 @@ def test_matlab_script_fallback_supersedes_leading_section_and_handles_unicode_l
     from solidlsp.ls import DefinitionLocationsResult, LSPFileBuffer
     from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
 
-    ls, _server, root = _setup_definition_with_status_server(tmp_path, definition_supported=True)
+    ls, _server, root = _setup_definition_with_status_server(tmp_path)
     ls_any = cast(Any, ls)
 
     # 1. Leading `%%` section script: `_request_symbol_at_location` returns SymbolKind.Module,
@@ -2114,261 +2175,22 @@ def test_matlab_script_fallback_supersedes_leading_section_and_handles_unicode_l
         assert sym["body"].get_text() == expected_text
 
 
-def test_matlab_stock_server_does_not_treat_zero_width_location_as_script_sentinel(tmp_path: pathlib.Path) -> None:
-    """Regression test for Round 3 Finding #6: stock LS (definition_supported=False) zero-width (0,0)-(0,0)
-    locations MUST NOT trigger synthesized SymbolKind.File fallback or override leading Module symbols.
-    """
-    from solidlsp.ls import DefinitionLocationsResult, LSPFileBuffer
-    from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
-
-    ls, _server, root = _setup_definition_with_status_server(tmp_path, definition_supported=False)
-    ls_any = cast(Any, ls)
-
-    sec_file = root / "stockTarget.m"
-    sec_file.write_text("%% Section Header\nfunction helper()\nend\n", encoding="utf-8")
-    plain_file = root / "stockPlain.m"
-    plain_file.write_text("x = 1;\n", encoding="utf-8")
-
-    sec_loc: Any = {
-        "uri": sec_file.as_uri(),
-        "relativePath": "stockTarget.m",
-        "absolutePath": str(sec_file),
-        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
-    }
-    plain_loc: Any = {
-        "uri": plain_file.as_uri(),
-        "relativePath": "stockPlain.m",
-        "absolutePath": str(plain_file),
-        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
-    }
-    section_module_sym: Any = {
-        "name": "Section Header",
-        "kind": SymbolKind.Module,
-        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
-        "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 17}},
-        "location": sec_loc,
-        "children": [],
-        "parent": None,
-    }
-
-    @contextmanager
-    def open_real_file(rel_path: str):
-        p = root / rel_path
-        yield LSPFileBuffer(
-            abs_path=p,
-            uri=p.as_uri(),
-            encoding="utf-8",
-            version=1,
-            language_id="matlab",
-            ref_count=1,
-            language_server=ls,
-            open_in_ls=False,
-        )
-
-    ls_any.open_file = open_real_file
-    ls_any._open_file_context = lambda rel_path, file_buffer=None, open_in_ls=True: open_real_file(rel_path)
-
-    # 1. Direct guard checks
-    assert ls._should_override_defining_symbol_with_fallback(sec_loc, section_module_sym) is False
-    assert ls._fallback_defining_symbol_for_location(plain_loc, include_body=True) is None
-
-    # 2. End-to-end request_defining_symbol_with_status on stock server preserves Module (does NOT replace with File)
-    ls_any.request_definition_with_status = Mock(return_value=DefinitionLocationsResult(locations=[sec_loc], status="resolved"))
-    ls_any._request_symbol_at_location = Mock(return_value=section_module_sym)
-    res_mod = ls.request_defining_symbol_with_status("caller.m", 0, 4, include_body=False)
-    assert res_mod.status == "resolved"
-    assert res_mod.symbol is section_module_sym
-    assert res_mod.symbol["kind"] == SymbolKind.Module
-
-    # 3. End-to-end on symbol-less target returns symbol=None instead of fabricating SymbolKind.File
-    ls_any.request_definition_with_status = Mock(return_value=DefinitionLocationsResult(locations=[plain_loc], status="resolved"))
-    ls_any._request_symbol_at_location = Mock(return_value=None)
-    res_plain = ls.request_defining_symbol_with_status("caller.m", 0, 4, include_body=False)
-    assert res_plain.symbol is None
-
-
-@pytest.mark.parametrize(
-    ("hover_cap", "expected_static"),
-    [
-        (True, True),
-        ({}, True),
-        ({"workDoneProgress": False}, True),
-        (False, False),
-        (None, False),
-    ],
-)
-def test_matlab_hover_static_and_dynamic_capability_negotiation(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-    hover_cap: object,
-    expected_static: bool,
-) -> None:
-    """Wave 8b: Verify static (True and {} HoverOptions) vs dynamic (client/registerCapability
-    and client/unregisterCapability 'unregisterations') hover tracking, preservation of
-    workspace/executeCommand dynamic registration, and zero RPCs when unsupported.
-    """
-    from solidlsp import SolidLanguageServer, ls_types
-
-    root = tmp_path / "repo"
-    root.mkdir()
-
-    caps: dict[str, Any] = {"textDocumentSync": 2}
-    if hover_cap is not None:
-        caps["hoverProvider"] = hover_cap
-
-    server = Mock()
-    server.send.initialize.return_value = {"capabilities": caps}
-    request_handlers: dict[str, Any] = {}
-    server.on_request.side_effect = lambda method, handler: request_handlers.__setitem__(method, handler)
-
-    ls = object.__new__(MatlabLanguageServer)
-    ls.repository_root_path = str(root)
-    ls._abs_workspace_folders_all = [str(root)]
-    ls._matlab_path = "matlab"
-    ls.server = server
-    ls.server_ready = threading.Event()
-    ls.server_ready.set()
-    ls.initialize_searcher_command_available = threading.Event()
-    ls._static_hover_support = False
-    ls._dynamic_hover_registration_ids = set()
-    cast(Any, ls)._create_initialize_params = Mock(return_value={})
-
-    ls._start_server()
-
-    assert ls._static_hover_support is expected_static
-    assert ls._supports_hover() is expected_static
-    assert "client/registerCapability" in request_handlers
-    assert "client/unregisterCapability" in request_handlers
-
-    base_hover_calls: list[tuple[str, int, int]] = []
-    mock_hover: ls_types.Hover = {"contents": {"kind": ls_types.MarkupKind.Markdown, "value": "```matlab\nfunction f()\n```"}}
-
-    def fake_super_hover(
-        _self: SolidLanguageServer,
-        relative_file_path: str,
-        line: int,
-        column: int,
-        file_buffer: Any = None,
-    ) -> ls_types.Hover | None:
-        base_hover_calls.append((relative_file_path, line, column))
-        return mock_hover
-
-    monkeypatch.setattr(SolidLanguageServer, "request_hover", fake_super_hover)
-
-    if not expected_static:
-        # Unsupported server (e.g., stock MathWorks LS) must short-circuit with zero RPCs
-        assert ls.request_hover("foo.m", 1, 2) is None
-        assert base_hover_calls == []
-    else:
-        assert ls.request_hover("foo.m", 1, 2) == mock_hover
-        assert base_hover_calls == [("foo.m", 1, 2)]
-
-    # Dynamic registration: verify workspace/executeCommand STILL sets event AND multiple hover IDs are tracked
-    reg_handler = request_handlers["client/registerCapability"]
-    unreg_handler = request_handlers["client/unregisterCapability"]
-
-    assert not ls.initialize_searcher_command_available.is_set()
-    reg_handler(
-        {
-            "registrations": [
-                {"id": "cmd-reg-1", "method": "workspace/executeCommand"},
-                {"id": "hover-reg-1", "method": "textDocument/hover"},
-                {"id": "hover-reg-2", "method": "textDocument/hover"},
-            ]
-        }
-    )
-    assert ls.initialize_searcher_command_available.is_set()
-    assert ls._supports_hover() is True
-    assert ls.request_hover("bar.m", 3, 4) == mock_hover
-
-    # Partial unregistration (using LSP's misspelled "unregisterations" key!) keeps hover active via hover-reg-2
-    unreg_handler({"unregisterations": [{"id": "hover-reg-1", "method": "textDocument/hover"}]})
-    assert ls._supports_hover() is True
-
-    # Unregistering remaining dynamic ID disables hover ONLY when static support was absent,
-    # while static support survives dynamic unregistration intact!
-    unreg_handler({"unregisterations": [{"id": "hover-reg-2", "method": "textDocument/hover"}]})
-    assert ls._supports_hover() is expected_static
-    if not expected_static:
-        prev_len = len(base_hover_calls)
-        assert ls.request_hover("bar.m", 3, 4) is None
-        assert len(base_hover_calls) == prev_len
-    else:
-        assert ls.request_hover("bar.m", 3, 4) == mock_hover
-
-    # Restarting the same MatlabLanguageServer object clears any prior dynamic hover registration IDs
-    # before the restarted process sends new registrations (Medium #6)
-    reg_handler({"registrations": [{"id": "hover-before-restart", "method": "textDocument/hover"}]})
-    assert ls._supports_hover() is True
-    ls._start_server()
-    assert ls._dynamic_hover_registration_ids == set()
-    assert ls._supports_hover() is expected_static
-
-
-def test_field_path_capability_negotiation_and_guards(tmp_path: pathlib.Path) -> None:
-    # 1. Valid v1 negotiation enables field paths, workspace indexing, and 0s wait-time bypass
-    ls, mock_server, _ = _start_mock_matlab_server(
-        tmp_path,
-        {
-            "textDocumentSync": 1,
-            "experimental": {
-                "matlabFieldPaths": {"version": 1, "supportsFieldPathStatus": True},
-            },
-        },
-    )
-    assert ls._supports_field_paths() is True
-    assert ls._is_index_workspace_enabled() is True
-    assert ls.supports_field_path_usages_for_server() is True
-    assert ls._get_wait_time_for_cross_file_referencing() == 0.0
-
-    # 2. Restarting against stock server resets _server_supports_field_paths to False
-    mock_server.send.initialize.return_value = {"capabilities": {"textDocumentSync": 1}}
-    ls._start_server()
-    assert ls._supports_field_paths() is False
-    assert ls.supports_field_path_usages_for_server() is False
-    unsupported = ls.request_field_path_usages_with_status("foo.m", 0, 0)
-    assert unsupported.status == "unsupported"
-    assert unsupported.producers.status == "unsupported"
-    assert unsupported.readers.status == "unsupported"
-    assert unsupported.existence_checks.status == "unsupported"
-    assert "matlabFieldPaths" in (unsupported.reason or "")
-    mock_server.send_request.assert_not_called()
-
-    # Pre-start server_started=False must raise SolidLSPException BEFORE capability checks (#22)
-    ls.server_started = False
-    with pytest.raises(SolidLSPException, match="Language Server not started"):
-        ls.request_field_path_usages_with_status("foo.m", 0, 0)
-    ls.server_started = True
-
-    # 3. Invalid capability versions / flags must not negotiate
-    for bad_cap in (
-        {"version": 2, "supportsFieldPathStatus": True},
-        {"version": True, "supportsFieldPathStatus": True},
-        {"version": 1, "supportsFieldPathStatus": False},
-        {"version": 1},
-    ):
-        ls_bad, _, _ = _start_mock_matlab_server(
-            tmp_path,
-            {"textDocumentSync": 1, "experimental": {"matlabFieldPaths": bad_cap}},
-        )
-        assert ls_bad._supports_field_paths() is False, bad_cap
-
-    # 4. index_workspace=False disables field-path requests with clear unsupported status (and checks server_started)
+def test_field_path_index_workspace_and_started_guards(tmp_path: pathlib.Path) -> None:
     ls_no_idx, mock_no_idx, _ = _start_mock_matlab_server(
         tmp_path,
-        {
-            "textDocumentSync": 1,
-            "experimental": {"matlabFieldPaths": {"version": 1, "supportsFieldPathStatus": True}},
-        },
+        _valid_protocol_capabilities(textDocumentSync=1),
         custom_settings={"index_workspace": False},
     )
-    assert ls_no_idx._supports_field_paths() is True
     assert ls_no_idx._is_index_workspace_enabled() is False
     res_no_idx = ls_no_idx.request_field_path_usages_with_status("foo.m", 0, 0)
     assert res_no_idx.status == "unsupported"
+    assert res_no_idx.producers.status == "unsupported"
+    assert res_no_idx.readers.status == "unsupported"
+    assert res_no_idx.existence_checks.status == "unsupported"
     assert "index_workspace" in (res_no_idx.reason or "")
     mock_no_idx.send_request.assert_not_called()
 
+    # Pre-start server_started=False must raise SolidLSPException before index_workspace short-circuits
     ls_no_idx.server_started = False
     with pytest.raises(SolidLSPException, match="Language Server not started"):
         ls_no_idx.request_field_path_usages_with_status("foo.m", 0, 0)
@@ -2377,10 +2199,7 @@ def test_field_path_capability_negotiation_and_guards(tmp_path: pathlib.Path) ->
 def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) -> None:
     ls, mock_server, _ = _start_mock_matlab_server(
         tmp_path,
-        {
-            "textDocumentSync": 1,
-            "experimental": {"matlabFieldPaths": {"version": 1, "supportsFieldPathStatus": True}},
-        },
+        _valid_protocol_capabilities(textDocumentSync=1),
         ignored_paths=["ignored/**"],
     )
     repo_root = pathlib.Path(ls.repository_root_path)
@@ -2657,60 +2476,13 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
             ls.request_field_path_usages_with_status("cfg.m", 1, 2)
 
 
-def test_outgoing_calls_capability_negotiation_and_guards(tmp_path: pathlib.Path) -> None:
-    # 1. Valid v1 negotiation enables outgoing calls
-    ls, mock_server, _ = _start_mock_matlab_server(
-        tmp_path,
-        {
-            "textDocumentSync": 1,
-            "experimental": {
-                "matlabCallHierarchy": {"version": 1, "supportsOutgoingCallsStatus": True},
-            },
-        },
-    )
-    assert ls._supports_outgoing_calls() is True
-    assert ls.supports_outgoing_calls_for_server() is True
-
-    # 2. Restarting against stock server resets _server_supports_outgoing_calls to False
-    mock_server.send.initialize.return_value = {"capabilities": {"textDocumentSync": 1}}
-    ls._start_server()
-    assert ls._supports_outgoing_calls() is False
-    assert ls.supports_outgoing_calls_for_server() is False
-    unsupported = ls.request_outgoing_calls_with_status("foo.m", 0, 0)
-    assert unsupported.status == "unsupported"
-    assert "matlabCallHierarchy" in (unsupported.reason or "")
-    mock_server.send_request.assert_not_called()
-
-    # Pre-start server_started=False must raise SolidLSPException BEFORE capability checks
-    ls.server_started = False
-    with pytest.raises(SolidLSPException, match="Language Server not started"):
-        ls.request_outgoing_calls_with_status("foo.m", 0, 0)
-    ls.server_started = True
-
-    # 3. Invalid capability versions / flags must not negotiate
-    for bad_cap in (
-        {"version": 2, "supportsOutgoingCallsStatus": True},
-        {"version": True, "supportsOutgoingCallsStatus": True},
-        {"version": 1, "supportsOutgoingCallsStatus": False},
-        {"version": 1},
-    ):
-        ls_bad, _, _ = _start_mock_matlab_server(
-            tmp_path,
-            {"textDocumentSync": 1, "experimental": {"matlabCallHierarchy": bad_cap}},
-        )
-        assert ls_bad._supports_outgoing_calls() is False, bad_cap
-
-    # 4. Outgoing calls still work with index_workspace=False (targeted on-demand resolution)
+def test_outgoing_calls_works_with_index_workspace_disabled_and_requires_started_session(tmp_path: pathlib.Path) -> None:
+    # Outgoing calls work on-demand even when index_workspace=False
     ls_no_idx, mock_no_idx, _ = _start_mock_matlab_server(
         tmp_path,
-        {
-            "textDocumentSync": 1,
-            "experimental": {"matlabCallHierarchy": {"version": 1, "supportsOutgoingCallsStatus": True}},
-        },
+        _valid_protocol_capabilities(textDocumentSync=1),
         custom_settings={"index_workspace": False},
     )
-    assert ls_no_idx._supports_outgoing_calls() is True
-    assert ls_no_idx.supports_outgoing_calls_for_server() is True
     from contextlib import nullcontext
 
     repo_root = pathlib.Path(ls_no_idx.repository_root_path)
@@ -2738,14 +2510,16 @@ def test_outgoing_calls_capability_negotiation_and_guards(tmp_path: pathlib.Path
     assert res_no_idx.status == "complete"
     assert res_no_idx.caller is not None and res_no_idx.caller.qualified_name == "foo"
 
+    # Unstarted server must raise SolidLSPException
+    ls_no_idx.server_started = False
+    with pytest.raises(SolidLSPException, match="Language Server not started"):
+        ls_no_idx.request_outgoing_calls_with_status("foo.m", 0, 9)
+
 
 def test_outgoing_calls_response_validation_and_containment(tmp_path: pathlib.Path) -> None:
     ls, mock_server, _ = _start_mock_matlab_server(
         tmp_path,
-        {
-            "textDocumentSync": 1,
-            "experimental": {"matlabCallHierarchy": {"version": 1, "supportsOutgoingCallsStatus": True}},
-        },
+        _valid_protocol_capabilities(textDocumentSync=1),
         ignored_paths=["ignored/**"],
     )
     repo_root = pathlib.Path(ls.repository_root_path)
@@ -2871,9 +2645,9 @@ def test_outgoing_calls_response_validation_and_containment(tmp_path: pathlib.Pa
             ls.request_outgoing_calls_with_status("caller.m", 0, 9)
 
 
-def test_wave11_workspace_symbols_capability_negotiation_and_fallbacks(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Wave 11: verify workspaceSymbolProvider + experimental.matlabWorkspaceSymbols v1 negotiation,
-    ContentModified retry/fallback, multi-root additional-folder scoping, prefix collision, and symlink/junction checks.
+def test_wave11_workspace_symbols_session_guards_and_fallbacks(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify workspace-symbol protocol readiness, index_workspace gating, ContentModified retry/fallback,
+    multi-root additional-folder scoping, prefix collision, and symlink/junction checks.
     """
     from unittest.mock import MagicMock
 
@@ -2913,19 +2687,20 @@ def test_wave11_workspace_symbols_capability_negotiation_and_fallbacks(tmp_path:
     mock_server = MagicMock()
     ls.server = mock_server
 
-    # 1. Capability gating
-    ls._server_supports_workspace_symbols = False
-    ls._index_workspace_enabled = True
+    # 1. Protocol readiness and index_workspace gating
+    ls._protocol_session = None
     assert ls.supports_workspace_symbols_narrowing() is False
-    assert ls.request_workspace_symbols_with_status("compile").status == "unsupported"
+    with pytest.raises(SolidLSPException, match="protocol session is not ready"):
+        ls.request_workspace_symbols_with_status("compile")
 
-    ls._server_supports_workspace_symbols = True
-    ls._index_workspace_enabled = False
+    ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(version=1, index_workspace=False)
     assert ls.supports_workspace_symbols_narrowing() is False
-    assert ls.request_workspace_symbols_with_status("compile").status == "unsupported"
+    disabled_res = ls.request_workspace_symbols_with_status("compile")
+    assert disabled_res.status == "unsupported"
+    assert "index_workspace" in (disabled_res.reason or "")
     assert ls._get_wait_time_for_cross_file_referencing() == 0.0
 
-    ls._index_workspace_enabled = True
+    ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(version=1, index_workspace=True)
     assert ls.supports_workspace_symbols_narrowing() is True
 
     r0 = {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 3}}
@@ -3020,3 +2795,833 @@ def test_wave11_workspace_symbols_capability_negotiation_and_fallbacks(tmp_path:
     res_link = ls.request_workspace_symbols_with_status("linked")
     assert res_link.status == "partial"
     assert res_link.has_unexpected_drops is True
+
+
+def test_outgoing_calls_and_struct_shape_content_modified_retry(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify both matlab/outgoingCallsWithStatus and matlab/structShapeWithStatus retry
+    ContentModified (-32801) via SolidLanguageServer's retryOnContentModified plumbing and succeed on retry.
+    """
+    from contextlib import nullcontext
+
+    from solidlsp import ls_process
+    from solidlsp.ls_process import LanguageServerInterface, Request
+    from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
+    from solidlsp.lsp_protocol_handler.server import LSPError
+
+    monkeypatch.setattr(ls_process.time, "sleep", lambda _seconds: None)
+
+    class _ScriptedMatlabLsp(LanguageServerInterface):
+        def __init__(self, results: list[Request.Result]) -> None:
+            super().__init__(LanguageServerId.MATLAB, lambda _line: logging.INFO)
+            self._results = list(results)
+            self.sent_methods: list[str] = []
+
+        def is_running(self) -> bool:
+            return True
+
+        def _start(self) -> None:
+            pass
+
+        def _stop(self, timeout: float) -> None:
+            pass
+
+        def _send_payload(self, payload: dict) -> None:
+            self.sent_methods.append(payload["method"])
+            req = self._pending_requests[payload["id"]]
+            res = self._results.pop(0)
+            if res.is_error():
+                req.on_error(res.error)
+            else:
+                req.on_result(res.payload)
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    src_file = repo_root / "demo.m"
+    src_file.write_text("function cfg = demo()\n    cfg.a = 1;\nend\n", encoding="utf-8")
+
+    r0 = {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}}
+    r_sel = {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 12}}
+    cm_err = Request.Result(error=LSPError(LSPErrorCodes.ContentModified, "workspace changed"))
+
+    outgoing_ok = Request.Result(
+        payload={
+            "status": "complete",
+            "analysisScope": "targeted_depth_one",
+            "caller": {
+                "uri": src_file.as_uri(),
+                "name": "demo",
+                "qualifiedName": "demo",
+                "kind": "function",
+                "range": r0,
+                "selectionRange": r_sel,
+            },
+            "workspaceCallees": [],
+            "externalCallees": [],
+            "unresolvedCalls": [],
+        }
+    )
+    shape_ok = Request.Result(
+        payload={
+            "status": "complete",
+            "workspaceScope": "closed_world_indexed_workspace",
+            "query": {
+                "uri": src_file.as_uri(),
+                "range": r_sel,
+                "rootVariable": "cfg",
+                "prefixPath": [],
+                "canonicalPrefix": "",
+                "enclosingScope": "demo",
+                "origins": ["demo:cfg"],
+            },
+            "producedStatus": "complete",
+            "consumedStatus": "complete",
+            "maxDepth": 4,
+            "truncatedByDepth": False,
+            "fieldCount": 0,
+            "fields": {},
+            "unresolvedCandidates": [],
+            "failedFiles": [],
+            "skippedFiles": [],
+        }
+    )
+
+    scripted = _ScriptedMatlabLsp([cm_err, outgoing_ok, cm_err, shape_ok])
+
+    ls = object.__new__(MatlabLanguageServer)
+    ls.repository_root_path = str(repo_root)
+    ls._abs_workspace_folders_all = [str(repo_root.resolve())]
+    ls.config = LanguageServerConfig(ls_id=LanguageServerId.MATLAB, ignored_paths=[])
+    ls._custom_settings = SolidLSPSettings.CustomLSSettings({})
+    ls.server = scripted
+    ls.server_started = True
+    ls._has_waited_for_cross_file_references = True
+    ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(version=1, index_workspace=True)
+    cast(Any, ls).open_file = Mock(return_value=nullcontext())
+    cast(Any, ls).is_ignored_path = Mock(return_value=False)
+
+    # Wire retryOnContentModified through the exact SolidLanguageServer._create_initialize_params hook
+    ls._create_initialize_params()
+
+    out_res = ls.request_outgoing_calls_with_status("demo.m", 0, 9)
+    assert out_res.status == "complete"
+    assert scripted.sent_methods == ["matlab/outgoingCallsWithStatus", "matlab/outgoingCallsWithStatus"]
+
+    shape_res = ls.request_struct_shape_with_status("demo.m", 0, 9, max_depth=4)
+    assert shape_res.status == "complete"
+    assert scripted.sent_methods == [
+        "matlab/outgoingCallsWithStatus",
+        "matlab/outgoingCallsWithStatus",
+        "matlab/structShapeWithStatus",
+        "matlab/structShapeWithStatus",
+    ]
+
+
+def test_struct_shape_index_workspace_max_depth_and_started_guards(tmp_path: pathlib.Path) -> None:
+    """Verify server_started pre-check, max_depth validation, and index_workspace gating."""
+    ls_ok, _mock_ok, _ = _start_mock_matlab_server(
+        tmp_path,
+        _valid_protocol_capabilities(textDocumentSync=1),
+    )
+    assert ls_ok._is_index_workspace_enabled() is True
+    assert ls_ok.supports_struct_shape_for_server() is True
+    assert ls_ok._get_wait_time_for_cross_file_referencing() == 0.0
+
+    # Strict max_depth validation
+    for bad_depth in (1.5, True, False, 0, -1, 9, "4"):
+        with pytest.raises(ValueError, match="max_depth"):
+            ls_ok.request_struct_shape_with_status("foo.m", 0, 0, max_depth=bad_depth)  # type: ignore[arg-type]
+
+    # index_workspace=False disables struct shape cleanly (after server_started and max_depth checks)
+    ls_no_idx, mock_no_idx, _ = _start_mock_matlab_server(
+        tmp_path,
+        _valid_protocol_capabilities(textDocumentSync=1),
+        custom_settings={"index_workspace": False},
+    )
+    assert ls_no_idx.supports_struct_shape_for_server() is False
+    with pytest.raises(ValueError, match="max_depth"):
+        ls_no_idx.request_struct_shape_with_status("foo.m", 0, 0, max_depth=0)
+    no_idx_res = ls_no_idx.request_struct_shape_with_status("foo.m", 0, 0)
+    assert no_idx_res.status == "unsupported"
+    assert "index_workspace" in (no_idx_res.reason or "")
+    mock_no_idx.send_request.assert_not_called()
+
+    ls_no_idx.server_started = False
+    with pytest.raises(SolidLSPException, match="Language Server not started"):
+        ls_no_idx.request_struct_shape_with_status("foo.m", 0, 0, max_depth=0)
+
+
+def test_struct_shape_response_validation_and_trust_aware_drops(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave 9b: strict pre-drop cross-field invariants, intermediate container nodes,
+    unbound_param kind, and trust-aware recursive symlink/containment category-scoped drops.
+    """
+    import copy
+    from contextlib import nullcontext
+
+    import solidlsp.language_servers.matlab_language_server as mls_mod
+
+    ls, mock_server, _ = _start_mock_matlab_server(
+        tmp_path,
+        _valid_protocol_capabilities(textDocumentSync=1),
+        ignored_paths=["ignored/**"],
+    )
+    repo_root = pathlib.Path(ls.repository_root_path)
+    cfg_file = repo_root / "cfg.m"
+    use_file = repo_root / "use.m"
+    linked_prod = repo_root / "linked_prod.m"
+    linked_read = repo_root / "linked_read.m"
+    ignored_dir = repo_root / "ignored"
+    ignored_dir.mkdir(exist_ok=True)
+    ignored_file = ignored_dir / "hidden.m"
+    outside_file = tmp_path / "outside.m"
+    for f in (cfg_file, use_file, linked_prod, linked_read, ignored_file, outside_file):
+        f.write_text("function f()\nend\n", encoding="utf-8")
+
+    ls_any = cast(Any, ls)
+    ls_any.open_file = Mock(return_value=nullcontext())
+    ls_any.is_ignored_path = Mock(side_effect=lambda rel_path, **_kwargs: str(rel_path).replace("\\", "/").startswith("ignored/"))
+
+    r0 = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 10}}
+
+    def make_site(p: pathlib.Path, syntax_kind: str = "dotted_write") -> dict[str, Any]:
+        return {
+            "uri": p.as_uri(),
+            "range": r0,
+            "expression": "cfg.channel.cfoMax",
+            "enclosingScope": "cfg",
+            "syntaxKind": syntax_kind,
+            "conditional": False,
+        }
+
+    # Intermediate container node `channel` legally has producerCount=0, readerCount=0 while produced='always'
+    base_payload: dict[str, Any] = {
+        "status": "complete",
+        "workspaceScope": "closed_world_indexed_workspace",
+        "query": {
+            "uri": cfg_file.as_uri(),
+            "range": r0,
+            "rootVariable": "cfg",
+            "prefixPath": [],
+            "canonicalPrefix": "",
+            "enclosingScope": "cfg",
+            "origins": ["cfg:cfg"],
+        },
+        "producedStatus": "complete",
+        "consumedStatus": "complete",
+        "maxDepth": 4,
+        "truncatedByDepth": False,
+        "fieldCount": 2,
+        "fields": {
+            "channel": {
+                "name": "channel",
+                "path": "channel",
+                "produced": "always",
+                "consumed": "required",
+                "hasExistenceCheck": False,
+                "status": "complete",
+                "producerCount": 0,
+                "readerCount": 0,
+                "existenceCheckCount": 0,
+                "producers": [],
+                "readers": [],
+                "existenceChecks": [],
+                "children": {
+                    "cfoMax": {
+                        "name": "cfoMax",
+                        "path": "channel.cfoMax",
+                        "produced": "always",
+                        "consumed": "required",
+                        "hasExistenceCheck": True,
+                        "status": "complete",
+                        "producerCount": 1,
+                        "readerCount": 1,
+                        "existenceCheckCount": 1,
+                        "producers": [make_site(cfg_file, "dotted_write")],
+                        "readers": [make_site(use_file, "dotted_read")],
+                        "existenceChecks": [make_site(use_file, "isfield_literal")],
+                        "children": {},
+                    }
+                },
+            }
+        },
+        "unresolvedCandidates": [],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+
+    # 1. Valid complete response with intermediate container node passes
+    mock_server.send_request.return_value = copy.deepcopy(base_payload)
+    res_ok = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    assert res_ok.status == "complete"
+    assert res_ok.produced_status == "complete"
+    assert res_ok.consumed_status == "complete"
+    assert res_ok.field_count == 2
+    assert res_ok.fields["channel"].producer_count == 0
+    assert res_ok.fields["channel"].children["cfoMax"].producers[0].relative_path == "cfg.m"
+
+    # 2. Valid partial response with `unbound_param` candidate passes
+    unbound_payload = copy.deepcopy(base_payload)
+    unbound_payload["status"] = "partial"
+    unbound_payload["producedStatus"] = "partial"
+    unbound_payload["reason"] = "Parameter has no callers."
+    unbound_payload["unresolvedCandidates"] = [
+        {
+            "uri": cfg_file.as_uri(),
+            "range": r0,
+            "expression": "cfg",
+            "category": "producer",
+            "kind": "unbound_param",
+            "reason": "Parameter has no workspace callers.",
+        }
+    ]
+    mock_server.send_request.return_value = unbound_payload
+    res_unbound = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    assert res_unbound.status == "partial"
+    assert res_unbound.produced_status == "partial"
+    assert res_unbound.consumed_status == "complete"
+    assert res_unbound.unresolved_candidates[0].kind == "unbound_param"
+
+    # 3. Strict pre-drop invariant rejections
+    def mut(fn: Any) -> dict[str, Any]:
+        d = copy.deepcopy(base_payload)
+        fn(d)
+        return d
+
+    bad_payloads: list[Any] = [
+        None,
+        "bad",
+        mut(lambda d: d.update(status="bogus")),
+        mut(lambda d: d.update(workspaceScope="wrong")),
+        # complete forbids reason / failedFiles / skippedFiles / unresolvedCandidates / non-complete categories / partial node
+        mut(lambda d: d.update(reason="not allowed")),
+        mut(lambda d: d.update(failedFiles=["a.m"])),
+        mut(lambda d: d.update(skippedFiles=["a.m"])),
+        mut(lambda d: d.update(producedStatus="partial")),
+        mut(lambda d: d.update(consumedStatus="partial")),
+        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(status="partial")),
+        # partial requires reason, forbids unsupported categories, requires >=1 partial cause
+        mut(lambda d: d.update(status="partial")),
+        mut(lambda d: d.update(status="partial", reason="no partial cause")),
+        mut(lambda d: d.update(status="partial", reason="has unsupported", producedStatus="unsupported")),
+        # unsupported requires reason, both unsupported, empty fields, fieldCount=0, truncatedByDepth=False
+        mut(lambda d: d.update(status="unsupported", producedStatus="unsupported", consumedStatus="unsupported", fields={}, fieldCount=0)),
+        mut(
+            lambda d: d.update(
+                status="unsupported", reason="x", producedStatus="partial", consumedStatus="unsupported", fields={}, fieldCount=0
+            )
+        ),
+        mut(lambda d: d.update(status="unsupported", reason="x", producedStatus="unsupported", consumedStatus="unsupported", fieldCount=2)),
+        mut(
+            lambda d: d.update(
+                status="unsupported",
+                reason="x",
+                producedStatus="unsupported",
+                consumedStatus="unsupported",
+                fields={},
+                fieldCount=0,
+                truncatedByDepth=True,
+            )
+        ),
+        # never / false existence check forbids counts & sites
+        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(produced="never")),
+        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(consumed="never")),
+        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(hasExistenceCheck=False)),
+        # bool counts, len(sites) > count, fieldCount mismatch, key/name/path mismatch, depth/maxDepth checks
+        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(producerCount=True)),
+        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(producerCount=0)),
+        mut(lambda d: d.update(fieldCount=1)),
+        mut(lambda d: d["fields"]["channel"].update(name="other")),
+        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(path="wrong.path")),
+        mut(lambda d: d.update(maxDepth=1)),
+        mut(lambda d: d.update(maxDepth=True)),
+        mut(lambda d: d["query"].update(canonicalPrefix="mismatch")),
+    ]
+    for bad in bad_payloads:
+        mock_server.send_request.return_value = bad
+        with pytest.raises(SolidLSPException, match="Invalid matlab/structShapeWithStatus response"):
+            ls.request_struct_shape_with_status("cfg.m", 0, 0)
+
+    # 4. Trust-aware symlink/junction & containment drops with category-scoped downgrades
+    monkeypatch.setattr(
+        mls_mod,
+        "is_symlink_or_junction",
+        lambda p: str(p).endswith(("linked_prod.m", "linked_read.m")),
+    )
+
+    # 4a. Untrusted project: symlinked producer site inside child -> downgrades child, parent, produced_status, overall status ONLY (consumed stays complete)
+    import dataclasses
+
+    ls.config = dataclasses.replace(ls.config, is_project_trusted=False)
+    prod_symlink_payload = mut(
+        lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(producers=[make_site(linked_prod, "dotted_write")])
+    )
+    mock_server.send_request.return_value = prod_symlink_payload
+    res_pdrop = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    assert res_pdrop.status == "partial"
+    assert res_pdrop.produced_status == "partial"
+    assert res_pdrop.consumed_status == "complete"
+    assert res_pdrop.fields["channel"].status == "partial"
+    assert res_pdrop.fields["channel"].children["cfoMax"].status == "partial"
+    assert res_pdrop.fields["channel"].children["cfoMax"].producers == []
+    assert len(res_pdrop.dropped_locations) == 1
+    assert "Filtered out 1 location" in (res_pdrop.reason or "")
+
+    # 4b. Untrusted project: symlinked reader site inside child -> downgrades child, parent, consumed_status, overall status ONLY (produced stays complete)
+    read_symlink_payload = mut(
+        lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(readers=[make_site(linked_read, "dotted_read")])
+    )
+    mock_server.send_request.return_value = read_symlink_payload
+    res_rdrop = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    assert res_rdrop.status == "partial"
+    assert res_rdrop.produced_status == "complete"
+    assert res_rdrop.consumed_status == "partial"
+    assert res_rdrop.fields["channel"].status == "partial"
+    assert res_rdrop.fields["channel"].children["cfoMax"].status == "partial"
+    assert res_rdrop.fields["channel"].children["cfoMax"].readers == []
+
+    # 4c. Trusted project: internal symlinked producer site is ACCEPTED without drops
+    ls.config = dataclasses.replace(ls.config, is_project_trusted=True)
+    mock_server.send_request.return_value = prod_symlink_payload
+    res_trusted = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    assert res_trusted.status == "complete"
+    assert res_trusted.produced_status == "complete"
+    assert res_trusted.consumed_status == "complete"
+    assert len(res_trusted.fields["channel"].children["cfoMax"].producers) == 1
+    assert res_trusted.dropped_locations == []
+
+    # 4d. Trusted project STILL drops outside-repository locations
+    outside_payload = mut(
+        lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(producers=[make_site(outside_file, "dotted_write")])
+    )
+    mock_server.send_request.return_value = outside_payload
+    res_outside = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    assert res_outside.status == "partial"
+    assert res_outside.produced_status == "partial"
+    assert res_outside.consumed_status == "complete"
+
+    # 4e. Dropped unresolved candidate downgrades by candidate.category
+    ls.config = dataclasses.replace(ls.config, is_project_trusted=False)
+    cand_drop_payload = mut(
+        lambda d: d.update(
+            status="partial",
+            reason="Dynamic read",
+            consumedStatus="complete",
+            producedStatus="complete",
+            unresolvedCandidates=[
+                {
+                    "uri": ignored_file.as_uri(),
+                    "range": r0,
+                    "expression": "cfg.(k)",
+                    "category": "reader",
+                    "kind": "dynamic_field_access",
+                    "reason": "Dynamic read",
+                }
+            ],
+        )
+    )
+    mock_server.send_request.return_value = cand_drop_payload
+    res_cdrop = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    assert res_cdrop.status == "partial"
+    assert res_cdrop.produced_status == "complete"
+    assert res_cdrop.consumed_status == "partial"
+    assert res_cdrop.unresolved_candidates == []
+    assert len(res_cdrop.dropped_locations) == 1
+
+    # 4f. Dropped query returns unsupported
+    query_drop_payload = mut(lambda d: d["query"].update(uri=linked_prod.as_uri()))
+    mock_server.send_request.return_value = query_drop_payload
+    res_qdrop = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    assert res_qdrop.status == "unsupported"
+    assert "Query location was filtered out" in (res_qdrop.reason or "")
+    assert len(res_qdrop.dropped_locations) == 1
+
+    # 5. M9: filtered candidate's raw source-bearing MLS reason MUST NOT leak through sanitized summary
+    ls.config = dataclasses.replace(ls.config, is_project_trusted=False)
+    leak_payload = mut(
+        lambda d: d.update(
+            status="partial",
+            reason='Dynamic field read "secretIgnoredExpr.(dynKey)" in ignored/hidden.m.',
+            consumedStatus="partial",
+            producedStatus="complete",
+            unresolvedCandidates=[
+                {
+                    "uri": ignored_file.as_uri(),
+                    "range": r0,
+                    "expression": "secretIgnoredExpr.(dynKey)",
+                    "category": "reader",
+                    "kind": "dynamic_field_access",
+                    "reason": 'Dynamic field read "secretIgnoredExpr.(dynKey)".',
+                }
+            ],
+        )
+    )
+    mock_server.send_request.return_value = leak_payload
+    res_sanitized = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    assert res_sanitized.status == "partial"
+    assert res_sanitized.unresolved_candidates == []
+    assert "secretIgnoredExpr" not in (res_sanitized.reason or "")
+    assert "Filtered out 1 location" in (res_sanitized.reason or "")
+
+    # 6. M10: response maxDepth and query.uri MUST match originating request
+    # 6a. Empty complete struct with mismatched maxDepth=2 for requested max_depth=4 is rejected
+    empty_wrong_depth = {
+        "status": "complete",
+        "workspaceScope": "closed_world_indexed_workspace",
+        "query": copy.deepcopy(base_payload["query"]),
+        "producedStatus": "complete",
+        "consumedStatus": "complete",
+        "maxDepth": 2,
+        "truncatedByDepth": False,
+        "fieldCount": 0,
+        "fields": {},
+        "unresolvedCandidates": [],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    mock_server.send_request.return_value = empty_wrong_depth
+    with pytest.raises(SolidLSPException, match="maxDepth"):
+        ls.request_struct_shape_with_status("cfg.m", 0, 0, max_depth=4)
+
+    # 6b. Permitted different workspace file in query.uri (use.m when querying cfg.m) is rejected
+    wrong_query_uri = mut(lambda d: d["query"].update(uri=use_file.as_uri()))
+    mock_server.send_request.return_value = wrong_query_uri
+    with pytest.raises(SolidLSPException, match="does not match requested file"):
+        ls.request_struct_shape_with_status("cfg.m", 0, 0)
+
+    # 7. MLS-to-Serena contract compatibility matrix: empty struct, depth rollup, 40 capped candidates, 500/501 fields, Object.prototype keys
+    # 7a. Complete empty struct {}
+    empty_ok = copy.deepcopy(empty_wrong_depth)
+    empty_ok["maxDepth"] = 4
+    mock_server.send_request.return_value = empty_ok
+    res_empty = ls.request_struct_shape_with_status("cfg.m", 0, 0, max_depth=4)
+    assert res_empty.status == "complete"
+    assert res_empty.field_count == 0
+    assert res_empty.fields == {}
+
+    # 7b. Complete depth-rollup node (`truncatedByDepth=True`, `consumed="required"`, `readerCount=0`, `readers=[]`)
+    rollup_ok = copy.deepcopy(empty_ok)
+    rollup_ok["maxDepth"] = 1
+    rollup_ok["truncatedByDepth"] = True
+    rollup_ok["fieldCount"] = 1
+    rollup_ok["fields"] = {
+        "constructor": {
+            "name": "constructor",
+            "path": "constructor",
+            "produced": "always",
+            "consumed": "required",
+            "hasExistenceCheck": True,
+            "status": "complete",
+            "truncatedByDepth": True,
+            "producerCount": 1,
+            "readerCount": 0,
+            "existenceCheckCount": 0,
+            "producers": [make_site(cfg_file, "dotted_write")],
+            "readers": [],
+            "existenceChecks": [],
+            "children": {},
+        }
+    }
+    mock_server.send_request.return_value = rollup_ok
+    res_rollup = ls.request_struct_shape_with_status("cfg.m", 0, 0, max_depth=1)
+    assert res_rollup.status == "complete"
+    assert res_rollup.truncated_by_depth is True
+    assert res_rollup.fields["constructor"].consumed == "required"
+    assert res_rollup.fields["constructor"].reader_count == 0
+
+    # 7c. 40 capped mixed-category unresolved candidates with omitted-count summary (partial produced+consumed)
+    capped_40 = copy.deepcopy(empty_ok)
+    capped_40["status"] = "partial"
+    capped_40["producedStatus"] = "partial"
+    capped_40["consumedStatus"] = "partial"
+    capped_40["reason"] = "Dynamic access. (1 additional unresolved candidates omitted)"
+    capped_40["unresolvedCandidates"] = [
+        {
+            "uri": cfg_file.as_uri(),
+            "range": {"start": {"line": i, "character": 0}, "end": {"line": i, "character": 5}},
+            "expression": f"s.(k{i})",
+            "category": "producer" if i % 2 == 0 else "reader",
+            "kind": "dynamic_field_access",
+            "reason": f"Dynamic access #{i}",
+        }
+        for i in range(40)
+    ]
+    mock_server.send_request.return_value = capped_40
+    res_40 = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    assert res_40.status == "partial"
+    assert len(res_40.unresolved_candidates) == 40
+
+    # 7d. 500-field capped tree is valid in Serena; 2001-field payload exceeds Serena's safety cap
+    fields_500 = {
+        f"f{i}": {
+            "name": f"f{i}",
+            "path": f"f{i}",
+            "produced": "always",
+            "consumed": "never",
+            "hasExistenceCheck": False,
+            "status": "complete",
+            "producerCount": 0,
+            "readerCount": 0,
+            "existenceCheckCount": 0,
+            "producers": [],
+            "readers": [],
+            "existenceChecks": [],
+            "children": {},
+        }
+        for i in range(500)
+    }
+    payload_500 = copy.deepcopy(empty_ok)
+    payload_500["status"] = "partial"
+    payload_500["producedStatus"] = "partial"
+    payload_500["consumedStatus"] = "partial"
+    payload_500["reason"] = "Struct shape exceeded maximum returned field node cap (500)."
+    payload_500["fieldCount"] = 500
+    payload_500["fields"] = fields_500
+    mock_server.send_request.return_value = payload_500
+    res_500 = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    assert res_500.status == "partial"
+    assert res_500.field_count == 500
+
+
+def test_struct_shape_pre_open_trust_and_ignore_boundary_never_opens_or_sends_rpc(
+    tmp_path: pathlib.Path,
+) -> None:
+    """H4: Real pre-open trust/symlink/junction/ignored/traversal checks MUST reject before open_file (didOpen) or send_request."""
+    import dataclasses
+    import subprocess
+    import sys
+
+    import pathspec
+
+    ls, mock_server, _ = _start_mock_matlab_server(
+        tmp_path,
+        _valid_protocol_capabilities(textDocumentSync=1),
+        ignored_paths=["ignored/**"],
+    )
+    ls.config = dataclasses.replace(ls.config, is_project_trusted=False)
+    ls.ls_id = LanguageServerId.MATLAB
+    ls.language_id = "matlab"
+    ls._ignore_spec = pathspec.PathSpec.from_lines(pathspec.patterns.GitWildMatchPattern, ls.config.ignored_paths)
+    ls.open_file_buffers = {}
+    ls._encoding = "utf-8"
+    ls._abs_workspace_folders_additional = []
+    ls._did_open_hooks = []
+    repo_root = pathlib.Path(ls.repository_root_path)
+
+    # Real files on disk; do NOT mock ls.open_file!
+    real_dir = repo_root / "real_dir"
+    real_dir.mkdir(exist_ok=True)
+    real_file = real_dir / "ok.m"
+    real_file.write_text("function s = ok()\ns = struct('a', 1);\nend\n", encoding="utf-8")
+
+    ignored_dir = repo_root / "ignored"
+    ignored_dir.mkdir(exist_ok=True)
+    ignored_file = ignored_dir / "secret.m"
+    ignored_file.write_text("function s = secret()\ns = struct('pw', 1);\nend\n", encoding="utf-8")
+
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir(exist_ok=True)
+    outside_file = outside_dir / "ext.m"
+    outside_file.write_text("function s = ext()\ns = struct('ext', 1);\nend\n", encoding="utf-8")
+
+    # Create a real internal symlink or Windows directory junction pointing inside the repo
+    link_dir = repo_root / "linked_dir"
+    created_link = False
+    try:
+        if sys.platform == "win32":
+            proc = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link_dir), str(real_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            created_link = proc.returncode == 0 and link_dir.exists()
+        else:
+            os.symlink(str(real_dir), str(link_dir), target_is_directory=True)
+            created_link = link_dir.exists()
+    except OSError:
+        created_link = False
+
+    rejected_inputs = [
+        "ignored/secret.m",
+        "../outside_dir/ext.m",
+        "real_dir/../ignored/secret.m",
+        str(outside_file),
+        "nonexistent.m",
+    ]
+    if created_link:
+        rejected_inputs.append("linked_dir/ok.m")
+
+    mock_server.notify.did_open_text_document.reset_mock()
+    mock_server.send_request.reset_mock()
+
+    for rel in rejected_inputs:
+        res = ls.request_struct_shape_with_status(rel, 0, 0)
+        assert res.status == "unsupported", f"Expected rejected pre-open for {rel!r}, got {res}"
+        assert len(res.dropped_locations) == 1
+        assert mock_server.notify.did_open_text_document.call_count == 0, f"didOpen sent for rejected path {rel!r}!"
+        assert mock_server.send_request.call_count == 0, f"RPC sent for rejected path {rel!r}!"
+
+    # Trusted project: internal link is allowed (opens and calls RPC), while ignored & '..' traversal remain rejected pre-open!
+    ls.config = dataclasses.replace(ls.config, is_project_trusted=True)
+    for still_rejected in ("ignored/secret.m", "../outside_dir/ext.m", "real_dir/../real_dir/ok.m"):
+        res_t = ls.request_struct_shape_with_status(still_rejected, 0, 0)
+        assert res_t.status == "unsupported", f"Expected rejected even when trusted for {still_rejected!r}"
+        assert mock_server.notify.did_open_text_document.call_count == 0
+        assert mock_server.send_request.call_count == 0
+
+    if created_link:
+        r0 = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}}
+        mock_server.send_request.return_value = {
+            "status": "complete",
+            "workspaceScope": "closed_world_indexed_workspace",
+            "query": {
+                "uri": (link_dir / "ok.m").as_uri(),
+                "range": r0,
+                "rootVariable": "s",
+                "prefixPath": [],
+                "canonicalPrefix": "",
+                "enclosingScope": "ok",
+                "origins": [],
+            },
+            "producedStatus": "complete",
+            "consumedStatus": "complete",
+            "maxDepth": 4,
+            "truncatedByDepth": False,
+            "fieldCount": 0,
+            "fields": {},
+            "unresolvedCandidates": [],
+            "failedFiles": [],
+            "skippedFiles": [],
+        }
+        res_allowed = ls.request_struct_shape_with_status("linked_dir/ok.m", 0, 0)
+        assert res_allowed.status == "complete"
+        assert mock_server.send_request.call_count == 1
+
+
+def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Drive the actual built MATLAB language server bundle over stdio without booting MATLAB."""
+    from solidlsp.ls_process import StdioLanguageServer
+    from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
+
+    script_env = os.environ.get("SERENA_TEST_MATLAB_SERVER_SCRIPT")
+    if script_env is None:
+        pytest.skip("SERENA_TEST_MATLAB_SERVER_SCRIPT is not set")
+    assert script_env.strip() and os.path.isfile(script_env), f"SERENA_TEST_MATLAB_SERVER_SCRIPT does not exist: {script_env!r}"
+
+    node_path = shutil.which("node")
+    if node_path is None:
+        pytest.skip("Node.js is not installed or not in PATH")
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    sample_file = repo_root / "demo.m"
+    sample_file.write_text("function demo()\nend\n", encoding="utf-8")
+
+    def spawn_bundle() -> StdioLanguageServer:
+        srv = StdioLanguageServer(
+            ProcessLaunchInfo(cmd=[node_path, script_env, "--stdio"], cwd=str(repo_root)),
+            LanguageServerId.MATLAB,
+            lambda _line: logging.INFO,
+            request_timeout=15.0,
+        )
+        srv.start()
+        return srv
+
+    base_init = {
+        "processId": os.getpid(),
+        "rootUri": repo_root.as_uri(),
+        "rootPath": str(repo_root),
+        "capabilities": {},
+        "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
+    }
+
+    # 1. Maintained client sending Serena's real capabilities is accepted cleanly
+    serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
+    srv_ok = spawn_bundle()
+    try:
+        init_res = srv_ok.send.initialize(
+            {
+                **base_init,
+                "capabilities": serena_client_caps,
+            }
+        )
+        session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
+        assert session.version == 1
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 1}}
+    finally:
+        srv_ok.stop()
+
+    # 2. Wrong protocol version is rejected with InvalidParams
+    srv_bad = spawn_bundle()
+    try:
+        with pytest.raises(SolidLSPException) as exc_info:
+            srv_bad.send.initialize(
+                {
+                    **base_init,
+                    "capabilities": {"experimental": {"matlabAnalysisProtocol": {"version": 2}}},
+                }
+            )
+        assert isinstance(exc_info.value.cause, LSPError)
+        assert exc_info.value.cause.code == ErrorCodes.InvalidParams
+    finally:
+        srv_bad.stop()
+
+    # 3. Standard editor client initializes without experimental protocol and gets InvalidRequest on custom RPCs
+    srv_editor = spawn_bundle()
+    try:
+        editor_init = srv_editor.send.initialize(base_init)
+        assert "experimental" not in editor_init["capabilities"]
+
+        with pytest.raises(SolidLSPException) as def_exc:
+            srv_editor.send_request(
+                "matlab/definitionWithStatus",
+                {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}},
+            )
+        assert isinstance(def_exc.value.cause, LSPError)
+        assert def_exc.value.cause.code == ErrorCodes.InvalidRequest
+
+        with pytest.raises(SolidLSPException) as del_exc:
+            srv_editor.send_request(
+                "matlab/safeDelete",
+                {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}},
+            )
+        assert isinstance(del_exc.value.cause, LSPError)
+        assert del_exc.value.cause.code == ErrorCodes.InvalidRequest
+    finally:
+        srv_editor.stop()
+
+    # 4. Real MatlabLanguageServer.start() failing protocol handshake tears down the spawned Node.js process
+    fake_matlab_dir = tmp_path / "fake_matlab"
+    fake_matlab_dir.mkdir()
+    ls = MatlabLanguageServer(
+        LanguageServerConfig(ls_id=LanguageServerId.MATLAB),
+        str(repo_root),
+        SolidLSPSettings(
+            ls_specific_settings={
+                LanguageServerId.MATLAB: {
+                    "server_script": script_env,
+                    "matlab_path": str(fake_matlab_dir),
+                }
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        MatlabLanguageServer._MatlabAnalysisProtocolSession,
+        "client_experimental_capabilities",
+        classmethod(lambda cls: {cls.PROTOCOL_KEY: {"version": 2}}),
+    )
+    with pytest.raises(SolidLSPException):
+        ls.start()
+
+    assert ls.server_started is False
+    assert ls._protocol_session is None
+    assert not ls.server_ready.is_set()
+    assert not ls.server.is_running()

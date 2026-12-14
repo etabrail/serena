@@ -180,14 +180,17 @@ class FindReferencingSymbolsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
     ) -> str:
         """
         Finds references to the symbol at the given `name_path`. The result will contain metadata about the referencing symbols
-        as well as a short code snippet around the reference.
+        as well as a short code snippet around the reference. When reference analysis is incomplete (`partial` or `unsupported`),
+        the output includes a `WARNING:` banner and a bounded evidence section with repository-relative paths, 0-based
+        line/character ranges, unresolved candidate expressions/reasons, and failed or skipped files.
+        Note: `include_kinds` and `exclude_kinds` filter only confirmed references, never unresolved candidates or completeness status.
 
         :param name_path: name path of the symbol
         :param relative_path: the relative path to the file containing the symbol for which to find references.
-        :param include_kinds: (optional) limits results to the given LSP symbol kinds (integers)
-        :param exclude_kinds: optional list of LSP symbol kinds (integers) to exclude.
+        :param include_kinds: (optional) limits confirmed results to the given LSP symbol kinds (integers)
+        :param exclude_kinds: optional list of LSP symbol kinds (integers) to exclude from confirmed results.
         :param max_answer_chars: max result length; -1 for default
-        :return: a list of JSON objects with the symbols referencing the requested symbol
+        :return: a list of JSON objects with the symbols referencing the requested symbol (plus completeness evidence when incomplete)
         """
         return (
             self._api()
@@ -282,7 +285,7 @@ class FindDeclarationTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         )
 
 
-class FindFieldPathUsagesTool(Tool, ToolMarkerSymbolicRead, ToolMarkerOptional, LspApiMixin):
+class FindFieldPathUsagesTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
     """
     Finds cross-file producers, readers, and existence checks for a struct field path.
     """
@@ -327,7 +330,7 @@ class FindFieldPathUsagesTool(Tool, ToolMarkerSymbolicRead, ToolMarkerOptional, 
         )
 
 
-class FindOutgoingCallsTool(Tool, ToolMarkerSymbolicRead, ToolMarkerOptional, LspApiMixin):
+class FindOutgoingCallsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
     """
     Finds depth-1 outgoing calls made by a function, method, constructor, or script.
     """
@@ -359,6 +362,56 @@ class FindOutgoingCallsTool(Tool, ToolMarkerSymbolicRead, ToolMarkerOptional, Ls
                 name_path,
                 relative_path,
                 include_external=include_external,
+                max_answer_chars=max_answer_chars,
+            )
+            .represent()
+        )
+
+
+class GetStructShapeTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
+    """
+    Discovers the cross-file produced and consumed struct field tree (contract) for a struct variable,
+    function parameter, output parameter, or dotted struct prefix.
+    """
+
+    def apply(
+        self,
+        relative_path: str,
+        regex: str,
+        containing_symbol_name_path: str | None = None,
+        max_depth: int = 4,
+        include_sites: bool = True,
+        max_answer_chars: int = -1,
+    ) -> str:
+        r"""
+        Discovers the cross-file nested struct field tree (both produced fields with `always`/`conditional`/`never`
+        presence and consumed fields with `required`/`optional`/`never` demand and `has_existence_check`) for a
+        struct variable, input parameter, output parameter, or intermediate dotted prefix matched by `regex`.
+
+        :param relative_path: the relative path to the source file containing the struct variable, parameter,
+            output, or dotted struct prefix.
+        :param regex: a regular expression with one capturing group matching the target struct identifier
+            (e.g. `function (scenario) = compile\(` or `normalizeSpec\(cfg,\s*(spec)\)` or `cfg\.(jammer)\.tone`).
+            Prefer regexes with enough surrounding context to uniquely identify one occurrence.
+            Uses Python syntax with MULTILINE and DOTALL flags enabled.
+        :param containing_symbol_name_path: optional name path of a containing symbol whose body shall be searched
+            instead of the full file.
+        :param max_depth: maximum nesting depth to expand (integer 1..8, default 4).
+        :param include_sites: whether to include representative producer/reader/existence-check site arrays
+            on each field node. Default True.
+        :param max_answer_chars: max result length; -1 for default.
+        :return: compact JSON describing the unified struct contract tree and tri-state completeness metadata.
+        """
+        relative_path = self._sanitize_input_param(relative_path)
+        regex = self._sanitize_input_param(regex)
+        return (
+            self._api()
+            .get_struct_shape(
+                relative_path,
+                regex,
+                containing_symbol_name_path=containing_symbol_name_path,
+                max_depth=max_depth,
+                include_sites=include_sites,
                 max_answer_chars=max_answer_chars,
             )
             .represent()

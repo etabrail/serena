@@ -7,7 +7,8 @@ import logging
 import os
 from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from serena.code_editor import LanguageServerCodeEditor
@@ -31,11 +32,13 @@ from serena.tools import (
     FindSymbolTool,
     GetDiagnosticsForFileTool,
     GetDiagnosticsForSymbolTool,
+    GetStructShapeTool,
     GetSymbolsOverviewTool,
     RenameSymbolTool,
     RestartLanguageServerTool,
     SafeDeleteSymbol,
 )
+from serena.util.file_system import is_symlink_or_junction
 from serena.util.matlab_qualification import has_matlab_at_class_classdef_symbol, normalize_platform_path
 from serena.util.text_utils import TextOutputUtils, find_text_coordinates
 from solidlsp.ls import (
@@ -46,6 +49,10 @@ from solidlsp.ls import (
     OutgoingExternalCallee,
     OutgoingWorkspaceCallee,
     SafeDeletePlanResult,
+    StructShapeFieldNode,
+    StructShapeResult,
+    StructShapeSite,
+    UnresolvedReferenceCandidate,
 )
 from solidlsp.ls_utils import TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
@@ -327,10 +334,12 @@ class LspSymbolsOverviewRenderer(LspSymbolCollectionRenderer):
 
 class LspReferenceCollection(RepresentableViaRenderer):
     """
-    The references to a symbol (`ReferenceInLanguageServerSymbol`).
+    The references to a symbol (`ReferenceInLanguageServerSymbol`) together with typed
+    completeness metadata (`ReferencingLanguageServerSymbolsResult`).
     """
 
     references: list[ReferenceInLanguageServerSymbol]
+    result: ReferencingLanguageServerSymbolsResult
     completeness_warning: str | None
 
     def __init__(
@@ -339,16 +348,30 @@ class LspReferenceCollection(RepresentableViaRenderer):
         contents_around_references: list[str],
         renderer: "LspReferenceCollectionRenderer",
         completeness_warning: str | None = None,
+        result: ReferencingLanguageServerSymbolsResult | None = None,
     ):
         """
-        :param references: the references
+        :param references: the confirmed references
         :param contents_around_references: for each reference, the code around it (for display)
         :param renderer: the renderer to use for representing the collection
         :param completeness_warning: optional warning surfaced when reference results are partial or unsupported
+        :param result: typed reference result including completeness status, scope, unresolved candidates,
+            failed/skipped files, and dropped locations
         """
+        if len(references) != len(contents_around_references):
+            raise ValueError(
+                f"Expected contents_around_references length ({len(contents_around_references)}) "
+                f"to match references length ({len(references)})."
+            )
         super().__init__(renderer)
-        self.references = references
-        self.contents_around_references_ = contents_around_references
+        synced_refs = list(references)
+        self.references = synced_refs
+        self.result = (
+            replace(result, references=list(synced_refs))
+            if result is not None
+            else ReferencingLanguageServerSymbolsResult(references=list(synced_refs))
+        )
+        self.contents_around_references_ = list(contents_around_references)
         self.completeness_warning = completeness_warning
 
     def __len__(self) -> int:
@@ -359,13 +382,251 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
     """
     Renders references as grouped JSON including the code around each reference, falling back to
     references without code, per-file counts and finally the total count if the length limit is exceeded.
+    When incomplete-analysis evidence is present (unresolved candidates, failed/skipped files, or dropped
+    locations), appends a bounded, budget-aware evidence section preserved across shortening tiers.
     """
+
+    DEFAULT_MAX_UNRESOLVED_CANDIDATES = 25
+    DEFAULT_MAX_FAILED_FILES = 20
+    DEFAULT_MAX_SKIPPED_FILES = 20
+    MAX_EXPRESSION_CHARS = 160
+    MAX_REASON_CHARS = 240
+    RANGE_CONVENTION = "0-based line and UTF-16 character offsets"
 
     def __init__(self, agent: "SerenaAgent", max_answer_chars: int, grouper: SymbolDictGrouper):
         super().__init__(agent, max_answer_chars)
         self._grouper = grouper
 
+    @staticmethod
+    def _truncate_text(text: str, max_chars: int) -> str:
+        compact = " ".join(text.split())
+        if len(compact) <= max_chars:
+            return compact
+        return f"{compact[: max_chars - 3]}..."
+
+    @staticmethod
+    def _format_candidate_path(cand: UnresolvedReferenceCandidate) -> str:
+        if cand.relative_path:
+            lowered = cand.relative_path.lower()
+            if not lowered.startswith("file:") and "://" not in cand.relative_path:
+                return cand.relative_path
+        # Never disclose raw file: URIs or unnormalized filesystem URIs in MCP output
+        return "<unresolved_path>"
+
+    @staticmethod
+    def _format_diagnostic_file_path(entry: str) -> str:
+        lowered = entry.lower()
+        if lowered.startswith("file:") or "://" in entry:
+            return "<unresolved_path>"
+        return entry
+
+    @staticmethod
+    def _serialize_range(r: Any) -> dict[str, Any]:
+        return {
+            "start": {"line": r["start"]["line"], "character": r["start"]["character"]},
+            "end": {"line": r["end"]["line"], "character": r["end"]["character"]},
+        }
+
+    @staticmethod
+    def _has_incomplete_evidence(res: ReferencingLanguageServerSymbolsResult) -> bool:
+        return res.status != "complete" and bool(
+            res.unresolved_candidates or res.failed_files or res.skipped_files or res.dropped_locations
+        )
+
+    def _build_evidence_payload(
+        self,
+        res: ReferencingLanguageServerSymbolsResult,
+        *,
+        max_candidates: int,
+        max_failed_files: int,
+        max_skipped_files: int,
+        include_expression: bool = True,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "status": res.status,
+            "symbol_scope": res.symbol_scope,
+            "non_exhaustive": True,
+        }
+
+        shown_candidates = res.unresolved_candidates[:max_candidates] if max_candidates > 0 else []
+        if shown_candidates:
+            payload["range_coordinates"] = self.RANGE_CONVENTION
+
+        if res.unresolved_candidates:
+            total_cands = len(res.unresolved_candidates)
+            omitted_cands = total_cands - len(shown_candidates)
+            payload["unresolved_candidates_total"] = total_cands
+            if omitted_cands > 0:
+                payload["unresolved_candidates_omitted"] = omitted_cands
+            if shown_candidates:
+                serialized: list[dict[str, Any]] = []
+                for cand in shown_candidates:
+                    c_dict: dict[str, Any] = {
+                        "relative_path": self._format_candidate_path(cand),
+                        "range": self._serialize_range(cand.range),
+                    }
+                    if include_expression:
+                        c_dict["expression"] = self._truncate_text(cand.expression, self.MAX_EXPRESSION_CHARS)
+                    c_dict["reason"] = self._truncate_text(cand.reason, self.MAX_REASON_CHARS)
+                    serialized.append(c_dict)
+                payload["unresolved_candidates"] = serialized
+
+        if res.failed_files:
+            total_failed = len(res.failed_files)
+            shown_failed = res.failed_files[:max_failed_files] if max_failed_files > 0 else []
+            omitted_failed = total_failed - len(shown_failed)
+            payload["failed_files_total"] = total_failed
+            if omitted_failed > 0:
+                payload["failed_files_omitted"] = omitted_failed
+            if shown_failed:
+                payload["failed_files"] = [self._format_diagnostic_file_path(f) for f in shown_failed]
+
+        if res.skipped_files:
+            total_skipped = len(res.skipped_files)
+            shown_skipped = res.skipped_files[:max_skipped_files] if max_skipped_files > 0 else []
+            omitted_skipped = total_skipped - len(shown_skipped)
+            payload["skipped_files_total"] = total_skipped
+            if omitted_skipped > 0:
+                payload["skipped_files_omitted"] = omitted_skipped
+            if shown_skipped:
+                payload["skipped_files"] = [self._format_diagnostic_file_path(f) for f in shown_skipped]
+
+        if res.dropped_locations:
+            # Never disclose raw outside/symlinked/ignored paths or URIs in rendered output
+            payload["dropped_locations_count"] = len(res.dropped_locations)
+            payload["dropped_location_reasons"] = dict(sorted(Counter(d.reason for d in res.dropped_locations).items()))
+
+        return payload
+
+    def _format_evidence_section(self, payload: dict[str, Any]) -> str:
+        if "range_coordinates" in payload:
+            header = "Incomplete reference evidence (0-based line/character; non-exhaustive — additional unresolved references may exist):"
+        else:
+            header = "Incomplete reference evidence (non-exhaustive — additional unresolved references may exist):"
+        return f"\n\n{header}\n{self._to_json(payload)}"
+
+    def _fit_evidence_section(
+        self,
+        res: ReferencingLanguageServerSymbolsResult,
+        budget: int,
+        *,
+        allow_counts_only: bool = True,
+    ) -> str | None:
+        if budget <= 0:
+            return None
+
+        def _render_counts(n_cands: int, n_failed: int, n_skipped: int, *, include_expr: bool) -> str:
+            return self._format_evidence_section(
+                self._build_evidence_payload(
+                    res,
+                    max_candidates=n_cands,
+                    max_failed_files=n_failed,
+                    max_skipped_files=n_skipped,
+                    include_expression=include_expr,
+                )
+            )
+
+        cap_cands = min(len(res.unresolved_candidates), self.DEFAULT_MAX_UNRESOLVED_CANDIDATES)
+        cap_failed = min(len(res.failed_files), self.DEFAULT_MAX_FAILED_FILES)
+        cap_skipped = min(len(res.skipped_files), self.DEFAULT_MAX_SKIPPED_FILES)
+        has_list_items = (cap_cands + cap_failed + cap_skipped) > 0
+
+        full_section = _render_counts(cap_cands, cap_failed, cap_skipped, include_expr=True)
+        if len(full_section) <= budget:
+            return full_section
+
+        counts_only = _render_counts(0, 0, 0, include_expr=True)
+        if len(counts_only) > budget:
+            return None
+
+        def _fit_cands_given(n_failed: int, n_skipped: int) -> tuple[int, bool, str | None]:
+            if cap_cands == 0:
+                return 0, True, None
+            for try_expr in (True, False):
+                lo, hi = 1, cap_cands
+                fit = 0
+                fit_sec: str | None = None
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    sec = _render_counts(mid, n_failed, n_skipped, include_expr=try_expr)
+                    if len(sec) <= budget:
+                        fit = mid
+                        fit_sec = sec
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                if fit > 0:
+                    return fit, try_expr, fit_sec
+            return 0, True, None
+
+        # Reserve up to 2 slots each for failed_files and skipped_files so candidates do not starve file gaps
+        best_section = counts_only
+        n_failed = 0
+        n_skipped = 0
+        for target in range(1, min(cap_failed, 2) + 1):
+            cand_sec = _render_counts(0, target, n_skipped, include_expr=True)
+            if len(cand_sec) <= budget:
+                n_failed = target
+                best_section = cand_sec
+            else:
+                break
+        for target in range(1, min(cap_skipped, 2) + 1):
+            cand_sec = _render_counts(0, n_failed, target, include_expr=True)
+            if len(cand_sec) <= budget:
+                n_skipped = target
+                best_section = cand_sec
+            else:
+                break
+
+        n_cands, include_expr, cand_sec_opt = _fit_cands_given(n_failed, n_skipped)
+        if cand_sec_opt is not None:
+            best_section = cand_sec_opt
+        elif cap_cands > 0 and (n_failed > 1 or n_skipped > 1):
+            # If reserving 2 file slots prevented even 1 candidate from fitting, trim reservation to 1 each
+            reduced_failed = min(n_failed, 1)
+            reduced_skipped = min(n_skipped, 1)
+            alt_cands, alt_expr, alt_sec = _fit_cands_given(reduced_failed, reduced_skipped)
+            if alt_sec is not None:
+                n_failed = reduced_failed
+                n_skipped = reduced_skipped
+                n_cands = alt_cands
+                include_expr = alt_expr
+                best_section = alt_sec
+
+        # Expand failed_files and skipped_files up to their caps with any leftover budget
+        if n_failed < cap_failed:
+            lo, hi = n_failed + 1, cap_failed
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                sec = _render_counts(n_cands, mid, n_skipped, include_expr=include_expr)
+                if len(sec) <= budget:
+                    n_failed = mid
+                    best_section = sec
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+
+        if n_skipped < cap_skipped:
+            lo, hi = n_skipped + 1, cap_skipped
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                sec = _render_counts(n_cands, n_failed, mid, include_expr=include_expr)
+                if len(sec) <= budget:
+                    n_skipped = mid
+                    best_section = sec
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+
+        if has_list_items and (n_cands + n_failed + n_skipped) == 0 and not allow_counts_only:
+            return None
+        return best_section
+
     def render(self, obj: LspReferenceCollection) -> str:
+        budget = self._get_max_answer_chars()
+        if budget <= 0:
+            raise ValueError(f"max_answer_chars must be positive; got: max_answer_chars={budget}")
+
         reference_dicts = []
         ref_summaries = []
         for ref, content_around_ref in zip(obj.references, obj.contents_around_references_, strict=True):
@@ -383,29 +644,95 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
 
         warning = obj.completeness_warning
         warning_prefix = f"{warning}\n" if warning else ""
-        result = f"{warning_prefix}{self._to_json(self._grouper.group(reference_dicts))}"
+        grouped_refs_json = self._to_json(self._grouper.group(reference_dicts))
 
-        # shortened result closures, from least to most aggressive shortening
-        def make_refs_without_context() -> str:
-            return (
+        if not self._has_incomplete_evidence(obj.result):
+            result = f"{warning_prefix}{grouped_refs_json}"
+
+            # shortened result closures, from least to most aggressive shortening
+            def make_refs_without_context() -> str:
+                return (
+                    f"{warning_prefix}References without surrounding lines:\n"
+                    f"{self._to_json(self._grouper.group([dict(s) for s in ref_summaries]))}"
+                )
+
+            def make_per_file_counts() -> str:
+                counts = Counter(str(r["relative_path"]) for r in ref_summaries)
+                return f"{warning_prefix}Reference counts per file:\n{self._to_json(counts)}"
+
+            def make_summary() -> str:
+                return f"{warning_prefix}Found {len(ref_summaries)} references."
+
+            rendered = self._limit_length(
+                result,
+                shortened_result_factories=[make_refs_without_context, make_per_file_counts, make_summary],
+            )
+            if warning and warning not in rendered:
+                return f"{warning}\n{rendered}"
+            return rendered
+
+        res = obj.result
+        full_evidence = self._format_evidence_section(
+            self._build_evidence_payload(
+                res,
+                max_candidates=self.DEFAULT_MAX_UNRESOLVED_CANDIDATES,
+                max_failed_files=self.DEFAULT_MAX_FAILED_FILES,
+                max_skipped_files=self.DEFAULT_MAX_SKIPPED_FILES,
+                include_expression=True,
+            )
+        )
+        full_result = f"{warning_prefix}{grouped_refs_json}{full_evidence}"
+        if len(full_result) <= budget:
+            return full_result
+
+        too_long_msg = TextOutputUtils.format_too_long_message(len(full_result))
+        fixed_overhead = len(too_long_msg) + 1  # "{too_long_msg}\n"
+
+        def _try_tier(prefix: str, *, allow_fit: bool, allow_counts_only: bool = True) -> str | None:
+            if not allow_fit:
+                candidate = f"{too_long_msg}\n{prefix}{full_evidence}"
+                return candidate if len(candidate) <= budget else None
+            remaining = budget - fixed_overhead - len(prefix)
+            fitted = self._fit_evidence_section(res, remaining, allow_counts_only=allow_counts_only)
+            if fitted is None:
+                return None
+            candidate = f"{too_long_msg}\n{prefix}{fitted}"
+            return candidate if len(candidate) <= budget else None
+
+        if obj.references:
+            no_ctx_prefix = (
                 f"{warning_prefix}References without surrounding lines:\n"
                 f"{self._to_json(self._grouper.group([dict(s) for s in ref_summaries]))}"
             )
-
-        def make_per_file_counts() -> str:
             counts = Counter(str(r["relative_path"]) for r in ref_summaries)
-            return f"{warning_prefix}Reference counts per file:\n{self._to_json(counts)}"
+            per_file_prefix = f"{warning_prefix}Reference counts per file:\n{self._to_json(counts)}"
+            summary_prefix = f"{warning_prefix}Found {len(ref_summaries)} references."
 
-        def make_summary() -> str:
-            return f"{warning_prefix}Found {len(ref_summaries)} references."
+            for prefix, allow_fit, allow_counts_only in (
+                (no_ctx_prefix, False, False),
+                (no_ctx_prefix, True, False),
+                (per_file_prefix, True, False),
+                (summary_prefix, True, True),
+            ):
+                if (rendered_tier := _try_tier(prefix, allow_fit=allow_fit, allow_counts_only=allow_counts_only)) is not None:
+                    return rendered_tier
+        else:
+            empty_prefix = f"{warning_prefix}{grouped_refs_json}"
+            if (rendered_tier := _try_tier(empty_prefix, allow_fit=True, allow_counts_only=True)) is not None:
+                return rendered_tier
 
-        rendered = self._limit_length(
-            result,
-            shortened_result_factories=[make_refs_without_context, make_per_file_counts, make_summary],
-        )
-        if warning and warning not in rendered:
-            return f"{warning}\n{rendered}"
-        return rendered
+        # Tiny-budget fallback: preserve warning (if present) and explicit non-zero omitted-evidence counts.
+        omitted_parts: list[str] = []
+        if res.unresolved_candidates:
+            omitted_parts.append(f"unresolved_candidates={len(res.unresolved_candidates)}")
+        if res.failed_files:
+            omitted_parts.append(f"failed_files={len(res.failed_files)}")
+        if res.skipped_files:
+            omitted_parts.append(f"skipped_files={len(res.skipped_files)}")
+        if res.dropped_locations:
+            omitted_parts.append(f"dropped_locations={len(res.dropped_locations)}")
+        omitted_note = f"\nOmitted evidence: {', '.join(omitted_parts)}." if omitted_parts else ""
+        return f"{warning_prefix}{too_long_msg}{omitted_note}"
 
 
 class LspDiagnostics(RepresentableViaRenderer):
@@ -576,7 +903,9 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
         if res.skipped_files:
             payload["skipped_files"] = list(res.skipped_files)
         if res.dropped_locations:
-            payload["dropped_locations"] = [{"path": d.path or d.uri, "reason": d.reason} for d in res.dropped_locations]
+            # Never disclose raw outside/symlinked filesystem paths or URIs in rendered output
+            payload["dropped_locations_count"] = len(res.dropped_locations)
+            payload["dropped_locations"] = [{"reason": d.reason} for d in res.dropped_locations]
         return payload
 
     def render(self, obj: LspFieldPathUsages) -> str:
@@ -635,6 +964,277 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
         if warning and warning not in rendered:
             return f"{warning}\n{rendered}"
         return rendered
+
+
+class LspStructShape(RepresentableViaRenderer):
+    """Structured cross-file struct contract (produced & consumed field tree) with completeness metadata."""
+
+    result: StructShapeResult
+    include_sites: bool
+    completeness_warning: str | None
+
+    def __init__(
+        self,
+        result: StructShapeResult,
+        renderer: "LspStructShapeRenderer",
+        *,
+        include_sites: bool = True,
+        completeness_warning: str | None = None,
+    ):
+        super().__init__(renderer)
+        self.result = result
+        self.include_sites = include_sites
+        self.completeness_warning = completeness_warning
+
+
+class LspStructShapeRenderer(Renderer[LspStructShape]):
+    """
+    Renders cross-file struct shape trees as compact JSON (0-based line numbers) with 4-tier
+    progressive shortening and budget-aware WARNING banner reservation.
+    """
+
+    def __init__(self, agent: "SerenaAgent", max_answer_chars: int):
+        super().__init__(agent, max_answer_chars)
+
+    @staticmethod
+    def _serialize_site(site: StructShapeSite) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "relative_path": site.relative_path or site.uri,
+            "line": site.range["start"]["line"],
+            "expression": site.expression,
+            "enclosing_scope": site.enclosing_scope,
+            "syntax_kind": site.syntax_kind,
+            "conditional": site.conditional,
+        }
+        if site.via_helper:
+            entry["via_helper"] = site.via_helper
+        return entry
+
+    def _serialize_field_node(self, node: StructShapeFieldNode, *, include_sites: bool) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "produced": node.produced,
+            "consumed": node.consumed,
+            "has_existence_check": node.has_existence_check,
+            "status": node.status,
+            "producer_count": node.producer_count,
+            "reader_count": node.reader_count,
+            "existence_check_count": node.existence_check_count,
+        }
+        if node.truncated_by_depth:
+            entry["truncated_by_depth"] = True
+        if include_sites:
+            if node.producers:
+                entry["producers"] = [self._serialize_site(s) for s in node.producers]
+            if node.readers:
+                entry["readers"] = [self._serialize_site(s) for s in node.readers]
+            if node.existence_checks:
+                entry["existence_checks"] = [self._serialize_site(s) for s in node.existence_checks]
+        if node.children:
+            entry["children"] = {k: self._serialize_field_node(child, include_sites=include_sites) for k, child in node.children.items()}
+        return entry
+
+    def _build_payload(self, obj: LspStructShape, *, include_sites: bool) -> dict[str, Any]:
+        res = obj.result
+        payload: dict[str, Any] = {
+            "status": res.status,
+            "produced_status": res.produced_status,
+            "consumed_status": res.consumed_status,
+            "workspace_scope": res.workspace_scope,
+            "max_depth": res.max_depth,
+            "truncated_by_depth": res.truncated_by_depth,
+            "field_count": res.field_count,
+        }
+        if res.reason:
+            payload["reason"] = res.reason
+        if res.query is not None:
+            payload["query"] = {
+                "relative_path": res.query.relative_path or res.query.uri,
+                "line": res.query.range["start"]["line"],
+                "root_variable": res.query.root_variable,
+                "prefix_path": list(res.query.prefix_path),
+                "canonical_prefix": res.query.canonical_prefix,
+                "enclosing_scope": res.query.enclosing_scope,
+                "origins": list(res.query.origins),
+            }
+        payload["fields"] = {k: self._serialize_field_node(v, include_sites=include_sites) for k, v in res.fields.items()}
+        if res.unresolved_candidates:
+            payload["unresolved_candidates"] = [
+                {
+                    "relative_path": cand.relative_path or cand.uri,
+                    "line": cand.range["start"]["line"],
+                    "category": cand.category,
+                    "kind": cand.kind,
+                    "expression": cand.expression,
+                    "reason": cand.reason,
+                }
+                for cand in res.unresolved_candidates
+            ]
+        if res.failed_files:
+            payload["failed_files"] = list(res.failed_files)
+        if res.skipped_files:
+            payload["skipped_files"] = list(res.skipped_files)
+        if res.dropped_locations:
+            # Never disclose raw outside/symlinked filesystem paths or URIs in rendered output
+            payload["dropped_locations_count"] = len(res.dropped_locations)
+            payload["dropped_locations"] = [{"reason": d.reason} for d in res.dropped_locations]
+        return payload
+
+    @classmethod
+    def _flatten_fields(cls, fields: dict[str, StructShapeFieldNode], out: dict[str, str]) -> None:
+        for node in fields.values():
+            parts = [f"p={node.produced}", f"c={node.consumed}"]
+            if node.has_existence_check:
+                parts.append("chk")
+            if node.status != "complete":
+                parts.append(node.status)
+            if node.truncated_by_depth:
+                parts.append("trunc")
+            out[node.path] = ",".join(parts)
+            if node.children:
+                cls._flatten_fields(node.children, out)
+
+    @staticmethod
+    def _query_target_label(res: StructShapeResult) -> str:
+        if res.query is None:
+            return ""
+        if res.query.canonical_prefix:
+            return f"{res.query.root_variable}.{res.query.canonical_prefix}"
+        return res.query.root_variable
+
+    def render(self, obj: LspStructShape) -> str:
+        budget = self._get_max_answer_chars()
+        if budget <= 0:
+            raise ValueError(f"max_answer_chars must be positive; got: max_answer_chars={budget}")
+
+        res = obj.result
+        warning = obj.completeness_warning
+        min_warning_budget = len("WARNING:")
+        if warning is not None and budget < min_warning_budget:
+            raise ValueError(
+                f"max_answer_chars must be at least {min_warning_budget} for warning-bearing struct-shape results; "
+                f"got: max_answer_chars={budget}"
+            )
+        target_label = self._query_target_label(res)
+        target_part = f" for {target_label}" if target_label else ""
+
+        def make_compact_tree() -> str:
+            return self._to_json(self._build_payload(obj, include_sites=False))
+
+        def make_flat_path_map() -> str:
+            flat_fields: dict[str, str] = {}
+            self._flatten_fields(res.fields, flat_fields)
+            flat_payload: dict[str, Any] = {
+                "status": res.status,
+                "produced_status": res.produced_status,
+                "consumed_status": res.consumed_status,
+                "target": target_label or None,
+                "field_count": res.field_count,
+                "truncated_by_depth": res.truncated_by_depth,
+                "fields": flat_fields,
+                "unresolved_candidates": len(res.unresolved_candidates),
+            }
+            if res.reason:
+                flat_payload["reason"] = res.reason
+            return f"Flat struct shape map:\n{self._to_json(flat_payload)}"
+
+        def make_minimal_summary() -> str:
+            trunc_part = ", truncated_by_depth=true" if res.truncated_by_depth else ""
+            return (
+                f"Struct shape{target_part} (status={res.status}, produced={res.produced_status}, "
+                f"consumed={res.consumed_status}): fields={res.field_count}, "
+                f"unresolved={len(res.unresolved_candidates)}{trunc_part}."
+            )
+
+        if obj.include_sites:
+            initial_body = self._to_json(self._build_payload(obj, include_sites=True))
+            shortened_factories: list[Callable[[], str]] = [
+                lambda: f"Compact struct shape (sites omitted):\n{make_compact_tree()}",
+                make_flat_path_map,
+                make_minimal_summary,
+            ]
+        else:
+            initial_body = make_compact_tree()
+            shortened_factories = [
+                make_flat_path_map,
+                make_minimal_summary,
+            ]
+
+        if warning is None:
+            if len(initial_body) <= budget:
+                return initial_body
+            too_long_msg = (
+                f"The answer is too long ({len(initial_body)} characters). "
+                "You can adjust your query or raise the max_answer_chars parameter."
+            )
+            shortened_bodies: list[str] = []
+            for make_body in shortened_factories:
+                body = make_body()
+                shortened_bodies.append(body)
+                candidate = f"{too_long_msg}\n{body}"
+                if len(candidate) <= budget:
+                    return candidate
+            for body in shortened_bodies:
+                if len(body) <= budget:
+                    return body
+            if len(too_long_msg) <= budget:
+                return too_long_msg
+            minimal = shortened_bodies[-1] if shortened_bodies else too_long_msg
+            return f"{minimal[: budget - 3]}..." if budget >= 4 else minimal[:budget]
+
+        # Budget-aware WARNING banner reservation: always keep WARNING: and stay <= budget
+        full_initial = f"{warning}\n{initial_body}"
+        if len(full_initial) <= budget:
+            return full_initial
+
+        too_long_msg = (
+            f"The answer is too long ({len(full_initial)} characters). You can adjust your query or raise the max_answer_chars parameter."
+        )
+        shortened_bodies = [make_body() for make_body in shortened_factories]
+
+        # 1. Try shortened tiers with the full WARNING banner
+        for body in shortened_bodies:
+            cand_with_note = f"{warning}\n{too_long_msg}\n{body}"
+            if len(cand_with_note) <= budget:
+                return cand_with_note
+            cand = f"{warning}\n{body}"
+            if len(cand) <= budget:
+                return cand
+
+        # 2. Shorten the WARNING banner (reason first, then status-only) to fit alongside shortened tiers
+        compact_reason = " ".join(res.reason.split()) if res.reason else ""
+        compact_banner = f"WARNING: Struct-shape results are {res.status} (produced={res.produced_status}, consumed={res.consumed_status})"
+        short_banner = f"WARNING: Struct shape is {res.status}"
+        tiny_banner = f"WARNING: {res.status}"
+
+        for body in shortened_bodies:
+            # Try compact_banner + as much reason as fits + body
+            if compact_reason:
+                rem = budget - len(compact_banner) - 1 - len(body)
+                if rem >= 10:
+                    avail = rem - 2  # ": "
+                    snippet = f"{compact_reason[: avail - 3]}..." if len(compact_reason) > avail else compact_reason
+                    cand = f"{compact_banner}: {snippet}\n{body}"
+                    if len(cand) <= budget:
+                        return cand
+            for banner in (compact_banner, short_banner, tiny_banner):
+                cand = f"{banner}\n{body}"
+                if len(cand) <= budget:
+                    return cand
+
+        # 3. Very small budget: preserve WARNING banner within budget
+        if len(warning) <= budget:
+            return warning
+        if len(compact_banner) <= budget:
+            if compact_reason and budget - len(compact_banner) >= 10:
+                avail = budget - len(compact_banner) - 2
+                snippet = f"{compact_reason[: avail - 3]}..." if len(compact_reason) > avail else compact_reason
+                return f"{compact_banner}: {snippet}"
+            return compact_banner
+        if len(short_banner) <= budget:
+            return short_banner
+        if len(tiny_banner) <= budget:
+            return tiny_banner
+        return "WARNING:"
 
 
 class LspOutgoingCalls(RepresentableViaRenderer):
@@ -781,7 +1381,9 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
                 unresolved.append(u_dict)
             payload["unresolved_calls"] = unresolved
         if res.dropped_locations:
-            payload["dropped_locations"] = [{"path": d.path or d.uri, "reason": d.reason} for d in res.dropped_locations]
+            # Never disclose raw outside/symlinked filesystem paths or URIs in rendered output
+            payload["dropped_locations_count"] = len(res.dropped_locations)
+            payload["dropped_locations"] = [{"reason": d.reason} for d in res.dropped_locations]
         return payload
 
     def render(self, obj: LspOutgoingCalls) -> str:
@@ -1082,7 +1684,8 @@ class LspApi(FacadeApi):
         if 0 < max_matches < n_matches:
             shortened_collection = LspSymbolCollection(symbols, renderer)
             raise ValueError(
-                f"Matched {n_matches}>{max_matches=} symbols.\n" + TextOutputUtils.to_json(shortened_collection.relative_path_to_name_paths_())
+                f"Matched {n_matches}>{max_matches=} symbols.\n"
+                + TextOutputUtils.to_json(shortened_collection.relative_path_to_name_paths_())
             )
 
         if depth > 0 and has_matlab_at_class_classdef_symbol(symbols):
@@ -1106,7 +1709,12 @@ class LspApi(FacadeApi):
             details.append(f"dropped_locations={len(ref_result.dropped_locations)}")
 
         detail_str = f" ({', '.join(details)})"
-        reason_str = f": {ref_result.reason}" if ref_result.reason else ""
+        reason_str = ""
+        if ref_result.reason:
+            compact_reason = " ".join(ref_result.reason.split())
+            if len(compact_reason) > 240:
+                compact_reason = f"{compact_reason[:237]}..."
+            reason_str = f": {compact_reason}"
         return f"WARNING: Reference results are {ref_result.status}{detail_str}{reason_str}"
 
     @facade_method(uses_project_server=True, corresponding_tool=FindReferencingSymbolsTool)
@@ -1121,13 +1729,18 @@ class LspApi(FacadeApi):
         """
         Finds references to the symbol at the given `name_path`.
 
-        The result will contain metadata about the referencing symbols as well as a short code snippet around the reference.
+        The result contains metadata about the confirmed referencing symbols, a short code snippet around each
+        reference, and typed completeness metadata on `.result` (status, symbol_scope, unresolved_candidates,
+        failed_files, skipped_files, dropped_locations). When results are incomplete, rendered output also
+        includes a bounded evidence section with repository-relative paths and 0-based line/character ranges.
+        Note: `include_kinds` and `exclude_kinds` filter only confirmed `references`, never `unresolved_candidates`
+        or completeness status.
 
         :param name_path: name path of the symbol
         :param relative_path: the relative path to the file containing the symbol for which to find references.
-        :param include_kinds: (optional) limits results to the given LSP symbol kinds (integers, i.e. values of `SymbolKind`)
-        :param exclude_kinds: optional list of LSP symbol kinds (integers, i.e. values of `SymbolKind`) to exclude.
-        :return: the references to the symbol
+        :param include_kinds: (optional) limits confirmed results to the given LSP symbol kinds (integers, i.e. values of `SymbolKind`)
+        :param exclude_kinds: optional list of LSP symbol kinds (integers, i.e. values of `SymbolKind`) to exclude from confirmed results.
+        :return: the references to the symbol together with completeness metadata
         """
         self._get_project().validate_relative_path(relative_path)
 
@@ -1142,6 +1755,15 @@ class LspApi(FacadeApi):
             include_kinds=self._parse_kinds(include_kinds),
             exclude_kinds=self._parse_kinds(exclude_kinds),
         )
+        # Defense-in-depth: never treat non-empty unresolved/file/drop evidence as complete
+        if ref_result.status == "complete" and (
+            ref_result.unresolved_candidates or ref_result.failed_files or ref_result.skipped_files or ref_result.dropped_locations
+        ):
+            ref_result = replace(
+                ref_result,
+                status="partial",
+                reason=ref_result.reason or "Reference results include incomplete analysis evidence.",
+            )
         references = ref_result.references
         contents_around_references = [self._retrieve_content_around_reference(ref) for ref in references]
         renderer = LspReferenceCollectionRenderer(self._agent, max_answer_chars, self.references_grouper_)
@@ -1151,6 +1773,7 @@ class LspApi(FacadeApi):
             contents_around_references,
             renderer,
             completeness_warning=completeness_warning,
+            result=ref_result,
         )
 
     @staticmethod
@@ -1307,7 +1930,7 @@ class LspApi(FacadeApi):
             reason_str = f": {compact_reason}"
         return f"WARNING: Field-path results are {result.status} ({', '.join(details)}){reason_str}"
 
-    @facade_method(uses_project_server=True, optional=True, corresponding_tool=FindFieldPathUsagesTool)
+    @facade_method(uses_project_server=True, corresponding_tool=FindFieldPathUsagesTool)
     def find_field_path_usages(
         self,
         relative_path: str,
@@ -1378,6 +2001,118 @@ class LspApi(FacadeApi):
         )
 
     @staticmethod
+    def _format_struct_shape_completeness_warning(result: StructShapeResult) -> str | None:
+        if result.status == "complete":
+            return None
+        details = [
+            f"produced={result.produced_status}",
+            f"consumed={result.consumed_status}",
+            f"fields={result.field_count}",
+        ]
+        if result.truncated_by_depth:
+            details.append("truncated_by_depth=true")
+        if result.unresolved_candidates:
+            details.append(f"unresolved_candidates={len(result.unresolved_candidates)}")
+        if result.failed_files:
+            details.append(f"failed_files={len(result.failed_files)}")
+        if result.skipped_files:
+            details.append(f"skipped_files={len(result.skipped_files)}")
+        if result.dropped_locations:
+            details.append(f"dropped_locations={len(result.dropped_locations)}")
+
+        reason_str = ""
+        if result.reason:
+            compact_reason = " ".join(result.reason.split())
+            if len(compact_reason) > 240:
+                compact_reason = f"{compact_reason[:237]}..."
+            reason_str = f": {compact_reason}"
+        return f"WARNING: Struct-shape results are {result.status} ({', '.join(details)}){reason_str}"
+
+    @facade_method(uses_project_server=True, corresponding_tool=GetStructShapeTool)
+    def get_struct_shape(
+        self,
+        relative_path: str,
+        regex: str,
+        containing_symbol_name_path: str | None = None,
+        max_depth: int = 4,
+        include_sites: bool = True,
+        max_answer_chars: int = -1,
+    ) -> LspStructShape:
+        r"""
+        Returns the cross-file produced and consumed struct field shape (nested field tree) for the
+        struct variable or struct prefix expression matched by `regex`.
+
+        :param relative_path: the relative path to the source file containing the struct reference.
+        :param regex: a regular expression with one capturing group matching the target struct variable
+            or prefix field segment. Uses Python syntax with MULTILINE and DOTALL flags enabled.
+        :param containing_symbol_name_path: optional name path of a containing symbol whose body shall
+            be searched instead of the full file.
+        :param max_depth: maximum nested field depth to expand (1..8, default 4).
+        :param include_sites: whether to include capped producer/reader/existence-check witness sites on
+            each field node. Default True.
+        :param max_answer_chars: max result length; -1 for default.
+        :return: structured produced/consumed struct field tree with tri-state completeness metadata.
+        """
+        if type(max_depth) is not int or not (1 <= max_depth <= 8):
+            raise ValueError(f"max_depth must be an integer between 1 and 8; got {max_depth!r}")
+        project = self._get_project()
+        raw_posix = relative_path.replace("\\", "/")
+        if os.path.isabs(relative_path) or ".." in PurePosixPath(raw_posix).parts:
+            raise ValueError(f"{relative_path=} must be a clean repository-relative path without '..' segments")
+        project.validate_relative_path(relative_path, require_not_ignored=True)
+        project_root = getattr(project, "project_root", None)
+        if isinstance(project_root, str) and not project.is_trusted():
+            abs_target = os.path.normpath(os.path.join(project_root, relative_path))
+            if is_symlink_or_junction(project_root):
+                raise ValueError(f"Project root {project_root!r} traverses a symlink/junction in an untrusted project")
+            try:
+                rel_clean = os.path.relpath(abs_target, project_root)
+            except ValueError as exc:
+                raise ValueError(f"{relative_path=} points outside the project root ({project_root})") from exc
+            if rel_clean.startswith(".."):
+                raise ValueError(f"{relative_path=} points outside the project root ({project_root})")
+            cur = project_root
+            if rel_clean != ".":
+                for part in Path(rel_clean).parts:
+                    if part in ("", "."):
+                        continue
+                    cur = os.path.join(cur, part)
+                    if is_symlink_or_junction(cur):
+                        raise ValueError(f"Path {relative_path!r} traverses a symlink/junction in an untrusted project")
+            try:
+                resolved_target = os.path.realpath(abs_target)
+                resolved_root = os.path.realpath(project_root)
+                if os.path.commonpath([os.path.normcase(resolved_root), os.path.normcase(resolved_target)]) != os.path.normcase(
+                    resolved_root
+                ):
+                    raise ValueError(f"Path {relative_path!r} resolves outside the project root in an untrusted project")
+            except OSError as exc:
+                raise ValueError(f"Path {relative_path!r} cannot be resolved safely: {exc}") from exc
+        project.ls_sync_file_system_changes()
+        symbol_retriever = self._create_symbol_retriever()
+
+        line, lsp_col = self._resolve_regex_to_lsp_position(
+            symbol_retriever,
+            relative_path,
+            regex,
+            containing_symbol_name_path=containing_symbol_name_path,
+        )
+        result = symbol_retriever.get_struct_shape(
+            relative_file_path=relative_path,
+            line=line,
+            column=lsp_col,
+            max_depth=max_depth,
+        )
+        renderer = LspStructShapeRenderer(self._agent, max_answer_chars)
+        completeness_warning = self._format_struct_shape_completeness_warning(result)
+        return LspStructShape(
+            result,
+            renderer,
+            include_sites=include_sites,
+            completeness_warning=completeness_warning,
+        )
+
+    @staticmethod
     def _format_outgoing_calls_completeness_warning(result: OutgoingCallsResult) -> str | None:
         if result.status == "complete":
             return None
@@ -1395,7 +2130,7 @@ class LspApi(FacadeApi):
             reason_str = f": {compact_reason}"
         return f"WARNING: Outgoing-calls results are {result.status}{detail_str}{reason_str}"
 
-    @facade_method(uses_project_server=True, optional=True, corresponding_tool=FindOutgoingCallsTool)
+    @facade_method(uses_project_server=True, corresponding_tool=FindOutgoingCallsTool)
     def find_outgoing_calls(
         self,
         name_path: str,
@@ -1609,9 +2344,7 @@ class LspApi(FacadeApi):
         symbol = symbol_retriever.find_unique(name_path_pattern, substring_matching=False, within_relative_path=relative_path)
         symbol_rel_path = symbol.relative_path
         if symbol_rel_path is None or normalize_platform_path(symbol_rel_path) != normalize_platform_path(relative_path):
-            raise ValueError(
-                f"Resolved symbol '{name_path_pattern}' belongs to '{symbol_rel_path}', expected '{relative_path}'."
-            )
+            raise ValueError(f"Resolved symbol '{name_path_pattern}' belongs to '{symbol_rel_path}', expected '{relative_path}'.")
         symbol_name_path = symbol.get_name_path()
 
         # check for references
