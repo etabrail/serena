@@ -32,7 +32,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 3}},
+        "experimental": {"matlabAnalysisProtocol": {"version": 4}},
     }
     caps.update(overrides)
     return caps
@@ -335,7 +335,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 3}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 4}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -410,7 +410,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v3_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_v4_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -469,26 +469,30 @@ def test_matlab_protocol_handshake_accepts_v3_and_serves_workspace_configuration
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 1}})},
-            "expected exact version 3",
+            "expected exact version 4",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 2}})},
-            "expected exact version 3",
+            "expected exact version 4",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 4}})},
-            "expected exact version 3",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 3}})},
+            "expected exact version 4",
+        ),
+        (
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 5}})},
+            "expected exact version 4",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": True}})},
-            "expected exact version 3",
+            "expected exact version 4",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "3"}})},
-            "expected exact version 3",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "4"}})},
+            "expected exact version 4",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 3, "extra": True}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 4, "extra": True}})},
             "malformed",
         ),
         (
@@ -2674,13 +2678,13 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     from solidlsp import ls_types
     from solidlsp.ls import (
         LSPFileBuffer,
-        StaleSymbolSourceError,
         SymbolQuery,
         SymbolQueryAllSelector,
         SymbolQueryNamePathSelector,
         SymbolQueryPathSegment,
         SymbolQueryQualifiedNameSelector,
     )
+    from solidlsp.ls_exceptions import StaleSymbolSourceError
     from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes, LSPErrorCodes
     from solidlsp.lsp_protocol_handler.server import LSPError
 
@@ -2806,12 +2810,16 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         open_version: int | None = None,
         sha: str | None = None,
     ) -> dict[str, Any]:
-        s: dict[str, Any] = {"uri": p.as_uri(), "lifecycleState": lifecycle_state}
-        if open_version is not None:
-            s["openVersion"] = open_version
-        if sha is not None:
-            s["rawByteSha256"] = sha
-        return s
+        resolved_sha = sha if sha is not None else hashlib.sha256(p.read_bytes()).hexdigest()
+        if lifecycle_state == "open":
+            assert open_version is not None
+            return {
+                "uri": p.as_uri(),
+                "lifecycleState": "open",
+                "openVersion": open_version,
+                "textUtf8Sha256": resolved_sha,
+            }
+        return {"uri": p.as_uri(), "lifecycleState": "closed", "rawByteSha256": resolved_sha}
 
     # File-scoped physical query succeeds even when index_workspace=False!
     mock_server.send_request.return_value = {
@@ -2829,11 +2837,17 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     assert len(file_res_disabled.symbols) == 1
 
     # 3. Revision-checked body hydration on BOM+CRLF file & StaleSymbolSourceError on drift
+    from solidlsp.symbol_source import DiskSourceEvidence, SymbolSourceSnapshot
+
     mat_nodes = ls.materialize_symbol_query_result(file_res_disabled, include_body=True)
     assert len(mat_nodes) == 1
     assert mat_nodes[0]["body"].get_text() == "function compile()\n    % \U0001f680 rocket\nend"
-    assert mat_nodes[0]["source_raw_byte_sha256"] == valid_sha
-    assert mat_nodes[0]["source_lifecycle_state"] == "closed"
+    assert mat_nodes[0]["source_snapshot"] == SymbolSourceSnapshot(
+        uri=valid_file.as_uri(),
+        absolute_path=str(valid_file),
+        relative_path=os.path.relpath(valid_file, tmp_path),
+        evidence=DiskSourceEvidence(raw_byte_sha256=valid_sha),
+    )
 
     # Mutate file on disk -> stale digest raises StaleSymbolSourceError
     valid_file.write_bytes(b"function compile()\n    x = 2;\nend\n")
@@ -3388,6 +3402,193 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     assert [c["name"] for c in bad_root_mat[0]["children"]] == ["helper"]
     assert bad_root_mat[0]["children"][0]["children"] == []
     assert "parent" not in bad_root_mat[0]["children"][0]
+
+
+@pytest.mark.parametrize(
+    "case_id, source_record",
+    [
+        ("closed_missing_digest", {"lifecycleState": "closed"}),
+        ("closed_null_digest", {"lifecycleState": "closed", "rawByteSha256": None}),
+        ("closed_null_open_version", {"lifecycleState": "closed", "openVersion": None, "rawByteSha256": "VALID_SHA"}),
+        ("open_missing_digest", {"lifecycleState": "open", "openVersion": 1}),
+        ("open_null_digest", {"lifecycleState": "open", "openVersion": 1, "textUtf8Sha256": None}),
+        ("open_missing_version", {"lifecycleState": "open", "textUtf8Sha256": "VALID_SHA"}),
+        ("open_null_version", {"lifecycleState": "open", "openVersion": None, "textUtf8Sha256": "VALID_SHA"}),
+    ],
+)
+def test_symbol_query_rejects_incomplete_source_revision(
+    tmp_path: pathlib.Path,
+    case_id: str,
+    source_record: dict[str, Any],
+) -> None:
+    """Verify public request_symbol_query rejects incomplete and null-field source records."""
+    import hashlib
+    from unittest.mock import MagicMock
+
+    from solidlsp import ls_types
+    from solidlsp.ls import SymbolQuery, SymbolQueryAllSelector
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    target_file = src_dir / "demo.m"
+    raw_bytes = b"function demo()\n    x = 1;\nend\n"
+    target_file.write_bytes(raw_bytes)
+    valid_sha = hashlib.sha256(raw_bytes).hexdigest()
+
+    ls = MatlabLanguageServer.__new__(MatlabLanguageServer)
+    ls.repository_root_path = str(tmp_path)
+    ls.server_started = True
+    ls.open_file_buffers = {}
+    ls.config = MagicMock()
+    ls.config.is_project_trusted = False
+    ls.config.encoding = "utf-8"
+    ls._abs_workspace_folders_indexed = [str(src_dir)]
+    ls._abs_workspace_folders_additional = []
+    ls._abs_workspace_folders_all = [str(src_dir)]
+    ls.is_ignored_path = lambda _rel, **_kwargs: False
+    ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(
+        version=MatlabLanguageServer._MatlabAnalysisProtocolSession.PROTOCOL_VERSION,
+        index_workspace=True,
+    )
+    mock_server = MagicMock()
+    ls.server = mock_server
+
+    record = {"uri": target_file.as_uri(), **source_record}
+    for key, val in list(record.items()):
+        if val == "VALID_SHA":
+            record[key] = valid_sha
+
+    mock_server.send_request.return_value = {
+        "status": "complete",
+        "scopeKind": "file",
+        "view": "physical",
+        "matchedRootIds": ["s1"],
+        "symbols": [
+            {
+                "id": "s1",
+                "name": "demo",
+                "kind": int(ls_types.SymbolKind.Function),
+                "uri": target_file.as_uri(),
+                "namePath": "demo",
+                "containerName": "",
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+                "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}},
+            }
+        ],
+        "sources": [record],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+
+    query = SymbolQuery(scope_kind="file", scope_relative_path="src/demo.m", selector=SymbolQueryAllSelector(), view="physical")
+    with pytest.raises(SolidLSPException, match="sources\\[0\\]"):
+        ls.request_symbol_query(query)
+
+
+def test_symbol_query_enforces_exact_v4_source_shapes_and_version_bounds(tmp_path: pathlib.Path) -> None:
+    """Verify public request_symbol_query accepts exact v4 open/closed shapes and int32 boundaries,
+    while rejecting obsolete open rawByteSha256, mixed variants, extra keys, and invalid versions.
+    """
+    from unittest.mock import MagicMock
+
+    from solidlsp import ls_types
+    from solidlsp.ls import SymbolQuery, SymbolQueryAllSelector
+    from solidlsp.symbol_source import DiskSourceEvidence, OpenSourceEvidence, SymbolSourceSnapshot
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    target_file = src_dir / "demo.m"
+    target_file.write_bytes(b"function demo()\n    x = 1;\nend\n")
+    closed_sha = "7972ec2a3b9e018414a8efbe97bf37611b9c27fc1f12a79d434203552c7cff63"
+    open_sha = "e99513a5e843df0a264765d34b3e463cb27c018d9c7dff0517440e5114e3516f"
+
+    ls = MatlabLanguageServer.__new__(MatlabLanguageServer)
+    ls.repository_root_path = str(tmp_path)
+    ls.server_started = True
+    ls.open_file_buffers = {}
+    ls.config = MagicMock()
+    ls.config.is_project_trusted = False
+    ls.config.encoding = "utf-8"
+    ls._abs_workspace_folders_indexed = [str(src_dir)]
+    ls._abs_workspace_folders_additional = []
+    ls._abs_workspace_folders_all = [str(src_dir)]
+    ls.is_ignored_path = lambda _rel, **_kwargs: False
+    ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(
+        version=MatlabLanguageServer._MatlabAnalysisProtocolSession.PROTOCOL_VERSION,
+        index_workspace=True,
+    )
+    mock_server = MagicMock()
+    ls.server = mock_server
+
+    query = SymbolQuery(scope_kind="file", scope_relative_path="src/demo.m", selector=SymbolQueryAllSelector(), view="physical")
+
+    def payload_with_source(source_record: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "status": "complete",
+            "scopeKind": "file",
+            "view": "physical",
+            "matchedRootIds": ["s1"],
+            "symbols": [
+                {
+                    "id": "s1",
+                    "name": "demo",
+                    "kind": int(ls_types.SymbolKind.Function),
+                    "uri": target_file.as_uri(),
+                    "namePath": "demo",
+                    "containerName": "",
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+                    "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}},
+                }
+            ],
+            "sources": [{"uri": target_file.as_uri(), **source_record}],
+            "failedFiles": [],
+            "skippedFiles": [],
+        }
+
+    # 1. Valid closed and open records (including zero, int32 min/max, and integral JSON float)
+    mock_server.send_request.return_value = payload_with_source({"lifecycleState": "closed", "rawByteSha256": closed_sha})
+    closed_res = ls.request_symbol_query(query)
+    assert len(closed_res.sources) == 1
+    assert isinstance(closed_res.sources[0], SymbolSourceSnapshot)
+    assert closed_res.sources[0].evidence == DiskSourceEvidence(raw_byte_sha256=closed_sha)
+
+    for raw_ver, expected_ver in ((0, 0), (-2147483648, -2147483648), (2147483647, 2147483647), (2.0, 2)):
+        mock_server.send_request.return_value = payload_with_source(
+            {"lifecycleState": "open", "openVersion": raw_ver, "textUtf8Sha256": open_sha}
+        )
+        open_res = ls.request_symbol_query(query)
+        assert len(open_res.sources) == 1
+        assert open_res.sources[0].evidence == OpenSourceEvidence(open_version=expected_ver, text_utf8_sha256=open_sha)
+        assert type(open_res.sources[0].evidence.open_version) is int
+
+    # 2. Reject obsolete open rawByteSha256, mixed variants, forbidden keys, unknown keys, and bad version values
+    invalid_records: list[tuple[str, dict[str, Any]]] = [
+        ("open_obsolete_raw_byte_sha", {"lifecycleState": "open", "openVersion": 1, "rawByteSha256": open_sha}),
+        (
+            "open_mixed_digests",
+            {"lifecycleState": "open", "openVersion": 1, "textUtf8Sha256": open_sha, "rawByteSha256": open_sha},
+        ),
+        ("open_extra_key", {"lifecycleState": "open", "openVersion": 1, "textUtf8Sha256": open_sha, "extra": True}),
+        ("closed_text_digest", {"lifecycleState": "closed", "textUtf8Sha256": closed_sha}),
+        (
+            "closed_mixed_digests",
+            {"lifecycleState": "closed", "rawByteSha256": closed_sha, "textUtf8Sha256": closed_sha},
+        ),
+        ("closed_with_open_version", {"lifecycleState": "closed", "openVersion": 0, "rawByteSha256": closed_sha}),
+        ("closed_extra_key", {"lifecycleState": "closed", "rawByteSha256": closed_sha, "extra": 1}),
+        ("open_bool_true", {"lifecycleState": "open", "openVersion": True, "textUtf8Sha256": open_sha}),
+        ("open_bool_false", {"lifecycleState": "open", "openVersion": False, "textUtf8Sha256": open_sha}),
+        ("open_fraction", {"lifecycleState": "open", "openVersion": 1.5, "textUtf8Sha256": open_sha}),
+        ("open_string", {"lifecycleState": "open", "openVersion": "1", "textUtf8Sha256": open_sha}),
+        ("open_inf", {"lifecycleState": "open", "openVersion": float("inf"), "textUtf8Sha256": open_sha}),
+        ("open_nan", {"lifecycleState": "open", "openVersion": float("nan"), "textUtf8Sha256": open_sha}),
+        ("open_underflow", {"lifecycleState": "open", "openVersion": -2147483649, "textUtf8Sha256": open_sha}),
+        ("open_overflow", {"lifecycleState": "open", "openVersion": 2147483648, "textUtf8Sha256": open_sha}),
+    ]
+    for case_name, bad_rec in invalid_records:
+        mock_server.send_request.return_value = payload_with_source(bad_rec)
+        with pytest.raises(SolidLSPException, match="sources\\[0\\]"):
+            ls.request_symbol_query(query), f"Expected rejection for {case_name}"
 
 
 def test_outgoing_calls_and_struct_shape_content_modified_retry(
@@ -4139,7 +4340,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
     }
 
-    # 1. Maintained client sending Serena's real capabilities negotiates protocol v3 and can query matlab/querySymbols
+    # 1. Maintained client sending Serena's real capabilities negotiates protocol v4 and can query matlab/querySymbols
     serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
     srv_ok = spawn_bundle()
     try:
@@ -4150,8 +4351,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 3
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 3}}
+        assert session.version == 4
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 4}}
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
@@ -4171,8 +4372,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     finally:
         srv_ok.stop()
 
-    # 2. Wrong protocol versions (v1 and v2) are rejected with InvalidParams
-    for rejected_version in (1, 2):
+    # 2. Wrong protocol versions (v1, v2, and v3) are rejected with InvalidParams
+    for rejected_version in (1, 2, 3):
         srv_bad = spawn_bundle()
         try:
             with pytest.raises(SolidLSPException) as exc_info:
@@ -4219,7 +4420,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     finally:
         srv_editor.stop()
 
-    # 4. Real MatlabLanguageServer.start() failing protocol handshake (v2 mismatch) tears down the spawned Node.js process
+    # 4. Real MatlabLanguageServer.start() failing protocol handshake (v3 mismatch) tears down the spawned Node.js process
     fake_matlab_dir = tmp_path / "fake_matlab"
     fake_matlab_dir.mkdir()
     ls = MatlabLanguageServer(
@@ -4237,7 +4438,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     monkeypatch.setattr(
         MatlabLanguageServer._MatlabAnalysisProtocolSession,
         "client_experimental_capabilities",
-        classmethod(lambda cls: {cls.PROTOCOL_KEY: {"version": 2}}),
+        classmethod(lambda cls: {cls.PROTOCOL_KEY: {"version": 3}}),
     )
     with pytest.raises(SolidLSPException):
         ls.start()
@@ -4251,23 +4452,26 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
 def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: pathlib.Path) -> None:
     """Bidirectional cross-repository contract test routing Serena's actual serialized
     ``matlab/querySymbols`` requests into the real TypeScript ``WorkspaceSymbolProvider`` and
-    ``MatlabSymbolCatalog`` via the server-owned harness, consuming real non-empty v3 JSON
+    ``MatlabSymbolCatalog`` via the server-owned harness, consuming real non-empty v4 JSON
     responses through Serena's adapter, materializer, and public code editor.
     """
+    import base64
     import hashlib
     import json
     import subprocess
     from unittest.mock import MagicMock
 
     from serena.code_editor import LanguageServerCodeEditor
+    from serena.config.serena_config import LineEnding
     from serena.symbol import LanguageServerSymbolRetriever
     from solidlsp import ls_types
     from solidlsp.ls import (
         LSPFileBuffer,
-        StaleSymbolSourceError,
         SymbolQuery,
         SymbolQueryAllSelector,
     )
+    from solidlsp.ls_exceptions import StaleSymbolSourceError
+    from solidlsp.symbol_source import DiskSourceEvidence, OpenSourceEvidence, SymbolSourceSnapshot
 
     script_env = os.environ.get("SERENA_TEST_MATLAB_SERVER_SCRIPT")
     if script_env is None:
@@ -4524,7 +4728,7 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         {
             "uri": open_file.as_uri(),
             "normalizedSourceText": open_src,
-            "rawByteSha256": hashlib.sha256(open_src.encode("utf-8")).hexdigest(),
+            "textUtf8Sha256": hashlib.sha256(open_src.encode("utf-8")).hexdigest(),
             "openDocument": {"version": 4, "text": open_src},
             "codeInfo": raw_code_info(
                 function_scopes=[raw_fn("liveBuf", [0, 9, 0, 16], [0, 0, 2, 3])],
@@ -4770,12 +4974,12 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         with pytest.raises(StaleSymbolSourceError, match="version mismatch"):
             ls.materialize_symbol_query_result(open_res, include_body=True)
 
-        # 8. Public LanguageServerCodeEditor: post-resolution drift raises ValueError without modifying disk,
+        # 8. Public LanguageServerCodeEditor: post-resolution drift raises StaleSymbolSourceError without modifying disk,
         #    and valid physical edit updates helper.m while leaving Widget.m byte-for-byte untouched
         project_stub = MagicMock()
         project_stub.project_root = str(repo_root)
         project_stub.project_config.encoding = "utf-8"
-        project_stub.line_ending.get_newline_str_for_write.return_value = "\n"
+        project_stub.line_ending = LineEnding.NATIVE
         project_stub.language_backend.is_external_path.return_value = False
         ls_mgr = MagicMock()
         ls_mgr.get_language_server.return_value = ls
@@ -4794,7 +4998,7 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
             return sym
 
         retriever.find_unique = find_unique_then_drift  # type: ignore[method-assign]
-        with pytest.raises(ValueError, match="Stale source record"):
+        with pytest.raises(StaleSymbolSourceError, match="digest mismatch"):
             editor.replace_body("helper", "src/+pkg/@Widget/helper.m", "function out = helper(obj)\n    out = 999;\nend")
         assert helper_file.read_bytes() == drifted_bytes
 
@@ -4808,6 +5012,130 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         )
         assert "out = obj.Prop + 10;" in helper_file.read_text(encoding="utf-8")
         assert widget_file.read_bytes() == widget_bytes
+
+        # 9. Shared v4 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
+        v4_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v4.json"
+        assert v4_fixture_path.is_file(), f"Shared v4 fixture missing at {v4_fixture_path}"
+        v4_fixture = json.loads(v4_fixture_path.read_text(encoding="utf-8"))
+        vectors = v4_fixture["vectors"]
+
+        bom_crlf_vec = vectors["bom_crlf"]
+        bom_crlf_file = repo_root / "src" / "bomCrlfVec.m"
+        bom_crlf_file.write_bytes(base64.b64decode(bom_crlf_vec["rawBytesBase64"]))
+        send_harness_cmd(
+            {
+                "op": "setFile",
+                "file": {
+                    "uri": bom_crlf_file.as_uri(),
+                    "normalizedSourceText": "function demo()\n    x = 1;\nend\n% keep\n",
+                    "rawByteSha256": bom_crlf_vec["rawByteSha256"],
+                    "codeInfo": raw_code_info(function_scopes=[raw_fn("demo", [0, 9, 0, 13], [0, 0, 2, 3])]),
+                },
+            }
+        )
+        bom_res = ls.request_symbol_query(
+            SymbolQuery(
+                scope_kind="file",
+                scope_relative_path="src/bomCrlfVec.m",
+                selector=ls.parse_symbol_query_selector("/demo"),
+                view="physical",
+                depth=0,
+            )
+        )
+        assert bom_res.status == "complete"
+        assert len(bom_res.sources) == 1
+        assert bom_res.sources[0].evidence == DiskSourceEvidence(raw_byte_sha256=bom_crlf_vec["rawByteSha256"])
+        bom_mat = ls.materialize_symbol_query_result(bom_res, include_body=True)
+        assert bom_mat[0]["body"].get_text() == bom_crlf_vec["expectedBody"]
+        assert isinstance(bom_mat[0]["source_snapshot"], SymbolSourceSnapshot)
+        editor.replace_body("demo", "src/bomCrlfVec.m", bom_crlf_vec["replacementBody"])
+        assert bom_crlf_file.read_bytes() == base64.b64decode(bom_crlf_vec["expectedEditedBytesBase64"])
+
+        non_bmp_vec = vectors["non_bmp"]
+        non_bmp_file = repo_root / "src" / "nonBmpVec.m"
+        non_bmp_file.write_bytes(base64.b64decode(non_bmp_vec["rawBytesBase64"]))
+        send_harness_cmd(
+            {
+                "op": "setFile",
+                "file": {
+                    "uri": non_bmp_file.as_uri(),
+                    "normalizedSourceText": base64.b64decode(non_bmp_vec["rawBytesBase64"]).decode("utf-8"),
+                    "rawByteSha256": non_bmp_vec["rawByteSha256"],
+                    "codeInfo": raw_code_info(function_scopes=[raw_fn("demo", [0, 9, 0, 13], non_bmp_vec["range"])]),
+                },
+            }
+        )
+        editor.replace_body("demo", "src/nonBmpVec.m", non_bmp_vec["replacementBody"])
+        assert non_bmp_file.read_bytes() == base64.b64decode(non_bmp_vec["expectedEditedBytesBase64"])
+
+        open_vec = vectors["open_bom_crlf"]
+        open_vec_file = repo_root / "src" / "openBomCrlfVec.m"
+        open_vec_file.write_bytes(b"function liveBuf()\n    v = 0;\nend\n")
+        send_harness_cmd(
+            {
+                "op": "setFile",
+                "file": {
+                    "uri": open_vec_file.as_uri(),
+                    "normalizedSourceText": "function liveBuf()\n    v = 42;\nend\n",
+                    "textUtf8Sha256": open_vec["textUtf8Sha256"],
+                    "openDocument": {"version": 7, "text": open_vec["text"]},
+                    "codeInfo": raw_code_info(function_scopes=[raw_fn("liveBuf", [0, 9, 0, 16], [0, 0, 2, 3])]),
+                },
+            }
+        )
+        open_vec_fb = LSPFileBuffer(
+            abs_path=open_vec_file,
+            uri=open_vec_file.as_uri(),
+            encoding="utf-8",
+            version=7,
+            language_id="matlab",
+            ref_count=1,
+            language_server=ls,
+            open_in_ls=False,
+        )
+        open_vec_fb.contents = open_vec["text"]
+        ls.open_file_buffers[open_vec_file.as_uri()] = open_vec_fb
+        open_vec_res = ls.request_symbol_query(
+            SymbolQuery(
+                scope_kind="file",
+                scope_relative_path="src/openBomCrlfVec.m",
+                selector=ls.parse_symbol_query_selector("/liveBuf"),
+                view="physical",
+                depth=0,
+            )
+        )
+        assert open_vec_res.status == "complete"
+        assert open_vec_res.sources[0].evidence == OpenSourceEvidence(open_version=7, text_utf8_sha256=open_vec["textUtf8Sha256"])
+        open_vec_mat = ls.materialize_symbol_query_result(open_vec_res, include_body=True)
+        assert open_vec_mat[0]["body"].get_text() == open_vec["expectedBody"]
+
+        # Partial omission: a file committed without digest evidence is omitted by real TS producer to failedFiles
+        missing_ev_file = repo_root / "src" / "missingDigest.m"
+        missing_ev_file.write_bytes(b"function omittedFn()\nend\n")
+        send_harness_cmd(
+            {
+                "op": "setFile",
+                "file": {
+                    "uri": missing_ev_file.as_uri(),
+                    "normalizedSourceText": "function omittedFn()\nend\n",
+                    "omitDigestForTest": True,
+                    "codeInfo": raw_code_info(function_scopes=[raw_fn("omittedFn", [0, 9, 0, 18], [0, 0, 1, 3])]),
+                },
+            }
+        )
+        partial_res = ls.request_symbol_query(
+            SymbolQuery(
+                scope_kind="workspace",
+                selector=SymbolQueryAllSelector(top_level_only=True),
+                view="logical",
+                depth=0,
+            )
+        )
+        assert partial_res.status == "partial"
+        assert any(p.replace("\\", "/") == "src/missingDigest.m" for p in partial_res.failed_files)
+        assert all(s.name != "omittedFn" for s in partial_res.symbols)
+        assert all((src.relative_path or "").replace("\\", "/") != "src/missingDigest.m" for src in partial_res.sources)
+        assert any(s.name == "Widget" for s in partial_res.symbols)
     finally:
         if proc.stdin is not None and not proc.stdin.closed:
             proc.stdin.close()

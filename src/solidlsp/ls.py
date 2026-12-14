@@ -63,6 +63,7 @@ from solidlsp.lsp_protocol_handler.server import (
     StringDict,
 )
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.symbol_source import SymbolSourceSnapshot
 from solidlsp.util.cache import load_cache, save_cache
 from solidlsp.util.pickle_util import SafePickleLoader
 
@@ -564,18 +565,6 @@ class SymbolQuery:
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class SymbolSourceRevision:
-    """Source revision snapshot metadata for a file contributing symbols to a query result."""
-
-    uri: str
-    lifecycle_state: Literal["open", "closed"]
-    open_version: int | None = None
-    raw_byte_sha256: str | None = None
-    relative_path: str | None = None
-    absolute_path: str | None = None
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
 class CatalogSymbolRecord:
     """A projected symbol declaration returned by an authoritative server-owned symbol query."""
 
@@ -605,7 +594,7 @@ class SymbolQueryResult:
     depth: int = 0
     matched_root_ids: list[str] = dataclasses.field(default_factory=list)
     symbols: list[CatalogSymbolRecord] = dataclasses.field(default_factory=list)
-    sources: list[SymbolSourceRevision] = dataclasses.field(default_factory=list)
+    sources: list[SymbolSourceSnapshot] = dataclasses.field(default_factory=list)
     failed_files: list[str] = dataclasses.field(default_factory=list)
     skipped_files: list[str] = dataclasses.field(default_factory=list)
     dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
@@ -627,10 +616,6 @@ class SymbolQueryResult:
             view=view,
             dropped_locations=list(dropped_locations or ()),
         )
-
-
-class StaleSymbolSourceError(SolidLSPException):
-    """Raised when source bytes no longer match the analyzed revision digest during body extraction."""
 
 
 _ACTIVE_TRANSACTION_TOKEN: contextvars.ContextVar[str | None] = contextvars.ContextVar("solidlsp_active_transaction_token", default=None)
@@ -716,6 +701,18 @@ class MutationSyncResult:
     path_epoch: int | None = None
     failed_uris: list[str] = dataclasses.field(default_factory=list)
     reason: str | None = None
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class LSPFileBufferState:
+    """
+    Point-in-time state of an :class:`LSPFileBuffer` captured without triggering a disk refresh.
+    """
+
+    contents: str | None
+    version: int
+    read_file_stat: tuple[int, int] | None
+    encoding: str
 
 
 class LSPFileBuffer:
@@ -862,6 +859,18 @@ class LSPFileBuffer:
     def split_lines(self) -> list[str]:
         """Splits the contents of the file into lines."""
         return self.contents.split("\n")
+
+    def capture_state(self) -> LSPFileBufferState:
+        """
+        Captures the buffer's cached contents, version, saved disk-read signature, and encoding
+        without refreshing from disk.
+        """
+        return LSPFileBufferState(
+            contents=self._contents,
+            version=self.version,
+            read_file_stat=self._read_file_stat,
+            encoding=self.encoding,
+        )
 
 
 class SymbolBody(ToStringMixin):
@@ -2449,6 +2458,17 @@ class SolidLanguageServer(ABC):
                     finally:
                         if self.open_file_buffers.get(uri) is fb:
                             del self.open_file_buffers[uri]
+
+    def find_open_buffer_for_path(self, abs_path: str) -> LSPFileBuffer | None:
+        """
+        Finds an active open file buffer whose path matches ``abs_path`` under platform path normalization.
+        """
+        norm_target = os.path.normcase(os.path.normpath(abs_path.replace("\\", os.sep).replace("/", os.sep)))
+        for fb in self.open_file_buffers.values():
+            norm_fb = os.path.normcase(os.path.normpath(str(fb.abs_path).replace("\\", os.sep).replace("/", os.sep)))
+            if norm_fb == norm_target:
+                return fb
+        return None
 
     def resync_open_buffer_for_path(self, abs_path: Path) -> bool:
         """

@@ -4,7 +4,7 @@ MATLAB language server integration using the maintained MATLAB Language Server f
 Architecture:
     This module launches a Node.js-based MATLAB Language Server configured via
     ``ls_specific_settings.matlab.server_script`` and validates exact agreement on
-    ``experimental.matlabAnalysisProtocol`` v3 during LSP initialization. The server
+    ``experimental.matlabAnalysisProtocol`` v4 during LSP initialization. The server
     spawns a local MATLAB session to perform semantic analysis, diagnostics, and
     cross-file refactoring.
 
@@ -18,8 +18,8 @@ Requirements:
 # SPDX-License-Identifier: MIT
 
 import glob
-import hashlib
 import logging
+import math
 import os
 import pathlib
 import platform
@@ -28,7 +28,7 @@ import shutil
 import threading
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, ClassVar, Literal, cast
+from typing import Any, ClassVar, cast
 
 from serena.util.file_system import is_symlink_or_junction
 from solidlsp import ls_types
@@ -64,7 +64,6 @@ from solidlsp.ls import (
     ReferenceSymbolScope,
     SafeDeletePlanResult,
     SolidLanguageServer,
-    StaleSymbolSourceError,
     StructFieldConsumption,
     StructFieldPresence,
     StructShapeFieldNode,
@@ -81,18 +80,27 @@ from solidlsp.ls import (
     SymbolQueryQualifiedNameSelector,
     SymbolQueryResult,
     SymbolQuerySelector,
-    SymbolSourceRevision,
     UnresolvedReferenceCandidate,
     UnresolvedSuperclassInfo,
     WorkspaceEditPlan,
 )
 from solidlsp.ls_config import LanguageServerConfig
-from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
 from solidlsp.ls_utils import PathUtils, TextUtils
 from solidlsp.lsp_protocol_handler.lsp_constants import LSPConstants
 from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, LSPErrorCodes, SymbolInformation
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.symbol_source import (
+    LSP_INT32_MAX,
+    LSP_INT32_MIN,
+    DiskSourceEvidence,
+    OpenSourceEvidence,
+    SymbolSourceEvidence,
+    SymbolSourceSnapshot,
+    SymbolSourceVerifier,
+    VerifiedSourceView,
+)
 
 log = logging.getLogger(__name__)
 
@@ -103,7 +111,7 @@ MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
 class MatlabLanguageServer(SolidLanguageServer):
     """
     MATLAB-specific instantiation of :class:`SolidLanguageServer` targeting the maintained
-    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v3).
+    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v4).
 
     Requirements:
         - MATLAB R2021b or later installed on the system
@@ -124,7 +132,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Validated maintained MATLAB analysis protocol session."""
 
         PROTOCOL_KEY: ClassVar[str] = "matlabAnalysisProtocol"
-        PROTOCOL_VERSION: ClassVar[int] = 3
+        PROTOCOL_VERSION: ClassVar[int] = 4
 
         version: int
         index_workspace: bool
@@ -165,7 +173,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not valid_sync:
                 raise SolidLSPException(f"MATLAB language server does not advertise valid Full or Incremental textDocumentSync: {sync!r}.")
 
-            # validate exact experimental.matlabAnalysisProtocol v3 agreement
+            # validate exact experimental.matlabAnalysisProtocol v4 agreement
             raw_experimental = capabilities.get("experimental")
             if not isinstance(raw_experimental, dict) or cls.PROTOCOL_KEY not in raw_experimental:
                 raise SolidLSPException(
@@ -2949,6 +2957,16 @@ class MatlabLanguageServer(SolidLanguageServer):
         scope_uri = pathlib.Path(scope_abs_path).as_uri()
         return ({"kind": query.scope_kind, "uri": scope_uri}, scope_abs_path)
 
+    _OPEN_SOURCE_RECORD_KEYS: ClassVar[frozenset[str]] = frozenset({"uri", "lifecycleState", "openVersion", "textUtf8Sha256"})
+    _CLOSED_SOURCE_RECORD_KEYS: ClassVar[frozenset[str]] = frozenset({"uri", "lifecycleState", "rawByteSha256"})
+
+    @dataclass(frozen=True, kw_only=True)
+    class _DecodedSourceRecord:
+        """Validated wire source record carrying complete evidence prior to project admission."""
+
+        uri: str
+        evidence: SymbolSourceEvidence
+
     @dataclass(frozen=True, kw_only=True)
     class _DecodedSymbolQueryPayload:
         """Validated wire payload returned by ``matlab/querySymbols`` prior to project admission."""
@@ -2958,10 +2976,28 @@ class MatlabLanguageServer(SolidLanguageServer):
         matched_root_ids: list[str]
         symbols: list[CatalogSymbolRecord]
         symbols_by_id: dict[str, CatalogSymbolRecord]
-        sources: list[SymbolSourceRevision]
-        sources_by_uri: dict[str, SymbolSourceRevision]
+        sources: list["MatlabLanguageServer._DecodedSourceRecord"]
+        sources_by_uri: dict[str, "MatlabLanguageServer._DecodedSourceRecord"]
         failed_files: list[str]
         skipped_files: list[str]
+
+    @staticmethod
+    def _parse_lsp_int32(value: object, field_desc: str) -> int:
+        if isinstance(value, bool):
+            raise SolidLSPException(f"Invalid matlab/querySymbols response: {field_desc} must be a signed 32-bit integer, got {value!r}.")
+        if type(value) is int:
+            int_val = value
+        elif type(value) is float:
+            if not math.isfinite(value) or not value.is_integer():
+                raise SolidLSPException(
+                    f"Invalid matlab/querySymbols response: {field_desc} must be a signed 32-bit integer, got {value!r}."
+                )
+            int_val = int(value)
+        else:
+            raise SolidLSPException(f"Invalid matlab/querySymbols response: {field_desc} must be a signed 32-bit integer, got {value!r}.")
+        if not (LSP_INT32_MIN <= int_val <= LSP_INT32_MAX):
+            raise SolidLSPException(f"Invalid matlab/querySymbols response: {field_desc} out of 32-bit signed integer range: {int_val!r}.")
+        return int_val
 
     @staticmethod
     def _compute_symbol_view_remaining_depths(
@@ -3061,39 +3097,51 @@ class MatlabLanguageServer(SolidLanguageServer):
                     "Invalid matlab/querySymbols response: 'unsupported' status must return empty matchedRootIds, symbols, and sources."
                 )
 
-        # decode and validate source revision records
-        parsed_sources: list[SymbolSourceRevision] = []
-        sources_by_uri: dict[str, SymbolSourceRevision] = {}
+        # decode and validate complete source revision evidence
+        parsed_sources: list[MatlabLanguageServer._DecodedSourceRecord] = []
+        sources_by_uri: dict[str, MatlabLanguageServer._DecodedSourceRecord] = {}
         for idx, raw_src in enumerate(raw_sources):
             if not isinstance(raw_src, dict):
                 raise SolidLSPException(f"Invalid matlab/querySymbols response: sources[{idx}] must be an object.")
             src_dict = cast(dict[str, Any], raw_src)
             src_uri = src_dict.get("uri")
             lifecycle_state = src_dict.get("lifecycleState")
-            open_version = src_dict.get("openVersion")
-            raw_sha = src_dict.get("rawByteSha256")
             if not isinstance(src_uri, str) or not src_uri:
                 raise SolidLSPException(f"Invalid matlab/querySymbols response: sources[{idx}].uri must be a non-empty string.")
             if src_uri in sources_by_uri:
                 raise SolidLSPException(f"Invalid matlab/querySymbols response: duplicate source URI {src_uri!r}.")
             if lifecycle_state not in ("open", "closed"):
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: invalid lifecycleState {lifecycle_state!r}.")
-            if open_version is not None:
-                if lifecycle_state != "open" or type(open_version) is not int:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: invalid sources[{idx}].lifecycleState {lifecycle_state!r}.")
+
+            evidence: SymbolSourceEvidence
+            actual_keys = set(src_dict.keys())
+            if lifecycle_state == "open":
+                if actual_keys != self._OPEN_SOURCE_RECORD_KEYS:
                     raise SolidLSPException(
-                        f"Invalid matlab/querySymbols response: sources[{idx}].openVersion is only valid as an integer for open files."
+                        f"Invalid matlab/querySymbols response: sources[{idx}] open record keys "
+                        f"{sorted(actual_keys)} do not match exact v4 contract {sorted(self._OPEN_SOURCE_RECORD_KEYS)}."
                     )
-            if raw_sha is not None:
+                open_version = self._parse_lsp_int32(src_dict["openVersion"], f"sources[{idx}].openVersion")
+                text_sha = src_dict["textUtf8Sha256"]
+                if not isinstance(text_sha, str) or not self._SHA256_HEX_RE.fullmatch(text_sha):
+                    raise SolidLSPException(
+                        f"Invalid matlab/querySymbols response: sources[{idx}].textUtf8Sha256 must be a 64-char lowercase hex digest."
+                    )
+                evidence = OpenSourceEvidence(open_version=open_version, text_utf8_sha256=text_sha)
+            else:
+                if actual_keys != self._CLOSED_SOURCE_RECORD_KEYS:
+                    raise SolidLSPException(
+                        f"Invalid matlab/querySymbols response: sources[{idx}] closed record keys "
+                        f"{sorted(actual_keys)} do not match exact v4 contract {sorted(self._CLOSED_SOURCE_RECORD_KEYS)}."
+                    )
+                raw_sha = src_dict["rawByteSha256"]
                 if not isinstance(raw_sha, str) or not self._SHA256_HEX_RE.fullmatch(raw_sha):
                     raise SolidLSPException(
                         f"Invalid matlab/querySymbols response: sources[{idx}].rawByteSha256 must be a 64-char lowercase hex digest."
                     )
-            src_rec = SymbolSourceRevision(
-                uri=src_uri,
-                lifecycle_state=cast(Literal["open", "closed"], lifecycle_state),
-                open_version=open_version,
-                raw_byte_sha256=raw_sha,
-            )
+                evidence = DiskSourceEvidence(raw_byte_sha256=raw_sha)
+
+            src_rec = self._DecodedSourceRecord(uri=src_uri, evidence=evidence)
             parsed_sources.append(src_rec)
             sources_by_uri[src_uri] = src_rec
 
@@ -3240,7 +3288,7 @@ class MatlabLanguageServer(SolidLanguageServer):
 
     def _admit_symbol_query_sources(
         self,
-        sources_by_uri: dict[str, SymbolSourceRevision],
+        sources_by_uri: dict[str, "MatlabLanguageServer._DecodedSourceRecord"],
         *,
         query: SymbolQuery,
         scope_abs_path: str | None,
@@ -3360,7 +3408,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         scope_abs_path: str | None,
         dropped_locations: list[DroppedReferenceLocation],
         has_unexpected_drops: bool,
-    ) -> tuple[list[str], list[CatalogSymbolRecord], list[SymbolSourceRevision], bool]:
+    ) -> tuple[list[str], list[CatalogSymbolRecord], list[SymbolSourceSnapshot], bool]:
         """Prune rejected records, recompute admitted remaining depths, and align sources 1-to-1."""
         # filter matched roots to admitted sources and enforce exact physical root for file queries
         kept_ids = {rec.id for rec in decoded.symbols if rec.uri in admitted_paths_by_uri}
@@ -3416,20 +3464,18 @@ class MatlabLanguageServer(SolidLanguageServer):
                 )
             )
 
-        # restrict emitted source revisions 1-to-1 to surviving symbols
-        pruned_sources: list[SymbolSourceRevision] = []
+        # construct admitted source snapshots 1-to-1 for surviving symbols
+        pruned_sources: list[SymbolSourceSnapshot] = []
         for src_rec in decoded.sources:
             if src_rec.uri not in used_uris:
                 continue
             abs_path, rel_path = admitted_paths_by_uri[src_rec.uri]
             pruned_sources.append(
-                SymbolSourceRevision(
+                SymbolSourceSnapshot(
                     uri=src_rec.uri,
-                    lifecycle_state=src_rec.lifecycle_state,
-                    open_version=src_rec.open_version,
-                    raw_byte_sha256=src_rec.raw_byte_sha256,
-                    relative_path=rel_path,
                     absolute_path=abs_path,
+                    relative_path=rel_path,
+                    evidence=src_rec.evidence,
                 )
             )
 
@@ -3575,94 +3621,20 @@ class MatlabLanguageServer(SolidLanguageServer):
             has_unexpected_drops=has_unexpected_drops,
         )
 
-    def _find_open_buffer_by_path(self, abs_path: str) -> LSPFileBuffer | None:
-        norm_target = self._norm_platform_path(abs_path)
-        for fb in self.open_file_buffers.values():
-            if self._norm_platform_path(str(fb.abs_path)) == norm_target:
-                return fb
-        return None
-
-    def _load_verified_lines_for_symbol(
+    def _get_verified_source_view(
         self,
-        rec: CatalogSymbolRecord,
-        src: SymbolSourceRevision | None,
-        lines_cache: dict[str, list[str]],
-    ) -> list[str]:
-        abs_path = rec.absolute_path
-        if not abs_path:
-            raise StaleSymbolSourceError(f"Missing absolute path for symbol {rec.name_path!r} ({rec.uri}).")
-        norm_path = self._norm_platform_path(abs_path)
-        cached = lines_cache.get(norm_path)
+        snapshot: SymbolSourceSnapshot,
+        views_cache: dict[str, VerifiedSourceView],
+    ) -> VerifiedSourceView:
+        norm_path = self._norm_platform_path(snapshot.absolute_path)
+        cached = views_cache.get(norm_path)
         if cached is not None:
             return cached
 
-        open_buf = self._find_open_buffer_by_path(abs_path)
-        encoding = getattr(self.config, "encoding", "utf-8") or "utf-8"
-
-        if src is not None and src.lifecycle_state == "open":
-            if open_buf is None:
-                raise StaleSymbolSourceError(
-                    f"Analyzed open buffer is no longer open for {rec.relative_path or abs_path}; re-query before reading body."
-                )
-            if src.open_version is not None and open_buf.version != src.open_version:
-                raise StaleSymbolSourceError(
-                    f"Open buffer version mismatch for {rec.relative_path or abs_path}: "
-                    f"expected {src.open_version}, got {open_buf.version}."
-                )
-            text = open_buf.contents
-            if src.raw_byte_sha256 is not None:
-                actual_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
-                if actual_sha != src.raw_byte_sha256:
-                    raise StaleSymbolSourceError(
-                        f"Stale open buffer contents for {rec.relative_path or abs_path}: digest mismatch against analyzed revision."
-                    )
-        else:
-            if open_buf is not None and open_buf.version != 0:
-                raise StaleSymbolSourceError(
-                    f"Closed symbol snapshot for {rec.relative_path or abs_path} is superseded by modified open buffer "
-                    f"(version {open_buf.version})."
-                )
-            try:
-                raw_bytes = pathlib.Path(abs_path).read_bytes()
-            except OSError as exc:
-                raise StaleSymbolSourceError(f"Failed to read source file {rec.relative_path or abs_path}: {exc}") from exc
-            if src is not None and src.raw_byte_sha256 is not None:
-                actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-                if actual_sha != src.raw_byte_sha256:
-                    raise StaleSymbolSourceError(
-                        f"Stale on-disk source for {rec.relative_path or abs_path}: digest mismatch against analyzed revision."
-                    )
-            if raw_bytes.startswith(b"\xef\xbb\xbf"):
-                raw_bytes = raw_bytes[3:]
-            text = raw_bytes.decode(encoding, errors="replace")
-
-        if text.startswith("\ufeff"):
-            text = text[1:]
-        normalized_text = text.replace("\r\n", "\n").replace("\r", "\n")
-        lines = normalized_text.split("\n")
-        lines_cache[norm_path] = lines
-        return lines
-
-    @staticmethod
-    def _create_symbol_body_from_lines(lines: list[str], sym_range: ls_types.Range) -> SymbolBody:
-        start_line = sym_range["start"]["line"]
-        start_utf16 = sym_range["start"]["character"]
-        end_line = sym_range["end"]["line"]
-        end_utf16 = sym_range["end"]["character"]
-
-        if start_line < 0 or start_line >= len(lines):
-            raise StaleSymbolSourceError(f"Symbol start line {start_line} is out of bounds for file with {len(lines)} lines.")
-        start_col = TextUtils.utf16_col_to_codepoint_col(lines[start_line], start_utf16)
-
-        if end_line == len(lines) and end_utf16 == 0:
-            end_col = 0
-        elif 0 <= end_line < len(lines):
-            end_col = TextUtils.utf16_col_to_codepoint_col(lines[end_line], end_utf16)
-        else:
-            raise StaleSymbolSourceError(
-                f"Symbol end position ({end_line}, {end_utf16}) is out of bounds for file with {len(lines)} lines."
-            )
-        return SymbolBody(lines, start_line, start_col, end_line, end_col)
+        open_buf = self.find_open_buffer_for_path(snapshot.absolute_path)
+        verified_view = SymbolSourceVerifier.read_verified_source(snapshot, open_buf)
+        views_cache[norm_path] = verified_view
+        return verified_view
 
     def materialize_symbol_query_result(
         self,
@@ -3673,28 +3645,28 @@ class MatlabLanguageServer(SolidLanguageServer):
         """
         Convert an admitted :class:`SymbolQueryResult` into display-ready
         :class:`UnifiedSymbolInformation` trees while preserving physical locations,
-        server-supplied ``name_path`` and ``qualified_name``, source revision metadata,
+        server-supplied ``name_path`` and ``qualified_name``, immutable source snapshots,
         requested per-root depth bounds, and non-reparented external logical children.
         """
         by_id: dict[str, CatalogSymbolRecord] = {rec.id: rec for rec in result.symbols}
-        sources_by_uri: dict[str, SymbolSourceRevision] = {src.uri: src for src in result.sources}
-        sources_by_norm_path: dict[str, SymbolSourceRevision] = {
-            self._norm_platform_path(src.absolute_path): src for src in result.sources if src.absolute_path
-        }
-        lines_cache: dict[str, list[str]] = {}
+        sources_by_uri: dict[str, SymbolSourceSnapshot] = {src.uri: src for src in result.sources}
+        sources_by_norm_path: dict[str, SymbolSourceSnapshot] = {self._norm_platform_path(src.absolute_path): src for src in result.sources}
+        views_cache: dict[str, VerifiedSourceView] = {}
         max_depth = max(0, int(result.depth))
 
-        def _find_source(rec: CatalogSymbolRecord) -> SymbolSourceRevision | None:
+        def _require_source(rec: CatalogSymbolRecord) -> SymbolSourceSnapshot:
             src = sources_by_uri.get(rec.uri)
             if src is not None:
                 return src
             if rec.absolute_path:
-                return sources_by_norm_path.get(self._norm_platform_path(rec.absolute_path))
-            return None
+                by_path = sources_by_norm_path.get(self._norm_platform_path(rec.absolute_path))
+                if by_path is not None:
+                    return by_path
+            raise StaleSymbolSourceError(f"Missing admitted source snapshot for symbol {rec.name_path!r} ({rec.uri}).")
 
         def _build_node(rec_id: str, visited: frozenset[str], remaining_depth: int) -> ls_types.UnifiedSymbolInformation:
             rec = by_id[rec_id]
-            src = _find_source(rec)
+            src = _require_source(rec)
             node = ls_types.UnifiedSymbolInformation(
                 name=rec.name,
                 kind=rec.kind,
@@ -3703,26 +3675,27 @@ class MatlabLanguageServer(SolidLanguageServer):
                 location=ls_types.Location(
                     uri=rec.uri,
                     range=rec.range,
-                    absolutePath=rec.absolute_path or "",
-                    relativePath=rec.relative_path,
+                    absolutePath=src.absolute_path,
+                    relativePath=src.relative_path,
                 ),
                 containerName=rec.container_name,
                 name_path=rec.name_path,
+                source_snapshot=src,
                 children=[],
             )
             if rec.qualified_name is not None:
                 node["qualified_name"] = rec.qualified_name
             if rec.overload_index is not None:
                 node["overload_idx"] = rec.overload_index
-            if src is not None:
-                node["source_lifecycle_state"] = src.lifecycle_state
-                if src.raw_byte_sha256 is not None:
-                    node["source_raw_byte_sha256"] = src.raw_byte_sha256
-                if src.open_version is not None:
-                    node["source_open_version"] = src.open_version
             if include_body:
-                lines = self._load_verified_lines_for_symbol(rec, src, lines_cache)
-                node["body"] = self._create_symbol_body_from_lines(lines, rec.range)
+                verified_view = self._get_verified_source_view(src, views_cache)
+                start_line, start_col, end_line, end_col = verified_view.resolve_analysis_range(
+                    rec.range["start"]["line"],
+                    rec.range["start"]["character"],
+                    rec.range["end"]["line"],
+                    rec.range["end"]["character"],
+                )
+                node["body"] = SymbolBody(verified_view.analysis_lines, start_line, start_col, end_line, end_col)
 
             if remaining_depth <= 0 or rec.child_ids is None:
                 return node
@@ -4341,7 +4314,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             self.server_ready.clear()
 
     def _start_server(self) -> None:
-        """Start the MATLAB Language Server, validate protocol v3, and wait for readiness."""
+        """Start the MATLAB Language Server, validate protocol v4, and wait for readiness."""
         self._protocol_session = None
         index_workspace = self._parse_index_workspace_setting(getattr(self, "_custom_settings", None))
 

@@ -6,7 +6,7 @@ Defines wrapper objects around the types returned by LSP to ensure decoupling be
 from __future__ import annotations
 
 from enum import Enum, IntEnum
-from typing import TYPE_CHECKING, Literal, NotRequired, Union
+from typing import TYPE_CHECKING, NotRequired, Union
 
 from sensai.util.helper import mark_used
 from typing_extensions import TypedDict
@@ -15,6 +15,7 @@ from solidlsp.lsp_protocol_handler.lsp_types import DiagnosticSeverity, SymbolKi
 
 if TYPE_CHECKING:
     from .ls import SymbolBody
+    from .symbol_source import SymbolSourceSnapshot
 
 # a lot of code relied on a previously duplicated SymbolKind definition here.
 # This line is kept to avoid breaking downstream imports
@@ -242,14 +243,8 @@ class UnifiedSymbolInformation(TypedDict):
     name_path: NotRequired[str]
     """Server-supplied file-local physical name path (e.g. ``Widget/helper`` or ``helper``), when available."""
 
-    source_raw_byte_sha256: NotRequired[str]
-    """SHA-256 hex digest of the analyzed source bytes for the symbol's defining file, when available."""
-
-    source_lifecycle_state: NotRequired[Literal["open", "closed"]]
-    """Lifecycle state of the analyzed source snapshot (``open`` buffer or ``closed`` on-disk file)."""
-
-    source_open_version: NotRequired[int]
-    """LSP document version of the analyzed open buffer when ``source_lifecycle_state == 'open'``."""
+    source_snapshot: NotRequired["SymbolSourceSnapshot"]
+    """Immutable admitted source snapshot for an authoritative language-server symbol."""
 
 
 class MarkupKind(Enum):

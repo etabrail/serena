@@ -29,8 +29,14 @@ from solidlsp.ls import (
     WorkspaceEditPlan,
     WorkspaceEditRollbackError,
 )
+from solidlsp.ls_exceptions import StaleSymbolSourceError
 from solidlsp.ls_utils import PathUtils, TextStepper, TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType, FileEvent
+from solidlsp.symbol_source import (
+    OpenSourceEvidence,
+    SymbolSourceVerifier,
+    VerifiedSourceView,
+)
 
 from .project import Project
 from .util.file_proxy import FileProxy
@@ -126,11 +132,35 @@ class CodeEditor(Generic[TSymbol], ABC):
         :return: the unique symbol
         """
 
-    def _verify_symbol_source_freshness(self, symbol: TSymbol, edited_file: "CodeEditor.EditedFile") -> None:
+    @dataclass(frozen=True)
+    class _PreparedSymbolEdit:
+        """Prepared edit file and optional verified coordinate view for a local symbol mutation."""
+
+        edited_file: "CodeEditor.EditedFile"
+        verified_view: VerifiedSourceView | None = None
+
+        def map_position(self, pos: PositionInFile, *, allow_past_eof: bool = False) -> PositionInFile:
+            """
+            Maps an analysis-space position into editable buffer code-point coordinates when a
+            verified coordinate view is bound, or returns ``pos`` unchanged for generic symbols.
+            """
+            if self.verified_view is None:
+                return pos
+            mapped_line, mapped_col = self.verified_view.map_analysis_position_to_buffer(pos.line, pos.col, allow_past_eof=allow_past_eof)
+            return PositionInFile(line=mapped_line, col=mapped_col)
+
+    @contextmanager
+    def _prepared_symbol_edit_context(
+        self,
+        symbol: TSymbol,
+        relative_path: str,
+    ) -> Iterator["CodeEditor._PreparedSymbolEdit"]:
         """
-        Verify that a resolved symbol's analyzed source revision still matches the live file
-        before applying local text edits. No-op unless overridden by a language-server editor.
+        Prepares a local symbol edit and yields the target edited file with any verified coordinate view.
         """
+        _ = symbol
+        with self.edited_file_context(relative_path) as edited_file:
+            yield self._PreparedSymbolEdit(edited_file=edited_file)
 
     def replace_body(self, name_path: str, relative_file_path: str, body: str) -> None:
         """
@@ -144,14 +174,16 @@ class CodeEditor(Generic[TSymbol], ABC):
         start_pos = symbol.get_body_start_position_or_raise()
         end_pos = symbol.get_body_end_position_or_raise()
 
-        with self.edited_file_context(relative_file_path) as edited_file:
-            self._verify_symbol_source_freshness(symbol, edited_file)
+        with self._prepared_symbol_edit_context(symbol, relative_file_path) as edit_ctx:
+            edited_file = edit_ctx.edited_file
+            mapped_start = edit_ctx.map_position(start_pos)
+            mapped_end = edit_ctx.map_position(end_pos, allow_past_eof=True)
             # make sure the replacement adds no additional newlines (before or after) - all newlines
             # and whitespace before/after should remain the same, so we strip it entirely
             body = body.strip()
 
-            edited_file.delete_text_between_positions(start_pos, end_pos)
-            edited_file.insert_text_at_position(start_pos, body)
+            edited_file.delete_text_between_positions(mapped_start, mapped_end)
+            edited_file.insert_text_at_position(mapped_start, body)
 
     @staticmethod
     def _count_leading_newlines(text: Iterable) -> int:
@@ -207,9 +239,9 @@ class CodeEditor(Generic[TSymbol], ABC):
         # `line += 1`, is replaced
         body = body.rstrip("\r\n") + "\n"
 
-        with self.edited_file_context(relative_file_path) as edited_file:
-            self._verify_symbol_source_freshness(symbol, edited_file)
-            edited_file.insert_text_at_position(PositionInFile(line, col), body)
+        with self._prepared_symbol_edit_context(symbol, relative_file_path) as edit_ctx:
+            insert_pos = edit_ctx.map_position(PositionInFile(line, col), allow_past_eof=True)
+            edit_ctx.edited_file.insert_text_at_position(insert_pos, body)
 
     def insert_before_symbol(self, name_path: str, relative_file_path: str, body: str) -> None:
         """
@@ -236,9 +268,9 @@ class CodeEditor(Generic[TSymbol], ABC):
         body += "\n" * num_trailing_newlines
 
         # apply edit
-        with self.edited_file_context(relative_file_path) as edited_file:
-            self._verify_symbol_source_freshness(symbol, edited_file)
-            edited_file.insert_text_at_position(PositionInFile(line=line, col=col), body)
+        with self._prepared_symbol_edit_context(symbol, relative_file_path) as edit_ctx:
+            insert_pos = edit_ctx.map_position(PositionInFile(line=line, col=col))
+            edit_ctx.edited_file.insert_text_at_position(insert_pos, body)
 
     def insert_at_line(self, relative_path: str, line: int, content: str) -> None:
         """
@@ -299,30 +331,40 @@ class CodeEditor(Generic[TSymbol], ABC):
         start_pos = symbol.get_body_start_position_or_raise()
         end_pos = symbol.get_body_end_position_or_raise()
 
-        with self.edited_file_context(relative_file_path) as edited_file:
-            self._verify_symbol_source_freshness(symbol, edited_file)
+        with self._prepared_symbol_edit_context(symbol, relative_file_path) as edit_ctx:
+            edited_file = edit_ctx.edited_file
+            mapped_start = edit_ctx.map_position(start_pos)
+            mapped_end = edit_ctx.map_position(end_pos, allow_past_eof=True)
+
             # do the actual deletion
-            edited_file.delete_text_between_positions(start_pos, end_pos)
+            edited_file.delete_text_between_positions(mapped_start, mapped_end)
 
             # empty line removal heuristic:
-            # After the deletion, go to the line where the deleted symbol started,
-            # check whether it and any subsequent lines are empty, and if so, delete them.
-            # The empty lines preceding the deleted symbol's body should normally suffice as a separator
-            # between the symbols before and after the deleted symbol.
-            start_pos.col = 0
-            stepper = TextStepper(edited_file.get_contents())
-            stepper.step_to(start_pos.line, start_pos.col)
+            # After the deletion, go to the line where the deleted symbol started (preserving any
+            # leading BOM on line zero), check whether it and any subsequent lines are empty, and
+            # if so, delete them.
+            cleanup_start = edit_ctx.map_position(PositionInFile(line=start_pos.line, col=0))
+            cleanup_end = PositionInFile(line=cleanup_start.line, col=cleanup_start.col)
+            edited_contents = edited_file.get_contents()
+            stepper = TextStepper(edited_contents)
+            stepper.step_to(cleanup_start.line, cleanup_start.col)
             apply_empty_line_deletion = False
-            while stepper.step_line():
-                line = stepper.get_last_line(with_end=False)
-                if line.strip() == "":
-                    end_pos.line = stepper.line
-                    end_pos.col = stepper.col
+            while True:
+                line_check_start = stepper.idx
+                if not stepper.step_line():
+                    break
+                line_text = (
+                    edited_contents[line_check_start : stepper.prev_line_end_idx]
+                    if stepper.is_newline
+                    else edited_contents[line_check_start : stepper.idx]
+                )
+                if line_text.strip() == "":
+                    cleanup_end = PositionInFile(line=stepper.line, col=stepper.col)
                     apply_empty_line_deletion = True
                 else:
                     break
             if apply_empty_line_deletion:
-                edited_file.delete_text_between_positions(start_pos, end_pos)
+                edited_file.delete_text_between_positions(cleanup_start, cleanup_end)
 
     @abstractmethod
     def rename_symbol(self, name_path: str, relative_path: str, new_name: str) -> str:
@@ -375,53 +417,42 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             raise ValueError(f"Resolved symbol '{name_path}' belongs to '{symbol.relative_path}', expected '{relative_file_path}'.")
         return symbol
 
-    def _verify_symbol_source_freshness(self, symbol: LanguageServerSymbol, edited_file: "CodeEditor.EditedFile") -> None:
-        expected_sha = symbol.source_raw_byte_sha256
-        if expected_sha is None:
-            return
-        if not isinstance(edited_file, LanguageServerCodeEditor.EditedFile):
+    @contextmanager
+    def _prepared_symbol_edit_context(
+        self,
+        symbol: LanguageServerSymbol,
+        relative_path: str,
+    ) -> Iterator["CodeEditor._PreparedSymbolEdit"]:
+        lang_server = self._get_language_server(relative_path)
+        snapshot = symbol.source_snapshot
+        if snapshot is None:
+            if lang_server.supports_authoritative_symbol_query() is True:
+                raise StaleSymbolSourceError(
+                    f"Missing verified source snapshot for authoritative symbol '{symbol.get_name_path()}' in '{relative_path}'."
+                )
+            with self.edited_file_context(relative_path) as edited_file:
+                yield self._PreparedSymbolEdit(edited_file=edited_file)
             return
 
-        file_buffer = edited_file._file_buffer
-        if symbol.source_lifecycle_state == "open":
-            if symbol.source_open_version is not None and file_buffer.version != symbol.source_open_version:
-                raise ValueError(
-                    f"Stale source record for '{symbol.get_name_path()}' in '{edited_file.relative_path}': "
-                    f"open buffer version {file_buffer.version} does not match analyzed version {symbol.source_open_version}."
-                )
-            actual_sha = hashlib.sha256(edited_file.get_contents().encode("utf-8")).hexdigest()
-            if actual_sha != expected_sha:
-                raise ValueError(
-                    f"Stale source record for '{symbol.get_name_path()}' in '{edited_file.relative_path}': "
-                    "open buffer contents changed after symbol resolution."
-                )
-            return
+        if FileProxy.is_external_path(relative_path, self.project):
+            raise ValueError(f"Cannot edit external file: {relative_path}")
 
-        if file_buffer.version != 0:
-            raise ValueError(
-                f"Stale source record for '{symbol.get_name_path()}' in '{edited_file.relative_path}': "
-                f"closed symbol snapshot superseded by modified open buffer (version {file_buffer.version})."
-            )
-        abs_path = file_buffer.abs_path
-        try:
-            st = abs_path.stat()
-            disk_stat = (st.st_mtime_ns, st.st_size)
-            raw_bytes = abs_path.read_bytes()
-        except OSError as exc:
-            raise ValueError(
-                f"Stale source record for '{symbol.get_name_path()}' in '{edited_file.relative_path}': failed to read file from disk: {exc}"
-            ) from exc
-        if file_buffer._read_file_stat is not None and disk_stat != file_buffer._read_file_stat:
-            raise ValueError(
-                f"Stale source record for '{symbol.get_name_path()}' in '{edited_file.relative_path}': "
-                "file on disk changed concurrently with open buffer."
-            )
-        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-        if actual_sha != expected_sha:
-            raise ValueError(
-                f"Stale source record for '{symbol.get_name_path()}' in '{edited_file.relative_path}': "
-                "on-disk file digest no longer matches analyzed symbol snapshot."
-            )
+        # require an active open buffer for open-source snapshots before creating a new buffer
+        if isinstance(snapshot.evidence, OpenSourceEvidence):
+            if lang_server.find_open_buffer_for_path(snapshot.absolute_path) is None:
+                raise StaleSymbolSourceError(
+                    f"Analyzed open buffer is no longer open for '{symbol.get_name_path()}' in '{relative_path}'; re-query before editing."
+                )
+
+        # open the file buffer without implicit LS sync/refresh so verification preserves unsaved text
+        with lang_server.open_file(relative_path, open_in_ls=False) as file_buffer:
+            verified_view = SymbolSourceVerifier.verify_edit_buffer(snapshot, file_buffer)
+            file_buffer.ensure_open_in_ls()
+            edited_file = self.EditedFile(lang_server, relative_path, file_buffer)
+            original_contents = verified_view.buffer_text
+            yield self._PreparedSymbolEdit(edited_file=edited_file, verified_view=verified_view)
+            if edited_file.get_contents() != original_contents:
+                self._save_edited_file(edited_file)
 
     def _relative_path_from_uri(self, uri: str) -> str:
         return os.path.relpath(PathUtils.uri_to_path(uri), self.project_root)

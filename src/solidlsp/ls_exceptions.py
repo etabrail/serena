@@ -62,6 +62,13 @@ class InvalidTextLocationError(SolidLSPException):
     """
 
 
+class StaleSymbolSourceError(SolidLSPException):
+    """
+    Raised when a symbol's analyzed source evidence cannot be matched against the
+    current disk file or live edit buffer.
+    """
+
+
 class MetalsStaleLockError(SolidLSPException):
     """
     Raised when a stale Metals H2 database lock is detected and the user

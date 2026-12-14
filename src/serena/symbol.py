@@ -43,6 +43,7 @@ from solidlsp.ls_types import Position, SymbolKind, UnifiedSymbolInformation
 from solidlsp.ls_utils import TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
+from solidlsp.symbol_source import SymbolSourceSnapshot
 
 from .ls_manager import LanguageServerManager
 from .project import Project
@@ -375,19 +376,9 @@ class LanguageServerSymbol(Symbol, ToStringMixin):
         return self.symbol_root.get("qualified_name")
 
     @property
-    def source_raw_byte_sha256(self) -> str | None:
-        """SHA-256 hex digest of the analyzed source bytes for the symbol's defining file, if present."""
-        return self.symbol_root.get("source_raw_byte_sha256")
-
-    @property
-    def source_lifecycle_state(self) -> Literal["open", "closed"] | None:
-        """Lifecycle state of the analyzed source snapshot (``open`` or ``closed``), if present."""
-        return self.symbol_root.get("source_lifecycle_state")
-
-    @property
-    def source_open_version(self) -> int | None:
-        """LSP document version of the analyzed open buffer, if present."""
-        return self.symbol_root.get("source_open_version")
+    def source_snapshot(self) -> SymbolSourceSnapshot | None:
+        """Immutable admitted source snapshot for an authoritative symbol, if present."""
+        return self.symbol_root.get("source_snapshot")
 
     def get_name_path(self) -> str:
         """

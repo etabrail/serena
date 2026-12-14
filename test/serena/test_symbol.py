@@ -1435,9 +1435,7 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
         end_line: int = 5,
         name_path: str | None = None,
         qualified_name: str | None = None,
-        source_raw_byte_sha256: str | None = None,
-        source_lifecycle_state: str | None = None,
-        source_open_version: int | None = None,
+        source_snapshot=None,
         children: list[ls_types.UnifiedSymbolInformation] | None = None,
         attach_same_file_parent: bool = True,
         overload_idx: int | None = None,
@@ -1466,12 +1464,8 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
             raw["name_path"] = name_path
         if qualified_name is not None:
             raw["qualified_name"] = qualified_name
-        if source_raw_byte_sha256 is not None:
-            raw["source_raw_byte_sha256"] = source_raw_byte_sha256
-        if source_lifecycle_state is not None:
-            raw["source_lifecycle_state"] = source_lifecycle_state  # type: ignore[typeddict-item]
-        if source_open_version is not None:
-            raw["source_open_version"] = source_open_version
+        if source_snapshot is not None:
+            raw["source_snapshot"] = source_snapshot
         if overload_idx is not None:
             raw["overload_idx"] = overload_idx
         if attach_same_file_parent:
@@ -1778,6 +1772,8 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
         from serena.code_editor import LanguageServerCodeEditor
         from serena.repl.api.lsp_api import LspApi
         from solidlsp.ls import LSPFileBuffer
+        from solidlsp.ls_exceptions import StaleSymbolSourceError
+        from solidlsp.symbol_source import DiskSourceEvidence, OpenSourceEvidence, SymbolSourceSnapshot
 
         # 1. Cross-file guard remains enforced
         other_sym = LanguageServerSymbol(self._make_sym("helper", SymbolKind.Method, "src/@Widget/helper.m"))
@@ -1812,8 +1808,12 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
                 line=0,
                 end_line=2,
                 name_path="demo",
-                source_raw_byte_sha256=stale_sha,
-                source_lifecycle_state="closed",
+                source_snapshot=SymbolSourceSnapshot(
+                    uri=target_file.as_uri(),
+                    absolute_path=str(target_file),
+                    relative_path="demo.m",
+                    evidence=DiskSourceEvidence(raw_byte_sha256=stale_sha),
+                ),
             )
         )
         fake_ls = MagicMock()
@@ -1829,7 +1829,7 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
         )
 
         @contextmanager
-        def fake_open_file(_rel: str):
+        def fake_open_file(_rel: str, **_kwargs):
             yield fb
 
         fake_ls.open_file.side_effect = fake_open_file
@@ -1841,7 +1841,7 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
         retriever2.find_unique.return_value = stale_closed_sym
 
         editor2 = LanguageServerCodeEditor(retriever2)
-        with pytest.raises(ValueError, match="Stale source record"):
+        with pytest.raises(StaleSymbolSourceError, match="digest mismatch"):
             editor2.replace_body("demo", "demo.m", "function demo()\n    x = 99;\nend")
         assert target_file.read_text(encoding="utf-8") == original_disk
         fake_ls.delete_text_between_positions.assert_not_called()
@@ -1859,10 +1859,11 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
         )
 
         @contextmanager
-        def fake_open_file_v3(_rel: str):
+        def fake_open_file_v3(_rel: str, **_kwargs):
             yield fb_open
 
         fake_ls.open_file.side_effect = fake_open_file_v3
+        fake_ls.find_open_buffer_for_path.return_value = fb_open
         stale_open_sym = LanguageServerSymbol(
             self._make_sym(
                 "demo",
@@ -1871,16 +1872,705 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
                 line=0,
                 end_line=2,
                 name_path="demo",
-                source_raw_byte_sha256=hashlib.sha256(original_disk.encode("utf-8")).hexdigest(),
-                source_lifecycle_state="open",
-                source_open_version=2,
+                source_snapshot=SymbolSourceSnapshot(
+                    uri=target_file.as_uri(),
+                    absolute_path=str(target_file),
+                    relative_path="demo.m",
+                    evidence=OpenSourceEvidence(
+                        open_version=2,
+                        text_utf8_sha256=hashlib.sha256(original_disk.encode("utf-8")).hexdigest(),
+                    ),
+                ),
             )
         )
         retriever2.find_unique.return_value = stale_open_sym
-        with pytest.raises(ValueError, match="open buffer version 3 does not match analyzed version 2"):
+        with pytest.raises(StaleSymbolSourceError, match="expected 2, got 3"):
             editor2.delete_symbol("demo", "demo.m")
         assert target_file.read_text(encoding="utf-8") == original_disk
         fake_ls.delete_text_between_positions.assert_not_called()
+
+
+class TestMatlabSourceRevisionEdits:
+    """Public-path verification for MATLAB symbol source revision checks and coordinate-mapped edits."""
+
+    @staticmethod
+    def _build_matlab_edit_harness(
+        tmp_path,
+        *,
+        encoding: str = "utf-8",
+        line_ending_mode: str = "native",
+    ):
+        import threading
+
+        from serena.code_editor import LanguageServerCodeEditor
+        from serena.config.serena_config import LineEnding
+        from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+        from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
+
+        ls = MatlabLanguageServer.__new__(MatlabLanguageServer)
+        ls.repository_root_path = str(tmp_path)
+        ls.server_started = True
+        ls.open_file_buffers = {}
+        ls._file_buffers_lock = threading.Lock()
+        ls._encoding = encoding
+        ls.language_id = "matlab"
+        ls.config = LanguageServerConfig(
+            ls_id=LanguageServerId.MATLAB,
+            encoding=encoding,
+            ignored_paths=[],
+            is_project_trusted=False,
+        )
+        ls._abs_workspace_folders_indexed = [str(tmp_path)]
+        ls._abs_workspace_folders_additional = []
+        ls._abs_workspace_folders_all = [str(tmp_path)]
+        ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(
+            version=MatlabLanguageServer._MatlabAnalysisProtocolSession.PROTOCOL_VERSION,
+            index_workspace=True,
+        )
+        ls.is_ignored_path = lambda _rel, **_kwargs: False
+        fake_transport = MagicMock()
+        ls.server = fake_transport
+
+        project = MagicMock()
+        project.project_root = str(tmp_path)
+        project.project_config.encoding = encoding
+        project.line_ending = LineEnding.from_str(line_ending_mode)
+        project.language_backend.is_external_path.return_value = False
+        ls_mgr = MagicMock()
+        ls_mgr.get_language_server.return_value = ls
+        ls_mgr.iter_language_servers.return_value = [ls]
+        ls_mgr.has_suitable_ls_for_file.return_value = True
+        project.get_language_server_manager_or_raise.return_value = ls_mgr
+
+        retriever = LanguageServerSymbolRetriever(project)
+        editor = LanguageServerCodeEditor(retriever)
+        return ls, fake_transport, retriever, editor
+
+    @staticmethod
+    def _single_function_response(
+        file_path,
+        *,
+        name: str = "demo",
+        start_line: int = 0,
+        start_col: int = 0,
+        end_line: int = 2,
+        end_col: int = 3,
+        sel_start_col: int = 9,
+        source_record: dict,
+    ) -> dict:
+        return {
+            "status": "complete",
+            "scopeKind": "file",
+            "view": "physical",
+            "matchedRootIds": ["s1"],
+            "symbols": [
+                {
+                    "id": "s1",
+                    "name": name,
+                    "kind": int(SymbolKind.Function),
+                    "uri": file_path.as_uri(),
+                    "namePath": name,
+                    "containerName": "",
+                    "range": {
+                        "start": {"line": start_line, "character": start_col},
+                        "end": {"line": end_line, "character": end_col},
+                    },
+                    "selectionRange": {
+                        "start": {"line": start_line, "character": sel_start_col},
+                        "end": {"line": start_line, "character": sel_start_col + len(name)},
+                    },
+                }
+            ],
+            "sources": [source_record],
+            "failedFiles": [],
+            "skippedFiles": [],
+        }
+
+    def test_replace_body_preserves_intervening_version_zero_buffer_edit(self, tmp_path) -> None:
+        import hashlib
+
+        from solidlsp.ls_exceptions import StaleSymbolSourceError
+
+        target_file = tmp_path / "demo.m"
+        original_text = "function demo()\n    x = 1;\nend\n"
+        original_bytes = original_text.encode("utf-8")
+        target_file.write_bytes(original_bytes)
+        disk_sha = hashlib.sha256(original_bytes).hexdigest()
+
+        ls, fake_transport, retriever, editor = self._build_matlab_edit_harness(tmp_path)
+        fake_transport.send_request.return_value = self._single_function_response(
+            target_file,
+            source_record={
+                "uri": target_file.as_uri(),
+                "lifecycleState": "closed",
+                "rawByteSha256": disk_sha,
+            },
+        )
+
+        unsaved_text = "% concurrent unsaved edit\n" + original_text
+        orig_find_unique = retriever.find_unique
+
+        with ls.open_file("demo.m", open_in_ls=False) as fb:
+            assert fb.version == 0
+            assert fb.contents == original_text
+
+            def find_unique_then_edit_buffer(*args, **kwargs):
+                sym = orig_find_unique(*args, **kwargs)
+                assert sym.body == "function demo()\n    x = 1;\nend"
+                fb.contents = unsaved_text
+                return sym
+
+            retriever.find_unique = find_unique_then_edit_buffer
+
+            with pytest.raises(StaleSymbolSourceError):
+                editor.replace_body("demo", "demo.m", "function demo()\n    x = 99;\nend")
+
+            assert target_file.read_bytes() == original_bytes
+            assert fb.version == 0
+            assert fb.contents == unsaved_text
+
+    def test_replace_body_accepts_unchanged_version_zero_buffer_control(self, tmp_path) -> None:
+        import hashlib
+
+        target_file = tmp_path / "demo.m"
+        original_text = "function demo()\n    x = 1;\nend\n"
+        original_bytes = original_text.encode("utf-8")
+        target_file.write_bytes(original_bytes)
+        disk_sha = hashlib.sha256(original_bytes).hexdigest()
+
+        ls, fake_transport, _retriever, editor = self._build_matlab_edit_harness(tmp_path)
+        fake_transport.send_request.return_value = self._single_function_response(
+            target_file,
+            source_record={
+                "uri": target_file.as_uri(),
+                "lifecycleState": "closed",
+                "rawByteSha256": disk_sha,
+            },
+        )
+
+        with ls.open_file("demo.m", open_in_ls=False) as fb:
+            assert fb.version == 0
+            assert fb.contents == original_text
+
+            editor.replace_body("demo", "demo.m", "function demo()\n    x = 99;\nend")
+
+            expected = "function demo()\n    x = 99;\nend\n"
+            assert target_file.read_bytes() == expected.encode("utf-8")
+            assert fb.contents == expected
+
+    def test_replace_body_rejects_disk_drift_without_refreshing_unsaved_buffer(self, tmp_path) -> None:
+        import hashlib
+
+        from solidlsp.ls_exceptions import StaleSymbolSourceError
+
+        target_file = tmp_path / "demo.m"
+        original_text = "function demo()\n    x = 1;\nend\n"
+        original_bytes = original_text.encode("utf-8")
+        target_file.write_bytes(original_bytes)
+        disk_sha = hashlib.sha256(original_bytes).hexdigest()
+
+        ls, fake_transport, retriever, editor = self._build_matlab_edit_harness(tmp_path)
+        fake_transport.send_request.return_value = self._single_function_response(
+            target_file,
+            source_record={
+                "uri": target_file.as_uri(),
+                "lifecycleState": "closed",
+                "rawByteSha256": disk_sha,
+            },
+        )
+
+        unsaved_text = "% unsaved local buffer text\n" + original_text
+        external_disk_bytes = b"% external write with longer length\nfunction demo()\n    x = 555;\nend\n"
+        assert len(external_disk_bytes) != len(original_bytes)
+
+        orig_find_unique = retriever.find_unique
+        captured_before = None
+
+        with ls.open_file("demo.m", open_in_ls=False) as fb:
+            assert fb.contents == original_text
+
+            def find_unique_then_unsaved_and_disk_drift(*args, **kwargs):
+                nonlocal captured_before
+                sym = orig_find_unique(*args, **kwargs)
+                assert sym.body == "function demo()\n    x = 1;\nend"
+                fb.contents = unsaved_text
+                captured_before = fb.capture_state()
+                target_file.write_bytes(external_disk_bytes)
+                return sym
+
+            retriever.find_unique = find_unique_then_unsaved_and_disk_drift
+
+            with pytest.raises(StaleSymbolSourceError):
+                editor.replace_body("demo", "demo.m", "function demo()\n    x = 99;\nend")
+
+            assert captured_before is not None
+            captured_after = fb.capture_state()
+            assert captured_after.contents == captured_before.contents == unsaved_text
+            assert captured_after.version == captured_before.version == 0
+            assert target_file.read_bytes() == external_disk_bytes
+
+    def test_replace_body_preserves_utf8_bom_on_line_zero(self, tmp_path) -> None:
+        import hashlib
+
+        target_file = tmp_path / "demo.m"
+        original_bytes = b"\xef\xbb\xbf" + b"function demo()\n    x = 1;\nend\n\n% trailing comment\n"
+        target_file.write_bytes(original_bytes)
+        disk_sha = hashlib.sha256(original_bytes).hexdigest()
+
+        _ls, fake_transport, _retriever, editor = self._build_matlab_edit_harness(tmp_path)
+        fake_transport.send_request.return_value = self._single_function_response(
+            target_file,
+            source_record={
+                "uri": target_file.as_uri(),
+                "lifecycleState": "closed",
+                "rawByteSha256": disk_sha,
+            },
+        )
+
+        editor.replace_body("demo", "demo.m", "function demo()\n    x = 99;\nend")
+
+        expected_bytes = b"\xef\xbb\xbf" + b"function demo()\n    x = 99;\nend\n\n% trailing comment\n"
+        assert target_file.read_bytes() == expected_bytes
+
+    def test_insert_before_symbol_keeps_utf8_bom_before_inserted_text(self, tmp_path) -> None:
+        import hashlib
+
+        target_file = tmp_path / "demo.m"
+        original_bytes = b"\xef\xbb\xbf" + b"function demo()\n    x = 1;\nend\n"
+        target_file.write_bytes(original_bytes)
+        disk_sha = hashlib.sha256(original_bytes).hexdigest()
+
+        _ls, fake_transport, _retriever, editor = self._build_matlab_edit_harness(tmp_path)
+        fake_transport.send_request.return_value = self._single_function_response(
+            target_file,
+            source_record={
+                "uri": target_file.as_uri(),
+                "lifecycleState": "closed",
+                "rawByteSha256": disk_sha,
+            },
+        )
+
+        editor.insert_before_symbol("demo", "demo.m", "% header comment")
+
+        expected_bytes = b"\xef\xbb\xbf" + b"% header comment\n\nfunction demo()\n    x = 1;\nend\n"
+        assert target_file.read_bytes() == expected_bytes
+
+    def test_delete_symbol_preserves_utf8_bom_and_surrounding_code(self, tmp_path) -> None:
+        import hashlib
+
+        target_file = tmp_path / "demo.m"
+        original_bytes = b"\xef\xbb\xbf" + b"function demo()\n    x = 1;\nend\n\nfunction keep()\n    y = 2;\nend\n"
+        target_file.write_bytes(original_bytes)
+        disk_sha = hashlib.sha256(original_bytes).hexdigest()
+
+        _ls, fake_transport, _retriever, editor = self._build_matlab_edit_harness(tmp_path)
+        fake_transport.send_request.return_value = self._single_function_response(
+            target_file,
+            source_record={
+                "uri": target_file.as_uri(),
+                "lifecycleState": "closed",
+                "rawByteSha256": disk_sha,
+            },
+        )
+
+        editor.delete_symbol("demo", "demo.m")
+
+        expected_bytes = b"\xef\xbb\xbf" + b"function keep()\n    y = 2;\nend\n"
+        assert target_file.read_bytes() == expected_bytes
+
+    def test_replace_body_maps_utf16_columns_past_non_bmp_character(self, tmp_path) -> None:
+        import hashlib
+
+        target_file = tmp_path / "demo.m"
+        # "function demo(), % \U0001f680 body end" is 29 code points and 30 UTF-16 code units.
+        original_text = "function demo(), % \U0001f680 body end; % keep suffix\n"
+        original_bytes = original_text.encode("utf-8")
+        target_file.write_bytes(original_bytes)
+        disk_sha = hashlib.sha256(original_bytes).hexdigest()
+
+        _ls, fake_transport, _retriever, editor = self._build_matlab_edit_harness(tmp_path)
+        fake_transport.send_request.return_value = self._single_function_response(
+            target_file,
+            start_line=0,
+            start_col=0,
+            end_line=0,
+            end_col=30,
+            source_record={
+                "uri": target_file.as_uri(),
+                "lifecycleState": "closed",
+                "rawByteSha256": disk_sha,
+            },
+        )
+
+        editor.replace_body("demo", "demo.m", "function demo(), % replaced end")
+
+        expected_bytes = b"function demo(), % replaced end; % keep suffix\n"
+        assert target_file.read_bytes() == expected_bytes
+
+    def test_replace_body_handles_crlf_and_bare_cr_under_existing_write_policy(self, tmp_path) -> None:
+        import hashlib
+
+        # 1. BOM + CRLF under native line-ending policy preserves BOM and CRLF bytes
+        crlf_file = tmp_path / "crlf_demo.m"
+        crlf_bytes = b"\xef\xbb\xbf" + b"function demo()\r\n    x = 1;\r\nend\r\n% keep\r\n"
+        crlf_file.write_bytes(crlf_bytes)
+        crlf_sha = hashlib.sha256(crlf_bytes).hexdigest()
+
+        _ls_crlf, transport_crlf, _ret_crlf, editor_crlf = self._build_matlab_edit_harness(tmp_path, line_ending_mode="native")
+        transport_crlf.send_request.return_value = self._single_function_response(
+            crlf_file,
+            source_record={
+                "uri": crlf_file.as_uri(),
+                "lifecycleState": "closed",
+                "rawByteSha256": crlf_sha,
+            },
+        )
+        editor_crlf.replace_body("demo", "crlf_demo.m", "function demo()\n    x = 2;\nend")
+        assert crlf_file.read_bytes() == b"\xef\xbb\xbf" + b"function demo()\r\n    x = 2;\r\nend\r\n% keep\r\n"
+
+        # 2. Bare CR disk file under explicit LF and CRLF write policies
+        cr_bytes = b"function demo()\r    x = 1;\rend\r% keep\r"
+        cr_sha = hashlib.sha256(cr_bytes).hexdigest()
+        for mode, expected_sep in (("lf", b"\n"), ("crlf", b"\r\n")):
+            cr_file = tmp_path / f"cr_{mode}.m"
+            cr_file.write_bytes(cr_bytes)
+            _ls_cr, transport_cr, _ret_cr, editor_cr = self._build_matlab_edit_harness(tmp_path, line_ending_mode=mode)
+            transport_cr.send_request.return_value = self._single_function_response(
+                cr_file,
+                source_record={
+                    "uri": cr_file.as_uri(),
+                    "lifecycleState": "closed",
+                    "rawByteSha256": cr_sha,
+                },
+            )
+            editor_cr.replace_body("demo", f"cr_{mode}.m", "function demo()\n    x = 2;\nend")
+            expected = b"function demo()" + expected_sep + b"    x = 2;" + expected_sep + b"end" + expected_sep + b"% keep" + expected_sep
+            assert cr_file.read_bytes() == expected
+
+    def test_body_read_succeeds_then_disk_drift_rejects_edit(self, tmp_path) -> None:
+        from solidlsp.ls_exceptions import StaleSymbolSourceError
+
+        target_file = tmp_path / "demo.m"
+        original_bytes = b"function demo()\n    x = 1;\nend\n"
+        original_sha = "7972ec2a3b9e018414a8efbe97bf37611b9c27fc1f12a79d434203552c7cff63"
+        target_file.write_bytes(original_bytes)
+
+        _ls, fake_transport, retriever, editor = self._build_matlab_edit_harness(tmp_path)
+        fake_transport.send_request.return_value = self._single_function_response(
+            target_file,
+            source_record={"uri": target_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": original_sha},
+        )
+
+        # 1. Verified body read succeeds while disk matches
+        hydrated = retriever.find_unique("demo", within_relative_path="demo.m", include_body=True)
+        assert hydrated.body == "function demo()\n    x = 1;\nend"
+
+        # 2. Disk drifts after hydration -> edit rejects without overwriting drifted disk
+        drifted_bytes = b"function demo()\n    x = 404;\nend\n"
+        orig_find_unique = retriever.find_unique
+
+        def find_unique_then_mutate_disk(*args, **kwargs):
+            sym = orig_find_unique(*args, **kwargs)
+            target_file.write_bytes(drifted_bytes)
+            return sym
+
+        retriever.find_unique = find_unique_then_mutate_disk
+        with pytest.raises(StaleSymbolSourceError, match="digest mismatch"):
+            editor.replace_body("demo", "demo.m", "function demo()\n    x = 99;\nend")
+        assert target_file.read_bytes() == drifted_bytes
+
+    def test_open_source_lifecycle_version_digest_missing_and_close_reopen(self, tmp_path) -> None:
+        import hashlib
+
+        from solidlsp.ls_exceptions import StaleSymbolSourceError
+
+        target_file = tmp_path / "liveBuf.m"
+        disk_bytes = b"function liveBuf()\n    v = 0;\nend\n"
+        target_file.write_bytes(disk_bytes)
+
+        open_text = "\ufefffunction liveBuf()\r\n    v = 42;\r\nend\r\n"
+        open_sha = "e99513a5e843df0a264765d34b3e463cb27c018d9c7dff0517440e5114e3516f"
+
+        ls, fake_transport, retriever, editor = self._build_matlab_edit_harness(tmp_path, line_ending_mode="lf")
+
+        def set_open_reply(ver: int, sha: str) -> None:
+            fake_transport.send_request.return_value = self._single_function_response(
+                target_file,
+                name="liveBuf",
+                source_record={
+                    "uri": target_file.as_uri(),
+                    "lifecycleState": "open",
+                    "openVersion": ver,
+                    "textUtf8Sha256": sha,
+                },
+            )
+
+        # (a) Same version, different text -> rejects via digest without mutating buffer or disk
+        set_open_reply(4, open_sha)
+        orig_find_unique = retriever.find_unique
+        with ls.open_file("liveBuf.m", open_in_ls=False) as fb:
+            fb.version = 4
+            fb.contents = open_text
+            altered_same_ver = "\ufefffunction liveBuf()\r\n    v = 43;\r\nend\r\n"
+
+            def hydrate_then_change_text(*args, **kwargs):
+                sym = orig_find_unique(*args, **kwargs)
+                assert sym.body == "function liveBuf()\n    v = 42;\nend"
+                fb.contents = altered_same_ver
+                return sym
+
+            retriever.find_unique = hydrate_then_change_text
+            with pytest.raises(StaleSymbolSourceError, match="digest mismatch"):
+                editor.replace_body("liveBuf", "liveBuf.m", "function liveBuf()\n    v = 99;\nend")
+            assert fb.capture_state().contents == altered_same_ver
+            assert fb.capture_state().version == 4
+            assert target_file.read_bytes() == disk_bytes
+
+            # (b) Changed version, identical text -> rejects via version rule
+            fb.contents = open_text
+
+            def hydrate_then_bump_version(*args, **kwargs):
+                sym = orig_find_unique(*args, **kwargs)
+                fb.version = 5
+                return sym
+
+            retriever.find_unique = hydrate_then_bump_version
+            with pytest.raises(StaleSymbolSourceError, match="version mismatch"):
+                editor.replace_body("liveBuf", "liveBuf.m", "function liveBuf()\n    v = 99;\nend")
+            assert fb.capture_state().contents == open_text
+            assert fb.capture_state().version == 5
+            assert target_file.read_bytes() == disk_bytes
+
+        # (c) Open snapshot without a current open buffer -> rejects (even when openVersion == 0 and disk text matches)
+        disk_text = "function liveBuf()\n    v = 0;\nend\n"
+        disk_text_sha = hashlib.sha256(disk_text.encode("utf-8")).hexdigest()
+        set_open_reply(0, disk_text_sha)
+        retriever.find_unique = orig_find_unique
+        with ls.open_file("liveBuf.m", open_in_ls=False) as fb_temp:
+            fb_temp.contents = disk_text
+            sym_open_v0 = orig_find_unique("liveBuf", within_relative_path="liveBuf.m", include_body=True)
+        # Buffer is now closed; editing the saved open symbol must reject rather than silently opening from disk
+        retriever.find_unique = lambda *_a, **_kw: sym_open_v0
+        with pytest.raises(StaleSymbolSourceError, match="no longer open"):
+            editor.replace_body("liveBuf", "liveBuf.m", "function liveBuf()\n    v = 99;\nend")
+        assert target_file.read_bytes() == disk_bytes
+
+        # (d) Close/reopen with equal version and different text -> rejects via digest
+        with ls.open_file("liveBuf.m", open_in_ls=False) as fb_reopen_diff:
+            fb_reopen_diff.version = 0
+            fb_reopen_diff.contents = "function liveBuf()\n    v = 123;\nend\n"
+            with pytest.raises(StaleSymbolSourceError, match="digest mismatch"):
+                editor.replace_body("liveBuf", "liveBuf.m", "function liveBuf()\n    v = 99;\nend")
+            assert target_file.read_bytes() == disk_bytes
+
+        # (e) Close/reopen with equal version and identical text -> permits content-based edit
+        with ls.open_file("liveBuf.m", open_in_ls=False) as fb_reopen_same:
+            fb_reopen_same.version = 0
+            fb_reopen_same.contents = disk_text
+            editor.replace_body("liveBuf", "liveBuf.m", "function liveBuf()\n    v = 99;\nend")
+            assert target_file.read_bytes() == b"function liveBuf()\n    v = 99;\nend\n"
+
+    def test_closed_source_rejects_incompatible_buffer_decoding_view_before_mutation(self, tmp_path) -> None:
+        from solidlsp.ls_exceptions import StaleSymbolSourceError
+
+        target_file = tmp_path / "demo.m"
+        raw_bytes = "function demo()\n    % caf\u00e9\nend\n".encode()
+        fixed_sha = "6d3905b602d1b1e1a1cf0f62ea248db51c4351119934866fcd3bfdb6af300a8f"
+        target_file.write_bytes(raw_bytes)
+
+        # Project/buffer configured with latin-1 decodes UTF-8 multibyte sequence differently from MATLAB UTF-8 view
+        _ls, fake_transport, retriever, editor = self._build_matlab_edit_harness(tmp_path, encoding="latin-1")
+        fake_transport.send_request.return_value = self._single_function_response(
+            target_file,
+            source_record={"uri": target_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": fixed_sha},
+        )
+
+        # Verified closed body read uses strict UTF-8 bytes
+        sym = retriever.find_unique("demo", within_relative_path="demo.m", include_body=True)
+        assert sym.body == "function demo()\n    % caf\u00e9\nend"
+
+        # Editing through a latin-1 buffer rejects before mutation because decoded analysis views disagree
+        with pytest.raises(StaleSymbolSourceError, match="do not match the verified analyzed source view"):
+            editor.replace_body("demo", "demo.m", "function demo()\n    x = 2;\nend")
+        assert target_file.read_bytes() == raw_bytes
+
+    def test_closed_source_rejects_invalid_utf8_bytes_during_materialization(self, tmp_path) -> None:
+        from solidlsp.ls_exceptions import StaleSymbolSourceError
+
+        target_file = tmp_path / "demo.m"
+        invalid_bytes = b"function demo()\n    % \xff\xfe\nend\n"
+        fixed_sha = "71c3040eea0db668680a0bd338d6ea83ba80b6e2939e03542c2dccd3bd608056"
+        target_file.write_bytes(invalid_bytes)
+
+        _ls, fake_transport, retriever, _editor = self._build_matlab_edit_harness(tmp_path)
+        fake_transport.send_request.return_value = self._single_function_response(
+            target_file,
+            source_record={"uri": target_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": fixed_sha},
+        )
+
+        with pytest.raises(StaleSymbolSourceError, match="invalid UTF-8"):
+            retriever.find_unique("demo", within_relative_path="demo.m", include_body=True)
+
+    def test_symbol_query_result_with_source_snapshot_survives_pickle_boundary(self, tmp_path) -> None:
+        import pickle
+
+        from solidlsp.symbol_source import DiskSourceEvidence, OpenSourceEvidence, SymbolSourceSnapshot, SymbolSourceVerifier
+
+        closed_file = tmp_path / "demo.m"
+        closed_bytes = b"function demo()\n    x = 1;\nend\n"
+        closed_sha = "7972ec2a3b9e018414a8efbe97bf37611b9c27fc1f12a79d434203552c7cff63"
+        closed_file.write_bytes(closed_bytes)
+
+        ls, fake_transport, retriever, _editor = self._build_matlab_edit_harness(tmp_path)
+        fake_transport.send_request.return_value = self._single_function_response(
+            closed_file,
+            source_record={"uri": closed_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": closed_sha},
+        )
+        closed_qres = retriever.find_with_status("demo", within_relative_path="demo.m", include_body=True)
+        restored_closed = pickle.loads(pickle.dumps(closed_qres))
+        assert len(restored_closed.symbols) == 1
+        restored_sym = restored_closed.symbols[0]
+        assert isinstance(restored_sym.source_snapshot, SymbolSourceSnapshot)
+        assert restored_sym.source_snapshot.evidence == DiskSourceEvidence(raw_byte_sha256=closed_sha)
+        assert restored_sym.body == "function demo()\n    x = 1;\nend"
+        verified_closed = SymbolSourceVerifier.read_verified_source(restored_sym.source_snapshot, None)
+        assert verified_closed.analysis_text == "function demo()\n    x = 1;\nend\n"
+
+        open_file = tmp_path / "liveBuf.m"
+        open_file.write_bytes(b"function liveBuf()\n    v = 0;\nend\n")
+        open_text = "\ufefffunction liveBuf()\r\n    v = 42;\r\nend\r\n"
+        open_sha = "e99513a5e843df0a264765d34b3e463cb27c018d9c7dff0517440e5114e3516f"
+        fake_transport.send_request.return_value = self._single_function_response(
+            open_file,
+            name="liveBuf",
+            source_record={
+                "uri": open_file.as_uri(),
+                "lifecycleState": "open",
+                "openVersion": 3,
+                "textUtf8Sha256": open_sha,
+            },
+        )
+        with ls.open_file("liveBuf.m", open_in_ls=False) as fb:
+            fb.version = 3
+            fb.contents = open_text
+            open_qres = retriever.find_with_status("liveBuf", within_relative_path="liveBuf.m", include_body=True)
+            restored_open = pickle.loads(pickle.dumps(open_qres))
+            assert len(restored_open.symbols) == 1
+            open_snap = restored_open.symbols[0].source_snapshot
+            assert isinstance(open_snap, SymbolSourceSnapshot)
+            assert open_snap.evidence == OpenSourceEvidence(open_version=3, text_utf8_sha256=open_sha)
+            verified_open = SymbolSourceVerifier.read_verified_source(open_snap, fb)
+            assert verified_open.analysis_text == "function liveBuf()\n    v = 42;\nend\n"
+
+    @pytest.mark.parametrize("operation", ["insert_before", "insert_after", "delete"])
+    def test_buffer_drift_rejected_across_all_local_symbol_edit_entry_points(self, tmp_path, operation: str) -> None:
+        from solidlsp.ls_exceptions import StaleSymbolSourceError
+
+        target_file = tmp_path / "demo.m"
+        original_text = "function demo()\n    x = 1;\nend\n"
+        original_bytes = original_text.encode("utf-8")
+        disk_sha = "7972ec2a3b9e018414a8efbe97bf37611b9c27fc1f12a79d434203552c7cff63"
+        target_file.write_bytes(original_bytes)
+
+        ls, fake_transport, retriever, editor = self._build_matlab_edit_harness(tmp_path)
+        fake_transport.send_request.return_value = self._single_function_response(
+            target_file,
+            source_record={"uri": target_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": disk_sha},
+        )
+
+        unsaved_text = "% unsaved edit before " + operation + "\n" + original_text
+        orig_find_unique = retriever.find_unique
+
+        with ls.open_file("demo.m", open_in_ls=False) as fb:
+            assert fb.contents == original_text
+
+            def find_unique_then_drift(*args, **kwargs):
+                sym = orig_find_unique(*args, **kwargs)
+                fb.contents = unsaved_text
+                return sym
+
+            retriever.find_unique = find_unique_then_drift
+            with pytest.raises(StaleSymbolSourceError):
+                if operation == "insert_before":
+                    editor.insert_before_symbol("demo", "demo.m", "% header")
+                elif operation == "insert_after":
+                    editor.insert_after_symbol("demo", "demo.m", "function extra()\nend")
+                else:
+                    editor.delete_symbol("demo", "demo.m")
+
+            assert target_file.read_bytes() == original_bytes
+            assert fb.capture_state().contents == unsaved_text
+            assert fb.capture_state().version == 0
+
+    def test_insert_after_symbol_appends_cleanly_at_eof_without_trailing_newline_and_preserves_bom(self, tmp_path) -> None:
+        import hashlib
+
+        target_file = tmp_path / "demo.m"
+        original_bytes = b"\xef\xbb\xbf" + b"function demo()\n    x = 1;\nend"
+        target_file.write_bytes(original_bytes)
+        disk_sha = hashlib.sha256(original_bytes).hexdigest()
+
+        _ls, fake_transport, _retriever, editor = self._build_matlab_edit_harness(tmp_path, line_ending_mode="lf")
+        fake_transport.send_request.return_value = self._single_function_response(
+            target_file,
+            source_record={"uri": target_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": disk_sha},
+        )
+
+        editor.insert_after_symbol("demo", "demo.m", "function second()\n    y = 2;\nend")
+
+        expected_bytes = b"\xef\xbb\xbf" + b"function demo()\n    x = 1;\nend\n\nfunction second()\n    y = 2;\nend\n"
+        assert target_file.read_bytes() == expected_bytes
+
+    def test_authoritative_symbol_missing_source_snapshot_fails_closed(self, tmp_path) -> None:
+        from solidlsp.ls import CatalogSymbolRecord, SymbolQueryResult
+        from solidlsp.ls_exceptions import StaleSymbolSourceError
+
+        target_file = tmp_path / "demo.m"
+        original_bytes = b"function demo()\n    x = 1;\nend\n"
+        target_file.write_bytes(original_bytes)
+
+        ls, _fake_transport, retriever, editor = self._build_matlab_edit_harness(tmp_path)
+
+        # 1. Materialization refuses a SymbolQueryResult whose symbol has no admitted source snapshot
+        incomplete_result = SymbolQueryResult(
+            status="complete",
+            scope_kind="file",
+            view="physical",
+            depth=0,
+            matched_root_ids=["s1"],
+            symbols=[
+                CatalogSymbolRecord(
+                    id="s1",
+                    name="demo",
+                    kind=SymbolKind.Function,
+                    uri=target_file.as_uri(),
+                    relative_path="demo.m",
+                    absolute_path=str(target_file),
+                    name_path="demo",
+                    range={"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+                    selection_range={"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}},
+                )
+            ],
+            sources=[],
+        )
+        with pytest.raises(StaleSymbolSourceError, match="Missing admitted source snapshot"):
+            ls.materialize_symbol_query_result(incomplete_result, include_body=False)
+
+        # 2. Local edit against an authoritative server refuses a symbol lacking source_snapshot
+        unverified_sym = LanguageServerSymbol(
+            TestAuthoritativeSymbolQueryAndCompleteness._make_sym(
+                "demo",
+                SymbolKind.Function,
+                "demo.m",
+                line=0,
+                end_line=2,
+                name_path="demo",
+            )
+        )
+        retriever.find_unique = lambda *_a, **_kw: unverified_sym
+        with pytest.raises(StaleSymbolSourceError, match="Missing verified source snapshot"):
+            editor.replace_body("demo", "demo.m", "function demo()\n    x = 99;\nend")
+        assert target_file.read_bytes() == original_bytes
 
 
 def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion() -> None:
