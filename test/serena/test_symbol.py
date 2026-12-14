@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -673,6 +674,7 @@ class TestImplementationCompletenessRendering:
                     "absolutePath": f"/repo/{rel_path}",
                     "relativePath": rel_path,
                 },
+                "children": [],
             }
         )
 
@@ -2936,9 +2938,10 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion() -> None:
     fake_editor.read_file.return_value = 'function demo(cfg)\n\n    "😀"; s = cfg.channel;\nend\n'
 
     api = LspApi(mock_agent)
-    for bad_depth in (1.5, True, False, 0, -1, 9, "4"):
+    bad_depths: tuple[Any, ...] = (1.5, True, False, 0, -1, 9, "4")
+    for bad_depth in bad_depths:
         with pytest.raises(ValueError, match="max_depth"):
-            api.get_struct_shape(relative_path="run.m", regex=r"(cfg)", max_depth=bad_depth)  # type: ignore[arg-type]
+            api.get_struct_shape(relative_path="run.m", regex=r"(cfg)", max_depth=bad_depth)
 
     with (
         patch.object(api, "_create_symbol_retriever", return_value=retriever),

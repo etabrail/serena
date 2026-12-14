@@ -73,6 +73,8 @@ class ElixirTools(SolidLanguageServer):
         ignore_unsupported_files: bool = True,
         dir_entry: os.DirEntry | None = None,
         check_path_for_ignored_dirnames: bool = True,
+        *,
+        root_path: str | None = None,
     ) -> bool:
         """Check if a path should be ignored for symbol indexing."""
         if relative_path.endswith("mix.exs"):
@@ -80,7 +82,11 @@ class ElixirTools(SolidLanguageServer):
             return True
 
         return super().is_ignored_path(
-            relative_path, ignore_unsupported_files, dir_entry=dir_entry, check_path_for_ignored_dirnames=check_path_for_ignored_dirnames
+            relative_path,
+            ignore_unsupported_files,
+            dir_entry=dir_entry,
+            check_path_for_ignored_dirnames=check_path_for_ignored_dirnames,
+            root_path=root_path,
         )
 
     @classmethod

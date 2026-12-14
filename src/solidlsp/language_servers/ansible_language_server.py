@@ -121,10 +121,16 @@ class AnsibleLanguageServer(SolidLanguageServer):
         ignore_unsupported_files: bool = True,
         dir_entry: os.DirEntry | None = None,
         check_path_for_ignored_dirnames: bool = True,
+        *,
+        root_path: str | None = None,
     ) -> bool:
         # standard ignore rules (extension, gitignore, etc.)
         if super().is_ignored_path(
-            relative_path, ignore_unsupported_files, dir_entry=dir_entry, check_path_for_ignored_dirnames=check_path_for_ignored_dirnames
+            relative_path,
+            ignore_unsupported_files,
+            dir_entry=dir_entry,
+            check_path_for_ignored_dirnames=check_path_for_ignored_dirnames,
+            root_path=root_path,
         ):
             return True
 

@@ -3760,9 +3760,10 @@ def test_struct_shape_index_workspace_max_depth_and_started_guards(tmp_path: pat
     assert ls_ok._get_wait_time_for_cross_file_referencing() == 0.0
 
     # Strict max_depth validation
-    for bad_depth in (1.5, True, False, 0, -1, 9, "4"):
+    bad_depths: tuple[Any, ...] = (1.5, True, False, 0, -1, 9, "4")
+    for bad_depth in bad_depths:
         with pytest.raises(ValueError, match="max_depth"):
-            ls_ok.request_struct_shape_with_status("foo.m", 0, 0, max_depth=bad_depth)  # type: ignore[arg-type]
+            ls_ok.request_struct_shape_with_status("foo.m", 0, 0, max_depth=bad_depth)
 
     # index_workspace=False disables struct shape cleanly (after server_started and max_depth checks)
     ls_no_idx, mock_no_idx, _ = _start_mock_matlab_server(
@@ -4239,7 +4240,6 @@ def test_struct_shape_pre_open_trust_and_ignore_boundary_never_opens_or_sends_rp
     ls.open_file_buffers = {}
     ls._encoding = "utf-8"
     ls._abs_workspace_folders_additional = []
-    ls._did_open_hooks = []
     repo_root = pathlib.Path(ls.repository_root_path)
 
     # Real files on disk; do NOT mock ls.open_file!

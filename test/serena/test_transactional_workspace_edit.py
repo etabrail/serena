@@ -8,7 +8,7 @@ import sys
 import threading
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -1149,7 +1149,7 @@ def test_review_r3_bom_coordinates_generic_vs_matlab_and_safedelete_op_whitelist
     ls_matlab._published_diagnostics_generation_by_uri = {}
     ls_matlab._published_diagnostics_generation = 0
     ls_matlab._published_diagnostics_condition = threading.Condition()
-    ls_matlab.sync_after_workspace_mutation = MagicMock(return_value=MutationSyncResult(synced=True))
+    cast(Any, ls_matlab).sync_after_workspace_mutation = MagicMock(return_value=MutationSyncResult(synced=True))
 
     f_mat = tmp_path / "matlab_bom.m"
     f_mat.write_bytes(b"\xef\xbb\xbfabc\n")
@@ -2049,11 +2049,7 @@ def test_review_r5_baseline_alias_retarget_order_and_windows_ancestor_case(tmp_p
     def _gather_untrusted() -> list[_WalkEntry]:
         out: list[_WalkEntry] = []
         for root, dirs, files in os.walk(untrusted_proj, followlinks=False):
-            dirs[:] = [
-                d
-                for d in dirs
-                if not (Path(root, d).is_symlink() or (hasattr(Path(root, d), "is_junction") and Path(root, d).is_junction()))
-            ]
+            dirs[:] = [d for d in dirs if not (Path(root, d).is_symlink() or getattr(Path(root, d), "is_junction", lambda: False)())]
             for fname in sorted(files):
                 if fname.endswith(".m"):
                     full = Path(root, fname)
