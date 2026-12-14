@@ -1248,6 +1248,27 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation() -> None
     rendered_tiny = LspFieldPathUsages(partial_res, tiny_renderer, completeness_warning=warning).represent()
     assert warning in rendered_tiny
 
+    # 2b. Empty partial result with query=None preserves WARNING, category statuses, and small-budget behavior
+    empty_partial = FieldPathUsagesResult.partial_empty(
+        "matlab/fieldPathUsagesWithStatus could not complete because workspace state changed during analysis (ContentModified)."
+    )
+    empty_warning = LspApi._format_field_path_completeness_warning(empty_partial)
+    assert empty_warning is not None
+    assert empty_warning.startswith("WARNING: Field-path results are partial")
+    assert "producers=partial[0]" in empty_warning
+    assert "readers=partial[0]" in empty_warning
+    assert "existence_checks=partial[0]" in empty_warning
+    rendered_empty_full = LspFieldPathUsages(empty_partial, full_renderer, completeness_warning=empty_warning).represent()
+    assert rendered_empty_full.startswith(empty_warning + "\n")
+    parsed_empty = json.loads(rendered_empty_full.split("\n", 1)[1])
+    assert parsed_empty["status"] == "partial"
+    assert "query" not in parsed_empty
+    assert parsed_empty["producers"]["status"] == "partial"
+    assert parsed_empty["readers"]["status"] == "partial"
+    assert parsed_empty["existence_checks"]["status"] == "partial"
+    rendered_empty_tiny = LspFieldPathUsages(empty_partial, tiny_renderer, completeness_warning=empty_warning).represent()
+    assert empty_warning in rendered_empty_tiny
+
     # 3. LspApi.find_field_path_usages converts emoji UTF-16 columns and applies containing_symbol_name_path offset
     mock_project = MagicMock()
     mock_agent.get_active_project_or_raise.return_value = mock_project
@@ -2760,6 +2781,38 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion() -> None:
     assert "existence_checks" not in leaf_no_sites
     assert leaf_no_sites["producer_count"] == 1
     assert len(no_sites_rendered) < len(full_rendered)
+
+    # 3b. Empty partial result with query=None preserves WARNING, category statuses, requested max_depth, and small-budget behavior
+    empty_shape = StructShapeResult.partial_empty(
+        "matlab/structShapeWithStatus could not complete because workspace state changed during analysis (ContentModified).",
+        max_depth=6,
+    )
+    empty_shape_warning = LspApi._format_struct_shape_completeness_warning(empty_shape)
+    assert empty_shape_warning is not None
+    assert empty_shape_warning.startswith("WARNING: Struct-shape results are partial")
+    assert "produced=partial" in empty_shape_warning
+    assert "consumed=partial" in empty_shape_warning
+    empty_shape_full = LspStructShape(
+        empty_shape, LspStructShapeRenderer(mock_agent, -1), include_sites=True, completeness_warning=empty_shape_warning
+    ).represent()
+    assert empty_shape_full.startswith(empty_shape_warning + "\n")
+    empty_shape_parsed = json.loads(empty_shape_full.split("\n", 1)[1])
+    assert empty_shape_parsed["status"] == "partial"
+    assert empty_shape_parsed["produced_status"] == "partial"
+    assert empty_shape_parsed["consumed_status"] == "partial"
+    assert empty_shape_parsed["max_depth"] == 6
+    assert empty_shape_parsed["field_count"] == 0
+    assert empty_shape_parsed["fields"] == {}
+    assert "query" not in empty_shape_parsed
+    small_shape_budget = 90
+    empty_shape_small = LspStructShape(
+        empty_shape,
+        LspStructShapeRenderer(mock_agent, small_shape_budget),
+        include_sites=True,
+        completeness_warning=empty_shape_warning,
+    ).represent()
+    assert empty_shape_small.startswith("WARNING:")
+    assert len(empty_shape_small) <= small_shape_budget
 
     # 4. Progressive tier truncation & budget-aware WARNING reservation (NEVER exceeds max_answer_chars)
     tier2_budget = len(no_sites_rendered) + 60

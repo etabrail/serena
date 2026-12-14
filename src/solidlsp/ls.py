@@ -336,6 +336,26 @@ class FieldPathUsagesResult:
             dropped_locations=list(dropped_locations or ()),
         )
 
+    @classmethod
+    def partial_empty(cls, reason: str) -> "FieldPathUsagesResult":
+        """Empty partial result with every category coherently marked partial and no query metadata.
+
+        :param reason: controlled non-empty explanation of why analysis did not complete.
+        """
+        return cls(
+            status="partial",
+            reason=reason,
+            workspace_scope="closed_world_indexed_workspace",
+            query=None,
+            producers=FieldPathCategoryResult(status="partial", reasons=[reason], items=[]),
+            readers=FieldPathCategoryResult(status="partial", reasons=[reason], items=[]),
+            existence_checks=FieldPathCategoryResult(status="partial", reasons=[reason], items=[]),
+            unresolved_candidates=[],
+            failed_files=[],
+            skipped_files=[],
+            dropped_locations=[],
+        )
+
 
 StructFieldPresence = Literal["always", "conditional", "never"]
 StructFieldConsumption = Literal["required", "optional", "never"]
@@ -430,6 +450,30 @@ class StructShapeResult:
             failed_files=list(failed_files or ()),
             skipped_files=list(skipped_files or ()),
             dropped_locations=list(dropped_locations or ()),
+        )
+
+    @classmethod
+    def partial_empty(cls, reason: str, *, max_depth: int) -> "StructShapeResult":
+        """Empty partial struct-shape result with both produced and consumed marked partial and no query metadata.
+
+        :param reason: controlled non-empty explanation of why analysis did not complete.
+        :param max_depth: validated requested shape depth to preserve on the result.
+        """
+        return cls(
+            status="partial",
+            reason=reason,
+            workspace_scope="closed_world_indexed_workspace",
+            query=None,
+            produced_status="partial",
+            consumed_status="partial",
+            max_depth=max_depth,
+            truncated_by_depth=False,
+            field_count=0,
+            fields={},
+            unresolved_candidates=[],
+            failed_files=[],
+            skipped_files=[],
+            dropped_locations=[],
         )
 
 

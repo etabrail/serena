@@ -1,0 +1,349 @@
+"""Behavioral tests for scripts/verify_matlab_contract.py paired release gate."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import pathlib
+import subprocess
+import sys
+from collections.abc import Callable
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+_GATE_SCRIPT = pathlib.Path(__file__).resolve().parents[3] / "scripts" / "verify_matlab_contract.py"
+
+_FIVE_REQUIRED_NAMES = [
+    "test_runtime_matlab_server_bundle_protocol_handshake_and_teardown",
+    "test_runtime_matlab_real_catalog_producer_through_python_adapter",
+    "test_runtime_matlab_query_symbols_attempt_budget",
+    "test_runtime_matlab_field_path_attempt_budget",
+    "test_runtime_matlab_struct_shape_attempt_budget",
+]
+
+
+def _load_gate_module() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("verify_matlab_contract_under_test", _GATE_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _init_clean_git_repo(repo_dir: pathlib.Path) -> str:
+    subprocess.run(["git", "init", "-q"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "Initial fixture commit"], cwd=str(repo_dir), check=True)
+    proc = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(repo_dir),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _create_fake_paired_repos(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, str, str]:
+    serena_repo = tmp_path / "serena"
+    server_repo = tmp_path / "MATLAB-language-server"
+
+    (serena_repo / "scripts").mkdir(parents=True)
+    (serena_repo / "scripts" / "verify_matlab_contract.py").write_text("# placeholder\n", encoding="utf-8")
+    (serena_repo / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    adapter_test = serena_repo / "test" / "solidlsp" / "matlab" / "test_matlab_adapter.py"
+    adapter_test.parent.mkdir(parents=True)
+    adapter_test.write_text("# test module resolved from node id\n", encoding="utf-8")
+    field_test = serena_repo / "test" / "solidlsp" / "matlab" / "test_matlab_field_analysis_contract.py"
+    field_test.write_text("# test module resolved from node id\n", encoding="utf-8")
+
+    server_repo.mkdir(parents=True)
+    (server_repo / ".gitignore").write_text("out\nnode_modules\n", encoding="utf-8")
+    (server_repo / "package.json").write_text('{"name": "matlab-language-server"}\n', encoding="utf-8")
+    (server_repo / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+    (server_repo / "tests" / "helpers").mkdir(parents=True)
+    (server_repo / "tests" / "helpers" / "querySymbolsHarness.ts").write_text("export {}\n", encoding="utf-8")
+    (server_repo / "tests" / "helpers" / "querySymbolsStdioHarness.ts").write_text("export {}\n", encoding="utf-8")
+    (server_repo / "tests" / "helpers" / "fieldAnalysisStdioHarness.ts").write_text("export {}\n", encoding="utf-8")
+    (server_repo / "tests" / "fixtures").mkdir(parents=True)
+    (server_repo / "tests" / "fixtures" / "matlab-source-revision-v5.json").write_text('{"protocolVersion": 5}\n', encoding="utf-8")
+
+    # Ignored build output (stale pre-existing bundle) and installed tsx CLI
+    (server_repo / "out").mkdir(parents=True)
+    (server_repo / "out" / "index.js").write_text("// pre-existing stale bundle\n", encoding="utf-8")
+    (server_repo / "node_modules" / "tsx" / "dist").mkdir(parents=True)
+    (server_repo / "node_modules" / "tsx" / "dist" / "cli.mjs").write_text("// tsx cli\n", encoding="utf-8")
+
+    serena_head = _init_clean_git_repo(serena_repo)
+    server_head = _init_clean_git_repo(server_repo)
+    return serena_repo, server_repo, serena_head, server_head
+
+
+def _write_junit(
+    junit_path: pathlib.Path,
+    test_names: list[str],
+    *,
+    skipped: set[str] | None = None,
+    failed: set[str] | None = None,
+) -> None:
+    skipped = skipped or set()
+    failed = failed or set()
+    lines = ['<?xml version="1.0" encoding="utf-8"?>', f'<testsuite name="pytest" tests="{len(test_names)}">']
+    for name in test_names:
+        if name in skipped:
+            lines.append(f'  <testcase classname="matlab" name="{name}"><skipped message="skipped"/></testcase>')
+        elif name in failed:
+            lines.append(f'  <testcase classname="matlab" name="{name}"><failure message="failed"/></testcase>')
+        else:
+            lines.append(f'  <testcase classname="matlab" name="{name}"/>')
+    lines.append("</testsuite>")
+    junit_path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _install_fake_process_boundary(
+    gate: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    server_repo: pathlib.Path,
+    build_handler: Callable[[list[str]], subprocess.CompletedProcess[str]],
+    pytest_handler: Callable[[list[str], pathlib.Path, dict[str, str]], subprocess.CompletedProcess[str]],
+) -> None:
+    real_run = subprocess.run
+
+    def fake_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        cmd_list = [str(c) for c in cmd]
+        exe_name = pathlib.Path(cmd_list[0]).name.lower()
+        if exe_name == "git":
+            return real_run(cmd, *args, **kwargs)
+        if exe_name in ("node", "node.exe") and "--version" in cmd_list:
+            return subprocess.CompletedProcess(cmd_list, 0, stdout="v22.12.0\n", stderr="")
+        if exe_name in ("npm", "npm.cmd") and "package" in cmd_list:
+            assert pathlib.Path(kwargs["cwd"]).resolve() == server_repo.resolve()
+            return build_handler(cmd_list)
+        if len(cmd_list) >= 4 and cmd_list[0] == sys.executable and "pytest" in cmd_list:
+            junit_arg = next(a for a in cmd_list if a.startswith("--junitxml="))
+            junit_path = pathlib.Path(junit_arg.split("=", 1)[1])
+            return pytest_handler(cmd_list, junit_path, kwargs.get("env", {}))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(gate.subprocess, "run", fake_run)
+
+
+def _assert_not_passing_receipt(receipt_path: pathlib.Path) -> dict[str, Any]:
+    assert receipt_path.is_file()
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["status"] != "passed"
+    assert receipt["failure_reason"]
+    return receipt
+
+
+def test_matlab_contract_gate_fails_when_build_fails(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gate must build the selected server checkout and fail nonzero without a passing receipt if build fails."""
+    serena_repo, server_repo, _, _ = _create_fake_paired_repos(tmp_path)
+    gate = _load_gate_module()
+    monkeypatch.setattr(gate, "__file__", str(serena_repo / "scripts" / "verify_matlab_contract.py"))
+    receipt_path = tmp_path / "receipt-build-fail.json"
+
+    pytest_invoked = False
+
+    def build_fails(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="webpack build failed")
+
+    def unexpected_pytest(cmd: list[str], junit_path: pathlib.Path, _env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        nonlocal pytest_invoked
+        pytest_invoked = True
+        _write_junit(junit_path, _FIVE_REQUIRED_NAMES)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    _install_fake_process_boundary(
+        gate,
+        monkeypatch,
+        server_repo=server_repo,
+        build_handler=build_fails,
+        pytest_handler=unexpected_pytest,
+    )
+
+    exit_code = gate.main(["--server-repo", str(server_repo), "--receipt", str(receipt_path)])
+    assert exit_code != 0
+    assert pytest_invoked is False
+    receipt = _assert_not_passing_receipt(receipt_path)
+    assert "npm run package" in receipt["failure_reason"]
+
+
+def test_matlab_contract_gate_rejects_artifact_change_during_tests(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gate must fail if out/index.js changes while required paired tests are executing."""
+    serena_repo, server_repo, _, _ = _create_fake_paired_repos(tmp_path)
+    gate = _load_gate_module()
+    monkeypatch.setattr(gate, "__file__", str(serena_repo / "scripts" / "verify_matlab_contract.py"))
+    receipt_path = tmp_path / "receipt-artifact-mutated.json"
+    bundle_path = server_repo / "out" / "index.js"
+
+    fresh_bundle = b"// freshly built v5 bundle\n"
+    mutated_bundle = b"// overwritten during tests\n"
+
+    def build_writes_fresh(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        bundle_path.write_bytes(fresh_bundle)
+        return subprocess.CompletedProcess(cmd, 0, stdout="built\n", stderr="")
+
+    def pytest_mutates_bundle(cmd: list[str], junit_path: pathlib.Path, _env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        bundle_path.write_bytes(mutated_bundle)
+        node_ids = [a for a in cmd if "::" in a]
+        _write_junit(junit_path, [nid.split("::")[-1] for nid in node_ids])
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    _install_fake_process_boundary(
+        gate,
+        monkeypatch,
+        server_repo=server_repo,
+        build_handler=build_writes_fresh,
+        pytest_handler=pytest_mutates_bundle,
+    )
+
+    exit_code = gate.main(["--server-repo", str(server_repo), "--receipt", str(receipt_path)])
+    assert exit_code != 0
+    receipt = _assert_not_passing_receipt(receipt_path)
+    assert receipt["bundle"]["sha256_before"] == hashlib.sha256(fresh_bundle).hexdigest()
+    assert receipt["bundle"]["sha256_after"] == hashlib.sha256(mutated_bundle).hexdigest()
+    assert receipt["bundle"]["unchanged"] is False
+
+
+def test_matlab_contract_gate_rejects_source_change_during_tests(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gate must fail if either repository becomes dirty or changes HEAD during test execution."""
+    serena_repo, server_repo, _, _ = _create_fake_paired_repos(tmp_path)
+    gate = _load_gate_module()
+    monkeypatch.setattr(gate, "__file__", str(serena_repo / "scripts" / "verify_matlab_contract.py"))
+    receipt_path = tmp_path / "receipt-source-mutated.json"
+    bundle_path = server_repo / "out" / "index.js"
+
+    def build_writes_fresh(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        bundle_path.write_text("// freshly built v5 bundle\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="built\n", stderr="")
+
+    def pytest_dirties_server_source(cmd: list[str], junit_path: pathlib.Path, _env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        (server_repo / "package.json").write_text('{"name": "mutated-during-test"}\n', encoding="utf-8")
+        node_ids = [a for a in cmd if "::" in a]
+        _write_junit(junit_path, [nid.split("::")[-1] for nid in node_ids])
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    _install_fake_process_boundary(
+        gate,
+        monkeypatch,
+        server_repo=server_repo,
+        build_handler=build_writes_fresh,
+        pytest_handler=pytest_dirties_server_source,
+    )
+
+    exit_code = gate.main(["--server-repo", str(server_repo), "--receipt", str(receipt_path)])
+    assert exit_code != 0
+    receipt = _assert_not_passing_receipt(receipt_path)
+    assert receipt["server"]["clean_before"] is True
+    assert receipt["server"]["clean_after"] is False
+
+
+def test_matlab_contract_gate_requires_all_five_tests_without_skips(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gate must reject missing, skipped, or failed tests and emit a full passing receipt only when all five pass."""
+    serena_repo, server_repo, serena_head, server_head = _create_fake_paired_repos(tmp_path)
+    gate = _load_gate_module()
+    monkeypatch.setattr(gate, "__file__", str(serena_repo / "scripts" / "verify_matlab_contract.py"))
+    bundle_path = server_repo / "out" / "index.js"
+    fresh_bundle = b"// built v5 artifact for five-test check\n"
+    expected_bundle_sha = hashlib.sha256(fresh_bundle).hexdigest()
+
+    def build_writes_fresh(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        bundle_path.write_bytes(fresh_bundle)
+        return subprocess.CompletedProcess(cmd, 0, stdout="built\n", stderr="")
+
+    # 1. Missing one required test -> fail
+    missing_receipt = tmp_path / "receipt-missing.json"
+    _install_fake_process_boundary(
+        gate,
+        monkeypatch,
+        server_repo=server_repo,
+        build_handler=build_writes_fresh,
+        pytest_handler=lambda cmd, junit_path, _env: (
+            _write_junit(junit_path, _FIVE_REQUIRED_NAMES[:-1]),
+            subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+        )[1],
+    )
+    assert gate.main(["--server-repo", str(server_repo), "--receipt", str(missing_receipt)]) != 0
+    _assert_not_passing_receipt(missing_receipt)
+
+    # 2. One required test skipped -> fail
+    skipped_receipt = tmp_path / "receipt-skipped.json"
+    _install_fake_process_boundary(
+        gate,
+        monkeypatch,
+        server_repo=server_repo,
+        build_handler=build_writes_fresh,
+        pytest_handler=lambda cmd, junit_path, _env: (
+            _write_junit(junit_path, _FIVE_REQUIRED_NAMES, skipped={"test_runtime_matlab_struct_shape_attempt_budget"}),
+            subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+        )[1],
+    )
+    assert gate.main(["--server-repo", str(server_repo), "--receipt", str(skipped_receipt)]) != 0
+    skip_data = _assert_not_passing_receipt(skipped_receipt)
+    assert skip_data["tests"]["skipped_count"] == 1
+
+    # 3. One required test failed -> fail
+    failed_receipt = tmp_path / "receipt-failed.json"
+    _install_fake_process_boundary(
+        gate,
+        monkeypatch,
+        server_repo=server_repo,
+        build_handler=build_writes_fresh,
+        pytest_handler=lambda cmd, junit_path, _env: (
+            _write_junit(junit_path, _FIVE_REQUIRED_NAMES, failed={"test_runtime_matlab_field_path_attempt_budget"}),
+            subprocess.CompletedProcess(cmd, 1, stdout="", stderr=""),
+        )[1],
+    )
+    assert gate.main(["--server-repo", str(server_repo), "--receipt", str(failed_receipt)]) != 0
+    fail_data = _assert_not_passing_receipt(failed_receipt)
+    assert fail_data["tests"]["failed_count"] == 1
+
+    # 4. All five tests pass with clean unchanged repos and built artifact -> exit 0 + truthful passing receipt
+    pass_receipt = tmp_path / "receipt-pass.json"
+    observed_env_bundle: list[str] = []
+
+    def pytest_all_five_pass(cmd: list[str], junit_path: pathlib.Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        observed_env_bundle.append(env["SERENA_TEST_MATLAB_SERVER_SCRIPT"])
+        node_ids = [a for a in cmd if "::" in a]
+        assert len(node_ids) == 5
+        _write_junit(junit_path, [nid.split("::")[-1] for nid in node_ids])
+        return subprocess.CompletedProcess(cmd, 0, stdout="5 passed\n", stderr="")
+
+    _install_fake_process_boundary(
+        gate,
+        monkeypatch,
+        server_repo=server_repo,
+        build_handler=build_writes_fresh,
+        pytest_handler=pytest_all_five_pass,
+    )
+    assert gate.main(["--server-repo", str(server_repo), "--receipt", str(pass_receipt)]) == 0
+    assert observed_env_bundle == [str(bundle_path.resolve())]
+    receipt = json.loads(pass_receipt.read_text(encoding="utf-8"))
+    assert receipt["protocol_version"] == 5
+    assert receipt["status"] == "passed"
+    assert receipt["failure_reason"] is None
+    assert receipt["node_version"] == "v22.12.0"
+    assert receipt["serena"]["head_before"] == serena_head
+    assert receipt["serena"]["head_after"] == serena_head
+    assert receipt["serena"]["clean_before"] is True
+    assert receipt["serena"]["clean_after"] is True
+    assert receipt["server"]["head_before"] == server_head
+    assert receipt["server"]["head_after"] == server_head
+    assert receipt["server"]["clean_before"] is True
+    assert receipt["server"]["clean_after"] is True
+    assert receipt["bundle"]["sha256_before"] == expected_bundle_sha
+    assert receipt["bundle"]["sha256_after"] == expected_bundle_sha
+    assert receipt["bundle"]["unchanged"] is True
+    assert receipt["tests"]["passed_count"] == 5
+    assert receipt["tests"]["failed_count"] == 0
+    assert receipt["tests"]["error_count"] == 0
+    assert receipt["tests"]["skipped_count"] == 0
+    assert set(receipt["tests"]["executed_names"]) == set(_FIVE_REQUIRED_NAMES)

@@ -1,14 +1,19 @@
 """
-Cross-repository release gate verifying paired Serena <-> MATLAB-language-server protocol v4 contract.
+Cross-repository release gate verifying paired Serena <-> MATLAB-language-server protocol v5 contract.
 
-Validates paired prerequisites (built bundle, TypeScript source harness, shared v4 fixtures, Node.js,
-and tsx), prints exact Git SHAs for both checkouts, executes the required integration tests without
-allowing skips, and never downloads or falls back to a stock extension.
+Requires clean committed source trees in both repositories, builds the selected server bundle
+(`npm run package`), hashes the built `out/index.js` artifact and lockfiles, executes all five
+required paired tests without skips, verifies source trees and built artifact remained unchanged
+throughout test execution, and optionally writes a truthful JSON verification receipt.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import datetime
+import hashlib
+import json
 import os
 import pathlib
 import shutil
@@ -16,17 +21,52 @@ import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+from typing import Any
+
+PROTOCOL_VERSION = 5
 
 REQUIRED_TESTS: tuple[str, ...] = (
     "test/solidlsp/matlab/test_matlab_adapter.py::test_runtime_matlab_server_bundle_protocol_handshake_and_teardown",
     "test/solidlsp/matlab/test_matlab_adapter.py::test_runtime_matlab_real_catalog_producer_through_python_adapter",
     "test/solidlsp/matlab/test_matlab_adapter.py::test_runtime_matlab_query_symbols_attempt_budget",
+    "test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_field_path_attempt_budget",
+    "test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_attempt_budget",
 )
 
 REQUIRED_TEST_NAMES: frozenset[str] = frozenset(test_id.split("::")[-1] for test_id in REQUIRED_TESTS)
 
 
-def _git_checkout_summary(repo_path: pathlib.Path) -> str:
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _RepoSnapshot:
+    head: str
+    clean: bool
+    dirty_entries: tuple[str, ...]
+    lockfile_sha256: str
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _JUnitSummary:
+    executed_names: tuple[str, ...]
+    passed_count: int
+    failed_count: int
+    error_count: int
+    skipped_count: int
+    total_count: int
+    missing_required: tuple[str, ...]
+    skipped_names: tuple[str, ...]
+    failed_names: tuple[str, ...]
+    error_names: tuple[str, ...]
+
+
+def _sha256_file(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _capture_repo_snapshot(repo_path: pathlib.Path, lockfile_rel_path: str) -> _RepoSnapshot:
     sha_proc = subprocess.run(
         ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
         capture_output=True,
@@ -35,7 +75,7 @@ def _git_checkout_summary(repo_path: pathlib.Path) -> str:
     )
     if sha_proc.returncode != 0:
         raise RuntimeError(f"Failed to read Git HEAD for {repo_path}: {sha_proc.stderr.strip()}")
-    sha = sha_proc.stdout.strip()
+    head = sha_proc.stdout.strip()
 
     status_proc = subprocess.run(
         ["git", "-C", str(repo_path), "status", "--porcelain"],
@@ -43,11 +83,33 @@ def _git_checkout_summary(repo_path: pathlib.Path) -> str:
         text=True,
         check=False,
     )
-    dirty_suffix = " (dirty)" if status_proc.returncode == 0 and status_proc.stdout.strip() else " (clean)"
-    return f"{sha}{dirty_suffix}"
+    if status_proc.returncode != 0:
+        raise RuntimeError(f"Failed to read Git status for {repo_path}: {status_proc.stderr.strip()}")
+    dirty_entries = tuple(line for line in status_proc.stdout.splitlines() if line.strip())
+
+    lockfile_path = repo_path / lockfile_rel_path
+    if not lockfile_path.is_file():
+        raise RuntimeError(f"Required lockfile missing at {lockfile_path}.")
+    lockfile_sha256 = _sha256_file(lockfile_path)
+
+    return _RepoSnapshot(
+        head=head,
+        clean=len(dirty_entries) == 0,
+        dirty_entries=dirty_entries,
+        lockfile_sha256=lockfile_sha256,
+    )
 
 
-def _validate_prerequisites(serena_root: pathlib.Path, server_repo: pathlib.Path) -> pathlib.Path:
+def _resolve_npm_executable() -> str:
+    candidates = ("npm.cmd", "npm") if os.name == "nt" else ("npm",)
+    for candidate in candidates:
+        resolved = shutil.which(candidate)
+        if resolved is not None:
+            return resolved
+    raise RuntimeError(f"Required npm executable ({', '.join(candidates)}) not found on PATH.")
+
+
+def _validate_prerequisites(serena_root: pathlib.Path, server_repo: pathlib.Path) -> tuple[str, str, str]:
     if not serena_root.is_dir():
         raise RuntimeError(f"Serena repository root does not exist: {serena_root}")
     if not server_repo.is_dir():
@@ -56,76 +118,102 @@ def _validate_prerequisites(serena_root: pathlib.Path, server_repo: pathlib.Path
     node_path = shutil.which("node")
     if node_path is None:
         raise RuntimeError("Node.js ('node') is required on PATH for the paired MATLAB contract gate.")
+    node_ver_proc = subprocess.run([node_path, "--version"], capture_output=True, text=True, check=False)
+    if node_ver_proc.returncode != 0:
+        raise RuntimeError(f"Failed to query Node.js version: {node_ver_proc.stderr.strip()}")
+    node_version = node_ver_proc.stdout.strip()
 
-    bundle_path = (server_repo / "out" / "index.js").resolve()
-    if not bundle_path.is_file():
-        raise RuntimeError(
-            f"Built MATLAB-language-server bundle not found at {bundle_path}. Run 'npm run package' in the selected server checkout first."
-        )
+    npm_path = _resolve_npm_executable()
 
-    harness_path = server_repo / "tests" / "helpers" / "querySymbolsHarness.ts"
-    if not harness_path.is_file():
-        raise RuntimeError(f"Required TypeScript producer harness missing at {harness_path}.")
+    required_server_files = (
+        ("TypeScript producer harness", server_repo / "tests" / "helpers" / "querySymbolsHarness.ts"),
+        ("TypeScript symbol-query stdio harness", server_repo / "tests" / "helpers" / "querySymbolsStdioHarness.ts"),
+        ("TypeScript field-analysis stdio harness", server_repo / "tests" / "helpers" / "fieldAnalysisStdioHarness.ts"),
+        ("shared v5 fixture file", server_repo / "tests" / "fixtures" / "matlab-source-revision-v5.json"),
+        ("tsx CLI", server_repo / "node_modules" / "tsx" / "dist" / "cli.mjs"),
+    )
+    for label, path in required_server_files:
+        if not path.is_file():
+            raise RuntimeError(f"Required {label} missing at {path}.")
 
-    stdio_harness_path = server_repo / "tests" / "helpers" / "querySymbolsStdioHarness.ts"
-    if not stdio_harness_path.is_file():
-        raise RuntimeError(f"Required TypeScript stdio harness missing at {stdio_harness_path}.")
+    # Resolve each required test module path directly from its node ID.
+    seen_test_files: set[pathlib.Path] = set()
+    for node_id in REQUIRED_TESTS:
+        rel_test_file = node_id.split("::", 1)[0]
+        test_file = serena_root / rel_test_file
+        if test_file not in seen_test_files:
+            seen_test_files.add(test_file)
+            if not test_file.is_file():
+                raise RuntimeError(f"Required Serena test module missing at {test_file} (for {node_id}).")
 
-    fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v4.json"
-    if not fixture_path.is_file():
-        raise RuntimeError(f"Required shared v4 fixture file missing at {fixture_path}.")
-
-    tsx_cli = server_repo / "node_modules" / "tsx" / "dist" / "cli.mjs"
-    if not tsx_cli.is_file():
-        raise RuntimeError(f"Required tsx CLI missing at {tsx_cli}. Run 'npm install' in {server_repo}.")
-
-    adapter_test_file = serena_root / "test" / "solidlsp" / "matlab" / "test_matlab_adapter.py"
-    if not adapter_test_file.is_file():
-        raise RuntimeError(f"Required Serena adapter test file missing at {adapter_test_file}.")
-    adapter_source = adapter_test_file.read_text(encoding="utf-8")
-    for test_name in sorted(REQUIRED_TEST_NAMES):
-        if f"def {test_name}(" not in adapter_source:
-            raise RuntimeError(f"Required integration test {test_name!r} not found in {adapter_test_file}.")
-
-    return bundle_path
+    return node_path, node_version, npm_path
 
 
-def _verify_junit_report(junit_path: pathlib.Path) -> None:
+def _parse_junit_report(junit_path: pathlib.Path) -> _JUnitSummary:
     if not junit_path.is_file():
         raise RuntimeError(f"Pytest did not produce JUnit XML report at {junit_path}.")
     tree = ET.parse(junit_path)
     root = tree.getroot()
     testcases = list(root.iter("testcase"))
-    executed_names: set[str] = set()
-    skipped: list[str] = []
-    failed: list[str] = []
+
+    executed_names: list[str] = []
+    skipped_names: list[str] = []
+    failed_names: list[str] = []
+    error_names: list[str] = []
+    passed_count = 0
 
     for tc in testcases:
         name = tc.attrib.get("name", "")
-        executed_names.add(name)
-        if tc.find("skipped") is not None:
-            skipped.append(name)
-        if tc.find("failure") is not None or tc.find("error") is not None:
-            failed.append(name)
+        executed_names.append(name)
+        is_skipped = tc.find("skipped") is not None
+        is_failure = tc.find("failure") is not None
+        is_error = tc.find("error") is not None
+        if is_skipped:
+            skipped_names.append(name)
+        if is_failure:
+            failed_names.append(name)
+        if is_error:
+            error_names.append(name)
+        if not is_skipped and not is_failure and not is_error:
+            passed_count += 1
 
-    missing = sorted(REQUIRED_TEST_NAMES - executed_names)
-    if missing:
-        raise RuntimeError(f"Required paired contract tests did not execute: {missing}")
-    if skipped:
-        raise RuntimeError(f"Required paired contract tests were skipped (forbidden by release gate): {skipped}")
-    if failed:
-        raise RuntimeError(f"Required paired contract tests failed: {failed}")
+    missing_required = tuple(sorted(REQUIRED_TEST_NAMES - set(executed_names)))
+    return _JUnitSummary(
+        executed_names=tuple(sorted(set(executed_names))),
+        passed_count=passed_count,
+        failed_count=len(failed_names),
+        error_count=len(error_names),
+        skipped_count=len(skipped_names),
+        total_count=len(testcases),
+        missing_required=missing_required,
+        skipped_names=tuple(skipped_names),
+        failed_names=tuple(failed_names),
+        error_names=tuple(error_names),
+    )
+
+
+def _write_receipt(receipt_path: pathlib.Path | None, record: dict[str, Any]) -> None:
+    if receipt_path is None:
+        return
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    receipt_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify paired Serena and MATLAB-language-server protocol v4 contract without skips.",
+        description="Verify paired Serena and MATLAB-language-server protocol v5 contract without skips.",
     )
     parser.add_argument(
         "--server-repo",
         type=pathlib.Path,
         default=None,
         help="Path to the selected MATLAB-language-server checkout (or set SERENA_MATLAB_SERVER_REPO).",
+    )
+    parser.add_argument(
+        "--receipt",
+        type=pathlib.Path,
+        default=None,
+        help="Optional output path for the JSON verification receipt.",
     )
     args = parser.parse_args(argv)
 
@@ -136,40 +224,188 @@ def main(argv: list[str] | None = None) -> int:
     if raw_server_repo is None:
         raw_server_repo = serena_root.parent / "MATLAB-language-server"
     server_repo = raw_server_repo.resolve()
+    receipt_path = args.receipt.resolve() if args.receipt is not None else None
+    bundle_path = (server_repo / "out" / "index.js").resolve()
 
-    bundle_path = _validate_prerequisites(serena_root, server_repo)
-    serena_sha = _git_checkout_summary(serena_root)
-    server_sha = _git_checkout_summary(server_repo)
+    serena_record: dict[str, Any] = {
+        "path": str(serena_root),
+        "head_before": None,
+        "head_after": None,
+        "clean_before": None,
+        "clean_after": None,
+        "uv_lock_sha256_before": None,
+        "uv_lock_sha256_after": None,
+    }
+    server_record: dict[str, Any] = {
+        "path": str(server_repo),
+        "head_before": None,
+        "head_after": None,
+        "clean_before": None,
+        "clean_after": None,
+        "package_lock_sha256_before": None,
+        "package_lock_sha256_after": None,
+    }
+    bundle_record: dict[str, Any] = {
+        "path": str(bundle_path),
+        "sha256_before": None,
+        "sha256_after": None,
+        "unchanged": False,
+    }
+    tests_record: dict[str, Any] = {
+        "required_node_ids": list(REQUIRED_TESTS),
+        "required_names": sorted(REQUIRED_TEST_NAMES),
+        "executed_names": [],
+        "passed_count": 0,
+        "failed_count": 0,
+        "error_count": 0,
+        "skipped_count": 0,
+        "total_count": 0,
+    }
+    record: dict[str, Any] = {
+        "protocol_version": PROTOCOL_VERSION,
+        "status": "failed",
+        "failure_reason": None,
+        "timestamp_utc": datetime.datetime.now(datetime.UTC).isoformat(),
+        "node_version": None,
+        "serena": serena_record,
+        "server": server_record,
+        "bundle": bundle_record,
+        "tests": tests_record,
+    }
 
-    print(f"Serena checkout:                {serena_root} @ {serena_sha}")
-    print(f"MATLAB-language-server checkout: {server_repo} @ {server_sha}")
-    print(f"Built bundle:                   {bundle_path}")
+    def fail(reason: str, exit_code: int = 1) -> int:
+        record["status"] = "failed"
+        record["failure_reason"] = reason
+        record["timestamp_utc"] = datetime.datetime.now(datetime.UTC).isoformat()
+        _write_receipt(receipt_path, record)
+        print(f"Paired MATLAB analysis protocol v{PROTOCOL_VERSION} release gate FAILED: {reason}", file=sys.stderr)
+        return exit_code
 
-    env = os.environ.copy()
-    env["SERENA_TEST_MATLAB_SERVER_SCRIPT"] = str(bundle_path)
+    try:
+        # 1. Validate tools, files, and initial clean committed state.
+        _node_path, node_version, npm_path = _validate_prerequisites(serena_root, server_repo)
+        record["node_version"] = node_version
 
-    with tempfile.TemporaryDirectory(prefix="serena-matlab-v4-gate-") as tmp_dir:
-        junit_path = pathlib.Path(tmp_dir) / "junit.xml"
-        cmd = [
-            sys.executable,
-            "-B",
-            "-m",
-            "pytest",
-            "-p",
-            "no:cacheprovider",
-            "-o",
-            "addopts=",
-            "-v",
-            f"--junitxml={junit_path}",
-            *REQUIRED_TESTS,
-        ]
-        proc = subprocess.run(cmd, cwd=str(serena_root), env=env, check=False)
-        if proc.returncode != 0:
-            print(f"Paired contract gate FAILED (pytest exit code {proc.returncode}).", file=sys.stderr)
-            return proc.returncode
-        _verify_junit_report(junit_path)
+        serena_before = _capture_repo_snapshot(serena_root, "uv.lock")
+        server_before = _capture_repo_snapshot(server_repo, "package-lock.json")
+        record["serena"]["head_before"] = serena_before.head
+        record["serena"]["clean_before"] = serena_before.clean
+        record["serena"]["uv_lock_sha256_before"] = serena_before.lockfile_sha256
+        record["server"]["head_before"] = server_before.head
+        record["server"]["clean_before"] = server_before.clean
+        record["server"]["package_lock_sha256_before"] = server_before.lockfile_sha256
 
-    print("Paired MATLAB analysis protocol v4 release gate PASSED (all required tests executed with 0 skips).")
+        if not serena_before.clean:
+            return fail(f"Serena checkout is not clean before gate execution: {list(serena_before.dirty_entries)}")
+        if not server_before.clean:
+            return fail(f"MATLAB-language-server checkout is not clean before gate execution: {list(server_before.dirty_entries)}")
+
+        print(f"Serena checkout:                 {serena_root} @ {serena_before.head} (clean)")
+        print(f"MATLAB-language-server checkout: {server_repo} @ {server_before.head} (clean)")
+        print(f"Node.js version:                 {node_version}")
+
+        # 2. Build the selected server bundle fresh from committed source.
+        build_proc = subprocess.run([npm_path, "run", "package"], cwd=str(server_repo), check=False)
+        if build_proc.returncode != 0:
+            return fail(f"Server bundle build ('npm run package') failed with exit code {build_proc.returncode}.", build_proc.returncode)
+
+        if not bundle_path.is_file():
+            return fail(f"Server bundle build succeeded but expected artifact is missing at {bundle_path}.")
+
+        # 3. Hash the built bundle before test execution.
+        bundle_sha_before = _sha256_file(bundle_path)
+        record["bundle"]["sha256_before"] = bundle_sha_before
+        print(f"Built bundle:                    {bundle_path} (sha256={bundle_sha_before})")
+
+        # 4. Execute all five required paired tests against the built bundle.
+        env = os.environ.copy()
+        env["SERENA_TEST_MATLAB_SERVER_SCRIPT"] = str(bundle_path)
+
+        with tempfile.TemporaryDirectory(prefix="serena-matlab-v5-gate-") as tmp_dir:
+            junit_path = pathlib.Path(tmp_dir) / "junit.xml"
+            cmd = [
+                sys.executable,
+                "-B",
+                "-m",
+                "pytest",
+                "-p",
+                "no:cacheprovider",
+                "-o",
+                "addopts=",
+                "-v",
+                f"--junitxml={junit_path}",
+                *REQUIRED_TESTS,
+            ]
+            test_proc = subprocess.run(cmd, cwd=str(serena_root), env=env, check=False)
+
+            junit_summary: _JUnitSummary | None = None
+            if junit_path.is_file():
+                junit_summary = _parse_junit_report(junit_path)
+                record["tests"]["executed_names"] = list(junit_summary.executed_names)
+                record["tests"]["passed_count"] = junit_summary.passed_count
+                record["tests"]["failed_count"] = junit_summary.failed_count
+                record["tests"]["error_count"] = junit_summary.error_count
+                record["tests"]["skipped_count"] = junit_summary.skipped_count
+                record["tests"]["total_count"] = junit_summary.total_count
+
+            if test_proc.returncode != 0:
+                return fail(f"Pytest exited with code {test_proc.returncode}.", test_proc.returncode)
+
+            if junit_summary is None:
+                return fail(f"Pytest did not produce JUnit XML report at {junit_path}.")
+            if junit_summary.missing_required:
+                return fail(f"Required paired contract tests did not execute: {list(junit_summary.missing_required)}")
+            if junit_summary.skipped_names:
+                return fail(f"Required paired contract tests were skipped (forbidden): {list(junit_summary.skipped_names)}")
+            if junit_summary.failed_names:
+                return fail(f"Required paired contract tests failed: {list(junit_summary.failed_names)}")
+            if junit_summary.error_names:
+                return fail(f"Required paired contract tests errored: {list(junit_summary.error_names)}")
+
+        # 5. Re-verify source trees, lockfiles, and built bundle remained unchanged throughout test execution.
+        serena_after = _capture_repo_snapshot(serena_root, "uv.lock")
+        server_after = _capture_repo_snapshot(server_repo, "package-lock.json")
+        record["serena"]["head_after"] = serena_after.head
+        record["serena"]["clean_after"] = serena_after.clean
+        record["serena"]["uv_lock_sha256_after"] = serena_after.lockfile_sha256
+        record["server"]["head_after"] = server_after.head
+        record["server"]["clean_after"] = server_after.clean
+        record["server"]["package_lock_sha256_after"] = server_after.lockfile_sha256
+
+        if not bundle_path.is_file():
+            return fail(f"Built bundle disappeared during test execution: {bundle_path}")
+        bundle_sha_after = _sha256_file(bundle_path)
+        record["bundle"]["sha256_after"] = bundle_sha_after
+        record["bundle"]["unchanged"] = bundle_sha_after == bundle_sha_before
+
+        if serena_after.head != serena_before.head or not serena_after.clean:
+            return fail(
+                f"Serena repository changed during gate execution "
+                f"(head {serena_before.head} -> {serena_after.head}, clean={serena_after.clean})."
+            )
+        if serena_after.lockfile_sha256 != serena_before.lockfile_sha256:
+            return fail("Serena uv.lock hash changed during gate execution.")
+        if server_after.head != server_before.head or not server_after.clean:
+            return fail(
+                f"MATLAB-language-server repository changed during gate execution "
+                f"(head {server_before.head} -> {server_after.head}, clean={server_after.clean})."
+            )
+        if server_after.lockfile_sha256 != server_before.lockfile_sha256:
+            return fail("MATLAB-language-server package-lock.json hash changed during gate execution.")
+        if bundle_sha_after != bundle_sha_before:
+            return fail(f"Built bundle digest changed during test execution ({bundle_sha_before} -> {bundle_sha_after}).")
+
+    except Exception as exc:
+        return fail(str(exc))
+
+    record["status"] = "passed"
+    record["failure_reason"] = None
+    record["timestamp_utc"] = datetime.datetime.now(datetime.UTC).isoformat()
+    _write_receipt(receipt_path, record)
+    print(
+        f"Paired MATLAB analysis protocol v{PROTOCOL_VERSION} release gate PASSED "
+        f"(all {len(REQUIRED_TESTS)} required tests executed with 0 skips)."
+    )
     return 0
 
 

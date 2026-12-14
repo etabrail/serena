@@ -980,7 +980,7 @@ Supported settings:
 
 #### MATLAB
 
-Serena requires a built maintained MATLAB Language Server implementing `experimental.matlabAnalysisProtocol` v4. Serena does not discover installed VS Code extensions or download stock VSIX packages, and `serena project download-ls-dependencies matlab` only validates configuration and prerequisites.
+Serena requires a built maintained MATLAB Language Server implementing `experimental.matlabAnalysisProtocol` v5. Serena does not discover installed VS Code extensions or download stock VSIX packages, and `serena project download-ls-dependencies matlab` only validates configuration and prerequisites.
 
 Supported settings (note: use `server_script`, not `ls_path`):
 

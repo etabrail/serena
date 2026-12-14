@@ -4,7 +4,7 @@ MATLAB language server integration using the maintained MATLAB Language Server f
 Architecture:
     This module launches a Node.js-based MATLAB Language Server configured via
     ``ls_specific_settings.matlab.server_script`` and validates exact agreement on
-    ``experimental.matlabAnalysisProtocol`` v4 during LSP initialization. The server
+    ``experimental.matlabAnalysisProtocol`` v5 during LSP initialization. The server
     spawns a local MATLAB session to perform semantic analysis, diagnostics, and
     cross-file refactoring.
 
@@ -111,7 +111,7 @@ MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
 class MatlabLanguageServer(SolidLanguageServer):
     """
     MATLAB-specific instantiation of :class:`SolidLanguageServer` targeting the maintained
-    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v4).
+    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v5).
 
     Requirements:
         - MATLAB R2021b or later installed on the system
@@ -132,7 +132,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Validated maintained MATLAB analysis protocol session."""
 
         PROTOCOL_KEY: ClassVar[str] = "matlabAnalysisProtocol"
-        PROTOCOL_VERSION: ClassVar[int] = 4
+        PROTOCOL_VERSION: ClassVar[int] = 5
 
         version: int
         index_workspace: bool
@@ -173,7 +173,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not valid_sync:
                 raise SolidLSPException(f"MATLAB language server does not advertise valid Full or Incremental textDocumentSync: {sync!r}.")
 
-            # validate exact experimental.matlabAnalysisProtocol v4 agreement
+            # validate exact experimental.matlabAnalysisProtocol v5 agreement
             raw_experimental = capabilities.get("experimental")
             if not isinstance(raw_experimental, dict) or cls.PROTOCOL_KEY not in raw_experimental:
                 raise SolidLSPException(
@@ -474,8 +474,6 @@ class MatlabLanguageServer(SolidLanguageServer):
                             "matlab/definitionWithStatus",
                             "matlab/referencesWithStatus",
                             "matlab/implementationsWithStatus",
-                            "matlab/fieldPathUsagesWithStatus",
-                            "matlab/structShapeWithStatus",
                             "matlab/outgoingCallsWithStatus",
                             "matlab/renameWithStatus",
                             "matlab/safeDelete",
@@ -1672,7 +1670,14 @@ class MatlabLanguageServer(SolidLanguageServer):
             )
 
         request = self._MatlabFieldPathUsagesRequest(self, relative_file_path, line, column)
-        request.execute()
+        try:
+            request.execute()
+        except SolidLSPException as exc:
+            if isinstance(exc.cause, LSPError) and exc.cause.code == LSPErrorCodes.ContentModified:
+                return FieldPathUsagesResult.partial_empty(
+                    "matlab/fieldPathUsagesWithStatus could not complete because workspace state changed during analysis (ContentModified)."
+                )
+            raise
         dropped = list(request.dropped_locations)
         if request.query_dropped:
             return FieldPathUsagesResult.unsupported(
@@ -2298,7 +2303,15 @@ class MatlabLanguageServer(SolidLanguageServer):
             )
 
         request = self._MatlabStructShapeRequest(self, relative_file_path, line, column, max_depth=max_depth)
-        request.execute()
+        try:
+            request.execute()
+        except SolidLSPException as exc:
+            if isinstance(exc.cause, LSPError) and exc.cause.code == LSPErrorCodes.ContentModified:
+                return StructShapeResult.partial_empty(
+                    "matlab/structShapeWithStatus could not complete because workspace state changed during analysis (ContentModified).",
+                    max_depth=max_depth,
+                )
+            raise
         dropped = list(request.dropped_locations)
         if request.query_dropped:
             return StructShapeResult.unsupported(
@@ -3118,7 +3131,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                 if actual_keys != self._OPEN_SOURCE_RECORD_KEYS:
                     raise SolidLSPException(
                         f"Invalid matlab/querySymbols response: sources[{idx}] open record keys "
-                        f"{sorted(actual_keys)} do not match exact v4 contract {sorted(self._OPEN_SOURCE_RECORD_KEYS)}."
+                        f"{sorted(actual_keys)} do not match exact v5 contract {sorted(self._OPEN_SOURCE_RECORD_KEYS)}."
                     )
                 open_version = self._parse_lsp_int32(src_dict["openVersion"], f"sources[{idx}].openVersion")
                 text_sha = src_dict["textUtf8Sha256"]
@@ -3131,7 +3144,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                 if actual_keys != self._CLOSED_SOURCE_RECORD_KEYS:
                     raise SolidLSPException(
                         f"Invalid matlab/querySymbols response: sources[{idx}] closed record keys "
-                        f"{sorted(actual_keys)} do not match exact v4 contract {sorted(self._CLOSED_SOURCE_RECORD_KEYS)}."
+                        f"{sorted(actual_keys)} do not match exact v5 contract {sorted(self._CLOSED_SOURCE_RECORD_KEYS)}."
                     )
                 raw_sha = src_dict["rawByteSha256"]
                 if not isinstance(raw_sha, str) or not self._SHA256_HEX_RE.fullmatch(raw_sha):
@@ -4308,7 +4321,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             self.server_ready.clear()
 
     def _start_server(self) -> None:
-        """Start the MATLAB Language Server, validate protocol v4, and wait for readiness."""
+        """Start the MATLAB Language Server, validate protocol v5, and wait for readiness."""
         self._protocol_session = None
         index_workspace = self._parse_index_workspace_setting(getattr(self, "_custom_settings", None))
 

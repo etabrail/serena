@@ -32,7 +32,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 4}},
+        "experimental": {"matlabAnalysisProtocol": {"version": 5}},
     }
     caps.update(overrides)
     return caps
@@ -335,7 +335,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 4}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 5}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -343,8 +343,6 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
                 "matlab/definitionWithStatus",
                 "matlab/referencesWithStatus",
                 "matlab/implementationsWithStatus",
-                "matlab/fieldPathUsagesWithStatus",
-                "matlab/structShapeWithStatus",
                 "matlab/outgoingCallsWithStatus",
                 "matlab/renameWithStatus",
                 "matlab/safeDelete",
@@ -409,7 +407,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v4_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_v5_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -468,30 +466,34 @@ def test_matlab_protocol_handshake_accepts_v4_and_serves_workspace_configuration
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 1}})},
-            "expected exact version 4",
+            "expected exact version 5",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 2}})},
-            "expected exact version 4",
+            "expected exact version 5",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 3}})},
-            "expected exact version 4",
+            "expected exact version 5",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 5}})},
-            "expected exact version 4",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 4}})},
+            "expected exact version 5",
+        ),
+        (
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 6}})},
+            "expected exact version 5",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": True}})},
-            "expected exact version 4",
+            "expected exact version 5",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "4"}})},
-            "expected exact version 4",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "5"}})},
+            "expected exact version 5",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 4, "extra": True}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 5, "extra": True}})},
             "malformed",
         ),
         (
@@ -3549,8 +3551,8 @@ def test_symbol_query_rejects_incomplete_source_revision(
         ls.request_symbol_query(query)
 
 
-def test_symbol_query_enforces_exact_v4_source_shapes_and_version_bounds(tmp_path: pathlib.Path) -> None:
-    """Verify public request_symbol_query accepts exact v4 open/closed shapes and int32 boundaries,
+def test_symbol_query_enforces_exact_source_shapes_and_version_bounds(tmp_path: pathlib.Path) -> None:
+    """Verify public request_symbol_query accepts exact open/closed shapes and int32 boundaries,
     while rejecting obsolete open rawByteSha256, mixed variants, extra keys, and invalid versions.
     """
     from unittest.mock import MagicMock
@@ -3655,12 +3657,12 @@ def test_symbol_query_enforces_exact_v4_source_shapes_and_version_bounds(tmp_pat
             ls.request_symbol_query(query), f"Expected rejection for {case_name}"
 
 
-def test_outgoing_calls_and_struct_shape_content_modified_retry(
+def test_outgoing_calls_content_modified_retry(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify both matlab/outgoingCallsWithStatus and matlab/structShapeWithStatus retry
-    ContentModified (-32801) via SolidLanguageServer's retryOnContentModified plumbing and succeed on retry.
+    """Verify matlab/outgoingCallsWithStatus retries ContentModified (-32801) via
+    SolidLanguageServer's retryOnContentModified plumbing and succeeds on retry.
     """
     from contextlib import nullcontext
 
@@ -3721,32 +3723,8 @@ def test_outgoing_calls_and_struct_shape_content_modified_retry(
             "unresolvedCalls": [],
         }
     )
-    shape_ok = Request.Result(
-        payload={
-            "status": "complete",
-            "workspaceScope": "closed_world_indexed_workspace",
-            "query": {
-                "uri": src_file.as_uri(),
-                "range": r_sel,
-                "rootVariable": "cfg",
-                "prefixPath": [],
-                "canonicalPrefix": "",
-                "enclosingScope": "demo",
-                "origins": ["demo:cfg"],
-            },
-            "producedStatus": "complete",
-            "consumedStatus": "complete",
-            "maxDepth": 4,
-            "truncatedByDepth": False,
-            "fieldCount": 0,
-            "fields": {},
-            "unresolvedCandidates": [],
-            "failedFiles": [],
-            "skippedFiles": [],
-        }
-    )
 
-    scripted = _ScriptedMatlabLsp([cm_err, outgoing_ok, cm_err, shape_ok])
+    scripted = _ScriptedMatlabLsp([cm_err, outgoing_ok])
 
     ls = object.__new__(MatlabLanguageServer)
     ls.repository_root_path = str(repo_root)
@@ -3769,15 +3747,6 @@ def test_outgoing_calls_and_struct_shape_content_modified_retry(
     out_res = ls.request_outgoing_calls_with_status("demo.m", 0, 9)
     assert out_res.status == "complete"
     assert scripted.sent_methods == ["matlab/outgoingCallsWithStatus", "matlab/outgoingCallsWithStatus"]
-
-    shape_res = ls.request_struct_shape_with_status("demo.m", 0, 9, max_depth=4)
-    assert shape_res.status == "complete"
-    assert scripted.sent_methods == [
-        "matlab/outgoingCallsWithStatus",
-        "matlab/outgoingCallsWithStatus",
-        "matlab/structShapeWithStatus",
-        "matlab/structShapeWithStatus",
-    ]
 
 
 def test_struct_shape_index_workspace_max_depth_and_started_guards(tmp_path: pathlib.Path) -> None:
@@ -4370,6 +4339,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
 ) -> None:
     """Drive the actual built MATLAB language server bundle over stdio without booting MATLAB."""
     from solidlsp.ls_process import StdioLanguageServer
+    from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
     from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 
     script_env = os.environ.get("SERENA_TEST_MATLAB_SERVER_SCRIPT")
@@ -4388,7 +4358,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
 
     def spawn_bundle() -> StdioLanguageServer:
         srv = StdioLanguageServer(
-            ProcessLaunchInfo(cmd=[node_path, script_env, "--stdio"], cwd=str(repo_root)),
+            ProcessLaunchInfo(cmd=[node_path, script_env, "--stdio", "--matlabConnectionTiming", "never"], cwd=str(repo_root)),
             LanguageServerId.MATLAB,
             lambda _line: logging.INFO,
             request_timeout=15.0,
@@ -4404,7 +4374,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
     }
 
-    # 1. Maintained client sending Serena's real capabilities negotiates protocol v4 and can query matlab/querySymbols
+    # 1. Maintained client sending Serena's real capabilities negotiates protocol v5 and can query matlab/querySymbols
     serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
     srv_ok = spawn_bundle()
     try:
@@ -4415,8 +4385,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 4
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 4}}
+        assert session.version == 5
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 5}}
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
@@ -4433,11 +4403,29 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         assert query_res["view"] == "logical"
         assert query_res["symbols"] == []
         assert query_res["sources"] == []
+
+        # Under accepted v5 with --matlabConnectionTiming never, both field-analysis methods
+        # route cleanly to FieldPathProvider and return RequestFailed when MATLAB is unavailable.
+        with pytest.raises(SolidLSPException) as fp_exc:
+            srv_ok.send_request(
+                "matlab/fieldPathUsagesWithStatus",
+                {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}},
+            )
+        assert isinstance(fp_exc.value.cause, LSPError)
+        assert fp_exc.value.cause.code == LSPErrorCodes.RequestFailed
+
+        with pytest.raises(SolidLSPException) as shape_exc:
+            srv_ok.send_request(
+                "matlab/structShapeWithStatus",
+                {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}, "maxDepth": 4},
+            )
+        assert isinstance(shape_exc.value.cause, LSPError)
+        assert shape_exc.value.cause.code == LSPErrorCodes.RequestFailed
     finally:
         srv_ok.stop()
 
-    # 2. Wrong protocol versions (v1, v2, and v3) are rejected with InvalidParams
-    for rejected_version in (1, 2, 3):
+    # 2. Wrong protocol versions (v1, v2, v3, v4, and v6) are rejected with InvalidParams
+    for rejected_version in (1, 2, 3, 4, 6):
         srv_bad = spawn_bundle()
         try:
             with pytest.raises(SolidLSPException) as exc_info:
@@ -4481,10 +4469,26 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             )
         assert isinstance(del_exc.value.cause, LSPError)
         assert del_exc.value.cause.code == ErrorCodes.InvalidRequest
+
+        with pytest.raises(SolidLSPException) as fp_editor_exc:
+            srv_editor.send_request(
+                "matlab/fieldPathUsagesWithStatus",
+                {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}},
+            )
+        assert isinstance(fp_editor_exc.value.cause, LSPError)
+        assert fp_editor_exc.value.cause.code == ErrorCodes.InvalidRequest
+
+        with pytest.raises(SolidLSPException) as shape_editor_exc:
+            srv_editor.send_request(
+                "matlab/structShapeWithStatus",
+                {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}, "maxDepth": 4},
+            )
+        assert isinstance(shape_editor_exc.value.cause, LSPError)
+        assert shape_editor_exc.value.cause.code == ErrorCodes.InvalidRequest
     finally:
         srv_editor.stop()
 
-    # 4. Real MatlabLanguageServer.start() failing protocol handshake (v3 mismatch) tears down the spawned Node.js process
+    # 4. Real MatlabLanguageServer.start() failing protocol handshake (v4 mismatch) tears down the spawned Node.js process
     fake_matlab_dir = tmp_path / "fake_matlab"
     fake_matlab_dir.mkdir()
     ls = MatlabLanguageServer(
@@ -4502,7 +4506,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     monkeypatch.setattr(
         MatlabLanguageServer._MatlabAnalysisProtocolSession,
         "client_experimental_capabilities",
-        classmethod(lambda cls: {cls.PROTOCOL_KEY: {"version": 3}}),
+        classmethod(lambda cls: {cls.PROTOCOL_KEY: {"version": 4}}),
     )
     with pytest.raises(SolidLSPException):
         ls.start()
@@ -4516,7 +4520,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
 def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: pathlib.Path) -> None:
     """Bidirectional cross-repository contract test routing Serena's actual serialized
     ``matlab/querySymbols`` requests into the real TypeScript ``WorkspaceSymbolProvider`` and
-    ``MatlabSymbolCatalog`` via the server-owned harness, consuming real non-empty v4 JSON
+    ``MatlabSymbolCatalog`` via the server-owned harness, consuming real non-empty v5 JSON
     responses through Serena's adapter, materializer, and public code editor.
     """
     import base64
@@ -5077,11 +5081,11 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         assert "out = obj.Prop + 10;" in helper_file.read_text(encoding="utf-8")
         assert widget_file.read_bytes() == widget_bytes
 
-        # 9. Shared v4 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
-        v4_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v4.json"
-        assert v4_fixture_path.is_file(), f"Shared v4 fixture missing at {v4_fixture_path}"
-        v4_fixture = json.loads(v4_fixture_path.read_text(encoding="utf-8"))
-        vectors = v4_fixture["vectors"]
+        # 9. Shared v5 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
+        v5_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v5.json"
+        assert v5_fixture_path.is_file(), f"Shared v5 fixture missing at {v5_fixture_path}"
+        v5_fixture = json.loads(v5_fixture_path.read_text(encoding="utf-8"))
+        vectors = v5_fixture["vectors"]
 
         bom_crlf_vec = vectors["bom_crlf"]
         bom_crlf_file = repo_root / "src" / "bomCrlfVec.m"
