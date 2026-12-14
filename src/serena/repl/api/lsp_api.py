@@ -40,7 +40,7 @@ from serena.tools import (
     SafeDeleteSymbol,
 )
 from serena.util.file_system import is_symlink_or_junction, normalize_platform_path
-from serena.util.text_utils import TextOutputUtils, find_text_coordinates
+from serena.util.text_utils import LineType, MatchedConsecutiveLines, TextLine, TextOutputUtils, find_text_coordinates
 from solidlsp.ls import (
     FieldPathCategoryResult,
     FieldPathOccurrence,
@@ -56,6 +56,8 @@ from solidlsp.ls import (
 )
 from solidlsp.ls_utils import TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
+from solidlsp.navigation import AuthoritativeNavigation, BoundPositionTarget, NavigationPosition
+from solidlsp.symbol_source import StaleSymbolSourceError, SymbolSourceSnapshot, SymbolSourceVerifier
 
 from ..facade import SUCCESS_RESULT, FacadeApi, ReferencedType, facade_method
 from ..representable import Renderer, RepresentableViaRenderer
@@ -1526,6 +1528,28 @@ class LspApi(FacadeApi):
     def _retrieve_content_around_reference(self, reference: ReferenceInLanguageServerSymbol) -> str:
         relative_path = reference.symbol.location.relative_path
         assert relative_path is not None, f"Referencing symbol {reference.symbol.name} has no relative path, this is likely a bug."
+        snapshot = reference.source_snapshot or reference.symbol.source_snapshot
+        if isinstance(snapshot, SymbolSourceSnapshot):
+            lang_server = self._get_project().get_language_server_manager_or_raise().get_language_server(relative_path)
+            open_buf = lang_server.find_open_buffer_for_path(snapshot.absolute_path)
+            verified_view = SymbolSourceVerifier.read_verified_source(snapshot, open_buffer=open_buf)
+            start_lineno, window_lines = verified_view.extract_line_window(
+                reference.line,
+                context_lines_before=1,
+                context_lines_after=1,
+            )
+            text_lines: list[TextLine] = []
+            for offset, line_content in enumerate(window_lines):
+                lineno = start_lineno + offset
+                if lineno < reference.line:
+                    match_type = LineType.BEFORE_MATCH
+                elif lineno == reference.line:
+                    match_type = LineType.MATCH
+                else:
+                    match_type = LineType.AFTER_MATCH
+                text_lines.append(TextLine(line_number=lineno, line_content=line_content, match_type=match_type))
+            return MatchedConsecutiveLines(lines=text_lines, source_file_path=relative_path).to_display_string()
+
         content = self._get_project().retrieve_content_around_line(
             relative_file_path=relative_path, line=reference.line, context_lines_before=1, context_lines_after=1
         )
@@ -1928,6 +1952,57 @@ class LspApi(FacadeApi):
         reason_suffix = f" ({result.reason})" if result.reason else ""
         return f"No symbol declaration found at the location of the regex match. Location: {loc}.{reason_suffix}"
 
+    def _resolve_regex_to_bound_target(
+        self,
+        symbol_retriever: LanguageServerSymbolRetriever,
+        nav: AuthoritativeNavigation,
+        relative_path: str,
+        regex: str,
+        containing_symbol_name_path: str | None = None,
+    ) -> BoundPositionTarget:
+        """
+        Resolves a single-group regex match in ``relative_path`` to a :class:`BoundPositionTarget`
+        carrying the exact source snapshot used to select the position.
+        """
+        if not containing_symbol_name_path:
+            snapshot, verified_view = nav.capture_source_view(relative_path)
+            coords = find_text_coordinates(verified_view.analysis_text, regex, require_unique=True)
+            assert coords is not None
+            line_text = verified_view.analysis_lines[coords.line]
+            lsp_col = TextUtils.codepoint_col_to_utf16_col(line_text, coords.col)
+            return BoundPositionTarget(
+                source=snapshot,
+                position=NavigationPosition(line=coords.line, character=lsp_col),
+            )
+
+        # retain and verify the containing symbol's original snapshot before applying its bounds
+        symbol = symbol_retriever.find_unique(name_path_pattern=containing_symbol_name_path, within_relative_path=relative_path)
+        body_line_numbers = symbol.get_body_line_numbers_or_raise()
+        snapshot = symbol.source_snapshot
+        if isinstance(snapshot, SymbolSourceSnapshot):
+            lang_server = symbol_retriever.get_language_server(relative_path)
+            open_buf = lang_server.find_open_buffer_for_path(snapshot.absolute_path)
+            verified_view = SymbolSourceVerifier.read_verified_source(snapshot, open_buf)
+        else:
+            snapshot, verified_view = nav.capture_source_view(relative_path)
+
+        start_line, end_line = body_line_numbers
+        analysis_lines = verified_view.analysis_lines
+        if start_line < 0 or end_line >= len(analysis_lines) or start_line > end_line:
+            raise StaleSymbolSourceError(
+                f"Containing symbol bounds ({start_line}..{end_line}) are out of range for verified source '{relative_path}'."
+            )
+        scoped_text = "\n".join(analysis_lines[start_line : end_line + 1])
+        coords = find_text_coordinates(scoped_text, regex, require_unique=True)
+        assert coords is not None
+        abs_line = start_line + coords.line
+        line_text = analysis_lines[abs_line]
+        lsp_col = TextUtils.codepoint_col_to_utf16_col(line_text, coords.col)
+        return BoundPositionTarget(
+            source=snapshot,
+            position=NavigationPosition(line=abs_line, character=lsp_col),
+        )
+
     def _resolve_regex_to_lsp_position(
         self,
         symbol_retriever: LanguageServerSymbolRetriever,
@@ -2249,18 +2324,36 @@ class LspApi(FacadeApi):
         self._get_project().ls_sync_file_system_changes()
         symbol_retriever = self._create_symbol_retriever()
 
-        # find relevant location for lookup (converting Python code-point col -> LSP UTF-16 col)
-        line, lsp_col = self._resolve_regex_to_lsp_position(
-            symbol_retriever,
-            relative_path,
-            regex,
-            containing_symbol_name_path=containing_symbol_name_path,
-        )
+        # capture exact source evidence when the server provides authoritative navigation
+        lang_server = symbol_retriever.get_language_server(relative_path)
+        nav = lang_server.get_authoritative_navigation() if lang_server is not None else None
+        if isinstance(nav, AuthoritativeNavigation):
+            bound_target = self._resolve_regex_to_bound_target(
+                symbol_retriever,
+                nav,
+                relative_path,
+                regex,
+                containing_symbol_name_path=containing_symbol_name_path,
+            )
+            line = bound_target.position.line
+            lsp_col = bound_target.position.character
+            defining_result = symbol_retriever.find_declaration_for_bound_target(
+                bound_target,
+                include_body=include_body,
+            )
+        else:
+            # find relevant location for lookup (converting Python code-point col -> LSP UTF-16 col)
+            line, lsp_col = self._resolve_regex_to_lsp_position(
+                symbol_retriever,
+                relative_path,
+                regex,
+                containing_symbol_name_path=containing_symbol_name_path,
+            )
 
-        # retrieve declaration
-        defining_result = symbol_retriever.find_declaration_with_status(
-            relative_file_path=relative_path, line=line, column=lsp_col, include_body=include_body
-        )
+            # retrieve declaration
+            defining_result = symbol_retriever.find_declaration_with_status(
+                relative_file_path=relative_path, line=line, column=lsp_col, include_body=include_body
+            )
         defining_symbol = defining_result.symbol
         if defining_symbol is None:
             base_msg = self._format_unresolved_declaration_error(defining_result, relative_path, line, lsp_col)

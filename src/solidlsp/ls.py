@@ -62,6 +62,15 @@ from solidlsp.lsp_protocol_handler.server import (
     ProcessLaunchInfo,
     StringDict,
 )
+from solidlsp.navigation import (
+    AuthoritativeDefinitionResult,
+    AuthoritativeNavigation,
+    AuthoritativeReferencesResult,
+    BoundPositionTarget,
+    ExternalDefinitionCandidate,
+    LocalDefinitionCandidate,
+    NavigationPosition,
+)
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.symbol_source import SymbolSourceSnapshot
 from solidlsp.util.cache import load_cache, save_cache
@@ -95,6 +104,7 @@ class ReferenceInSymbol:
     symbol: ls_types.UnifiedSymbolInformation
     line: int
     character: int
+    source_snapshot: SymbolSourceSnapshot | None = None
 
 
 ReferenceCompletenessStatus = Literal["complete", "partial", "unsupported"]
@@ -4366,6 +4376,68 @@ class SolidLanguageServer(ABC):
             include_file_symbols=include_file_symbols,
         ).references
 
+    def _project_authoritative_references_result(
+        self,
+        auth_result: AuthoritativeReferencesResult,
+        *,
+        include_file_symbols: bool,
+    ) -> ReferencingSymbolsResult:
+        """
+        Projects an :class:`AuthoritativeReferencesResult` into a :class:`ReferencingSymbolsResult`
+        using server-selected physical owners directly without client-side reconstruction.
+        """
+        references: list[ReferenceInSymbol] = []
+        unresolved_candidates: list[UnresolvedReferenceCandidate] = [
+            UnresolvedReferenceCandidate(
+                uri=cand.uri,
+                range=cand.range.to_lsp_range(),
+                expression=cand.expression,
+                reason=cand.reason,
+                relative_path=cand.relative_path,
+            )
+            for cand in auth_result.unresolved_candidates
+        ]
+        for occ in auth_result.occurrences:
+            if occ.owner is None:
+                unresolved_candidates.append(
+                    UnresolvedReferenceCandidate(
+                        uri=occ.uri,
+                        range=occ.range.to_lsp_range(),
+                        expression="",
+                        reason=occ.unresolved_owner_reason or "Physical owner symbol could not be determined.",
+                        relative_path=occ.relative_path,
+                    )
+                )
+                continue
+            if not include_file_symbols and occ.owner.entity_kind == "file":
+                continue
+            references.append(
+                ReferenceInSymbol(
+                    symbol=occ.owner.to_unified_symbol(),
+                    line=occ.range.start.line,
+                    character=occ.range.start.character,
+                    source_snapshot=occ.source_snapshot,
+                )
+            )
+        dropped_locations = [
+            DroppedReferenceLocation(
+                uri=d.uri,
+                reason=cast(DroppedLocationReason, d.reason),
+                path=d.path,
+            )
+            for d in auth_result.dropped_locations
+        ]
+        return ReferencingSymbolsResult(
+            references=references,
+            status=auth_result.status,
+            reason=auth_result.reason,
+            failed_files=list(auth_result.failed_files),
+            skipped_files=list(auth_result.skipped_files),
+            unresolved_candidates=unresolved_candidates,
+            symbol_scope=auth_result.symbol_scope or "workspace",
+            dropped_locations=dropped_locations,
+        )
+
     def request_referencing_symbols_with_status(
         self,
         relative_file_path: str,
@@ -4383,6 +4455,20 @@ class SolidLanguageServer(ABC):
         if not self.server_started:
             log.error("request_referencing_symbols called before Language Server started")
             raise SolidLSPException("Language Server not started")
+
+        nav = self.get_authoritative_navigation()
+        if isinstance(nav, AuthoritativeNavigation):
+            snapshot, _view = nav.capture_source_view(relative_file_path)
+            auth_result = nav.resolve_references(
+                BoundPositionTarget(source=snapshot, position=NavigationPosition(line=line, character=column)),
+                include_declaration=include_self,
+                include_imports=include_imports,
+                include_body=include_body,
+            )
+            return self._project_authoritative_references_result(
+                auth_result,
+                include_file_symbols=include_file_symbols,
+            )
 
         # First, get all references and completeness metadata for the symbol
         ref_result = self._normalize_reference_locations_result_metadata(
@@ -4923,6 +5009,48 @@ class SolidLanguageServer(ABC):
             dropped_locations=list(def_result.dropped_locations),
         )
 
+    def get_authoritative_navigation(self) -> AuthoritativeNavigation | None:
+        """
+        Returns the server's optional typed authoritative navigation provider, or ``None`` if this
+        language server uses standard LSP location-based navigation.
+        """
+        return None
+
+    @staticmethod
+    def _defining_symbol_result_from_authoritative(
+        auth_result: AuthoritativeDefinitionResult,
+    ) -> DefiningSymbolResult:
+        primary = auth_result.primary_declaration
+        ext = (
+            ExternalDefinitionTarget(
+                qualified_name=auth_result.external_target.qualified_name,
+                uri=auth_result.external_target.uri,
+                fs_path=auth_result.external_target.fs_path,
+                kind=auth_result.external_target.kind,
+            )
+            if auth_result.external_target is not None
+            else None
+        )
+        candidates: list[DefinitionCandidate] = []
+        for cand in auth_result.candidates:
+            if isinstance(cand, LocalDefinitionCandidate):
+                candidates.append(
+                    DefinitionCandidate(
+                        label=cand.label,
+                        uri=cand.entity.uri,
+                        range=cand.entity.selection_range.to_lsp_range(),
+                    )
+                )
+            elif isinstance(cand, ExternalDefinitionCandidate):
+                candidates.append(DefinitionCandidate(label=cand.label, uri=cand.uri))
+        return DefiningSymbolResult(
+            symbol=primary.to_unified_symbol() if primary is not None else None,
+            status=auth_result.status,
+            reason=auth_result.reason,
+            external_target=ext,
+            candidates=candidates,
+        )
+
     def request_defining_symbol_with_status(
         self,
         relative_file_path: str,
@@ -4937,6 +5065,16 @@ class SolidLanguageServer(ABC):
         if not self.server_started:
             log.error("request_defining_symbol_with_status called before language server started")
             raise SolidLSPException("Language Server not started")
+
+        nav = self.get_authoritative_navigation()
+        if isinstance(nav, AuthoritativeNavigation):
+            snapshot, _view = nav.capture_source_view(relative_file_path)
+            bound_target = BoundPositionTarget(
+                source=snapshot,
+                position=NavigationPosition(line=line, character=column),
+            )
+            auth_result = nav.resolve_definition(bound_target, include_body=include_body)
+            return self._defining_symbol_result_from_authoritative(auth_result)
 
         # Respect subclasses (e.g., PyreflyServer) that override request_defining_symbol directly
         if "request_defining_symbol" in self.__dict__ or (

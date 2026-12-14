@@ -11,7 +11,6 @@ import pytest
 
 from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 from solidlsp.ls import (
-    DroppedReferenceLocation,
     HierarchyCycleInfo,
     ImplementationLocationsResult,
     MutationPlanToken,
@@ -32,7 +31,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 5}},
+        "experimental": {"matlabAnalysisProtocol": {"version": 6}},
     }
     caps.update(overrides)
     return caps
@@ -335,13 +334,11 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 5}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 6}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
             "retryOnContentModified": [
-                "matlab/definitionWithStatus",
-                "matlab/referencesWithStatus",
                 "matlab/implementationsWithStatus",
                 "matlab/outgoingCallsWithStatus",
                 "matlab/renameWithStatus",
@@ -382,6 +379,8 @@ def _start_mock_matlab_server(
     language_server.server_started = True
     language_server.server_ready = threading.Event()
     language_server.server_ready.set()
+    language_server.open_file_buffers = {}
+    language_server._open_file_buffers_lock = threading.Lock()
     language_server._protocol_session = None
     language_server._has_waited_for_cross_file_references = False
     language_server._create_initialize_params = Mock(return_value={})
@@ -407,7 +406,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v5_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_v6_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -466,34 +465,38 @@ def test_matlab_protocol_handshake_accepts_v5_and_serves_workspace_configuration
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 1}})},
-            "expected exact version 5",
+            "expected exact version 6",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 2}})},
-            "expected exact version 5",
+            "expected exact version 6",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 3}})},
-            "expected exact version 5",
+            "expected exact version 6",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 4}})},
-            "expected exact version 5",
+            "expected exact version 6",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 6}})},
-            "expected exact version 5",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 5}})},
+            "expected exact version 6",
+        ),
+        (
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 7}})},
+            "expected exact version 6",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": True}})},
-            "expected exact version 5",
+            "expected exact version 6",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "5"}})},
-            "expected exact version 5",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "6"}})},
+            "expected exact version 6",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 5, "extra": True}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 6, "extra": True}})},
             "malformed",
         ),
         (
@@ -659,23 +662,72 @@ def _setup_refs_with_status_server(
     return language_server, server, root
 
 
+def _v6_closed_source(file_path: pathlib.Path) -> dict[str, Any]:
+    import hashlib
+
+    raw = file_path.read_bytes() if file_path.exists() else b""
+    return {
+        "uri": file_path.as_uri(),
+        "lifecycleState": "closed",
+        "rawByteSha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+
+def _v6_symbol_entity(
+    eid: str,
+    file_path: pathlib.Path,
+    name: str,
+    *,
+    kind: int = 12,
+    rng: dict[str, Any] | None = None,
+    sel_rng: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    r = rng or {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}
+    sr = sel_rng or r
+    return {
+        "id": eid,
+        "entityKind": "symbol",
+        "uri": file_path.as_uri(),
+        "name": name,
+        "namePath": name,
+        "containerName": "",
+        "symbolKind": kind,
+        "range": r,
+        "selectionRange": sr,
+    }
+
+
 def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path: pathlib.Path) -> None:
     language_server, server, root = _setup_refs_with_status_server(tmp_path)
     target = root / "foo.m"
     caller = root / "caller.m"
-    target.write_text("function foo()\nend\n", encoding="utf-8")
-    caller.write_text("foo();\n", encoding="utf-8")
+    target.write_bytes(b"function foo()\nend\n")
+    caller.write_bytes(b"foo();\n")
+    target_src_rec = _v6_closed_source(target)
+    caller_src_rec = _v6_closed_source(caller)
 
-    # Complete response
+    # Complete response (v6 closed schema)
     server.send_request.return_value = {
-        "locations": [
+        "status": "complete",
+        "targetEntityId": "e0",
+        "symbolScope": "workspace",
+        "entities": [
+            _v6_symbol_entity("e0", target, "foo"),
+            _v6_symbol_entity("e1", caller, "caller"),
+        ],
+        "sources": [target_src_rec, caller_src_rec],
+        "occurrences": [
             {
                 "uri": caller.as_uri(),
                 "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
+                "source": "identifier",
+                "isDeclaration": False,
+                "owner": {"kind": "entity", "entityId": "e1"},
             }
         ],
-        "status": "complete",
-        "symbolScope": "workspace",
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
     }
     res = language_server.request_references_with_status("foo.m", 0, 9)
     assert res.status == "complete"
@@ -687,9 +739,13 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
     server.send_request.assert_called_once_with(
         "matlab/referencesWithStatus",
         {
-            "textDocument": {"uri": target.as_uri()},
-            "position": {"line": 0, "character": 9},
-            "context": {"includeDeclaration": False},
+            "target": {
+                "kind": "position",
+                "source": target_src_rec,
+                "position": {"line": 0, "character": 9},
+            },
+            "includeDeclaration": False,
+            "includeImports": True,
         },
     )
 
@@ -697,9 +753,13 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
     broken = root / "broken.m"
     huge = root / "huge.m"
     server.send_request.return_value = {
-        "locations": [],
         "status": "partial",
+        "targetEntityId": "e0",
+        "symbolScope": "workspace",
         "reason": "1 workspace file failed to parse",
+        "entities": [_v6_symbol_entity("e0", target, "foo")],
+        "sources": [target_src_rec],
+        "occurrences": [],
         "failedFiles": [broken.as_uri()],
         "skippedFiles": [huge.as_uri()],
         "unresolvedCandidates": [
@@ -710,7 +770,6 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
                 "reason": "unresolved",
             }
         ],
-        "symbolScope": "workspace",
     }
     partial_res = language_server.request_references_with_status("foo.m", 0, 9)
     assert partial_res.status == "partial"
@@ -727,12 +786,18 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
         )
     ]
 
-    # Unsupported response
+    # Unsupported response (target-verified)
     server.send_request.return_value = {
-        "locations": [],
         "status": "unsupported",
-        "reason": "Untyped instance member reference resolution is unsupported.",
+        "targetEntityId": "e0",
         "symbolScope": "class",
+        "reason": "Untyped instance member reference resolution is unsupported.",
+        "entities": [_v6_symbol_entity("e0", target, "foo")],
+        "sources": [target_src_rec],
+        "occurrences": [],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
     }
     unsupported_res = language_server.request_references_with_status("foo.m", 0, 9)
     assert unsupported_res.status == "unsupported"
@@ -742,28 +807,70 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
 
 def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_partial(tmp_path: pathlib.Path) -> None:
     language_server, server, root = _setup_refs_with_status_server(tmp_path)
-    (root / "foo.m").write_text("function foo()\nend\n", encoding="utf-8")
+    target = root / "foo.m"
+    target.write_bytes(b"function foo()\nend\n")
     valid = root / "valid.m"
-    valid.write_text("foo();\n", encoding="utf-8")
+    valid.write_bytes(b"foo();\n")
     ignored = root / "ignored" / "skip.m"
     ignored.parent.mkdir(parents=True)
-    ignored.write_text("foo();\n", encoding="utf-8")
+    ignored.write_bytes(b"foo();\n")
     outside = tmp_path / "external" / "outside.m"
     outside.parent.mkdir(parents=True)
-    outside.write_text("foo();\n", encoding="utf-8")
+    outside.write_bytes(b"foo();\n")
     missing = root / "missing.m"
 
     zero_range = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}
     server.send_request.return_value = {
-        "locations": [
-            {"uri": valid.as_uri(), "range": zero_range},
-            {"uri": ignored.as_uri(), "range": zero_range},
-            {"uri": outside.as_uri(), "range": zero_range},
-            {"uri": missing.as_uri(), "range": zero_range},
-            {"uri": "untitled:Untitled-1.m", "range": zero_range},
-        ],
         "status": "complete",
+        "targetEntityId": "e0",
         "symbolScope": "workspace",
+        "entities": [
+            _v6_symbol_entity("e0", target, "foo"),
+            _v6_symbol_entity("e1", valid, "valid"),
+            _v6_symbol_entity("e2", ignored, "skip"),
+            _v6_symbol_entity("e3", outside, "outside"),
+            _v6_symbol_entity("e4", missing, "missing"),
+        ],
+        "sources": [
+            _v6_closed_source(target),
+            _v6_closed_source(valid),
+            _v6_closed_source(ignored),
+            _v6_closed_source(outside),
+            _v6_closed_source(missing),
+        ],
+        "occurrences": [
+            {
+                "uri": valid.as_uri(),
+                "range": zero_range,
+                "source": "identifier",
+                "isDeclaration": False,
+                "owner": {"kind": "entity", "entityId": "e1"},
+            },
+            {
+                "uri": ignored.as_uri(),
+                "range": zero_range,
+                "source": "identifier",
+                "isDeclaration": False,
+                "owner": {"kind": "entity", "entityId": "e2"},
+            },
+            {
+                "uri": outside.as_uri(),
+                "range": zero_range,
+                "source": "identifier",
+                "isDeclaration": False,
+                "owner": {"kind": "entity", "entityId": "e3"},
+            },
+            {
+                "uri": missing.as_uri(),
+                "range": zero_range,
+                "source": "identifier",
+                "isDeclaration": False,
+                "owner": {"kind": "entity", "entityId": "e4"},
+            },
+        ],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
     }
 
     res = language_server.request_references_with_status("foo.m", 0, 9)
@@ -775,10 +882,8 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
         "ignored_path",
         "outside_repository",
         "nonexistent_path",
-        "invalid_item",
     }
-    assert DroppedReferenceLocation(uri="untitled:Untitled-1.m", reason="invalid_item") in res.dropped_locations
-    assert "Dropped 4 reference location(s)" in (res.reason or "")
+    assert "Dropped 3 reference location(s)" in (res.reason or "")
 
 
 @pytest.mark.parametrize(
@@ -787,15 +892,63 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
         None,
         [],
         {"status": "complete"},
+        # Former v5 location-only response shape MUST be strictly rejected under exact v6
+        {"locations": [], "status": "complete", "symbolScope": "workspace"},
         {"locations": "not-a-list", "status": "complete"},
-        {"locations": [], "status": "unknown"},
-        {"locations": [], "status": "complete", "symbolScope": "invalid"},
-        {"locations": [], "status": "complete", "reason": 123},
-        {"locations": [], "status": "partial", "failedFiles": [123]},
-        {"locations": [], "status": "partial", "unresolvedCandidates": [{"uri": "file:///a.m"}]},
         {
-            "locations": [],
+            "status": "unknown",
+            "entities": [],
+            "sources": [],
+            "occurrences": [],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedCandidates": [],
+        },
+        {
+            "status": "complete",
+            "targetEntityId": "e0",
+            "symbolScope": "invalid",
+            "entities": [],
+            "sources": [],
+            "occurrences": [],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedCandidates": [],
+        },
+        {
             "status": "partial",
+            "targetEntityId": "e0",
+            "symbolScope": "workspace",
+            "reason": "x",
+            "entities": [],
+            "sources": [],
+            "occurrences": [],
+            "failedFiles": [123],
+            "skippedFiles": [],
+            "unresolvedCandidates": [],
+        },
+        {
+            "status": "partial",
+            "targetEntityId": "e0",
+            "symbolScope": "workspace",
+            "reason": "x",
+            "entities": [],
+            "sources": [],
+            "occurrences": [],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedCandidates": [{"uri": "file:///a.m"}],
+        },
+        {
+            "status": "partial",
+            "targetEntityId": "e0",
+            "symbolScope": "workspace",
+            "reason": "x",
+            "entities": [],
+            "sources": [],
+            "occurrences": [],
+            "failedFiles": [],
+            "skippedFiles": [],
             "unresolvedCandidates": [
                 {
                     "uri": "file:///a.m",
@@ -805,32 +958,34 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
                 }
             ],
         },
-        {"locations": [{"uri": "file:///a.m"}], "status": "complete"},
+        # Unreferenced entity / broken closure
         {
-            "locations": [{"uri": 123, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}],
-            "status": "complete",
+            "status": "unsupported",
+            "reason": "x",
+            "entities": [{"id": "e0"}],
+            "sources": [],
+            "occurrences": [],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedCandidates": [],
         },
+        # Non-file URI in sources
         {
-            "locations": [{"uri": "file:///a.m", "range": {"start": "bad", "end": {"line": 0, "character": 1}}}],
             "status": "complete",
-        },
-        {
-            "locations": [{"uri": "file:///a.m", "range": {"start": {"line": True, "character": 0}, "end": {"line": 0, "character": 1}}}],
-            "status": "complete",
-        },
-        {
-            "locations": [{"uri": "file:///a.m", "range": {"start": {"line": 0, "character": -1}, "end": {"line": 0, "character": 1}}}],
-            "status": "complete",
-        },
-        {
-            "locations": [{"uri": "file:///a.m", "range": {"start": {"line": 0.5, "character": 0}, "end": {"line": 0, "character": 1}}}],
-            "status": "complete",
+            "targetEntityId": "e0",
+            "symbolScope": "workspace",
+            "entities": [],
+            "sources": [{"uri": "untitled:Untitled-1.m", "lifecycleState": "closed", "rawByteSha256": "0" * 64}],
+            "occurrences": [],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedCandidates": [],
         },
     ],
 )
 def test_matlab_references_with_status_malformed_payload_raises(tmp_path: pathlib.Path, bad_payload: object) -> None:
     language_server, server, root = _setup_refs_with_status_server(tmp_path)
-    (root / "foo.m").write_text("function foo()\nend\n", encoding="utf-8")
+    (root / "foo.m").write_bytes(b"function foo()\nend\n")
     server.send_request.return_value = bad_payload
 
     with pytest.raises(SolidLSPException, match="Invalid matlab/referencesWithStatus response"):
@@ -860,13 +1015,21 @@ def test_matlab_references_with_status_rejects_complete_with_incomplete_metadata
     incomplete_field: dict[str, object],
 ) -> None:
     language_server, server, root = _setup_refs_with_status_server(tmp_path)
-    (root / "foo.m").write_text("function foo()\nend\n", encoding="utf-8")
-    server.send_request.return_value = {
-        "locations": [],
+    target = root / "foo.m"
+    target.write_bytes(b"function foo()\nend\n")
+    base: dict[str, Any] = {
         "status": "complete",
+        "targetEntityId": "e0",
         "symbolScope": "workspace",
-        **incomplete_field,
+        "entities": [_v6_symbol_entity("e0", target, "foo")],
+        "sources": [_v6_closed_source(target)],
+        "occurrences": [],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
     }
+    base.update(incomplete_field)
+    server.send_request.return_value = base
 
     with pytest.raises(SolidLSPException, match="complete"):
         language_server.request_references_with_status("foo.m", 0, 9)
@@ -911,20 +1074,20 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
     cast(Any, language_server).open_file = open_file
 
     target = root / "foo.m"
-    target.write_text("function foo()\nend\n", encoding="utf-8")
+    target.write_bytes(b"function foo()\nend\n")
     caller = root / "condCaller.m"
-    caller.write_text("sharedFn();\n", encoding="utf-8")
+    caller.write_bytes(b"sharedFn();\n")
     helper = root / "helper.m"
-    helper.write_text("x = 1;\n", encoding="utf-8")
+    helper.write_bytes(b"x = 1;\n")
     linked = root / "linked_caller.m"
-    linked.write_text("sharedFn();\n", encoding="utf-8")
+    linked.write_bytes(b"sharedFn();\n")
     ignored_existing = root / "ignored" / "hidden.m"
     ignored_existing.parent.mkdir(parents=True)
-    ignored_existing.write_text("sharedFn();\n", encoding="utf-8")
+    ignored_existing.write_bytes(b"sharedFn();\n")
     ignored_missing = root / "ignored" / "missing.m"
     outside = tmp_path / "outside" / "secret.m"
     outside.parent.mkdir(parents=True)
-    outside.write_text("sharedFn();\n", encoding="utf-8")
+    outside.write_bytes(b"sharedFn();\n")
     broken_in_repo = root / "broken.m"
 
     monkeypatch.setattr(mls_mod, "is_symlink_or_junction", lambda p: str(p).endswith("linked_caller.m"))
@@ -933,9 +1096,13 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
 
     # 1. Mixed allowed + disallowed candidates, failed/skipped files, UNC/opaque/untitled URIs, and embedded reason paths
     server.send_request.return_value = {
-        "locations": [],
         "status": "partial",
+        "targetEntityId": "e0",
+        "symbolScope": "workspace",
         "reason": f"Reference search is partial: secret in {outside.as_uri()}",
+        "entities": [_v6_symbol_entity("e0", target, "foo")],
+        "sources": [_v6_closed_source(target)],
+        "occurrences": [],
         "failedFiles": [
             broken_in_repo.as_uri(),
             ignored_missing.as_uri(),  # non-existent file inside ignored dir must still be ignored
@@ -984,7 +1151,6 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
                 "reason": "unc candidate",
             },
         ],
-        "symbolScope": "workspace",
     }
 
     res = language_server.request_references_with_status("foo.m", 0, 9)
@@ -1023,9 +1189,13 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
 
     # 3. All candidates and failed files dropped -> empty retained lists, partial status, clean reconstructed reason
     server.send_request.return_value = {
-        "locations": [],
         "status": "partial",
+        "targetEntityId": "e0",
+        "symbolScope": "workspace",
         "reason": "Reference search is partial: 1 file(s) failed to index; 1 candidate reference(s) unresolved or ambiguous.",
+        "entities": [_v6_symbol_entity("e0", target, "foo")],
+        "sources": [_v6_closed_source(target)],
+        "occurrences": [],
         "failedFiles": [outside.as_uri()],
         "skippedFiles": [],
         "unresolvedCandidates": [
@@ -1036,7 +1206,6 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
                 "reason": "hidden reason",
             }
         ],
-        "symbolScope": "workspace",
     }
     res_all_dropped = language_server.request_references_with_status("foo.m", 0, 9)
     assert res_all_dropped.status == "partial"
@@ -1054,12 +1223,29 @@ def test_matlab_request_references_delegates_to_references_with_status(tmp_path:
     language_server, server, root = _setup_refs_with_status_server(tmp_path)
     target = root / "foo.m"
     caller = root / "caller.m"
-    target.write_text("function foo()\nend\n", encoding="utf-8")
-    caller.write_text("foo();\n", encoding="utf-8")
+    target.write_bytes(b"function foo()\nend\n")
+    caller.write_bytes(b"foo();\n")
     server.send_request.return_value = {
-        "locations": [{"uri": caller.as_uri(), "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}}],
         "status": "complete",
+        "targetEntityId": "e0",
         "symbolScope": "workspace",
+        "entities": [
+            _v6_symbol_entity("e0", target, "foo"),
+            _v6_symbol_entity("e1", caller, "caller"),
+        ],
+        "sources": [_v6_closed_source(target), _v6_closed_source(caller)],
+        "occurrences": [
+            {
+                "uri": caller.as_uri(),
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
+                "source": "identifier",
+                "isDeclaration": False,
+                "owner": {"kind": "entity", "entityId": "e1"},
+            }
+        ],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
     }
 
     locations = language_server.request_references("foo.m", 0, 9)
@@ -1669,19 +1855,25 @@ def _setup_definition_with_status_server(
 def test_matlab_definition_with_status_parses_all_statuses_and_validates_invariants(tmp_path: pathlib.Path) -> None:
     ls, server, root = _setup_definition_with_status_server(tmp_path, index_workspace=False)
     target_file = root / "validate.m"
-    target_file.write_text("classdef validate\nend\n", encoding="utf-8")
+    target_file.write_bytes(b"classdef validate\n    methods (Static)\n        function finiteRealScalar(x)\n        end\n    end\nend\n")
     caller_file = root / "caller.m"
-    caller_file.write_text("validate.finiteRealScalar(1);\n", encoding="utf-8")
+    caller_file.write_bytes(b"validate.finiteRealScalar(1);\n")
 
     # 1. Resolved in-repo location (works even when index_workspace=False!)
     server.send_request.return_value = {
         "status": "resolved",
-        "locations": [
-            {
-                "uri": target_file.as_uri(),
-                "range": {"start": {"line": 2, "character": 17}, "end": {"line": 2, "character": 33}},
-            }
+        "declarationIds": ["e0"],
+        "entities": [
+            _v6_symbol_entity(
+                "e0",
+                target_file,
+                "finiteRealScalar",
+                kind=6,
+                rng={"start": {"line": 2, "character": 8}, "end": {"line": 3, "character": 11}},
+                sel_rng={"start": {"line": 2, "character": 17}, "end": {"line": 2, "character": 33}},
+            )
         ],
+        "sources": [_v6_closed_source(target_file)],
     }
     res = ls.request_definition_with_status("caller.m", 0, 12)
     assert res.status == "resolved"
@@ -1692,18 +1884,14 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
     # 2. External MATLAB/toolbox target
     server.send_request.return_value = {
         "status": "external",
-        "locations": [
-            {
-                "uri": (tmp_path / "toolbox" / "TestCase.m").as_uri(),
-                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
-            }
-        ],
         "externalTarget": {
             "qualifiedName": "matlab.unittest.TestCase",
             "fsPath": str(tmp_path / "toolbox" / "TestCase.m"),
             "kind": "class",
         },
         "reason": "Superclass matlab.unittest.TestCase is declared outside the workspace.",
+        "entities": [],
+        "sources": [],
     }
     ext_res = ls.request_definition_with_status("caller.m", 0, 12)
     assert ext_res.status == "external"
@@ -1715,152 +1903,73 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
     # 3. Unsupported dynamic receiver
     server.send_request.return_value = {
         "status": "unsupported",
-        "locations": [],
         "reason": "Receiver 'u' has no statically known class type.",
+        "entities": [],
+        "sources": [],
     }
     unsup_res = ls.request_definition_with_status("caller.m", 0, 12)
     assert unsup_res.status == "unsupported"
     assert unsup_res.locations == []
     assert "statically known" in (unsup_res.reason or "")
 
-    # 4. Ambiguous wildcard/superclass resolution
+    # 4. Ambiguous wildcard/superclass resolution (local + external candidates)
     server.send_request.return_value = {
         "status": "ambiguous",
-        "locations": [],
         "reason": "Multiple wildcard imports match 'compute'.",
         "candidates": [
-            {"label": "pkgA.compute", "uri": target_file.as_uri()},
-            {"label": "pkgB.compute", "uri": caller_file.as_uri()},
+            {"kind": "local", "label": "pkgA.compute", "entityId": "e0"},
+            {"kind": "external", "label": "pkgB.compute", "externalTarget": {"qualifiedName": "pkgB.compute"}},
         ],
+        "entities": [_v6_symbol_entity("e0", target_file, "compute")],
+        "sources": [_v6_closed_source(target_file)],
     }
     amb_res = ls.request_definition_with_status("caller.m", 0, 12)
     assert amb_res.status == "ambiguous"
     assert [c.label for c in amb_res.candidates] == ["pkgA.compute", "pkgB.compute"]
 
-    # 5. Resolved payload whose location is outside repository auto-downgrades to external
+    # 5. Resolved payload whose entity URI is outside repository is refused by project admission (ValueError, never not_found)
     outside_file = tmp_path / "outside_toolbox.m"
-    outside_file.write_text("function outside_toolbox()\nend\n", encoding="utf-8")
+    outside_file.write_bytes(b"function outside_toolbox()\nend\n")
     server.send_request.return_value = {
         "status": "resolved",
-        "locations": [
-            {
-                "uri": outside_file.as_uri(),
-                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
-            }
-        ],
+        "declarationIds": ["e0"],
+        "entities": [_v6_symbol_entity("e0", outside_file, "outside_toolbox")],
+        "sources": [_v6_closed_source(outside_file)],
     }
-    drop_ext = ls.request_definition_with_status("caller.m", 0, 12)
-    assert drop_ext.status == "external"
-    assert drop_ext.external_target is not None
-    assert drop_ext.external_target.fs_path == str(outside_file)
+    with pytest.raises(ValueError, match="outside_repository"):
+        ls.request_definition_with_status("caller.m", 0, 12)
 
-    # 6. Malformed payloads MUST raise SolidLSPException
+    # 6. Malformed payloads (including former v5 locations-only shape) MUST raise SolidLSPException
     bad_payloads: list[Any] = [
         None,
         [],
-        {"status": "bogus", "locations": []},
-        {"status": "resolved", "locations": []},
+        # Former v5 location-only response shape MUST be rejected under exact v6
         {
             "status": "resolved",
             "locations": [
                 {"uri": target_file.as_uri(), "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}
             ],
-            "externalTarget": {"qualifiedName": "foo"},
         },
-        {"status": "external", "locations": [], "reason": "missing externalTarget"},
-        {"status": "external", "locations": [], "externalTarget": {"qualifiedName": "foo"}},
-        {"status": "unsupported", "locations": []},
-        {
-            "status": "unsupported",
-            "locations": [
-                {"uri": target_file.as_uri(), "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}
-            ],
-            "reason": "cannot carry locations",
-        },
-        {"status": "ambiguous", "locations": []},
-        {
-            "status": "not_found",
-            "locations": [
-                {"uri": target_file.as_uri(), "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}
-            ],
-        },
-        # Finding #17: malformed location items on `external` MUST be rejected before returning []
-        {
-            "status": "external",
-            "locations": [None],
-            "externalTarget": {"qualifiedName": "plot"},
-            "reason": "External function",
-        },
-        {
-            "status": "external",
-            "locations": [
-                {"uri": target_file.as_uri(), "range": {"start": {"line": 2, "character": 0}, "end": {"line": 1, "character": 0}}}
-            ],
-            "externalTarget": {"qualifiedName": "plot"},
-            "reason": "Reversed range on external location",
-        },
-        # Finding #17: externalTarget exclusive to `external`, candidates exclusive to `ambiguous`
-        {
-            "status": "not_found",
-            "locations": [],
-            "externalTarget": {"qualifiedName": "plot"},
-        },
-        {
-            "status": "unsupported",
-            "locations": [],
-            "reason": "Dynamic receiver",
-            "externalTarget": {"qualifiedName": "plot"},
-        },
-        {
-            "status": "external",
-            "locations": [],
-            "externalTarget": {"qualifiedName": "plot"},
-            "reason": "External function",
-            "candidates": [{"label": "pkgA.plot"}],
-        },
-        {
-            "status": "unsupported",
-            "locations": [],
-            "reason": "Dynamic receiver",
-            "candidates": [],
-        },
+        {"status": "bogus", "entities": [], "sources": []},
+        {"status": "resolved", "declarationIds": [], "entities": [], "sources": []},
+        {"status": "external", "reason": "missing externalTarget", "entities": [], "sources": []},
+        {"status": "external", "externalTarget": {"qualifiedName": "foo"}, "entities": [], "sources": []},
+        {"status": "unsupported", "entities": [], "sources": []},
+        {"status": "ambiguous", "reason": "empty candidates", "candidates": [], "entities": [], "sources": []},
+        {"status": "not_found", "entities": [_v6_symbol_entity("e0", target_file, "x")], "sources": [_v6_closed_source(target_file)]},
+        {"status": "not_found", "entities": [], "sources": [], "externalTarget": {"qualifiedName": "plot"}},
+        {"status": "unsupported", "reason": "Dynamic receiver", "entities": [], "sources": [], "candidates": []},
     ]
     for bad in bad_payloads:
         server.send_request.return_value = bad
         with pytest.raises(SolidLSPException, match="Invalid matlab/definitionWithStatus response"):
             ls.request_definition_with_status("caller.m", 0, 12)
 
-    # Candidate-free ambiguous remains valid
-    server.send_request.return_value = {"status": "ambiguous", "locations": [], "reason": "Conflicting import"}
-    amb_no_cands = ls.request_definition_with_status("caller.m", 0, 12)
-    assert amb_no_cands.status == "ambiguous"
-    assert amb_no_cands.candidates == []
 
-
-def test_matlab_preferred_definition_prefers_class_folder_method_over_prototype(tmp_path: pathlib.Path) -> None:
-    ls, _server, root = _setup_definition_with_status_server(tmp_path)
-
-    # _get_preferred_definition prefers concrete @Widget/helper.m over @Widget/Widget.m prototype
-    proto_loc: Any = {
-        "uri": (root / "@Widget" / "Widget.m").as_uri(),
-        "relativePath": os.path.join("@Widget", "Widget.m"),
-        "absolutePath": str(root / "@Widget" / "Widget.m"),
-        "range": {"start": {"line": 5, "character": 8}, "end": {"line": 5, "character": 14}},
-    }
-    impl_loc: Any = {
-        "uri": (root / "@Widget" / "helper.m").as_uri(),
-        "relativePath": os.path.join("@Widget", "helper.m"),
-        "absolutePath": str(root / "@Widget" / "helper.m"),
-        "range": {"start": {"line": 0, "character": 13}, "end": {"line": 0, "character": 19}},
-    }
-    assert ls._get_preferred_definition([proto_loc, impl_loc]) == impl_loc
-
-
-def test_matlab_definition_error_formatting_and_script_file_fallback(tmp_path: pathlib.Path) -> None:
+def test_matlab_definition_error_formatting(tmp_path: pathlib.Path) -> None:
     from serena.repl.api.lsp_api import LspApi
     from serena.symbol import DefiningLanguageServerSymbolResult
-    from solidlsp.ls import DefinitionCandidate, ExternalDefinitionTarget, LSPFileBuffer
-    from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
+    from solidlsp.ls import DefinitionCandidate, ExternalDefinitionTarget
 
     ext_msg = LspApi._format_unresolved_declaration_error(
         DefiningLanguageServerSymbolResult(
@@ -1910,12 +2019,12 @@ def test_matlab_definition_error_formatting_and_script_file_fallback(tmp_path: p
     )
     assert "No symbol declaration found at the location of the regex match." in not_found_msg
 
-    # Verify raw-symbol cache version bumped for Wave 7 SymbolKind.Event invalidation (Finding #10)
+    # Verify raw-symbol cache version bumped for Wave 7 SymbolKind.Event invalidation
     from unittest.mock import patch
 
     from solidlsp.ls_config import LanguageServerId
 
-    ls, _server, root = _setup_definition_with_status_server(tmp_path)
+    _ls, _server, root = _setup_definition_with_status_server(tmp_path)
     with (
         patch.object(MatlabLanguageServer.DependencyProvider, "create_launch_command", return_value=["node", "dummy.js"]),
         patch.object(MatlabLanguageServer.DependencyProvider, "create_launch_command_env", return_value={}),
@@ -1929,58 +2038,6 @@ def test_matlab_definition_error_formatting_and_script_file_fallback(tmp_path: p
     assert real_init_ls._ls_specific_raw_document_symbols_cache_version == 3
     assert real_init_ls._raw_document_symbols_cache_version() == (2, 3)
     assert real_init_ls._document_symbols_cache_version() == (6, (2, 3))
-
-    # Verify _fallback_defining_symbol_for_location synthesizes SymbolKind.File ONLY for (0,0)-(0,0)
-    # script targets (including scripts with non-BMP chars or local functions), NEVER for script variables!
-    script_file = root / "startup.m"
-    script_text = "addpath('src'); % 😀\n"
-    script_file.write_text(script_text, encoding="utf-8")
-
-    ls_any = cast(Any, ls)
-
-    @contextmanager
-    def real_open_file(_rel_path: str):
-        yield LSPFileBuffer(
-            abs_path=script_file,
-            uri=script_file.as_uri(),
-            encoding="utf-8",
-            version=1,
-            language_id="matlab",
-            ref_count=1,
-            language_server=ls,
-            open_in_ls=False,
-        )
-
-    ls_any.open_file = real_open_file
-    ls_any._open_file_context = lambda rel_path, file_buffer=None, open_in_ls=True: real_open_file(rel_path)
-
-    # Non-zero-width range (e.g. script variable assignment `xInit = 42`) MUST NOT become a File symbol!
-    var_sym = ls._fallback_defining_symbol_for_location(
-        {
-            "uri": script_file.as_uri(),
-            "relativePath": "startup.m",
-            "absolutePath": str(script_file),
-            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}},
-        },
-        include_body=True,
-    )
-    assert var_sym is None
-
-    # Canonical file-level `(0,0)-(0,0)` target synthesizes File with UTF-16 end_char (emoji = 2 UTF-16 units)
-    sym = ls._fallback_defining_symbol_for_location(
-        {
-            "uri": script_file.as_uri(),
-            "relativePath": "startup.m",
-            "absolutePath": str(script_file),
-            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
-        },
-        include_body=True,
-    )
-    assert sym is not None
-    assert sym["name"] == "startup"
-    assert sym["kind"] == SymbolKind.File
-    assert sym["range"]["end"]["character"] == len("addpath('src'); % ") + 2
-    assert sym["body"].get_text() == "addpath('src'); % 😀"
 
 
 def test_pyrefly_request_defining_symbol_no_recursion_and_normalizes_init() -> None:
@@ -2040,15 +2097,16 @@ def test_pyrefly_request_defining_symbol_no_recursion_and_normalizes_init() -> N
     assert status_res.symbol is not None and status_res.symbol["name"] == "User"
 
 
-def test_matlab_definition_symlink_or_junction_escape_rejected_as_external(tmp_path: pathlib.Path) -> None:
-    """Regression test for Finding #7: in-repo symlink/junction escaping workspace root is classified external."""
+def test_matlab_definition_symlink_or_junction_escape_rejected(tmp_path: pathlib.Path) -> None:
+    """In-repo symlink/junction escaping workspace root is refused by project admission."""
     import subprocess
 
     ls, server, root = _setup_definition_with_status_server(tmp_path)
+    (root / "caller.m").write_bytes(b"secret();\n")
     ext_dir = tmp_path / "outside_toolbox"
     ext_dir.mkdir()
     ext_file = ext_dir / "secret.m"
-    ext_file.write_text("function secret()\nend\n", encoding="utf-8")
+    ext_file.write_bytes(b"function secret()\nend\n")
 
     link_dir = root / "linked_ext"
     created = False
@@ -2065,18 +2123,13 @@ def test_matlab_definition_symlink_or_junction_escape_rejected_as_external(tmp_p
     escaped_path = link_dir / "secret.m"
     server.send_request.return_value = {
         "status": "resolved",
-        "locations": [
-            {
-                "uri": escaped_path.as_uri(),
-                "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}},
-            }
-        ],
+        "declarationIds": ["e0"],
+        "entities": [_v6_symbol_entity("e0", escaped_path, "secret")],
+        "sources": [_v6_closed_source(escaped_path)],
     }
 
-    res = ls.request_definition_with_status("caller.m", 0, 4)
-    assert res.status == "external"
-    assert res.locations == []
-    assert any(d.reason == "outside_repository" for d in res.dropped_locations)
+    with pytest.raises(ValueError, match="outside_repository"):
+        ls.request_definition_with_status("caller.m", 0, 4)
 
 
 def test_lsp_api_find_declaration_converts_non_bmp_column_to_utf16() -> None:
@@ -2111,87 +2164,6 @@ def test_lsp_api_find_declaration_converts_non_bmp_column_to_utf16() -> None:
 
     # Python code-point index of `foo` is 9 (`x = "😀"; ` = 9 code points), UTF-16 offset is 10!
     assert captured == {"line": 0, "column": 10}
-
-
-def test_matlab_script_fallback_supersedes_leading_section_and_handles_unicode_line_separators(tmp_path: pathlib.Path) -> None:
-    r"""Regression tests for Round 2 Findings #5 and #6:
-    - Canonical (0,0)-(0,0) script target supersedes a leading `%%` section (`SymbolKind.Module`).
-    - Script fallback uses LSP/SymbolBody line semantics for U+2028, form-feed (\f), and CR-only files.
-    """
-    from solidlsp.ls import DefinitionLocationsResult, LSPFileBuffer
-    from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
-
-    ls, _server, root = _setup_definition_with_status_server(tmp_path)
-    ls_any = cast(Any, ls)
-
-    # 1. Leading `%%` section script: `_request_symbol_at_location` returns SymbolKind.Module,
-    #    but `request_defining_symbol_with_status` MUST return synthesized SymbolKind.File!
-    sec_script = root / "sectionScript.m"
-    sec_text = "%% Leading Section\nx = 1;\n"
-    sec_script.write_text(sec_text, encoding="utf-8")
-
-    sec_loc: Any = {
-        "uri": sec_script.as_uri(),
-        "relativePath": "sectionScript.m",
-        "absolutePath": str(sec_script),
-        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
-    }
-    section_module_sym: Any = {
-        "name": "Leading Section",
-        "kind": SymbolKind.Module,
-        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 6}},
-        "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 18}},
-        "location": sec_loc,
-        "children": [],
-        "parent": None,
-    }
-
-    @contextmanager
-    def open_real_file(rel_path: str):
-        p = root / rel_path
-        yield LSPFileBuffer(
-            abs_path=p,
-            uri=p.as_uri(),
-            encoding="utf-8",
-            version=1,
-            language_id="matlab",
-            ref_count=1,
-            language_server=ls,
-            open_in_ls=False,
-        )
-
-    ls_any.open_file = open_real_file
-    ls_any._open_file_context = lambda rel_path, file_buffer=None, open_in_ls=True: open_real_file(rel_path)
-    ls_any.request_definition_with_status = Mock(return_value=DefinitionLocationsResult(locations=[sec_loc], status="resolved"))
-    ls_any._request_symbol_at_location = Mock(return_value=section_module_sym)
-
-    res = ls.request_defining_symbol_with_status("caller.m", 1, 4, include_body=True)
-    assert res.status == "resolved"
-    assert res.symbol is not None
-    assert res.symbol["name"] == "sectionScript"
-    assert res.symbol["kind"] == SymbolKind.File
-    assert res.symbol["body"].get_text() == "%% Leading Section\nx = 1;"
-
-    # 2. U+2028 line separator, form-feed (\f), and CR-only (\r) scripts MUST NOT raise InvalidTextLocationError!
-    for fname, raw_bytes, expected_text in [
-        ("u2028Script.m", "x = 1; % A\u2028B".encode(), "x = 1; % A\u2028B"),
-        ("ffScript.m", b"x = 1;\fnext = 2;", "x = 1;\fnext = 2;"),
-        ("crScript.m", b"a = 1;\rb = 2;", "a = 1;\nb = 2;"),
-    ]:
-        f = root / fname
-        f.write_bytes(raw_bytes)
-        sym = ls._fallback_defining_symbol_for_location(
-            {
-                "uri": f.as_uri(),
-                "relativePath": fname,
-                "absolutePath": str(f),
-                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
-            },
-            include_body=True,
-        )
-        assert sym is not None
-        assert sym["kind"] == SymbolKind.File
-        assert sym["body"].get_text() == expected_text
 
 
 def test_field_path_index_workspace_and_started_guards(tmp_path: pathlib.Path) -> None:
@@ -4374,7 +4346,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
     }
 
-    # 1. Maintained client sending Serena's real capabilities negotiates protocol v5 and can query matlab/querySymbols
+    # 1. Maintained client sending Serena's real capabilities negotiates protocol v6 and can query matlab/querySymbols
     serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
     srv_ok = spawn_bundle()
     try:
@@ -4385,8 +4357,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 5
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 5}}
+        assert session.version == 6
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 6}}
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
@@ -4404,7 +4376,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         assert query_res["symbols"] == []
         assert query_res["sources"] == []
 
-        # Under accepted v5 with --matlabConnectionTiming never, both field-analysis methods
+        # Under accepted v6 with --matlabConnectionTiming never, both field-analysis methods
         # route cleanly to FieldPathProvider and return RequestFailed when MATLAB is unavailable.
         with pytest.raises(SolidLSPException) as fp_exc:
             srv_ok.send_request(
@@ -4424,8 +4396,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     finally:
         srv_ok.stop()
 
-    # 2. Wrong protocol versions (v1, v2, v3, v4, and v6) are rejected with InvalidParams
-    for rejected_version in (1, 2, 3, 4, 6):
+    # 2. Wrong protocol versions (v1, v2, v3, v4, v5, and v7) are rejected with InvalidParams
+    for rejected_version in (1, 2, 3, 4, 5, 7):
         srv_bad = spawn_bundle()
         try:
             with pytest.raises(SolidLSPException) as exc_info:
@@ -4488,7 +4460,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     finally:
         srv_editor.stop()
 
-    # 4. Real MatlabLanguageServer.start() failing protocol handshake (v4 mismatch) tears down the spawned Node.js process
+    # 4. Real MatlabLanguageServer.start() failing protocol handshake (v5 mismatch) tears down the spawned Node.js process
     fake_matlab_dir = tmp_path / "fake_matlab"
     fake_matlab_dir.mkdir()
     ls = MatlabLanguageServer(
@@ -4506,7 +4478,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     monkeypatch.setattr(
         MatlabLanguageServer._MatlabAnalysisProtocolSession,
         "client_experimental_capabilities",
-        classmethod(lambda cls: {cls.PROTOCOL_KEY: {"version": 4}}),
+        classmethod(lambda cls: {cls.PROTOCOL_KEY: {"version": 5}}),
     )
     with pytest.raises(SolidLSPException):
         ls.start()
@@ -4520,7 +4492,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
 def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: pathlib.Path) -> None:
     """Bidirectional cross-repository contract test routing Serena's actual serialized
     ``matlab/querySymbols`` requests into the real TypeScript ``WorkspaceSymbolProvider`` and
-    ``MatlabSymbolCatalog`` via the server-owned harness, consuming real non-empty v5 JSON
+    ``MatlabSymbolCatalog`` via the server-owned harness, consuming real non-empty v6 JSON
     responses through Serena's adapter, materializer, and public code editor.
     """
     import base64
@@ -5081,11 +5053,11 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         assert "out = obj.Prop + 10;" in helper_file.read_text(encoding="utf-8")
         assert widget_file.read_bytes() == widget_bytes
 
-        # 9. Shared v5 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
-        v5_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v5.json"
-        assert v5_fixture_path.is_file(), f"Shared v5 fixture missing at {v5_fixture_path}"
-        v5_fixture = json.loads(v5_fixture_path.read_text(encoding="utf-8"))
-        vectors = v5_fixture["vectors"]
+        # 9. Shared v6 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
+        v6_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v6.json"
+        assert v6_fixture_path.is_file(), f"Shared v6 fixture missing at {v6_fixture_path}"
+        v6_fixture = json.loads(v6_fixture_path.read_text(encoding="utf-8"))
+        vectors = v6_fixture["vectors"]
 
         bom_crlf_vec = vectors["bom_crlf"]
         bom_crlf_file = repo_root / "src" / "bomCrlfVec.m"

@@ -32,11 +32,12 @@ from typing import Any, ClassVar, cast
 
 from serena.util.file_system import is_symlink_or_junction
 from solidlsp import ls_types
+from solidlsp.language_servers.matlab_navigation import MatlabAuthoritativeNavigation
 from solidlsp.ls import (
     CatalogSymbolRecord,
     DefinitionCandidate,
     DefinitionLocationsResult,
-    DefinitionResolutionStatus,
+    DroppedLocationReason,
     DroppedReferenceLocation,
     ExternalDefinitionTarget,
     FieldPathCategoryResult,
@@ -61,7 +62,6 @@ from solidlsp.ls import (
     OutgoingWorkspaceCallee,
     ReferenceCompletenessStatus,
     ReferenceLocationsResult,
-    ReferenceSymbolScope,
     SafeDeletePlanResult,
     SolidLanguageServer,
     StructFieldConsumption,
@@ -86,10 +86,17 @@ from solidlsp.ls import (
 )
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
-from solidlsp.ls_utils import PathUtils, TextUtils
+from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_constants import LSPConstants
 from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, LSPErrorCodes, SymbolInformation
 from solidlsp.lsp_protocol_handler.server import LSPError
+from solidlsp.navigation import (
+    AuthoritativeNavigation,
+    BoundPositionTarget,
+    ExternalDefinitionCandidate,
+    LocalDefinitionCandidate,
+    NavigationPosition,
+)
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.symbol_source import (
     LSP_INT32_MAX,
@@ -132,7 +139,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Validated maintained MATLAB analysis protocol session."""
 
         PROTOCOL_KEY: ClassVar[str] = "matlabAnalysisProtocol"
-        PROTOCOL_VERSION: ClassVar[int] = 5
+        PROTOCOL_VERSION: ClassVar[int] = 6
 
         version: int
         index_workspace: bool
@@ -173,7 +180,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not valid_sync:
                 raise SolidLSPException(f"MATLAB language server does not advertise valid Full or Incremental textDocumentSync: {sync!r}.")
 
-            # validate exact experimental.matlabAnalysisProtocol v5 agreement
+            # validate exact experimental.matlabAnalysisProtocol v6 agreement
             raw_experimental = capabilities.get("experimental")
             if not isinstance(raw_experimental, dict) or cls.PROTOCOL_KEY not in raw_experimental:
                 raise SolidLSPException(
@@ -471,8 +478,6 @@ class MatlabLanguageServer(SolidLanguageServer):
                     "staleRequestSupport": {
                         "cancel": False,
                         "retryOnContentModified": [
-                            "matlab/definitionWithStatus",
-                            "matlab/referencesWithStatus",
                             "matlab/implementationsWithStatus",
                             "matlab/outgoingCallsWithStatus",
                             "matlab/renameWithStatus",
@@ -555,323 +560,8 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Maintained MATLAB protocol provides explicit indexing barriers without startup sleep."""
         return 0.0
 
-    class _MatlabDefinitionWithStatusRequest(SolidLanguageServer.DefinitionLocationRequest):
-        def __init__(self, language_server: "MatlabLanguageServer", relative_file_path: str, line: int, column: int) -> None:
-            super().__init__(language_server, relative_file_path, line, column, request_name="matlab/definitionWithStatus")
-            self.enforce_workspace_containment = True
-            self.status: DefinitionResolutionStatus = "resolved"
-            self.reason: str | None = None
-            self.external_target: ExternalDefinitionTarget | None = None
-            self.candidates: list[DefinitionCandidate] = []
-
-        def send_request(self) -> object | None:
-            return self.language_server.server.send_request(
-                "matlab/definitionWithStatus",
-                {
-                    "textDocument": {"uri": self.language_server._resolve_file_uri(self.relative_file_path)},
-                    "position": {"line": self.line, "character": self.column},
-                },
-            )
-
-        @classmethod
-        def _parse_external_target(cls, value: object) -> ExternalDefinitionTarget:
-            if not isinstance(value, dict):
-                raise SolidLSPException("Invalid matlab/definitionWithStatus response: 'externalTarget' must be an object")
-            item = cast(dict[str, Any], value)
-            qualified_name = item.get("qualifiedName")
-            if not isinstance(qualified_name, str) or not qualified_name:
-                raise SolidLSPException(
-                    f"Invalid matlab/definitionWithStatus response: externalTarget.qualifiedName must be a non-empty string in {item!r}"
-                )
-            uri = item.get("uri")
-            if uri is not None and not isinstance(uri, str):
-                raise SolidLSPException("Invalid matlab/definitionWithStatus response: externalTarget.uri must be a string")
-            fs_path = item.get("fsPath")
-            if fs_path is not None and not isinstance(fs_path, str):
-                raise SolidLSPException("Invalid matlab/definitionWithStatus response: externalTarget.fsPath must be a string")
-            kind = item.get("kind")
-            if kind is not None and not isinstance(kind, str):
-                raise SolidLSPException("Invalid matlab/definitionWithStatus response: externalTarget.kind must be a string")
-            return ExternalDefinitionTarget(
-                qualified_name=qualified_name,
-                uri=uri,
-                fs_path=fs_path,
-                kind=kind,
-            )
-
-        @classmethod
-        def _parse_candidates(cls, value: object) -> list[DefinitionCandidate]:
-            if not isinstance(value, list):
-                raise SolidLSPException("Invalid matlab/definitionWithStatus response: 'candidates' must be a list")
-            parsed: list[DefinitionCandidate] = []
-            for raw_item in value:
-                if not isinstance(raw_item, dict):
-                    raise SolidLSPException("Invalid matlab/definitionWithStatus response: candidate must be an object")
-                item = cast(dict[str, Any], raw_item)
-                label = item.get("label")
-                if not isinstance(label, str) or not label:
-                    raise SolidLSPException(f"Invalid matlab/definitionWithStatus response: malformed candidate {item!r}")
-                uri = item.get("uri")
-                if uri is not None and not isinstance(uri, str):
-                    raise SolidLSPException("Invalid matlab/definitionWithStatus response: candidate.uri must be a string")
-                cand_range: ls_types.Range | None = None
-                if "range" in item and item["range"] is not None:
-                    cand_range = MatlabLanguageServer._MatlabReferencesWithStatusRequest._validate_lsp_range(
-                        item["range"], "candidates", rpc_name="matlab/definitionWithStatus"
-                    )
-                parsed.append(DefinitionCandidate(label=label, uri=uri, range=cand_range))
-            return parsed
-
-        def normalize_response(self, response: object | None) -> list[ls_types.Location]:
-            if not isinstance(response, dict):
-                raise SolidLSPException(f"Invalid matlab/definitionWithStatus response (expected object, got {type(response).__name__})")
-            payload = cast(dict[str, Any], response)
-
-            raw_locations = payload.get("locations")
-            if not isinstance(raw_locations, list):
-                raise SolidLSPException("Invalid matlab/definitionWithStatus response: 'locations' must be a list")
-
-            raw_status = payload.get("status")
-            if raw_status not in ("resolved", "external", "ambiguous", "unsupported", "not_found"):
-                raise SolidLSPException(f"Invalid matlab/definitionWithStatus response: unsupported status {raw_status!r}")
-            self.status = cast(DefinitionResolutionStatus, raw_status)
-
-            if "reason" in payload and payload["reason"] is not None:
-                raw_reason = payload["reason"]
-                if not isinstance(raw_reason, str) or not raw_reason:
-                    raise SolidLSPException("Invalid matlab/definitionWithStatus response: 'reason' must be a non-empty string")
-                self.reason = raw_reason
-            else:
-                self.reason = None
-
-            if "externalTarget" in payload and payload["externalTarget"] is not None:
-                self.external_target = self._parse_external_target(payload["externalTarget"])
-            else:
-                self.external_target = None
-
-            has_candidates_field = "candidates" in payload and payload["candidates"] is not None
-            if has_candidates_field:
-                self.candidates = self._parse_candidates(payload["candidates"])
-            else:
-                self.candidates = []
-
-            # Structurally validate every raw location item regardless of status (including `external`)
-            validated_items: list[dict[str, Any]] = []
-            for raw_item in raw_locations:
-                if not isinstance(raw_item, dict):
-                    raise SolidLSPException(f"Invalid matlab/definitionWithStatus response: malformed location item {raw_item!r}")
-                item = cast(dict[str, Any], raw_item)
-                if not isinstance(item.get(LSPConstants.URI), str):
-                    raise SolidLSPException(f"Invalid matlab/definitionWithStatus response: location uri must be a string in {item!r}")
-                MatlabLanguageServer._MatlabReferencesWithStatusRequest._validate_lsp_range(
-                    item.get(LSPConstants.RANGE), "locations", rpc_name="matlab/definitionWithStatus"
-                )
-                validated_items.append(item)
-
-            # Enforce strict cross-field invariants (externalTarget exclusive to 'external';
-            # candidates exclusive to 'ambiguous')
-            if self.external_target is not None and self.status != "external":
-                raise SolidLSPException(
-                    f"Invalid matlab/definitionWithStatus response: '{self.status}' status cannot carry externalTarget."
-                )
-            if has_candidates_field and self.status != "ambiguous":
-                raise SolidLSPException(f"Invalid matlab/definitionWithStatus response: '{self.status}' status cannot carry candidates.")
-
-            if self.status == "resolved":
-                if not validated_items:
-                    raise SolidLSPException("Invalid matlab/definitionWithStatus response: 'resolved' status requires locations.")
-            elif self.status == "external":
-                if self.external_target is None or self.reason is None:
-                    raise SolidLSPException(
-                        "Invalid matlab/definitionWithStatus response: 'external' status requires externalTarget and non-empty reason."
-                    )
-            elif self.status in ("ambiguous", "unsupported"):
-                if validated_items:
-                    raise SolidLSPException(f"Invalid matlab/definitionWithStatus response: '{self.status}' status cannot carry locations.")
-                if self.reason is None:
-                    raise SolidLSPException(
-                        f"Invalid matlab/definitionWithStatus response: '{self.status}' status requires a non-empty reason."
-                    )
-            elif self.status == "not_found":
-                if validated_items:
-                    raise SolidLSPException("Invalid matlab/definitionWithStatus response: 'not_found' status cannot carry locations.")
-
-            if self.status != "resolved":
-                # External/ambiguous/unsupported/not_found never return in-repo workspace locations
-                return []
-
-            ret: list[ls_types.Location] = []
-            for item in validated_items:
-                if location := self.convert_location_item(cast(dict[str, object], item)):
-                    ret.append(location)
-            return ret
-
-    def request_definition(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
-        return self.request_definition_with_status(relative_file_path, line, column).locations
-
-    def request_definition_with_status(self, relative_file_path: str, line: int, column: int) -> DefinitionLocationsResult:
-        self._require_protocol_session()
-        status_request = self._MatlabDefinitionWithStatusRequest(self, relative_file_path, line, column)
-        locations = status_request.execute()
-        dropped = list(status_request.dropped_locations)
-
-        if status_request.status == "resolved" and not locations:
-            outside_drop = next((d for d in dropped if d.reason == "outside_repository"), None)
-            if outside_drop is not None:
-                ext_path = outside_drop.path
-                ext_label = os.path.basename(ext_path) if ext_path else outside_drop.uri
-                return DefinitionLocationsResult(
-                    locations=[],
-                    status="external",
-                    reason=f"Symbol is declared outside the repository ({ext_path or outside_drop.uri}).",
-                    external_target=ExternalDefinitionTarget(
-                        qualified_name=ext_label,
-                        uri=outside_drop.uri,
-                        fs_path=ext_path,
-                    ),
-                    dropped_locations=dropped,
-                )
-            return DefinitionLocationsResult(
-                locations=[],
-                status="not_found",
-                reason="Definition location was filtered out (ignored or nonexistent path).",
-                dropped_locations=dropped,
-            )
-
-        return DefinitionLocationsResult(
-            locations=locations,
-            status=status_request.status,
-            reason=status_request.reason,
-            external_target=status_request.external_target,
-            candidates=list(status_request.candidates),
-            dropped_locations=dropped,
-        )
-
-    def _get_preferred_definition(self, definitions: list[ls_types.Location]) -> ls_types.Location:
-        """
-        Prefer concrete external ``@ClassName/method.m`` implementations over ``@ClassName/ClassName.m``
-        prototypes when multiple locations in the same ``@ClassName`` folder are returned.
-        """
-        if len(definitions) <= 1:
-            return definitions[0]
-
-        def _class_folder_role(loc: ls_types.Location) -> tuple[str | None, bool]:
-            rel = loc.get("relativePath") or loc.get("absolutePath")
-            if not rel:
-                return None, False
-            p = pathlib.PurePath(rel)
-            parent_name = p.parent.name
-            if parent_name.startswith("@") and len(parent_name) > 1:
-                class_name = parent_name[1:]
-                is_classdef_file = p.stem.lower() == class_name.lower()
-                return str(p.parent).lower(), is_classdef_file
-            return None, False
-
-        first_folder, first_is_classdef = _class_folder_role(definitions[0])
-        if first_folder is not None and first_is_classdef:
-            for candidate in definitions[1:]:
-                cand_folder, cand_is_classdef = _class_folder_role(candidate)
-                if cand_folder == first_folder and not cand_is_classdef:
-                    return candidate
-
-        return definitions[0]
-
-    def _should_override_defining_symbol_with_fallback(
-        self,
-        definition: ls_types.Location,
-        symbol: ls_types.UnifiedSymbolInformation,
-    ) -> bool:
-        """
-        Prefer the synthesized ``SymbolKind.File`` script symbol over a leading ``%%`` section
-        (``SymbolKind.Module``) when the server returned the canonical file-level script sentinel
-        ``(0,0)-(0,0)``.
-        """
-        def_path = definition.get("relativePath")
-        if not def_path or not def_path.lower().endswith(".m"):
-            return False
-        if symbol.get("kind") != ls_types.SymbolKind.Module:
-            return False
-        def_range = definition["range"]
-        start = def_range["start"]
-        end = def_range["end"]
-        return start["line"] == 0 and start["character"] == 0 and end["line"] == 0 and end["character"] == 0
-
-    def _fallback_defining_symbol_for_location(
-        self,
-        definition: ls_types.Location,
-        include_body: bool = False,
-    ) -> ls_types.UnifiedSymbolInformation | None:
-        """
-        Synthesize a ``SymbolKind.File`` symbol when the server resolves a definition to the
-        canonical file-level MATLAB script sentinel ``(0,0)-(0,0)``.
-        """
-        def_path = definition.get("relativePath")
-        if not def_path or not def_path.lower().endswith(".m"):
-            return None
-
-        # Only synthesize a File symbol for canonical file-level script targets `(0,0)-(0,0)`.
-        # Variable declarations in a script always have a non-empty identifier range or non-zero start.
-        def_range = definition["range"]
-        start = def_range["start"]
-        end = def_range["end"]
-        if not (start["line"] == 0 and start["character"] == 0 and end["line"] == 0 and end["character"] == 0):
-            return None
-
-        abs_path = os.path.join(self.repository_root_path, def_path)
-        if not os.path.isfile(abs_path):
-            return None
-
-        with self.open_file(def_path) as fb:
-            # Use LSP/SymbolBodyFactory line semantics (`split_lines()` -> LF-normalized lines,
-            # NOT Python `str.splitlines()` which breaks on U+2028/U+2029/\f/\v).
-            raw_lines = fb.split_lines()
-            if len(raw_lines) > 1 and raw_lines[-1] == "":
-                raw_lines = raw_lines[:-1]
-            end_line = max(0, len(raw_lines) - 1)
-            end_char = TextUtils.codepoint_col_to_utf16_col(raw_lines[-1], len(raw_lines[-1])) if raw_lines else 0
-            full_range: ls_types.Range = {
-                "start": {"line": 0, "character": 0},
-                "end": {"line": end_line, "character": end_char},
-            }
-            sym_location: ls_types.Location = {
-                "uri": fb.uri,
-                "range": full_range,
-                "absolutePath": abs_path,
-                "relativePath": def_path,
-            }
-            script_symbol: ls_types.UnifiedSymbolInformation = {
-                "name": pathlib.Path(def_path).stem,
-                "kind": ls_types.SymbolKind.File,
-                "location": sym_location,
-                "range": full_range,
-                "selectionRange": definition["range"],
-                "children": [],
-                "parent": None,
-            }
-            if include_body:
-                script_symbol["body"] = self.create_symbol_body(script_symbol)
-            return script_symbol
-
-    class _MatlabReferencesWithStatusRequest(SolidLanguageServer.ReferencesLocationRequest):
-        def __init__(self, language_server: "MatlabLanguageServer", relative_file_path: str, line: int, column: int) -> None:
-            super().__init__(language_server, relative_file_path, line, column)
-            self.request_name = "matlab/referencesWithStatus"
-            self.status: ReferenceCompletenessStatus = "complete"
-            self.reason: str | None = None
-            self.failed_files: list[str] = []
-            self.skipped_files: list[str] = []
-            self.unresolved_candidates: list[UnresolvedReferenceCandidate] = []
-            self.symbol_scope: ReferenceSymbolScope = "workspace"
-
-        def send_request(self) -> object | None:
-            return self.language_server.server.send_request(
-                "matlab/referencesWithStatus",
-                {
-                    "textDocument": {"uri": self.language_server._resolve_file_uri(self.relative_file_path)},
-                    "position": {"line": self.line, "character": self.column},
-                    "context": {"includeDeclaration": False},
-                },
-            )
+    class _MatlabWireValidators:
+        """Shared primitive wire validators used by non-migrated MATLAB custom endpoints."""
 
         @staticmethod
         def _validate_lsp_range(value: object, context: str, *, rpc_name: str = "matlab/referencesWithStatus") -> ls_types.Range:
@@ -949,101 +639,70 @@ class MatlabLanguageServer(SolidLanguageServer):
                 )
             return parsed
 
-        def normalize_response(self, response: object | None) -> list[ls_types.Location]:
-            if not isinstance(response, dict):
-                raise SolidLSPException(f"Invalid matlab/referencesWithStatus response (expected object, got {type(response).__name__})")
-            payload = cast(dict[str, Any], response)
+    def get_authoritative_navigation(self) -> AuthoritativeNavigation:
+        """
+        Returns the MATLAB protocol v6 authoritative navigation provider.
 
-            raw_locations = payload.get("locations")
-            if not isinstance(raw_locations, list):
-                raise SolidLSPException("Invalid matlab/referencesWithStatus response: 'locations' must be a list")
+        Raises if the maintained protocol v6 session is not active; never returns ``None``
+        to fall back to generic location reconstruction.
+        """
+        self._require_protocol_session()
+        nav = getattr(self, "_authoritative_navigation", None)
+        if nav is None:
+            nav = MatlabAuthoritativeNavigation(self)
+            self._authoritative_navigation = nav
+        return nav
 
-            raw_status = payload.get("status")
-            if raw_status not in ("complete", "partial", "unsupported"):
-                raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: unsupported status {raw_status!r}")
-            self.status = cast(ReferenceCompletenessStatus, raw_status)
+    def request_definition(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
+        return self.request_definition_with_status(relative_file_path, line, column).locations
 
-            raw_symbol_scope = payload.get("symbolScope", "workspace")
-            if raw_symbol_scope not in ("file", "class", "workspace"):
-                raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: invalid symbolScope {raw_symbol_scope!r}")
-            self.symbol_scope = cast(ReferenceSymbolScope, raw_symbol_scope)
+    def request_definition_with_status(self, relative_file_path: str, line: int, column: int) -> DefinitionLocationsResult:
+        nav = self.get_authoritative_navigation()
+        snapshot, _view = nav.capture_source_view(relative_file_path)
+        bound_target = BoundPositionTarget(
+            source=snapshot,
+            position=NavigationPosition(line=line, character=column),
+        )
+        auth_result = nav.resolve_definition(bound_target, include_body=False)
 
-            raw_reason = payload.get("reason")
-            if raw_reason is not None and not isinstance(raw_reason, str):
-                raise SolidLSPException("Invalid matlab/referencesWithStatus response: 'reason' must be a string")
-            self.reason = raw_reason
-
-            raw_failed_files = self._parse_string_list(payload.get("failedFiles"), "failedFiles")
-            raw_skipped_files = self._parse_string_list(payload.get("skippedFiles"), "skippedFiles")
-            raw_candidates = self._parse_unresolved_candidates(payload.get("unresolvedCandidates"))
-
-            if self.status == "complete" and (raw_reason is not None or raw_failed_files or raw_skipped_files or raw_candidates):
-                raise SolidLSPException(
-                    "Invalid matlab/referencesWithStatus response: 'complete' status cannot carry "
-                    "reason, failedFiles, skippedFiles, or unresolvedCandidates"
-                )
-
-            ls = cast(MatlabLanguageServer, self.language_server)
-
-            normalized_failed: list[str] = []
-            seen_failed: set[str] = set()
-            for raw_entry in raw_failed_files:
-                _abs, rel_path, drop_reason = ls._normalize_workspace_file_uri(raw_entry, require_exists=False)
-                if drop_reason is not None or rel_path is None:
-                    self.dropped_locations.append(DroppedReferenceLocation(uri="", reason=drop_reason or "invalid_item"))
-                    continue
-                key = os.path.normcase(rel_path)
-                if key not in seen_failed:
-                    seen_failed.add(key)
-                    normalized_failed.append(rel_path)
-            self.failed_files = normalized_failed
-
-            normalized_skipped: list[str] = []
-            seen_skipped: set[str] = set()
-            for raw_entry in raw_skipped_files:
-                _abs, rel_path, drop_reason = ls._normalize_workspace_file_uri(raw_entry, require_exists=False)
-                if drop_reason is not None or rel_path is None:
-                    self.dropped_locations.append(DroppedReferenceLocation(uri="", reason=drop_reason or "invalid_item"))
-                    continue
-                key = os.path.normcase(rel_path)
-                if key not in seen_skipped:
-                    seen_skipped.add(key)
-                    normalized_skipped.append(rel_path)
-            self.skipped_files = normalized_skipped
-
-            normalized_candidates: list[UnresolvedReferenceCandidate] = []
-            for cand in raw_candidates:
-                _abs, rel_path, drop_reason = ls._normalize_workspace_file_uri(cand.uri, require_exists=True)
-                if drop_reason is not None or rel_path is None:
-                    self.dropped_locations.append(DroppedReferenceLocation(uri="", reason=drop_reason or "invalid_item"))
-                    continue
-                normalized_candidates.append(
-                    UnresolvedReferenceCandidate(
-                        uri=cand.uri,
-                        relative_path=rel_path,
-                        range=cand.range,
-                        expression=cand.expression,
-                        reason=ls._sanitize_reference_reason_text(cand.reason),
+        locations: list[ls_types.Location] = [
+            ls_types.Location(
+                uri=decl.uri,
+                range=decl.selection_range.to_lsp_range(),
+                absolutePath=decl.absolute_path,
+                relativePath=decl.relative_path,
+            )
+            for decl in auth_result.declarations
+        ]
+        ext = (
+            ExternalDefinitionTarget(
+                qualified_name=auth_result.external_target.qualified_name,
+                uri=auth_result.external_target.uri,
+                fs_path=auth_result.external_target.fs_path,
+                kind=auth_result.external_target.kind,
+            )
+            if auth_result.external_target is not None
+            else None
+        )
+        candidates: list[DefinitionCandidate] = []
+        for cand in auth_result.candidates:
+            if isinstance(cand, LocalDefinitionCandidate):
+                candidates.append(
+                    DefinitionCandidate(
+                        label=cand.label,
+                        uri=cand.entity.uri,
+                        range=cand.entity.selection_range.to_lsp_range(),
                     )
                 )
-            self.unresolved_candidates = normalized_candidates
-
-            ret: list[ls_types.Location] = []
-            for raw_item in raw_locations:
-                if not isinstance(raw_item, dict):
-                    raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: malformed location item {raw_item!r}")
-                item = cast(dict[str, Any], raw_item)
-                uri = item.get(LSPConstants.URI)
-                if not isinstance(uri, str):
-                    raise SolidLSPException(f"Invalid matlab/referencesWithStatus response: location uri must be a string in {item!r}")
-                valid_range = self._validate_lsp_range(item.get(LSPConstants.RANGE), "locations")
-                abs_path, rel_path, drop_reason = ls._normalize_workspace_file_uri(uri, require_exists=True)
-                if drop_reason is not None or abs_path is None or rel_path is None:
-                    dropped_uri = uri if drop_reason == "invalid_item" else ""
-                    self.dropped_locations.append(DroppedReferenceLocation(uri=dropped_uri, reason=drop_reason or "invalid_item"))
-                    continue
-                ret.append(ls_types.Location(uri=uri, range=valid_range, absolutePath=abs_path, relativePath=rel_path))
-            return ret
+            elif isinstance(cand, ExternalDefinitionCandidate):
+                candidates.append(DefinitionCandidate(label=cand.label, uri=cand.uri))
+        return DefinitionLocationsResult(
+            locations=locations,
+            status=auth_result.status,
+            reason=auth_result.reason,
+            external_target=ext,
+            candidates=candidates,
+        )
 
     def request_references(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
         return self.request_references_with_status(relative_file_path, line, column).locations
@@ -1058,33 +717,50 @@ class MatlabLanguageServer(SolidLanguageServer):
                 symbol_scope="workspace",
             )
 
-        request = self._MatlabReferencesWithStatusRequest(self, relative_file_path, line, column)
-        locations = request.execute()
-        dropped = list(request.dropped_locations)
-        if dropped:
-            if request.status == "unsupported":
-                status: ReferenceCompletenessStatus = "unsupported"
-                reason = self._sanitize_reference_reason_text(request.reason) if request.reason else None
-            else:
-                status = "partial"
-                reason = self._reconstruct_partial_reference_reason(
-                    retained_candidates=request.unresolved_candidates,
-                    retained_failed_files=request.failed_files,
-                    retained_skipped_files=request.skipped_files,
-                    dropped_locations=dropped,
-                )
-        else:
-            status = request.status
-            reason = self._sanitize_reference_reason_text(request.reason) if request.reason else None
+        nav = self.get_authoritative_navigation()
+        snapshot, _view = nav.capture_source_view(relative_file_path)
+        auth_result = nav.resolve_references(
+            BoundPositionTarget(source=snapshot, position=NavigationPosition(line=line, character=column)),
+            include_declaration=False,
+            include_imports=True,
+            include_body=False,
+        )
+        locations = [
+            ls_types.Location(
+                uri=occ.uri,
+                range=occ.range.to_lsp_range(),
+                absolutePath=occ.absolute_path,
+                relativePath=occ.relative_path,
+            )
+            for occ in auth_result.occurrences
+        ]
+        unresolved_candidates = [
+            UnresolvedReferenceCandidate(
+                uri=cand.uri,
+                range=cand.range.to_lsp_range(),
+                expression=cand.expression,
+                reason=cand.reason,
+                relative_path=cand.relative_path,
+            )
+            for cand in auth_result.unresolved_candidates
+        ]
+        dropped_locations = [
+            DroppedReferenceLocation(
+                uri=d.uri,
+                reason=cast(DroppedLocationReason, d.reason),
+                path=d.path,
+            )
+            for d in auth_result.dropped_locations
+        ]
         return ReferenceLocationsResult(
             locations=locations,
-            status=status,
-            reason=reason,
-            failed_files=list(request.failed_files),
-            skipped_files=list(request.skipped_files),
-            unresolved_candidates=list(request.unresolved_candidates),
-            symbol_scope=request.symbol_scope,
-            dropped_locations=dropped,
+            status=auth_result.status,
+            reason=auth_result.reason,
+            failed_files=list(auth_result.failed_files),
+            skipped_files=list(auth_result.skipped_files),
+            unresolved_candidates=unresolved_candidates,
+            symbol_scope=auth_result.symbol_scope or "workspace",
+            dropped_locations=dropped_locations,
         )
 
     class _MatlabImplementationsWithStatusRequest(SolidLanguageServer.ImplementationLocationRequest):
@@ -1334,11 +1010,11 @@ class MatlabLanguageServer(SolidLanguageServer):
 
         @classmethod
         def _validate_range(cls, value: object, context: str) -> ls_types.Range:
-            return MatlabLanguageServer._MatlabReferencesWithStatusRequest._validate_lsp_range(value, context, rpc_name=cls._RPC_NAME)
+            return MatlabLanguageServer._MatlabWireValidators._validate_lsp_range(value, context, rpc_name=cls._RPC_NAME)
 
         @classmethod
         def _parse_string_list(cls, value: object, field_name: str, *, allow_none: bool = False) -> list[str]:
-            return MatlabLanguageServer._MatlabReferencesWithStatusRequest._parse_string_list(
+            return MatlabLanguageServer._MatlabWireValidators._parse_string_list(
                 value, field_name, allow_none=allow_none, rpc_name=cls._RPC_NAME
             )
 
@@ -1725,11 +1401,11 @@ class MatlabLanguageServer(SolidLanguageServer):
 
         @classmethod
         def _validate_range(cls, value: object, context: str) -> ls_types.Range:
-            return MatlabLanguageServer._MatlabReferencesWithStatusRequest._validate_lsp_range(value, context, rpc_name=cls._RPC_NAME)
+            return MatlabLanguageServer._MatlabWireValidators._validate_lsp_range(value, context, rpc_name=cls._RPC_NAME)
 
         @classmethod
         def _parse_string_list(cls, value: object, field_name: str, *, allow_none: bool = False) -> list[str]:
-            return MatlabLanguageServer._MatlabReferencesWithStatusRequest._parse_string_list(
+            return MatlabLanguageServer._MatlabWireValidators._parse_string_list(
                 value, field_name, allow_none=allow_none, rpc_name=cls._RPC_NAME
             )
 
@@ -2384,11 +2060,11 @@ class MatlabLanguageServer(SolidLanguageServer):
 
         @classmethod
         def _validate_range(cls, value: object, context: str) -> ls_types.Range:
-            return MatlabLanguageServer._MatlabReferencesWithStatusRequest._validate_lsp_range(value, context, rpc_name=cls._RPC_NAME)
+            return MatlabLanguageServer._MatlabWireValidators._validate_lsp_range(value, context, rpc_name=cls._RPC_NAME)
 
         @classmethod
         def _parse_string_list(cls, value: object, field_name: str, *, allow_none: bool = False) -> list[str]:
-            return MatlabLanguageServer._MatlabReferencesWithStatusRequest._parse_string_list(
+            return MatlabLanguageServer._MatlabWireValidators._parse_string_list(
                 value, field_name, allow_none=allow_none, rpc_name=cls._RPC_NAME
             )
 
@@ -3131,7 +2807,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                 if actual_keys != self._OPEN_SOURCE_RECORD_KEYS:
                     raise SolidLSPException(
                         f"Invalid matlab/querySymbols response: sources[{idx}] open record keys "
-                        f"{sorted(actual_keys)} do not match exact v5 contract {sorted(self._OPEN_SOURCE_RECORD_KEYS)}."
+                        f"{sorted(actual_keys)} do not match exact v6 contract {sorted(self._OPEN_SOURCE_RECORD_KEYS)}."
                     )
                 open_version = self._parse_lsp_int32(src_dict["openVersion"], f"sources[{idx}].openVersion")
                 text_sha = src_dict["textUtf8Sha256"]
@@ -3144,7 +2820,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                 if actual_keys != self._CLOSED_SOURCE_RECORD_KEYS:
                     raise SolidLSPException(
                         f"Invalid matlab/querySymbols response: sources[{idx}] closed record keys "
-                        f"{sorted(actual_keys)} do not match exact v5 contract {sorted(self._CLOSED_SOURCE_RECORD_KEYS)}."
+                        f"{sorted(actual_keys)} do not match exact v6 contract {sorted(self._CLOSED_SOURCE_RECORD_KEYS)}."
                     )
                 raw_sha = src_dict["rawByteSha256"]
                 if not isinstance(raw_sha, str) or not self._SHA256_HEX_RE.fullmatch(raw_sha):
@@ -3742,7 +3418,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                 raise SolidLSPException(
                     f"Invalid matlab/safeDelete response: blocking reference uri must be a non-empty string in {item!r}"
                 )
-            range_val = self._MatlabReferencesWithStatusRequest._validate_lsp_range(item.get(LSPConstants.RANGE), "blockingReferences")
+            range_val = self._MatlabWireValidators._validate_lsp_range(item.get(LSPConstants.RANGE), "blockingReferences")
             abs_path: str | None = None
             rel_path: str | None = None
             try:
@@ -3786,17 +3462,13 @@ class MatlabLanguageServer(SolidLanguageServer):
             reason = raw_reason
 
         failed_files = (
-            self._MatlabReferencesWithStatusRequest._parse_string_list(payload["failedFiles"], "failedFiles")
-            if "failedFiles" in payload
-            else []
+            self._MatlabWireValidators._parse_string_list(payload["failedFiles"], "failedFiles") if "failedFiles" in payload else []
         )
         skipped_files = (
-            self._MatlabReferencesWithStatusRequest._parse_string_list(payload["skippedFiles"], "skippedFiles")
-            if "skippedFiles" in payload
-            else []
+            self._MatlabWireValidators._parse_string_list(payload["skippedFiles"], "skippedFiles") if "skippedFiles" in payload else []
         )
         unresolved_candidates = (
-            self._MatlabReferencesWithStatusRequest._parse_unresolved_candidates(payload["unresolvedCandidates"])
+            self._MatlabWireValidators._parse_unresolved_candidates(payload["unresolvedCandidates"])
             if "unresolvedCandidates" in payload
             else []
         )
@@ -3858,11 +3530,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                     raise SolidLSPException("Invalid matlab/safeDelete response: touchedFileHashes keys must be non-empty URIs")
                 touched_file_hashes[uri_key] = self._validate_sha256_hex(sha_val, f"touchedFileHashes[{uri_key}]")
             token_opened_uris = (
-                tuple(
-                    self._MatlabReferencesWithStatusRequest._parse_string_list(
-                        raw_token["openedForPlanningUris"], "planToken.openedForPlanningUris"
-                    )
-                )
+                tuple(self._MatlabWireValidators._parse_string_list(raw_token["openedForPlanningUris"], "planToken.openedForPlanningUris"))
                 if "openedForPlanningUris" in raw_token
                 else ()
             )
@@ -3956,7 +3624,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             touched_file_hashes[uri_key] = self._validate_sha256_hex(sha_val, f"touchedFileHashes[{uri_key}]")
         token_opened_uris = (
             tuple(
-                self._MatlabReferencesWithStatusRequest._parse_string_list(
+                self._MatlabWireValidators._parse_string_list(
                     token_dict["openedForPlanningUris"],
                     "planToken.openedForPlanningUris",
                     allow_none=False,
@@ -3988,7 +3656,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                 raise SolidLSPException(f"Invalid matlab/renameWithStatus response: malformed collision entry {item!r}")
             valid_range: ls_types.Range | None = None
             if "range" in item:
-                valid_range = self._MatlabReferencesWithStatusRequest._validate_lsp_range(
+                valid_range = self._MatlabWireValidators._validate_lsp_range(
                     item.get("range"), "collisions", rpc_name="matlab/renameWithStatus"
                 )
             parsed.append({"uri": uri, "kind": kind, "message": message, "range": valid_range})
@@ -4023,23 +3691,17 @@ class MatlabLanguageServer(SolidLanguageServer):
             summary = payload["summary"]
 
         failed_files = (
-            self._MatlabReferencesWithStatusRequest._parse_string_list(
-                payload["failedFiles"], "failedFiles", allow_none=False, rpc_name=rpc_name
-            )
+            self._MatlabWireValidators._parse_string_list(payload["failedFiles"], "failedFiles", allow_none=False, rpc_name=rpc_name)
             if "failedFiles" in payload
             else []
         )
         skipped_files = (
-            self._MatlabReferencesWithStatusRequest._parse_string_list(
-                payload["skippedFiles"], "skippedFiles", allow_none=False, rpc_name=rpc_name
-            )
+            self._MatlabWireValidators._parse_string_list(payload["skippedFiles"], "skippedFiles", allow_none=False, rpc_name=rpc_name)
             if "skippedFiles" in payload
             else []
         )
         unresolved_candidates = (
-            self._MatlabReferencesWithStatusRequest._parse_unresolved_candidates(
-                payload["unresolvedCandidates"], allow_none=False, rpc_name=rpc_name
-            )
+            self._MatlabWireValidators._parse_unresolved_candidates(payload["unresolvedCandidates"], allow_none=False, rpc_name=rpc_name)
             if "unresolvedCandidates" in payload
             else []
         )
@@ -4109,7 +3771,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                     for raw_text_edit in edits_list:
                         if not isinstance(raw_text_edit, dict) or not isinstance(raw_text_edit.get("newText"), str):
                             raise SolidLSPException(f"Invalid {rpc_name} response: TextEdit must be an object with string newText")
-                        self._MatlabReferencesWithStatusRequest._validate_lsp_range(
+                        self._MatlabWireValidators._validate_lsp_range(
                             raw_text_edit.get("range"), "documentChanges.edits", rpc_name=rpc_name
                         )
                 else:
@@ -4243,9 +3905,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not isinstance(raw_reason, str) or not raw_reason:
                 raise SolidLSPException("Invalid matlab/validatePlanFreshness response: 'reason' must be a non-empty string")
             reason = raw_reason
-        stale_uris = (
-            self._MatlabReferencesWithStatusRequest._parse_string_list(payload["staleUris"], "staleUris") if "staleUris" in payload else []
-        )
+        stale_uris = self._MatlabWireValidators._parse_string_list(payload["staleUris"], "staleUris") if "staleUris" in payload else []
         has_sealed_id = "sealedPlanId" in payload
         sealed_id = payload.get("sealedPlanId")
 
@@ -4285,11 +3945,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         path_epoch = payload.get("pathEpoch")
         if path_epoch is not None and type(path_epoch) is not int:
             raise SolidLSPException("Invalid matlab/syncAfterWorkspaceMutation response: 'pathEpoch' must be an int")
-        failed_uris = (
-            self._MatlabReferencesWithStatusRequest._parse_string_list(payload["failedUris"], "failedUris")
-            if "failedUris" in payload
-            else []
-        )
+        failed_uris = self._MatlabWireValidators._parse_string_list(payload["failedUris"], "failedUris") if "failedUris" in payload else []
         reason: str | None = None
         if "reason" in payload:
             raw_reason = payload.get("reason")
@@ -4321,7 +3977,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             self.server_ready.clear()
 
     def _start_server(self) -> None:
-        """Start the MATLAB Language Server, validate protocol v5, and wait for readiness."""
+        """Start the MATLAB Language Server, validate protocol v6, and wait for readiness."""
         self._protocol_session = None
         index_workspace = self._parse_index_workspace_setting(getattr(self, "_custom_settings", None))
 

@@ -1,0 +1,395 @@
+"""
+Typed authoritative navigation contracts: deeply immutable targets, source-backed entities,
+structured definition/reference outcomes, and the optional language-server extension interface.
+"""
+
+# SPDX-License-Identifier: MIT
+
+from __future__ import annotations
+
+import dataclasses
+from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING, Literal
+
+from solidlsp import ls_types
+from solidlsp.ls_types import SymbolKind
+from solidlsp.symbol_source import SymbolSourceSnapshot, VerifiedSourceView
+
+if TYPE_CHECKING:
+    from solidlsp.ls import SymbolBody
+
+NavigationEntityKind = Literal["symbol", "binding", "file", "section"]
+NavigationDeclarationRole = Literal["definition", "prototype", "implementation"]
+NamedNavigationMatchMode = Literal["exact", "suffix"]
+ReferenceOccurrenceSourceKind = Literal["identifier", "import", "metaclass", "string_dispatch", "run_script"]
+DefinitionStatus = Literal["resolved", "external", "ambiguous", "unsupported", "not_found"]
+ReferenceCompletenessStatus = Literal["complete", "partial", "unsupported"]
+ReferenceSymbolScope = Literal["file", "class", "workspace"]
+
+
+def _require_non_negative_int(value: int, field_name: str) -> None:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{field_name} must be a non-negative integer, got {value!r}.")
+
+
+def _require_non_empty_str(value: str, field_name: str) -> None:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{field_name} must be a non-empty string.")
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class NavigationPosition:
+    """
+    Immutable 0-based UTF-16 LSP position within a verified analysis view.
+    """
+
+    line: int
+    character: int
+
+    def __post_init__(self) -> None:
+        _require_non_negative_int(self.line, "line")
+        _require_non_negative_int(self.character, "character")
+
+    def to_lsp_position(self) -> ls_types.Position:
+        """
+        :return: LSP ``Position`` dictionary representation
+        """
+        return {"line": self.line, "character": self.character}
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class NavigationRange:
+    """
+    Immutable 0-based UTF-16 LSP range within a verified analysis view.
+    """
+
+    start: NavigationPosition
+    end: NavigationPosition
+
+    def __post_init__(self) -> None:
+        if (self.start.line, self.start.character) > (self.end.line, self.end.character):
+            raise ValueError(f"NavigationRange start {self.start} cannot follow end {self.end}.")
+
+    def to_lsp_range(self) -> ls_types.Range:
+        """
+        :return: LSP ``Range`` dictionary representation
+        """
+        return {
+            "start": self.start.to_lsp_position(),
+            "end": self.end.to_lsp_position(),
+        }
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class NavigationPathSegment:
+    """
+    Immutable symbol-path segment with optional 0-based overload index.
+    """
+
+    name: str
+    overload_index: int | None = None
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.name, "name")
+        if self.overload_index is not None:
+            _require_non_negative_int(self.overload_index, "overload_index")
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class NavigationNamePathSelector:
+    """
+    Immutable file-scoped structured name-path selector restricted to exact or suffix matching.
+    """
+
+    segments: tuple[NavigationPathSegment, ...]
+    match_mode: NamedNavigationMatchMode
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.segments, tuple) or not self.segments:
+            raise ValueError("segments must be a non-empty tuple of NavigationPathSegment.")
+        if self.match_mode not in ("exact", "suffix"):
+            raise ValueError(f"match_mode must be 'exact' or 'suffix', got {self.match_mode!r}.")
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class NavigationQualifiedNameSelector:
+    """
+    Immutable file-scoped structured qualified-name selector restricted to exact or suffix matching.
+    """
+
+    qualified_path: str
+    match_mode: NamedNavigationMatchMode
+    overload_index: int | None = None
+    local_segments: tuple[NavigationPathSegment, ...] = ()
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.qualified_path, "qualified_path")
+        if self.match_mode not in ("exact", "suffix"):
+            raise ValueError(f"match_mode must be 'exact' or 'suffix', got {self.match_mode!r}.")
+        if self.overload_index is not None:
+            _require_non_negative_int(self.overload_index, "overload_index")
+        if not isinstance(self.local_segments, tuple):
+            raise TypeError("local_segments must be a tuple of NavigationPathSegment.")
+
+
+NamedNavigationSelector = NavigationNamePathSelector | NavigationQualifiedNameSelector
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class BoundPositionTarget:
+    """
+    Immutable navigation target binding a UTF-16 position to the exact source snapshot used to select it.
+    """
+
+    source: SymbolSourceSnapshot
+    position: NavigationPosition
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class NamedReferenceTarget:
+    """
+    Immutable file-scoped named reference target resolved inside each server analysis attempt.
+    """
+
+    relative_path: str
+    selector: NamedNavigationSelector
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.relative_path, "relative_path")
+
+
+NavigationReferenceTarget = BoundPositionTarget | NamedReferenceTarget
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class NavigationEntity:
+    """
+    Immutable, picklable, source-backed navigation entity returned by an authoritative server.
+    """
+
+    id: str
+    entity_kind: NavigationEntityKind
+    uri: str
+    relative_path: str
+    absolute_path: str
+    name: str
+    name_path: str
+    container_name: str
+    symbol_kind: SymbolKind
+    range: NavigationRange
+    selection_range: NavigationRange
+    source_snapshot: SymbolSourceSnapshot
+    qualified_name: str | None = None
+    overload_index: int | None = None
+    declaration_role: NavigationDeclarationRole | None = None
+    body: SymbolBody | None = None
+
+    def to_unified_symbol(self) -> ls_types.UnifiedSymbolInformation:
+        """
+        Converts this navigation entity into a Serena :class:`UnifiedSymbolInformation`
+        preserving its server-owned names, physical ranges, source snapshot, and optional body.
+
+        :return: unified symbol dictionary with attached ``source_snapshot``
+        """
+        lsp_range = self.range.to_lsp_range()
+        lsp_sel_range = self.selection_range.to_lsp_range()
+        node = ls_types.UnifiedSymbolInformation(
+            name=self.name,
+            kind=self.symbol_kind,
+            range=lsp_range,
+            selectionRange=lsp_sel_range,
+            location=ls_types.Location(
+                uri=self.uri,
+                range=lsp_range,
+                absolutePath=self.absolute_path,
+                relativePath=self.relative_path,
+            ),
+            containerName=self.container_name,
+            name_path=self.name_path,
+            source_snapshot=self.source_snapshot,
+            children=[],
+        )
+        if self.qualified_name is not None:
+            node["qualified_name"] = self.qualified_name
+        if self.overload_index is not None:
+            node["overload_idx"] = self.overload_index
+        if self.body is not None:
+            node["body"] = self.body
+        return node
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class LocalDefinitionCandidate:
+    """
+    Immutable local ambiguity candidate backed by a verified navigation entity.
+    """
+
+    label: str
+    entity: NavigationEntity
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ExternalDefinitionCandidate:
+    """
+    Immutable external ambiguity candidate carrying display metadata only.
+    """
+
+    label: str
+    qualified_name: str
+    uri: str | None = None
+    fs_path: str | None = None
+    kind: str | None = None
+
+
+NavigationDefinitionCandidate = LocalDefinitionCandidate | ExternalDefinitionCandidate
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ExternalNavigationTarget:
+    """
+    Immutable display metadata for a symbol declared outside the workspace.
+    """
+
+    qualified_name: str
+    uri: str | None = None
+    fs_path: str | None = None
+    kind: str | None = None
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class AuthoritativeDefinitionResult:
+    """
+    Immutable result of a source-bound authoritative declaration lookup.
+    """
+
+    status: DefinitionStatus
+    declarations: tuple[NavigationEntity, ...] = ()
+    reason: str | None = None
+    external_target: ExternalNavigationTarget | None = None
+    candidates: tuple[NavigationDefinitionCandidate, ...] = ()
+
+    @property
+    def primary_declaration(self) -> NavigationEntity | None:
+        """
+        :return: server-selected primary declaration entity, or ``None`` if unresolved
+        """
+        return self.declarations[0] if self.declarations else None
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class AuthoritativeReferenceOccurrence:
+    """
+    Immutable verified reference occurrence paired with its physical owner (or explicit unresolved reason).
+    """
+
+    uri: str
+    relative_path: str
+    absolute_path: str
+    range: NavigationRange
+    source_kind: ReferenceOccurrenceSourceKind
+    is_declaration: bool
+    source_snapshot: SymbolSourceSnapshot
+    owner: NavigationEntity | None = None
+    unresolved_owner_reason: str | None = None
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class NavigationUnresolvedCandidate:
+    """
+    Immutable record describing a potential reference site whose resolution or ownership remained uncertain.
+    """
+
+    uri: str
+    range: NavigationRange
+    expression: str
+    reason: str
+    relative_path: str | None = None
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class NavigationDroppedLocation:
+    """
+    Immutable record describing a non-target occurrence or owner dropped by local project policy.
+    """
+
+    uri: str
+    path: str | None
+    reason: str
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class AuthoritativeReferencesResult:
+    """
+    Immutable result of a source-backed authoritative reference lookup.
+    """
+
+    status: ReferenceCompletenessStatus
+    target: NavigationEntity | None
+    symbol_scope: ReferenceSymbolScope | None
+    occurrences: tuple[AuthoritativeReferenceOccurrence, ...] = ()
+    reason: str | None = None
+    failed_files: tuple[str, ...] = ()
+    skipped_files: tuple[str, ...] = ()
+    unresolved_candidates: tuple[NavigationUnresolvedCandidate, ...] = ()
+    dropped_locations: tuple[NavigationDroppedLocation, ...] = ()
+
+
+class AuthoritativeNavigation(ABC):
+    """
+    Typed navigation extension implemented by language servers that own declaration selection,
+    named reference selection, physical owner attribution, and committed source evidence.
+    """
+
+    @abstractmethod
+    def capture_source_view(self, relative_file_path: str) -> tuple[SymbolSourceSnapshot, VerifiedSourceView]:
+        """
+        Captures an exact source snapshot and matching verified analysis view for ``relative_file_path``
+        without opening a closed file.
+
+        :param relative_file_path: repository-relative file path
+        :return: tuple ``(snapshot, verified_view)``
+        """
+
+    @abstractmethod
+    def resolve_definition(
+        self,
+        target: BoundPositionTarget,
+        *,
+        include_body: bool = False,
+    ) -> AuthoritativeDefinitionResult:
+        """
+        Resolves the declaration(s) of the symbol at a source-bound position.
+
+        :param target: bound position target carrying the exact source snapshot
+        :param include_body: whether to attach verified :class:`SymbolBody` objects to resolved entities
+        :return: authoritative definition result
+        """
+
+    @abstractmethod
+    def parse_named_selector(self, name_path: str) -> NamedNavigationSelector:
+        """
+        Parses a caller-supplied symbol name path into a file-scoped exact or suffix
+        :data:`NamedNavigationSelector`.
+
+        :param name_path: symbol name path pattern (leading ``/`` for exact, otherwise suffix)
+        :return: structured immutable selector
+        """
+
+    @abstractmethod
+    def resolve_references(
+        self,
+        target: NavigationReferenceTarget,
+        *,
+        include_declaration: bool = False,
+        include_imports: bool = False,
+        include_body: bool = False,
+    ) -> AuthoritativeReferencesResult:
+        """
+        Resolves references and physical owners for a bound position or file-scoped named selector.
+
+        :param target: bound position or file-scoped named target
+        :param include_declaration: whether declaration occurrences are retained
+        :param include_imports: whether import occurrences are retained
+        :param include_body: whether to attach verified :class:`SymbolBody` objects to owner/target entities
+        :return: authoritative references result
+        """

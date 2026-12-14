@@ -1,0 +1,1183 @@
+"""
+MATLAB protocol v6 implementation of :class:`AuthoritativeNavigation`.
+
+Owns exact v6 wire encoding, strict closed-key response validation and closure verification,
+project admission policy enforcement, source-verified body materialization, and structured
+target-selection error mapping for ``matlab/definitionWithStatus`` and ``matlab/referencesWithStatus``.
+"""
+
+# SPDX-License-Identifier: MIT
+
+from __future__ import annotations
+
+import os
+import pathlib
+import re
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+
+from solidlsp.ls import (
+    DroppedLocationReason,
+    DroppedReferenceLocation,
+    SymbolBody,
+    SymbolQueryNamePathSelector,
+    SymbolQueryQualifiedNameSelector,
+    UnresolvedReferenceCandidate,
+)
+from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.ls_types import SymbolKind
+from solidlsp.ls_utils import PathUtils
+from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
+from solidlsp.lsp_protocol_handler.server import LSPError
+from solidlsp.navigation import (
+    AuthoritativeDefinitionResult,
+    AuthoritativeNavigation,
+    AuthoritativeReferenceOccurrence,
+    AuthoritativeReferencesResult,
+    BoundPositionTarget,
+    ExternalDefinitionCandidate,
+    ExternalNavigationTarget,
+    LocalDefinitionCandidate,
+    NamedNavigationSelector,
+    NamedReferenceTarget,
+    NavigationDeclarationRole,
+    NavigationDefinitionCandidate,
+    NavigationDroppedLocation,
+    NavigationEntity,
+    NavigationEntityKind,
+    NavigationNamePathSelector,
+    NavigationPathSegment,
+    NavigationPosition,
+    NavigationQualifiedNameSelector,
+    NavigationRange,
+    NavigationReferenceTarget,
+    NavigationUnresolvedCandidate,
+    ReferenceCompletenessStatus,
+    ReferenceOccurrenceSourceKind,
+    ReferenceSymbolScope,
+)
+from solidlsp.symbol_source import (
+    LSP_INT32_MAX,
+    LSP_INT32_MIN,
+    DiskSourceEvidence,
+    OpenSourceEvidence,
+    SymbolSourceEvidence,
+    SymbolSourceSnapshot,
+    SymbolSourceVerifier,
+    VerifiedSourceView,
+)
+
+if TYPE_CHECKING:
+    from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+_VALID_EXTERNAL_KINDS = frozenset({"class", "function", "method", "property", "event", "builtin", "script", "unknown"})
+_VALID_DECLARATION_ROLES = frozenset({"definition", "prototype", "implementation"})
+_VALID_OCCURRENCE_SOURCES = frozenset({"identifier", "import", "metaclass", "string_dispatch", "run_script"})
+_VALID_SYMBOL_SCOPES = frozenset({"file", "class", "workspace"})
+_VALID_SYMBOL_KIND_VALUES = frozenset(int(k) for k in SymbolKind)
+
+_COMMON_ENTITY_KEYS = frozenset({"id", "entityKind", "uri", "name", "namePath", "containerName", "symbolKind", "range", "selectionRange"})
+_OPTIONAL_ENTITY_KEYS_BY_KIND: dict[str, frozenset[str]] = {
+    "symbol": frozenset({"qualifiedName", "overloadIndex", "declarationRole"}),
+    "binding": frozenset(),
+    "file": frozenset({"qualifiedName"}),
+    "section": frozenset({"overloadIndex"}),
+}
+_OPEN_SOURCE_KEYS = frozenset({"uri", "lifecycleState", "openVersion", "textUtf8Sha256"})
+_CLOSED_SOURCE_KEYS = frozenset({"uri", "lifecycleState", "rawByteSha256"})
+_EXTERNAL_TARGET_ALLOWED_KEYS = frozenset({"qualifiedName", "uri", "fsPath", "kind"})
+
+
+class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
+    """
+    MATLAB v6 navigation provider executing bound declaration and named/bound reference
+    requests through one wire RPC with strict closed-schema validation and admission checks.
+    """
+
+    METHOD_DEFINITION: ClassVar[str] = "matlab/definitionWithStatus"
+    METHOD_REFERENCES: ClassVar[str] = "matlab/referencesWithStatus"
+
+    def __init__(self, language_server: MatlabLanguageServer) -> None:
+        self._ls = language_server
+
+    def capture_source_view(self, relative_file_path: str) -> tuple[SymbolSourceSnapshot, VerifiedSourceView]:
+        # validate session and local path policy before touching disk or buffers
+        self._ls._require_protocol_session()
+        abs_path, clean_rel_path, uri = self._admit_local_input_path(relative_file_path)
+        open_buf = self._ls.find_open_buffer_for_path(abs_path)
+        return SymbolSourceVerifier.capture_current_source(
+            uri=uri,
+            abs_path=abs_path,
+            relative_path=clean_rel_path,
+            open_buffer=open_buf,
+        )
+
+    def resolve_definition(
+        self,
+        target: BoundPositionTarget,
+        *,
+        include_body: bool = False,
+    ) -> AuthoritativeDefinitionResult:
+        self._ls._require_protocol_session()
+        if not isinstance(target, BoundPositionTarget):
+            raise TypeError(f"Expected BoundPositionTarget, got {type(target).__name__}.")
+
+        # enforce local input admission before sending any wire request
+        self._admit_local_input_path(target.source.relative_path)
+
+        payload = {"target": self._encode_bound_position_target(target)}
+        raw_response = self._ls.server.send_request(self.METHOD_DEFINITION, payload)
+        return self._decode_and_admit_definition_response(raw_response, include_body=include_body)
+
+    def parse_named_selector(self, name_path: str) -> NamedNavigationSelector:
+        """
+        Parses ``name_path`` using MATLAB's canonical selector grammar restricted to exact/suffix modes.
+        """
+        parsed = self._ls.parse_symbol_query_selector(name_path, substring_matching=False)
+        if not isinstance(parsed, SymbolQueryNamePathSelector | SymbolQueryQualifiedNameSelector):
+            raise ValueError(f"Unsupported selector type: {type(parsed).__name__}.")
+        if parsed.match_mode not in ("exact", "suffix"):
+            raise ValueError(f"Unsupported named reference match mode: {parsed.match_mode!r}.")
+        match_mode: Literal["exact", "suffix"] = "exact" if parsed.match_mode == "exact" else "suffix"
+        if isinstance(parsed, SymbolQueryNamePathSelector):
+            return NavigationNamePathSelector(
+                segments=tuple(NavigationPathSegment(name=seg.name, overload_index=seg.overload_index) for seg in parsed.segments),
+                match_mode=match_mode,
+            )
+        return NavigationQualifiedNameSelector(
+            qualified_path=parsed.qualified_path,
+            overload_index=parsed.overload_index,
+            local_segments=tuple(NavigationPathSegment(name=seg.name, overload_index=seg.overload_index) for seg in parsed.local_segments),
+            match_mode=match_mode,
+        )
+
+    def resolve_references(
+        self,
+        target: NavigationReferenceTarget,
+        *,
+        include_declaration: bool = False,
+        include_imports: bool = False,
+        include_body: bool = False,
+    ) -> AuthoritativeReferencesResult:
+        session = self._ls._require_protocol_session()
+        if not session.index_workspace:
+            return AuthoritativeReferencesResult(
+                status="unsupported",
+                target=None,
+                symbol_scope="workspace",
+                reason="MATLAB workspace indexing (index_workspace) is disabled; cross-file reference search is unavailable.",
+            )
+        if type(include_declaration) is not bool:
+            raise TypeError(f"include_declaration must be bool, got {include_declaration!r}.")
+        if type(include_imports) is not bool:
+            raise TypeError(f"include_imports must be bool, got {include_imports!r}.")
+
+        if isinstance(target, BoundPositionTarget):
+            self._admit_local_input_path(target.source.relative_path)
+            wire_target = self._encode_bound_position_target(target)
+        elif isinstance(target, NamedReferenceTarget):
+            _abs_path, _rel_path, uri = self._admit_local_input_path(target.relative_path)
+            wire_target = {
+                "kind": "name",
+                "uri": uri,
+                "selector": self._encode_named_selector(target.selector),
+            }
+        else:
+            raise TypeError(f"Expected BoundPositionTarget or NamedReferenceTarget, got {type(target).__name__}.")
+
+        payload = {
+            "target": wire_target,
+            "includeDeclaration": include_declaration,
+            "includeImports": include_imports,
+        }
+        try:
+            raw_response = self._ls.server.send_request(self.METHOD_REFERENCES, payload)
+        except SolidLSPException as exc:
+            self._raise_if_target_selection_error(exc)
+            raise
+
+        return self._decode_and_admit_references_response(raw_response, include_body=include_body)
+
+    # ------------------------------------------------------------------
+    # Wire encoding
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def _encode_source_record(cls, source: SymbolSourceSnapshot) -> dict[str, Any]:
+        if isinstance(source.evidence, OpenSourceEvidence):
+            return {
+                "uri": source.uri,
+                "lifecycleState": "open",
+                "openVersion": source.evidence.open_version,
+                "textUtf8Sha256": source.evidence.text_utf8_sha256,
+            }
+        return {
+            "uri": source.uri,
+            "lifecycleState": "closed",
+            "rawByteSha256": source.evidence.raw_byte_sha256,
+        }
+
+    @classmethod
+    def _encode_bound_position_target(cls, target: BoundPositionTarget) -> dict[str, Any]:
+        return {
+            "kind": "position",
+            "source": cls._encode_source_record(target.source),
+            "position": target.position.to_lsp_position(),
+        }
+
+    @staticmethod
+    def _encode_path_segment(segment: NavigationPathSegment) -> dict[str, Any]:
+        encoded: dict[str, Any] = {"name": segment.name}
+        if segment.overload_index is not None:
+            encoded["overloadIndex"] = segment.overload_index
+        return encoded
+
+    @classmethod
+    def _encode_named_selector(cls, selector: NamedNavigationSelector) -> dict[str, Any]:
+        if isinstance(selector, NavigationNamePathSelector):
+            return {
+                "kind": "namePath",
+                "segments": [cls._encode_path_segment(seg) for seg in selector.segments],
+                "matchMode": selector.match_mode,
+            }
+        encoded: dict[str, Any] = {
+            "kind": "qualifiedName",
+            "qualifiedPath": selector.qualified_path,
+            "matchMode": selector.match_mode,
+        }
+        if selector.overload_index is not None:
+            encoded["overloadIndex"] = selector.overload_index
+        if selector.local_segments:
+            encoded["localSegments"] = [cls._encode_path_segment(seg) for seg in selector.local_segments]
+        return encoded
+
+    # ------------------------------------------------------------------
+    # Structured target-selection error mapping
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _raise_if_target_selection_error(exc: SolidLSPException) -> None:
+        cause = exc.cause
+        if not isinstance(cause, LSPError) or cause.code != LSPErrorCodes.RequestFailed:
+            return
+        data = getattr(cause, "data", None)
+        if not isinstance(data, dict):
+            return
+        reason = data.get("reason")
+        if reason not in ("target_not_found", "target_ambiguous", "target_incomplete"):
+            return
+
+        message = data.get("message")
+        if not isinstance(message, str) or not message.strip():
+            raise SolidLSPException(f"Invalid matlab/referencesWithStatus selection error data: missing message ({data!r}).")
+
+        # validate closed error-data keys strictly
+        allowed_keys = {"reason", "message"}
+        if reason == "target_ambiguous":
+            allowed_keys.add("candidates")
+        elif reason == "target_incomplete":
+            allowed_keys.add("failedFiles")
+        unknown_keys = set(data.keys()) - allowed_keys
+        if unknown_keys:
+            raise SolidLSPException(f"Invalid matlab/referencesWithStatus selection error data: unexpected keys {sorted(unknown_keys)}.")
+
+        if reason == "target_ambiguous" and "candidates" in data:
+            raw_cands = data["candidates"]
+            if not isinstance(raw_cands, list):
+                raise SolidLSPException("Invalid selection error data: 'candidates' must be a list.")
+            labels: list[str] = []
+            for item in raw_cands:
+                if not isinstance(item, dict) or set(item.keys()) != {"label", "uri"}:
+                    raise SolidLSPException(f"Invalid selection error candidate record: {item!r}.")
+                if not isinstance(item["label"], str) or not item["label"] or not isinstance(item["uri"], str) or not item["uri"]:
+                    raise SolidLSPException(f"Invalid selection error candidate values: {item!r}.")
+                labels.append(item["label"])
+            suffix = f" Candidates: {', '.join(labels)}." if labels else ""
+            raise ValueError(f"{message}{suffix}") from exc
+
+        if reason == "target_incomplete" and "failedFiles" in data:
+            raw_failed = data["failedFiles"]
+            if not isinstance(raw_failed, list):
+                raise SolidLSPException("Invalid selection error data: 'failedFiles' must be a list.")
+            details: list[str] = []
+            for item in raw_failed:
+                if not isinstance(item, dict) or set(item.keys()) != {"uri", "reason"}:
+                    raise SolidLSPException(f"Invalid selection error failedFiles record: {item!r}.")
+                if not isinstance(item["uri"], str) or not item["uri"] or not isinstance(item["reason"], str) or not item["reason"]:
+                    raise SolidLSPException(f"Invalid selection error failedFiles values: {item!r}.")
+                details.append(f"{item['uri']} ({item['reason']})")
+            suffix = f" Failed files: {', '.join(details)}." if details else ""
+            raise ValueError(f"{message}{suffix}") from exc
+
+        raise ValueError(message) from exc
+
+    # ------------------------------------------------------------------
+    # Local path admission
+    # ------------------------------------------------------------------
+
+    def _admit_local_input_path(self, relative_file_path: str) -> tuple[str, str, str]:
+        raw_posix = relative_file_path.replace("\\", "/")
+        if not relative_file_path or os.path.isabs(relative_file_path) or ".." in pathlib.PurePosixPath(raw_posix).parts:
+            raise ValueError(f"relative_file_path must be a clean repository-relative path without '..': {relative_file_path!r}")
+
+        repo_root = self._ls.repository_root_path
+        abs_path = os.path.normpath(os.path.join(repo_root, relative_file_path))
+        is_trusted = bool(getattr(self._ls.config, "is_project_trusted", False))
+
+        if not self._ls._is_path_within_folder(abs_path, repo_root):
+            raise ValueError(f"Path {relative_file_path!r} resolves outside the repository root.")
+
+        if not is_trusted:
+            if self._ls._has_symlink_or_junction_on_path(repo_root, abs_path):
+                raise ValueError(f"Path {relative_file_path!r} traverses a symlink/junction in an untrusted project.")
+            try:
+                resolved_abs = str(pathlib.Path(abs_path).resolve())
+                resolved_root = str(pathlib.Path(repo_root).resolve())
+                if not self._ls._is_path_within_folder(resolved_abs, resolved_root):
+                    raise ValueError(f"Path {relative_file_path!r} resolves outside the repository root in an untrusted project.")
+            except OSError as exc:
+                raise ValueError(f"Path {relative_file_path!r} cannot be resolved safely: {exc}") from exc
+
+        rel_clean = os.path.relpath(abs_path, repo_root)
+        if self._ls.is_ignored_path(rel_clean, check_path_for_ignored_dirnames=True):
+            raise ValueError(f"Path {relative_file_path!r} is ignored by project policy.")
+
+        uri = pathlib.Path(abs_path).as_uri()
+        return abs_path, rel_clean, uri
+
+    def _check_uri_admission(self, uri: str) -> tuple[tuple[str, str] | None, str | None]:
+        """
+        Checks Serena's project admission policy for a response ``file://`` URI.
+
+        :return: ``((abs_path, rel_path), None)`` if admitted, or ``(None, rejection_reason)``
+        """
+        all_folders = list(getattr(self._ls, "_abs_workspace_folders_all", None) or [self._ls.repository_root_path])
+        is_trusted = bool(getattr(self._ls.config, "is_project_trusted", False))
+
+        try:
+            abs_path = PathUtils.uri_to_path(uri)
+        except Exception:
+            return None, "outside_repository"
+        if not os.path.exists(abs_path):
+            return None, "nonexistent_path"
+
+        matched_folder: str | None = None
+        for folder in all_folders:
+            if self._ls._is_path_within_folder(abs_path, folder):
+                matched_folder = folder
+                break
+        if matched_folder is None:
+            return None, "outside_repository"
+
+        if not is_trusted and self._ls._has_symlink_or_junction_on_path(matched_folder, abs_path):
+            return None, "outside_repository"
+        try:
+            resolved_abs = str(pathlib.Path(abs_path).resolve())
+            resolved_folder = str(pathlib.Path(matched_folder).resolve())
+            if not self._ls._is_path_within_folder(resolved_abs, resolved_folder):
+                return None, "outside_repository"
+        except OSError:
+            return None, "nonexistent_path"
+
+        try:
+            rel_path = os.path.relpath(abs_path, self._ls.repository_root_path)
+        except ValueError:
+            return None, "outside_repository"
+
+        if not rel_path.startswith(".."):
+            if self._ls.is_ignored_path(rel_path, check_path_for_ignored_dirnames=True):
+                return None, "ignored_path"
+        else:
+            try:
+                ws_rel = os.path.relpath(abs_path, matched_folder)
+            except ValueError:
+                ws_rel = ""
+            if ws_rel and not ws_rel.startswith(".."):
+                if self._ls.is_ignored_path(ws_rel, check_path_for_ignored_dirnames=True, root_path=matched_folder):
+                    return None, "ignored_path"
+
+        return (abs_path, rel_path), None
+
+    # ------------------------------------------------------------------
+    # Strict primitive wire validators
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _proto_err(method: str, detail: str) -> SolidLSPException:
+        return SolidLSPException(f"Invalid {method} response: {detail}")
+
+    @classmethod
+    def _parse_pos(cls, raw: object, method: str, ctx: str) -> NavigationPosition:
+        if not isinstance(raw, dict):
+            raise cls._proto_err(method, f"{ctx} must have exact keys ['character', 'line'].")
+        obj = cast(dict[str, Any], raw)
+        if set(obj.keys()) != {"line", "character"}:
+            raise cls._proto_err(method, f"{ctx} must have exact keys ['character', 'line'].")
+        line = obj["line"]
+        character = obj["character"]
+        if type(line) is not int or line < 0 or type(character) is not int or character < 0:
+            raise cls._proto_err(method, f"{ctx} coordinates must be non-negative integers.")
+        return NavigationPosition(line=line, character=character)
+
+    @classmethod
+    def _parse_range(cls, raw: object, method: str, ctx: str) -> NavigationRange:
+        if not isinstance(raw, dict):
+            raise cls._proto_err(method, f"{ctx} must have exact keys ['end', 'start'].")
+        obj = cast(dict[str, Any], raw)
+        if set(obj.keys()) != {"start", "end"}:
+            raise cls._proto_err(method, f"{ctx} must have exact keys ['end', 'start'].")
+        start = cls._parse_pos(obj["start"], method, f"{ctx}.start")
+        end = cls._parse_pos(obj["end"], method, f"{ctx}.end")
+        if (start.line, start.character) > (end.line, end.character):
+            raise cls._proto_err(method, f"{ctx} is reversed.")
+        return NavigationRange(start=start, end=end)
+
+    @classmethod
+    def _parse_sources_table(cls, raw_sources: object, method: str) -> dict[str, tuple[str, SymbolSourceEvidence]]:
+        if not isinstance(raw_sources, list):
+            raise cls._proto_err(method, "'sources' must be a list.")
+        parsed: dict[str, tuple[str, SymbolSourceEvidence]] = {}
+        for idx, raw_item in enumerate(raw_sources):
+            if not isinstance(raw_item, dict):
+                raise cls._proto_err(method, f"sources[{idx}] must be an object.")
+            item = cast(dict[str, Any], raw_item)
+            uri = item.get("uri")
+            if not isinstance(uri, str) or not uri.lower().startswith("file://"):
+                raise cls._proto_err(method, f"sources[{idx}].uri must be a file:// URI.")
+            if uri in parsed:
+                raise cls._proto_err(method, f"duplicate source record for URI {uri!r}.")
+            lifecycle = item.get("lifecycleState")
+            keys = set(item.keys())
+            if lifecycle == "open":
+                if keys != _OPEN_SOURCE_KEYS:
+                    raise cls._proto_err(method, f"sources[{idx}] open keys {sorted(keys)} != {sorted(_OPEN_SOURCE_KEYS)}.")
+                ver = item["openVersion"]
+                if type(ver) is not int or not (LSP_INT32_MIN <= ver <= LSP_INT32_MAX):
+                    raise cls._proto_err(method, f"sources[{idx}].openVersion must be int32.")
+                sha = item["textUtf8Sha256"]
+                if not isinstance(sha, str) or not _SHA256_HEX_RE.fullmatch(sha):
+                    raise cls._proto_err(method, f"sources[{idx}].textUtf8Sha256 must be 64-char lowercase hex.")
+                evidence: SymbolSourceEvidence = OpenSourceEvidence(open_version=ver, text_utf8_sha256=sha)
+            elif lifecycle == "closed":
+                if keys != _CLOSED_SOURCE_KEYS:
+                    raise cls._proto_err(method, f"sources[{idx}] closed keys {sorted(keys)} != {sorted(_CLOSED_SOURCE_KEYS)}.")
+                sha = item["rawByteSha256"]
+                if not isinstance(sha, str) or not _SHA256_HEX_RE.fullmatch(sha):
+                    raise cls._proto_err(method, f"sources[{idx}].rawByteSha256 must be 64-char lowercase hex.")
+                evidence = DiskSourceEvidence(raw_byte_sha256=sha)
+            else:
+                raise cls._proto_err(method, f"sources[{idx}].lifecycleState must be 'open' or 'closed'.")
+            parsed[uri] = (uri, evidence)
+        return parsed
+
+    @classmethod
+    def _parse_entities_table(cls, raw_entities: object, method: str) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+        if not isinstance(raw_entities, list):
+            raise cls._proto_err(method, "'entities' must be a list.")
+        ordered: list[dict[str, Any]] = []
+        by_id: dict[str, dict[str, Any]] = {}
+        for idx, raw_item in enumerate(raw_entities):
+            if not isinstance(raw_item, dict):
+                raise cls._proto_err(method, f"entities[{idx}] must be an object.")
+            item = cast(dict[str, Any], raw_item)
+            kind = item.get("entityKind")
+            if not isinstance(kind, str) or kind not in _OPTIONAL_ENTITY_KEYS_BY_KIND:
+                raise cls._proto_err(method, f"entities[{idx}].entityKind invalid: {kind!r}.")
+
+            keys = set(item.keys())
+            missing = _COMMON_ENTITY_KEYS - keys
+            if missing:
+                raise cls._proto_err(method, f"entities[{idx}] missing required keys {sorted(missing)}.")
+            allowed = _COMMON_ENTITY_KEYS | _OPTIONAL_ENTITY_KEYS_BY_KIND[kind]
+            extra = keys - allowed
+            if extra:
+                raise cls._proto_err(method, f"entities[{idx}] ({kind}) has disallowed keys {sorted(extra)}.")
+
+            for k in keys:
+                if item[k] is None:
+                    raise cls._proto_err(method, f"entities[{idx}].{k} must not be null.")
+
+            eid = item["id"]
+            if not isinstance(eid, str) or not eid:
+                raise cls._proto_err(method, f"entities[{idx}].id must be a non-empty string.")
+            if eid in by_id:
+                raise cls._proto_err(method, f"duplicate entity id {eid!r}.")
+
+            uri = item["uri"]
+            if not isinstance(uri, str) or not uri.lower().startswith("file://"):
+                raise cls._proto_err(method, f"entities[{idx}].uri must be a file:// URI.")
+            name = item["name"]
+            name_path = item["namePath"]
+            container_name = item["containerName"]
+            if (
+                not isinstance(name, str)
+                or not name
+                or not isinstance(name_path, str)
+                or not name_path
+                or not isinstance(container_name, str)
+            ):
+                raise cls._proto_err(method, f"entities[{idx}] has invalid name/namePath/containerName.")
+
+            sym_kind = item["symbolKind"]
+            if type(sym_kind) is not int or sym_kind not in _VALID_SYMBOL_KIND_VALUES:
+                raise cls._proto_err(method, f"entities[{idx}].symbolKind invalid: {sym_kind!r}.")
+
+            ent_range = cls._parse_range(item["range"], method, f"entities[{idx}].range")
+            sel_range = cls._parse_range(item["selectionRange"], method, f"entities[{idx}].selectionRange")
+
+            qual_name: str | None = None
+            if "qualifiedName" in item:
+                if not isinstance(item["qualifiedName"], str) or not item["qualifiedName"]:
+                    raise cls._proto_err(method, f"entities[{idx}].qualifiedName must be a non-empty string.")
+                qual_name = item["qualifiedName"]
+
+            overload_idx: int | None = None
+            if "overloadIndex" in item:
+                ov = item["overloadIndex"]
+                if type(ov) is not int or ov < 0:
+                    raise cls._proto_err(method, f"entities[{idx}].overloadIndex must be a non-negative int.")
+                overload_idx = ov
+
+            decl_role: NavigationDeclarationRole | None = None
+            if "declarationRole" in item:
+                dr = item["declarationRole"]
+                if not isinstance(dr, str) or dr not in _VALID_DECLARATION_ROLES:
+                    raise cls._proto_err(method, f"entities[{idx}].declarationRole invalid: {dr!r}.")
+                decl_role = cast(NavigationDeclarationRole, dr)
+
+            parsed_ent = {
+                "id": eid,
+                "entityKind": cast(NavigationEntityKind, kind),
+                "uri": uri,
+                "name": name,
+                "namePath": name_path,
+                "containerName": container_name,
+                "symbolKind": SymbolKind(sym_kind),
+                "range": ent_range,
+                "selectionRange": sel_range,
+                "qualifiedName": qual_name,
+                "overloadIndex": overload_idx,
+                "declarationRole": decl_role,
+            }
+            ordered.append(parsed_ent)
+            by_id[eid] = parsed_ent
+        return ordered, by_id
+
+    @classmethod
+    def _parse_external_target(cls, raw: object, method: str, ctx: str) -> ExternalNavigationTarget:
+        if not isinstance(raw, dict):
+            raise cls._proto_err(method, f"{ctx} must be an object.")
+        obj = cast(dict[str, Any], raw)
+        keys = set(obj.keys())
+        if "qualifiedName" not in keys:
+            raise cls._proto_err(method, f"{ctx} missing required key 'qualifiedName'.")
+        extra = keys - _EXTERNAL_TARGET_ALLOWED_KEYS
+        if extra:
+            raise cls._proto_err(method, f"{ctx} has disallowed keys {sorted(extra)}.")
+        for k in keys:
+            if obj[k] is None:
+                raise cls._proto_err(method, f"{ctx}.{k} must not be null.")
+        qname = obj["qualifiedName"]
+        if not isinstance(qname, str) or not qname.strip():
+            raise cls._proto_err(method, f"{ctx}.qualifiedName must be a non-empty string.")
+        uri = obj.get("uri")
+        if uri is not None and (not isinstance(uri, str) or not uri):
+            raise cls._proto_err(method, f"{ctx}.uri must be a non-empty string.")
+        fs_path = obj.get("fsPath")
+        if fs_path is not None and (not isinstance(fs_path, str) or not fs_path):
+            raise cls._proto_err(method, f"{ctx}.fsPath must be a non-empty string.")
+        kind = obj.get("kind")
+        if kind is not None and (not isinstance(kind, str) or kind not in _VALID_EXTERNAL_KINDS):
+            raise cls._proto_err(method, f"{ctx}.kind invalid: {kind!r}.")
+        return ExternalNavigationTarget(qualified_name=qname, uri=uri, fs_path=fs_path, kind=kind)
+
+    @classmethod
+    def _parse_string_list(cls, raw: object, method: str, field_name: str) -> list[str]:
+        if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+            raise cls._proto_err(method, f"'{field_name}' must be a list of strings.")
+        return [cast(str, x) for x in raw]
+
+    @classmethod
+    def _parse_unresolved_candidates(cls, raw: object, method: str) -> list[NavigationUnresolvedCandidate]:
+        if not isinstance(raw, list):
+            raise cls._proto_err(method, "'unresolvedCandidates' must be a list.")
+        out: list[NavigationUnresolvedCandidate] = []
+        for idx, raw_item in enumerate(raw):
+            if not isinstance(raw_item, dict):
+                raise cls._proto_err(method, f"unresolvedCandidates[{idx}] has invalid keys.")
+            item = cast(dict[str, Any], raw_item)
+            if set(item.keys()) != {"uri", "range", "expression", "reason"}:
+                raise cls._proto_err(method, f"unresolvedCandidates[{idx}] has invalid keys.")
+            uri = item["uri"]
+            expr = item["expression"]
+            reason = item["reason"]
+            if not isinstance(uri, str) or not isinstance(expr, str) or not isinstance(reason, str):
+                raise cls._proto_err(method, f"unresolvedCandidates[{idx}] has non-string fields.")
+            rng = cls._parse_range(item["range"], method, f"unresolvedCandidates[{idx}].range")
+            out.append(NavigationUnresolvedCandidate(uri=uri, range=rng, expression=expr, reason=reason))
+        return out
+
+    # ------------------------------------------------------------------
+    # Materialization with source verification
+    # ------------------------------------------------------------------
+
+    def _materialize_entity(
+        self,
+        raw_ent: dict[str, Any],
+        snapshot: SymbolSourceSnapshot,
+        *,
+        include_body: bool,
+        views_cache: dict[str, VerifiedSourceView],
+    ) -> NavigationEntity:
+        body: SymbolBody | None = None
+        if include_body:
+            verified_view = self._ls._get_verified_source_view(snapshot, views_cache)
+            ent_range: NavigationRange = raw_ent["range"]
+            start_line, start_col, end_line, end_col = verified_view.resolve_analysis_range(
+                ent_range.start.line,
+                ent_range.start.character,
+                ent_range.end.line,
+                ent_range.end.character,
+            )
+            body = SymbolBody(verified_view.analysis_lines, start_line, start_col, end_line, end_col)
+
+        return NavigationEntity(
+            id=raw_ent["id"],
+            entity_kind=raw_ent["entityKind"],
+            uri=raw_ent["uri"],
+            relative_path=snapshot.relative_path,
+            absolute_path=snapshot.absolute_path,
+            name=raw_ent["name"],
+            name_path=raw_ent["namePath"],
+            container_name=raw_ent["containerName"],
+            symbol_kind=raw_ent["symbolKind"],
+            range=raw_ent["range"],
+            selection_range=raw_ent["selectionRange"],
+            source_snapshot=snapshot,
+            qualified_name=raw_ent["qualifiedName"],
+            overload_index=raw_ent["overloadIndex"],
+            declaration_role=raw_ent["declarationRole"],
+            body=body,
+        )
+
+    # ------------------------------------------------------------------
+    # Definition v6 response decoding & admission
+    # ------------------------------------------------------------------
+
+    def _decode_and_admit_definition_response(
+        self,
+        response: object,
+        *,
+        include_body: bool,
+    ) -> AuthoritativeDefinitionResult:
+        method = self.METHOD_DEFINITION
+        if not isinstance(response, dict):
+            raise self._proto_err(method, f"expected object, got {type(response).__name__}.")
+        payload = cast(dict[str, Any], response)
+        status = payload.get("status")
+        if status not in ("resolved", "external", "ambiguous", "unsupported", "not_found"):
+            raise self._proto_err(method, f"invalid status {status!r}.")
+        keys = set(payload.keys())
+        for k in keys:
+            if payload[k] is None:
+                raise self._proto_err(method, f"field '{k}' must not be null.")
+
+        sources_raw = self._parse_sources_table(payload.get("sources"), method)
+        entities_ordered, entities_by_id = self._parse_entities_table(payload.get("entities"), method)
+
+        if status == "resolved":
+            if keys != {"status", "declarationIds", "entities", "sources"}:
+                raise self._proto_err(method, f"resolved keys {sorted(keys)} do not match exact v6 schema.")
+            raw_decl_ids = payload["declarationIds"]
+            if not isinstance(raw_decl_ids, list) or not raw_decl_ids or not all(isinstance(x, str) and x for x in raw_decl_ids):
+                raise self._proto_err(method, "'declarationIds' must be a non-empty list of entity IDs.")
+            if len(set(raw_decl_ids)) != len(raw_decl_ids):
+                raise self._proto_err(method, "'declarationIds' contains duplicate entity IDs.")
+            referenced_ids = set(raw_decl_ids)
+            if referenced_ids != set(entities_by_id.keys()):
+                raise self._proto_err(method, "entity table must match referenced declarationIds 1-to-1.")
+            needed_uris = {entities_by_id[eid]["uri"] for eid in raw_decl_ids}
+            if needed_uris != set(sources_raw.keys()):
+                raise self._proto_err(method, "sources table must cover all referenced entity URIs with no unused entries.")
+
+            # enforce project admission on EVERY resolved declaration (refusal is terminal ValueError, never not_found)
+            snapshots_by_uri: dict[str, SymbolSourceSnapshot] = {}
+            for uri, (_, evidence) in sources_raw.items():
+                admitted, reject_reason = self._check_uri_admission(uri)
+                if admitted is None:
+                    raise ValueError(f"Resolved declaration at '{uri}' was rejected by project admission policy ({reject_reason}).")
+                abs_path, rel_path = admitted
+                snapshots_by_uri[uri] = SymbolSourceSnapshot(
+                    uri=uri,
+                    absolute_path=abs_path,
+                    relative_path=rel_path,
+                    evidence=evidence,
+                )
+
+            views_cache: dict[str, VerifiedSourceView] = {}
+            declarations = tuple(
+                self._materialize_entity(
+                    entities_by_id[eid],
+                    snapshots_by_uri[entities_by_id[eid]["uri"]],
+                    include_body=include_body,
+                    views_cache=views_cache,
+                )
+                for eid in raw_decl_ids
+            )
+            return AuthoritativeDefinitionResult(status="resolved", declarations=declarations)
+
+        if status == "external":
+            if keys != {"status", "externalTarget", "reason", "entities", "sources"}:
+                raise self._proto_err(method, f"external keys {sorted(keys)} do not match exact v6 schema.")
+            if entities_ordered or sources_raw:
+                raise self._proto_err(method, "external status requires empty entities and sources.")
+            reason = payload["reason"]
+            if not isinstance(reason, str) or not reason.strip():
+                raise self._proto_err(method, "external status requires a non-empty reason.")
+            ext_target = self._parse_external_target(payload["externalTarget"], method, "externalTarget")
+            return AuthoritativeDefinitionResult(status="external", reason=reason, external_target=ext_target)
+
+        if status == "unsupported":
+            if keys != {"status", "reason", "entities", "sources"}:
+                raise self._proto_err(method, f"unsupported keys {sorted(keys)} do not match exact v6 schema.")
+            if entities_ordered or sources_raw:
+                raise self._proto_err(method, "unsupported status requires empty entities and sources.")
+            reason = payload["reason"]
+            if not isinstance(reason, str) or not reason.strip():
+                raise self._proto_err(method, "unsupported status requires a non-empty reason.")
+            return AuthoritativeDefinitionResult(status="unsupported", reason=reason)
+
+        if status == "not_found":
+            allowed_nf = {"status", "entities", "sources", "reason"}
+            if not {"status", "entities", "sources"}.issubset(keys) or not keys.issubset(allowed_nf):
+                raise self._proto_err(method, f"not_found keys {sorted(keys)} do not match exact v6 schema.")
+            if entities_ordered or sources_raw:
+                raise self._proto_err(method, "not_found status requires empty entities and sources.")
+            reason_nf: str | None = None
+            if "reason" in payload:
+                r = payload["reason"]
+                if not isinstance(r, str) or not r.strip():
+                    raise self._proto_err(method, "not_found.reason must be a non-empty string when present.")
+                reason_nf = r
+            return AuthoritativeDefinitionResult(status="not_found", reason=reason_nf)
+
+        # status == "ambiguous"
+        if keys != {"status", "reason", "candidates", "entities", "sources"}:
+            raise self._proto_err(method, f"ambiguous keys {sorted(keys)} do not match exact v6 schema.")
+        reason = payload["reason"]
+        if not isinstance(reason, str) or not reason.strip():
+            raise self._proto_err(method, "ambiguous status requires a non-empty reason.")
+        raw_candidates = payload["candidates"]
+        if not isinstance(raw_candidates, list) or not raw_candidates:
+            raise self._proto_err(method, "ambiguous status requires a non-empty candidates list.")
+
+        referenced_local_ids: set[str] = set()
+        parsed_cand_specs: list[tuple[str, Any]] = []
+        for idx, raw_cand in enumerate(raw_candidates):
+            if not isinstance(raw_cand, dict):
+                raise self._proto_err(method, f"candidates[{idx}] must be an object.")
+            rc = cast(dict[str, Any], raw_cand)
+            ckind = rc.get("kind")
+            label = rc.get("label")
+            if not isinstance(label, str) or not label.strip():
+                raise self._proto_err(method, f"candidates[{idx}].label must be a non-empty string.")
+            if ckind == "local":
+                if set(rc.keys()) != {"kind", "label", "entityId"}:
+                    raise self._proto_err(method, f"candidates[{idx}] local candidate has invalid keys.")
+                eid = rc["entityId"]
+                if not isinstance(eid, str) or eid not in entities_by_id:
+                    raise self._proto_err(method, f"candidates[{idx}].entityId {eid!r} not found in entities.")
+                referenced_local_ids.add(eid)
+                parsed_cand_specs.append(("local", (label, eid)))
+            elif ckind == "external":
+                if set(rc.keys()) != {"kind", "label", "externalTarget"}:
+                    raise self._proto_err(method, f"candidates[{idx}] external candidate has invalid keys.")
+                ext = self._parse_external_target(rc["externalTarget"], method, f"candidates[{idx}].externalTarget")
+                parsed_cand_specs.append(("external", (label, ext)))
+            else:
+                raise self._proto_err(method, f"candidates[{idx}].kind must be 'local' or 'external'.")
+
+        if referenced_local_ids != set(entities_by_id.keys()):
+            raise self._proto_err(method, "ambiguous entities table must match local candidate entityIds 1-to-1.")
+        needed_uris = {entities_by_id[eid]["uri"] for eid in referenced_local_ids}
+        if needed_uris != set(sources_raw.keys()):
+            raise self._proto_err(method, "ambiguous sources table must match local candidate entity URIs 1-to-1.")
+
+        snapshots_by_uri = {}
+        for uri, (_, evidence) in sources_raw.items():
+            admitted, reject_reason = self._check_uri_admission(uri)
+            if admitted is None:
+                raise ValueError(f"Ambiguous local candidate at '{uri}' was rejected by project admission policy ({reject_reason}).")
+            abs_path, rel_path = admitted
+            snapshots_by_uri[uri] = SymbolSourceSnapshot(uri=uri, absolute_path=abs_path, relative_path=rel_path, evidence=evidence)
+
+        views_cache = {}
+        mat_by_id: dict[str, NavigationEntity] = {}
+        candidates_out: list[NavigationDefinitionCandidate] = []
+        for kind_tag, spec in parsed_cand_specs:
+            if kind_tag == "local":
+                label, eid = spec
+                if eid not in mat_by_id:
+                    raw_ent = entities_by_id[eid]
+                    mat_by_id[eid] = self._materialize_entity(
+                        raw_ent,
+                        snapshots_by_uri[raw_ent["uri"]],
+                        include_body=False,
+                        views_cache=views_cache,
+                    )
+                candidates_out.append(LocalDefinitionCandidate(label=label, entity=mat_by_id[eid]))
+            else:
+                label, ext = spec
+                candidates_out.append(
+                    ExternalDefinitionCandidate(
+                        label=label,
+                        qualified_name=ext.qualified_name,
+                        uri=ext.uri,
+                        fs_path=ext.fs_path,
+                        kind=ext.kind,
+                    )
+                )
+
+        return AuthoritativeDefinitionResult(status="ambiguous", reason=reason, candidates=tuple(candidates_out))
+
+    # ------------------------------------------------------------------
+    # References v6 response decoding & admission
+    # ------------------------------------------------------------------
+
+    def _decode_and_admit_references_response(
+        self,
+        response: object,
+        *,
+        include_body: bool,
+    ) -> AuthoritativeReferencesResult:
+        method = self.METHOD_REFERENCES
+        if not isinstance(response, dict):
+            raise self._proto_err(method, f"expected object, got {type(response).__name__}.")
+        payload = cast(dict[str, Any], response)
+        status = payload.get("status")
+        if status not in ("complete", "partial", "unsupported"):
+            raise self._proto_err(method, f"invalid status {status!r}.")
+        keys = set(payload.keys())
+        for k in keys:
+            if payload[k] is None:
+                raise self._proto_err(method, f"field '{k}' must not be null.")
+
+        sources_raw = self._parse_sources_table(payload.get("sources"), method)
+        entities_ordered, entities_by_id = self._parse_entities_table(payload.get("entities"), method)
+        failed_files = self._parse_string_list(payload.get("failedFiles"), method, "failedFiles")
+        skipped_files = self._parse_string_list(payload.get("skippedFiles"), method, "skippedFiles")
+        unresolved_candidates = self._parse_unresolved_candidates(payload.get("unresolvedCandidates"), method)
+
+        raw_occurrences = payload.get("occurrences")
+        if not isinstance(raw_occurrences, list):
+            raise self._proto_err(method, "'occurrences' must be a list.")
+
+        # validate top-level closed key sets per status variant
+        target_entity_id: str | None = None
+        symbol_scope: ReferenceSymbolScope | None = None
+        reason: str | None = None
+
+        if status == "complete":
+            expected_keys = {
+                "status",
+                "targetEntityId",
+                "symbolScope",
+                "entities",
+                "sources",
+                "occurrences",
+                "failedFiles",
+                "skippedFiles",
+                "unresolvedCandidates",
+            }
+            if keys != expected_keys:
+                raise self._proto_err(method, f"complete keys {sorted(keys)} != {sorted(expected_keys)}.")
+            if failed_files or skipped_files or unresolved_candidates:
+                raise self._proto_err(method, "complete status forbids non-empty failedFiles/skippedFiles/unresolvedCandidates.")
+            target_entity_id = payload["targetEntityId"]
+            symbol_scope = payload["symbolScope"]
+        elif status == "partial":
+            expected_keys = {
+                "status",
+                "targetEntityId",
+                "symbolScope",
+                "reason",
+                "entities",
+                "sources",
+                "occurrences",
+                "failedFiles",
+                "skippedFiles",
+                "unresolvedCandidates",
+            }
+            if keys != expected_keys:
+                raise self._proto_err(method, f"partial keys {sorted(keys)} != {sorted(expected_keys)}.")
+            r = payload["reason"]
+            if not isinstance(r, str) or not r.strip():
+                raise self._proto_err(method, "partial status requires a non-empty reason.")
+            reason = r
+            target_entity_id = payload["targetEntityId"]
+            symbol_scope = payload["symbolScope"]
+        else:
+            # unsupported: either targetless (forbids targetEntityId and symbolScope) or target-verified
+            base_unsup = {"status", "reason", "entities", "sources", "occurrences", "failedFiles", "skippedFiles", "unresolvedCandidates"}
+            r = payload.get("reason")
+            if not isinstance(r, str) or not r.strip():
+                raise self._proto_err(method, "unsupported status requires a non-empty reason.")
+            reason = r
+            if raw_occurrences:
+                raise self._proto_err(method, "unsupported status forbids non-empty occurrences.")
+            if "targetEntityId" in keys:
+                allowed_unsup = base_unsup | {"targetEntityId", "symbolScope"}
+                if not (base_unsup | {"targetEntityId"}).issubset(keys) or not keys.issubset(allowed_unsup):
+                    raise self._proto_err(method, f"target-verified unsupported keys {sorted(keys)} are invalid.")
+                target_entity_id = payload["targetEntityId"]
+                if "symbolScope" in keys:
+                    symbol_scope = payload["symbolScope"]
+            else:
+                if keys != base_unsup:
+                    raise self._proto_err(method, f"targetless unsupported keys {sorted(keys)} != {sorted(base_unsup)}.")
+                if entities_ordered or sources_raw:
+                    raise self._proto_err(method, "targetless unsupported requires empty entities and sources.")
+
+        if symbol_scope is not None and symbol_scope not in _VALID_SYMBOL_SCOPES:
+            raise self._proto_err(method, f"invalid symbolScope {symbol_scope!r}.")
+        if target_entity_id is not None and (not isinstance(target_entity_id, str) or target_entity_id not in entities_by_id):
+            raise self._proto_err(method, f"targetEntityId {target_entity_id!r} not found in entities.")
+
+        # validate every occurrence and compute exact closure sets
+        referenced_entity_ids: set[str] = set()
+        referenced_uris: set[str] = set()
+        if target_entity_id is not None:
+            referenced_entity_ids.add(target_entity_id)
+            referenced_uris.add(entities_by_id[target_entity_id]["uri"])
+
+        parsed_occs: list[dict[str, Any]] = []
+        for idx, raw_occ_obj in enumerate(raw_occurrences):
+            if not isinstance(raw_occ_obj, dict):
+                raise self._proto_err(method, f"occurrences[{idx}] does not match exact v6 keys.")
+            raw_occ = cast(dict[str, Any], raw_occ_obj)
+            if set(raw_occ.keys()) != {"uri", "range", "source", "isDeclaration", "owner"}:
+                raise self._proto_err(method, f"occurrences[{idx}] does not match exact v6 keys.")
+            occ_uri = raw_occ["uri"]
+            if not isinstance(occ_uri, str) or not occ_uri.lower().startswith("file://"):
+                raise self._proto_err(method, f"occurrences[{idx}].uri must be a file:// URI.")
+            occ_range = self._parse_range(raw_occ["range"], method, f"occurrences[{idx}].range")
+            occ_source = raw_occ["source"]
+            if not isinstance(occ_source, str) or occ_source not in _VALID_OCCURRENCE_SOURCES:
+                raise self._proto_err(method, f"occurrences[{idx}].source invalid: {occ_source!r}.")
+            is_decl = raw_occ["isDeclaration"]
+            if type(is_decl) is not bool:
+                raise self._proto_err(method, f"occurrences[{idx}].isDeclaration must be bool.")
+            raw_owner_obj = raw_occ["owner"]
+            if not isinstance(raw_owner_obj, dict):
+                raise self._proto_err(method, f"occurrences[{idx}].owner must be an object.")
+            raw_owner = cast(dict[str, Any], raw_owner_obj)
+            owner_kind = raw_owner.get("kind")
+            owner_id: str | None = None
+            unresolved_owner_reason: str | None = None
+            if owner_kind == "entity":
+                if set(raw_owner.keys()) != {"kind", "entityId"}:
+                    raise self._proto_err(method, f"occurrences[{idx}].owner entity keys invalid.")
+                eid = raw_owner["entityId"]
+                if not isinstance(eid, str) or eid not in entities_by_id:
+                    raise self._proto_err(method, f"occurrences[{idx}].owner.entityId {eid!r} not found in entities.")
+                if entities_by_id[eid]["uri"] != occ_uri:
+                    raise self._proto_err(
+                        method,
+                        f"occurrences[{idx}] owner entity URI {entities_by_id[eid]['uri']!r} != occurrence URI {occ_uri!r}.",
+                    )
+                owner_id = eid
+                referenced_entity_ids.add(eid)
+                referenced_uris.add(entities_by_id[eid]["uri"])
+            elif owner_kind == "unresolved":
+                if set(raw_owner.keys()) != {"kind", "reason"}:
+                    raise self._proto_err(method, f"occurrences[{idx}].owner unresolved keys invalid.")
+                or_reason = raw_owner["reason"]
+                if not isinstance(or_reason, str) or not or_reason.strip():
+                    raise self._proto_err(method, f"occurrences[{idx}].owner.reason must be a non-empty string.")
+                if status == "complete":
+                    raise self._proto_err(method, "complete status forbids occurrences with unresolved owners.")
+                unresolved_owner_reason = or_reason
+            else:
+                raise self._proto_err(method, f"occurrences[{idx}].owner.kind must be 'entity' or 'unresolved'.")
+
+            referenced_uris.add(occ_uri)
+            parsed_occs.append(
+                {
+                    "uri": occ_uri,
+                    "range": occ_range,
+                    "source": cast(ReferenceOccurrenceSourceKind, occ_source),
+                    "isDeclaration": is_decl,
+                    "ownerId": owner_id,
+                    "unresolvedOwnerReason": unresolved_owner_reason,
+                }
+            )
+
+        if referenced_entity_ids != set(entities_by_id.keys()):
+            raise self._proto_err(method, "references entity table must match referenced target/owner IDs 1-to-1.")
+        if referenced_uris != set(sources_raw.keys()):
+            raise self._proto_err(method, "references sources table must match referenced URIs 1-to-1.")
+
+        # enforce project admission: target rejection is a terminal local ValueError;
+        # non-target occurrence/owner rejection retains drop evidence and downgrades to partial
+        admitted_snapshots: dict[str, SymbolSourceSnapshot] = {}
+        rejected_reasons: dict[str, str] = {}
+        for uri, (_, evidence) in sources_raw.items():
+            admitted, reject_reason = self._check_uri_admission(uri)
+            if admitted is None:
+                rejected_reasons[uri] = reject_reason or "outside_repository"
+            else:
+                abs_path, rel_path = admitted
+                admitted_snapshots[uri] = SymbolSourceSnapshot(
+                    uri=uri,
+                    absolute_path=abs_path,
+                    relative_path=rel_path,
+                    evidence=evidence,
+                )
+
+        views_cache: dict[str, VerifiedSourceView] = {}
+        target_entity: NavigationEntity | None = None
+        if target_entity_id is not None:
+            target_raw = entities_by_id[target_entity_id]
+            target_uri = target_raw["uri"]
+            if target_uri not in admitted_snapshots:
+                reject_reason = rejected_reasons.get(target_uri, "outside_repository")
+                raise ValueError(f"Selected reference target at '{target_uri}' was rejected by project admission policy ({reject_reason}).")
+            target_entity = self._materialize_entity(
+                target_raw,
+                admitted_snapshots[target_uri],
+                include_body=False,
+                views_cache=views_cache,
+            )
+
+        mat_owners: dict[str, NavigationEntity] = {}
+        if target_entity is not None and not include_body:
+            mat_owners[target_entity.id] = target_entity
+
+        occurrences_out: list[AuthoritativeReferenceOccurrence] = []
+        dropped_locations: list[NavigationDroppedLocation] = []
+
+        # normalize failedFiles, skippedFiles, and unresolvedCandidates through project admission
+        normalized_failed: list[str] = []
+        seen_failed: set[str] = set()
+        for raw_entry in failed_files:
+            _abs, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(raw_entry, require_exists=False)
+            if drop_reason is not None or rel_path is None:
+                dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "invalid_item"))
+                continue
+            key = os.path.normcase(rel_path)
+            if key not in seen_failed:
+                seen_failed.add(key)
+                normalized_failed.append(rel_path)
+
+        normalized_skipped: list[str] = []
+        seen_skipped: set[str] = set()
+        for raw_entry in skipped_files:
+            _abs, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(raw_entry, require_exists=False)
+            if drop_reason is not None or rel_path is None:
+                dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "invalid_item"))
+                continue
+            key = os.path.normcase(rel_path)
+            if key not in seen_skipped:
+                seen_skipped.add(key)
+                normalized_skipped.append(rel_path)
+
+        normalized_candidates: list[NavigationUnresolvedCandidate] = []
+        for cand in unresolved_candidates:
+            _abs, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(cand.uri, require_exists=True)
+            if drop_reason is not None or rel_path is None:
+                dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "invalid_item"))
+                continue
+            normalized_candidates.append(
+                NavigationUnresolvedCandidate(
+                    uri=cand.uri,
+                    relative_path=rel_path,
+                    range=cand.range,
+                    expression=cand.expression,
+                    reason=self._ls._sanitize_reference_reason_text(cand.reason),
+                )
+            )
+
+        for occ in parsed_occs:
+            occ_uri = occ["uri"]
+            if occ_uri not in admitted_snapshots:
+                reject_reason = rejected_reasons.get(occ_uri, "outside_repository")
+                dropped_locations.append(
+                    NavigationDroppedLocation(
+                        uri="",
+                        path=None,
+                        reason=reject_reason,
+                    )
+                )
+                continue
+            occ_snapshot = admitted_snapshots[occ_uri]
+            owner_entity: NavigationEntity | None = None
+            if occ["ownerId"] is not None:
+                oid = occ["ownerId"]
+                if oid not in mat_owners:
+                    mat_owners[oid] = self._materialize_entity(
+                        entities_by_id[oid],
+                        occ_snapshot,
+                        include_body=include_body,
+                        views_cache=views_cache,
+                    )
+                owner_entity = mat_owners[oid]
+            occurrences_out.append(
+                AuthoritativeReferenceOccurrence(
+                    uri=occ_uri,
+                    relative_path=occ_snapshot.relative_path,
+                    absolute_path=occ_snapshot.absolute_path,
+                    range=occ["range"],
+                    source_kind=occ["source"],
+                    is_declaration=occ["isDeclaration"],
+                    source_snapshot=occ_snapshot,
+                    owner=owner_entity,
+                    unresolved_owner_reason=(
+                        self._ls._sanitize_reference_reason_text(occ["unresolvedOwnerReason"])
+                        if occ["unresolvedOwnerReason"] is not None
+                        else None
+                    ),
+                )
+            )
+
+        final_status: ReferenceCompletenessStatus = cast(ReferenceCompletenessStatus, status)
+        if dropped_locations:
+            if final_status == "unsupported":
+                final_reason = self._ls._sanitize_reference_reason_text(reason) if reason is not None else None
+            else:
+                final_status = "partial"
+                final_reason = self._ls._reconstruct_partial_reference_reason(
+                    retained_candidates=[
+                        UnresolvedReferenceCandidate(
+                            uri=c.uri,
+                            relative_path=c.relative_path,
+                            range=c.range.to_lsp_range(),
+                            expression=c.expression,
+                            reason=c.reason,
+                        )
+                        for c in normalized_candidates
+                    ],
+                    retained_failed_files=normalized_failed,
+                    retained_skipped_files=normalized_skipped,
+                    dropped_locations=[
+                        DroppedReferenceLocation(
+                            uri=d.uri,
+                            reason=cast(DroppedLocationReason, d.reason),
+                            path=d.path,
+                        )
+                        for d in dropped_locations
+                    ],
+                )
+        else:
+            final_reason = self._ls._sanitize_reference_reason_text(reason) if reason is not None else None
+
+        return AuthoritativeReferencesResult(
+            status=final_status,
+            target=target_entity,
+            symbol_scope=symbol_scope,
+            occurrences=tuple(occurrences_out),
+            reason=final_reason,
+            failed_files=tuple(normalized_failed),
+            skipped_files=tuple(normalized_skipped),
+            unresolved_candidates=tuple(normalized_candidates),
+            dropped_locations=tuple(dropped_locations),
+        )

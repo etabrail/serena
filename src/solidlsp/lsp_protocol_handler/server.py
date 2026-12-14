@@ -69,16 +69,20 @@ class ProcessLaunchInfo:
 
 
 class LSPError(Exception):
-    def __init__(self, code: ErrorCodes, message: str) -> None:
+    def __init__(self, code: ErrorCodes | int, message: str, data: Any = None) -> None:
         super().__init__(message)
         self.code = code
+        self.data = data
 
     def to_lsp(self) -> StringDict:
-        return {"code": self.code, "message": super().__str__()}
+        res: StringDict = {"code": self.code, "message": super().__str__()}
+        if self.data is not None:
+            res["data"] = self.data
+        return res
 
     @classmethod
     def from_lsp(cls, d: StringDict) -> "LSPError":
-        return LSPError(d["code"], d["message"])
+        return LSPError(d["code"], d["message"], d.get("data"))
 
     def __str__(self) -> str:
         return f"{super().__str__()} ({self.code})"

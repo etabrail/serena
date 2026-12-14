@@ -195,6 +195,28 @@ class VerifiedSourceView:
 
         return line, cp_col
 
+    def extract_line_window(
+        self,
+        line: int,
+        *,
+        context_lines_before: int = 1,
+        context_lines_after: int = 1,
+    ) -> tuple[int, list[str]]:
+        """
+        Extracts a bounded window of lines around ``line`` from the verified analysis view.
+
+        :param line: 0-based target line index
+        :param context_lines_before: number of preceding lines to include
+        :param context_lines_after: number of following lines to include
+        :return: tuple ``(window_start_line, lines)``
+        """
+        num_lines = len(self._analysis_lines)
+        if line < 0 or line >= num_lines:
+            raise StaleSymbolSourceError(f"Line {line} is out of bounds for verified source with {num_lines} lines.")
+        start = max(0, line - max(0, context_lines_before))
+        end = min(num_lines, line + max(0, context_lines_after) + 1)
+        return start, list(self._analysis_lines[start:end])
+
 
 class SymbolSourceVerifier:
     """
@@ -205,6 +227,76 @@ class SymbolSourceVerifier:
     """
 
     _UTF8_SIG_CODEC_NAME: ClassVar[str] = "utf-8-sig"
+
+    @classmethod
+    def capture_current_source(
+        cls,
+        *,
+        uri: str,
+        abs_path: str,
+        relative_path: str,
+        open_buffer: LSPFileBuffer | None,
+    ) -> tuple[SymbolSourceSnapshot, VerifiedSourceView]:
+        """
+        Captures exact source evidence and a matching verified analysis view in a single read
+        without opening a closed file.
+
+        :param uri: canonical ``file://`` URI of the source file
+        :param abs_path: normalized absolute filesystem path
+        :param relative_path: repository-relative path
+        :param open_buffer: active open buffer if open, or ``None`` if closed
+        :return: tuple ``(snapshot, verified_view)`` guaranteed to describe the same source revision
+        """
+        if open_buffer is not None:
+            # capture version and buffer text together without triggering a disk refresh
+            state_before = open_buffer.capture_state()
+            buffer_text = state_before.contents if state_before.contents is not None else open_buffer.contents
+            try:
+                encoded_text = buffer_text.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise StaleSymbolSourceError(f"Open buffer contents for '{relative_path}' cannot be encoded as UTF-8: {exc}") from exc
+
+            text_sha = hashlib.sha256(encoded_text).hexdigest()
+            state_after = open_buffer.capture_state()
+            if state_after.version != state_before.version or (state_after.contents is not None and state_after.contents != buffer_text):
+                raise StaleSymbolSourceError(f"Open buffer for '{relative_path}' changed concurrently during source capture.")
+
+            evidence: SymbolSourceEvidence = OpenSourceEvidence(open_version=state_before.version, text_utf8_sha256=text_sha)
+            leading_bom_offset = 1 if buffer_text.startswith("\ufeff") else 0
+            analysis_text = cls._normalize_matlab_source_text(buffer_text)
+            snapshot = SymbolSourceSnapshot(
+                uri=uri,
+                absolute_path=abs_path,
+                relative_path=relative_path,
+                evidence=evidence,
+            )
+            return snapshot, VerifiedSourceView(
+                analysis_text=analysis_text,
+                leading_bom_offset=leading_bom_offset,
+                buffer_text=buffer_text,
+            )
+
+        # read exact raw disk bytes once, hash them, then decode strictly as UTF-8
+        try:
+            with open(Path(abs_path), "rb") as f:
+                raw_bytes = f.read()
+        except OSError as exc:
+            raise StaleSymbolSourceError(f"Failed to read source file '{relative_path}': {exc}") from exc
+
+        raw_sha = hashlib.sha256(raw_bytes).hexdigest()
+        try:
+            disk_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise StaleSymbolSourceError(f"Closed source file '{relative_path}' contains invalid UTF-8 bytes: {exc}") from exc
+
+        analysis_text = cls._normalize_matlab_source_text(disk_text)
+        snapshot = SymbolSourceSnapshot(
+            uri=uri,
+            absolute_path=abs_path,
+            relative_path=relative_path,
+            evidence=DiskSourceEvidence(raw_byte_sha256=raw_sha),
+        )
+        return snapshot, VerifiedSourceView(analysis_text=analysis_text)
 
     @classmethod
     def read_verified_source(

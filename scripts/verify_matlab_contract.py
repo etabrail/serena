@@ -1,8 +1,8 @@
 """
-Cross-repository release gate verifying paired Serena <-> MATLAB-language-server protocol v5 contract.
+Cross-repository release gate verifying paired Serena <-> MATLAB-language-server protocol v6 contract.
 
 Requires clean committed source trees in both repositories, builds the selected server bundle
-(`npm run package`), hashes the built `out/index.js` artifact and lockfiles, executes all five
+(`npm run package`), hashes the built `out/index.js` artifact and lockfiles, executes all nine
 required paired tests without skips, verifies source trees and built artifact remained unchanged
 throughout test execution, and optionally writes a truthful JSON verification receipt.
 """
@@ -23,7 +23,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from typing import Any
 
-PROTOCOL_VERSION = 5
+PROTOCOL_VERSION = 6
 
 REQUIRED_TESTS: tuple[str, ...] = (
     "test/solidlsp/matlab/test_matlab_adapter.py::test_runtime_matlab_server_bundle_protocol_handshake_and_teardown",
@@ -31,6 +31,10 @@ REQUIRED_TESTS: tuple[str, ...] = (
     "test/solidlsp/matlab/test_matlab_adapter.py::test_runtime_matlab_query_symbols_attempt_budget",
     "test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_field_path_attempt_budget",
     "test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_attempt_budget",
+    "test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_declaration_contract",
+    "test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_referencing_symbols_contract",
+    "test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_navigation_input_revision",
+    "test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_navigation_attempt_budget",
 )
 
 REQUIRED_TEST_NAMES: frozenset[str] = frozenset(test_id.split("::")[-1] for test_id in REQUIRED_TESTS)
@@ -129,7 +133,9 @@ def _validate_prerequisites(serena_root: pathlib.Path, server_repo: pathlib.Path
         ("TypeScript producer harness", server_repo / "tests" / "helpers" / "querySymbolsHarness.ts"),
         ("TypeScript symbol-query stdio harness", server_repo / "tests" / "helpers" / "querySymbolsStdioHarness.ts"),
         ("TypeScript field-analysis stdio harness", server_repo / "tests" / "helpers" / "fieldAnalysisStdioHarness.ts"),
-        ("shared v5 fixture file", server_repo / "tests" / "fixtures" / "matlab-source-revision-v5.json"),
+        ("TypeScript navigation stdio harness", server_repo / "tests" / "helpers" / "navigationStdioHarness.ts"),
+        ("shared v6 source-revision fixture file", server_repo / "tests" / "fixtures" / "matlab-source-revision-v6.json"),
+        ("shared v6 navigation fixture file", server_repo / "tests" / "fixtures" / "matlab-navigation-v6.json"),
         ("tsx CLI", server_repo / "node_modules" / "tsx" / "dist" / "cli.mjs"),
     )
     for label, path in required_server_files:
@@ -201,7 +207,7 @@ def _write_receipt(receipt_path: pathlib.Path | None, record: dict[str, Any]) ->
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify paired Serena and MATLAB-language-server protocol v5 contract without skips.",
+        description="Verify paired Serena and MATLAB-language-server protocol v6 contract without skips.",
     )
     parser.add_argument(
         "--server-repo",
@@ -317,11 +323,11 @@ def main(argv: list[str] | None = None) -> int:
         record["bundle"]["sha256_before"] = bundle_sha_before
         print(f"Built bundle:                    {bundle_path} (sha256={bundle_sha_before})")
 
-        # 4. Execute all five required paired tests against the built bundle.
+        # 4. Execute all nine required paired tests against the built bundle.
         env = os.environ.copy()
         env["SERENA_TEST_MATLAB_SERVER_SCRIPT"] = str(bundle_path)
 
-        with tempfile.TemporaryDirectory(prefix="serena-matlab-v5-gate-") as tmp_dir:
+        with tempfile.TemporaryDirectory(prefix="serena-matlab-v6-gate-") as tmp_dir:
             junit_path = pathlib.Path(tmp_dir) / "junit.xml"
             cmd = [
                 sys.executable,

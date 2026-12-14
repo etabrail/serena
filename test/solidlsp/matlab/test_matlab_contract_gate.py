@@ -16,12 +16,16 @@ import pytest
 
 _GATE_SCRIPT = pathlib.Path(__file__).resolve().parents[3] / "scripts" / "verify_matlab_contract.py"
 
-_FIVE_REQUIRED_NAMES = [
+_NINE_REQUIRED_NAMES = [
     "test_runtime_matlab_server_bundle_protocol_handshake_and_teardown",
     "test_runtime_matlab_real_catalog_producer_through_python_adapter",
     "test_runtime_matlab_query_symbols_attempt_budget",
     "test_runtime_matlab_field_path_attempt_budget",
     "test_runtime_matlab_struct_shape_attempt_budget",
+    "test_runtime_matlab_declaration_contract",
+    "test_runtime_matlab_referencing_symbols_contract",
+    "test_runtime_matlab_navigation_input_revision",
+    "test_runtime_matlab_navigation_attempt_budget",
 ]
 
 
@@ -62,6 +66,8 @@ def _create_fake_paired_repos(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pat
     adapter_test.write_text("# test module resolved from node id\n", encoding="utf-8")
     field_test = serena_repo / "test" / "solidlsp" / "matlab" / "test_matlab_field_analysis_contract.py"
     field_test.write_text("# test module resolved from node id\n", encoding="utf-8")
+    nav_test = serena_repo / "test" / "solidlsp" / "matlab" / "test_matlab_navigation_contract.py"
+    nav_test.write_text("# test module resolved from node id\n", encoding="utf-8")
 
     server_repo.mkdir(parents=True)
     (server_repo / ".gitignore").write_text("out\nnode_modules\n", encoding="utf-8")
@@ -71,8 +77,10 @@ def _create_fake_paired_repos(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pat
     (server_repo / "tests" / "helpers" / "querySymbolsHarness.ts").write_text("export {}\n", encoding="utf-8")
     (server_repo / "tests" / "helpers" / "querySymbolsStdioHarness.ts").write_text("export {}\n", encoding="utf-8")
     (server_repo / "tests" / "helpers" / "fieldAnalysisStdioHarness.ts").write_text("export {}\n", encoding="utf-8")
+    (server_repo / "tests" / "helpers" / "navigationStdioHarness.ts").write_text("export {}\n", encoding="utf-8")
     (server_repo / "tests" / "fixtures").mkdir(parents=True)
-    (server_repo / "tests" / "fixtures" / "matlab-source-revision-v5.json").write_text('{"protocolVersion": 5}\n', encoding="utf-8")
+    (server_repo / "tests" / "fixtures" / "matlab-source-revision-v6.json").write_text('{"protocolVersion": 6}\n', encoding="utf-8")
+    (server_repo / "tests" / "fixtures" / "matlab-navigation-v6.json").write_text('{"protocolVersion": 6}\n', encoding="utf-8")
 
     # Ignored build output (stale pre-existing bundle) and installed tsx CLI
     (server_repo / "out").mkdir(parents=True)
@@ -158,7 +166,7 @@ def test_matlab_contract_gate_fails_when_build_fails(tmp_path: pathlib.Path, mon
     def unexpected_pytest(cmd: list[str], junit_path: pathlib.Path, _env: dict[str, str]) -> subprocess.CompletedProcess[str]:
         nonlocal pytest_invoked
         pytest_invoked = True
-        _write_junit(junit_path, _FIVE_REQUIRED_NAMES)
+        _write_junit(junit_path, _NINE_REQUIRED_NAMES)
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     _install_fake_process_boundary(
@@ -184,7 +192,7 @@ def test_matlab_contract_gate_rejects_artifact_change_during_tests(tmp_path: pat
     receipt_path = tmp_path / "receipt-artifact-mutated.json"
     bundle_path = server_repo / "out" / "index.js"
 
-    fresh_bundle = b"// freshly built v5 bundle\n"
+    fresh_bundle = b"// freshly built v6 bundle\n"
     mutated_bundle = b"// overwritten during tests\n"
 
     def build_writes_fresh(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -222,7 +230,7 @@ def test_matlab_contract_gate_rejects_source_change_during_tests(tmp_path: pathl
     bundle_path = server_repo / "out" / "index.js"
 
     def build_writes_fresh(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-        bundle_path.write_text("// freshly built v5 bundle\n", encoding="utf-8")
+        bundle_path.write_text("// freshly built v6 bundle\n", encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, stdout="built\n", stderr="")
 
     def pytest_dirties_server_source(cmd: list[str], junit_path: pathlib.Path, _env: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -246,20 +254,20 @@ def test_matlab_contract_gate_rejects_source_change_during_tests(tmp_path: pathl
     assert receipt["server"]["clean_after"] is False
 
 
-def test_matlab_contract_gate_requires_all_five_tests_without_skips(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Gate must reject missing, skipped, or failed tests and emit a full passing receipt only when all five pass."""
+def test_matlab_contract_gate_requires_all_nine_tests_without_skips(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gate must reject missing, skipped, or failed tests and emit a full passing receipt only when all nine pass."""
     serena_repo, server_repo, serena_head, server_head = _create_fake_paired_repos(tmp_path)
     gate = _load_gate_module()
     monkeypatch.setattr(gate, "__file__", str(serena_repo / "scripts" / "verify_matlab_contract.py"))
     bundle_path = server_repo / "out" / "index.js"
-    fresh_bundle = b"// built v5 artifact for five-test check\n"
+    fresh_bundle = b"// built v6 artifact for nine-test check\n"
     expected_bundle_sha = hashlib.sha256(fresh_bundle).hexdigest()
 
     def build_writes_fresh(cmd: list[str]) -> subprocess.CompletedProcess[str]:
         bundle_path.write_bytes(fresh_bundle)
         return subprocess.CompletedProcess(cmd, 0, stdout="built\n", stderr="")
 
-    # 1. Missing one required test -> fail
+    # 1. Missing one required navigation test -> fail
     missing_receipt = tmp_path / "receipt-missing.json"
     _install_fake_process_boundary(
         gate,
@@ -267,14 +275,14 @@ def test_matlab_contract_gate_requires_all_five_tests_without_skips(tmp_path: pa
         server_repo=server_repo,
         build_handler=build_writes_fresh,
         pytest_handler=lambda cmd, junit_path, _env: (
-            _write_junit(junit_path, _FIVE_REQUIRED_NAMES[:-1]),
+            _write_junit(junit_path, _NINE_REQUIRED_NAMES[:-1]),
             subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
         )[1],
     )
     assert gate.main(["--server-repo", str(server_repo), "--receipt", str(missing_receipt)]) != 0
     _assert_not_passing_receipt(missing_receipt)
 
-    # 2. One required test skipped -> fail
+    # 2. One required navigation test skipped -> fail
     skipped_receipt = tmp_path / "receipt-skipped.json"
     _install_fake_process_boundary(
         gate,
@@ -282,7 +290,7 @@ def test_matlab_contract_gate_requires_all_five_tests_without_skips(tmp_path: pa
         server_repo=server_repo,
         build_handler=build_writes_fresh,
         pytest_handler=lambda cmd, junit_path, _env: (
-            _write_junit(junit_path, _FIVE_REQUIRED_NAMES, skipped={"test_runtime_matlab_struct_shape_attempt_budget"}),
+            _write_junit(junit_path, _NINE_REQUIRED_NAMES, skipped={"test_runtime_matlab_declaration_contract"}),
             subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
         )[1],
     )
@@ -290,7 +298,7 @@ def test_matlab_contract_gate_requires_all_five_tests_without_skips(tmp_path: pa
     skip_data = _assert_not_passing_receipt(skipped_receipt)
     assert skip_data["tests"]["skipped_count"] == 1
 
-    # 3. One required test failed -> fail
+    # 3. One required navigation test failed -> fail
     failed_receipt = tmp_path / "receipt-failed.json"
     _install_fake_process_boundary(
         gate,
@@ -298,7 +306,7 @@ def test_matlab_contract_gate_requires_all_five_tests_without_skips(tmp_path: pa
         server_repo=server_repo,
         build_handler=build_writes_fresh,
         pytest_handler=lambda cmd, junit_path, _env: (
-            _write_junit(junit_path, _FIVE_REQUIRED_NAMES, failed={"test_runtime_matlab_field_path_attempt_budget"}),
+            _write_junit(junit_path, _NINE_REQUIRED_NAMES, failed={"test_runtime_matlab_navigation_attempt_budget"}),
             subprocess.CompletedProcess(cmd, 1, stdout="", stderr=""),
         )[1],
     )
@@ -306,28 +314,28 @@ def test_matlab_contract_gate_requires_all_five_tests_without_skips(tmp_path: pa
     fail_data = _assert_not_passing_receipt(failed_receipt)
     assert fail_data["tests"]["failed_count"] == 1
 
-    # 4. All five tests pass with clean unchanged repos and built artifact -> exit 0 + truthful passing receipt
+    # 4. All nine tests pass with clean unchanged repos and built artifact -> exit 0 + truthful passing receipt
     pass_receipt = tmp_path / "receipt-pass.json"
     observed_env_bundle: list[str] = []
 
-    def pytest_all_five_pass(cmd: list[str], junit_path: pathlib.Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    def pytest_all_nine_pass(cmd: list[str], junit_path: pathlib.Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
         observed_env_bundle.append(env["SERENA_TEST_MATLAB_SERVER_SCRIPT"])
         node_ids = [a for a in cmd if "::" in a]
-        assert len(node_ids) == 5
+        assert len(node_ids) == 9
         _write_junit(junit_path, [nid.split("::")[-1] for nid in node_ids])
-        return subprocess.CompletedProcess(cmd, 0, stdout="5 passed\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="9 passed\n", stderr="")
 
     _install_fake_process_boundary(
         gate,
         monkeypatch,
         server_repo=server_repo,
         build_handler=build_writes_fresh,
-        pytest_handler=pytest_all_five_pass,
+        pytest_handler=pytest_all_nine_pass,
     )
     assert gate.main(["--server-repo", str(server_repo), "--receipt", str(pass_receipt)]) == 0
     assert observed_env_bundle == [str(bundle_path.resolve())]
     receipt = json.loads(pass_receipt.read_text(encoding="utf-8"))
-    assert receipt["protocol_version"] == 5
+    assert receipt["protocol_version"] == 6
     assert receipt["status"] == "passed"
     assert receipt["failure_reason"] is None
     assert receipt["node_version"] == "v22.12.0"
@@ -342,8 +350,8 @@ def test_matlab_contract_gate_requires_all_five_tests_without_skips(tmp_path: pa
     assert receipt["bundle"]["sha256_before"] == expected_bundle_sha
     assert receipt["bundle"]["sha256_after"] == expected_bundle_sha
     assert receipt["bundle"]["unchanged"] is True
-    assert receipt["tests"]["passed_count"] == 5
+    assert receipt["tests"]["passed_count"] == 9
     assert receipt["tests"]["failed_count"] == 0
     assert receipt["tests"]["error_count"] == 0
     assert receipt["tests"]["skipped_count"] == 0
-    assert set(receipt["tests"]["executed_names"]) == set(_FIVE_REQUIRED_NAMES)
+    assert set(receipt["tests"]["executed_names"]) == set(_NINE_REQUIRED_NAMES)

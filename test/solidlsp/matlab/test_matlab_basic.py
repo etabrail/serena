@@ -1514,8 +1514,10 @@ class TestMatlabLanguageServerDefinitionWave7:
             assert script_sec_sym.symbol_kind == SymbolKind.File
             assert "%% Leading Section" in (script_sec_sym.body or "")
 
-            with pytest.raises(ValueError, match="No symbol declaration found"):
-                api.find_declaration("scriptWithLocal.m", r"disp\((xLocal)\)")
+            xlocal_sym = api.find_declaration("scriptWithLocal.m", r"disp\((xLocal)\)").symbol
+            assert xlocal_sym.name == "xLocal"
+            assert xlocal_sym.symbol_kind == SymbolKind.Variable
+            assert xlocal_sym.location.line == 0
 
             emoji_sym = api.find_declaration("runNavigation.m", r'"😀"; aa\.internal\.validate\.(finiteRealScalar)\(2\)').symbol
             assert emoji_sym.get_name_path() == "validate/finiteRealScalar"
