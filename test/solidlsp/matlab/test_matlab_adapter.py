@@ -346,7 +346,6 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
                 "matlab/fieldPathUsagesWithStatus",
                 "matlab/structShapeWithStatus",
                 "matlab/outgoingCallsWithStatus",
-                "matlab/querySymbols",
                 "matlab/renameWithStatus",
                 "matlab/safeDelete",
                 "matlab/validatePlanFreshness",
@@ -2888,25 +2887,22 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         ls.materialize_symbol_query_result(open_res, include_body=True)
     ls.open_file_buffers = {}
 
-    # 4. Enable index_workspace; ContentModified retries once; additional-root cleanly excluded without partial
+    # 4. Enable index_workspace; direct success; additional-root cleanly excluded without partial
     ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(version=proto_ver, index_workspace=True)
-    cm_err = SolidLSPException("stale", cause=LSPError(LSPErrorCodes.ContentModified, "changed"))
-    mock_server.send_request.side_effect = [
-        cm_err,
-        {
-            "status": "complete",
-            "scopeKind": "workspace",
-            "view": "logical",
-            "matchedRootIds": ["s1", "s2"],
-            "symbols": [
-                make_sym("s1", valid_file, "compile", qname="aa.compile"),
-                make_sym("s2", additional_file, "helper"),
-            ],
-            "sources": [make_src(valid_file, sha=valid_sha), make_src(additional_file)],
-            "failedFiles": [],
-            "skippedFiles": [],
-        },
-    ]
+    mock_server.send_request.side_effect = None
+    mock_server.send_request.return_value = {
+        "status": "complete",
+        "scopeKind": "workspace",
+        "view": "logical",
+        "matchedRootIds": ["s1", "s2"],
+        "symbols": [
+            make_sym("s1", valid_file, "compile", qname="aa.compile"),
+            make_sym("s2", additional_file, "helper"),
+        ],
+        "sources": [make_src(valid_file, sha=valid_sha), make_src(additional_file)],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
     res_ok = ls.request_symbol_query(ws_query)
     assert res_ok.status == "complete"
     assert res_ok.has_unexpected_drops is False
@@ -2931,14 +2927,82 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     assert res_add_dir.status == "complete"
     assert len(res_add_dir.symbols) == 1
 
-    # 5. Terminal ContentModified & Timeout -> partial; hard LSP InvalidParams -> fail-closed raise
-    mock_server.send_request.side_effect = [cm_err, cm_err]
-    assert ls.request_symbol_query(ws_query).status == "partial"
+    # 5. Outcome mapping: complete empty, partial with diagnostics, unsupported, single-send ContentModified,
+    # direct/wrapped TimeoutError, and fail-closed propagation for other LSP errors (InvalidParams, RequestCancelled)
+    mock_server.send_request.side_effect = None
+    mock_server.send_request.return_value = {
+        "status": "complete",
+        "scopeKind": "workspace",
+        "view": "logical",
+        "matchedRootIds": [],
+        "symbols": [],
+        "sources": [],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    res_empty = ls.request_symbol_query(ws_query)
+    assert res_empty.status == "complete"
+    assert res_empty.symbols == []
+
+    mock_server.send_request.return_value = {
+        "status": "partial",
+        "reason": "One file failed to parse.",
+        "scopeKind": "workspace",
+        "view": "logical",
+        "matchedRootIds": [],
+        "symbols": [],
+        "sources": [],
+        "failedFiles": [valid_file.as_uri()],
+        "skippedFiles": [],
+    }
+    res_partial_diag = ls.request_symbol_query(ws_query)
+    assert res_partial_diag.status == "partial"
+    assert res_partial_diag.reason == "One file failed to parse."
+    assert len(res_partial_diag.failed_files) == 1
+
+    mock_server.send_request.return_value = {
+        "status": "unsupported",
+        "reason": "MATLAB is not connected.",
+        "scopeKind": "workspace",
+        "view": "logical",
+        "matchedRootIds": [],
+        "symbols": [],
+        "sources": [],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    res_unsup = ls.request_symbol_query(ws_query)
+    assert res_unsup.status == "unsupported"
+    assert res_unsup.reason == "MATLAB is not connected."
+
+    cm_err = SolidLSPException("stale", cause=LSPError(LSPErrorCodes.ContentModified, "changed"))
+    cm_query = SymbolQuery(scope_kind="workspace", selector=SymbolQueryAllSelector(), view="physical", depth=2)
+    mock_server.send_request.reset_mock()
+    mock_server.send_request.side_effect = cm_err
+    res_cm = ls.request_symbol_query(cm_query)
+    assert mock_server.send_request.call_count == 1
+    assert res_cm.status == "partial"
+    assert res_cm.scope_kind == "workspace"
+    assert res_cm.view == "physical"
+    assert res_cm.depth == 2
+    assert res_cm.reason is not None and "ContentModified" in res_cm.reason
+    assert "after ContentModified retry" not in res_cm.reason
 
     mock_server.send_request.side_effect = TimeoutError("timed out")
-    assert ls.request_symbol_query(ws_query).status == "partial"
+    res_timeout_direct = ls.request_symbol_query(ws_query)
+    assert res_timeout_direct.status == "partial"
+    assert res_timeout_direct.reason is not None and "timed out" in res_timeout_direct.reason
+
+    mock_server.send_request.side_effect = SolidLSPException("wrapped timeout", cause=TimeoutError("timed out"))
+    res_timeout_wrapped = ls.request_symbol_query(ws_query)
+    assert res_timeout_wrapped.status == "partial"
+    assert res_timeout_wrapped.reason is not None and "timed out" in res_timeout_wrapped.reason
 
     mock_server.send_request.side_effect = SolidLSPException("bad params", cause=LSPError(ErrorCodes.InvalidParams, "bad"))
+    with pytest.raises(SolidLSPException):
+        ls.request_symbol_query(ws_query)
+
+    mock_server.send_request.side_effect = SolidLSPException("cancelled", cause=LSPError(LSPErrorCodes.RequestCancelled, "cancelled"))
     with pytest.raises(SolidLSPException):
         ls.request_symbol_query(ws_query)
 
@@ -5148,3 +5212,218 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
             proc.stdout.close()
         if proc.stderr is not None and not proc.stderr.closed:
             proc.stderr.close()
+
+
+def test_runtime_matlab_query_symbols_attempt_budget(tmp_path: pathlib.Path) -> None:
+    """Exercise the real Python MatlabLanguageServer, JSON-RPC stdio transport, and TypeScript
+    WorkspaceSymbolProvider/FileInfoIndex/catalog to enforce the single-request attempt budget.
+    """
+    import hashlib
+    import json
+
+    from solidlsp.ls import SymbolQuery, SymbolQueryAllSelector
+    from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
+    from solidlsp.symbol_source import DiskSourceEvidence
+
+    script_env = os.environ.get("SERENA_TEST_MATLAB_SERVER_SCRIPT")
+    if script_env is None:
+        pytest.skip("SERENA_TEST_MATLAB_SERVER_SCRIPT is not set")
+    assert script_env.strip() and os.path.isfile(script_env), f"SERENA_TEST_MATLAB_SERVER_SCRIPT does not exist: {script_env!r}"
+
+    server_repo = pathlib.Path(script_env).resolve().parent.parent
+    stdio_harness = server_repo / "tests" / "helpers" / "querySymbolsStdioHarness.ts"
+    if not stdio_harness.is_file():
+        pytest.skip(f"Paired MATLAB-language-server stdio harness not found at {stdio_harness}")
+
+    server_package_json = server_repo / "package.json"
+    assert server_package_json.is_file(), f"Paired MATLAB-language-server package.json missing at {server_package_json}"
+
+    node_path = shutil.which("node")
+    assert node_path is not None, "Node.js must be installed on PATH when running paired MATLAB-language-server contract tests"
+
+    def make_single_fn_code_info(fn_name: str) -> dict[str, Any]:
+        name_end = 9 + len(fn_name)
+        return {
+            "package": "",
+            "sections": [],
+            "classReferences": [],
+            "conditionalBlocks": [],
+            "hasClassInfo": False,
+            "globalScope": {
+                "variableDefinitions": [],
+                "variableReferences": [],
+                "functionOrUnboundReferences": [],
+                "globals": [],
+                "functionScopes": [
+                    {
+                        "declarationNameId": {"name": fn_name, "range": [0, 9, 0, name_end]},
+                        "range": [0, 0, 2, 3],
+                        "isPublic": True,
+                        "isPrototype": False,
+                        "isConstructor": False,
+                        "isStaticMethod": False,
+                        "variableDefinitions": [],
+                        "variableReferences": [],
+                        "functionOrUnboundReferences": [],
+                        "globals": [],
+                        "nestedScopes": [],
+                        "inputArgs": [],
+                        "outputArgs": [],
+                        "argumentsBlocks": [],
+                    }
+                ],
+            },
+        }
+
+    initial_src = "function staleTarget()\n    v = 1;\nend\n"
+    current_src = "function freshTarget()\n    v = 42;\nend\n"
+    initial_bytes = initial_src.encode("utf-8")
+    current_bytes = current_src.encode("utf-8")
+    initial_sha = hashlib.sha256(initial_bytes).hexdigest()
+    current_sha = hashlib.sha256(current_bytes).hexdigest()
+    expected_current_body = "function freshTarget()\n    v = 42;\nend"
+
+    scenarios: list[dict[str, Any]] = [
+        {
+            "name": "stable",
+            "index_results": ["ok"],
+            "default_index_result": "ok",
+            "expected_refreshes": 1,
+            "expected_status": "complete",
+        },
+        {
+            "name": "stale_once",
+            "index_results": ["stale", "ok"],
+            "default_index_result": "ok",
+            "expected_refreshes": 2,
+            "expected_status": "complete",
+        },
+        {
+            "name": "persistent_invalidation",
+            "index_results": ["stale"],
+            "default_index_result": "stale",
+            "expected_refreshes": 2,
+            "expected_status": "partial",
+        },
+    ]
+
+    for scenario in scenarios:
+        scenario_dir = tmp_path / scenario["name"]
+        repo_root = scenario_dir / "repo"
+        src_dir = repo_root / "src"
+        fake_matlab_dir = scenario_dir / "fake_matlab"
+        src_dir.mkdir(parents=True)
+        fake_matlab_dir.mkdir(parents=True)
+
+        target_file = src_dir / "target.m"
+        target_file.write_bytes(current_bytes)
+
+        fixture_path = scenario_dir / "fixture.json"
+        stats_path = scenario_dir / "stats.json"
+        fixture_payload = {
+            "workspaceRootUri": repo_root.as_uri(),
+            "indexWorkspace": False,
+            "file": {
+                "uri": target_file.as_uri(),
+                "initial": {
+                    "codeInfo": make_single_fn_code_info("staleTarget"),
+                    "normalizedSourceText": initial_src,
+                    "rawByteSha256": initial_sha,
+                },
+                "current": {
+                    "codeInfo": make_single_fn_code_info("freshTarget"),
+                    "normalizedSourceText": current_src,
+                    "rawByteSha256": current_sha,
+                },
+            },
+            "indexResults": scenario["index_results"],
+            "defaultIndexResult": scenario["default_index_result"],
+        }
+        fixture_path.write_text(json.dumps(fixture_payload), encoding="utf-8")
+
+        launcher_path = scenario_dir / "launch_stdio_harness.cjs"
+        launcher_source = (
+            "'use strict';\n"
+            "const { createRequire } = require('node:module');\n"
+            f"const serverRequire = createRequire({json.dumps(str(server_package_json))});\n"
+            "serverRequire('tsx/cjs');\n"
+            f"const {{ startQuerySymbolsStdioHarness }} = serverRequire({json.dumps(str(stdio_harness))});\n"
+            "startQuerySymbolsStdioHarness({\n"
+            f"  fixturePath: {json.dumps(str(fixture_path))},\n"
+            f"  statsPath: {json.dumps(str(stats_path))},\n"
+            "});\n"
+        )
+        launcher_path.write_text(launcher_source, encoding="utf-8")
+
+        ls = MatlabLanguageServer(
+            LanguageServerConfig(ls_id=LanguageServerId.MATLAB),
+            str(repo_root),
+            SolidLSPSettings(
+                ls_specific_settings={
+                    LanguageServerId.MATLAB: {
+                        "server_script": str(launcher_path),
+                        "matlab_path": str(fake_matlab_dir),
+                        "index_workspace": False,
+                    }
+                }
+            ),
+        )
+
+        try:
+            ls.start()
+            res = ls.request_symbol_query(
+                SymbolQuery(
+                    scope_kind="file",
+                    scope_relative_path="src/target.m",
+                    selector=SymbolQueryAllSelector(),
+                    view="physical",
+                    depth=0,
+                )
+            )
+            stats = json.loads(stats_path.read_text(encoding="utf-8"))
+            stats_summary = json.dumps(stats, sort_keys=True)
+
+            # Assert literal single wire request first so retry-budget violations fail clearly.
+            assert stats["queryRequestCount"] == 1, (
+                f"Scenario {scenario['name']!r}: expected 1 wire request, got {stats['queryRequestCount']}; stats={stats_summary}"
+            )
+            assert len(stats["indexRefreshes"]) == scenario["expected_refreshes"], (
+                f"Scenario {scenario['name']!r}: expected {scenario['expected_refreshes']} index refreshes, "
+                f"got {len(stats['indexRefreshes'])}; stats={stats_summary}"
+            )
+            assert stats["unexpectedWorkspaceBarrierCount"] == 0, f"Unexpected workspace barrier; stats={stats_summary}"
+            assert stats["unexpectedMatlabConnectionRequests"] == 0, f"Unexpected MATLAB connection request; stats={stats_summary}"
+            assert stats["unexpectedMatlabLaunchRequests"] == 0, f"Unexpected MATLAB launch request; stats={stats_summary}"
+
+            assert res.status == scenario["expected_status"]
+            assert res.scope_kind == "file"
+            assert res.view == "physical"
+            assert res.depth == 0
+
+            if scenario["expected_status"] == "complete":
+                assert [sym.name for sym in res.symbols] == ["freshTarget"]
+                assert len(res.sources) == 1
+                assert res.sources[0].evidence == DiskSourceEvidence(raw_byte_sha256=current_sha)
+                materialized = ls.materialize_symbol_query_result(res, include_body=True)
+                assert len(materialized) == 1
+                assert materialized[0]["name"] == "freshTarget"
+                assert materialized[0]["body"].get_text() == expected_current_body
+            else:
+                assert stats["outcomes"] == [
+                    {
+                        "kind": "error",
+                        "errorCode": int(LSPErrorCodes.ContentModified),
+                        "message": stats["outcomes"][0]["message"],
+                    }
+                ]
+                assert res.reason is not None and len(res.reason) > 0
+                assert "after ContentModified retry" not in res.reason
+                assert res.symbols == []
+                assert res.sources == []
+        finally:
+            ls.stop()
+
+        assert ls.server_started is False
+        assert ls._protocol_session is None
+        assert not ls.server_ready.is_set()
+        assert not ls.server.is_running()

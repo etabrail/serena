@@ -20,6 +20,7 @@ import xml.etree.ElementTree as ET
 REQUIRED_TESTS: tuple[str, ...] = (
     "test/solidlsp/matlab/test_matlab_adapter.py::test_runtime_matlab_server_bundle_protocol_handshake_and_teardown",
     "test/solidlsp/matlab/test_matlab_adapter.py::test_runtime_matlab_real_catalog_producer_through_python_adapter",
+    "test/solidlsp/matlab/test_matlab_adapter.py::test_runtime_matlab_query_symbols_attempt_budget",
 )
 
 REQUIRED_TEST_NAMES: frozenset[str] = frozenset(test_id.split("::")[-1] for test_id in REQUIRED_TESTS)
@@ -65,6 +66,10 @@ def _validate_prerequisites(serena_root: pathlib.Path, server_repo: pathlib.Path
     harness_path = server_repo / "tests" / "helpers" / "querySymbolsHarness.ts"
     if not harness_path.is_file():
         raise RuntimeError(f"Required TypeScript producer harness missing at {harness_path}.")
+
+    stdio_harness_path = server_repo / "tests" / "helpers" / "querySymbolsStdioHarness.ts"
+    if not stdio_harness_path.is_file():
+        raise RuntimeError(f"Required TypeScript stdio harness missing at {stdio_harness_path}.")
 
     fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v4.json"
     if not fixture_path.is_file():

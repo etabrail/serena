@@ -477,7 +477,6 @@ class MatlabLanguageServer(SolidLanguageServer):
                             "matlab/fieldPathUsagesWithStatus",
                             "matlab/structShapeWithStatus",
                             "matlab/outgoingCallsWithStatus",
-                            "matlab/querySymbols",
                             "matlab/renameWithStatus",
                             "matlab/safeDelete",
                             "matlab/validatePlanFreshness",
@@ -3512,7 +3511,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                 view=query.view,
             )
 
-        # send request with single ContentModified retry
+        # send single symbol query request
         wire_params: dict[str, Any] = {
             "scope": wire_scope,
             "selector": self._serialize_wire_selector(query.selector),
@@ -3524,32 +3523,18 @@ class MatlabLanguageServer(SolidLanguageServer):
         if query.exclude_kinds is not None:
             wire_params["excludeKinds"] = [int(k) for k in query.exclude_kinds]
 
-        response: object | None = None
-        for attempt in range(2):
-            try:
-                response = self.server.send_request("matlab/querySymbols", wire_params)
-                break
-            except SolidLSPException as exc:
-                if isinstance(exc.cause, LSPError) and exc.cause.code == LSPErrorCodes.ContentModified:
-                    if attempt == 0:
-                        continue
-                    return SymbolQueryResult(
-                        status="partial",
-                        reason=f"matlab/querySymbols failed after ContentModified retry: {exc}",
-                        scope_kind=query.scope_kind,
-                        view=query.view,
-                        depth=query_depth,
-                    )
-                if isinstance(exc.cause, TimeoutError):
-                    return SymbolQueryResult(
-                        status="partial",
-                        reason=f"matlab/querySymbols timed out: {exc}",
-                        scope_kind=query.scope_kind,
-                        view=query.view,
-                        depth=query_depth,
-                    )
-                raise
-            except TimeoutError as exc:
+        try:
+            response = self.server.send_request("matlab/querySymbols", wire_params)
+        except SolidLSPException as exc:
+            if isinstance(exc.cause, LSPError) and exc.cause.code == LSPErrorCodes.ContentModified:
+                return SymbolQueryResult(
+                    status="partial",
+                    reason=f"matlab/querySymbols failed due to ContentModified: {exc}",
+                    scope_kind=query.scope_kind,
+                    view=query.view,
+                    depth=query_depth,
+                )
+            if isinstance(exc.cause, TimeoutError):
                 return SymbolQueryResult(
                     status="partial",
                     reason=f"matlab/querySymbols timed out: {exc}",
@@ -3557,6 +3542,15 @@ class MatlabLanguageServer(SolidLanguageServer):
                     view=query.view,
                     depth=query_depth,
                 )
+            raise
+        except TimeoutError as exc:
+            return SymbolQueryResult(
+                status="partial",
+                reason=f"matlab/querySymbols timed out: {exc}",
+                scope_kind=query.scope_kind,
+                view=query.view,
+                depth=query_depth,
+            )
 
         # decode wire payload and normalize diagnostic file lists
         decoded = self._decode_symbol_query_response(response, query=query, query_depth=query_depth)
