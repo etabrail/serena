@@ -18,6 +18,7 @@ from serena.symbol import (
     ImplementingLanguageServerSymbolsResult,
     LanguageServerSymbol,
     LanguageServerSymbolDictGrouper,
+    LanguageServerSymbolQueryResult,
     LanguageServerSymbolRetriever,
     ReferenceInLanguageServerSymbol,
     ReferencingLanguageServerSymbolsResult,
@@ -38,8 +39,7 @@ from serena.tools import (
     RestartLanguageServerTool,
     SafeDeleteSymbol,
 )
-from serena.util.file_system import is_symlink_or_junction
-from serena.util.matlab_qualification import has_matlab_at_class_classdef_symbol, normalize_platform_path
+from serena.util.file_system import is_symlink_or_junction, normalize_platform_path
 from serena.util.text_utils import TextOutputUtils, find_text_coordinates
 from solidlsp.ls import (
     FieldPathCategoryResult,
@@ -155,6 +155,7 @@ class LspSymbolCollection(RepresentableViaRenderer):
 
     symbols: list[LanguageServerSymbol]
     completeness_warning: str | None
+    query_result: LanguageServerSymbolQueryResult | None
 
     def __init__(
         self,
@@ -162,17 +163,20 @@ class LspSymbolCollection(RepresentableViaRenderer):
         renderer: "LspSymbolCollectionRenderer",
         info_by_symbol: dict[LanguageServerSymbol, str] | None = None,
         completeness_warning: str | None = None,
+        query_result: LanguageServerSymbolQueryResult | None = None,
     ):
         """
         :param symbols: the list of symbols
         :param renderer: the renderer to use for representing the collection
         :param info_by_symbol: additional (hover-like) info per symbol, if requested
         :param completeness_warning: optional warning surfaced when symbol results are partial or unsupported
+        :param query_result: optional typed symbol query result carrying completeness metadata
         """
         super().__init__(renderer)
         self.symbols = symbols
         self.info_by_symbol_ = info_by_symbol or {}
         self.completeness_warning = completeness_warning
+        self.query_result = query_result
 
     def __len__(self) -> int:
         return len(self.symbols)
@@ -311,12 +315,14 @@ class LspSymbolsOverviewRenderer(LspSymbolCollectionRenderer):
     """
 
     def render(self, obj: LspSymbolCollection) -> str:
+        warning = obj.completeness_warning
+        warning_prefix = f"{warning}\n" if warning else ""
         symbol_dicts = self.symbol_dicts_(obj.symbols, obj.info_by_symbol_)
-        result = self._to_json(self._group(symbol_dicts))
+        result = f"{warning_prefix}{self._to_json(self._group(symbol_dicts))}"
 
         def make_kind_counts() -> str:
             kind_names = [d.get("kind", "unknown") for d in symbol_dicts]
-            return f"Symbol counts by kind:\n{self._to_json(Counter(kind_names))}"
+            return f"{warning_prefix}Symbol counts by kind:\n{self._to_json(Counter(kind_names))}"
 
         shortened_results: list[Callable[[], str]] = [make_kind_counts]
         if self._output_params.depth > 0:
@@ -325,11 +331,14 @@ class LspSymbolsOverviewRenderer(LspSymbolCollectionRenderer):
                 depth_0_dicts = [d.copy() for d in symbol_dicts]
                 for d in depth_0_dicts:
                     d.pop("children", None)
-                return "Depth 0 overview:\n" + self._to_json(self._group(depth_0_dicts))
+                return f"{warning_prefix}Depth 0 overview:\n{self._to_json(self._group(depth_0_dicts))}"
 
             shortened_results.insert(0, make_depth_0_result)
 
-        return self._limit_length(result, shortened_result_factories=shortened_results)
+        rendered = self._limit_length(result, shortened_result_factories=shortened_results)
+        if warning and warning not in rendered:
+            return f"{warning}\n{rendered}"
+        return rendered
 
 
 class LspReferenceCollection(RepresentableViaRenderer):
@@ -1480,6 +1489,7 @@ class LspApi(FacadeApi):
                     members=[
                         "name",
                         "get_name_path",
+                        "qualified_name",
                         "relative_path",
                         "symbol_kind_name",
                         "line",
@@ -1544,6 +1554,31 @@ class LspApi(FacadeApi):
 
     # read operations
 
+    @staticmethod
+    def _format_symbol_query_completeness_warning(query_result: LanguageServerSymbolQueryResult) -> str | None:
+        effective_status = query_result.status
+        if effective_status == "complete" and (query_result.failed_files or query_result.skipped_files or query_result.dropped_locations):
+            effective_status = "partial"
+        if effective_status == "complete":
+            return None
+
+        details: list[str] = [f"scope: {query_result.scope_kind}"]
+        if query_result.failed_files:
+            details.append(f"failed_files={len(query_result.failed_files)}")
+        if query_result.skipped_files:
+            details.append(f"skipped_files={len(query_result.skipped_files)}")
+        if query_result.dropped_locations:
+            details.append(f"dropped_locations={len(query_result.dropped_locations)}")
+
+        detail_str = f" ({', '.join(details)})"
+        reason_str = ""
+        if query_result.reason:
+            compact_reason = " ".join(query_result.reason.split())
+            if len(compact_reason) > 240:
+                compact_reason = f"{compact_reason[:237]}..."
+            reason_str = f": {compact_reason}"
+        return f"WARNING: Symbol results are {effective_status}{detail_str}{reason_str}"
+
     @facade_method(uses_project_server=True, corresponding_tool=GetSymbolsOverviewTool)
     def get_symbols_overview(self, relative_path: str, depth: int = -1, max_answer_chars: int = -1) -> LspSymbolCollection:
         """
@@ -1557,9 +1592,8 @@ class LspApi(FacadeApi):
             Default (-1) results in a language specific choice: 1 for java, kotlin, and matlab and 0 for other languages
         :return: the top-level symbols of the file
         """
-        # Note: file system sync not required (relevant file is opened in the language server explicitly)
-
         self._get_project().validate_relative_path(relative_path)
+        self._get_project().ls_sync_file_system_changes()
 
         if depth == -1:
             depth = 1 if relative_path.endswith((".java", ".kt", ".m", ".M")) else 0
@@ -1578,9 +1612,8 @@ class LspApi(FacadeApi):
                 f"Active language servers: {[l.get_key() for l in self._agent.get_active_language_server_ids()]}"
             )
 
-        symbols = symbol_retriever.get_symbol_overview(relative_path)[relative_path]
-        if depth > 0 and has_matlab_at_class_classdef_symbol(symbols):
-            symbols = symbol_retriever.project_matlab_at_class_children(symbols)
+        query_result = symbol_retriever.get_symbol_overview_with_status(relative_path, depth=depth)
+        warning = self._format_symbol_query_completeness_warning(query_result)
         output_params = SymbolOutputParams(
             name_path=False,
             name=True,
@@ -1591,7 +1624,12 @@ class LspApi(FacadeApi):
             child_inclusion_predicate=_is_not_low_level,
         )
         renderer = LspSymbolsOverviewRenderer(self._agent, max_answer_chars, output_params, grouper=self.overview_grouper_)
-        return LspSymbolCollection(symbols, renderer)
+        return LspSymbolCollection(
+            query_result.symbols,
+            renderer,
+            completeness_warning=warning,
+            query_result=query_result,
+        )
 
     @facade_method(uses_project_server=True, corresponding_tool=FindSymbolTool)
     def find_symbol(
@@ -1624,6 +1662,11 @@ class LspApi(FacadeApi):
          * a relative path like "class/method", which will match any symbol with that name path suffix
          * an absolute name path "/class/method" (absolute name path), which requires an exact match of the full name path within the source file.
         Append an index `[i]` to match a specific overload only, e.g. "MyClass/my_method[1]".
+        For MATLAB files in `+package` / `@Class` folders, dotted MATLAB-qualified selectors are supported
+        using `.` for package/class/member qualification and `/` strictly for file-local or nested helper
+        boundaries (e.g. "aa.scenario.compile", "aa.scenario.compile/buildResult", "pkg.Widget.helper",
+        "pkg.Widget.get.Prop"); returned results retain their physical file-local `name_path` alongside
+        an optional `qualified_name`.
 
         :param name_path_pattern: the name path matching pattern (see above)
         :param depth: depth up to which descendants shall be retrieved (e.g. use 1 to also retrieve immediate children;
@@ -1656,13 +1699,17 @@ class LspApi(FacadeApi):
             depth = 0  # ignore user-specified depth if include_body is True
         assert max_matches != 0, "max_matches must be > 0 or equal to -1."
         symbol_retriever = self._create_symbol_retriever()
-        symbols = symbol_retriever.find(
+        query_result = symbol_retriever.find_with_status(
             name_path_pattern,
             include_kinds=self._parse_kinds(include_kinds),
             exclude_kinds=self._parse_kinds(exclude_kinds),
             substring_matching=substring_matching,
             within_relative_path=relative_path,
+            depth=depth,
+            include_body=include_body,
         )
+        symbols = query_result.symbols
+        warning = self._format_symbol_query_completeness_warning(query_result)
 
         output_params = SymbolOutputParams(
             kind=True,
@@ -1679,19 +1726,28 @@ class LspApi(FacadeApi):
         )
         renderer = LspSymbolCollectionRenderer(self._agent, max_answer_chars, output_params, grouper=self.find_symbol_dict_grouper_)
 
-        # Check max_matches on top-level matched symbols before projecting dynamic @Class children or fetching hover info
+        # Check max_matches on top-level matched symbols before fetching hover info
         n_matches = len(symbols)
         if 0 < max_matches < n_matches:
-            shortened_collection = LspSymbolCollection(symbols, renderer)
+            shortened_collection = LspSymbolCollection(
+                symbols,
+                renderer,
+                completeness_warning=warning,
+                query_result=query_result,
+            )
+            warning_prefix = f"{warning}\n" if warning else ""
             raise ValueError(
-                f"Matched {n_matches}>{max_matches=} symbols.\n"
+                f"{warning_prefix}Matched {n_matches}>{max_matches=} symbols.\n"
                 + TextOutputUtils.to_json(shortened_collection.relative_path_to_name_paths_())
             )
 
-        if depth > 0 and has_matlab_at_class_classdef_symbol(symbols):
-            symbols = symbol_retriever.project_matlab_at_class_children(symbols)
-
-        return LspSymbolCollection(symbols, renderer, self._request_info(symbol_retriever, symbols, output_params))
+        return LspSymbolCollection(
+            symbols,
+            renderer,
+            self._request_info(symbol_retriever, symbols, output_params),
+            completeness_warning=warning,
+            query_result=query_result,
+        )
 
     @staticmethod
     def _format_reference_completeness_warning(ref_result: ReferencingLanguageServerSymbolsResult) -> str | None:

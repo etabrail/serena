@@ -948,9 +948,15 @@ class TestWave8HoverCacheOverviewAndExternalDeclaration:
             "parent": None,
         }
 
+        from serena.symbol import LanguageServerSymbolQueryResult
+
         retriever = MagicMock()
         retriever.can_analyze_file.return_value = True
-        retriever.get_symbol_overview.return_value = {rel_path: [LanguageServerSymbol(cls_raw), LanguageServerSymbol(local_fn_raw)]}
+        retriever.get_symbol_overview_with_status.return_value = LanguageServerSymbolQueryResult(
+            symbols=[LanguageServerSymbol(cls_raw), LanguageServerSymbol(local_fn_raw)],
+            status="complete",
+            scope_kind="file",
+        )
 
         api = LspApi(agent)
         monkeypatch.setattr(api, "_create_symbol_retriever", lambda: retriever)
@@ -1414,9 +1420,9 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
     assert out_obj.include_external is True
 
 
-class TestWave11MatlabQualificationAndAtClassProjection:
-    """Wave 11: MATLAB package qualification, canonical matching, concrete-over-prototype dedup,
-    projection-only @Class sibling unification, and downstream cross-file guards.
+class TestAuthoritativeSymbolQueryAndCompleteness:
+    """Authoritative server-owned symbol queries, completeness propagation through renderers
+    and find_unique, logical-vs-physical separation, and stale-source edit guards.
     """
 
     @staticmethod
@@ -1427,7 +1433,13 @@ class TestWave11MatlabQualificationAndAtClassProjection:
         *,
         line: int = 0,
         end_line: int = 5,
+        name_path: str | None = None,
+        qualified_name: str | None = None,
+        source_raw_byte_sha256: str | None = None,
+        source_lifecycle_state: str | None = None,
+        source_open_version: int | None = None,
         children: list[ls_types.UnifiedSymbolInformation] | None = None,
+        attach_same_file_parent: bool = True,
         overload_idx: int | None = None,
     ) -> ls_types.UnifiedSymbolInformation:
         import os
@@ -1450,221 +1462,113 @@ class TestWave11MatlabQualificationAndAtClassProjection:
             },
             "children": list(children or []),
         }
+        if name_path is not None:
+            raw["name_path"] = name_path
+        if qualified_name is not None:
+            raw["qualified_name"] = qualified_name
+        if source_raw_byte_sha256 is not None:
+            raw["source_raw_byte_sha256"] = source_raw_byte_sha256
+        if source_lifecycle_state is not None:
+            raw["source_lifecycle_state"] = source_lifecycle_state  # type: ignore[typeddict-item]
+        if source_open_version is not None:
+            raw["source_open_version"] = source_open_version
         if overload_idx is not None:
             raw["overload_idx"] = overload_idx
-        for child in raw["children"]:
-            child["parent"] = raw
+        if attach_same_file_parent:
+            for child in raw["children"]:
+                child_rel = child.get("location", {}).get("relativePath")
+                if child_rel == rel_path:
+                    child["parent"] = raw
         return raw
 
-    def test_parse_matlab_file_context_layouts(self) -> None:
-        from serena.util.matlab_qualification import parse_matlab_file_context
-
-        ctx_pkg = parse_matlab_file_context("matlab/src/+aa/+scenario/compile.m")
-        assert ctx_pkg.package_parts == ("aa", "scenario")
-        assert ctx_pkg.class_folder is None
-        assert ctx_pkg.file_stem == "compile"
-        assert ctx_pkg.is_classdef_file is False
-        assert ctx_pkg.is_private is False
-
-        ctx_non_contig = parse_matlab_file_context("+outer/src/+inner/fn.m")
-        assert ctx_non_contig.package_parts == ("inner",)
-
-        ctx_cls = parse_matlab_file_context("matlab/src/+pkg/@Widget/Widget.m")
-        assert ctx_cls.package_parts == ("pkg",)
-        assert ctx_cls.class_folder == "Widget"
-        assert ctx_cls.is_classdef_file is True
-        assert ctx_cls.is_private is False
-
-        ctx_method = parse_matlab_file_context("matlab/src/+pkg/@Widget/helper.m")
-        assert ctx_method.package_parts == ("pkg",)
-        assert ctx_method.class_folder == "Widget"
-        assert ctx_method.is_classdef_file is False
-        assert ctx_method.is_private is False
-
-        for priv_path in (
-            "matlab/src/private/a.m",
-            "matlab/src/+pkg/private/b.m",
-            "matlab/src/+pkg/@Widget/private/c.m",
-            "matlab/src/private/+pkg/d.m",
-        ):
-            assert parse_matlab_file_context(priv_path).is_private is True
-
-    def test_qualified_name_and_query_parity_matrix(self) -> None:
-        from serena.util.matlab_qualification import MatlabQualifiedPatternMatcher, compute_matlab_qualified_name
-
-        # 1. +aa/+scenario/compile.m: primary compile (nested inner), file-local buildResult (nested outer->sub)
-        compile_path = "matlab/src/+aa/+scenario/compile.m"
-        inner_raw = self._make_sym("inner", SymbolKind.Function, compile_path, line=3, end_line=5)
-        compile_raw = self._make_sym("compile", SymbolKind.Function, compile_path, line=0, end_line=10, children=[inner_raw])
-        sub_raw = self._make_sym("sub", SymbolKind.Function, compile_path, line=16, end_line=18)
-        outer_raw = self._make_sym("buildResult", SymbolKind.Function, compile_path, line=12, end_line=20, children=[sub_raw])
-
-        compile_sym = LanguageServerSymbol(compile_raw)
-        inner_sym = LanguageServerSymbol(inner_raw)
-        build_sym = LanguageServerSymbol(outer_raw)
-        sub_sym = LanguageServerSymbol(sub_raw)
-
-        assert compute_matlab_qualified_name(compile_sym) == "aa.scenario.compile"
-        assert compute_matlab_qualified_name(inner_sym) == "aa.scenario.compile/inner"
-        assert compute_matlab_qualified_name(build_sym) == "aa.scenario.compile/buildResult"
-        assert compute_matlab_qualified_name(sub_sym) == "aa.scenario.compile/buildResult/sub"
-
-        # 2. +testutil/typedJsonCodec.m: classdef encode vs file-local encodeStruct outside classdef
-        codec_path = "matlab/tests/+testutil/typedJsonCodec.m"
-        encode_raw = self._make_sym("encode", SymbolKind.Method, codec_path, line=5, end_line=20)
-        codec_cls_raw = self._make_sym("typedJsonCodec", SymbolKind.Class, codec_path, line=0, end_line=40, children=[encode_raw])
-        encode_struct_raw = self._make_sym("encodeStruct", SymbolKind.Function, codec_path, line=60, end_line=80)
-
-        codec_cls = LanguageServerSymbol(codec_cls_raw)
-        encode_sym = LanguageServerSymbol(encode_raw)
-        encode_struct_sym = LanguageServerSymbol(encode_struct_raw)
-
-        assert compute_matlab_qualified_name(codec_cls) == "testutil.typedJsonCodec"
-        assert compute_matlab_qualified_name(encode_sym) == "testutil.typedJsonCodec.encode"
-        assert compute_matlab_qualified_name(encode_struct_sym) == "testutil.typedJsonCodec/encodeStruct"
-
-        # 3. +pkg/@Widget: Widget.m with get.Prop, set.Prop, converter pkg.Type; helper.m with helper + localHelper
-        widget_cls_path = "matlab/src/+pkg/@Widget/Widget.m"
-        get_prop_raw = self._make_sym("get.Prop", SymbolKind.Method, widget_cls_path, line=4, end_line=6)
-        conv_raw = self._make_sym("pkg.Type", SymbolKind.Method, widget_cls_path, line=8, end_line=10)
-        ov_raw = self._make_sym("over", SymbolKind.Method, widget_cls_path, line=12, end_line=14, overload_idx=1)
-        self._make_sym("Widget", SymbolKind.Class, widget_cls_path, line=0, end_line=20, children=[get_prop_raw, conv_raw, ov_raw])
-        get_prop_sym = LanguageServerSymbol(get_prop_raw)
-        conv_sym = LanguageServerSymbol(conv_raw)
-        ov_sym = LanguageServerSymbol(ov_raw)
-
-        helper_path = "matlab/src/+pkg/@Widget/helper.m"
-        helper_sym = LanguageServerSymbol(self._make_sym("helper", SymbolKind.Method, helper_path, line=0, end_line=5))
-        local_helper_sym = LanguageServerSymbol(self._make_sym("localHelper", SymbolKind.Function, helper_path, line=7, end_line=10))
-
-        assert compute_matlab_qualified_name(get_prop_sym) == "pkg.Widget.get.Prop"
-        assert compute_matlab_qualified_name(conv_sym) == "pkg.Widget.pkg.Type"
-        assert compute_matlab_qualified_name(helper_sym) == "pkg.Widget.helper"
-        assert compute_matlab_qualified_name(local_helper_sym) == "pkg.Widget.helper/localHelper"
-
-        # 4. private/ files and non-qualified kinds return None
-        priv_sym = LanguageServerSymbol(self._make_sym("secret", SymbolKind.Function, "matlab/src/+pkg/private/secret.m"))
-        section_sym = LanguageServerSymbol(self._make_sym("Setup", SymbolKind.Module, compile_path))
-        root_fn_sym = LanguageServerSymbol(self._make_sym("run", SymbolKind.Function, "matlab/run.m"))
-        assert compute_matlab_qualified_name(priv_sym) is None
-        assert compute_matlab_qualified_name(section_sym) is None
-        assert compute_matlab_qualified_name(root_fn_sym) is None
-
-        # Positive matches
-        assert MatlabQualifiedPatternMatcher("aa.scenario.compile").matches_ls_symbol(compile_sym)
-        assert MatlabQualifiedPatternMatcher("/aa.scenario.compile").matches_ls_symbol(compile_sym)
-        assert MatlabQualifiedPatternMatcher("aa/scenario/compile").matches_ls_symbol(compile_sym)
-        assert MatlabQualifiedPatternMatcher("aa.scenario.compile/buildResult").matches_ls_symbol(build_sym)
-        assert MatlabQualifiedPatternMatcher("aa.scenario.compile/buildResult/sub").matches_ls_symbol(sub_sym)
-        assert MatlabQualifiedPatternMatcher("testutil.typedJsonCodec.encode").matches_ls_symbol(encode_sym)
-        assert MatlabQualifiedPatternMatcher("testutil.typedJsonCodec/encode").matches_ls_symbol(encode_sym)
-        assert MatlabQualifiedPatternMatcher("testutil.typedJsonCodec/encodeStruct").matches_ls_symbol(encode_struct_sym)
-        assert MatlabQualifiedPatternMatcher("Widget/helper").matches_ls_symbol(helper_sym)
-        assert MatlabQualifiedPatternMatcher("pkg.Widget.helper").matches_ls_symbol(helper_sym)
-        assert MatlabQualifiedPatternMatcher("pkg.Widget.helper/localHelper").matches_ls_symbol(local_helper_sym)
-        assert MatlabQualifiedPatternMatcher("pkg.Widget.get.Prop").matches_ls_symbol(get_prop_sym)
-        assert MatlabQualifiedPatternMatcher("pkg.Widget/get.Prop").matches_ls_symbol(get_prop_sym)
-        assert MatlabQualifiedPatternMatcher("pkg.Widget.pkg.Type").matches_ls_symbol(conv_sym)
-        assert MatlabQualifiedPatternMatcher("pkg.Widget.over[1]").matches_ls_symbol(ov_sym)
-        assert MatlabQualifiedPatternMatcher("testutil.typedJsonCodec.enc", substring_matching=True).matches_ls_symbol(encode_sym)
-        assert MatlabQualifiedPatternMatcher("pkg.Widget.get.", substring_matching=True).matches_ls_symbol(get_prop_sym)
-
-        # Strict negative matches (case sensitivity, `/` boundary, anchored root, overload, private/, non-final substring)
-        assert not MatlabQualifiedPatternMatcher("aa.Scenario.compile").matches_ls_symbol(compile_sym)
-        assert not MatlabQualifiedPatternMatcher("/scenario.compile").matches_ls_symbol(compile_sym)
-        assert not MatlabQualifiedPatternMatcher("aa.scenario.buildResult").matches_ls_symbol(build_sym)
-        assert not MatlabQualifiedPatternMatcher("aa.scenario/buildResult").matches_ls_symbol(build_sym)
-        assert not MatlabQualifiedPatternMatcher("testutil.typedJsonCodec.encodeStruct").matches_ls_symbol(encode_struct_sym)
-        assert not MatlabQualifiedPatternMatcher("pkg.Widget.over[0]").matches_ls_symbol(ov_sym)
-        assert not MatlabQualifiedPatternMatcher("pkg.secret").matches_ls_symbol(priv_sym)
-        assert not MatlabQualifiedPatternMatcher("test.typedJsonCodec.encode", substring_matching=True).matches_ls_symbol(encode_sym)
-
-    def test_concrete_over_prototype_dedup_and_find_unique_tiebreak(self) -> None:
-        from unittest.mock import patch
-
-        from serena.util.matlab_qualification import deduplicate_matlab_at_class_prototypes
-
-        cls_path_a = "src/+pkg/@Widget/Widget.m"
-        proto_a_raw = self._make_sym("helper", SymbolKind.Method, cls_path_a, line=3, end_line=3)
-        self._make_sym("Widget", SymbolKind.Class, cls_path_a, line=0, end_line=5, children=[proto_a_raw])
-        proto_a = LanguageServerSymbol(proto_a_raw)
-
-        concrete_a = LanguageServerSymbol(self._make_sym("helper", SymbolKind.Method, "src/+pkg/@Widget/helper.m", line=0, end_line=8))
-
-        # Different @Widget folder (other root) must NOT be deduplicated against pkg/@Widget
-        cls_path_b = "other/@Widget/Widget.m"
-        proto_b_raw = self._make_sym("helper", SymbolKind.Method, cls_path_b, line=3, end_line=3)
-        self._make_sym("Widget", SymbolKind.Class, cls_path_b, line=0, end_line=5, children=[proto_b_raw])
-        proto_b = LanguageServerSymbol(proto_b_raw)
-
-        # Workspace/directory query drops proto_a in favor of concrete_a, keeps proto_b
-        deduped = deduplicate_matlab_at_class_prototypes([proto_a, concrete_a, proto_b], within_relative_path=None, within_is_file=False)
-        assert deduped == [concrete_a, proto_b]
-
-        # Explicit file scope to @Widget/Widget.m keeps prototype stub
-        kept = deduplicate_matlab_at_class_prototypes([proto_a, concrete_a], within_relative_path=cls_path_a, within_is_file=True)
-        assert kept == [proto_a, concrete_a]
-
-        # find_unique exact qualified_name tiebreaker & ambiguity payload with relative_path + qualified_name
-        concrete_b = LanguageServerSymbol(self._make_sym("helper", SymbolKind.Method, "other/@Widget/helper.m", line=0, end_line=8))
-        project = MagicMock()
-        project.project_root = "/repo"
-        project.get_language_server_manager_or_raise.return_value = MagicMock()
-        retriever = LanguageServerSymbolRetriever(project)
-        with patch.object(retriever, "find", return_value=[concrete_a, concrete_b]):
-            unique = retriever.find_unique("pkg.Widget.helper")
-            assert unique is concrete_a
-            with pytest.raises(ValueError) as exc_info:
-                retriever.find_unique("helper")
-            err_msg = str(exc_info.value)
-            assert "pkg.Widget.helper" in err_msg
-            assert "relative_path" in err_msg
-
-    def test_projection_only_at_class_unification_compact_grouper_and_non_mutation(self, tmp_path) -> None:
+    def test_authoritative_retriever_find_and_overview_preserve_physical_identity_and_never_fallback(self, tmp_path) -> None:
         import json
         import os
 
         from serena.repl.api.lsp_api import LspApi
+        from solidlsp.ls import SymbolQueryAllSelector, SymbolQueryNamePathSelector, SymbolQueryPathSegment, SymbolQueryResult
 
         at_widget_dir = tmp_path / "src" / "+pkg" / "@Widget"
         at_widget_dir.mkdir(parents=True)
         class_file = at_widget_dir / "Widget.m"
         helper_file = at_widget_dir / "helper.m"
         unproto_file = at_widget_dir / "unprototyped.m"
-        priv_dir = at_widget_dir / "private"
-        priv_dir.mkdir()
-        priv_file = priv_dir / "secret.m"
-        for f in (class_file, helper_file, unproto_file, priv_file):
+        for f in (class_file, helper_file, unproto_file):
             f.write_text("% stub\n", encoding="utf-8")
 
         class_rel = os.path.relpath(class_file, tmp_path)
         helper_rel = os.path.relpath(helper_file, tmp_path)
         unproto_rel = os.path.relpath(unproto_file, tmp_path)
 
-        inline_raw = self._make_sym("inlineMethod", SymbolKind.Method, class_rel, line=2, end_line=4)
-        proto_raw = self._make_sym("helper", SymbolKind.Method, class_rel, line=5, end_line=5)
-        cls_raw = self._make_sym("Widget", SymbolKind.Class, class_rel, line=0, end_line=7, children=[inline_raw, proto_raw])
-
-        helper_raw = self._make_sym("helper", SymbolKind.Method, helper_rel, line=0, end_line=6)
-        helper_local_raw = self._make_sym("localHelper", SymbolKind.Function, helper_rel, line=8, end_line=10)
-        unproto_raw = self._make_sym("unprototyped", SymbolKind.Method, unproto_rel, line=0, end_line=4)
+        inline_raw = self._make_sym(
+            "inlineMethod",
+            SymbolKind.Method,
+            class_rel,
+            line=2,
+            end_line=4,
+            name_path="Widget/inlineMethod",
+            qualified_name="pkg.Widget.inlineMethod",
+        )
+        helper_raw = self._make_sym(
+            "helper",
+            SymbolKind.Method,
+            helper_rel,
+            line=0,
+            end_line=6,
+            name_path="helper",
+            qualified_name="pkg.Widget.helper",
+        )
+        unproto_raw = self._make_sym(
+            "unprototyped",
+            SymbolKind.Method,
+            unproto_rel,
+            line=0,
+            end_line=4,
+            name_path="unprototyped",
+            qualified_name="pkg.Widget.unprototyped",
+        )
+        cls_logical_raw = self._make_sym(
+            "Widget",
+            SymbolKind.Class,
+            class_rel,
+            line=0,
+            end_line=7,
+            name_path="Widget",
+            qualified_name="pkg.Widget",
+            children=[inline_raw, helper_raw, unproto_raw],
+        )
+        cls_depth0_raw = self._make_sym(
+            "Widget",
+            SymbolKind.Class,
+            class_rel,
+            line=0,
+            end_line=7,
+            name_path="Widget",
+            qualified_name="pkg.Widget",
+            children=[],
+        )
 
         mock_ls = MagicMock()
-        mock_ls.config.is_project_trusted = True
-        mock_ls.is_ignored_path.return_value = False
-        mock_ls.supports_workspace_symbols_narrowing.return_value = False
+        mock_ls.supports_authoritative_symbol_query.return_value = True
+        mock_ls.parse_symbol_query_selector.return_value = SymbolQueryNamePathSelector(
+            segments=(SymbolQueryPathSegment(name="Widget"),),
+            match_mode="suffix",
+        )
 
-        def fake_doc_symbols(rel: str):
-            norm = rel.replace("\\", "/")
-            if norm.endswith("helper.m"):
-                return MagicMock(root_symbols=[helper_raw, helper_local_raw])
-            if norm.endswith("unprototyped.m"):
-                return MagicMock(root_symbols=[unproto_raw])
-            return MagicMock(root_symbols=[cls_raw])
+        from typing import Any
 
-        mock_ls.request_document_symbols.side_effect = fake_doc_symbols
-        mock_ls.request_full_symbol_tree.return_value = [cls_raw]
-        mock_ls.request_overview.return_value = {class_rel: [cls_raw]}
+        captured_queries: list[Any] = []
+
+        def fake_request_query(query, *, include_body: bool = False):
+            captured_queries.append((query, include_body))
+            return SymbolQueryResult(status="complete", scope_kind=query.scope_kind, view=query.view)
+
+        def fake_materialize(res, *, include_body: bool = False):
+            last_query, _ = captured_queries[-1]
+            return [cls_depth0_raw] if (include_body or last_query.depth == 0) else [cls_logical_raw]
+
+        mock_ls.request_symbol_query.side_effect = fake_request_query
+        mock_ls.materialize_symbol_query_result.side_effect = fake_materialize
 
         project = MagicMock()
         project.project_root = str(tmp_path)
@@ -1680,50 +1584,205 @@ class TestWave11MatlabQualificationAndAtClassProjection:
         agent.get_active_project_or_raise.return_value = project
         api = LspApi(agent)
 
-        # 1. get_symbols_overview produces heterogeneous compact grouper without qualified_name
-        overview = json.loads(api.get_symbols_overview(class_rel).represent())
+        # 1. Overview renders cross-file logical children with relative_path without reparenting
+        overview_col = api.get_symbols_overview(class_rel)
+        assert overview_col.completeness_warning is None
+        assert overview_col.query_result is not None and overview_col.query_result.status == "complete"
+        overview = json.loads(overview_col.represent())
         widget_methods = overview["Class"][0]["Widget"]["Method"]
         assert "inlineMethod" in widget_methods
         external_entries = [m for m in widget_methods if isinstance(m, dict)]
         assert {e["name"] for e in external_entries} == {"helper", "unprototyped"}
         assert all("relative_path" in e for e in external_entries)
         assert all("qualified_name" not in e for e in external_entries)
-        # Prototype stub was replaced by concrete external helper (not duplicated), localHelper/private excluded
-        assert sum(1 for m in widget_methods if m == "helper" or (isinstance(m, dict) and m["name"] == "helper")) == 1
-        assert not any((isinstance(m, dict) and m["name"] == "localHelper") or m == "localHelper" for m in widget_methods)
-
-        # 2. Cached DocumentSymbols and sibling parent links were NEVER mutated
-        assert len(cls_raw["children"]) == 2
         assert "parent" not in helper_raw
         assert "parent" not in unproto_raw
         assert LanguageServerSymbol(helper_raw).get_name_path() == "helper"
+        assert captured_queries[-1][0].selector == SymbolQueryAllSelector(top_level_only=True)
+        assert captured_queries[-1][0].view == "logical"
+        assert captured_queries[-1][0].depth == 1
 
-        # 3. find_symbol(depth=1, max_matches=1) includes qualified_name, dynamic children do NOT trip max_matches=1
-        found = json.loads(api.find_symbol("pkg.Widget", depth=1, max_matches=1).represent())
+        # 2. find_symbol(depth=1, max_matches=1) emits stored qualified_name and keeps external child physical paths
+        found_col = api.find_symbol("pkg.Widget", depth=1, max_matches=1)
+        assert found_col.completeness_warning is None
+        found = json.loads(found_col.represent())
         assert len(found) == 1
         assert found[0]["name_path"] == "Widget"
         assert found[0]["qualified_name"] == "pkg.Widget"
-        found_methods = found[0]["children"]["Method"]
-        found_by_name = {m["name"]: m for m in found_methods}
+        found_by_name = {m["name"]: m for m in found[0]["children"]["Method"]}
         assert set(found_by_name.keys()) == {"inlineMethod", "helper", "unprototyped"}
         assert "relative_path" not in found_by_name["inlineMethod"]
         assert found_by_name["helper"]["relative_path"] == helper_rel
         assert found_by_name["unprototyped"]["relative_path"] == unproto_rel
-        project.ls_sync_file_system_changes.assert_called_once()
 
-        # 4. include_body=True forces depth=0 and skips sibling projection
+        # 3. include_body=True forces depth=0
         found_body = json.loads(api.find_symbol("pkg.Widget", depth=1, include_body=True).represent())
         assert "children" not in found_body[0]
+        assert captured_queries[-1][0].depth == 0
+        assert captured_queries[-1][1] is True
 
-    def test_code_editor_and_lsp_api_reject_cross_file_symbol_resolution(self) -> None:
+        # Authoritative LS never falls back to request_full_symbol_tree or request_overview
+        mock_ls.request_full_symbol_tree.assert_not_called()
+        mock_ls.request_overview.assert_not_called()
+
+    def test_find_unique_refuses_incomplete_scopes_and_tiebreaks_on_stored_qualified_name(self) -> None:
+        from unittest.mock import patch
+
+        from serena.symbol import LanguageServerSymbolQueryResult
+
+        concrete_a = LanguageServerSymbol(
+            self._make_sym(
+                "helper",
+                SymbolKind.Method,
+                "src/+pkg/@Widget/helper.m",
+                name_path="helper",
+                qualified_name="pkg.Widget.helper",
+            )
+        )
+        concrete_b = LanguageServerSymbol(
+            self._make_sym(
+                "helper",
+                SymbolKind.Method,
+                "other/@Widget/helper.m",
+                name_path="helper",
+                qualified_name="Widget.helper",
+            )
+        )
+
+        project = MagicMock()
+        project.project_root = "/repo"
+        project.get_language_server_manager_or_raise.return_value = MagicMock()
+        retriever = LanguageServerSymbolRetriever(project)
+
+        # Partial or unsupported query with a single match MUST still refuse uniqueness
+        with patch.object(
+            retriever,
+            "find_with_status",
+            return_value=LanguageServerSymbolQueryResult(
+                symbols=[concrete_a],
+                status="partial",
+                reason="broken.m failed to parse",
+                scope_kind="workspace",
+                failed_files=["src/broken.m"],
+            ),
+        ):
+            with pytest.raises(ValueError, match="returned 'partial'"):
+                retriever.find_unique("pkg.Widget.helper")
+
+        with patch.object(
+            retriever,
+            "find_with_status",
+            return_value=LanguageServerSymbolQueryResult(
+                symbols=[],
+                status="unsupported",
+                reason="index_workspace is disabled",
+                scope_kind="workspace",
+            ),
+        ):
+            with pytest.raises(ValueError, match="returned 'unsupported'"):
+                retriever.find_unique("pkg.Widget.helper")
+
+        # Complete query tie-breaks on stored qualified_name and surfaces qualified_name + relative_path on ambiguity
+        with patch.object(
+            retriever,
+            "find_with_status",
+            return_value=LanguageServerSymbolQueryResult(
+                symbols=[concrete_a, concrete_b],
+                status="complete",
+                scope_kind="workspace",
+            ),
+        ):
+            unique = retriever.find_unique("pkg.Widget.helper")
+            assert unique is concrete_a
+            with pytest.raises(ValueError) as exc_info:
+                retriever.find_unique("helper")
+            err_msg = str(exc_info.value)
+            assert "pkg.Widget.helper" in err_msg
+            assert "relative_path" in err_msg
+
+    def test_completeness_warning_preserved_across_full_and_shortened_overview_and_collection_renders(self, tmp_path) -> None:
+        from serena.repl.api.lsp_api import (
+            LspApi,
+            LspSymbolCollection,
+            LspSymbolCollectionRenderer,
+            LspSymbolsOverviewRenderer,
+            SymbolOutputParams,
+        )
+        from serena.symbol import LanguageServerSymbolQueryResult
+
+        m1 = self._make_sym("alpha", SymbolKind.Method, "src/Foo.m", line=1, end_line=3, name_path="Foo/alpha")
+        m2 = self._make_sym("beta", SymbolKind.Method, "src/Foo.m", line=4, end_line=6, name_path="Foo/beta")
+        cls_raw = self._make_sym("Foo", SymbolKind.Class, "src/Foo.m", line=0, end_line=8, name_path="Foo", children=[m1, m2])
+        fn_raw = self._make_sym("helper", SymbolKind.Function, "src/Foo.m", line=10, end_line=15, name_path="helper")
+        symbols = [LanguageServerSymbol(cls_raw), LanguageServerSymbol(fn_raw)]
+
+        qres = LanguageServerSymbolQueryResult(
+            symbols=symbols,
+            status="partial",
+            reason="One sibling file failed to parse",
+            scope_kind="file",
+            failed_files=["src/broken.m"],
+        )
+        warning = LspApi._format_symbol_query_completeness_warning(qres)
+        assert warning is not None
+        assert "WARNING: Symbol results are partial" in warning
+        assert "failed_files=1" in warning
+
+        agent = MagicMock()
+        agent.serena_config.default_max_tool_answer_chars = 10_000
+
+        overview_params = SymbolOutputParams(name_path=False, name=True, depth=1, kind=True)
+        for budget in (10_000, 140, 95, 20):
+            ov_renderer = LspSymbolsOverviewRenderer(agent, budget, overview_params, grouper=LspApi.overview_grouper_)
+            rendered_ov = ov_renderer.render(LspSymbolCollection(symbols, ov_renderer, completeness_warning=warning, query_result=qres))
+            assert warning in rendered_ov, f"Expected warning preserved for overview budget={budget}: {rendered_ov!r}"
+
+        find_params = SymbolOutputParams(name_path=True, qualified_name=True, relative_path=True, kind=True, depth=0)
+        for budget in (10_000, 130, 20):
+            col_renderer = LspSymbolCollectionRenderer(agent, budget, find_params, grouper=LspApi.find_symbol_dict_grouper_)
+            rendered_col = col_renderer.render(LspSymbolCollection(symbols, col_renderer, completeness_warning=warning, query_result=qres))
+            assert warning in rendered_col, f"Expected warning preserved for collection budget={budget}: {rendered_col!r}"
+
+        # max_matches error on partial query also includes completeness_warning
+        project = MagicMock()
+        project.project_root = str(tmp_path)
+        agent.get_active_project_or_raise.return_value = project
+        agent.get_language_backend.return_value.is_lsp.return_value = True
+        api = LspApi(agent)
+        retriever = MagicMock()
+        retriever.find_with_status.return_value = qres
+        with pytest.raises(ValueError) as exc_info:
+            from unittest.mock import patch
+
+            with patch.object(api, "_create_symbol_retriever", return_value=retriever):
+                api.find_symbol("Foo", max_matches=1)
+        assert warning in str(exc_info.value)
+
+        # LspSymbolCollection carrying query_result and completeness_warning must survive pickle round-trip
+        import pickle
+
+        pickled_col = LspSymbolCollection(
+            symbols, LspSymbolCollectionRenderer(agent, 10_000, find_params), completeness_warning=warning, query_result=qres
+        )
+        # Renderer holds agent (transient in REPL); test query_result + symbols pickleability directly
+        restored_qres = pickle.loads(pickle.dumps(pickled_col.query_result))
+        assert restored_qres.status == "partial"
+        assert restored_qres.failed_files == ["src/broken.m"]
+        assert [s.get_name_path() for s in restored_qres.symbols] == ["Foo", "helper"]
+
+    def test_code_editor_rejects_cross_file_and_stale_source_before_local_edits(self, tmp_path) -> None:
+        import hashlib
+        from contextlib import contextmanager
         from unittest.mock import patch
 
         from serena.code_editor import LanguageServerCodeEditor
         from serena.repl.api.lsp_api import LspApi
+        from solidlsp.ls import LSPFileBuffer
 
+        # 1. Cross-file guard remains enforced
         other_sym = LanguageServerSymbol(self._make_sym("helper", SymbolKind.Method, "src/@Widget/helper.m"))
         retriever = MagicMock()
-        retriever.project = MagicMock(project_root="/repo")
+        retriever.project = MagicMock(project_root=str(tmp_path))
         retriever.find_unique.return_value = other_sym
 
         editor = LanguageServerCodeEditor(retriever)
@@ -1738,6 +1797,90 @@ class TestWave11MatlabQualificationAndAtClassProjection:
         with patch.object(api, "_create_symbol_retriever", return_value=retriever):
             with pytest.raises(ValueError, match="belongs to"):
                 api.safe_delete_symbol("helper", "src/@Widget/Widget.m")
+
+        # 2. Stale on-disk digest (closed snapshot) refuses edit without mutating the file
+        target_file = tmp_path / "demo.m"
+        original_disk = "function demo()\n    x = 1;\nend\n"
+        target_file.write_bytes(original_disk.encode("utf-8"))
+        stale_sha = hashlib.sha256(b"function demo()\n    x = 0;\nend\n").hexdigest()
+
+        stale_closed_sym = LanguageServerSymbol(
+            self._make_sym(
+                "demo",
+                SymbolKind.Function,
+                "demo.m",
+                line=0,
+                end_line=2,
+                name_path="demo",
+                source_raw_byte_sha256=stale_sha,
+                source_lifecycle_state="closed",
+            )
+        )
+        fake_ls = MagicMock()
+        fb = LSPFileBuffer(
+            abs_path=target_file,
+            uri=target_file.as_uri(),
+            encoding="utf-8",
+            version=0,
+            language_id="matlab",
+            ref_count=1,
+            language_server=fake_ls,
+            open_in_ls=False,
+        )
+
+        @contextmanager
+        def fake_open_file(_rel: str):
+            yield fb
+
+        fake_ls.open_file.side_effect = fake_open_file
+        retriever2 = MagicMock()
+        retriever2.project = MagicMock(project_root=str(tmp_path))
+        retriever2.project.project_config.encoding = "utf-8"
+        retriever2.project.language_backend.is_external_path.return_value = False
+        retriever2.get_language_server.return_value = fake_ls
+        retriever2.find_unique.return_value = stale_closed_sym
+
+        editor2 = LanguageServerCodeEditor(retriever2)
+        with pytest.raises(ValueError, match="Stale source record"):
+            editor2.replace_body("demo", "demo.m", "function demo()\n    x = 99;\nend")
+        assert target_file.read_text(encoding="utf-8") == original_disk
+        fake_ls.delete_text_between_positions.assert_not_called()
+
+        # 3. Stale open buffer version refuses edit without mutating the file
+        fb_open = LSPFileBuffer(
+            abs_path=target_file,
+            uri=target_file.as_uri(),
+            encoding="utf-8",
+            version=3,
+            language_id="matlab",
+            ref_count=1,
+            language_server=fake_ls,
+            open_in_ls=False,
+        )
+
+        @contextmanager
+        def fake_open_file_v3(_rel: str):
+            yield fb_open
+
+        fake_ls.open_file.side_effect = fake_open_file_v3
+        stale_open_sym = LanguageServerSymbol(
+            self._make_sym(
+                "demo",
+                SymbolKind.Function,
+                "demo.m",
+                line=0,
+                end_line=2,
+                name_path="demo",
+                source_raw_byte_sha256=hashlib.sha256(original_disk.encode("utf-8")).hexdigest(),
+                source_lifecycle_state="open",
+                source_open_version=2,
+            )
+        )
+        retriever2.find_unique.return_value = stale_open_sym
+        with pytest.raises(ValueError, match="open buffer version 3 does not match analyzed version 2"):
+            editor2.delete_symbol("demo", "demo.m")
+        assert target_file.read_text(encoding="utf-8") == original_disk
+        fake_ls.delete_text_between_positions.assert_not_called()
 
 
 def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion() -> None:

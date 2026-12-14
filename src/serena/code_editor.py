@@ -34,8 +34,7 @@ from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType, FileEvent
 
 from .project import Project
 from .util.file_proxy import FileProxy
-from .util.file_system import write_bytes_atomic, write_file_atomic
-from .util.matlab_qualification import normalize_platform_path
+from .util.file_system import normalize_platform_path, write_bytes_atomic, write_file_atomic
 
 log = logging.getLogger(__name__)
 TSymbol = TypeVar("TSymbol", bound=Symbol)
@@ -127,6 +126,12 @@ class CodeEditor(Generic[TSymbol], ABC):
         :return: the unique symbol
         """
 
+    def _verify_symbol_source_freshness(self, symbol: TSymbol, edited_file: "CodeEditor.EditedFile") -> None:
+        """
+        Verify that a resolved symbol's analyzed source revision still matches the live file
+        before applying local text edits. No-op unless overridden by a language-server editor.
+        """
+
     def replace_body(self, name_path: str, relative_file_path: str, body: str) -> None:
         """
         Replaces the body of the symbol with the given name_path in the given file.
@@ -140,6 +145,7 @@ class CodeEditor(Generic[TSymbol], ABC):
         end_pos = symbol.get_body_end_position_or_raise()
 
         with self.edited_file_context(relative_file_path) as edited_file:
+            self._verify_symbol_source_freshness(symbol, edited_file)
             # make sure the replacement adds no additional newlines (before or after) - all newlines
             # and whitespace before/after should remain the same, so we strip it entirely
             body = body.strip()
@@ -202,6 +208,7 @@ class CodeEditor(Generic[TSymbol], ABC):
         body = body.rstrip("\r\n") + "\n"
 
         with self.edited_file_context(relative_file_path) as edited_file:
+            self._verify_symbol_source_freshness(symbol, edited_file)
             edited_file.insert_text_at_position(PositionInFile(line, col), body)
 
     def insert_before_symbol(self, name_path: str, relative_file_path: str, body: str) -> None:
@@ -230,6 +237,7 @@ class CodeEditor(Generic[TSymbol], ABC):
 
         # apply edit
         with self.edited_file_context(relative_file_path) as edited_file:
+            self._verify_symbol_source_freshness(symbol, edited_file)
             edited_file.insert_text_at_position(PositionInFile(line=line, col=col), body)
 
     def insert_at_line(self, relative_path: str, line: int, content: str) -> None:
@@ -292,6 +300,7 @@ class CodeEditor(Generic[TSymbol], ABC):
         end_pos = symbol.get_body_end_position_or_raise()
 
         with self.edited_file_context(relative_file_path) as edited_file:
+            self._verify_symbol_source_freshness(symbol, edited_file)
             # do the actual deletion
             edited_file.delete_text_between_positions(start_pos, end_pos)
 
@@ -361,12 +370,58 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         return lang_server.language_server.retrieve_full_file_content(relative_path)
 
     def _find_unique_symbol(self, name_path: str, relative_file_path: str) -> LanguageServerSymbol:
-        symbol = self._symbol_retriever.find_unique(name_path, within_relative_path=relative_file_path)
+        symbol = self._symbol_retriever.find_unique(name_path, within_relative_path=relative_file_path, include_body=True)
         if symbol.relative_path is None or normalize_platform_path(symbol.relative_path) != normalize_platform_path(relative_file_path):
-            raise ValueError(
-                f"Resolved symbol '{name_path}' belongs to '{symbol.relative_path}', expected '{relative_file_path}'."
-            )
+            raise ValueError(f"Resolved symbol '{name_path}' belongs to '{symbol.relative_path}', expected '{relative_file_path}'.")
         return symbol
+
+    def _verify_symbol_source_freshness(self, symbol: LanguageServerSymbol, edited_file: "CodeEditor.EditedFile") -> None:
+        expected_sha = symbol.source_raw_byte_sha256
+        if expected_sha is None:
+            return
+        if not isinstance(edited_file, LanguageServerCodeEditor.EditedFile):
+            return
+
+        file_buffer = edited_file._file_buffer
+        if symbol.source_lifecycle_state == "open":
+            if symbol.source_open_version is not None and file_buffer.version != symbol.source_open_version:
+                raise ValueError(
+                    f"Stale source record for '{symbol.get_name_path()}' in '{edited_file.relative_path}': "
+                    f"open buffer version {file_buffer.version} does not match analyzed version {symbol.source_open_version}."
+                )
+            actual_sha = hashlib.sha256(edited_file.get_contents().encode("utf-8")).hexdigest()
+            if actual_sha != expected_sha:
+                raise ValueError(
+                    f"Stale source record for '{symbol.get_name_path()}' in '{edited_file.relative_path}': "
+                    "open buffer contents changed after symbol resolution."
+                )
+            return
+
+        if file_buffer.version != 0:
+            raise ValueError(
+                f"Stale source record for '{symbol.get_name_path()}' in '{edited_file.relative_path}': "
+                f"closed symbol snapshot superseded by modified open buffer (version {file_buffer.version})."
+            )
+        abs_path = file_buffer.abs_path
+        try:
+            st = abs_path.stat()
+            disk_stat = (st.st_mtime_ns, st.st_size)
+            raw_bytes = abs_path.read_bytes()
+        except OSError as exc:
+            raise ValueError(
+                f"Stale source record for '{symbol.get_name_path()}' in '{edited_file.relative_path}': failed to read file from disk: {exc}"
+            ) from exc
+        if file_buffer._read_file_stat is not None and disk_stat != file_buffer._read_file_stat:
+            raise ValueError(
+                f"Stale source record for '{symbol.get_name_path()}' in '{edited_file.relative_path}': "
+                "file on disk changed concurrently with open buffer."
+            )
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"Stale source record for '{symbol.get_name_path()}' in '{edited_file.relative_path}': "
+                "on-disk file digest no longer matches analyzed symbol snapshot."
+            )
 
     def _relative_path_from_uri(self, uri: str) -> str:
         return os.path.relpath(PathUtils.uri_to_path(uri), self.project_root)
@@ -1806,9 +1861,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         symbol = self._symbol_retriever.find_unique(name_path_pattern, substring_matching=False, within_relative_path=relative_path)
         symbol_rel_path = symbol.relative_path
         if symbol_rel_path is None or normalize_platform_path(symbol_rel_path) != normalize_platform_path(relative_path):
-            raise ValueError(
-                f"Resolved symbol '{name_path_pattern}' belongs to '{symbol_rel_path}', expected '{relative_path}'."
-            )
+            raise ValueError(f"Resolved symbol '{name_path_pattern}' belongs to '{symbol_rel_path}', expected '{relative_path}'.")
         symbol_name_path = symbol.get_name_path()
         symbol_line = symbol.line
         symbol_col = symbol.column

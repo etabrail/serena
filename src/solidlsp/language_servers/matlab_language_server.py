@@ -4,7 +4,7 @@ MATLAB language server integration using the maintained MATLAB Language Server f
 Architecture:
     This module launches a Node.js-based MATLAB Language Server configured via
     ``ls_specific_settings.matlab.server_script`` and validates exact agreement on
-    ``experimental.matlabAnalysisProtocol`` v1 during LSP initialization. The server
+    ``experimental.matlabAnalysisProtocol`` v2 during LSP initialization. The server
     spawns a local MATLAB session to perform semantic analysis, diagnostics, and
     cross-file refactoring.
 
@@ -18,6 +18,7 @@ Requirements:
 # SPDX-License-Identifier: MIT
 
 import glob
+import hashlib
 import logging
 import os
 import pathlib
@@ -26,11 +27,12 @@ import re
 import shutil
 import threading
 from dataclasses import dataclass
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, Literal, cast
 
 from serena.util.file_system import is_symlink_or_junction
 from solidlsp import ls_types
 from solidlsp.ls import (
+    CatalogSymbolRecord,
     DefinitionCandidate,
     DefinitionLocationsResult,
     DefinitionResolutionStatus,
@@ -61,18 +63,29 @@ from solidlsp.ls import (
     ReferenceSymbolScope,
     SafeDeletePlanResult,
     SolidLanguageServer,
+    StaleSymbolSourceError,
     StructFieldConsumption,
     StructFieldPresence,
     StructShapeFieldNode,
     StructShapeQueryInfo,
     StructShapeResult,
     StructShapeSite,
+    SymbolBody,
+    SymbolDeclarationRole,
+    SymbolMatchMode,
+    SymbolQualifiedSegments,
+    SymbolQuery,
+    SymbolQueryAllSelector,
+    SymbolQueryCompletenessStatus,
+    SymbolQueryNamePathSelector,
+    SymbolQueryPathSegment,
+    SymbolQueryQualifiedNameSelector,
+    SymbolQueryResult,
+    SymbolQuerySelector,
+    SymbolSourceRevision,
     UnresolvedReferenceCandidate,
     UnresolvedSuperclassInfo,
     WorkspaceEditPlan,
-    WorkspaceSymbolCompletenessStatus,
-    WorkspaceSymbolEntry,
-    WorkspaceSymbolsResult,
 )
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
@@ -91,7 +104,7 @@ MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
 class MatlabLanguageServer(SolidLanguageServer):
     """
     MATLAB-specific instantiation of :class:`SolidLanguageServer` targeting the maintained
-    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v1).
+    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v2).
 
     Requirements:
         - MATLAB R2021b or later installed on the system
@@ -112,7 +125,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Validated maintained MATLAB analysis protocol session."""
 
         PROTOCOL_KEY: ClassVar[str] = "matlabAnalysisProtocol"
-        PROTOCOL_VERSION: ClassVar[int] = 1
+        PROTOCOL_VERSION: ClassVar[int] = 2
 
         version: int
         index_workspace: bool
@@ -153,7 +166,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not valid_sync:
                 raise SolidLSPException(f"MATLAB language server does not advertise valid Full or Incremental textDocumentSync: {sync!r}.")
 
-            # validate exact experimental.matlabAnalysisProtocol v1 agreement
+            # validate exact experimental.matlabAnalysisProtocol v2 agreement
             raw_experimental = capabilities.get("experimental")
             if not isinstance(raw_experimental, dict) or cls.PROTOCOL_KEY not in raw_experimental:
                 raise SolidLSPException(
@@ -457,7 +470,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                             "matlab/fieldPathUsagesWithStatus",
                             "matlab/structShapeWithStatus",
                             "matlab/outgoingCallsWithStatus",
-                            "matlab/workspaceSymbolsWithStatus",
+                            "matlab/querySymbols",
                             "matlab/renameWithStatus",
                             "matlab/safeDelete",
                             "matlab/validatePlanFreshness",
@@ -514,9 +527,9 @@ class MatlabLanguageServer(SolidLanguageServer):
             return "MATLAB analysis protocol session is not ready."
         return "MATLAB workspace indexing (index_workspace) is disabled; get_struct_shape is unavailable."
 
-    def supports_workspace_symbols_narrowing(self) -> bool:
-        """Workspace-symbol narrowing requires enabled workspace indexing on the active MATLAB session."""
-        return self._is_index_workspace_enabled()
+    def supports_authoritative_symbol_query(self) -> bool:
+        """Whether this MATLAB server session owns authoritative symbol catalog queries."""
+        return self.server_started and getattr(self, "_protocol_session", None) is not None
 
     def _get_ordered_ignored_paths(self) -> list[str]:
         """Return ordered repository-root-relative ignore patterns for MLS workspace discovery."""
@@ -2671,215 +2684,966 @@ class MatlabLanguageServer(SolidLanguageServer):
                 return True
         return False
 
+    _SYMBOL_SEGMENT_OVERLOAD_RE: ClassVar[re.Pattern[str]] = re.compile(r"^(.*)\[(\d+)\]$")
+    _SHA256_HEX_RE: ClassVar[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
+
     def request_workspace_symbol(self, query: str) -> list[ls_types.UnifiedSymbolInformation] | None:
         """
         Refuse raw ``workspace/symbol`` requests so callers cannot bypass maintained-protocol
         readiness, ``index_workspace`` limits, or containment and trust filtering.
-        Call :meth:`request_workspace_symbols_with_status` instead.
+        Call :meth:`request_symbol_query` instead.
         """
         raise SolidLSPException(
-            "MATLAB workspace symbol search requires the maintained status protocol; "
-            "call request_workspace_symbols_with_status() instead of request_workspace_symbol()."
+            "MATLAB workspace symbol search requires the maintained symbol catalog protocol; "
+            "call request_symbol_query() instead of request_workspace_symbol()."
         )
 
-    def request_workspace_symbols_with_status(self, query: str = "") -> WorkspaceSymbolsResult:
-        session = self._require_protocol_session()
-        if not session.index_workspace:
-            return WorkspaceSymbolsResult.unsupported(
-                "MATLAB workspace indexing (index_workspace) is disabled; workspace-symbol narrowing is unavailable."
+    @classmethod
+    def _parse_selector_segment(cls, raw_segment: str, *, full_pattern: str) -> SymbolQueryPathSegment:
+        if not raw_segment:
+            raise ValueError(f"Invalid symbol pattern with empty segment: {full_pattern!r}")
+        match = cls._SYMBOL_SEGMENT_OVERLOAD_RE.match(raw_segment)
+        if match is not None:
+            name, idx_str = match.group(1), match.group(2)
+            if not name:
+                raise ValueError(f"Invalid symbol pattern with empty name before overload index: {full_pattern!r}")
+            return SymbolQueryPathSegment(name=name, overload_index=int(idx_str))
+        return SymbolQueryPathSegment(name=raw_segment)
+
+    def parse_symbol_query_selector(
+        self,
+        name_path_pattern: str,
+        *,
+        substring_matching: bool = False,
+    ) -> SymbolQuerySelector:
+        """
+        Parse a MATLAB symbol query pattern into a typed :data:`SymbolQuerySelector`.
+
+        Single canonical grammar:
+        - Optional leading ``/`` anchors the match to the start of the qualified path or file-local path.
+        - Optional trailing ``/`` is stripped.
+        - If the first ``/``-delimited component contains ``.``, it is parsed as a
+          :class:`SymbolQueryQualifiedNameSelector` (dotted namespace/class/member path,
+          preserving opaque dotted names like ``get.Prop`` and converter methods, plus any
+          subsequent ``/``-delimited local/nested segments).
+        - Otherwise, all ``/``-delimited components are parsed as a
+          :class:`SymbolQueryNamePathSelector`.
+        """
+        if not isinstance(name_path_pattern, str) or not name_path_pattern.strip():
+            raise ValueError("name_path_pattern must be a non-empty string.")
+
+        anchored = name_path_pattern.startswith("/")
+        trimmed = name_path_pattern[1:] if anchored else name_path_pattern
+        if trimmed.endswith("/"):
+            trimmed = trimmed[:-1]
+        if not trimmed:
+            raise ValueError(f"Invalid empty symbol pattern: {name_path_pattern!r}")
+
+        parts = trimmed.split("/")
+        if any(not part for part in parts):
+            raise ValueError(f"Invalid symbol pattern with empty segment: {name_path_pattern!r}")
+
+        match_mode: SymbolMatchMode
+        if anchored:
+            match_mode = "anchored_substring" if substring_matching else "exact"
+        else:
+            match_mode = "substring" if substring_matching else "suffix"
+
+        if "." in parts[0]:
+            head_seg = self._parse_selector_segment(parts[0], full_pattern=name_path_pattern)
+            if head_seg.name.startswith(".") or ".." in head_seg.name:
+                raise ValueError(f"Invalid dotted qualified symbol pattern: {name_path_pattern!r}")
+            local_segments = tuple(self._parse_selector_segment(p, full_pattern=name_path_pattern) for p in parts[1:])
+            return SymbolQueryQualifiedNameSelector(
+                qualified_path=head_seg.name,
+                overload_index=head_seg.overload_index,
+                local_segments=local_segments,
+                match_mode=match_mode,
             )
+
+        segments = tuple(self._parse_selector_segment(p, full_pattern=name_path_pattern) for p in parts)
+        return SymbolQueryNamePathSelector(segments=segments, match_mode=match_mode)
+
+    @staticmethod
+    def _serialize_wire_match_mode(match_mode: SymbolMatchMode) -> str:
+        if match_mode == "anchored_substring":
+            return "anchoredSubstring"
+        return match_mode
+
+    @staticmethod
+    def _serialize_wire_segment(seg: SymbolQueryPathSegment) -> dict[str, Any]:
+        payload: dict[str, Any] = {"name": seg.name}
+        if seg.overload_index is not None:
+            payload["overloadIndex"] = seg.overload_index
+        return payload
+
+    @classmethod
+    def _serialize_wire_selector(cls, selector: SymbolQuerySelector) -> dict[str, Any]:
+        if isinstance(selector, SymbolQueryAllSelector):
+            payload: dict[str, Any] = {"kind": "all"}
+            if selector.top_level_only:
+                payload["topLevelOnly"] = True
+            return payload
+        if isinstance(selector, SymbolQueryNamePathSelector):
+            if not selector.segments:
+                raise ValueError("SymbolQueryNamePathSelector requires at least one segment.")
+            return {
+                "kind": "namePath",
+                "segments": [cls._serialize_wire_segment(s) for s in selector.segments],
+                "matchMode": cls._serialize_wire_match_mode(selector.match_mode),
+            }
+        if isinstance(selector, SymbolQueryQualifiedNameSelector):
+            if not selector.qualified_path:
+                raise ValueError("SymbolQueryQualifiedNameSelector requires a non-empty qualified_path.")
+            q_payload: dict[str, Any] = {
+                "kind": "qualifiedName",
+                "qualifiedPath": selector.qualified_path,
+                "matchMode": cls._serialize_wire_match_mode(selector.match_mode),
+            }
+            if selector.overload_index is not None:
+                q_payload["overloadIndex"] = selector.overload_index
+            if selector.local_segments:
+                q_payload["localSegments"] = [cls._serialize_wire_segment(s) for s in selector.local_segments]
+            return q_payload
+        raise ValueError(f"Unsupported symbol query selector type: {type(selector).__name__}")
+
+    @staticmethod
+    def _validate_symbol_query_range(raw: object, context: str) -> ls_types.Range:
+        if not isinstance(raw, dict):
+            raise SolidLSPException(f"Invalid matlab/querySymbols response: {context} must be an object.")
+        raw_dict = cast(dict[str, Any], raw)
+        start = raw_dict.get("start")
+        end = raw_dict.get("end")
+        if not isinstance(start, dict) or not isinstance(end, dict):
+            raise SolidLSPException(f"Invalid matlab/querySymbols response: {context} missing start/end positions.")
+        start_dict = cast(dict[str, Any], start)
+        end_dict = cast(dict[str, Any], end)
+        s_line = start_dict.get("line")
+        s_char = start_dict.get("character")
+        e_line = end_dict.get("line")
+        e_char = end_dict.get("character")
+        if (
+            type(s_line) is not int
+            or type(s_char) is not int
+            or type(e_line) is not int
+            or type(e_char) is not int
+            or s_line < 0
+            or s_char < 0
+            or e_line < 0
+            or e_char < 0
+            or (e_line, e_char) < (s_line, s_char)
+        ):
+            raise SolidLSPException(f"Invalid matlab/querySymbols response: malformed range in {context}: {raw!r}")
+        return ls_types.Range(
+            start=ls_types.Position(line=s_line, character=s_char),
+            end=ls_types.Position(line=e_line, character=e_char),
+        )
+
+    @staticmethod
+    def _parse_wire_segment(raw: object, context: str) -> SymbolQueryPathSegment:
+        if not isinstance(raw, dict):
+            raise SolidLSPException(f"Invalid matlab/querySymbols response: {context} must be an object.")
+        raw_dict = cast(dict[str, Any], raw)
+        name = raw_dict.get("name")
+        if not isinstance(name, str) or not name:
+            raise SolidLSPException(f"Invalid matlab/querySymbols response: {context}.name must be a non-empty string.")
+        overload_idx = raw_dict.get("overloadIndex")
+        if overload_idx is not None:
+            if type(overload_idx) is not int or overload_idx < 0:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: {context}.overloadIndex must be a non-negative integer.")
+        return SymbolQueryPathSegment(name=name, overload_index=overload_idx)
+
+    @staticmethod
+    def _parse_string_list(raw: object, field_name: str) -> list[str]:
+        if not isinstance(raw, list):
+            raise SolidLSPException(f"Invalid matlab/querySymbols response: '{field_name}' must be a list.")
+        items: list[str] = []
+        for idx, item in enumerate(raw):
+            if not isinstance(item, str) or not item:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: '{field_name}[{idx}]' must be a non-empty string.")
+            items.append(item)
+        return items
+
+    def _normalize_query_diagnostic_path(self, raw_entry: str, *, all_folders: list[str], is_trusted: bool) -> str:
+        """Convert a server-reported failed/skipped URI into a safe repository-relative path or redact."""
+        lowered = raw_entry.lower()
+        if lowered.startswith("file://"):
+            try:
+                abs_path = PathUtils.uri_to_path(raw_entry)
+            except Exception:
+                return "<unresolved_path>"
+        elif os.path.isabs(raw_entry):
+            abs_path = raw_entry
+        elif "://" in raw_entry or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", raw_entry):
+            return "<unresolved_path>"
+        else:
+            if ".." in pathlib.PurePath(raw_entry.replace("\\", "/")).parts:
+                return "<unresolved_path>"
+            return raw_entry
+
+        matched_folder = next((folder for folder in all_folders if self._is_path_within_folder(abs_path, folder)), None)
+        if matched_folder is None:
+            return "<unresolved_path>"
+        if not is_trusted:
+            if self._has_symlink_or_junction_on_path(matched_folder, abs_path):
+                return "<unresolved_path>"
+            try:
+                resolved_abs = str(pathlib.Path(abs_path).resolve())
+                resolved_folder = str(pathlib.Path(matched_folder).resolve())
+                if not self._is_path_within_folder(resolved_abs, resolved_folder):
+                    return "<unresolved_path>"
+            except OSError:
+                return "<unresolved_path>"
+        try:
+            rel_path = os.path.relpath(abs_path, self.repository_root_path)
+        except ValueError:
+            return "<unresolved_path>"
+        if rel_path.startswith(".."):
+            return "<unresolved_path>"
+        return rel_path
+
+    def _validate_and_resolve_query_scope(
+        self,
+        query: SymbolQuery,
+        *,
+        all_folders: list[str],
+        is_trusted: bool,
+    ) -> tuple[dict[str, Any], str | None]:
+        """Validate scope target existence, kind, trust containment, and ignore rules prior to RPC."""
+        if query.scope_kind == "workspace":
+            if query.scope_relative_path is not None:
+                raise ValueError("scope_relative_path must be None when scope_kind is 'workspace'.")
+            return ({"kind": "workspace"}, None)
+
+        if not query.scope_relative_path:
+            raise ValueError(f"scope_relative_path is required when scope_kind is {query.scope_kind!r}.")
+
+        scope_abs_path = os.path.normpath(os.path.join(self.repository_root_path, query.scope_relative_path))
+        if not os.path.exists(scope_abs_path):
+            raise FileNotFoundError(f"Target path does not exist: {scope_abs_path}")
+
+        if query.scope_kind == "file" and not os.path.isfile(scope_abs_path):
+            raise ValueError(f"Expected file path for file-scoped symbol query, got: {query.scope_relative_path}")
+        if query.scope_kind == "directory" and not os.path.isdir(scope_abs_path):
+            raise ValueError(f"Expected directory path for directory-scoped symbol query, got: {query.scope_relative_path}")
+
+        matched_folder = next((folder for folder in all_folders if self._is_path_within_folder(scope_abs_path, folder)), None)
+        if matched_folder is None:
+            matched_folder, scope_abs_path = self._match_workspace_folder(scope_abs_path)
+        if not is_trusted:
+            if matched_folder is None or self._has_symlink_or_junction_on_path(matched_folder, scope_abs_path):
+                raise ValueError(f"Path {scope_abs_path} is outside of configured workspaces or traverses a symlink/junction.")
+            self.PathWorkspaceStatus.from_abs_resolved_path(pathlib.Path(scope_abs_path).resolve(), self).check_within_workspace_or_raise()
+        else:
+            if query.scope_kind == "file":
+                if matched_folder is None:
+                    raise ValueError(f"Path {scope_abs_path} is outside of configured workspaces.")
+            else:
+                self.PathWorkspaceStatus.from_abs_resolved_path(
+                    pathlib.Path(scope_abs_path).resolve(), self
+                ).check_within_workspace_or_raise()
+
+        rel_check = query.scope_relative_path
+        if rel_check not in ("", "."):
+            if self._is_path_within_folder(scope_abs_path, self.repository_root_path):
+                try:
+                    repo_rel = os.path.relpath(scope_abs_path, self.repository_root_path)
+                except ValueError:
+                    repo_rel = rel_check
+                if repo_rel != "." and self.is_ignored_path(repo_rel, check_path_for_ignored_dirnames=True):
+                    raise ValueError(f"Path is ignored: {query.scope_relative_path}")
+            elif matched_folder is not None:
+                try:
+                    ws_rel = os.path.relpath(scope_abs_path, matched_folder)
+                except ValueError:
+                    ws_rel = ""
+                if ws_rel and ws_rel != "." and not ws_rel.startswith(".."):
+                    if self.is_ignored_path(ws_rel, check_path_for_ignored_dirnames=True, root_path=matched_folder):
+                        raise ValueError(f"Path is ignored: {query.scope_relative_path}")
+
+        scope_uri = pathlib.Path(scope_abs_path).as_uri()
+        return ({"kind": query.scope_kind, "uri": scope_uri}, scope_abs_path)
+
+    def request_symbol_query(
+        self,
+        query: SymbolQuery,
+        *,
+        include_body: bool = False,
+    ) -> SymbolQueryResult:
+        """
+        Execute an authoritative ``matlab/querySymbols`` request against the maintained server,
+        enforcing strict wire validation and Serena's project admission policy.
+        """
+        _ = include_body
+        session = self._require_protocol_session()
+        all_folders = list(getattr(self, "_abs_workspace_folders_all", None) or [self.repository_root_path])
+        indexed_folders = list(getattr(self, "_abs_workspace_folders_indexed", None) or [self.repository_root_path])
+        additional_folders = list(getattr(self, "_abs_workspace_folders_additional", None) or [])
+        is_trusted = bool(getattr(self.config, "is_project_trusted", False))
+
+        wire_scope, scope_abs_path = self._validate_and_resolve_query_scope(
+            query,
+            all_folders=all_folders,
+            is_trusted=is_trusted,
+        )
+
+        # Short-circuit workspace and directory queries when index_workspace is disabled;
+        # single-file queries still proceed so physical file and non-@Class queries work.
+        if query.scope_kind in ("workspace", "directory") and not session.index_workspace:
+            return SymbolQueryResult.unsupported(
+                "MATLAB workspace indexing (index_workspace) is disabled; workspace and directory symbol queries are unavailable.",
+                scope_kind=query.scope_kind,
+                view=query.view,
+            )
+
+        wire_params: dict[str, Any] = {
+            "scope": wire_scope,
+            "selector": self._serialize_wire_selector(query.selector),
+            "view": query.view,
+            "depth": max(0, int(query.depth)),
+        }
+        if query.include_kinds is not None:
+            wire_params["includeKinds"] = [int(k) for k in query.include_kinds]
+        if query.exclude_kinds is not None:
+            wire_params["excludeKinds"] = [int(k) for k in query.exclude_kinds]
 
         response: object | None = None
-        last_error: Exception | None = None
         for attempt in range(2):
             try:
-                response = self.server.send_request("matlab/workspaceSymbolsWithStatus", {"query": query})
-                last_error = None
+                response = self.server.send_request("matlab/querySymbols", wire_params)
                 break
             except SolidLSPException as exc:
-                last_error = exc
-                if isinstance(exc.cause, LSPError) and exc.cause.code == LSPErrorCodes.ContentModified and attempt == 0:
-                    continue
-                return WorkspaceSymbolsResult(
+                if isinstance(exc.cause, LSPError) and exc.cause.code == LSPErrorCodes.ContentModified:
+                    if attempt == 0:
+                        continue
+                    return SymbolQueryResult(
+                        status="partial",
+                        reason=f"matlab/querySymbols failed after ContentModified retry: {exc}",
+                        scope_kind=query.scope_kind,
+                        view=query.view,
+                    )
+                if isinstance(exc.cause, TimeoutError):
+                    return SymbolQueryResult(
+                        status="partial",
+                        reason=f"matlab/querySymbols timed out: {exc}",
+                        scope_kind=query.scope_kind,
+                        view=query.view,
+                    )
+                raise
+            except TimeoutError as exc:
+                return SymbolQueryResult(
                     status="partial",
-                    reason=f"matlab/workspaceSymbolsWithStatus failed: {exc}",
-                )
-            except Exception as exc:
-                last_error = exc
-                return WorkspaceSymbolsResult(
-                    status="partial",
-                    reason=f"matlab/workspaceSymbolsWithStatus failed: {exc}",
+                    reason=f"matlab/querySymbols timed out: {exc}",
+                    scope_kind=query.scope_kind,
+                    view=query.view,
                 )
 
-        if last_error is not None or not isinstance(response, dict):
-            return WorkspaceSymbolsResult(
-                status="partial",
-                reason="Malformed response from matlab/workspaceSymbolsWithStatus.",
-            )
-
+        if not isinstance(response, dict):
+            raise SolidLSPException(f"Invalid matlab/querySymbols response: expected object, got {type(response).__name__}.")
         payload = cast(dict[str, Any], response)
+
+        # Validate top-level status, scopeKind, view, and status invariants.
         raw_status = payload.get("status")
         if raw_status not in ("complete", "partial", "unsupported"):
-            return WorkspaceSymbolsResult(
-                status="partial",
-                reason=f"Unsupported status in matlab/workspaceSymbolsWithStatus response: {raw_status!r}",
-            )
-        status = cast(WorkspaceSymbolCompletenessStatus, raw_status)
-        raw_reason = payload.get("reason")
-        reason = raw_reason if isinstance(raw_reason, str) else None
-        raw_workspace_scope = payload.get("workspaceScope")
-        workspace_scope = raw_workspace_scope if isinstance(raw_workspace_scope, str) else "closed_world_indexed_workspace"
-        raw_failed = payload.get("failedFiles")
-        failed_files = [str(f) for f in raw_failed] if isinstance(raw_failed, list) else []
-        raw_skipped = payload.get("skippedFiles")
-        skipped_files = [str(f) for f in raw_skipped] if isinstance(raw_skipped, list) else []
+            raise SolidLSPException(f"Invalid matlab/querySymbols response: unsupported status {raw_status!r}.")
+        status = cast(SymbolQueryCompletenessStatus, raw_status)
 
-        if status != "complete":
-            return WorkspaceSymbolsResult(
-                status=status,
-                reason=reason,
-                workspace_scope=workspace_scope,
-                failed_files=failed_files,
-                skipped_files=skipped_files,
+        raw_scope_kind = payload.get("scopeKind")
+        if raw_scope_kind != query.scope_kind:
+            raise SolidLSPException(
+                f"Invalid matlab/querySymbols response: scopeKind {raw_scope_kind!r} does not match requested {query.scope_kind!r}."
             )
+        raw_view = payload.get("view")
+        if raw_view != query.view:
+            raise SolidLSPException(f"Invalid matlab/querySymbols response: view {raw_view!r} does not match requested {query.view!r}.")
+
+        raw_reason = payload.get("reason")
+        if raw_reason is not None and not isinstance(raw_reason, str):
+            raise SolidLSPException(f"Invalid matlab/querySymbols response: 'reason' must be a string if present, got {raw_reason!r}.")
+        reason: str | None = raw_reason if isinstance(raw_reason, str) and raw_reason else None
+
+        raw_failed = self._parse_string_list(payload.get("failedFiles"), "failedFiles")
+        raw_skipped = self._parse_string_list(payload.get("skippedFiles"), "skippedFiles")
+        matched_root_ids = self._parse_string_list(payload.get("matchedRootIds"), "matchedRootIds")
+        if len(set(matched_root_ids)) != len(matched_root_ids):
+            raise SolidLSPException("Invalid matlab/querySymbols response: duplicate IDs in 'matchedRootIds'.")
 
         raw_symbols = payload.get("symbols")
         if not isinstance(raw_symbols, list):
-            return WorkspaceSymbolsResult(
-                status="partial",
-                reason="Malformed 'symbols' list in matlab/workspaceSymbolsWithStatus response.",
+            raise SolidLSPException("Invalid matlab/querySymbols response: 'symbols' must be a list.")
+        raw_sources = payload.get("sources")
+        if not isinstance(raw_sources, list):
+            raise SolidLSPException("Invalid matlab/querySymbols response: 'sources' must be a list.")
+
+        if status == "complete" and (reason is not None or raw_failed or raw_skipped):
+            raise SolidLSPException(
+                "Invalid matlab/querySymbols response: 'complete' status must not carry a reason, failedFiles, or skippedFiles."
+            )
+        if status == "partial" and reason is None:
+            raise SolidLSPException("Invalid matlab/querySymbols response: 'partial' status requires a non-empty reason.")
+        if status == "unsupported":
+            if reason is None:
+                raise SolidLSPException("Invalid matlab/querySymbols response: 'unsupported' status requires a non-empty reason.")
+            if matched_root_ids or raw_symbols or raw_sources:
+                raise SolidLSPException(
+                    "Invalid matlab/querySymbols response: 'unsupported' status must return empty matchedRootIds, symbols, and sources."
+                )
+
+        # Decode and strictly validate sources.
+        parsed_sources: list[SymbolSourceRevision] = []
+        sources_by_uri: dict[str, SymbolSourceRevision] = {}
+        for idx, raw_src in enumerate(raw_sources):
+            if not isinstance(raw_src, dict):
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: sources[{idx}] must be an object.")
+            src_dict = cast(dict[str, Any], raw_src)
+            src_uri = src_dict.get("uri")
+            generation = src_dict.get("generation")
+            lifecycle_state = src_dict.get("lifecycleState")
+            open_version = src_dict.get("openVersion")
+            raw_sha = src_dict.get("rawByteSha256")
+            if not isinstance(src_uri, str) or not src_uri:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: sources[{idx}].uri must be a non-empty string.")
+            if src_uri in sources_by_uri:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: duplicate source URI {src_uri!r}.")
+            if type(generation) is not int or generation < 0:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: sources[{idx}].generation must be a non-negative integer.")
+            if lifecycle_state not in ("open", "closed"):
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: invalid lifecycleState {lifecycle_state!r}.")
+            if open_version is not None:
+                if lifecycle_state != "open" or type(open_version) is not int:
+                    raise SolidLSPException(
+                        f"Invalid matlab/querySymbols response: sources[{idx}].openVersion is only valid as an integer for open files."
+                    )
+            if raw_sha is not None:
+                if not isinstance(raw_sha, str) or not self._SHA256_HEX_RE.fullmatch(raw_sha):
+                    raise SolidLSPException(
+                        f"Invalid matlab/querySymbols response: sources[{idx}].rawByteSha256 must be a 64-char lowercase hex digest."
+                    )
+            src_rec = SymbolSourceRevision(
+                uri=src_uri,
+                generation=generation,
+                lifecycle_state=cast(Literal["open", "closed"], lifecycle_state),
+                open_version=open_version,
+                raw_byte_sha256=raw_sha,
+            )
+            parsed_sources.append(src_rec)
+            sources_by_uri[src_uri] = src_rec
+
+        # Decode and strictly validate catalog symbols.
+        def _opt_id(sym_dict_obj: dict[str, Any], sym_idx: int, field: str) -> str | None:
+            val = sym_dict_obj.get(field)
+            if val is None:
+                return None
+            if not isinstance(val, str) or not val:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{sym_idx}].{field} must be a non-empty string.")
+            return val
+
+        def _opt_id_tuple(sym_dict_obj: dict[str, Any], sym_idx: int, field: str) -> tuple[str, ...] | None:
+            val = sym_dict_obj.get(field)
+            if val is None:
+                return None
+            return tuple(self._parse_string_list(val, f"symbols[{sym_idx}].{field}"))
+
+        parsed_symbols: list[CatalogSymbolRecord] = []
+        symbols_by_id: dict[str, CatalogSymbolRecord] = {}
+        symbol_uris: set[str] = set()
+        for idx, raw_sym in enumerate(raw_symbols):
+            if not isinstance(raw_sym, dict):
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}] must be an object.")
+            sym_dict = cast(dict[str, Any], raw_sym)
+            sym_id = sym_dict.get("id")
+            name = sym_dict.get("name")
+            raw_kind = sym_dict.get("kind")
+            sym_uri = sym_dict.get("uri")
+            name_path = sym_dict.get("namePath")
+            container_name = sym_dict.get("containerName")
+            role = sym_dict.get("role")
+            is_private = sym_dict.get("isPrivateFolder")
+            if not isinstance(sym_id, str) or not sym_id:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].id must be a non-empty string.")
+            if sym_id in symbols_by_id:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: duplicate symbol id {sym_id!r}.")
+            if not isinstance(name, str) or not name:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].name must be a non-empty string.")
+            if type(raw_kind) is not int:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].kind must be an integer.")
+            try:
+                sym_kind = ls_types.SymbolKind(raw_kind)
+            except ValueError as exc:
+                raise SolidLSPException(
+                    f"Invalid matlab/querySymbols response: symbols[{idx}].kind={raw_kind!r} is not a valid SymbolKind."
+                ) from exc
+            if not isinstance(sym_uri, str) or not sym_uri:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].uri must be a non-empty string.")
+            if not isinstance(name_path, str) or not name_path:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].namePath must be a non-empty string.")
+            if not isinstance(container_name, str):
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].containerName must be a string.")
+            if role not in ("definition", "prototype", "implementation"):
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].role={role!r} is invalid.")
+            if type(is_private) is not bool:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].isPrivateFolder must be a boolean.")
+
+            raw_nps = sym_dict.get("namePathSegments")
+            if not isinstance(raw_nps, list) or not raw_nps:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].namePathSegments must be a non-empty list.")
+            name_path_segments = tuple(
+                self._parse_wire_segment(seg, f"symbols[{idx}].namePathSegments[{s_idx}]") for s_idx, seg in enumerate(raw_nps)
             )
 
-        indexed_folders = list(getattr(self, "_abs_workspace_folders_indexed", [self.repository_root_path]))
-        additional_folders = list(getattr(self, "_abs_workspace_folders_additional", []))
-        is_trusted = bool(getattr(self.config, "is_project_trusted", False))
+            raw_overload = sym_dict.get("overloadIndex")
+            if raw_overload is not None and (type(raw_overload) is not int or raw_overload < 0):
+                raise SolidLSPException(
+                    f"Invalid matlab/querySymbols response: symbols[{idx}].overloadIndex must be a non-negative integer."
+                )
 
-        valid_entries: list[WorkspaceSymbolEntry] = []
+            raw_qname = sym_dict.get("qualifiedName")
+            if raw_qname is not None and (not isinstance(raw_qname, str) or not raw_qname):
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].qualifiedName must be a non-empty string.")
+
+            parsed_qsegs: SymbolQualifiedSegments | None = None
+            raw_qsegs = sym_dict.get("qualifiedSegments")
+            if raw_qsegs is not None:
+                if not isinstance(raw_qsegs, dict):
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].qualifiedSegments must be an object.")
+                qsegs_dict = cast(dict[str, Any], raw_qsegs)
+                dot_comps = tuple(
+                    self._parse_string_list(qsegs_dict.get("dotComponents"), f"symbols[{idx}].qualifiedSegments.dotComponents")
+                )
+                slash_comps = tuple(
+                    self._parse_string_list(qsegs_dict.get("slashComponents"), f"symbols[{idx}].qualifiedSegments.slashComponents")
+                )
+                parsed_qsegs = SymbolQualifiedSegments(dot_components=dot_comps, slash_components=slash_comps)
+
+            sym_range = self._validate_symbol_query_range(sym_dict.get("range"), f"symbols[{idx}].range")
+            sel_range = self._validate_symbol_query_range(sym_dict.get("selectionRange"), f"symbols[{idx}].selectionRange")
+
+            rec = CatalogSymbolRecord(
+                id=sym_id,
+                name=name,
+                kind=sym_kind,
+                uri=sym_uri,
+                name_path_segments=name_path_segments,
+                name_path=name_path,
+                qualified_name=raw_qname,
+                qualified_segments=parsed_qsegs,
+                container_name=container_name,
+                range=sym_range,
+                selection_range=sel_range,
+                role=cast(SymbolDeclarationRole, role),
+                is_private_folder=is_private,
+                overload_index=raw_overload,
+                lexical_parent_id=_opt_id(sym_dict, idx, "lexicalParentId"),
+                lexical_child_ids=_opt_id_tuple(sym_dict, idx, "lexicalChildIds"),
+                logical_owner_id=_opt_id(sym_dict, idx, "logicalOwnerId"),
+                logical_member_ids=_opt_id_tuple(sym_dict, idx, "logicalMemberIds"),
+                implementation_id=_opt_id(sym_dict, idx, "implementationId"),
+                prototype_id=_opt_id(sym_dict, idx, "prototypeId"),
+            )
+            parsed_symbols.append(rec)
+            symbols_by_id[sym_id] = rec
+            symbol_uris.add(sym_uri)
+
+        # Verify 1-to-1 URI coverage between symbols and sources, plus full ID referential closure.
+        if set(sources_by_uri.keys()) != symbol_uris:
+            raise SolidLSPException("Invalid matlab/querySymbols response: 'sources' URIs do not match emitted 'symbols' URIs 1-to-1.")
+        for root_id in matched_root_ids:
+            if root_id not in symbols_by_id:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: matchedRootId {root_id!r} missing from 'symbols'.")
+        for rec in parsed_symbols:
+            for ref_field, ref_id in (
+                ("lexicalParentId", rec.lexical_parent_id),
+                ("logicalOwnerId", rec.logical_owner_id),
+                ("implementationId", rec.implementation_id),
+                ("prototypeId", rec.prototype_id),
+            ):
+                if ref_id is not None and ref_id not in symbols_by_id:
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: dangling {ref_field} {ref_id!r} on symbol {rec.id!r}.")
+            for list_field, id_list in (
+                ("lexicalChildIds", rec.lexical_child_ids),
+                ("logicalMemberIds", rec.logical_member_ids),
+            ):
+                if id_list is not None:
+                    for ref_id in id_list:
+                        if ref_id not in symbols_by_id:
+                            raise SolidLSPException(
+                                f"Invalid matlab/querySymbols response: dangling {list_field} entry {ref_id!r} on symbol {rec.id!r}."
+                            )
+
+        # Normalize failedFiles / skippedFiles safely before returning.
+        norm_failed = [self._normalize_query_diagnostic_path(f, all_folders=all_folders, is_trusted=is_trusted) for f in raw_failed]
+        norm_skipped = [self._normalize_query_diagnostic_path(f, all_folders=all_folders, is_trusted=is_trusted) for f in raw_skipped]
+
+        if status == "unsupported":
+            return SymbolQueryResult(
+                status="unsupported",
+                reason=reason,
+                scope_kind=query.scope_kind,
+                view=query.view,
+                failed_files=norm_failed,
+                skipped_files=norm_skipped,
+            )
+
+        # Single cohesive Serena project admission step (applied to BOTH 'complete' and 'partial' responses).
+        admitted_paths_by_uri: dict[str, tuple[str, str]] = {}
         dropped_locations: list[DroppedReferenceLocation] = []
         has_unexpected_drops = False
 
-        for raw_item in raw_symbols:
-            if not isinstance(raw_item, dict):
-                dropped_locations.append(DroppedReferenceLocation(uri="", reason="invalid_item"))
-                has_unexpected_drops = True
-                continue
-            item = cast(dict[str, Any], raw_item)
-            uri = item.get("uri")
-            name = item.get("name")
-            name_path = item.get("namePath")
-            raw_kind = item.get("kind")
-            raw_range = item.get("range")
-            raw_sel_range = item.get("selectionRange")
-            if (
-                not isinstance(uri, str)
-                or not uri
-                or not isinstance(name, str)
-                or not isinstance(name_path, str)
-                or not isinstance(raw_kind, int)
-                or not isinstance(raw_range, dict)
-                or not isinstance(raw_sel_range, dict)
-            ):
-                dropped_locations.append(DroppedReferenceLocation(uri=str(uri or ""), reason="invalid_item"))
-                has_unexpected_drops = True
-                continue
+        norm_scope_abs = self._norm_platform_path(scope_abs_path) if scope_abs_path is not None else None
+        norm_scope_dir = self._norm_platform_path(os.path.dirname(scope_abs_path)) if scope_abs_path is not None else None
 
+        for src_uri in sources_by_uri:
             try:
-                abs_path = PathUtils.uri_to_path(uri)
+                abs_path = PathUtils.uri_to_path(src_uri)
             except Exception:
-                dropped_locations.append(DroppedReferenceLocation(uri=uri, reason="invalid_item"))
+                dropped_locations.append(DroppedReferenceLocation(uri=src_uri, reason="invalid_item"))
                 has_unexpected_drops = True
                 continue
 
-            matched_indexed_folder = next(
-                (folder for folder in indexed_folders if self._is_path_within_folder(abs_path, folder)),
-                None,
-            )
-            if matched_indexed_folder is None:
-                # Intentional scope filter: exclude ls_additional_workspace_folders-only paths cleanly
-                # without downgrading completeness or triggering fallback.
-                if any(self._is_path_within_folder(abs_path, add_folder) for add_folder in additional_folders):
+            matched_folder: str | None = None
+            if query.scope_kind == "workspace":
+                matched_folder = next((folder for folder in indexed_folders if self._is_path_within_folder(abs_path, folder)), None)
+                if matched_folder is None:
+                    # Clean scope exclusion: additional-only folders do not downgrade completeness.
+                    if any(self._is_path_within_folder(abs_path, add_folder) for add_folder in additional_folders):
+                        continue
+                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
+                    has_unexpected_drops = True
                     continue
-                dropped_locations.append(DroppedReferenceLocation(uri=uri, path=abs_path, reason="outside_repository"))
-                has_unexpected_drops = True
-                continue
+            elif query.scope_kind == "directory":
+                assert scope_abs_path is not None
+                if not self._is_path_within_folder(abs_path, scope_abs_path):
+                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
+                    has_unexpected_drops = True
+                    continue
+                matched_folder = next((folder for folder in all_folders if self._is_path_within_folder(abs_path, folder)), None)
+                if matched_folder is None:
+                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
+                    has_unexpected_drops = True
+                    continue
+            else:
+                assert scope_abs_path is not None and norm_scope_abs is not None and norm_scope_dir is not None
+                norm_abs = self._norm_platform_path(abs_path)
+                is_exact_file = norm_abs == norm_scope_abs
+                is_logical_sibling = query.view == "logical" and self._norm_platform_path(os.path.dirname(abs_path)) == norm_scope_dir
+                if not is_exact_file and not is_logical_sibling:
+                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
+                    has_unexpected_drops = True
+                    continue
+                matched_folder = next((folder for folder in all_folders if self._is_path_within_folder(abs_path, folder)), None)
+                if matched_folder is None:
+                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
+                    has_unexpected_drops = True
+                    continue
 
             if not is_trusted:
-                if self._has_symlink_or_junction_on_path(matched_indexed_folder, abs_path):
-                    dropped_locations.append(DroppedReferenceLocation(uri=uri, path=abs_path, reason="outside_repository"))
+                if self._has_symlink_or_junction_on_path(matched_folder, abs_path):
+                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
                     has_unexpected_drops = True
                     continue
                 try:
                     resolved_abs = str(pathlib.Path(abs_path).resolve())
-                    resolved_folder = str(pathlib.Path(matched_indexed_folder).resolve())
+                    resolved_folder = str(pathlib.Path(matched_folder).resolve())
                     if not self._is_path_within_folder(resolved_abs, resolved_folder):
-                        dropped_locations.append(DroppedReferenceLocation(uri=uri, path=abs_path, reason="outside_repository"))
+                        dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
                         has_unexpected_drops = True
                         continue
                 except OSError:
-                    dropped_locations.append(DroppedReferenceLocation(uri=uri, path=abs_path, reason="nonexistent_path"))
+                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="nonexistent_path"))
                     has_unexpected_drops = True
                     continue
 
             try:
                 rel_path = os.path.relpath(abs_path, self.repository_root_path)
             except ValueError:
-                dropped_locations.append(DroppedReferenceLocation(uri=uri, path=abs_path, reason="outside_repository"))
-                has_unexpected_drops = True
-                continue
-            if rel_path.startswith(".."):
-                dropped_locations.append(DroppedReferenceLocation(uri=uri, path=abs_path, reason="outside_repository"))
+                dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
                 has_unexpected_drops = True
                 continue
 
-            if self.is_ignored_path(rel_path, check_path_for_ignored_dirnames=True):
-                dropped_locations.append(DroppedReferenceLocation(uri=uri, path=rel_path, reason="ignored_path"))
+            if query.scope_kind == "workspace" and rel_path.startswith(".."):
+                dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
                 has_unexpected_drops = True
                 continue
 
-            try:
-                sym_kind = ls_types.SymbolKind(raw_kind)
-            except ValueError:
-                dropped_locations.append(DroppedReferenceLocation(uri=uri, path=rel_path, reason="invalid_item"))
-                has_unexpected_drops = True
-                continue
+            if not rel_path.startswith(".."):
+                if self.is_ignored_path(rel_path, check_path_for_ignored_dirnames=True):
+                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=rel_path, reason="ignored_path"))
+                    has_unexpected_drops = True
+                    continue
+            elif matched_folder is not None:
+                try:
+                    ws_rel_path = os.path.relpath(abs_path, matched_folder)
+                except ValueError:
+                    ws_rel_path = ""
+                if ws_rel_path and not ws_rel_path.startswith(".."):
+                    if self.is_ignored_path(ws_rel_path, check_path_for_ignored_dirnames=True, root_path=matched_folder):
+                        dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=ws_rel_path, reason="ignored_path"))
+                        has_unexpected_drops = True
+                        continue
 
-            raw_qualified_name = item.get("qualifiedName")
-            qualified_name = raw_qualified_name if isinstance(raw_qualified_name, str) else None
-            raw_container_name = item.get("containerName")
-            container_name = raw_container_name if isinstance(raw_container_name, str) else ""
-            valid_entries.append(
-                WorkspaceSymbolEntry(
-                    uri=uri,
+            admitted_paths_by_uri[src_uri] = (abs_path, rel_path)
+
+        # Prune records whose URI was excluded or dropped, keeping the emitted graph referentially closed.
+        kept_ids = {rec.id for rec in parsed_symbols if rec.uri in admitted_paths_by_uri}
+        pruned_matched_root_ids: list[str] = []
+        for rid in matched_root_ids:
+            if rid not in kept_ids:
+                continue
+            if query.scope_kind == "file" and norm_scope_abs is not None:
+                root_rec = symbols_by_id[rid]
+                root_abs, _ = admitted_paths_by_uri[root_rec.uri]
+                if self._norm_platform_path(root_abs) != norm_scope_abs:
+                    dropped_locations.append(DroppedReferenceLocation(uri=root_rec.uri, path=root_abs, reason="outside_repository"))
+                    has_unexpected_drops = True
+                    continue
+            pruned_matched_root_ids.append(rid)
+        pruned_symbols: list[CatalogSymbolRecord] = []
+        used_uris: set[str] = set()
+        for rec in parsed_symbols:
+            if rec.id not in kept_ids:
+                continue
+            abs_path, rel_path = admitted_paths_by_uri[rec.uri]
+            used_uris.add(rec.uri)
+            pruned_symbols.append(
+                CatalogSymbolRecord(
+                    id=rec.id,
+                    name=rec.name,
+                    kind=rec.kind,
+                    uri=rec.uri,
                     relative_path=rel_path,
-                    name=name,
-                    name_path=name_path,
-                    qualified_name=qualified_name,
-                    container_name=container_name,
-                    kind=sym_kind,
-                    range=cast(ls_types.Range, raw_range),
-                    selection_range=cast(ls_types.Range, raw_sel_range),
-                    is_prototype=bool(item.get("isPrototype", False)),
-                    has_concrete_sibling=bool(item.get("hasConcreteSibling", False)),
-                    is_private_folder=bool(item.get("isPrivateFolder", False)),
+                    absolute_path=abs_path,
+                    name_path_segments=rec.name_path_segments,
+                    name_path=rec.name_path,
+                    qualified_name=rec.qualified_name,
+                    qualified_segments=rec.qualified_segments,
+                    container_name=rec.container_name,
+                    range=rec.range,
+                    selection_range=rec.selection_range,
+                    role=rec.role,
+                    is_private_folder=rec.is_private_folder,
+                    overload_index=rec.overload_index,
+                    lexical_parent_id=rec.lexical_parent_id if rec.lexical_parent_id in kept_ids else None,
+                    lexical_child_ids=(
+                        tuple(cid for cid in rec.lexical_child_ids if cid in kept_ids) if rec.lexical_child_ids is not None else None
+                    ),
+                    logical_owner_id=rec.logical_owner_id if rec.logical_owner_id in kept_ids else None,
+                    logical_member_ids=(
+                        tuple(mid for mid in rec.logical_member_ids if mid in kept_ids) if rec.logical_member_ids is not None else None
+                    ),
+                    implementation_id=rec.implementation_id if rec.implementation_id in kept_ids else None,
+                    prototype_id=rec.prototype_id if rec.prototype_id in kept_ids else None,
                 )
             )
 
-        final_status: WorkspaceSymbolCompletenessStatus = "partial" if has_unexpected_drops else "complete"
-        final_reason = (
-            "One or more workspace symbol candidates were dropped during containment, symlink, or ignore checks."
-            if has_unexpected_drops
-            else reason
-        )
-        return WorkspaceSymbolsResult(
+        pruned_sources: list[SymbolSourceRevision] = []
+        for src_rec in parsed_sources:
+            if src_rec.uri not in used_uris:
+                continue
+            abs_path, rel_path = admitted_paths_by_uri[src_rec.uri]
+            pruned_sources.append(
+                SymbolSourceRevision(
+                    uri=src_rec.uri,
+                    generation=src_rec.generation,
+                    lifecycle_state=src_rec.lifecycle_state,
+                    open_version=src_rec.open_version,
+                    raw_byte_sha256=src_rec.raw_byte_sha256,
+                    relative_path=rel_path,
+                    absolute_path=abs_path,
+                )
+            )
+
+        final_status: SymbolQueryCompletenessStatus = "partial" if has_unexpected_drops else status
+        drop_notice = "One or more symbol query records were dropped during containment, symlink, or ignore checks."
+        if has_unexpected_drops:
+            final_reason: str | None = f"{reason}; {drop_notice}" if reason else drop_notice
+        else:
+            final_reason = reason
+
+        return SymbolQueryResult(
             status=final_status,
             reason=final_reason,
-            workspace_scope=workspace_scope,
-            symbols=valid_entries,
-            failed_files=failed_files,
-            skipped_files=skipped_files,
+            scope_kind=query.scope_kind,
+            view=query.view,
+            matched_root_ids=pruned_matched_root_ids,
+            symbols=pruned_symbols,
+            sources=pruned_sources,
+            failed_files=norm_failed,
+            skipped_files=norm_skipped,
             dropped_locations=dropped_locations,
             has_unexpected_drops=has_unexpected_drops,
         )
+
+    def _find_open_buffer_by_path(self, abs_path: str) -> LSPFileBuffer | None:
+        norm_target = self._norm_platform_path(abs_path)
+        for fb in self.open_file_buffers.values():
+            if self._norm_platform_path(str(fb.abs_path)) == norm_target:
+                return fb
+        return None
+
+    def _load_verified_lines_for_symbol(
+        self,
+        rec: CatalogSymbolRecord,
+        src: SymbolSourceRevision | None,
+        lines_cache: dict[str, list[str]],
+    ) -> list[str]:
+        abs_path = rec.absolute_path
+        if not abs_path:
+            raise StaleSymbolSourceError(f"Missing absolute path for symbol {rec.name_path!r} ({rec.uri}).")
+        norm_path = self._norm_platform_path(abs_path)
+        cached = lines_cache.get(norm_path)
+        if cached is not None:
+            return cached
+
+        open_buf = self._find_open_buffer_by_path(abs_path)
+        encoding = getattr(self.config, "encoding", "utf-8") or "utf-8"
+
+        if src is not None and src.lifecycle_state == "open":
+            if open_buf is None:
+                raise StaleSymbolSourceError(
+                    f"Analyzed open buffer is no longer open for {rec.relative_path or abs_path}; re-query before reading body."
+                )
+            if src.open_version is not None and open_buf.version != src.open_version:
+                raise StaleSymbolSourceError(
+                    f"Open buffer version mismatch for {rec.relative_path or abs_path}: "
+                    f"expected {src.open_version}, got {open_buf.version}."
+                )
+            text = open_buf.contents
+            if src.raw_byte_sha256 is not None:
+                actual_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                if actual_sha != src.raw_byte_sha256:
+                    raise StaleSymbolSourceError(
+                        f"Stale open buffer contents for {rec.relative_path or abs_path}: digest mismatch against analyzed revision."
+                    )
+        else:
+            if open_buf is not None and open_buf.version != 0:
+                raise StaleSymbolSourceError(
+                    f"Closed symbol snapshot for {rec.relative_path or abs_path} is superseded by modified open buffer "
+                    f"(version {open_buf.version})."
+                )
+            try:
+                raw_bytes = pathlib.Path(abs_path).read_bytes()
+            except OSError as exc:
+                raise StaleSymbolSourceError(f"Failed to read source file {rec.relative_path or abs_path}: {exc}") from exc
+            if src is not None and src.raw_byte_sha256 is not None:
+                actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+                if actual_sha != src.raw_byte_sha256:
+                    raise StaleSymbolSourceError(
+                        f"Stale on-disk source for {rec.relative_path or abs_path}: digest mismatch against analyzed revision."
+                    )
+            if raw_bytes.startswith(b"\xef\xbb\xbf"):
+                raw_bytes = raw_bytes[3:]
+            text = raw_bytes.decode(encoding, errors="replace")
+
+        if text.startswith("\ufeff"):
+            text = text[1:]
+        normalized_text = text.replace("\r\n", "\n").replace("\r", "\n")
+        lines = normalized_text.split("\n")
+        lines_cache[norm_path] = lines
+        return lines
+
+    @staticmethod
+    def _create_symbol_body_from_lines(lines: list[str], sym_range: ls_types.Range) -> SymbolBody:
+        start_line = sym_range["start"]["line"]
+        start_utf16 = sym_range["start"]["character"]
+        end_line = sym_range["end"]["line"]
+        end_utf16 = sym_range["end"]["character"]
+
+        if start_line < 0 or start_line >= len(lines):
+            raise StaleSymbolSourceError(f"Symbol start line {start_line} is out of bounds for file with {len(lines)} lines.")
+        start_col = TextUtils.utf16_col_to_codepoint_col(lines[start_line], start_utf16)
+
+        if end_line == len(lines) and end_utf16 == 0:
+            end_col = 0
+        elif 0 <= end_line < len(lines):
+            end_col = TextUtils.utf16_col_to_codepoint_col(lines[end_line], end_utf16)
+        else:
+            raise StaleSymbolSourceError(
+                f"Symbol end position ({end_line}, {end_utf16}) is out of bounds for file with {len(lines)} lines."
+            )
+        return SymbolBody(lines, start_line, start_col, end_line, end_col)
+
+    def materialize_symbol_query_result(
+        self,
+        result: SymbolQueryResult,
+        *,
+        include_body: bool = False,
+    ) -> list[ls_types.UnifiedSymbolInformation]:
+        """
+        Convert an admitted :class:`SymbolQueryResult` into display-ready
+        :class:`UnifiedSymbolInformation` trees while preserving physical locations,
+        server-supplied ``name_path`` and ``qualified_name``, source revision metadata,
+        and non-reparented external logical children.
+        """
+        by_id: dict[str, CatalogSymbolRecord] = {rec.id: rec for rec in result.symbols}
+        sources_by_uri: dict[str, SymbolSourceRevision] = {src.uri: src for src in result.sources}
+        sources_by_norm_path: dict[str, SymbolSourceRevision] = {
+            self._norm_platform_path(src.absolute_path): src for src in result.sources if src.absolute_path
+        }
+        lines_cache: dict[str, list[str]] = {}
+
+        def _find_source(rec: CatalogSymbolRecord) -> SymbolSourceRevision | None:
+            src = sources_by_uri.get(rec.uri)
+            if src is not None:
+                return src
+            if rec.absolute_path:
+                return sources_by_norm_path.get(self._norm_platform_path(rec.absolute_path))
+            return None
+
+        def _build_node(rec_id: str, visited: frozenset[str]) -> ls_types.UnifiedSymbolInformation:
+            rec = by_id[rec_id]
+            src = _find_source(rec)
+            node = ls_types.UnifiedSymbolInformation(
+                name=rec.name,
+                kind=rec.kind,
+                range=rec.range,
+                selectionRange=rec.selection_range,
+                location=ls_types.Location(
+                    uri=rec.uri,
+                    range=rec.range,
+                    absolutePath=rec.absolute_path or "",
+                    relativePath=rec.relative_path,
+                ),
+                containerName=rec.container_name,
+                name_path=rec.name_path,
+                children=[],
+            )
+            if rec.qualified_name is not None:
+                node["qualified_name"] = rec.qualified_name
+            if rec.overload_index is not None:
+                node["overload_idx"] = rec.overload_index
+            if src is not None:
+                node["source_lifecycle_state"] = src.lifecycle_state
+                if src.raw_byte_sha256 is not None:
+                    node["source_raw_byte_sha256"] = src.raw_byte_sha256
+                if src.open_version is not None:
+                    node["source_open_version"] = src.open_version
+            if include_body:
+                lines = self._load_verified_lines_for_symbol(rec, src, lines_cache)
+                node["body"] = self._create_symbol_body_from_lines(lines, rec.range)
+
+            if result.view == "logical" and rec.logical_member_ids is not None:
+                child_ids: tuple[str, ...] = rec.logical_member_ids
+            elif rec.lexical_child_ids is not None:
+                child_ids = rec.lexical_child_ids
+            else:
+                child_ids = ()
+
+            rec_norm_path = self._norm_platform_path(rec.absolute_path) if rec.absolute_path else None
+            for cid in child_ids:
+                if cid not in by_id or cid in visited:
+                    continue
+                child_rec = by_id[cid]
+                child_node = _build_node(cid, visited | {cid})
+                child_norm_path = self._norm_platform_path(child_rec.absolute_path) if child_rec.absolute_path else None
+                # Only attach parent links within the same physical file; cross-file logical
+                # members (@Class/method.m under Class) retain their own physical identity.
+                if rec_norm_path is not None and child_norm_path == rec_norm_path:
+                    child_node["parent"] = node
+                node["children"].append(child_node)
+
+            return node
+
+        return [_build_node(rid, frozenset({rid})) for rid in result.matched_root_ids if rid in by_id]
 
     @staticmethod
     def _validate_sha256_hex(value: object, field_name: str) -> str:

@@ -32,7 +32,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 1}},
+        "experimental": {"matlabAnalysisProtocol": {"version": 2}},
     }
     caps.update(overrides)
     return caps
@@ -335,7 +335,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 1}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 2}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -346,7 +346,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
                 "matlab/fieldPathUsagesWithStatus",
                 "matlab/structShapeWithStatus",
                 "matlab/outgoingCallsWithStatus",
-                "matlab/workspaceSymbolsWithStatus",
+                "matlab/querySymbols",
                 "matlab/renameWithStatus",
                 "matlab/safeDelete",
                 "matlab/validatePlanFreshness",
@@ -410,7 +410,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v1_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_v2_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -428,7 +428,7 @@ def test_matlab_protocol_handshake_accepts_v1_and_serves_workspace_configuration
     assert language_server.supports_reference_diagnostics() is expected_index_workspace
     assert language_server.supports_implementation_request_for_server() is expected_index_workspace
     assert language_server.supports_struct_shape_for_server() is expected_index_workspace
-    assert language_server.supports_workspace_symbols_narrowing() is expected_index_workspace
+    assert language_server.supports_authoritative_symbol_query() is True
     assert language_server._is_pull_diagnostics_authoritative() is True
     assert language_server.include_file_and_section_reference_diagnostics() is True
     assert language_server._get_wait_time_for_cross_file_referencing() == 0.0
@@ -468,19 +468,23 @@ def test_matlab_protocol_handshake_accepts_v1_and_serves_workspace_configuration
             "matlabAnalysisProtocol",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 2}})},
-            "expected exact version 1",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 1}})},
+            "expected exact version 2",
+        ),
+        (
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 3}})},
+            "expected exact version 2",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": True}})},
-            "expected exact version 1",
+            "expected exact version 2",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "1"}})},
-            "expected exact version 1",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "2"}})},
+            "expected exact version 2",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 1, "extra": True}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 2, "extra": True}})},
             "malformed",
         ),
         (
@@ -575,8 +579,10 @@ def test_matlab_stop_clears_protocol_session_and_blocks_custom_requests(tmp_path
     ls, server, _handlers = _start_mock_matlab_server(tmp_path)
     ls.open_file_buffers = {}
 
+    from solidlsp.ls import SymbolQuery, SymbolQueryAllSelector
+
     # Direct standard workspace/symbol bypass fails closed even while running
-    with pytest.raises(SolidLSPException, match="request_workspace_symbols_with_status"):
+    with pytest.raises(SolidLSPException, match="request_symbol_query"):
         ls.request_workspace_symbol("foo")
 
     ls.stop()
@@ -587,12 +593,13 @@ def test_matlab_stop_clears_protocol_session_and_blocks_custom_requests(tmp_path
     assert ls.supports_reference_diagnostics() is False
     assert ls.supports_implementation_request_for_server() is False
     assert ls.supports_struct_shape_for_server() is False
-    assert ls.supports_workspace_symbols_narrowing() is False
+    assert ls.supports_authoritative_symbol_query() is False
 
     token_plan = WorkspaceEditPlan(
         workspace_edit={"documentChanges": []},
         plan_token=MutationPlanToken(plan_id="p1", edit_digest="a" * 64, touched_file_hashes={}),
     )
+    ws_query = SymbolQuery(scope_kind="workspace", selector=SymbolQueryAllSelector())
 
     for call in (
         lambda: ls.request_definition_with_status("foo.m", 0, 0),
@@ -602,7 +609,7 @@ def test_matlab_stop_clears_protocol_session_and_blocks_custom_requests(tmp_path
         lambda: ls.request_field_path_usages_with_status("foo.m", 0, 0),
         lambda: ls.request_struct_shape_with_status("foo.m", 0, 0),
         lambda: ls.request_outgoing_calls_with_status("foo.m", 0, 0),
-        lambda: ls.request_workspace_symbols_with_status("foo"),
+        lambda: ls.request_symbol_query(ws_query),
         lambda: ls.request_safe_delete_plan("foo.m", 0, 0),
         lambda: ls.request_rename_symbol_plan("foo.m", 0, 0, "bar"),
         lambda: ls.validate_plan_freshness(token_plan, []),
@@ -614,7 +621,7 @@ def test_matlab_stop_clears_protocol_session_and_blocks_custom_requests(tmp_path
     # Started server without validated protocol session also fails closed
     ls.server_started = True
     with pytest.raises(SolidLSPException, match="protocol session is not ready"):
-        ls.request_workspace_symbols_with_status("foo")
+        ls.request_symbol_query(ws_query)
 
     server.send_request.assert_not_called()
 
@@ -2645,27 +2652,52 @@ def test_outgoing_calls_response_validation_and_containment(tmp_path: pathlib.Pa
             ls.request_outgoing_calls_with_status("caller.m", 0, 9)
 
 
-def test_wave11_workspace_symbols_session_guards_and_fallbacks(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify workspace-symbol protocol readiness, index_workspace gating, ContentModified retry/fallback,
-    multi-root additional-folder scoping, prefix collision, and symlink/junction checks.
+def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify matlab/querySymbols v2 selector grammar, session/index_workspace gating, fail-closed
+    validation, partial-result preservation, scope-specific admission, non-reparented materialization,
+    and revision-checked SymbolBody hydration (including UTF-8 BOM + CRLF + non-BMP UTF-16).
     """
+    import hashlib
     from unittest.mock import MagicMock
 
+    import solidlsp.language_servers.matlab_language_server as mls_mod
     from solidlsp import ls_types
-    from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
+    from solidlsp.ls import (
+        LSPFileBuffer,
+        StaleSymbolSourceError,
+        SymbolQuery,
+        SymbolQueryAllSelector,
+        SymbolQueryNamePathSelector,
+        SymbolQueryPathSegment,
+        SymbolQueryQualifiedNameSelector,
+    )
+    from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes, LSPErrorCodes
     from solidlsp.lsp_protocol_handler.server import LSPError
 
     indexed_root = tmp_path / "src"
     overlapping_sibling = tmp_path / "src-old"
     additional_root = tmp_path / "extra"
     ignored_dir = indexed_root / "ignored"
-    outside_dir = tmp_path.parent / "outside_wave11"
-    for d in (indexed_root, overlapping_sibling, additional_root, ignored_dir, outside_dir):
+    widget_dir = indexed_root / "+pkg" / "@Widget"
+    outside_dir = tmp_path.parent / "outside_query_symbols"
+    for d in (indexed_root, overlapping_sibling, additional_root, ignored_dir, widget_dir, outside_dir):
         d.mkdir(parents=True, exist_ok=True)
 
     valid_file = indexed_root / "+aa" / "compile.m"
     valid_file.parent.mkdir(parents=True, exist_ok=True)
-    valid_file.write_text("function compile()\nend\n", encoding="utf-8")
+    # UTF-8 BOM + CRLF + non-BMP emoji in comment to exercise exact raw-byte SHA-256 & UTF-16 column conversion
+    valid_raw_bytes = b"\xef\xbb\xbf" + "function compile()\r\n    % \U0001f680 rocket\r\nend\r\n".encode()
+    valid_file.write_bytes(valid_raw_bytes)
+    valid_sha = hashlib.sha256(valid_raw_bytes).hexdigest()
+
+    widget_class_file = widget_dir / "Widget.m"
+    widget_class_file.write_text("classdef Widget\n    methods\n        out = helper(obj)\n    end\nend\n", encoding="utf-8")
+    widget_helper_file = widget_dir / "helper.m"
+    widget_helper_file.write_text("function out = helper(obj)\n    out = obj;\nend\n", encoding="utf-8")
+
     sibling_file = overlapping_sibling / "shadow.m"
     sibling_file.write_text("function shadow()\nend\n", encoding="utf-8")
     additional_file = additional_root / "helper.m"
@@ -2674,12 +2706,16 @@ def test_wave11_workspace_symbols_session_guards_and_fallbacks(tmp_path: pathlib
     ignored_file.write_text("function skip()\nend\n", encoding="utf-8")
     symlink_file = indexed_root / "linked.m"
     symlink_file.write_text("function linked()\nend\n", encoding="utf-8")
+    outside_file = outside_dir / "leak.m"
+    outside_file.write_text("function leak()\nend\n", encoding="utf-8")
 
     ls = MatlabLanguageServer.__new__(MatlabLanguageServer)
     ls.repository_root_path = str(tmp_path)
     ls.server_started = True
+    ls.open_file_buffers = {}
     ls.config = MagicMock()
     ls.config.is_project_trusted = False
+    ls.config.encoding = "utf-8"
     ls._abs_workspace_folders_indexed = [str(indexed_root)]
     ls._abs_workspace_folders_additional = [str(additional_root)]
     ls._abs_workspace_folders_all = [str(indexed_root), str(additional_root)]
@@ -2687,114 +2723,379 @@ def test_wave11_workspace_symbols_session_guards_and_fallbacks(tmp_path: pathlib
     mock_server = MagicMock()
     ls.server = mock_server
 
-    # 1. Protocol readiness and index_workspace gating
+    # 1. Selector grammar parsing
+    assert ls.parse_symbol_query_selector("compile") == SymbolQueryNamePathSelector(
+        segments=(SymbolQueryPathSegment(name="compile"),),
+        match_mode="suffix",
+    )
+    assert ls.parse_symbol_query_selector("/Widget/helper[1]") == SymbolQueryNamePathSelector(
+        segments=(SymbolQueryPathSegment(name="Widget"), SymbolQueryPathSegment(name="helper", overload_index=1)),
+        match_mode="exact",
+    )
+    assert ls.parse_symbol_query_selector("aa.scenario.compile/buildResult") == SymbolQueryQualifiedNameSelector(
+        qualified_path="aa.scenario.compile",
+        local_segments=(SymbolQueryPathSegment(name="buildResult"),),
+        match_mode="suffix",
+    )
+    assert ls.parse_symbol_query_selector("/pkg.Widget.get.Prop", substring_matching=True) == SymbolQueryQualifiedNameSelector(
+        qualified_path="pkg.Widget.get.Prop",
+        match_mode="anchored_substring",
+    )
+    for bad_pat in ("", "   ", "/", "//a", "a//b", "[0]", ".pkg.fn", "pkg..fn"):
+        with pytest.raises(ValueError):
+            ls.parse_symbol_query_selector(bad_pat)
+
+    # 2. Protocol readiness & index_workspace gating (workspace/directory unsupported; file scope proceeds)
+    ws_query = SymbolQuery(scope_kind="workspace", selector=ls.parse_symbol_query_selector("aa.compile"))
+    dir_query = SymbolQuery(scope_kind="directory", scope_relative_path="src", selector=SymbolQueryAllSelector())
+    file_query = SymbolQuery(scope_kind="file", scope_relative_path="src/+aa/compile.m", selector=SymbolQueryAllSelector(), view="physical")
+
     ls._protocol_session = None
-    assert ls.supports_workspace_symbols_narrowing() is False
+    assert ls.supports_authoritative_symbol_query() is False
     with pytest.raises(SolidLSPException, match="protocol session is not ready"):
-        ls.request_workspace_symbols_with_status("compile")
+        ls.request_symbol_query(ws_query)
 
-    ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(version=1, index_workspace=False)
-    assert ls.supports_workspace_symbols_narrowing() is False
-    disabled_res = ls.request_workspace_symbols_with_status("compile")
-    assert disabled_res.status == "unsupported"
-    assert "index_workspace" in (disabled_res.reason or "")
-    assert ls._get_wait_time_for_cross_file_referencing() == 0.0
+    ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(version=2, index_workspace=False)
+    assert ls.supports_authoritative_symbol_query() is True
+    assert ls.request_symbol_query(ws_query).status == "unsupported"
+    assert ls.request_symbol_query(dir_query).status == "unsupported"
+    mock_server.send_request.assert_not_called()
 
-    ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(version=1, index_workspace=True)
-    assert ls.supports_workspace_symbols_narrowing() is True
-
-    r0 = {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 3}}
+    r0 = {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}}
     r_sel = {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 16}}
 
-    def make_entry(p: pathlib.Path, name: str, qname: str | None = None) -> dict[str, Any]:
-        e: dict[str, Any] = {
-            "uri": p.as_uri(),
+    def make_sym(
+        sym_id: str,
+        p: pathlib.Path,
+        name: str,
+        *,
+        kind: int = int(ls_types.SymbolKind.Function),
+        name_path: str | None = None,
+        qname: str | None = None,
+        role: str = "definition",
+        logical_owner_id: str | None = None,
+        logical_member_ids: list[str] | None = None,
+        lexical_parent_id: str | None = None,
+        lexical_child_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        np = name_path or name
+        d: dict[str, Any] = {
+            "id": sym_id,
             "name": name,
-            "namePath": name,
+            "kind": kind,
+            "uri": p.as_uri(),
+            "namePathSegments": [{"name": seg} for seg in np.split("/")],
+            "namePath": np,
             "containerName": "",
-            "kind": int(ls_types.SymbolKind.Function),
             "range": r0,
             "selectionRange": r_sel,
-            "isPrototype": False,
-            "hasConcreteSibling": False,
+            "role": role,
             "isPrivateFolder": False,
         }
         if qname is not None:
-            e["qualifiedName"] = qname
-        return e
+            d["qualifiedName"] = qname
+        if logical_owner_id is not None:
+            d["logicalOwnerId"] = logical_owner_id
+        if logical_member_ids is not None:
+            d["logicalMemberIds"] = logical_member_ids
+        if lexical_parent_id is not None:
+            d["lexicalParentId"] = lexical_parent_id
+        if lexical_child_ids is not None:
+            d["lexicalChildIds"] = lexical_child_ids
+        return d
 
-    # 2. ContentModified retries once and succeeds; additional-root-only file is excluded WITHOUT partial/unexpected drops
+    def make_src(
+        p: pathlib.Path,
+        *,
+        generation: int = 1,
+        lifecycle_state: str = "closed",
+        open_version: int | None = None,
+        sha: str | None = None,
+    ) -> dict[str, Any]:
+        s: dict[str, Any] = {"uri": p.as_uri(), "generation": generation, "lifecycleState": lifecycle_state}
+        if open_version is not None:
+            s["openVersion"] = open_version
+        if sha is not None:
+            s["rawByteSha256"] = sha
+        return s
+
+    # File-scoped physical query succeeds even when index_workspace=False!
+    mock_server.send_request.return_value = {
+        "status": "complete",
+        "scopeKind": "file",
+        "view": "physical",
+        "matchedRootIds": ["s1"],
+        "symbols": [make_sym("s1", valid_file, "compile", qname="aa.compile")],
+        "sources": [make_src(valid_file, sha=valid_sha)],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    file_res_disabled = ls.request_symbol_query(file_query)
+    assert file_res_disabled.status == "complete"
+    assert len(file_res_disabled.symbols) == 1
+
+    # 3. Revision-checked body hydration on BOM+CRLF file & StaleSymbolSourceError on drift
+    mat_nodes = ls.materialize_symbol_query_result(file_res_disabled, include_body=True)
+    assert len(mat_nodes) == 1
+    assert mat_nodes[0]["body"].get_text() == "function compile()\n    % \U0001f680 rocket\nend"
+    assert mat_nodes[0]["source_raw_byte_sha256"] == valid_sha
+    assert mat_nodes[0]["source_lifecycle_state"] == "closed"
+
+    # Mutate file on disk -> stale digest raises StaleSymbolSourceError
+    valid_file.write_bytes(b"function compile()\n    x = 2;\nend\n")
+    with pytest.raises(StaleSymbolSourceError, match="digest mismatch"):
+        ls.materialize_symbol_query_result(file_res_disabled, include_body=True)
+    valid_file.write_bytes(valid_raw_bytes)
+
+    # Open buffer matching by normalized platform path verifies openVersion and UTF-8 digest
+    open_text = "function compile()\n    x = 9;\nend\n"
+    open_sha = hashlib.sha256(open_text.encode("utf-8")).hexdigest()
+    fb = LSPFileBuffer(
+        abs_path=valid_file,
+        uri="file:///UPPER_VS_LOWER_MISMATCH_URI",
+        encoding="utf-8",
+        version=5,
+        language_id="matlab",
+        ref_count=1,
+        language_server=ls,
+        open_in_ls=False,
+    )
+    fb._contents = open_text
+    ls.open_file_buffers = {"arbitrary_key": fb}
+    mock_server.send_request.return_value = {
+        "status": "complete",
+        "scopeKind": "file",
+        "view": "physical",
+        "matchedRootIds": ["s1"],
+        "symbols": [make_sym("s1", valid_file, "compile", qname="aa.compile")],
+        "sources": [make_src(valid_file, lifecycle_state="open", open_version=5, sha=open_sha)],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    open_res = ls.request_symbol_query(file_query)
+    open_mat = ls.materialize_symbol_query_result(open_res, include_body=True)
+    assert "x = 9;" in open_mat[0]["body"].get_text()
+    fb.version = 6
+    with pytest.raises(StaleSymbolSourceError, match="version mismatch"):
+        ls.materialize_symbol_query_result(open_res, include_body=True)
+    ls.open_file_buffers = {}
+
+    # 4. Enable index_workspace; ContentModified retries once; additional-root cleanly excluded without partial
+    ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(version=2, index_workspace=True)
     cm_err = SolidLSPException("stale", cause=LSPError(LSPErrorCodes.ContentModified, "changed"))
     mock_server.send_request.side_effect = [
         cm_err,
         {
             "status": "complete",
-            "workspaceScope": "closed_world_indexed_workspace",
+            "scopeKind": "workspace",
+            "view": "logical",
+            "matchedRootIds": ["s1", "s2"],
             "symbols": [
-                make_entry(valid_file, "compile", "aa.compile"),
-                make_entry(additional_file, "helper"),
+                make_sym("s1", valid_file, "compile", qname="aa.compile"),
+                make_sym("s2", additional_file, "helper"),
             ],
+            "sources": [make_src(valid_file, sha=valid_sha), make_src(additional_file)],
             "failedFiles": [],
             "skippedFiles": [],
         },
     ]
-    res_ok = ls.request_workspace_symbols_with_status("aa.compile")
+    res_ok = ls.request_symbol_query(ws_query)
     assert res_ok.status == "complete"
     assert res_ok.has_unexpected_drops is False
+    assert res_ok.matched_root_ids == ["s1"]
     assert len(res_ok.symbols) == 1
-    assert res_ok.symbols[0].name == "compile"
     assert res_ok.symbols[0].qualified_name == "aa.compile"
-    assert res_ok.symbols[0].relative_path is not None and res_ok.symbols[0].relative_path.replace("\\", "/") == "src/+aa/compile.m"
 
-    # 3. Terminal ContentModified or timeout translates cleanly to partial fallback (never raises)
-    mock_server.send_request.side_effect = [cm_err, cm_err]
-    res_cm = ls.request_workspace_symbols_with_status("compile")
-    assert res_cm.status == "partial"
-
-    mock_server.send_request.side_effect = TimeoutError("timed out")
-    res_timeout = ls.request_workspace_symbols_with_status("compile")
-    assert res_timeout.status == "partial"
-
-    # 4. Overlapping prefix folder (`src-old` vs `src`) MUST NOT pass `src` containment -> unexpected drop -> partial fallback
+    # Explicit directory scope inside additional_root IS admitted!
+    add_dir_query = SymbolQuery(scope_kind="directory", scope_relative_path="extra", selector=SymbolQueryAllSelector())
     mock_server.send_request.side_effect = None
     mock_server.send_request.return_value = {
         "status": "complete",
-        "workspaceScope": "closed_world_indexed_workspace",
-        "symbols": [make_entry(valid_file, "compile", "aa.compile"), make_entry(sibling_file, "shadow")],
+        "scopeKind": "directory",
+        "view": "logical",
+        "matchedRootIds": ["s2"],
+        "symbols": [make_sym("s2", additional_file, "helper")],
+        "sources": [make_src(additional_file)],
         "failedFiles": [],
         "skippedFiles": [],
     }
-    res_overlap = ls.request_workspace_symbols_with_status("compile")
-    assert res_overlap.status == "partial"
-    assert res_overlap.has_unexpected_drops is True
-    assert len(res_overlap.dropped_locations) == 1
+    res_add_dir = ls.request_symbol_query(add_dir_query)
+    assert res_add_dir.status == "complete"
+    assert len(res_add_dir.symbols) == 1
 
-    # 5. Ignored path triggers unexpected drop -> partial fallback
+    # 5. Terminal ContentModified & Timeout -> partial; hard LSP InvalidParams -> fail-closed raise
+    mock_server.send_request.side_effect = [cm_err, cm_err]
+    assert ls.request_symbol_query(ws_query).status == "partial"
+
+    mock_server.send_request.side_effect = TimeoutError("timed out")
+    assert ls.request_symbol_query(ws_query).status == "partial"
+
+    mock_server.send_request.side_effect = SolidLSPException("bad params", cause=LSPError(ErrorCodes.InvalidParams, "bad"))
+    with pytest.raises(SolidLSPException):
+        ls.request_symbol_query(ws_query)
+
+    # 6. Malformed payload / dangling ID raises SolidLSPException
+    mock_server.send_request.side_effect = None
     mock_server.send_request.return_value = {
         "status": "complete",
-        "workspaceScope": "closed_world_indexed_workspace",
-        "symbols": [make_entry(ignored_file, "skip")],
+        "scopeKind": "workspace",
+        "view": "logical",
+        "matchedRootIds": ["missing_id"],
+        "symbols": [],
+        "sources": [],
         "failedFiles": [],
         "skippedFiles": [],
     }
-    res_ign = ls.request_workspace_symbols_with_status("skip")
-    assert res_ign.status == "partial"
-    assert res_ign.has_unexpected_drops is True
+    with pytest.raises(SolidLSPException, match="missing_id"):
+        ls.request_symbol_query(ws_query)
 
-    # 6. Untrusted symlink / Windows junction triggers unexpected drop -> partial fallback
-    import solidlsp.language_servers.matlab_language_server as mls_mod
+    # 7. Partial server response preserves healthy symbols AND normalizes/redacts failedFiles
+    mock_server.send_request.return_value = {
+        "status": "partial",
+        "reason": "1 file failed to parse",
+        "scopeKind": "workspace",
+        "view": "logical",
+        "matchedRootIds": ["s1"],
+        "symbols": [make_sym("s1", valid_file, "compile", qname="aa.compile")],
+        "sources": [make_src(valid_file, sha=valid_sha)],
+        "failedFiles": [
+            valid_file.as_uri(),
+            outside_file.as_uri(),
+            f"file:{outside_file}",
+            f"FILE://{outside_file.as_uri()[7:]}",
+            "untitled:scratch",
+            "../escape.m",
+        ],
+        "skippedFiles": [],
+    }
+    res_partial = ls.request_symbol_query(ws_query)
+    assert res_partial.status == "partial"
+    assert len(res_partial.symbols) == 1
+    assert res_partial.failed_files[0].replace("\\", "/") == "src/+aa/compile.m"
+    assert res_partial.failed_files[1:] == ["<unresolved_path>"] * 5
+
+    # 8. Overlapping prefix folder, ignored path, and untrusted symlink drop records + prune graph -> partial
+    mock_server.send_request.return_value = {
+        "status": "complete",
+        "scopeKind": "workspace",
+        "view": "logical",
+        "matchedRootIds": ["s1", "s_bad"],
+        "symbols": [make_sym("s1", valid_file, "compile"), make_sym("s_bad", sibling_file, "shadow")],
+        "sources": [make_src(valid_file), make_src(sibling_file)],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    res_overlap = ls.request_symbol_query(ws_query)
+    assert res_overlap.status == "partial" and res_overlap.has_unexpected_drops is True
+    assert res_overlap.matched_root_ids == ["s1"]
+
+    mock_server.send_request.return_value = {
+        "status": "complete",
+        "scopeKind": "workspace",
+        "view": "logical",
+        "matchedRootIds": ["s_ign"],
+        "symbols": [make_sym("s_ign", ignored_file, "skip")],
+        "sources": [make_src(ignored_file)],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    res_ign = ls.request_symbol_query(ws_query)
+    assert res_ign.status == "partial" and res_ign.has_unexpected_drops is True and res_ign.symbols == []
 
     monkeypatch.setattr(mls_mod, "is_symlink_or_junction", lambda p: str(p).endswith("linked.m"))
     mock_server.send_request.return_value = {
         "status": "complete",
-        "workspaceScope": "closed_world_indexed_workspace",
-        "symbols": [make_entry(symlink_file, "linked")],
+        "scopeKind": "workspace",
+        "view": "logical",
+        "matchedRootIds": ["s_link"],
+        "symbols": [make_sym("s_link", symlink_file, "linked")],
+        "sources": [make_src(symlink_file)],
         "failedFiles": [],
         "skippedFiles": [],
     }
-    res_link = ls.request_workspace_symbols_with_status("linked")
-    assert res_link.status == "partial"
-    assert res_link.has_unexpected_drops is True
+    res_link = ls.request_symbol_query(ws_query)
+    assert res_link.status == "partial" and res_link.has_unexpected_drops is True and res_link.symbols == []
+
+    # 9. Materialization attaches parent ONLY for same-file lexical children, never for cross-file logical members
+    monkeypatch.setattr(mls_mod, "is_symlink_or_junction", lambda _p: False)
+    mock_server.send_request.return_value = {
+        "status": "complete",
+        "scopeKind": "file",
+        "view": "logical",
+        "matchedRootIds": ["cls"],
+        "symbols": [
+            make_sym(
+                "cls",
+                widget_class_file,
+                "Widget",
+                kind=int(ls_types.SymbolKind.Class),
+                qname="pkg.Widget",
+                logical_member_ids=["ext_helper"],
+            ),
+            make_sym(
+                "ext_helper",
+                widget_helper_file,
+                "helper",
+                kind=int(ls_types.SymbolKind.Method),
+                qname="pkg.Widget.helper",
+                role="implementation",
+                logical_owner_id="cls",
+            ),
+        ],
+        "sources": [make_src(widget_class_file), make_src(widget_helper_file)],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    widget_query = SymbolQuery(
+        scope_kind="file",
+        scope_relative_path="src/+pkg/@Widget/Widget.m",
+        selector=SymbolQueryAllSelector(top_level_only=True),
+        view="logical",
+        depth=1,
+    )
+    widget_res = ls.request_symbol_query(widget_query)
+    assert widget_res.status == "complete"
+    widget_mat = ls.materialize_symbol_query_result(widget_res, include_body=False)
+    assert len(widget_mat) == 1
+    assert len(widget_mat[0]["children"]) == 1
+    ext_child = widget_mat[0]["children"][0]
+    assert ext_child["name_path"] == "helper"
+    assert "parent" not in ext_child
+    assert ext_child["location"]["relativePath"].replace("\\", "/") == "src/+pkg/@Widget/helper.m"
+
+    # 10. File-scoped logical query rejects a misplaced sibling ID in matchedRootIds -> drops & downgrades to partial
+    mock_server.send_request.return_value = {
+        "status": "complete",
+        "scopeKind": "file",
+        "view": "logical",
+        "matchedRootIds": ["cls", "ext_helper"],
+        "symbols": [
+            make_sym(
+                "cls",
+                widget_class_file,
+                "Widget",
+                kind=int(ls_types.SymbolKind.Class),
+                qname="pkg.Widget",
+                logical_member_ids=["ext_helper"],
+            ),
+            make_sym(
+                "ext_helper",
+                widget_helper_file,
+                "helper",
+                kind=int(ls_types.SymbolKind.Method),
+                qname="pkg.Widget.helper",
+                role="implementation",
+                logical_owner_id="cls",
+            ),
+        ],
+        "sources": [make_src(widget_class_file), make_src(widget_helper_file)],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    bad_root_res = ls.request_symbol_query(widget_query)
+    assert bad_root_res.status == "partial"
+    assert bad_root_res.has_unexpected_drops is True
+    assert bad_root_res.matched_root_ids == ["cls"]
 
 
 def test_outgoing_calls_and_struct_shape_content_modified_retry(
@@ -3543,7 +3844,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
     }
 
-    # 1. Maintained client sending Serena's real capabilities is accepted cleanly
+    # 1. Maintained client sending Serena's real capabilities negotiates protocol v2 and can query matlab/querySymbols
     serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
     srv_ok = spawn_bundle()
     try:
@@ -3554,19 +3855,35 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 1
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 1}}
+        assert session.version == 2
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 2}}
+
+        query_res = srv_ok.send_request(
+            "matlab/querySymbols",
+            {
+                "scope": {"kind": "workspace"},
+                "selector": {"kind": "all"},
+                "view": "logical",
+                "depth": 0,
+            },
+        )
+        assert isinstance(query_res, dict)
+        assert query_res["status"] == "unsupported"
+        assert query_res["scopeKind"] == "workspace"
+        assert query_res["view"] == "logical"
+        assert query_res["symbols"] == []
+        assert query_res["sources"] == []
     finally:
         srv_ok.stop()
 
-    # 2. Wrong protocol version is rejected with InvalidParams
+    # 2. Wrong protocol version (v1) is rejected with InvalidParams
     srv_bad = spawn_bundle()
     try:
         with pytest.raises(SolidLSPException) as exc_info:
             srv_bad.send.initialize(
                 {
                     **base_init,
-                    "capabilities": {"experimental": {"matlabAnalysisProtocol": {"version": 2}}},
+                    "capabilities": {"experimental": {"matlabAnalysisProtocol": {"version": 1}}},
                 }
             )
         assert isinstance(exc_info.value.cause, LSPError)
@@ -3579,6 +3896,14 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     try:
         editor_init = srv_editor.send.initialize(base_init)
         assert "experimental" not in editor_init["capabilities"]
+
+        with pytest.raises(SolidLSPException) as q_exc:
+            srv_editor.send_request(
+                "matlab/querySymbols",
+                {"scope": {"kind": "workspace"}, "selector": {"kind": "all"}, "view": "logical", "depth": 0},
+            )
+        assert isinstance(q_exc.value.cause, LSPError)
+        assert q_exc.value.cause.code == ErrorCodes.InvalidRequest
 
         with pytest.raises(SolidLSPException) as def_exc:
             srv_editor.send_request(
@@ -3598,7 +3923,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     finally:
         srv_editor.stop()
 
-    # 4. Real MatlabLanguageServer.start() failing protocol handshake tears down the spawned Node.js process
+    # 4. Real MatlabLanguageServer.start() failing protocol handshake (v1 mismatch) tears down the spawned Node.js process
     fake_matlab_dir = tmp_path / "fake_matlab"
     fake_matlab_dir.mkdir()
     ls = MatlabLanguageServer(
@@ -3616,7 +3941,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     monkeypatch.setattr(
         MatlabLanguageServer._MatlabAnalysisProtocolSession,
         "client_experimental_capabilities",
-        classmethod(lambda cls: {cls.PROTOCOL_KEY: {"version": 2}}),
+        classmethod(lambda cls: {cls.PROTOCOL_KEY: {"version": 1}}),
     )
     with pytest.raises(SolidLSPException):
         ls.start()

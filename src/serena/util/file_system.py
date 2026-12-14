@@ -20,6 +20,20 @@ from sensai.util.logging import LogTime
 log = logging.getLogger(__name__)
 
 
+def normalize_platform_path(path: str) -> str:
+    """
+    Return a platform-normalized canonical path string for identity comparisons.
+
+    Normalizes path separators and collapses redundant segments on all platforms, and
+    applies case-folding on Windows (``os.path.normcase``) while preserving case on POSIX.
+
+    :param path: the filesystem path string to normalize
+    :return: platform-normalized path string
+    """
+    normalized_seps = path.replace("\\", os.sep).replace("/", os.sep)
+    return os.path.normcase(os.path.normpath(normalized_seps))
+
+
 def write_file_atomic(path: str, content: str, *, encoding: str, newline: str | None = None) -> None:
     """
     Write ``content`` to ``path`` atomically: the content is written to a temporary file in the

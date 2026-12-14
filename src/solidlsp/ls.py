@@ -100,7 +100,11 @@ ReferenceCompletenessStatus = Literal["complete", "partial", "unsupported"]
 ImplementationCompletenessStatus = Literal["complete", "partial", "unsupported"]
 FieldPathCompletenessStatus = Literal["complete", "partial", "unsupported"]
 OutgoingCallsCompletenessStatus = Literal["complete", "partial", "unsupported"]
-WorkspaceSymbolCompletenessStatus = Literal["complete", "partial", "unsupported"]
+SymbolQueryCompletenessStatus = Literal["complete", "partial", "unsupported"]
+SymbolQueryScopeKind = Literal["workspace", "directory", "file"]
+SymbolQueryView = Literal["physical", "logical"]
+SymbolMatchMode = Literal["exact", "suffix", "substring", "anchored_substring"]
+SymbolDeclarationRole = Literal["definition", "prototype", "implementation"]
 DefinitionResolutionStatus = Literal["resolved", "external", "ambiguous", "unsupported", "not_found"]
 ReferenceSymbolScope = Literal["file", "class", "workspace"]
 DroppedLocationReason = Literal["outside_repository", "nonexistent_path", "ignored_path", "invalid_item"]
@@ -512,31 +516,114 @@ class OutgoingCallsResult:
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class WorkspaceSymbolEntry:
-    """A single indexed workspace symbol entry returned by a language server."""
+class SymbolQueryPathSegment:
+    """A single file-local path component with an optional 0-based overload index."""
+
+    name: str
+    overload_index: int | None = None
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class SymbolQueryAllSelector:
+    """Selects all symbols in scope (or only top-level declarations when ``top_level_only`` is True)."""
+
+    top_level_only: bool = False
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class SymbolQueryNamePathSelector:
+    """Selects symbols by file-local physical name-path segments."""
+
+    segments: tuple[SymbolQueryPathSegment, ...]
+    match_mode: SymbolMatchMode = "suffix"
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class SymbolQueryQualifiedNameSelector:
+    """Selects symbols by language-qualified namespace path plus optional local ``/`` tail."""
+
+    qualified_path: str
+    overload_index: int | None = None
+    local_segments: tuple[SymbolQueryPathSegment, ...] = ()
+    match_mode: SymbolMatchMode = "suffix"
+
+
+SymbolQuerySelector = SymbolQueryAllSelector | SymbolQueryNamePathSelector | SymbolQueryQualifiedNameSelector
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class SymbolQuery:
+    """Typed request for an authoritative server-owned symbol catalog query."""
+
+    scope_kind: SymbolQueryScopeKind
+    selector: SymbolQuerySelector
+    scope_relative_path: str | None = None
+    view: SymbolQueryView = "logical"
+    include_kinds: tuple[ls_types.SymbolKind, ...] | None = None
+    exclude_kinds: tuple[ls_types.SymbolKind, ...] | None = None
+    depth: int = 0
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class SymbolSourceRevision:
+    """Source revision snapshot metadata for a file contributing symbols to a query result."""
 
     uri: str
+    generation: int
+    lifecycle_state: Literal["open", "closed"]
+    open_version: int | None = None
+    raw_byte_sha256: str | None = None
     relative_path: str | None = None
+    absolute_path: str | None = None
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class SymbolQualifiedSegments:
+    """Structured language-qualified components split into namespace and local segments."""
+
+    dot_components: tuple[str, ...]
+    slash_components: tuple[str, ...] = ()
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class CatalogSymbolRecord:
+    """A server-computed symbol declaration with physical location and logical relationships."""
+
+    id: str
     name: str
-    name_path: str
-    qualified_name: str | None = None
-    container_name: str = ""
     kind: ls_types.SymbolKind
+    uri: str
+    name_path: str
     range: ls_types.Range
     selection_range: ls_types.Range
-    is_prototype: bool = False
-    has_concrete_sibling: bool = False
+    relative_path: str | None = None
+    absolute_path: str | None = None
+    name_path_segments: tuple[SymbolQueryPathSegment, ...] = ()
+    qualified_name: str | None = None
+    qualified_segments: SymbolQualifiedSegments | None = None
+    container_name: str = ""
+    role: SymbolDeclarationRole = "definition"
     is_private_folder: bool = False
+    overload_index: int | None = None
+    lexical_parent_id: str | None = None
+    lexical_child_ids: tuple[str, ...] | None = None
+    logical_owner_id: str | None = None
+    logical_member_ids: tuple[str, ...] | None = None
+    implementation_id: str | None = None
+    prototype_id: str | None = None
 
 
 @dataclasses.dataclass(kw_only=True)
-class WorkspaceSymbolsResult:
-    """Indexed workspace symbol candidates together with tri-state completeness metadata."""
+class SymbolQueryResult:
+    """Authoritative server-computed symbol catalog result with tri-state completeness metadata."""
 
-    status: WorkspaceSymbolCompletenessStatus = "unsupported"
+    status: SymbolQueryCompletenessStatus = "unsupported"
     reason: str | None = None
-    workspace_scope: str = "closed_world_indexed_workspace"
-    symbols: list[WorkspaceSymbolEntry] = dataclasses.field(default_factory=list)
+    scope_kind: SymbolQueryScopeKind = "workspace"
+    view: SymbolQueryView = "logical"
+    matched_root_ids: list[str] = dataclasses.field(default_factory=list)
+    symbols: list[CatalogSymbolRecord] = dataclasses.field(default_factory=list)
+    sources: list[SymbolSourceRevision] = dataclasses.field(default_factory=list)
     failed_files: list[str] = dataclasses.field(default_factory=list)
     skipped_files: list[str] = dataclasses.field(default_factory=list)
     dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
@@ -547,13 +634,21 @@ class WorkspaceSymbolsResult:
         cls,
         reason: str,
         *,
+        scope_kind: SymbolQueryScopeKind = "workspace",
+        view: SymbolQueryView = "logical",
         dropped_locations: list[DroppedReferenceLocation] | None = None,
-    ) -> "WorkspaceSymbolsResult":
+    ) -> "SymbolQueryResult":
         return cls(
             status="unsupported",
             reason=reason,
+            scope_kind=scope_kind,
+            view=view,
             dropped_locations=list(dropped_locations or ()),
         )
+
+
+class StaleSymbolSourceError(SolidLSPException):
+    """Raised when source bytes no longer match the analyzed revision digest during body extraction."""
 
 
 _ACTIVE_TRANSACTION_TOKEN: contextvars.ContextVar[str | None] = contextvars.ContextVar("solidlsp_active_transaction_token", default=None)
@@ -4020,139 +4115,6 @@ class SolidLanguageServer(ABC):
                 full_result.extend(process_directory(root))
             return full_result
 
-    def request_narrowed_symbol_tree(
-        self,
-        candidate_relative_paths: set[str],
-        *,
-        scan_all_directories: bool = True,
-        file_match_predicate: Callable[[ls_types.UnifiedSymbolInformation], bool] | None = None,
-    ) -> list[ls_types.UnifiedSymbolInformation]:
-        """Build an unscoped symbol tree hydrating `documentSymbol` ONLY for `candidate_relative_paths`
-        (plus any file whose `SymbolKind.File` node itself matches `file_match_predicate`).
-
-        Preserves identical `Package` / `File` node construction, parent links, ignore rules,
-        symlink/junction checks, and traversal order as :meth:`request_full_symbol_tree`.
-        """
-
-        def norm_path(p: str) -> str:
-            return os.path.normcase(os.path.normpath(p.replace("\\", os.sep).replace("/", os.sep)))
-
-        candidate_norm_rel_paths = {norm_path(p) for p in candidate_relative_paths}
-        candidate_ancestor_abs_dirs: set[str] = set()
-        if not scan_all_directories:
-            repo_norm = norm_path(self.repository_root_path)
-            for rel_p in candidate_relative_paths:
-                cur = norm_path(os.path.dirname(os.path.join(self.repository_root_path, rel_p)))
-                while True:
-                    candidate_ancestor_abs_dirs.add(cur)
-                    if cur == repo_norm:
-                        break
-                    parent_dir = norm_path(os.path.dirname(cur))
-                    if parent_dir == cur:
-                        break
-                    cur = parent_dir
-
-        def process_directory(abs_dir_path: str) -> list[ls_types.UnifiedSymbolInformation]:
-            rel_dir_path: str | None
-            try:
-                rel_dir_path = str(Path(abs_dir_path).relative_to(self.repository_root_path))
-            except ValueError:
-                rel_dir_path = None
-            if rel_dir_path and self.is_ignored_path(rel_dir_path):
-                return []
-
-            if not scan_all_directories and norm_path(abs_dir_path) not in candidate_ancestor_abs_dirs:
-                return []
-
-            result = []
-            try:
-                contained_dir_or_file_entries = os.scandir(abs_dir_path)
-            except OSError:
-                return []
-
-            package_symbol = ls_types.UnifiedSymbolInformation(
-                name=os.path.basename(abs_dir_path),
-                kind=ls_types.SymbolKind.Package,
-                location=ls_types.Location(
-                    uri=str(pathlib.Path(abs_dir_path).as_uri()),
-                    range={"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
-                    absolutePath=str(abs_dir_path),
-                    relativePath=os.path.relpath(abs_dir_path, self.repository_root_path),
-                ),
-                children=[],
-            )
-            result.append(package_symbol)
-
-            for entry in contained_dir_or_file_entries:
-                if not self.config.is_project_trusted and is_symlink_or_junction(entry):
-                    continue
-
-                entry_name = entry.name
-                entry_abs_path = entry.path
-
-                try:
-                    entry_rel_path = os.path.relpath(entry_abs_path, self.repository_root_path)
-                except ValueError:
-                    continue
-
-                is_dir = entry.is_dir()
-                if self.is_ignored_path(entry_rel_path, dir_entry=entry, check_path_for_ignored_dirnames=is_dir):
-                    continue
-
-                if is_dir:
-                    child_symbols = process_directory(entry_abs_path)
-                    package_symbol["children"].extend(child_symbols)
-                    for child in child_symbols:
-                        child["parent"] = package_symbol
-                elif entry.is_file():
-                    is_candidate = norm_path(entry_rel_path) in candidate_norm_rel_paths
-                    should_hydrate = is_candidate
-                    if not should_hydrate and file_match_predicate is not None:
-                        probe_file_symbol = ls_types.UnifiedSymbolInformation(
-                            name=os.path.splitext(entry_name)[0],
-                            kind=ls_types.SymbolKind.File,
-                            location=ls_types.Location(
-                                uri=str(pathlib.Path(entry_abs_path).as_uri()),
-                                range={"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
-                                absolutePath=str(entry_abs_path),
-                                relativePath=entry_rel_path,
-                            ),
-                            children=[],
-                            parent=package_symbol,
-                        )
-                        should_hydrate = file_match_predicate(probe_file_symbol)
-                    if not should_hydrate:
-                        continue
-
-                    with self._open_file_context(entry_rel_path, open_in_ls=False) as file_data:
-                        document_symbols = self.request_document_symbols(entry_rel_path, file_data)
-                        file_root_nodes = [r.copy() for r in document_symbols.root_symbols]
-                        file_range = self._get_range_from_file_content(file_data.contents)
-                        file_symbol = ls_types.UnifiedSymbolInformation(
-                            name=os.path.splitext(entry_name)[0],
-                            kind=ls_types.SymbolKind.File,
-                            range=file_range,
-                            selectionRange=file_range,
-                            location=ls_types.Location(
-                                uri=str(pathlib.Path(entry_abs_path).as_uri()),
-                                range=file_range,
-                                absolutePath=str(entry_abs_path),
-                                relativePath=entry_rel_path,
-                            ),
-                            children=file_root_nodes,
-                            parent=package_symbol,
-                        )
-                        for child in file_root_nodes:
-                            child["parent"] = file_symbol
-                    package_symbol["children"].append(file_symbol)
-
-            return result
-
-        narrowed_result = []
-        for root in self.config.get_absolute_workspace_folders(self.repository_root_path):
-            narrowed_result.extend(process_directory(root))
-        return narrowed_result
-
     @staticmethod
     def _get_range_from_file_content(file_content: str) -> ls_types.Range:
         """
@@ -4993,16 +4955,43 @@ class SolidLanguageServer(ABC):
         """
         return OutgoingCallsResult.unsupported(f"Outgoing-calls analysis is not supported by {type(self).__name__}.")
 
-    def supports_workspace_symbols_narrowing(self) -> bool:
-        """Whether this language server supports indexed workspace-symbol candidate narrowing."""
+    def supports_authoritative_symbol_query(self) -> bool:
+        """Whether this language server owns authoritative symbol queries via :meth:`request_symbol_query`."""
         return False
 
-    def request_workspace_symbols_with_status(self, query: str = "") -> WorkspaceSymbolsResult:
+    def parse_symbol_query_selector(
+        self,
+        name_path_pattern: str,
+        *,
+        substring_matching: bool = False,
+    ) -> SymbolQuerySelector:
+        """Parse a user-supplied symbol pattern into a typed :data:`SymbolQuerySelector`."""
+        raise NotImplementedError(f"Authoritative symbol query selector parsing is not supported by {type(self).__name__}.")
+
+    def request_symbol_query(
+        self,
+        query: SymbolQuery,
+        *,
+        include_body: bool = False,
+    ) -> SymbolQueryResult:
         """
-        Requests indexed workspace symbol candidates with tri-state completeness metadata.
+        Execute an authoritative server-owned symbol catalog query with tri-state completeness metadata.
         Unsupported by default unless overridden by a language server implementation.
         """
-        return WorkspaceSymbolsResult.unsupported(f"Workspace-symbol narrowing is not supported by {type(self).__name__}.")
+        return SymbolQueryResult.unsupported(
+            f"Authoritative symbol queries are not supported by {type(self).__name__}.",
+            scope_kind=query.scope_kind,
+            view=query.view,
+        )
+
+    def materialize_symbol_query_result(
+        self,
+        result: SymbolQueryResult,
+        *,
+        include_body: bool = False,
+    ) -> list[ls_types.UnifiedSymbolInformation]:
+        """Convert an admitted :class:`SymbolQueryResult` into display-ready symbol trees."""
+        raise NotImplementedError(f"Symbol query materialization is not supported by {type(self).__name__}.")
 
     def request_defining_symbol(
         self,

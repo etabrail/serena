@@ -110,10 +110,11 @@ class FindSymbolTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
          * a relative path like "class/method", which will match any symbol with that name path suffix
          * an absolute name path "/class/method" (absolute name path), which requires an exact match of the full name path within the source file.
         Append an index `[i]` to match a specific overload only, e.g. "MyClass/my_method[1]".
-        For MATLAB files in `+package` / `@Class` folders, package-qualified and `@Class`-qualified patterns are also
-        supported (e.g. "aa.scenario.compile", "aa.internal.validate.finiteRealScalar", "aa.internal.validate/finiteRealScalar",
-        "aa.scenario.compile/buildResult", "Widget/helper", or "pkg.Widget.helper"); returned results retain canonical
-        file-internal `name_path` alongside an optional `qualified_name` when applicable.
+        For MATLAB files in `+package` / `@Class` folders, dotted MATLAB-qualified selectors are supported
+        using `.` for package/class/member qualification and `/` strictly for file-local or nested helper
+        boundaries (e.g. "aa.scenario.compile", "aa.internal.validate.finiteRealScalar",
+        "aa.scenario.compile/buildResult", "pkg.Widget.helper", or "pkg.Widget.get.Prop"); returned results
+        retain their physical file-local `name_path` alongside an optional `qualified_name` when applicable.
 
         :param name_path_pattern: the name path matching pattern (see above)
         :param depth: depth up to which descendants shall be retrieved (e.g. use 1 to also retrieve immediate children;

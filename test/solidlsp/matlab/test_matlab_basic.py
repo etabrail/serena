@@ -2098,13 +2098,12 @@ class TestMatlabLanguageServerWave11:
     forced fast-path vs. forced fallback equivalence, and zero unrelated documentSymbol hydration.
     """
 
-    def test_wave11_package_qualified_at_class_unified_and_fast_path_equivalence(
+    def test_matlab_authoritative_symbol_query_end_to_end(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         import json
-        from typing import Any
 
         from serena.agent import SerenaAgent
         from serena.config.serena_config import ProjectConfig, RegisteredProject
@@ -2224,13 +2223,13 @@ class TestMatlabLanguageServerWave11:
                 .get_language_server("matlab/src/+aa/+scenario/compile.m")
             )
             assert isinstance(ls, MatlabLanguageServer)
-            assert ls.supports_workspace_symbols_narrowing() is True
+            assert ls.supports_authoritative_symbol_query() is True
 
             api = LspApi(agent)
             find_tool = agent.get_tool(FindSymbolTool)
             overview_tool = agent.get_tool(GetSymbolsOverviewTool)
 
-            # 1. Verify zero unrelated documentSymbol hydrations on qualified unscoped queries
+            # 1. Authoritative matlab/querySymbols performs ZERO documentSymbol reloads for find_symbol or overview
             hydrated_files: list[str] = []
             orig_req_doc = ls.request_document_symbols
 
@@ -2244,57 +2243,42 @@ class TestMatlabLanguageServerWave11:
             assert len(compile_res) == 1
             assert compile_res[0]["name_path"] == "compile"
             assert compile_res[0]["qualified_name"] == "aa.scenario.compile"
-            assert hydrated_files == ["matlab/src/+aa/+scenario/compile.m"], hydrated_files
 
-            hydrated_files.clear()
             unproto_res = json.loads(find_tool.apply("pkg.Widget.unprototyped"))
             assert len(unproto_res) == 1
             assert unproto_res[0]["name_path"] == "unprototyped"
             assert unproto_res[0]["qualified_name"] == "pkg.Widget.unprototyped"
-            assert hydrated_files == ["matlab/src/+pkg/@Widget/unprototyped.m"], hydrated_files
 
-            monkeypatch.setattr(ls, "request_document_symbols", orig_req_doc)
+            widget_overview = json.loads(overview_tool.apply("matlab/src/+pkg/@Widget/Widget.m"))
+            assert hydrated_files == [], f"Expected zero documentSymbol reloads, got {hydrated_files}"
 
-            # 2. Primary acceptance check: forced fast-path vs. forced fallback equivalence matrix
-            query_matrix: list[dict[str, Any]] = [
-                {"name_path_pattern": "aa.scenario.compile"},
-                {"name_path_pattern": "aa.internal.validate.finiteRealScalar"},
-                {"name_path_pattern": "aa.internal.validate/finiteRealScalar"},
-                {"name_path_pattern": "aa.scenario.compile/buildResult"},
-                {"name_path_pattern": "aa.scenario.buildResult"},
-                {"name_path_pattern": "testutil.typedJsonCodec.encode"},
-                {"name_path_pattern": "testutil.typedJsonCodec/encodeStruct"},
-                {"name_path_pattern": "testutil.typedJsonCodec.encodeStruct"},
-                {"name_path_pattern": "aa.internal.validate.finite", "substring_matching": True},
-                {"name_path_pattern": "pkg.Widget", "depth": 1},
-                {"name_path_pattern": "pkg.Widget", "depth": 1, "include_body": True},
-                {"name_path_pattern": "pkg.Widget.helper"},
-                {"name_path_pattern": "Widget/helper"},
-                {"name_path_pattern": "pkg.Widget.unprototyped"},
-                {"name_path_pattern": "Widget/unprototyped"},
-                {"name_path_pattern": "pkg.Widget.get.Prop"},
-                {"name_path_pattern": "pkg.Widget.helper/localHelper"},
-                {"name_path_pattern": "compile"},
-                {"name_path_pattern": "compile", "include_kinds": [int(SymbolKind.Function)]},
-                {"name_path_pattern": "startup"},
-                {"name_path_pattern": "secret"},
-                {"name_path_pattern": "pkg.secret"},
-            ]
-
-            for q in query_matrix:
-                fast_out = json.loads(find_tool.apply(**q))
-                with monkeypatch.context() as mp:
-                    mp.setattr(ls, "supports_workspace_symbols_narrowing", lambda: False)
-                    fallback_out = json.loads(find_tool.apply(**q))
-                assert fast_out == fallback_out, f"Fast-path/fallback mismatch for query {q!r}:\nfast={fast_out}\nfallback={fallback_out}"
-
-            # 3. Verify key positive & negative semantics directly
-            assert json.loads(find_tool.apply("aa.scenario.buildResult")) == []
-            assert json.loads(find_tool.apply("testutil.typedJsonCodec.encodeStruct")) == []
-            assert json.loads(find_tool.apply("pkg.secret")) == []
+            # 2. Canonical positive semantics: qualified names, opaque get.Prop, local `/` boundary, substring, body
+            assert json.loads(find_tool.apply("aa.internal.validate.finiteRealScalar"))[0]["name_path"] == "validate/finiteRealScalar"
+            assert json.loads(find_tool.apply("aa.scenario.compile/buildResult"))[0]["qualified_name"] == "aa.scenario.compile/buildResult"
+            assert json.loads(find_tool.apply("testutil.typedJsonCodec.encode"))[0]["name_path"] == "typedJsonCodec/encode"
+            assert json.loads(find_tool.apply("testutil.typedJsonCodec/encodeStruct"))[0]["name_path"] == "encodeStruct"
+            assert json.loads(find_tool.apply("pkg.Widget.get.Prop"))[0]["name_path"] == "Widget/get.Prop"
+            assert json.loads(find_tool.apply("pkg.Widget.helper/localHelper"))[0]["name_path"] == "localHelper"
             assert len(json.loads(find_tool.apply("aa.internal.validate.finite", substring_matching=True))) == 2
+            assert len(json.loads(find_tool.apply("compile", include_kinds=[int(SymbolKind.Function)]))) == 1
+            widget_with_body = json.loads(find_tool.apply("pkg.Widget", depth=1, include_body=True))
+            assert "classdef Widget" in widget_with_body[0]["body"]
+            assert "children" not in widget_with_body[0]
 
-            # 4. Concrete-over-prototype dedup: unscoped returns @Widget/helper.m; file-scoped to Widget.m keeps prototype
+            # 3. Strict negative semantics: no `/` <-> `.` confusion, no private/ qualification,
+            #    no legacy mixed dot/slash aliases, no synthetic File match for symbol-less startup.m
+            for empty_q in (
+                "aa.scenario.buildResult",
+                "testutil.typedJsonCodec.encodeStruct",
+                "pkg.secret",
+                "aa/scenario/compile",
+                "aa.internal.validate/finiteRealScalar",
+                "Widget/unprototyped",
+                "startup",
+            ):
+                assert json.loads(find_tool.apply(empty_q)) == [], f"Expected empty result for {empty_q!r}"
+
+            # 4. Logical vs physical prototype handling
             helper_unscoped = json.loads(find_tool.apply("pkg.Widget.helper"))
             assert len(helper_unscoped) == 1
             assert helper_unscoped[0]["relative_path"].replace("\\", "/") == "matlab/src/+pkg/@Widget/helper.m"
@@ -2304,7 +2288,6 @@ class TestMatlabLanguageServerWave11:
             assert helper_in_classdef[0]["relative_path"].replace("\\", "/") == "matlab/src/+pkg/@Widget/Widget.m"
 
             # 5. Unified @Widget overview includes inline, prototyped concrete helper, and unprototyped sibling
-            widget_overview = json.loads(overview_tool.apply("matlab/src/+pkg/@Widget/Widget.m"))
             methods = widget_overview["Class"][0]["Widget"]["Method"]
             assert "inlineOp" in methods
             assert "get.Prop" in methods

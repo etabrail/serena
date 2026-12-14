@@ -271,6 +271,7 @@ class EditApi(FacadeApi):
         :return: a success message
         """
         self._get_project().validate_relative_path(relative_path)
+        self._get_project().ls_sync_file_system_changes()
         self._create_code_editor().replace_body(name_path, relative_file_path=relative_path, body=body)
         return SUCCESS_RESULT
 
@@ -287,6 +288,7 @@ class EditApi(FacadeApi):
         :return: a success message
         """
         self._get_project().validate_relative_path(relative_path)
+        self._get_project().ls_sync_file_system_changes()
         self._create_code_editor().insert_after_symbol(name_path, relative_file_path=relative_path, body=body)
         return SUCCESS_RESULT
 
@@ -303,5 +305,6 @@ class EditApi(FacadeApi):
         :return: a success message
         """
         self._get_project().validate_relative_path(relative_path)
+        self._get_project().ls_sync_file_system_changes()
         self._create_code_editor().insert_before_symbol(name_path, relative_file_path=relative_path, body=body)
         return SUCCESS_RESULT
