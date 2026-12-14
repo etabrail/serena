@@ -32,7 +32,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 2}},
+        "experimental": {"matlabAnalysisProtocol": {"version": 3}},
     }
     caps.update(overrides)
     return caps
@@ -335,7 +335,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 2}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 3}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -410,7 +410,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v2_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_v3_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -469,22 +469,26 @@ def test_matlab_protocol_handshake_accepts_v2_and_serves_workspace_configuration
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 1}})},
-            "expected exact version 2",
+            "expected exact version 3",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 3}})},
-            "expected exact version 2",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 2}})},
+            "expected exact version 3",
+        ),
+        (
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 4}})},
+            "expected exact version 3",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": True}})},
-            "expected exact version 2",
+            "expected exact version 3",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "2"}})},
-            "expected exact version 2",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "3"}})},
+            "expected exact version 3",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 2, "extra": True}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 3, "extra": True}})},
             "malformed",
         ),
         (
@@ -1409,7 +1413,10 @@ def _setup_rename_with_status_server(
     ls.open_file_buffers = {}
     ls._encoding = "utf-8"
     ls.language_id = "matlab"
-    ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(version=1, index_workspace=index_workspace)
+    ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(
+        version=MatlabLanguageServer._MatlabAnalysisProtocolSession.PROTOCOL_VERSION,
+        index_workspace=index_workspace,
+    )
     ls._ensure_reservation_state()
     return ls, server, root
 
@@ -2656,9 +2663,9 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify matlab/querySymbols v2 selector grammar, session/index_workspace gating, fail-closed
-    validation, partial-result preservation, scope-specific admission, non-reparented materialization,
-    and revision-checked SymbolBody hydration (including UTF-8 BOM + CRLF + non-BMP UTF-16).
+    """Verify matlab/querySymbols v3 selector grammar, session/index_workspace gating, strict forest
+    and bidirectional childIds validation, partial-result preservation, scope-specific admission and
+    depth-aware pruning, per-root depth-capped materialization, and revision-checked SymbolBody hydration.
     """
     import hashlib
     from unittest.mock import MagicMock
@@ -2755,7 +2762,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     with pytest.raises(SolidLSPException, match="protocol session is not ready"):
         ls.request_symbol_query(ws_query)
 
-    ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(version=2, index_workspace=False)
+    proto_ver = MatlabLanguageServer._MatlabAnalysisProtocolSession.PROTOCOL_VERSION
+    ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(version=proto_ver, index_workspace=False)
     assert ls.supports_authoritative_symbol_query() is True
     assert ls.request_symbol_query(ws_query).status == "unsupported"
     assert ls.request_symbol_query(dir_query).status == "unsupported"
@@ -2772,11 +2780,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         kind: int = int(ls_types.SymbolKind.Function),
         name_path: str | None = None,
         qname: str | None = None,
-        role: str = "definition",
-        logical_owner_id: str | None = None,
-        logical_member_ids: list[str] | None = None,
-        lexical_parent_id: str | None = None,
-        lexical_child_ids: list[str] | None = None,
+        child_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         np = name_path or name
         d: dict[str, Any] = {
@@ -2784,35 +2788,25 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
             "name": name,
             "kind": kind,
             "uri": p.as_uri(),
-            "namePathSegments": [{"name": seg} for seg in np.split("/")],
             "namePath": np,
             "containerName": "",
             "range": r0,
             "selectionRange": r_sel,
-            "role": role,
-            "isPrivateFolder": False,
         }
         if qname is not None:
             d["qualifiedName"] = qname
-        if logical_owner_id is not None:
-            d["logicalOwnerId"] = logical_owner_id
-        if logical_member_ids is not None:
-            d["logicalMemberIds"] = logical_member_ids
-        if lexical_parent_id is not None:
-            d["lexicalParentId"] = lexical_parent_id
-        if lexical_child_ids is not None:
-            d["lexicalChildIds"] = lexical_child_ids
+        if child_ids is not None:
+            d["childIds"] = child_ids
         return d
 
     def make_src(
         p: pathlib.Path,
         *,
-        generation: int = 1,
         lifecycle_state: str = "closed",
         open_version: int | None = None,
         sha: str | None = None,
     ) -> dict[str, Any]:
-        s: dict[str, Any] = {"uri": p.as_uri(), "generation": generation, "lifecycleState": lifecycle_state}
+        s: dict[str, Any] = {"uri": p.as_uri(), "lifecycleState": lifecycle_state}
         if open_version is not None:
             s["openVersion"] = open_version
         if sha is not None:
@@ -2881,7 +2875,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     ls.open_file_buffers = {}
 
     # 4. Enable index_workspace; ContentModified retries once; additional-root cleanly excluded without partial
-    ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(version=2, index_workspace=True)
+    ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(version=proto_ver, index_workspace=True)
     cm_err = SolidLSPException("stale", cause=LSPError(LSPErrorCodes.ContentModified, "changed"))
     mock_server.send_request.side_effect = [
         cm_err,
@@ -2934,30 +2928,202 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     with pytest.raises(SolidLSPException):
         ls.request_symbol_query(ws_query)
 
-    # 6. Malformed payload / dangling ID raises SolidLSPException
+    # 6. Strict fail-closed validation: dangling IDs, explicit null childIds, duplicates, cycles, diamonds, reachability & boundary invariant
+    ws_depth1_query = SymbolQuery(scope_kind="workspace", selector=SymbolQueryAllSelector(), view="logical", depth=1)
     mock_server.send_request.side_effect = None
-    mock_server.send_request.return_value = {
-        "status": "complete",
-        "scopeKind": "workspace",
-        "view": "logical",
-        "matchedRootIds": ["missing_id"],
-        "symbols": [],
-        "sources": [],
-        "failedFiles": [],
-        "skippedFiles": [],
-    }
-    with pytest.raises(SolidLSPException, match="missing_id"):
-        ls.request_symbol_query(ws_query)
+    malformed_cases: list[tuple[SymbolQuery, dict[str, Any], str]] = [
+        (
+            ws_query,
+            {
+                "status": "complete",
+                "scopeKind": "workspace",
+                "view": "logical",
+                "matchedRootIds": ["missing_id"],
+                "symbols": [],
+                "sources": [],
+                "failedFiles": [],
+                "skippedFiles": [],
+            },
+            "missing_id",
+        ),
+        (
+            ws_depth1_query,
+            {
+                "status": "complete",
+                "scopeKind": "workspace",
+                "view": "logical",
+                "matchedRootIds": ["s1"],
+                "symbols": [make_sym("s1", valid_file, "compile", child_ids=["dangling"])],
+                "sources": [make_src(valid_file)],
+                "failedFiles": [],
+                "skippedFiles": [],
+            },
+            "dangling childIds",
+        ),
+        (
+            ws_depth1_query,
+            {
+                "status": "complete",
+                "scopeKind": "workspace",
+                "view": "logical",
+                "matchedRootIds": ["s1"],
+                "symbols": [
+                    make_sym("s1", valid_file, "compile", child_ids=["s2", "s2"]),
+                    make_sym("s2", valid_file, "inner"),
+                ],
+                "sources": [make_src(valid_file)],
+                "failedFiles": [],
+                "skippedFiles": [],
+            },
+            "duplicate IDs",
+        ),
+        (
+            ws_query,
+            {
+                "status": "complete",
+                "scopeKind": "workspace",
+                "view": "logical",
+                "matchedRootIds": ["s1"],
+                "symbols": [{**make_sym("s1", valid_file, "compile"), "childIds": None}],
+                "sources": [make_src(valid_file)],
+                "failedFiles": [],
+                "skippedFiles": [],
+            },
+            "must be a list",
+        ),
+        (
+            ws_depth1_query,
+            {
+                "status": "complete",
+                "scopeKind": "workspace",
+                "view": "logical",
+                "matchedRootIds": ["s1"],
+                "symbols": [make_sym("s1", valid_file, "compile", child_ids=["s1"])],
+                "sources": [make_src(valid_file)],
+                "failedFiles": [],
+                "skippedFiles": [],
+            },
+            "self-loop",
+        ),
+        (
+            ws_depth1_query,
+            {
+                "status": "complete",
+                "scopeKind": "workspace",
+                "view": "logical",
+                "matchedRootIds": ["s1", "s2"],
+                "symbols": [
+                    make_sym("s1", valid_file, "a", child_ids=["s2"]),
+                    make_sym("s2", valid_file, "b", child_ids=["s1"]),
+                ],
+                "sources": [make_src(valid_file)],
+                "failedFiles": [],
+                "skippedFiles": [],
+            },
+            "cycle detected",
+        ),
+        (
+            ws_depth1_query,
+            {
+                "status": "complete",
+                "scopeKind": "workspace",
+                "view": "logical",
+                "matchedRootIds": ["s1", "s2"],
+                "symbols": [
+                    make_sym("s1", valid_file, "a", child_ids=["s3"]),
+                    make_sym("s2", valid_file, "b", child_ids=["s3"]),
+                    make_sym("s3", valid_file, "c"),
+                ],
+                "sources": [make_src(valid_file)],
+                "failedFiles": [],
+                "skippedFiles": [],
+            },
+            "multiple parents",
+        ),
+        (
+            ws_query,
+            {
+                "status": "complete",
+                "scopeKind": "workspace",
+                "view": "logical",
+                "matchedRootIds": ["s1"],
+                "symbols": [
+                    make_sym("s1", valid_file, "compile"),
+                    make_sym("s_extra", valid_file, "unreachable"),
+                ],
+                "sources": [make_src(valid_file)],
+                "failedFiles": [],
+                "skippedFiles": [],
+            },
+            "unreachable",
+        ),
+        (
+            ws_query,
+            {
+                "status": "complete",
+                "scopeKind": "workspace",
+                "view": "logical",
+                "matchedRootIds": ["s1", "s2"],
+                "symbols": [
+                    make_sym("s1", valid_file, "compile", child_ids=["s2"]),
+                    make_sym("s2", valid_file, "inner"),
+                ],
+                "sources": [make_src(valid_file)],
+                "failedFiles": [],
+                "skippedFiles": [],
+            },
+            "must omit 'childIds'",
+        ),
+        (
+            ws_depth1_query,
+            {
+                "status": "complete",
+                "scopeKind": "workspace",
+                "view": "logical",
+                "matchedRootIds": ["s1"],
+                "symbols": [
+                    make_sym("s1", valid_file, "compile", child_ids=["s2"]),
+                    make_sym("s2", valid_file, "inner", child_ids=[]),
+                ],
+                "sources": [make_src(valid_file)],
+                "failedFiles": [],
+                "skippedFiles": [],
+            },
+            "must omit 'childIds'",
+        ),
+        (
+            ws_depth1_query,
+            {
+                "status": "complete",
+                "scopeKind": "workspace",
+                "view": "logical",
+                "matchedRootIds": ["s1"],
+                "symbols": [make_sym("s1", valid_file, "compile")],
+                "sources": [make_src(valid_file)],
+                "failedFiles": [],
+                "skippedFiles": [],
+            },
+            "missing required 'childIds'",
+        ),
+    ]
+    for q_case, bad_payload, err_match in malformed_cases:
+        mock_server.send_request.return_value = bad_payload
+        with pytest.raises(SolidLSPException, match=err_match):
+            ls.request_symbol_query(q_case)
 
-    # 7. Partial server response preserves healthy symbols AND normalizes/redacts failedFiles
+    # 7. Partial server response preserves healthy symbols AND normalizes/redacts failedFiles;
+    #    combining server partial with further admission drop preserves both causes.
     mock_server.send_request.return_value = {
         "status": "partial",
         "reason": "1 file failed to parse",
         "scopeKind": "workspace",
         "view": "logical",
-        "matchedRootIds": ["s1"],
-        "symbols": [make_sym("s1", valid_file, "compile", qname="aa.compile")],
-        "sources": [make_src(valid_file, sha=valid_sha)],
+        "matchedRootIds": ["s1", "s_ign"],
+        "symbols": [
+            make_sym("s1", valid_file, "compile", qname="aa.compile"),
+            make_sym("s_ign", ignored_file, "skip"),
+        ],
+        "sources": [make_src(valid_file, sha=valid_sha), make_src(ignored_file)],
         "failedFiles": [
             valid_file.as_uri(),
             outside_file.as_uri(),
@@ -2970,11 +3136,14 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     }
     res_partial = ls.request_symbol_query(ws_query)
     assert res_partial.status == "partial"
+    assert res_partial.has_unexpected_drops is True
+    assert "1 file failed to parse" in (res_partial.reason or "")
+    assert "dropped during" in (res_partial.reason or "")
     assert len(res_partial.symbols) == 1
     assert res_partial.failed_files[0].replace("\\", "/") == "src/+aa/compile.m"
     assert res_partial.failed_files[1:] == ["<unresolved_path>"] * 5
 
-    # 8. Overlapping prefix folder, ignored path, and untrusted symlink drop records + prune graph -> partial
+    # 8. Overlapping prefix folder, ignored path, and untrusted symlink drop records -> partial (never empty complete)
     mock_server.send_request.return_value = {
         "status": "complete",
         "scopeKind": "workspace",
@@ -3000,7 +3169,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "skippedFiles": [],
     }
     res_ign = ls.request_symbol_query(ws_query)
-    assert res_ign.status == "partial" and res_ign.has_unexpected_drops is True and res_ign.symbols == []
+    assert res_ign.status == "partial" and res_ign.has_unexpected_drops is True and res_ign.symbols == [] and res_ign.sources == []
 
     monkeypatch.setattr(mls_mod, "is_symlink_or_junction", lambda p: str(p).endswith("linked.m"))
     mock_server.send_request.return_value = {
@@ -3016,8 +3185,120 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     res_link = ls.request_symbol_query(ws_query)
     assert res_link.status == "partial" and res_link.has_unexpected_drops is True and res_link.symbols == []
 
-    # 9. Materialization attaches parent ONLY for same-file lexical children, never for cross-file logical members
+    # 9. Admission pruning matrix:
+    #    (a) Rejected child of admitted expanded parent -> parent keeps child_ids == () (not None)
+    #    (b) Rejected parent, child not independently matched -> both pruned (no orphan symbols/sources)
+    #    (c) Rejected parent, independently matched admitted child -> child survives as root, status == partial
+    #    (d) Projected-view completeness: unprojected peer does not affect depth=0 logical query completeness
     monkeypatch.setattr(mls_mod, "is_symlink_or_junction", lambda _p: False)
+    mock_server.send_request.return_value = {
+        "status": "complete",
+        "scopeKind": "workspace",
+        "view": "logical",
+        "matchedRootIds": ["cls"],
+        "symbols": [
+            make_sym("cls", widget_class_file, "Widget", kind=int(ls_types.SymbolKind.Class), child_ids=["ign_child"]),
+            make_sym("ign_child", ignored_file, "skip"),
+        ],
+        "sources": [make_src(widget_class_file), make_src(ignored_file)],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    res_dropped_child = ls.request_symbol_query(ws_depth1_query)
+    assert res_dropped_child.status == "partial" and res_dropped_child.has_unexpected_drops is True
+    assert res_dropped_child.matched_root_ids == ["cls"]
+    assert len(res_dropped_child.symbols) == 1
+    assert res_dropped_child.symbols[0].child_ids == ()
+    assert [s.uri for s in res_dropped_child.sources] == [widget_class_file.as_uri()]
+
+    mock_server.send_request.return_value = {
+        "status": "complete",
+        "scopeKind": "workspace",
+        "view": "logical",
+        "matchedRootIds": ["ign_parent"],
+        "symbols": [
+            make_sym("ign_parent", ignored_file, "IgnoredCls", kind=int(ls_types.SymbolKind.Class), child_ids=["ext_helper"]),
+            make_sym("ext_helper", widget_helper_file, "helper", kind=int(ls_types.SymbolKind.Method)),
+        ],
+        "sources": [make_src(ignored_file), make_src(widget_helper_file)],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    res_orphan = ls.request_symbol_query(ws_depth1_query)
+    assert res_orphan.status == "partial" and res_orphan.has_unexpected_drops is True
+    assert res_orphan.matched_root_ids == []
+    assert res_orphan.symbols == []
+    assert res_orphan.sources == []
+
+    mock_server.send_request.return_value = {
+        "status": "complete",
+        "scopeKind": "workspace",
+        "view": "logical",
+        "matchedRootIds": ["ign_parent", "ext_helper"],
+        "symbols": [
+            make_sym("ign_parent", ignored_file, "IgnoredCls", kind=int(ls_types.SymbolKind.Class), child_ids=["ext_helper"]),
+            make_sym("ext_helper", widget_helper_file, "helper", kind=int(ls_types.SymbolKind.Method), child_ids=[]),
+        ],
+        "sources": [make_src(ignored_file), make_src(widget_helper_file)],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    res_surviving_child = ls.request_symbol_query(ws_depth1_query)
+    assert res_surviving_child.status == "partial" and res_surviving_child.has_unexpected_drops is True
+    assert res_surviving_child.matched_root_ids == ["ext_helper"]
+    assert [s.id for s in res_surviving_child.symbols] == ["ext_helper"]
+    assert res_surviving_child.symbols[0].child_ids == ()
+    assert [s.uri for s in res_surviving_child.sources] == [widget_helper_file.as_uri()]
+
+    # Projected-view completeness: depth=0 query returning only helper.m stays complete even when Widget.m is ignored
+    orig_ignore = ls.is_ignored_path
+    ls.is_ignored_path = lambda rel, **kwargs: rel.replace("\\", "/").endswith("Widget.m") or orig_ignore(rel, **kwargs)
+    mock_server.send_request.return_value = {
+        "status": "complete",
+        "scopeKind": "workspace",
+        "view": "logical",
+        "matchedRootIds": ["ext_helper"],
+        "symbols": [
+            make_sym("ext_helper", widget_helper_file, "helper", kind=int(ls_types.SymbolKind.Method), qname="pkg.Widget.helper"),
+        ],
+        "sources": [make_src(widget_helper_file)],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    res_projected_complete = ls.request_symbol_query(ws_query)
+    assert res_projected_complete.status == "complete"
+    assert res_projected_complete.has_unexpected_drops is False
+    ls.is_ignored_path = orig_ignore
+
+    # 10. Root-is-also-descendant at depth=1: materialization caps every root at depth 1 while preserving root count
+    mock_server.send_request.return_value = {
+        "status": "complete",
+        "scopeKind": "workspace",
+        "view": "logical",
+        "matchedRootIds": ["outer", "mid", "inner"],
+        "symbols": [
+            make_sym("outer", valid_file, "outer", name_path="outer", child_ids=["mid"]),
+            make_sym("mid", valid_file, "mid", name_path="outer/mid", child_ids=["inner"]),
+            make_sym("inner", valid_file, "inner", name_path="outer/mid/inner", child_ids=[]),
+        ],
+        "sources": [make_src(valid_file)],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    res_chain = ls.request_symbol_query(ws_depth1_query)
+    assert res_chain.status == "complete"
+    assert res_chain.depth == 1
+    chain_mat = ls.materialize_symbol_query_result(res_chain, include_body=False)
+    assert [n["name"] for n in chain_mat] == ["outer", "mid", "inner"]
+    assert [c["name"] for c in chain_mat[0]["children"]] == ["mid"]
+    assert chain_mat[0]["children"][0]["children"] == []
+    assert chain_mat[0]["children"][0]["parent"] is chain_mat[0]
+    assert [c["name"] for c in chain_mat[1]["children"]] == ["inner"]
+    assert chain_mat[1]["children"][0]["children"] == []
+    assert chain_mat[1]["children"][0]["parent"] is chain_mat[1]
+    assert chain_mat[2]["children"] == []
+
+    # 11. Materialization attaches parent ONLY for same-file lexical children, never for cross-file logical members
     mock_server.send_request.return_value = {
         "status": "complete",
         "scopeKind": "file",
@@ -3030,7 +3311,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
                 "Widget",
                 kind=int(ls_types.SymbolKind.Class),
                 qname="pkg.Widget",
-                logical_member_ids=["ext_helper"],
+                child_ids=["ext_helper"],
             ),
             make_sym(
                 "ext_helper",
@@ -3038,8 +3319,6 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
                 "helper",
                 kind=int(ls_types.SymbolKind.Method),
                 qname="pkg.Widget.helper",
-                role="implementation",
-                logical_owner_id="cls",
             ),
         ],
         "sources": [make_src(widget_class_file), make_src(widget_helper_file)],
@@ -3063,7 +3342,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     assert "parent" not in ext_child
     assert ext_child["location"]["relativePath"].replace("\\", "/") == "src/+pkg/@Widget/helper.m"
 
-    # 10. File-scoped logical query rejects a misplaced sibling ID in matchedRootIds -> drops & downgrades to partial
+    # 12. File-scoped logical query rejects a misplaced sibling ID in matchedRootIds -> prunes over-depth descendants & downgrades to partial
     mock_server.send_request.return_value = {
         "status": "complete",
         "scopeKind": "file",
@@ -3076,7 +3355,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
                 "Widget",
                 kind=int(ls_types.SymbolKind.Class),
                 qname="pkg.Widget",
-                logical_member_ids=["ext_helper"],
+                child_ids=["ext_helper"],
             ),
             make_sym(
                 "ext_helper",
@@ -3084,8 +3363,14 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
                 "helper",
                 kind=int(ls_types.SymbolKind.Method),
                 qname="pkg.Widget.helper",
-                role="implementation",
-                logical_owner_id="cls",
+                child_ids=["nested_in_helper"],
+            ),
+            make_sym(
+                "nested_in_helper",
+                widget_helper_file,
+                "nestedInHelper",
+                kind=int(ls_types.SymbolKind.Function),
+                name_path="helper/nestedInHelper",
             ),
         ],
         "sources": [make_src(widget_class_file), make_src(widget_helper_file)],
@@ -3096,6 +3381,13 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     assert bad_root_res.status == "partial"
     assert bad_root_res.has_unexpected_drops is True
     assert bad_root_res.matched_root_ids == ["cls"]
+    assert [s.id for s in bad_root_res.symbols] == ["cls", "ext_helper"]
+    assert bad_root_res.symbols[1].child_ids is None
+    bad_root_mat = ls.materialize_symbol_query_result(bad_root_res, include_body=False)
+    assert [n["name"] for n in bad_root_mat] == ["Widget"]
+    assert [c["name"] for c in bad_root_mat[0]["children"]] == ["helper"]
+    assert bad_root_mat[0]["children"][0]["children"] == []
+    assert "parent" not in bad_root_mat[0]["children"][0]
 
 
 def test_outgoing_calls_and_struct_shape_content_modified_retry(
@@ -3199,7 +3491,10 @@ def test_outgoing_calls_and_struct_shape_content_modified_retry(
     ls.server = scripted
     ls.server_started = True
     ls._has_waited_for_cross_file_references = True
-    ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(version=1, index_workspace=True)
+    ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(
+        version=MatlabLanguageServer._MatlabAnalysisProtocolSession.PROTOCOL_VERSION,
+        index_workspace=True,
+    )
     cast(Any, ls).open_file = Mock(return_value=nullcontext())
     cast(Any, ls).is_ignored_path = Mock(return_value=False)
 
@@ -3844,7 +4139,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
     }
 
-    # 1. Maintained client sending Serena's real capabilities negotiates protocol v2 and can query matlab/querySymbols
+    # 1. Maintained client sending Serena's real capabilities negotiates protocol v3 and can query matlab/querySymbols
     serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
     srv_ok = spawn_bundle()
     try:
@@ -3855,8 +4150,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 2
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 2}}
+        assert session.version == 3
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 3}}
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
@@ -3876,20 +4171,21 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     finally:
         srv_ok.stop()
 
-    # 2. Wrong protocol version (v1) is rejected with InvalidParams
-    srv_bad = spawn_bundle()
-    try:
-        with pytest.raises(SolidLSPException) as exc_info:
-            srv_bad.send.initialize(
-                {
-                    **base_init,
-                    "capabilities": {"experimental": {"matlabAnalysisProtocol": {"version": 1}}},
-                }
-            )
-        assert isinstance(exc_info.value.cause, LSPError)
-        assert exc_info.value.cause.code == ErrorCodes.InvalidParams
-    finally:
-        srv_bad.stop()
+    # 2. Wrong protocol versions (v1 and v2) are rejected with InvalidParams
+    for rejected_version in (1, 2):
+        srv_bad = spawn_bundle()
+        try:
+            with pytest.raises(SolidLSPException) as exc_info:
+                srv_bad.send.initialize(
+                    {
+                        **base_init,
+                        "capabilities": {"experimental": {"matlabAnalysisProtocol": {"version": rejected_version}}},
+                    }
+                )
+            assert isinstance(exc_info.value.cause, LSPError)
+            assert exc_info.value.cause.code == ErrorCodes.InvalidParams
+        finally:
+            srv_bad.stop()
 
     # 3. Standard editor client initializes without experimental protocol and gets InvalidRequest on custom RPCs
     srv_editor = spawn_bundle()
@@ -3923,7 +4219,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     finally:
         srv_editor.stop()
 
-    # 4. Real MatlabLanguageServer.start() failing protocol handshake (v1 mismatch) tears down the spawned Node.js process
+    # 4. Real MatlabLanguageServer.start() failing protocol handshake (v2 mismatch) tears down the spawned Node.js process
     fake_matlab_dir = tmp_path / "fake_matlab"
     fake_matlab_dir.mkdir()
     ls = MatlabLanguageServer(
@@ -3941,7 +4237,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     monkeypatch.setattr(
         MatlabLanguageServer._MatlabAnalysisProtocolSession,
         "client_experimental_capabilities",
-        classmethod(lambda cls: {cls.PROTOCOL_KEY: {"version": 1}}),
+        classmethod(lambda cls: {cls.PROTOCOL_KEY: {"version": 2}}),
     )
     with pytest.raises(SolidLSPException):
         ls.start()
@@ -3950,3 +4246,577 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     assert ls._protocol_session is None
     assert not ls.server_ready.is_set()
     assert not ls.server.is_running()
+
+
+def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: pathlib.Path) -> None:
+    """Bidirectional cross-repository contract test routing Serena's actual serialized
+    ``matlab/querySymbols`` requests into the real TypeScript ``WorkspaceSymbolProvider`` and
+    ``MatlabSymbolCatalog`` via the server-owned harness, consuming real non-empty v3 JSON
+    responses through Serena's adapter, materializer, and public code editor.
+    """
+    import hashlib
+    import json
+    import subprocess
+    from unittest.mock import MagicMock
+
+    from serena.code_editor import LanguageServerCodeEditor
+    from serena.symbol import LanguageServerSymbolRetriever
+    from solidlsp import ls_types
+    from solidlsp.ls import (
+        LSPFileBuffer,
+        StaleSymbolSourceError,
+        SymbolQuery,
+        SymbolQueryAllSelector,
+    )
+
+    script_env = os.environ.get("SERENA_TEST_MATLAB_SERVER_SCRIPT")
+    if script_env is None:
+        pytest.skip("SERENA_TEST_MATLAB_SERVER_SCRIPT is not set")
+    assert script_env.strip() and os.path.isfile(script_env), f"SERENA_TEST_MATLAB_SERVER_SCRIPT does not exist: {script_env!r}"
+
+    server_repo = pathlib.Path(script_env).resolve().parent.parent
+    harness_script = server_repo / "tests" / "helpers" / "querySymbolsHarness.ts"
+    if not harness_script.is_file():
+        pytest.skip(f"Paired MATLAB-language-server harness not found at {harness_script}")
+
+    node_path = shutil.which("node")
+    assert node_path is not None, "Node.js must be installed on PATH when running paired MATLAB-language-server contract tests"
+    tsx_cli = server_repo / "node_modules" / "tsx" / "dist" / "cli.mjs"
+    assert tsx_cli.is_file(), f"Paired MATLAB-language-server tsx CLI missing at {tsx_cli}"
+
+    repo_root = tmp_path / "repo"
+    widget_dir = repo_root / "src" / "+pkg" / "@Widget"
+    compile_dir = repo_root / "src" / "+aa" / "+scenario"
+    ignored_dir = repo_root / "src" / "ignored"
+    for d in (widget_dir, compile_dir, ignored_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Write real .m files on disk matching synthetic CodeInfo ranges exactly
+    widget_src = (
+        "classdef Widget\n"
+        "    properties\n"
+        "        Prop\n"
+        "    end\n"
+        "    methods\n"
+        "        function v = get.Prop(obj)\n"
+        "            v = obj.Prop;\n"
+        "        end\n"
+        "        function y = inlineOp(obj, x)\n"
+        "            y = obj.Prop + x;\n"
+        "        end\n"
+        "        out = helper(obj)\n"
+        "    end\n"
+        "end\n"
+    )
+    widget_file = widget_dir / "Widget.m"
+    widget_bytes = widget_src.encode("utf-8")
+    widget_file.write_bytes(widget_bytes)
+
+    helper_src = "function out = helper(obj)\n    out = obj.Prop + 1;\nend\n"
+    helper_file = widget_dir / "helper.m"
+    helper_bytes = helper_src.encode("utf-8")
+    helper_file.write_bytes(helper_bytes)
+
+    unproto_src = "function out = unprototyped(obj)\n    out = obj.Prop;\nend\n"
+    unproto_file = widget_dir / "unprototyped.m"
+    unproto_bytes = unproto_src.encode("utf-8")
+    unproto_file.write_bytes(unproto_bytes)
+
+    compile_src = (
+        "function out = compile(x)\n"
+        "    out = mid(x) + buildResult(x);\n"
+        "    function m = mid(a)\n"
+        "        m = inner(a);\n"
+        "        function v = inner(b)\n"
+        "            v = b + 1;\n"
+        "        end\n"
+        "    end\n"
+        "end\n"
+        "function r = buildResult(val)\n"
+        "    r = val;\n"
+        "end\n"
+    )
+    compile_file = compile_dir / "compile.m"
+    compile_bytes = compile_src.encode("utf-8")
+    compile_file.write_bytes(compile_bytes)
+
+    overload_src = "function dup()\n    x = 1;\nend\n%% dup\ny = 2;\n"
+    overload_file = repo_root / "src" / "overloads.m"
+    overload_bytes = overload_src.encode("utf-8")
+    overload_file.write_bytes(overload_bytes)
+
+    ignored_src = "function skip()\n    x = 0;\nend\n"
+    ignored_file = ignored_dir / "skip.m"
+    ignored_bytes = ignored_src.encode("utf-8")
+    ignored_file.write_bytes(ignored_bytes)
+
+    # UTF-8 BOM + CRLF + non-BMP emoji before the range endpoint on the same line (UTF-16 col != codepoint col)
+    utf16_line0 = "function rocket()"
+    utf16_line1 = "    % \U0001f680 rocket"
+    utf16_line2 = "    % \U0001f680 end"
+    utf16_end_utf16_col = len(utf16_line2.encode("utf-16-le")) // 2
+    utf16_raw_bytes = b"\xef\xbb\xbf" + f"{utf16_line0}\r\n{utf16_line1}\r\n{utf16_line2}\r\n".encode()
+    utf16_file = repo_root / "src" / "rocket.m"
+    utf16_file.write_bytes(utf16_raw_bytes)
+
+    open_src = "function liveBuf()\n    v = 42;\nend\n"
+    open_file = repo_root / "src" / "liveBuf.m"
+    open_file.write_text("function liveBuf()\n    v = 0;\nend\n", encoding="utf-8")
+
+    def raw_fn(
+        name: str,
+        name_range: list[int],
+        fn_range: list[int],
+        *,
+        is_public: bool = True,
+        is_prototype: bool = False,
+        nested_scopes: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "declarationNameId": {"name": name, "range": name_range},
+            "range": fn_range,
+            "isPublic": is_public,
+            "isPrototype": is_prototype,
+            "isConstructor": False,
+            "isStaticMethod": False,
+            "variableDefinitions": [],
+            "variableReferences": [],
+            "functionOrUnboundReferences": [],
+            "globals": [],
+            "nestedScopes": nested_scopes or [],
+            "inputArgs": [],
+            "outputArgs": [],
+            "argumentsBlocks": [],
+        }
+
+    def raw_code_info(
+        *,
+        package: str = "",
+        has_class_info: bool = False,
+        class_def_folder: str | None = None,
+        sections: list[dict[str, Any]] | None = None,
+        class_scope: dict[str, Any] | None = None,
+        function_scopes: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        global_scope: dict[str, Any] = {
+            "variableDefinitions": [],
+            "variableReferences": [],
+            "functionOrUnboundReferences": [],
+            "globals": [],
+            "functionScopes": function_scopes or [],
+        }
+        if class_scope is not None:
+            global_scope["classScope"] = class_scope
+        ci: dict[str, Any] = {
+            "package": package,
+            "sections": sections or [],
+            "classReferences": [],
+            "conditionalBlocks": [],
+            "hasClassInfo": has_class_info,
+            "globalScope": global_scope,
+        }
+        if class_def_folder is not None:
+            ci["classDefFolder"] = class_def_folder
+        return ci
+
+    fixture_files: list[dict[str, Any]] = [
+        {
+            "uri": widget_file.as_uri(),
+            "normalizedSourceText": widget_src,
+            "rawByteSha256": hashlib.sha256(widget_bytes).hexdigest(),
+            "codeInfo": raw_code_info(
+                package="pkg",
+                has_class_info=True,
+                class_def_folder=widget_dir.as_uri(),
+                class_scope={
+                    "declarationNameId": {"name": "Widget", "range": [0, 9, 0, 15]},
+                    "range": [0, 0, 13, 3],
+                    "isPublic": True,
+                    "baseClasses": [],
+                    "propertiesBlocks": [{"name": "properties", "range": [1, 4, 3, 7]}],
+                    "enumerationsBlocks": [],
+                    "methodsBlocks": [{"name": "methods", "range": [4, 4, 12, 7]}],
+                    "eventsBlocks": [],
+                    "properties": [{"name": "Prop", "range": [2, 8, 2, 12], "isPublic": True}],
+                    "enumerations": [],
+                    "nestedScopes": [
+                        raw_fn("get.Prop", [5, 21, 5, 29], [5, 8, 7, 11]),
+                        raw_fn("inlineOp", [8, 21, 8, 29], [8, 8, 10, 11]),
+                        raw_fn("helper", [11, 14, 11, 20], [11, 8, 11, 25], is_prototype=True),
+                    ],
+                },
+            ),
+        },
+        {
+            "uri": helper_file.as_uri(),
+            "normalizedSourceText": helper_src,
+            "rawByteSha256": hashlib.sha256(helper_bytes).hexdigest(),
+            "codeInfo": raw_code_info(
+                package="pkg",
+                has_class_info=True,
+                class_def_folder=widget_dir.as_uri(),
+                function_scopes=[raw_fn("helper", [0, 15, 0, 21], [0, 0, 2, 3])],
+            ),
+        },
+        {
+            "uri": unproto_file.as_uri(),
+            "normalizedSourceText": unproto_src,
+            "rawByteSha256": hashlib.sha256(unproto_bytes).hexdigest(),
+            "codeInfo": raw_code_info(
+                package="pkg",
+                has_class_info=True,
+                class_def_folder=widget_dir.as_uri(),
+                function_scopes=[raw_fn("unprototyped", [0, 15, 0, 27], [0, 0, 2, 3])],
+            ),
+        },
+        {
+            "uri": compile_file.as_uri(),
+            "normalizedSourceText": compile_src,
+            "rawByteSha256": hashlib.sha256(compile_bytes).hexdigest(),
+            "codeInfo": raw_code_info(
+                package="aa.scenario",
+                function_scopes=[
+                    raw_fn(
+                        "compile",
+                        [0, 15, 0, 22],
+                        [0, 0, 8, 3],
+                        nested_scopes=[
+                            raw_fn(
+                                "mid",
+                                [2, 17, 2, 20],
+                                [2, 4, 7, 7],
+                                is_public=False,
+                                nested_scopes=[
+                                    raw_fn("inner", [4, 21, 4, 26], [4, 8, 6, 11], is_public=False),
+                                ],
+                            ),
+                        ],
+                    ),
+                    raw_fn("buildResult", [9, 13, 9, 24], [9, 0, 11, 3], is_public=False),
+                ],
+            ),
+        },
+        {
+            "uri": overload_file.as_uri(),
+            "normalizedSourceText": overload_src,
+            "rawByteSha256": hashlib.sha256(overload_bytes).hexdigest(),
+            "codeInfo": raw_code_info(
+                sections=[{"name": "dup", "range": [3, 0, 4, 6], "isExplicit": True}],
+                function_scopes=[raw_fn("dup", [0, 9, 0, 12], [0, 0, 2, 3])],
+            ),
+        },
+        {
+            "uri": ignored_file.as_uri(),
+            "normalizedSourceText": ignored_src,
+            "rawByteSha256": hashlib.sha256(ignored_bytes).hexdigest(),
+            "codeInfo": raw_code_info(
+                function_scopes=[raw_fn("skip", [0, 9, 0, 13], [0, 0, 2, 3])],
+            ),
+        },
+        {
+            "uri": utf16_file.as_uri(),
+            "normalizedSourceText": f"{utf16_line0}\n{utf16_line1}\n{utf16_line2}\n",
+            "rawByteSha256": hashlib.sha256(utf16_raw_bytes).hexdigest(),
+            "codeInfo": raw_code_info(
+                function_scopes=[raw_fn("rocket", [0, 9, 0, 15], [0, 0, 2, utf16_end_utf16_col])],
+            ),
+        },
+        {
+            "uri": open_file.as_uri(),
+            "normalizedSourceText": open_src,
+            "rawByteSha256": hashlib.sha256(open_src.encode("utf-8")).hexdigest(),
+            "openDocument": {"version": 4, "text": open_src},
+            "codeInfo": raw_code_info(
+                function_scopes=[raw_fn("liveBuf", [0, 9, 0, 16], [0, 0, 2, 3])],
+            ),
+        },
+    ]
+
+    proc = subprocess.Popen(
+        [node_path, str(tsx_cli), str(harness_script)],
+        cwd=str(server_repo),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+    def send_harness_cmd(cmd: dict[str, Any]) -> dict[str, Any]:
+        proc.stdin.write(json.dumps(cmd) + "\n")  # type: ignore[union-attr]
+        proc.stdin.flush()  # type: ignore[union-attr]
+        result_box: list[str] = []
+
+        def _read_line() -> None:
+            result_box.append(proc.stdout.readline())  # type: ignore[union-attr]
+
+        reader = threading.Thread(target=_read_line, daemon=True)
+        reader.start()
+        reader.join(timeout=30.0)
+        assert not reader.is_alive(), "Timed out waiting for querySymbolsHarness.ts response"
+        raw_line = result_box[0]
+        assert raw_line, f"querySymbolsHarness.ts exited unexpectedly; stderr={proc.stderr.read()}"  # type: ignore[union-attr]
+        parsed = json.loads(raw_line)
+        assert parsed.get("ok") is True, f"Harness returned error: {parsed}"
+        return parsed
+
+    try:
+        send_harness_cmd(
+            {
+                "op": "init",
+                "workspaceFolderUris": [repo_root.as_uri()],
+                "indexWorkspace": True,
+                "files": fixture_files,
+            }
+        )
+
+        # Wire real MatlabLanguageServer forwarding its actual serialized wire_params to the TS provider
+        ls = MatlabLanguageServer.__new__(MatlabLanguageServer)
+        ls.repository_root_path = str(repo_root)
+        ls.server_started = True
+        ls.open_file_buffers = {}
+        ls._file_buffers_lock = threading.Lock()
+        ls._encoding = "utf-8"
+        ls.language_id = "matlab"
+        ls.config = LanguageServerConfig(ls_id=LanguageServerId.MATLAB, ignored_paths=[], is_project_trusted=False)
+        ls._abs_workspace_folders_indexed = [str(repo_root)]
+        ls._abs_workspace_folders_additional = []
+        ls._abs_workspace_folders_all = [str(repo_root)]
+        ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(
+            version=MatlabLanguageServer._MatlabAnalysisProtocolSession.PROTOCOL_VERSION,
+            index_workspace=True,
+        )
+        ls.is_ignored_path = lambda rel, **kwargs: "ignored" in rel.replace("\\", "/").split("/")
+
+        live_fb = LSPFileBuffer(
+            abs_path=open_file,
+            uri=open_file.as_uri(),
+            encoding="utf-8",
+            version=4,
+            language_id="matlab",
+            ref_count=1,
+            language_server=ls,
+            open_in_ls=False,
+        )
+        live_fb._contents = open_src
+        ls.open_file_buffers[open_file.as_uri()] = live_fb
+
+        bridge_server = MagicMock()
+
+        def forward_request(method: str, params: dict[str, Any]) -> Any:
+            assert method == "matlab/querySymbols"
+            return send_harness_cmd({"op": "query", "params": params})["result"]
+
+        bridge_server.send_request.side_effect = forward_request
+        ls.server = bridge_server
+
+        # 1. Physical prototype (Widget.m) vs logical implementation (helper.m)
+        phys_helper_res = ls.request_symbol_query(
+            SymbolQuery(
+                scope_kind="file",
+                scope_relative_path="src/+pkg/@Widget/Widget.m",
+                selector=ls.parse_symbol_query_selector("/Widget/helper"),
+                view="physical",
+                depth=0,
+            )
+        )
+        assert phys_helper_res.status == "complete"
+        phys_helper_mat = ls.materialize_symbol_query_result(phys_helper_res, include_body=True)
+        assert len(phys_helper_mat) == 1
+        assert phys_helper_mat[0]["location"]["relativePath"].replace("\\", "/") == "src/+pkg/@Widget/Widget.m"
+        assert "out = helper(obj)" in phys_helper_mat[0]["body"].get_text()
+
+        log_helper_res = ls.request_symbol_query(
+            SymbolQuery(
+                scope_kind="workspace",
+                selector=ls.parse_symbol_query_selector("/pkg.Widget.helper"),
+                view="logical",
+                depth=0,
+            )
+        )
+        assert log_helper_res.status == "complete"
+        assert [(s.relative_path or "").replace("\\", "/") for s in log_helper_res.sources] == ["src/+pkg/@Widget/helper.m"]
+        log_helper_mat = ls.materialize_symbol_query_result(log_helper_res, include_body=True)
+        assert len(log_helper_mat) == 1
+        assert log_helper_mat[0]["location"]["relativePath"].replace("\\", "/") == "src/+pkg/@Widget/helper.m"
+        assert "out = obj.Prop + 1;" in log_helper_mat[0]["body"].get_text()
+
+        # 2. Logical @Widget overview preserves physical paths and keeps cross-file members un-reparented
+        overview_res = ls.request_symbol_query(
+            SymbolQuery(
+                scope_kind="file",
+                scope_relative_path="src/+pkg/@Widget/Widget.m",
+                selector=SymbolQueryAllSelector(top_level_only=True),
+                view="logical",
+                depth=1,
+            )
+        )
+        assert overview_res.status == "complete"
+        overview_mat = ls.materialize_symbol_query_result(overview_res, include_body=False)
+        assert len(overview_mat) == 1
+        children_by_name = {c["name"]: c for c in overview_mat[0]["children"]}
+        assert set(children_by_name.keys()) == {"Prop", "get.Prop", "inlineOp", "helper", "unprototyped"}
+        assert children_by_name["get.Prop"]["parent"] is overview_mat[0]
+        assert children_by_name["inlineOp"]["parent"] is overview_mat[0]
+        assert "parent" not in children_by_name["helper"]
+        assert children_by_name["helper"]["location"]["relativePath"].replace("\\", "/") == "src/+pkg/@Widget/helper.m"
+        assert "parent" not in children_by_name["unprototyped"]
+        assert children_by_name["unprototyped"]["location"]["relativePath"].replace("\\", "/") == "src/+pkg/@Widget/unprototyped.m"
+
+        # 3. Nested functions & get.Prop matching
+        get_prop_res = ls.request_symbol_query(
+            SymbolQuery(
+                scope_kind="workspace",
+                selector=ls.parse_symbol_query_selector("/pkg.Widget.get.Prop"),
+                view="logical",
+                depth=0,
+            )
+        )
+        assert get_prop_res.status == "complete"
+        get_prop_mat = ls.materialize_symbol_query_result(get_prop_res, include_body=False)
+        assert len(get_prop_mat) == 1
+        assert get_prop_mat[0]["name_path"] == "Widget/get.Prop"
+
+        # 4. Overload selection (function + explicit section dup[0] vs dup[1])
+        dup0_res = ls.request_symbol_query(
+            SymbolQuery(
+                scope_kind="file",
+                scope_relative_path="src/overloads.m",
+                selector=ls.parse_symbol_query_selector("/dup[0]"),
+                view="physical",
+                depth=0,
+            )
+        )
+        dup1_res = ls.request_symbol_query(
+            SymbolQuery(
+                scope_kind="file",
+                scope_relative_path="src/overloads.m",
+                selector=ls.parse_symbol_query_selector("/dup[1]"),
+                view="physical",
+                depth=0,
+            )
+        )
+        dup0_mat = ls.materialize_symbol_query_result(dup0_res, include_body=False)
+        dup1_mat = ls.materialize_symbol_query_result(dup1_res, include_body=False)
+        assert dup0_mat[0]["kind"] == ls_types.SymbolKind.Function and dup0_mat[0]["overload_idx"] == 0
+        assert dup1_mat[0]["kind"] == ls_types.SymbolKind.Module and dup1_mat[0]["overload_idx"] == 1
+
+        # 5. Root-is-also-descendant (compile -> mid -> inner plus buildResult = 4 roots at depth=1)
+        nested_res = ls.request_symbol_query(
+            SymbolQuery(
+                scope_kind="file",
+                scope_relative_path="src/+aa/+scenario/compile.m",
+                selector=SymbolQueryAllSelector(),
+                view="physical",
+                depth=1,
+            )
+        )
+        assert nested_res.status == "complete"
+        nested_mat = ls.materialize_symbol_query_result(nested_res, include_body=False)
+        assert [n["name"] for n in nested_mat] == ["compile", "mid", "inner", "buildResult"]
+        assert [c["name"] for c in nested_mat[0]["children"]] == ["mid"]
+        assert nested_mat[0]["children"][0]["children"] == []
+        assert [c["name"] for c in nested_mat[1]["children"]] == ["inner"]
+        assert nested_mat[1]["children"][0]["children"] == []
+        assert nested_mat[2]["children"] == []
+        assert nested_mat[3]["children"] == []
+
+        # 6. Rejected Serena-ignored source drops only its visible symbols and downgrades completeness to partial
+        ws_all_res = ls.request_symbol_query(
+            SymbolQuery(
+                scope_kind="workspace",
+                selector=SymbolQueryAllSelector(top_level_only=True),
+                view="logical",
+                depth=0,
+            )
+        )
+        assert ws_all_res.status == "partial"
+        assert ws_all_res.has_unexpected_drops is True
+        assert any(d.reason == "ignored_path" for d in ws_all_res.dropped_locations)
+        assert all(s.name != "skip" for s in ws_all_res.symbols)
+        assert any(s.name == "Widget" for s in ws_all_res.symbols)
+
+        # 7. BOM + CRLF + same-line non-BMP UTF-16 body hydration and closed/open staleness checks
+        utf16_res = ls.request_symbol_query(
+            SymbolQuery(
+                scope_kind="file",
+                scope_relative_path="src/rocket.m",
+                selector=ls.parse_symbol_query_selector("/rocket"),
+                view="physical",
+                depth=0,
+            )
+        )
+        utf16_mat = ls.materialize_symbol_query_result(utf16_res, include_body=True)
+        assert utf16_mat[0]["body"].get_text() == f"{utf16_line0}\n{utf16_line1}\n{utf16_line2}"
+
+        utf16_file.write_bytes(b"function rocket()\n    x = 2;\nend\n")
+        with pytest.raises(StaleSymbolSourceError, match="digest mismatch"):
+            ls.materialize_symbol_query_result(utf16_res, include_body=True)
+        utf16_file.write_bytes(utf16_raw_bytes)
+
+        open_res = ls.request_symbol_query(
+            SymbolQuery(
+                scope_kind="file",
+                scope_relative_path="src/liveBuf.m",
+                selector=ls.parse_symbol_query_selector("/liveBuf"),
+                view="physical",
+                depth=0,
+            )
+        )
+        open_mat = ls.materialize_symbol_query_result(open_res, include_body=True)
+        assert "v = 42;" in open_mat[0]["body"].get_text()
+        live_fb.version = 5
+        with pytest.raises(StaleSymbolSourceError, match="version mismatch"):
+            ls.materialize_symbol_query_result(open_res, include_body=True)
+
+        # 8. Public LanguageServerCodeEditor: post-resolution drift raises ValueError without modifying disk,
+        #    and valid physical edit updates helper.m while leaving Widget.m byte-for-byte untouched
+        project_stub = MagicMock()
+        project_stub.project_root = str(repo_root)
+        project_stub.project_config.encoding = "utf-8"
+        project_stub.line_ending.get_newline_str_for_write.return_value = "\n"
+        project_stub.language_backend.is_external_path.return_value = False
+        ls_mgr = MagicMock()
+        ls_mgr.get_language_server.return_value = ls
+        ls_mgr.iter_language_servers.return_value = [ls]
+        project_stub.get_language_server_manager_or_raise.return_value = ls_mgr
+
+        retriever = LanguageServerSymbolRetriever(project_stub)
+        editor = LanguageServerCodeEditor(retriever)
+
+        orig_find_unique = retriever.find_unique
+        drifted_bytes = b"function out = helper(obj)\n    out = obj.Prop + 777;\nend\n"
+
+        def find_unique_then_drift(*args: Any, **kwargs: Any) -> Any:
+            sym = orig_find_unique(*args, **kwargs)
+            helper_file.write_bytes(drifted_bytes)
+            return sym
+
+        retriever.find_unique = find_unique_then_drift  # type: ignore[method-assign]
+        with pytest.raises(ValueError, match="Stale source record"):
+            editor.replace_body("helper", "src/+pkg/@Widget/helper.m", "function out = helper(obj)\n    out = 999;\nend")
+        assert helper_file.read_bytes() == drifted_bytes
+
+        # Restore helper.m and apply a real physical edit; Widget.m must remain untouched
+        helper_file.write_bytes(helper_bytes)
+        retriever.find_unique = orig_find_unique  # type: ignore[method-assign]
+        editor.replace_body(
+            "helper",
+            "src/+pkg/@Widget/helper.m",
+            "function out = helper(obj)\n    out = obj.Prop + 10;\nend",
+        )
+        assert "out = obj.Prop + 10;" in helper_file.read_text(encoding="utf-8")
+        assert widget_file.read_bytes() == widget_bytes
+    finally:
+        if proc.stdin is not None and not proc.stdin.closed:
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5.0)
+        if proc.stdout is not None and not proc.stdout.closed:
+            proc.stdout.close()
+        if proc.stderr is not None and not proc.stderr.closed:
+            proc.stderr.close()

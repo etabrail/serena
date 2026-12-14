@@ -104,7 +104,6 @@ SymbolQueryCompletenessStatus = Literal["complete", "partial", "unsupported"]
 SymbolQueryScopeKind = Literal["workspace", "directory", "file"]
 SymbolQueryView = Literal["physical", "logical"]
 SymbolMatchMode = Literal["exact", "suffix", "substring", "anchored_substring"]
-SymbolDeclarationRole = Literal["definition", "prototype", "implementation"]
 DefinitionResolutionStatus = Literal["resolved", "external", "ambiguous", "unsupported", "not_found"]
 ReferenceSymbolScope = Literal["file", "class", "workspace"]
 DroppedLocationReason = Literal["outside_repository", "nonexistent_path", "ignored_path", "invalid_item"]
@@ -569,7 +568,6 @@ class SymbolSourceRevision:
     """Source revision snapshot metadata for a file contributing symbols to a query result."""
 
     uri: str
-    generation: int
     lifecycle_state: Literal["open", "closed"]
     open_version: int | None = None
     raw_byte_sha256: str | None = None
@@ -578,16 +576,8 @@ class SymbolSourceRevision:
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class SymbolQualifiedSegments:
-    """Structured language-qualified components split into namespace and local segments."""
-
-    dot_components: tuple[str, ...]
-    slash_components: tuple[str, ...] = ()
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
 class CatalogSymbolRecord:
-    """A server-computed symbol declaration with physical location and logical relationships."""
+    """A projected symbol declaration returned by an authoritative server-owned symbol query."""
 
     id: str
     name: str
@@ -598,19 +588,10 @@ class CatalogSymbolRecord:
     selection_range: ls_types.Range
     relative_path: str | None = None
     absolute_path: str | None = None
-    name_path_segments: tuple[SymbolQueryPathSegment, ...] = ()
     qualified_name: str | None = None
-    qualified_segments: SymbolQualifiedSegments | None = None
     container_name: str = ""
-    role: SymbolDeclarationRole = "definition"
-    is_private_folder: bool = False
     overload_index: int | None = None
-    lexical_parent_id: str | None = None
-    lexical_child_ids: tuple[str, ...] | None = None
-    logical_owner_id: str | None = None
-    logical_member_ids: tuple[str, ...] | None = None
-    implementation_id: str | None = None
-    prototype_id: str | None = None
+    child_ids: tuple[str, ...] | None = None
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -621,6 +602,7 @@ class SymbolQueryResult:
     reason: str | None = None
     scope_kind: SymbolQueryScopeKind = "workspace"
     view: SymbolQueryView = "logical"
+    depth: int = 0
     matched_root_ids: list[str] = dataclasses.field(default_factory=list)
     symbols: list[CatalogSymbolRecord] = dataclasses.field(default_factory=list)
     sources: list[SymbolSourceRevision] = dataclasses.field(default_factory=list)

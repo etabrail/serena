@@ -4,7 +4,7 @@ MATLAB language server integration using the maintained MATLAB Language Server f
 Architecture:
     This module launches a Node.js-based MATLAB Language Server configured via
     ``ls_specific_settings.matlab.server_script`` and validates exact agreement on
-    ``experimental.matlabAnalysisProtocol`` v2 during LSP initialization. The server
+    ``experimental.matlabAnalysisProtocol`` v3 during LSP initialization. The server
     spawns a local MATLAB session to perform semantic analysis, diagnostics, and
     cross-file refactoring.
 
@@ -26,6 +26,7 @@ import platform
 import re
 import shutil
 import threading
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, cast
 
@@ -71,9 +72,7 @@ from solidlsp.ls import (
     StructShapeResult,
     StructShapeSite,
     SymbolBody,
-    SymbolDeclarationRole,
     SymbolMatchMode,
-    SymbolQualifiedSegments,
     SymbolQuery,
     SymbolQueryAllSelector,
     SymbolQueryCompletenessStatus,
@@ -104,7 +103,7 @@ MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
 class MatlabLanguageServer(SolidLanguageServer):
     """
     MATLAB-specific instantiation of :class:`SolidLanguageServer` targeting the maintained
-    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v2).
+    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v3).
 
     Requirements:
         - MATLAB R2021b or later installed on the system
@@ -125,7 +124,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Validated maintained MATLAB analysis protocol session."""
 
         PROTOCOL_KEY: ClassVar[str] = "matlabAnalysisProtocol"
-        PROTOCOL_VERSION: ClassVar[int] = 2
+        PROTOCOL_VERSION: ClassVar[int] = 3
 
         version: int
         index_workspace: bool
@@ -166,7 +165,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not valid_sync:
                 raise SolidLSPException(f"MATLAB language server does not advertise valid Full or Incremental textDocumentSync: {sync!r}.")
 
-            # validate exact experimental.matlabAnalysisProtocol v2 agreement
+            # validate exact experimental.matlabAnalysisProtocol v3 agreement
             raw_experimental = capabilities.get("experimental")
             if not isinstance(raw_experimental, dict) or cls.PROTOCOL_KEY not in raw_experimental:
                 raise SolidLSPException(
@@ -2840,20 +2839,6 @@ class MatlabLanguageServer(SolidLanguageServer):
         )
 
     @staticmethod
-    def _parse_wire_segment(raw: object, context: str) -> SymbolQueryPathSegment:
-        if not isinstance(raw, dict):
-            raise SolidLSPException(f"Invalid matlab/querySymbols response: {context} must be an object.")
-        raw_dict = cast(dict[str, Any], raw)
-        name = raw_dict.get("name")
-        if not isinstance(name, str) or not name:
-            raise SolidLSPException(f"Invalid matlab/querySymbols response: {context}.name must be a non-empty string.")
-        overload_idx = raw_dict.get("overloadIndex")
-        if overload_idx is not None:
-            if type(overload_idx) is not int or overload_idx < 0:
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: {context}.overloadIndex must be a non-negative integer.")
-        return SymbolQueryPathSegment(name=name, overload_index=overload_idx)
-
-    @staticmethod
     def _parse_string_list(raw: object, field_name: str) -> list[str]:
         if not isinstance(raw, list):
             raise SolidLSPException(f"Invalid matlab/querySymbols response: '{field_name}' must be a list.")
@@ -2964,85 +2949,72 @@ class MatlabLanguageServer(SolidLanguageServer):
         scope_uri = pathlib.Path(scope_abs_path).as_uri()
         return ({"kind": query.scope_kind, "uri": scope_uri}, scope_abs_path)
 
-    def request_symbol_query(
-        self,
-        query: SymbolQuery,
+    @dataclass(frozen=True, kw_only=True)
+    class _DecodedSymbolQueryPayload:
+        """Validated wire payload returned by ``matlab/querySymbols`` prior to project admission."""
+
+        status: SymbolQueryCompletenessStatus
+        reason: str | None
+        matched_root_ids: list[str]
+        symbols: list[CatalogSymbolRecord]
+        symbols_by_id: dict[str, CatalogSymbolRecord]
+        sources: list[SymbolSourceRevision]
+        sources_by_uri: dict[str, SymbolSourceRevision]
+        failed_files: list[str]
+        skipped_files: list[str]
+
+    @staticmethod
+    def _compute_symbol_view_remaining_depths(
+        root_ids: list[str],
+        symbols_by_id: dict[str, CatalogSymbolRecord],
         *,
-        include_body: bool = False,
-    ) -> SymbolQueryResult:
-        """
-        Execute an authoritative ``matlab/querySymbols`` request against the maintained server,
-        enforcing strict wire validation and Serena's project admission policy.
-        """
-        _ = include_body
-        session = self._require_protocol_session()
-        all_folders = list(getattr(self, "_abs_workspace_folders_all", None) or [self.repository_root_path])
-        indexed_folders = list(getattr(self, "_abs_workspace_folders_indexed", None) or [self.repository_root_path])
-        additional_folders = list(getattr(self, "_abs_workspace_folders_additional", None) or [])
-        is_trusted = bool(getattr(self.config, "is_project_trusted", False))
+        max_depth: int,
+        allowed_ids: set[str] | None = None,
+    ) -> dict[str, int]:
+        """Compute maximum remaining traversal depth per reachable symbol ID via multi-source BFS."""
+        # seed multi-source frontier with every permitted matched root
+        max_remaining: dict[str, int] = {}
+        queue: deque[tuple[str, int]] = deque()
+        for root_id in root_ids:
+            if allowed_ids is not None and root_id not in allowed_ids:
+                continue
+            if root_id not in symbols_by_id or root_id in max_remaining:
+                continue
+            max_remaining[root_id] = max_depth
+            queue.append((root_id, max_depth))
 
-        wire_scope, scope_abs_path = self._validate_and_resolve_query_scope(
-            query,
-            all_folders=all_folders,
-            is_trusted=is_trusted,
-        )
+        # expand frontier in monotone non-increasing order of remaining depth
+        while queue:
+            current_id, rem = queue.popleft()
+            if rem <= 0:
+                continue
+            rec = symbols_by_id[current_id]
+            if rec.child_ids is None:
+                continue
+            next_rem = rem - 1
+            for child_id in rec.child_ids:
+                if allowed_ids is not None and child_id not in allowed_ids:
+                    continue
+                if child_id not in symbols_by_id or child_id in max_remaining:
+                    continue
+                max_remaining[child_id] = next_rem
+                queue.append((child_id, next_rem))
 
-        # Short-circuit workspace and directory queries when index_workspace is disabled;
-        # single-file queries still proceed so physical file and non-@Class queries work.
-        if query.scope_kind in ("workspace", "directory") and not session.index_workspace:
-            return SymbolQueryResult.unsupported(
-                "MATLAB workspace indexing (index_workspace) is disabled; workspace and directory symbol queries are unavailable.",
-                scope_kind=query.scope_kind,
-                view=query.view,
-            )
+        return max_remaining
 
-        wire_params: dict[str, Any] = {
-            "scope": wire_scope,
-            "selector": self._serialize_wire_selector(query.selector),
-            "view": query.view,
-            "depth": max(0, int(query.depth)),
-        }
-        if query.include_kinds is not None:
-            wire_params["includeKinds"] = [int(k) for k in query.include_kinds]
-        if query.exclude_kinds is not None:
-            wire_params["excludeKinds"] = [int(k) for k in query.exclude_kinds]
-
-        response: object | None = None
-        for attempt in range(2):
-            try:
-                response = self.server.send_request("matlab/querySymbols", wire_params)
-                break
-            except SolidLSPException as exc:
-                if isinstance(exc.cause, LSPError) and exc.cause.code == LSPErrorCodes.ContentModified:
-                    if attempt == 0:
-                        continue
-                    return SymbolQueryResult(
-                        status="partial",
-                        reason=f"matlab/querySymbols failed after ContentModified retry: {exc}",
-                        scope_kind=query.scope_kind,
-                        view=query.view,
-                    )
-                if isinstance(exc.cause, TimeoutError):
-                    return SymbolQueryResult(
-                        status="partial",
-                        reason=f"matlab/querySymbols timed out: {exc}",
-                        scope_kind=query.scope_kind,
-                        view=query.view,
-                    )
-                raise
-            except TimeoutError as exc:
-                return SymbolQueryResult(
-                    status="partial",
-                    reason=f"matlab/querySymbols timed out: {exc}",
-                    scope_kind=query.scope_kind,
-                    view=query.view,
-                )
-
+    def _decode_symbol_query_response(
+        self,
+        response: object,
+        *,
+        query: SymbolQuery,
+        query_depth: int,
+    ) -> "MatlabLanguageServer._DecodedSymbolQueryPayload":
+        """Validate and decode a raw ``matlab/querySymbols`` response payload."""
+        # validate top-level status, echoed scope/view, lists, and completeness invariants
         if not isinstance(response, dict):
             raise SolidLSPException(f"Invalid matlab/querySymbols response: expected object, got {type(response).__name__}.")
         payload = cast(dict[str, Any], response)
 
-        # Validate top-level status, scopeKind, view, and status invariants.
         raw_status = payload.get("status")
         if raw_status not in ("complete", "partial", "unsupported"):
             raise SolidLSPException(f"Invalid matlab/querySymbols response: unsupported status {raw_status!r}.")
@@ -3089,7 +3061,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                     "Invalid matlab/querySymbols response: 'unsupported' status must return empty matchedRootIds, symbols, and sources."
                 )
 
-        # Decode and strictly validate sources.
+        # decode and validate source revision records
         parsed_sources: list[SymbolSourceRevision] = []
         sources_by_uri: dict[str, SymbolSourceRevision] = {}
         for idx, raw_src in enumerate(raw_sources):
@@ -3097,7 +3069,6 @@ class MatlabLanguageServer(SolidLanguageServer):
                 raise SolidLSPException(f"Invalid matlab/querySymbols response: sources[{idx}] must be an object.")
             src_dict = cast(dict[str, Any], raw_src)
             src_uri = src_dict.get("uri")
-            generation = src_dict.get("generation")
             lifecycle_state = src_dict.get("lifecycleState")
             open_version = src_dict.get("openVersion")
             raw_sha = src_dict.get("rawByteSha256")
@@ -3105,8 +3076,6 @@ class MatlabLanguageServer(SolidLanguageServer):
                 raise SolidLSPException(f"Invalid matlab/querySymbols response: sources[{idx}].uri must be a non-empty string.")
             if src_uri in sources_by_uri:
                 raise SolidLSPException(f"Invalid matlab/querySymbols response: duplicate source URI {src_uri!r}.")
-            if type(generation) is not int or generation < 0:
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: sources[{idx}].generation must be a non-negative integer.")
             if lifecycle_state not in ("open", "closed"):
                 raise SolidLSPException(f"Invalid matlab/querySymbols response: invalid lifecycleState {lifecycle_state!r}.")
             if open_version is not None:
@@ -3121,7 +3090,6 @@ class MatlabLanguageServer(SolidLanguageServer):
                     )
             src_rec = SymbolSourceRevision(
                 uri=src_uri,
-                generation=generation,
                 lifecycle_state=cast(Literal["open", "closed"], lifecycle_state),
                 open_version=open_version,
                 raw_byte_sha256=raw_sha,
@@ -3129,21 +3097,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             parsed_sources.append(src_rec)
             sources_by_uri[src_uri] = src_rec
 
-        # Decode and strictly validate catalog symbols.
-        def _opt_id(sym_dict_obj: dict[str, Any], sym_idx: int, field: str) -> str | None:
-            val = sym_dict_obj.get(field)
-            if val is None:
-                return None
-            if not isinstance(val, str) or not val:
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{sym_idx}].{field} must be a non-empty string.")
-            return val
-
-        def _opt_id_tuple(sym_dict_obj: dict[str, Any], sym_idx: int, field: str) -> tuple[str, ...] | None:
-            val = sym_dict_obj.get(field)
-            if val is None:
-                return None
-            return tuple(self._parse_string_list(val, f"symbols[{sym_idx}].{field}"))
-
+        # decode and validate projected symbol records
         parsed_symbols: list[CatalogSymbolRecord] = []
         symbols_by_id: dict[str, CatalogSymbolRecord] = {}
         symbol_uris: set[str] = set()
@@ -3157,8 +3111,6 @@ class MatlabLanguageServer(SolidLanguageServer):
             sym_uri = sym_dict.get("uri")
             name_path = sym_dict.get("namePath")
             container_name = sym_dict.get("containerName")
-            role = sym_dict.get("role")
-            is_private = sym_dict.get("isPrivateFolder")
             if not isinstance(sym_id, str) or not sym_id:
                 raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].id must be a non-empty string.")
             if sym_id in symbols_by_id:
@@ -3179,17 +3131,6 @@ class MatlabLanguageServer(SolidLanguageServer):
                 raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].namePath must be a non-empty string.")
             if not isinstance(container_name, str):
                 raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].containerName must be a string.")
-            if role not in ("definition", "prototype", "implementation"):
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].role={role!r} is invalid.")
-            if type(is_private) is not bool:
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].isPrivateFolder must be a boolean.")
-
-            raw_nps = sym_dict.get("namePathSegments")
-            if not isinstance(raw_nps, list) or not raw_nps:
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].namePathSegments must be a non-empty list.")
-            name_path_segments = tuple(
-                self._parse_wire_segment(seg, f"symbols[{idx}].namePathSegments[{s_idx}]") for s_idx, seg in enumerate(raw_nps)
-            )
 
             raw_overload = sym_dict.get("overloadIndex")
             if raw_overload is not None and (type(raw_overload) is not int or raw_overload < 0):
@@ -3201,19 +3142,12 @@ class MatlabLanguageServer(SolidLanguageServer):
             if raw_qname is not None and (not isinstance(raw_qname, str) or not raw_qname):
                 raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].qualifiedName must be a non-empty string.")
 
-            parsed_qsegs: SymbolQualifiedSegments | None = None
-            raw_qsegs = sym_dict.get("qualifiedSegments")
-            if raw_qsegs is not None:
-                if not isinstance(raw_qsegs, dict):
-                    raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].qualifiedSegments must be an object.")
-                qsegs_dict = cast(dict[str, Any], raw_qsegs)
-                dot_comps = tuple(
-                    self._parse_string_list(qsegs_dict.get("dotComponents"), f"symbols[{idx}].qualifiedSegments.dotComponents")
-                )
-                slash_comps = tuple(
-                    self._parse_string_list(qsegs_dict.get("slashComponents"), f"symbols[{idx}].qualifiedSegments.slashComponents")
-                )
-                parsed_qsegs = SymbolQualifiedSegments(dot_components=dot_comps, slash_components=slash_comps)
+            child_ids: tuple[str, ...] | None = None
+            if "childIds" in sym_dict:
+                parsed_child_ids = self._parse_string_list(sym_dict["childIds"], f"symbols[{idx}].childIds")
+                if len(set(parsed_child_ids)) != len(parsed_child_ids):
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: duplicate IDs in symbols[{idx}].childIds.")
+                child_ids = tuple(parsed_child_ids)
 
             sym_range = self._validate_symbol_query_range(sym_dict.get("range"), f"symbols[{idx}].range")
             sel_range = self._validate_symbol_query_range(sym_dict.get("selectionRange"), f"symbols[{idx}].selectionRange")
@@ -3223,68 +3157,99 @@ class MatlabLanguageServer(SolidLanguageServer):
                 name=name,
                 kind=sym_kind,
                 uri=sym_uri,
-                name_path_segments=name_path_segments,
                 name_path=name_path,
                 qualified_name=raw_qname,
-                qualified_segments=parsed_qsegs,
                 container_name=container_name,
                 range=sym_range,
                 selection_range=sel_range,
-                role=cast(SymbolDeclarationRole, role),
-                is_private_folder=is_private,
                 overload_index=raw_overload,
-                lexical_parent_id=_opt_id(sym_dict, idx, "lexicalParentId"),
-                lexical_child_ids=_opt_id_tuple(sym_dict, idx, "lexicalChildIds"),
-                logical_owner_id=_opt_id(sym_dict, idx, "logicalOwnerId"),
-                logical_member_ids=_opt_id_tuple(sym_dict, idx, "logicalMemberIds"),
-                implementation_id=_opt_id(sym_dict, idx, "implementationId"),
-                prototype_id=_opt_id(sym_dict, idx, "prototypeId"),
+                child_ids=child_ids,
             )
             parsed_symbols.append(rec)
             symbols_by_id[sym_id] = rec
             symbol_uris.add(sym_uri)
 
-        # Verify 1-to-1 URI coverage between symbols and sources, plus full ID referential closure.
+        # verify 1-to-1 source URI coverage, root references, and strict forest structure
         if set(sources_by_uri.keys()) != symbol_uris:
             raise SolidLSPException("Invalid matlab/querySymbols response: 'sources' URIs do not match emitted 'symbols' URIs 1-to-1.")
         for root_id in matched_root_ids:
             if root_id not in symbols_by_id:
                 raise SolidLSPException(f"Invalid matlab/querySymbols response: matchedRootId {root_id!r} missing from 'symbols'.")
+
+        parent_by_id: dict[str, str] = {}
         for rec in parsed_symbols:
-            for ref_field, ref_id in (
-                ("lexicalParentId", rec.lexical_parent_id),
-                ("logicalOwnerId", rec.logical_owner_id),
-                ("implementationId", rec.implementation_id),
-                ("prototypeId", rec.prototype_id),
-            ):
-                if ref_id is not None and ref_id not in symbols_by_id:
-                    raise SolidLSPException(f"Invalid matlab/querySymbols response: dangling {ref_field} {ref_id!r} on symbol {rec.id!r}.")
-            for list_field, id_list in (
-                ("lexicalChildIds", rec.lexical_child_ids),
-                ("logicalMemberIds", rec.logical_member_ids),
-            ):
-                if id_list is not None:
-                    for ref_id in id_list:
-                        if ref_id not in symbols_by_id:
-                            raise SolidLSPException(
-                                f"Invalid matlab/querySymbols response: dangling {list_field} entry {ref_id!r} on symbol {rec.id!r}."
-                            )
+            if rec.child_ids is None:
+                continue
+            for ref_id in rec.child_ids:
+                if ref_id not in symbols_by_id:
+                    raise SolidLSPException(
+                        f"Invalid matlab/querySymbols response: dangling childIds entry {ref_id!r} on symbol {rec.id!r}."
+                    )
+                if ref_id == rec.id:
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: self-loop in childIds on symbol {rec.id!r}.")
+                if ref_id in parent_by_id:
+                    raise SolidLSPException(
+                        f"Invalid matlab/querySymbols response: symbol {ref_id!r} has multiple parents "
+                        f"({parent_by_id[ref_id]!r} and {rec.id!r})."
+                    )
+                parent_by_id[ref_id] = rec.id
 
-        # Normalize failedFiles / skippedFiles safely before returning.
-        norm_failed = [self._normalize_query_diagnostic_path(f, all_folders=all_folders, is_trusted=is_trusted) for f in raw_failed]
-        norm_skipped = [self._normalize_query_diagnostic_path(f, all_folders=all_folders, is_trusted=is_trusted) for f in raw_skipped]
+        verified_acyclic: set[str] = set()
+        for sym_id in symbols_by_id:
+            if sym_id in verified_acyclic:
+                continue
+            walk: set[str] = set()
+            curr: str | None = sym_id
+            while curr is not None and curr not in verified_acyclic:
+                if curr in walk:
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: cycle detected in 'childIds' involving {curr!r}.")
+                walk.add(curr)
+                curr = parent_by_id.get(curr)
+            verified_acyclic.update(walk)
 
-        if status == "unsupported":
-            return SymbolQueryResult(
-                status="unsupported",
-                reason=reason,
-                scope_kind=query.scope_kind,
-                view=query.view,
-                failed_files=norm_failed,
-                skipped_files=norm_skipped,
+        # verify exact reachability within requested depth and bidirectional childIds presence
+        raw_max_rem = self._compute_symbol_view_remaining_depths(
+            matched_root_ids,
+            symbols_by_id,
+            max_depth=query_depth,
+        )
+        if set(raw_max_rem.keys()) != set(symbols_by_id.keys()):
+            raise SolidLSPException(
+                "Invalid matlab/querySymbols response: 'symbols' contains records unreachable from 'matchedRootIds' within requested depth."
             )
+        for rec in parsed_symbols:
+            rem = raw_max_rem[rec.id]
+            if (rec.child_ids is None) != (rem == 0):
+                if rem == 0:
+                    raise SolidLSPException(
+                        f"Invalid matlab/querySymbols response: unexpanded boundary symbol {rec.id!r} must omit 'childIds'."
+                    )
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: expanded symbol {rec.id!r} is missing required 'childIds'.")
 
-        # Single cohesive Serena project admission step (applied to BOTH 'complete' and 'partial' responses).
+        return self._DecodedSymbolQueryPayload(
+            status=status,
+            reason=reason,
+            matched_root_ids=matched_root_ids,
+            symbols=parsed_symbols,
+            symbols_by_id=symbols_by_id,
+            sources=parsed_sources,
+            sources_by_uri=sources_by_uri,
+            failed_files=raw_failed,
+            skipped_files=raw_skipped,
+        )
+
+    def _admit_symbol_query_sources(
+        self,
+        sources_by_uri: dict[str, SymbolSourceRevision],
+        *,
+        query: SymbolQuery,
+        scope_abs_path: str | None,
+        all_folders: list[str],
+        indexed_folders: list[str],
+        additional_folders: list[str],
+        is_trusted: bool,
+    ) -> tuple[dict[str, tuple[str, str]], list[DroppedReferenceLocation], bool]:
+        """Apply Serena project scope, trust/symlink, and ignore admission checks to returned source URIs."""
         admitted_paths_by_uri: dict[str, tuple[str, str]] = {}
         dropped_locations: list[DroppedReferenceLocation] = []
         has_unexpected_drops = False
@@ -3304,7 +3269,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if query.scope_kind == "workspace":
                 matched_folder = next((folder for folder in indexed_folders if self._is_path_within_folder(abs_path, folder)), None)
                 if matched_folder is None:
-                    # Clean scope exclusion: additional-only folders do not downgrade completeness.
+                    # exclude additional-only folders cleanly without downgrading completeness
                     if any(self._is_path_within_folder(abs_path, add_folder) for add_folder in additional_folders):
                         continue
                     dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
@@ -3383,27 +3348,56 @@ class MatlabLanguageServer(SolidLanguageServer):
 
             admitted_paths_by_uri[src_uri] = (abs_path, rel_path)
 
-        # Prune records whose URI was excluded or dropped, keeping the emitted graph referentially closed.
-        kept_ids = {rec.id for rec in parsed_symbols if rec.uri in admitted_paths_by_uri}
+        return admitted_paths_by_uri, dropped_locations, has_unexpected_drops
+
+    def _prune_symbol_query_view(
+        self,
+        decoded: "MatlabLanguageServer._DecodedSymbolQueryPayload",
+        admitted_paths_by_uri: dict[str, tuple[str, str]],
+        *,
+        query: SymbolQuery,
+        query_depth: int,
+        scope_abs_path: str | None,
+        dropped_locations: list[DroppedReferenceLocation],
+        has_unexpected_drops: bool,
+    ) -> tuple[list[str], list[CatalogSymbolRecord], list[SymbolSourceRevision], bool]:
+        """Prune rejected records, recompute admitted remaining depths, and align sources 1-to-1."""
+        # filter matched roots to admitted sources and enforce exact physical root for file queries
+        kept_ids = {rec.id for rec in decoded.symbols if rec.uri in admitted_paths_by_uri}
+        norm_scope_abs = self._norm_platform_path(scope_abs_path) if scope_abs_path is not None else None
         pruned_matched_root_ids: list[str] = []
-        for rid in matched_root_ids:
+        for rid in decoded.matched_root_ids:
             if rid not in kept_ids:
                 continue
             if query.scope_kind == "file" and norm_scope_abs is not None:
-                root_rec = symbols_by_id[rid]
+                root_rec = decoded.symbols_by_id[rid]
                 root_abs, _ = admitted_paths_by_uri[root_rec.uri]
                 if self._norm_platform_path(root_abs) != norm_scope_abs:
                     dropped_locations.append(DroppedReferenceLocation(uri=root_rec.uri, path=root_abs, reason="outside_repository"))
                     has_unexpected_drops = True
                     continue
             pruned_matched_root_ids.append(rid)
+
+        # recompute remaining depths strictly over surviving roots and admitted nodes
+        admitted_max_rem = self._compute_symbol_view_remaining_depths(
+            pruned_matched_root_ids,
+            decoded.symbols_by_id,
+            max_depth=query_depth,
+            allowed_ids=kept_ids,
+        )
+
+        # project surviving symbols and prune child lists while preserving None vs empty tuple
         pruned_symbols: list[CatalogSymbolRecord] = []
         used_uris: set[str] = set()
-        for rec in parsed_symbols:
-            if rec.id not in kept_ids:
+        for rec in decoded.symbols:
+            rem = admitted_max_rem.get(rec.id)
+            if rem is None:
                 continue
             abs_path, rel_path = admitted_paths_by_uri[rec.uri]
             used_uris.add(rec.uri)
+            pruned_child_ids: tuple[str, ...] | None = (
+                tuple(cid for cid in (rec.child_ids or ()) if cid in admitted_max_rem) if rem > 0 else None
+            )
             pruned_symbols.append(
                 CatalogSymbolRecord(
                     id=rec.id,
@@ -3412,38 +3406,25 @@ class MatlabLanguageServer(SolidLanguageServer):
                     uri=rec.uri,
                     relative_path=rel_path,
                     absolute_path=abs_path,
-                    name_path_segments=rec.name_path_segments,
                     name_path=rec.name_path,
                     qualified_name=rec.qualified_name,
-                    qualified_segments=rec.qualified_segments,
                     container_name=rec.container_name,
                     range=rec.range,
                     selection_range=rec.selection_range,
-                    role=rec.role,
-                    is_private_folder=rec.is_private_folder,
                     overload_index=rec.overload_index,
-                    lexical_parent_id=rec.lexical_parent_id if rec.lexical_parent_id in kept_ids else None,
-                    lexical_child_ids=(
-                        tuple(cid for cid in rec.lexical_child_ids if cid in kept_ids) if rec.lexical_child_ids is not None else None
-                    ),
-                    logical_owner_id=rec.logical_owner_id if rec.logical_owner_id in kept_ids else None,
-                    logical_member_ids=(
-                        tuple(mid for mid in rec.logical_member_ids if mid in kept_ids) if rec.logical_member_ids is not None else None
-                    ),
-                    implementation_id=rec.implementation_id if rec.implementation_id in kept_ids else None,
-                    prototype_id=rec.prototype_id if rec.prototype_id in kept_ids else None,
+                    child_ids=pruned_child_ids,
                 )
             )
 
+        # restrict emitted source revisions 1-to-1 to surviving symbols
         pruned_sources: list[SymbolSourceRevision] = []
-        for src_rec in parsed_sources:
+        for src_rec in decoded.sources:
             if src_rec.uri not in used_uris:
                 continue
             abs_path, rel_path = admitted_paths_by_uri[src_rec.uri]
             pruned_sources.append(
                 SymbolSourceRevision(
                     uri=src_rec.uri,
-                    generation=src_rec.generation,
                     lifecycle_state=src_rec.lifecycle_state,
                     open_version=src_rec.open_version,
                     raw_byte_sha256=src_rec.raw_byte_sha256,
@@ -3452,18 +3433,139 @@ class MatlabLanguageServer(SolidLanguageServer):
                 )
             )
 
-        final_status: SymbolQueryCompletenessStatus = "partial" if has_unexpected_drops else status
+        return pruned_matched_root_ids, pruned_symbols, pruned_sources, has_unexpected_drops
+
+    def request_symbol_query(
+        self,
+        query: SymbolQuery,
+        *,
+        include_body: bool = False,
+    ) -> SymbolQueryResult:
+        """
+        Execute an authoritative ``matlab/querySymbols`` request against the maintained server,
+        enforcing strict wire validation and Serena's project admission policy.
+        """
+        _ = include_body
+        session = self._require_protocol_session()
+        all_folders = list(getattr(self, "_abs_workspace_folders_all", None) or [self.repository_root_path])
+        indexed_folders = list(getattr(self, "_abs_workspace_folders_indexed", None) or [self.repository_root_path])
+        additional_folders = list(getattr(self, "_abs_workspace_folders_additional", None) or [])
+        is_trusted = bool(getattr(self.config, "is_project_trusted", False))
+        query_depth = max(0, int(query.depth))
+
+        # validate scope and gate workspace/directory queries when workspace indexing is disabled
+        wire_scope, scope_abs_path = self._validate_and_resolve_query_scope(
+            query,
+            all_folders=all_folders,
+            is_trusted=is_trusted,
+        )
+        if query.scope_kind in ("workspace", "directory") and not session.index_workspace:
+            return SymbolQueryResult.unsupported(
+                "MATLAB workspace indexing (index_workspace) is disabled; workspace and directory symbol queries are unavailable.",
+                scope_kind=query.scope_kind,
+                view=query.view,
+            )
+
+        # send request with single ContentModified retry
+        wire_params: dict[str, Any] = {
+            "scope": wire_scope,
+            "selector": self._serialize_wire_selector(query.selector),
+            "view": query.view,
+            "depth": query_depth,
+        }
+        if query.include_kinds is not None:
+            wire_params["includeKinds"] = [int(k) for k in query.include_kinds]
+        if query.exclude_kinds is not None:
+            wire_params["excludeKinds"] = [int(k) for k in query.exclude_kinds]
+
+        response: object | None = None
+        for attempt in range(2):
+            try:
+                response = self.server.send_request("matlab/querySymbols", wire_params)
+                break
+            except SolidLSPException as exc:
+                if isinstance(exc.cause, LSPError) and exc.cause.code == LSPErrorCodes.ContentModified:
+                    if attempt == 0:
+                        continue
+                    return SymbolQueryResult(
+                        status="partial",
+                        reason=f"matlab/querySymbols failed after ContentModified retry: {exc}",
+                        scope_kind=query.scope_kind,
+                        view=query.view,
+                        depth=query_depth,
+                    )
+                if isinstance(exc.cause, TimeoutError):
+                    return SymbolQueryResult(
+                        status="partial",
+                        reason=f"matlab/querySymbols timed out: {exc}",
+                        scope_kind=query.scope_kind,
+                        view=query.view,
+                        depth=query_depth,
+                    )
+                raise
+            except TimeoutError as exc:
+                return SymbolQueryResult(
+                    status="partial",
+                    reason=f"matlab/querySymbols timed out: {exc}",
+                    scope_kind=query.scope_kind,
+                    view=query.view,
+                    depth=query_depth,
+                )
+
+        # decode wire payload and normalize diagnostic file lists
+        decoded = self._decode_symbol_query_response(response, query=query, query_depth=query_depth)
+        norm_failed = [
+            self._normalize_query_diagnostic_path(f, all_folders=all_folders, is_trusted=is_trusted) for f in decoded.failed_files
+        ]
+        norm_skipped = [
+            self._normalize_query_diagnostic_path(f, all_folders=all_folders, is_trusted=is_trusted) for f in decoded.skipped_files
+        ]
+
+        if decoded.status == "unsupported":
+            return SymbolQueryResult(
+                status="unsupported",
+                reason=decoded.reason,
+                scope_kind=query.scope_kind,
+                view=query.view,
+                depth=query_depth,
+                failed_files=norm_failed,
+                skipped_files=norm_skipped,
+            )
+
+        # apply project admission and prune rejected records from the projected view
+        admitted_paths_by_uri, dropped_locations, has_unexpected_drops = self._admit_symbol_query_sources(
+            decoded.sources_by_uri,
+            query=query,
+            scope_abs_path=scope_abs_path,
+            all_folders=all_folders,
+            indexed_folders=indexed_folders,
+            additional_folders=additional_folders,
+            is_trusted=is_trusted,
+        )
+        pruned_matched_root_ids, pruned_symbols, pruned_sources, has_unexpected_drops = self._prune_symbol_query_view(
+            decoded,
+            admitted_paths_by_uri,
+            query=query,
+            query_depth=query_depth,
+            scope_abs_path=scope_abs_path,
+            dropped_locations=dropped_locations,
+            has_unexpected_drops=has_unexpected_drops,
+        )
+
+        # combine server completeness status with any unexpected admission drops
+        final_status: SymbolQueryCompletenessStatus = "partial" if has_unexpected_drops else decoded.status
         drop_notice = "One or more symbol query records were dropped during containment, symlink, or ignore checks."
         if has_unexpected_drops:
-            final_reason: str | None = f"{reason}; {drop_notice}" if reason else drop_notice
+            final_reason: str | None = f"{decoded.reason}; {drop_notice}" if decoded.reason else drop_notice
         else:
-            final_reason = reason
+            final_reason = decoded.reason
 
         return SymbolQueryResult(
             status=final_status,
             reason=final_reason,
             scope_kind=query.scope_kind,
             view=query.view,
+            depth=query_depth,
             matched_root_ids=pruned_matched_root_ids,
             symbols=pruned_symbols,
             sources=pruned_sources,
@@ -3572,7 +3674,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         Convert an admitted :class:`SymbolQueryResult` into display-ready
         :class:`UnifiedSymbolInformation` trees while preserving physical locations,
         server-supplied ``name_path`` and ``qualified_name``, source revision metadata,
-        and non-reparented external logical children.
+        requested per-root depth bounds, and non-reparented external logical children.
         """
         by_id: dict[str, CatalogSymbolRecord] = {rec.id: rec for rec in result.symbols}
         sources_by_uri: dict[str, SymbolSourceRevision] = {src.uri: src for src in result.sources}
@@ -3580,6 +3682,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             self._norm_platform_path(src.absolute_path): src for src in result.sources if src.absolute_path
         }
         lines_cache: dict[str, list[str]] = {}
+        max_depth = max(0, int(result.depth))
 
         def _find_source(rec: CatalogSymbolRecord) -> SymbolSourceRevision | None:
             src = sources_by_uri.get(rec.uri)
@@ -3589,7 +3692,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                 return sources_by_norm_path.get(self._norm_platform_path(rec.absolute_path))
             return None
 
-        def _build_node(rec_id: str, visited: frozenset[str]) -> ls_types.UnifiedSymbolInformation:
+        def _build_node(rec_id: str, visited: frozenset[str], remaining_depth: int) -> ls_types.UnifiedSymbolInformation:
             rec = by_id[rec_id]
             src = _find_source(rec)
             node = ls_types.UnifiedSymbolInformation(
@@ -3621,29 +3724,24 @@ class MatlabLanguageServer(SolidLanguageServer):
                 lines = self._load_verified_lines_for_symbol(rec, src, lines_cache)
                 node["body"] = self._create_symbol_body_from_lines(lines, rec.range)
 
-            if result.view == "logical" and rec.logical_member_ids is not None:
-                child_ids: tuple[str, ...] = rec.logical_member_ids
-            elif rec.lexical_child_ids is not None:
-                child_ids = rec.lexical_child_ids
-            else:
-                child_ids = ()
+            if remaining_depth <= 0 or rec.child_ids is None:
+                return node
 
             rec_norm_path = self._norm_platform_path(rec.absolute_path) if rec.absolute_path else None
-            for cid in child_ids:
+            for cid in rec.child_ids:
                 if cid not in by_id or cid in visited:
                     continue
                 child_rec = by_id[cid]
-                child_node = _build_node(cid, visited | {cid})
+                child_node = _build_node(cid, visited | {cid}, remaining_depth - 1)
                 child_norm_path = self._norm_platform_path(child_rec.absolute_path) if child_rec.absolute_path else None
-                # Only attach parent links within the same physical file; cross-file logical
-                # members (@Class/method.m under Class) retain their own physical identity.
+                # attach parent links only within the same physical file so external logical members keep their physical identity
                 if rec_norm_path is not None and child_norm_path == rec_norm_path:
                     child_node["parent"] = node
                 node["children"].append(child_node)
 
             return node
 
-        return [_build_node(rid, frozenset({rid})) for rid in result.matched_root_ids if rid in by_id]
+        return [_build_node(rid, frozenset({rid}), max_depth) for rid in result.matched_root_ids if rid in by_id]
 
     @staticmethod
     def _validate_sha256_hex(value: object, field_name: str) -> str:
@@ -4243,7 +4341,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             self.server_ready.clear()
 
     def _start_server(self) -> None:
-        """Start the MATLAB Language Server, validate protocol v1, and wait for readiness."""
+        """Start the MATLAB Language Server, validate protocol v3, and wait for readiness."""
         self._protocol_session = None
         index_workspace = self._parse_index_workspace_setting(getattr(self, "_custom_settings", None))
 
