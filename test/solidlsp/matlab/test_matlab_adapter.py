@@ -365,6 +365,8 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
                 "textDocument/implementation",
                 "matlab/implementationsWithStatus",
                 "matlab/fieldPathUsagesWithStatus",
+                "workspace/symbol",
+                "matlab/workspaceSymbolsWithStatus",
                 "textDocument/prepareRename",
                 "textDocument/rename",
                 "matlab/renameWithStatus",
@@ -2653,3 +2655,368 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
         mock_server.send_request.return_value = bad
         with pytest.raises(SolidLSPException, match="Invalid matlab/fieldPathUsagesWithStatus response"):
             ls.request_field_path_usages_with_status("cfg.m", 1, 2)
+
+
+def test_outgoing_calls_capability_negotiation_and_guards(tmp_path: pathlib.Path) -> None:
+    # 1. Valid v1 negotiation enables outgoing calls
+    ls, mock_server, _ = _start_mock_matlab_server(
+        tmp_path,
+        {
+            "textDocumentSync": 1,
+            "experimental": {
+                "matlabCallHierarchy": {"version": 1, "supportsOutgoingCallsStatus": True},
+            },
+        },
+    )
+    assert ls._supports_outgoing_calls() is True
+    assert ls.supports_outgoing_calls_for_server() is True
+
+    # 2. Restarting against stock server resets _server_supports_outgoing_calls to False
+    mock_server.send.initialize.return_value = {"capabilities": {"textDocumentSync": 1}}
+    ls._start_server()
+    assert ls._supports_outgoing_calls() is False
+    assert ls.supports_outgoing_calls_for_server() is False
+    unsupported = ls.request_outgoing_calls_with_status("foo.m", 0, 0)
+    assert unsupported.status == "unsupported"
+    assert "matlabCallHierarchy" in (unsupported.reason or "")
+    mock_server.send_request.assert_not_called()
+
+    # Pre-start server_started=False must raise SolidLSPException BEFORE capability checks
+    ls.server_started = False
+    with pytest.raises(SolidLSPException, match="Language Server not started"):
+        ls.request_outgoing_calls_with_status("foo.m", 0, 0)
+    ls.server_started = True
+
+    # 3. Invalid capability versions / flags must not negotiate
+    for bad_cap in (
+        {"version": 2, "supportsOutgoingCallsStatus": True},
+        {"version": True, "supportsOutgoingCallsStatus": True},
+        {"version": 1, "supportsOutgoingCallsStatus": False},
+        {"version": 1},
+    ):
+        ls_bad, _, _ = _start_mock_matlab_server(
+            tmp_path,
+            {"textDocumentSync": 1, "experimental": {"matlabCallHierarchy": bad_cap}},
+        )
+        assert ls_bad._supports_outgoing_calls() is False, bad_cap
+
+    # 4. Outgoing calls still work with index_workspace=False (targeted on-demand resolution)
+    ls_no_idx, mock_no_idx, _ = _start_mock_matlab_server(
+        tmp_path,
+        {
+            "textDocumentSync": 1,
+            "experimental": {"matlabCallHierarchy": {"version": 1, "supportsOutgoingCallsStatus": True}},
+        },
+        custom_settings={"index_workspace": False},
+    )
+    assert ls_no_idx._supports_outgoing_calls() is True
+    assert ls_no_idx.supports_outgoing_calls_for_server() is True
+    from contextlib import nullcontext
+
+    repo_root = pathlib.Path(ls_no_idx.repository_root_path)
+    caller_file = repo_root / "foo.m"
+    caller_file.write_text("function foo()\nend\n", encoding="utf-8")
+    cast(Any, ls_no_idx).open_file = Mock(return_value=nullcontext())
+    cast(Any, ls_no_idx).is_ignored_path = Mock(return_value=False)
+    valid_range = {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 3}}
+    mock_no_idx.send_request.return_value = {
+        "status": "complete",
+        "analysisScope": "targeted_depth_one",
+        "caller": {
+            "uri": caller_file.as_uri(),
+            "name": "foo",
+            "qualifiedName": "foo",
+            "kind": "function",
+            "range": valid_range,
+            "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 12}},
+        },
+        "workspaceCallees": [],
+        "externalCallees": [],
+        "unresolvedCalls": [],
+    }
+    res_no_idx = ls_no_idx.request_outgoing_calls_with_status("foo.m", 0, 9)
+    assert res_no_idx.status == "complete"
+    assert res_no_idx.caller is not None and res_no_idx.caller.qualified_name == "foo"
+
+
+def test_outgoing_calls_response_validation_and_containment(tmp_path: pathlib.Path) -> None:
+    ls, mock_server, _ = _start_mock_matlab_server(
+        tmp_path,
+        {
+            "textDocumentSync": 1,
+            "experimental": {"matlabCallHierarchy": {"version": 1, "supportsOutgoingCallsStatus": True}},
+        },
+        ignored_paths=["ignored/**"],
+    )
+    repo_root = pathlib.Path(ls.repository_root_path)
+    caller_file = repo_root / "caller.m"
+    helper_file = repo_root / "helper.m"
+    ignored_dir = repo_root / "ignored"
+    ignored_dir.mkdir(exist_ok=True)
+    ignored_file = ignored_dir / "secret.m"
+    outside_file = tmp_path / "outside.m"
+    for f in (caller_file, helper_file, ignored_file, outside_file):
+        f.write_text("function f()\nend\n", encoding="utf-8")
+
+    from contextlib import nullcontext
+
+    ls_any = cast(Any, ls)
+    ls_any.open_file = Mock(return_value=nullcontext())
+    ls_any.is_ignored_path = Mock(side_effect=lambda rel_path, **_kwargs: str(rel_path).replace("\\", "/").startswith("ignored/"))
+
+    r0 = {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 3}}
+    r_sel = {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}}
+    r_call = {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}}
+
+    base_payload: dict[str, Any] = {
+        "status": "complete",
+        "analysisScope": "targeted_depth_one",
+        "caller": {
+            "uri": caller_file.as_uri(),
+            "name": "caller",
+            "qualifiedName": "caller",
+            "kind": "function",
+            "range": r0,
+            "selectionRange": r_sel,
+        },
+        "workspaceCallees": [
+            {
+                "uri": helper_file.as_uri(),
+                "name": "helper",
+                "qualifiedName": "helper",
+                "kind": "function",
+                "range": r0,
+                "selectionRange": r_sel,
+                "edgeKinds": ["direct_call"],
+                "isVirtualDispatch": False,
+                "fromRanges": [r_call],
+                "expressions": ["helper"],
+            }
+        ],
+        "externalCallees": [
+            {
+                "qualifiedName": "zeros",
+                "kind": "builtin",
+                "uri": outside_file.as_uri(),
+                "fsPath": str(outside_file),
+                "edgeKinds": ["direct_call"],
+                "isVirtualDispatch": False,
+                "fromRanges": [r_call],
+                "expressions": ["zeros"],
+            }
+        ],
+        "unresolvedCalls": [],
+    }
+
+    # 1. Valid complete response preserves workspace callee AND external callee (outside repo)
+    mock_server.send_request.return_value = base_payload
+    res = ls.request_outgoing_calls_with_status("caller.m", 0, 9)
+    assert res.status == "complete"
+    assert res.reason is None
+    assert len(res.workspace_callees) == 1
+    assert res.workspace_callees[0].relative_path == "helper.m"
+    assert len(res.external_callees) == 1
+    assert res.external_callees[0].qualified_name == "zeros"
+    assert res.dropped_locations == []
+
+    # 2. Workspace callee in ignored/ or outside repo is filtered and downgrades complete -> partial
+    mock_server.send_request.return_value = {
+        **base_payload,
+        "workspaceCallees": [
+            base_payload["workspaceCallees"][0],
+            {**base_payload["workspaceCallees"][0], "uri": ignored_file.as_uri(), "name": "secret", "qualifiedName": "secret"},
+        ],
+    }
+    res_drop = ls.request_outgoing_calls_with_status("caller.m", 0, 9)
+    assert res_drop.status == "partial"
+    assert len(res_drop.workspace_callees) == 1
+    assert len(res_drop.dropped_locations) == 1
+    assert "Filtered out 1 workspace callee" in (res_drop.reason or "")
+
+    # 3. Dropped caller returns unsupported
+    mock_server.send_request.return_value = {
+        **base_payload,
+        "caller": {**base_payload["caller"], "uri": outside_file.as_uri()},
+    }
+    res_caller_drop = ls.request_outgoing_calls_with_status("caller.m", 0, 9)
+    assert res_caller_drop.status == "unsupported"
+    assert "Caller location was filtered out" in (res_caller_drop.reason or "")
+
+    # 4. Malformed payloads raise SolidLSPException
+    bad_payloads: list[Any] = [
+        None,
+        "not_a_dict",
+        {**base_payload, "status": "bogus"},
+        {**base_payload, "analysisScope": "wrong"},
+        {**base_payload, "status": "complete", "reason": "not allowed"},
+        {**base_payload, "status": "partial"},
+        {**base_payload, "status": "partial", "reason": "missing unresolved", "unresolvedCalls": []},
+        {**base_payload, "status": "unsupported", "reason": "has callee"},
+        {
+            **base_payload,
+            "workspaceCallees": [{**base_payload["workspaceCallees"][0], "edgeKinds": ["invalid_edge"]}],
+        },
+        {
+            **base_payload,
+            "workspaceCallees": [{**base_payload["workspaceCallees"][0], "isVirtualDispatch": 1}],
+        },
+        {
+            **base_payload,
+            "workspaceCallees": [{**base_payload["workspaceCallees"][0], "fromRanges": []}],
+        },
+    ]
+    for bad in bad_payloads:
+        mock_server.send_request.return_value = bad
+        with pytest.raises(SolidLSPException, match="Invalid matlab/outgoingCallsWithStatus response"):
+            ls.request_outgoing_calls_with_status("caller.m", 0, 9)
+
+
+def test_wave11_workspace_symbols_capability_negotiation_and_fallbacks(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wave 11: verify workspaceSymbolProvider + experimental.matlabWorkspaceSymbols v1 negotiation,
+    ContentModified retry/fallback, multi-root additional-folder scoping, prefix collision, and symlink/junction checks.
+    """
+    from unittest.mock import MagicMock
+
+    from solidlsp import ls_types
+    from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
+    from solidlsp.lsp_protocol_handler.server import LSPError
+
+    indexed_root = tmp_path / "src"
+    overlapping_sibling = tmp_path / "src-old"
+    additional_root = tmp_path / "extra"
+    ignored_dir = indexed_root / "ignored"
+    outside_dir = tmp_path.parent / "outside_wave11"
+    for d in (indexed_root, overlapping_sibling, additional_root, ignored_dir, outside_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    valid_file = indexed_root / "+aa" / "compile.m"
+    valid_file.parent.mkdir(parents=True, exist_ok=True)
+    valid_file.write_text("function compile()\nend\n", encoding="utf-8")
+    sibling_file = overlapping_sibling / "shadow.m"
+    sibling_file.write_text("function shadow()\nend\n", encoding="utf-8")
+    additional_file = additional_root / "helper.m"
+    additional_file.write_text("function helper()\nend\n", encoding="utf-8")
+    ignored_file = ignored_dir / "skip.m"
+    ignored_file.write_text("function skip()\nend\n", encoding="utf-8")
+    symlink_file = indexed_root / "linked.m"
+    symlink_file.write_text("function linked()\nend\n", encoding="utf-8")
+
+    ls = MatlabLanguageServer.__new__(MatlabLanguageServer)
+    ls.repository_root_path = str(tmp_path)
+    ls.server_started = True
+    ls.config = MagicMock()
+    ls.config.is_project_trusted = False
+    ls._abs_workspace_folders_indexed = [str(indexed_root)]
+    ls._abs_workspace_folders_additional = [str(additional_root)]
+    ls._abs_workspace_folders_all = [str(indexed_root), str(additional_root)]
+    ls.is_ignored_path = lambda rel, **kwargs: "ignored" in rel.replace("\\", "/").split("/")
+    mock_server = MagicMock()
+    ls.server = mock_server
+
+    # 1. Capability gating
+    ls._server_supports_workspace_symbols = False
+    ls._index_workspace_enabled = True
+    assert ls.supports_workspace_symbols_narrowing() is False
+    assert ls.request_workspace_symbols_with_status("compile").status == "unsupported"
+
+    ls._server_supports_workspace_symbols = True
+    ls._index_workspace_enabled = False
+    assert ls.supports_workspace_symbols_narrowing() is False
+    assert ls.request_workspace_symbols_with_status("compile").status == "unsupported"
+    assert ls._get_wait_time_for_cross_file_referencing() == 0.0
+
+    ls._index_workspace_enabled = True
+    assert ls.supports_workspace_symbols_narrowing() is True
+
+    r0 = {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 3}}
+    r_sel = {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 16}}
+
+    def make_entry(p: pathlib.Path, name: str, qname: str | None = None) -> dict[str, Any]:
+        e: dict[str, Any] = {
+            "uri": p.as_uri(),
+            "name": name,
+            "namePath": name,
+            "containerName": "",
+            "kind": int(ls_types.SymbolKind.Function),
+            "range": r0,
+            "selectionRange": r_sel,
+            "isPrototype": False,
+            "hasConcreteSibling": False,
+            "isPrivateFolder": False,
+        }
+        if qname is not None:
+            e["qualifiedName"] = qname
+        return e
+
+    # 2. ContentModified retries once and succeeds; additional-root-only file is excluded WITHOUT partial/unexpected drops
+    cm_err = SolidLSPException("stale", cause=LSPError(LSPErrorCodes.ContentModified, "changed"))
+    mock_server.send_request.side_effect = [
+        cm_err,
+        {
+            "status": "complete",
+            "workspaceScope": "closed_world_indexed_workspace",
+            "symbols": [
+                make_entry(valid_file, "compile", "aa.compile"),
+                make_entry(additional_file, "helper"),
+            ],
+            "failedFiles": [],
+            "skippedFiles": [],
+        },
+    ]
+    res_ok = ls.request_workspace_symbols_with_status("aa.compile")
+    assert res_ok.status == "complete"
+    assert res_ok.has_unexpected_drops is False
+    assert len(res_ok.symbols) == 1
+    assert res_ok.symbols[0].name == "compile"
+    assert res_ok.symbols[0].qualified_name == "aa.compile"
+    assert res_ok.symbols[0].relative_path is not None and res_ok.symbols[0].relative_path.replace("\\", "/") == "src/+aa/compile.m"
+
+    # 3. Terminal ContentModified or timeout translates cleanly to partial fallback (never raises)
+    mock_server.send_request.side_effect = [cm_err, cm_err]
+    res_cm = ls.request_workspace_symbols_with_status("compile")
+    assert res_cm.status == "partial"
+
+    mock_server.send_request.side_effect = TimeoutError("timed out")
+    res_timeout = ls.request_workspace_symbols_with_status("compile")
+    assert res_timeout.status == "partial"
+
+    # 4. Overlapping prefix folder (`src-old` vs `src`) MUST NOT pass `src` containment -> unexpected drop -> partial fallback
+    mock_server.send_request.side_effect = None
+    mock_server.send_request.return_value = {
+        "status": "complete",
+        "workspaceScope": "closed_world_indexed_workspace",
+        "symbols": [make_entry(valid_file, "compile", "aa.compile"), make_entry(sibling_file, "shadow")],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    res_overlap = ls.request_workspace_symbols_with_status("compile")
+    assert res_overlap.status == "partial"
+    assert res_overlap.has_unexpected_drops is True
+    assert len(res_overlap.dropped_locations) == 1
+
+    # 5. Ignored path triggers unexpected drop -> partial fallback
+    mock_server.send_request.return_value = {
+        "status": "complete",
+        "workspaceScope": "closed_world_indexed_workspace",
+        "symbols": [make_entry(ignored_file, "skip")],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    res_ign = ls.request_workspace_symbols_with_status("skip")
+    assert res_ign.status == "partial"
+    assert res_ign.has_unexpected_drops is True
+
+    # 6. Untrusted symlink / Windows junction triggers unexpected drop -> partial fallback
+    import solidlsp.language_servers.matlab_language_server as mls_mod
+
+    monkeypatch.setattr(mls_mod, "is_symlink_or_junction", lambda p: str(p).endswith("linked.m"))
+    mock_server.send_request.return_value = {
+        "status": "complete",
+        "workspaceScope": "closed_world_indexed_workspace",
+        "symbols": [make_entry(symlink_file, "linked")],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    res_link = ls.request_workspace_symbols_with_status("linked")
+    assert res_link.status == "partial"
+    assert res_link.has_unexpected_drops is True

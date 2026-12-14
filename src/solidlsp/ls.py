@@ -27,7 +27,7 @@ from sensai.util.helper import mark_used
 from sensai.util.pickle import getstate
 from sensai.util.string import ToStringMixin
 
-from serena.util.file_system import match_path
+from serena.util.file_system import is_symlink_or_junction, match_path
 from serena.util.text_utils import MatchedConsecutiveLines
 from solidlsp import ls_types
 from solidlsp.dependency_provider import (
@@ -98,6 +98,8 @@ class ReferenceInSymbol:
 ReferenceCompletenessStatus = Literal["complete", "partial", "unsupported"]
 ImplementationCompletenessStatus = Literal["complete", "partial", "unsupported"]
 FieldPathCompletenessStatus = Literal["complete", "partial", "unsupported"]
+OutgoingCallsCompletenessStatus = Literal["complete", "partial", "unsupported"]
+WorkspaceSymbolCompletenessStatus = Literal["complete", "partial", "unsupported"]
 DefinitionResolutionStatus = Literal["resolved", "external", "ambiguous", "unsupported", "not_found"]
 ReferenceSymbolScope = Literal["file", "class", "workspace"]
 DroppedLocationReason = Literal["outside_repository", "nonexistent_path", "ignored_path", "invalid_item"]
@@ -325,6 +327,133 @@ class FieldPathUsagesResult:
             existence_checks=FieldPathCategoryResult(status="unsupported", reasons=[reason], items=[]),
             failed_files=list(failed_files or ()),
             skipped_files=list(skipped_files or ()),
+            dropped_locations=list(dropped_locations or ()),
+        )
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class OutgoingCallerInfo:
+    """Resolved caller metadata for a depth-1 outgoing-calls request."""
+
+    uri: str
+    relative_path: str | None
+    name: str
+    qualified_name: str
+    kind: str
+    range: ls_types.Range
+    selection_range: ls_types.Range
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class OutgoingWorkspaceCallee:
+    """A workspace callee grouped across all direct/handle/validator call sites inside the caller."""
+
+    uri: str
+    relative_path: str | None
+    name: str
+    qualified_name: str
+    kind: str
+    range: ls_types.Range
+    selection_range: ls_types.Range
+    edge_kinds: list[str]
+    is_virtual_dispatch: bool
+    from_ranges: list[ls_types.Range]
+    expressions: list[str]
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class OutgoingExternalCallee:
+    """An external (outside-workspace / toolbox / builtin) callee grouped across call sites."""
+
+    qualified_name: str
+    kind: str
+    uri: str | None = None
+    fs_path: str | None = None
+    edge_kinds: list[str] = dataclasses.field(default_factory=list)
+    is_virtual_dispatch: bool = False
+    from_ranges: list[ls_types.Range] = dataclasses.field(default_factory=list)
+    expressions: list[str] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class OutgoingUnresolvedCall:
+    """An unresolved, dynamic, or ambiguous call site that downgrades outgoing-calls completeness."""
+
+    range: ls_types.Range
+    expression: str
+    kind: str
+    reason: str
+    candidates: list[DefinitionCandidate] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass(kw_only=True)
+class OutgoingCallsResult:
+    """Depth-1 outgoing calls (workspace callees, external callees, unresolved sites) with tri-state completeness."""
+
+    status: OutgoingCallsCompletenessStatus = "unsupported"
+    reason: str | None = None
+    analysis_scope: str = "targeted_depth_one"
+    caller: OutgoingCallerInfo | None = None
+    workspace_callees: list[OutgoingWorkspaceCallee] = dataclasses.field(default_factory=list)
+    external_callees: list[OutgoingExternalCallee] = dataclasses.field(default_factory=list)
+    unresolved_calls: list[OutgoingUnresolvedCall] = dataclasses.field(default_factory=list)
+    dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
+
+    @classmethod
+    def unsupported(
+        cls,
+        reason: str,
+        *,
+        dropped_locations: list[DroppedReferenceLocation] | None = None,
+    ) -> "OutgoingCallsResult":
+        return cls(
+            status="unsupported",
+            reason=reason,
+            dropped_locations=list(dropped_locations or ()),
+        )
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class WorkspaceSymbolEntry:
+    """A single indexed workspace symbol entry returned by a language server."""
+
+    uri: str
+    relative_path: str | None = None
+    name: str
+    name_path: str
+    qualified_name: str | None = None
+    container_name: str = ""
+    kind: ls_types.SymbolKind
+    range: ls_types.Range
+    selection_range: ls_types.Range
+    is_prototype: bool = False
+    has_concrete_sibling: bool = False
+    is_private_folder: bool = False
+
+
+@dataclasses.dataclass(kw_only=True)
+class WorkspaceSymbolsResult:
+    """Indexed workspace symbol candidates together with tri-state completeness metadata."""
+
+    status: WorkspaceSymbolCompletenessStatus = "unsupported"
+    reason: str | None = None
+    workspace_scope: str = "closed_world_indexed_workspace"
+    symbols: list[WorkspaceSymbolEntry] = dataclasses.field(default_factory=list)
+    failed_files: list[str] = dataclasses.field(default_factory=list)
+    skipped_files: list[str] = dataclasses.field(default_factory=list)
+    dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
+    has_unexpected_drops: bool = False
+
+    @classmethod
+    def unsupported(
+        cls,
+        reason: str,
+        *,
+        dropped_locations: list[DroppedReferenceLocation] | None = None,
+    ) -> "WorkspaceSymbolsResult":
+        return cls(
+            status="unsupported",
+            reason=reason,
             dropped_locations=list(dropped_locations or ()),
         )
 
@@ -3397,6 +3526,139 @@ class SolidLanguageServer(ABC):
                 full_result.extend(process_directory(root))
             return full_result
 
+    def request_narrowed_symbol_tree(
+        self,
+        candidate_relative_paths: set[str],
+        *,
+        scan_all_directories: bool = True,
+        file_match_predicate: Callable[[ls_types.UnifiedSymbolInformation], bool] | None = None,
+    ) -> list[ls_types.UnifiedSymbolInformation]:
+        """Build an unscoped symbol tree hydrating `documentSymbol` ONLY for `candidate_relative_paths`
+        (plus any file whose `SymbolKind.File` node itself matches `file_match_predicate`).
+
+        Preserves identical `Package` / `File` node construction, parent links, ignore rules,
+        symlink/junction checks, and traversal order as :meth:`request_full_symbol_tree`.
+        """
+
+        def norm_path(p: str) -> str:
+            return os.path.normcase(os.path.normpath(p.replace("\\", os.sep).replace("/", os.sep)))
+
+        candidate_norm_rel_paths = {norm_path(p) for p in candidate_relative_paths}
+        candidate_ancestor_abs_dirs: set[str] = set()
+        if not scan_all_directories:
+            repo_norm = norm_path(self.repository_root_path)
+            for rel_p in candidate_relative_paths:
+                cur = norm_path(os.path.dirname(os.path.join(self.repository_root_path, rel_p)))
+                while True:
+                    candidate_ancestor_abs_dirs.add(cur)
+                    if cur == repo_norm:
+                        break
+                    parent_dir = norm_path(os.path.dirname(cur))
+                    if parent_dir == cur:
+                        break
+                    cur = parent_dir
+
+        def process_directory(abs_dir_path: str) -> list[ls_types.UnifiedSymbolInformation]:
+            rel_dir_path: str | None
+            try:
+                rel_dir_path = str(Path(abs_dir_path).relative_to(self.repository_root_path))
+            except ValueError:
+                rel_dir_path = None
+            if rel_dir_path and self.is_ignored_path(rel_dir_path):
+                return []
+
+            if not scan_all_directories and norm_path(abs_dir_path) not in candidate_ancestor_abs_dirs:
+                return []
+
+            result = []
+            try:
+                contained_dir_or_file_entries = os.scandir(abs_dir_path)
+            except OSError:
+                return []
+
+            package_symbol = ls_types.UnifiedSymbolInformation(
+                name=os.path.basename(abs_dir_path),
+                kind=ls_types.SymbolKind.Package,
+                location=ls_types.Location(
+                    uri=str(pathlib.Path(abs_dir_path).as_uri()),
+                    range={"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                    absolutePath=str(abs_dir_path),
+                    relativePath=os.path.relpath(abs_dir_path, self.repository_root_path),
+                ),
+                children=[],
+            )
+            result.append(package_symbol)
+
+            for entry in contained_dir_or_file_entries:
+                if not self.config.is_project_trusted and is_symlink_or_junction(entry):
+                    continue
+
+                entry_name = entry.name
+                entry_abs_path = entry.path
+
+                try:
+                    entry_rel_path = os.path.relpath(entry_abs_path, self.repository_root_path)
+                except ValueError:
+                    continue
+
+                is_dir = entry.is_dir()
+                if self.is_ignored_path(entry_rel_path, dir_entry=entry, check_path_for_ignored_dirnames=is_dir):
+                    continue
+
+                if is_dir:
+                    child_symbols = process_directory(entry_abs_path)
+                    package_symbol["children"].extend(child_symbols)
+                    for child in child_symbols:
+                        child["parent"] = package_symbol
+                elif entry.is_file():
+                    is_candidate = norm_path(entry_rel_path) in candidate_norm_rel_paths
+                    should_hydrate = is_candidate
+                    if not should_hydrate and file_match_predicate is not None:
+                        probe_file_symbol = ls_types.UnifiedSymbolInformation(
+                            name=os.path.splitext(entry_name)[0],
+                            kind=ls_types.SymbolKind.File,
+                            location=ls_types.Location(
+                                uri=str(pathlib.Path(entry_abs_path).as_uri()),
+                                range={"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                                absolutePath=str(entry_abs_path),
+                                relativePath=entry_rel_path,
+                            ),
+                            children=[],
+                            parent=package_symbol,
+                        )
+                        should_hydrate = file_match_predicate(probe_file_symbol)
+                    if not should_hydrate:
+                        continue
+
+                    with self._open_file_context(entry_rel_path, open_in_ls=False) as file_data:
+                        document_symbols = self.request_document_symbols(entry_rel_path, file_data)
+                        file_root_nodes = [r.copy() for r in document_symbols.root_symbols]
+                        file_range = self._get_range_from_file_content(file_data.contents)
+                        file_symbol = ls_types.UnifiedSymbolInformation(
+                            name=os.path.splitext(entry_name)[0],
+                            kind=ls_types.SymbolKind.File,
+                            range=file_range,
+                            selectionRange=file_range,
+                            location=ls_types.Location(
+                                uri=str(pathlib.Path(entry_abs_path).as_uri()),
+                                range=file_range,
+                                absolutePath=str(entry_abs_path),
+                                relativePath=entry_rel_path,
+                            ),
+                            children=file_root_nodes,
+                            parent=package_symbol,
+                        )
+                        for child in file_root_nodes:
+                            child["parent"] = file_symbol
+                    package_symbol["children"].append(file_symbol)
+
+            return result
+
+        narrowed_result = []
+        for root in self.config.get_absolute_workspace_folders(self.repository_root_path):
+            narrowed_result.extend(process_directory(root))
+        return narrowed_result
+
     @staticmethod
     def _get_range_from_file_content(file_content: str) -> ls_types.Range:
         """
@@ -4201,6 +4463,29 @@ class SolidLanguageServer(ABC):
         per-category tri-state completeness. Unsupported by default unless overridden.
         """
         return FieldPathUsagesResult.unsupported(f"Struct field-path usage analysis is not supported by {type(self).__name__}.")
+
+    def request_outgoing_calls_with_status(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+    ) -> OutgoingCallsResult:
+        """
+        Requests depth-1 outgoing calls (workspace callees, external callees, and unresolved call sites)
+        with tri-state completeness. Unsupported by default unless overridden.
+        """
+        return OutgoingCallsResult.unsupported(f"Outgoing-calls analysis is not supported by {type(self).__name__}.")
+
+    def supports_workspace_symbols_narrowing(self) -> bool:
+        """Whether this language server supports indexed workspace-symbol candidate narrowing."""
+        return False
+
+    def request_workspace_symbols_with_status(self, query: str = "") -> WorkspaceSymbolsResult:
+        """
+        Requests indexed workspace symbol candidates with tri-state completeness metadata.
+        Unsupported by default unless overridden by a language server implementation.
+        """
+        return WorkspaceSymbolsResult.unsupported(f"Workspace-symbol narrowing is not supported by {type(self).__name__}.")
 
     def request_defining_symbol(
         self,

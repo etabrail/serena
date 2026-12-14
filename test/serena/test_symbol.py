@@ -1276,3 +1276,463 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation() -> None
         )
     assert captured_calls == [("run.m", 12, 26)]
     assert res_obj.result is partial_res
+
+
+def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
+    import json
+    from unittest.mock import MagicMock, patch
+
+    from serena.config.context_mode import SerenaAgentMode
+    from serena.repl.api.lsp_api import LspApi, LspOutgoingCalls, LspOutgoingCallsRenderer
+    from serena.tools import FindOutgoingCallsTool, ToolRegistry
+    from serena.tools.tools_base import ToolMarkerOptional
+    from solidlsp.ls import (
+        OutgoingCallerInfo,
+        OutgoingCallsResult,
+        OutgoingExternalCallee,
+        OutgoingUnresolvedCall,
+        OutgoingWorkspaceCallee,
+    )
+
+    # 1. Optional tool registration and JetBrains mode exclusion
+    registry = ToolRegistry()
+    assert registry.get_tool_class_by_name("find_outgoing_calls") is FindOutgoingCallsTool
+    assert issubclass(FindOutgoingCallsTool, ToolMarkerOptional)
+    assert FindOutgoingCallsTool in registry.get_tool_classes_optional()
+    assert FindOutgoingCallsTool.get_name_from_cls() == "find_outgoing_calls"
+    jb_mode = SerenaAgentMode.from_name_internal("jetbrains")
+    assert "find_outgoing_calls" in jb_mode.excluded_tools
+
+    mock_agent = MagicMock()
+    mock_agent.serena_config.default_max_tool_answer_chars = 100_000
+
+    r_caller = {"start": {"line": 0, "character": 0}, "end": {"line": 20, "character": 3}}
+    r_sel = {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 16}}
+    r_from_1 = {"start": {"line": 3, "character": 4}, "end": {"line": 3, "character": 16}}
+    r_from_2 = {"start": {"line": 7, "character": 4}, "end": {"line": 7, "character": 16}}
+
+    complete_res = OutgoingCallsResult(
+        status="complete",
+        caller=OutgoingCallerInfo(
+            uri="file:///repo/compile.m",
+            relative_path="matlab/src/+aa/+scenario/compile.m",
+            name="compile",
+            qualified_name="aa.scenario.compile",
+            kind="function",
+            range=r_caller,
+            selection_range=r_sel,
+        ),
+        workspace_callees=[
+            OutgoingWorkspaceCallee(
+                uri="file:///repo/normalizeSpec.m",
+                relative_path="matlab/src/+aa/+scenario/normalizeSpec.m",
+                name="normalizeSpec",
+                qualified_name="aa.scenario.normalizeSpec",
+                kind="function",
+                range=r_caller,
+                selection_range=r_sel,
+                edge_kinds=["direct_call"],
+                is_virtual_dispatch=False,
+                from_ranges=[r_from_1, r_from_2],
+                expressions=["aa.scenario.normalizeSpec"],
+            )
+        ],
+        external_callees=[
+            OutgoingExternalCallee(
+                qualified_name="isfield",
+                kind="builtin",
+                edge_kinds=["direct_call"],
+                is_virtual_dispatch=False,
+                from_ranges=[r_from_1],
+                expressions=["isfield"],
+            )
+        ],
+        unresolved_calls=[],
+    )
+
+    # 2. Hiding external callees (include_external=False) does NOT downgrade status or emit WARNING
+    assert LspApi._format_outgoing_calls_completeness_warning(complete_res) is None
+    renderer = LspOutgoingCallsRenderer(mock_agent, max_answer_chars=-1)
+    rendered_no_ext = LspOutgoingCalls(complete_res, renderer, include_external=False, completeness_warning=None).represent()
+    assert not rendered_no_ext.startswith("WARNING:")
+    parsed_no_ext = json.loads(rendered_no_ext)
+    assert parsed_no_ext["status"] == "complete"
+    assert parsed_no_ext["external_callees_count"] == 1
+    assert "external_callees" not in parsed_no_ext
+    assert len(parsed_no_ext["workspace_callees"][0]["from_ranges"]) == 2
+    assert parsed_no_ext["workspace_callees"][0]["from_lines"] == [3, 7]
+
+    # include_external=True includes external_callees
+    rendered_with_ext = LspOutgoingCalls(complete_res, renderer, include_external=True, completeness_warning=None).represent()
+    parsed_with_ext = json.loads(rendered_with_ext)
+    assert len(parsed_with_ext["external_callees"]) == 1
+    assert parsed_with_ext["external_callees"][0]["qualified_name"] == "isfield"
+
+    # 3. Partial status renders WARNING and preserves unresolved_calls even when include_external=False & tiny budget
+    partial_res = OutgoingCallsResult(
+        status="partial",
+        reason="Outgoing calls are partial due to 1 unresolved call site(s) (1 untyped_receiver).",
+        caller=complete_res.caller,
+        workspace_callees=complete_res.workspace_callees,
+        external_callees=complete_res.external_callees,
+        unresolved_calls=[
+            OutgoingUnresolvedCall(
+                range=r_from_2,
+                expression="u.compute",
+                kind="untyped_receiver",
+                reason='Receiver "u" has no statically known class type.',
+            )
+        ],
+    )
+    warning = LspApi._format_outgoing_calls_completeness_warning(partial_res)
+    assert warning is not None and warning.startswith("WARNING: Outgoing-calls results are partial")
+    rendered_partial = LspOutgoingCalls(partial_res, renderer, include_external=False, completeness_warning=warning).represent()
+    assert rendered_partial.startswith(warning + "\n")
+    parsed_partial = json.loads(rendered_partial.split("\n", 1)[1])
+    assert len(parsed_partial["unresolved_calls"]) == 1
+    assert parsed_partial["unresolved_calls"][0]["kind"] == "untyped_receiver"
+
+    tiny_renderer = LspOutgoingCallsRenderer(mock_agent, max_answer_chars=60)
+    rendered_tiny = LspOutgoingCalls(partial_res, tiny_renderer, include_external=False, completeness_warning=warning).represent()
+    assert warning in rendered_tiny
+
+    # 4. LspApi.find_outgoing_calls syncs FS and passes name_path / "<file>" cleanly
+    mock_project = MagicMock()
+    mock_agent.get_active_project_or_raise.return_value = mock_project
+    mock_agent.get_language_backend.return_value.is_lsp.return_value = True
+    retriever = MagicMock()
+    retriever.find_outgoing_calls.return_value = complete_res
+    api = LspApi(mock_agent)
+    with patch.object(api, "_create_symbol_retriever", return_value=retriever):
+        out_obj = api.find_outgoing_calls("<file>", "matlab/startup.m", include_external=True)
+    mock_project.validate_relative_path.assert_called_once_with("matlab/startup.m")
+    mock_project.ls_sync_file_system_changes.assert_called_once()
+    retriever.find_outgoing_calls.assert_called_once_with(name_path="<file>", relative_file_path="matlab/startup.m")
+    assert out_obj.result is complete_res
+    assert out_obj.include_external is True
+
+
+class TestWave11MatlabQualificationAndAtClassProjection:
+    """Wave 11: MATLAB package qualification, canonical matching, concrete-over-prototype dedup,
+    projection-only @Class sibling unification, and downstream cross-file guards.
+    """
+
+    @staticmethod
+    def _make_sym(
+        name: str,
+        kind: SymbolKind,
+        rel_path: str,
+        *,
+        line: int = 0,
+        end_line: int = 5,
+        children: list[ls_types.UnifiedSymbolInformation] | None = None,
+        overload_idx: int | None = None,
+    ) -> ls_types.UnifiedSymbolInformation:
+        import os
+
+        raw: ls_types.UnifiedSymbolInformation = {
+            "name": name,
+            "kind": kind,
+            "location": {
+                "uri": f"file:///repo/{rel_path.replace(os.sep, '/')}",
+                "relativePath": rel_path,
+                "absolutePath": f"/repo/{rel_path.replace(os.sep, '/')}",
+                "range": {
+                    "start": {"line": line, "character": 0},
+                    "end": {"line": end_line, "character": 3},
+                },
+            },
+            "selectionRange": {
+                "start": {"line": line, "character": 9},
+                "end": {"line": line, "character": 9 + len(name)},
+            },
+            "children": list(children or []),
+        }
+        if overload_idx is not None:
+            raw["overload_idx"] = overload_idx
+        for child in raw["children"]:
+            child["parent"] = raw
+        return raw
+
+    def test_parse_matlab_file_context_layouts(self) -> None:
+        from serena.util.matlab_qualification import parse_matlab_file_context
+
+        ctx_pkg = parse_matlab_file_context("matlab/src/+aa/+scenario/compile.m")
+        assert ctx_pkg.package_parts == ("aa", "scenario")
+        assert ctx_pkg.class_folder is None
+        assert ctx_pkg.file_stem == "compile"
+        assert ctx_pkg.is_classdef_file is False
+        assert ctx_pkg.is_private is False
+
+        ctx_non_contig = parse_matlab_file_context("+outer/src/+inner/fn.m")
+        assert ctx_non_contig.package_parts == ("inner",)
+
+        ctx_cls = parse_matlab_file_context("matlab/src/+pkg/@Widget/Widget.m")
+        assert ctx_cls.package_parts == ("pkg",)
+        assert ctx_cls.class_folder == "Widget"
+        assert ctx_cls.is_classdef_file is True
+        assert ctx_cls.is_private is False
+
+        ctx_method = parse_matlab_file_context("matlab/src/+pkg/@Widget/helper.m")
+        assert ctx_method.package_parts == ("pkg",)
+        assert ctx_method.class_folder == "Widget"
+        assert ctx_method.is_classdef_file is False
+        assert ctx_method.is_private is False
+
+        for priv_path in (
+            "matlab/src/private/a.m",
+            "matlab/src/+pkg/private/b.m",
+            "matlab/src/+pkg/@Widget/private/c.m",
+            "matlab/src/private/+pkg/d.m",
+        ):
+            assert parse_matlab_file_context(priv_path).is_private is True
+
+    def test_qualified_name_and_query_parity_matrix(self) -> None:
+        from serena.util.matlab_qualification import MatlabQualifiedPatternMatcher, compute_matlab_qualified_name
+
+        # 1. +aa/+scenario/compile.m: primary compile (nested inner), file-local buildResult (nested outer->sub)
+        compile_path = "matlab/src/+aa/+scenario/compile.m"
+        inner_raw = self._make_sym("inner", SymbolKind.Function, compile_path, line=3, end_line=5)
+        compile_raw = self._make_sym("compile", SymbolKind.Function, compile_path, line=0, end_line=10, children=[inner_raw])
+        sub_raw = self._make_sym("sub", SymbolKind.Function, compile_path, line=16, end_line=18)
+        outer_raw = self._make_sym("buildResult", SymbolKind.Function, compile_path, line=12, end_line=20, children=[sub_raw])
+
+        compile_sym = LanguageServerSymbol(compile_raw)
+        inner_sym = LanguageServerSymbol(inner_raw)
+        build_sym = LanguageServerSymbol(outer_raw)
+        sub_sym = LanguageServerSymbol(sub_raw)
+
+        assert compute_matlab_qualified_name(compile_sym) == "aa.scenario.compile"
+        assert compute_matlab_qualified_name(inner_sym) == "aa.scenario.compile/inner"
+        assert compute_matlab_qualified_name(build_sym) == "aa.scenario.compile/buildResult"
+        assert compute_matlab_qualified_name(sub_sym) == "aa.scenario.compile/buildResult/sub"
+
+        # 2. +testutil/typedJsonCodec.m: classdef encode vs file-local encodeStruct outside classdef
+        codec_path = "matlab/tests/+testutil/typedJsonCodec.m"
+        encode_raw = self._make_sym("encode", SymbolKind.Method, codec_path, line=5, end_line=20)
+        codec_cls_raw = self._make_sym("typedJsonCodec", SymbolKind.Class, codec_path, line=0, end_line=40, children=[encode_raw])
+        encode_struct_raw = self._make_sym("encodeStruct", SymbolKind.Function, codec_path, line=60, end_line=80)
+
+        codec_cls = LanguageServerSymbol(codec_cls_raw)
+        encode_sym = LanguageServerSymbol(encode_raw)
+        encode_struct_sym = LanguageServerSymbol(encode_struct_raw)
+
+        assert compute_matlab_qualified_name(codec_cls) == "testutil.typedJsonCodec"
+        assert compute_matlab_qualified_name(encode_sym) == "testutil.typedJsonCodec.encode"
+        assert compute_matlab_qualified_name(encode_struct_sym) == "testutil.typedJsonCodec/encodeStruct"
+
+        # 3. +pkg/@Widget: Widget.m with get.Prop, set.Prop, converter pkg.Type; helper.m with helper + localHelper
+        widget_cls_path = "matlab/src/+pkg/@Widget/Widget.m"
+        get_prop_raw = self._make_sym("get.Prop", SymbolKind.Method, widget_cls_path, line=4, end_line=6)
+        conv_raw = self._make_sym("pkg.Type", SymbolKind.Method, widget_cls_path, line=8, end_line=10)
+        ov_raw = self._make_sym("over", SymbolKind.Method, widget_cls_path, line=12, end_line=14, overload_idx=1)
+        self._make_sym("Widget", SymbolKind.Class, widget_cls_path, line=0, end_line=20, children=[get_prop_raw, conv_raw, ov_raw])
+        get_prop_sym = LanguageServerSymbol(get_prop_raw)
+        conv_sym = LanguageServerSymbol(conv_raw)
+        ov_sym = LanguageServerSymbol(ov_raw)
+
+        helper_path = "matlab/src/+pkg/@Widget/helper.m"
+        helper_sym = LanguageServerSymbol(self._make_sym("helper", SymbolKind.Method, helper_path, line=0, end_line=5))
+        local_helper_sym = LanguageServerSymbol(self._make_sym("localHelper", SymbolKind.Function, helper_path, line=7, end_line=10))
+
+        assert compute_matlab_qualified_name(get_prop_sym) == "pkg.Widget.get.Prop"
+        assert compute_matlab_qualified_name(conv_sym) == "pkg.Widget.pkg.Type"
+        assert compute_matlab_qualified_name(helper_sym) == "pkg.Widget.helper"
+        assert compute_matlab_qualified_name(local_helper_sym) == "pkg.Widget.helper/localHelper"
+
+        # 4. private/ files and non-qualified kinds return None
+        priv_sym = LanguageServerSymbol(self._make_sym("secret", SymbolKind.Function, "matlab/src/+pkg/private/secret.m"))
+        section_sym = LanguageServerSymbol(self._make_sym("Setup", SymbolKind.Module, compile_path))
+        root_fn_sym = LanguageServerSymbol(self._make_sym("run", SymbolKind.Function, "matlab/run.m"))
+        assert compute_matlab_qualified_name(priv_sym) is None
+        assert compute_matlab_qualified_name(section_sym) is None
+        assert compute_matlab_qualified_name(root_fn_sym) is None
+
+        # Positive matches
+        assert MatlabQualifiedPatternMatcher("aa.scenario.compile").matches_ls_symbol(compile_sym)
+        assert MatlabQualifiedPatternMatcher("/aa.scenario.compile").matches_ls_symbol(compile_sym)
+        assert MatlabQualifiedPatternMatcher("aa/scenario/compile").matches_ls_symbol(compile_sym)
+        assert MatlabQualifiedPatternMatcher("aa.scenario.compile/buildResult").matches_ls_symbol(build_sym)
+        assert MatlabQualifiedPatternMatcher("aa.scenario.compile/buildResult/sub").matches_ls_symbol(sub_sym)
+        assert MatlabQualifiedPatternMatcher("testutil.typedJsonCodec.encode").matches_ls_symbol(encode_sym)
+        assert MatlabQualifiedPatternMatcher("testutil.typedJsonCodec/encode").matches_ls_symbol(encode_sym)
+        assert MatlabQualifiedPatternMatcher("testutil.typedJsonCodec/encodeStruct").matches_ls_symbol(encode_struct_sym)
+        assert MatlabQualifiedPatternMatcher("Widget/helper").matches_ls_symbol(helper_sym)
+        assert MatlabQualifiedPatternMatcher("pkg.Widget.helper").matches_ls_symbol(helper_sym)
+        assert MatlabQualifiedPatternMatcher("pkg.Widget.helper/localHelper").matches_ls_symbol(local_helper_sym)
+        assert MatlabQualifiedPatternMatcher("pkg.Widget.get.Prop").matches_ls_symbol(get_prop_sym)
+        assert MatlabQualifiedPatternMatcher("pkg.Widget/get.Prop").matches_ls_symbol(get_prop_sym)
+        assert MatlabQualifiedPatternMatcher("pkg.Widget.pkg.Type").matches_ls_symbol(conv_sym)
+        assert MatlabQualifiedPatternMatcher("pkg.Widget.over[1]").matches_ls_symbol(ov_sym)
+        assert MatlabQualifiedPatternMatcher("testutil.typedJsonCodec.enc", substring_matching=True).matches_ls_symbol(encode_sym)
+        assert MatlabQualifiedPatternMatcher("pkg.Widget.get.", substring_matching=True).matches_ls_symbol(get_prop_sym)
+
+        # Strict negative matches (case sensitivity, `/` boundary, anchored root, overload, private/, non-final substring)
+        assert not MatlabQualifiedPatternMatcher("aa.Scenario.compile").matches_ls_symbol(compile_sym)
+        assert not MatlabQualifiedPatternMatcher("/scenario.compile").matches_ls_symbol(compile_sym)
+        assert not MatlabQualifiedPatternMatcher("aa.scenario.buildResult").matches_ls_symbol(build_sym)
+        assert not MatlabQualifiedPatternMatcher("aa.scenario/buildResult").matches_ls_symbol(build_sym)
+        assert not MatlabQualifiedPatternMatcher("testutil.typedJsonCodec.encodeStruct").matches_ls_symbol(encode_struct_sym)
+        assert not MatlabQualifiedPatternMatcher("pkg.Widget.over[0]").matches_ls_symbol(ov_sym)
+        assert not MatlabQualifiedPatternMatcher("pkg.secret").matches_ls_symbol(priv_sym)
+        assert not MatlabQualifiedPatternMatcher("test.typedJsonCodec.encode", substring_matching=True).matches_ls_symbol(encode_sym)
+
+    def test_concrete_over_prototype_dedup_and_find_unique_tiebreak(self) -> None:
+        from unittest.mock import patch
+
+        from serena.util.matlab_qualification import deduplicate_matlab_at_class_prototypes
+
+        cls_path_a = "src/+pkg/@Widget/Widget.m"
+        proto_a_raw = self._make_sym("helper", SymbolKind.Method, cls_path_a, line=3, end_line=3)
+        self._make_sym("Widget", SymbolKind.Class, cls_path_a, line=0, end_line=5, children=[proto_a_raw])
+        proto_a = LanguageServerSymbol(proto_a_raw)
+
+        concrete_a = LanguageServerSymbol(self._make_sym("helper", SymbolKind.Method, "src/+pkg/@Widget/helper.m", line=0, end_line=8))
+
+        # Different @Widget folder (other root) must NOT be deduplicated against pkg/@Widget
+        cls_path_b = "other/@Widget/Widget.m"
+        proto_b_raw = self._make_sym("helper", SymbolKind.Method, cls_path_b, line=3, end_line=3)
+        self._make_sym("Widget", SymbolKind.Class, cls_path_b, line=0, end_line=5, children=[proto_b_raw])
+        proto_b = LanguageServerSymbol(proto_b_raw)
+
+        # Workspace/directory query drops proto_a in favor of concrete_a, keeps proto_b
+        deduped = deduplicate_matlab_at_class_prototypes([proto_a, concrete_a, proto_b], within_relative_path=None, within_is_file=False)
+        assert deduped == [concrete_a, proto_b]
+
+        # Explicit file scope to @Widget/Widget.m keeps prototype stub
+        kept = deduplicate_matlab_at_class_prototypes([proto_a, concrete_a], within_relative_path=cls_path_a, within_is_file=True)
+        assert kept == [proto_a, concrete_a]
+
+        # find_unique exact qualified_name tiebreaker & ambiguity payload with relative_path + qualified_name
+        concrete_b = LanguageServerSymbol(self._make_sym("helper", SymbolKind.Method, "other/@Widget/helper.m", line=0, end_line=8))
+        project = MagicMock()
+        project.project_root = "/repo"
+        project.get_language_server_manager_or_raise.return_value = MagicMock()
+        retriever = LanguageServerSymbolRetriever(project)
+        with patch.object(retriever, "find", return_value=[concrete_a, concrete_b]):
+            unique = retriever.find_unique("pkg.Widget.helper")
+            assert unique is concrete_a
+            with pytest.raises(ValueError) as exc_info:
+                retriever.find_unique("helper")
+            err_msg = str(exc_info.value)
+            assert "pkg.Widget.helper" in err_msg
+            assert "relative_path" in err_msg
+
+    def test_projection_only_at_class_unification_compact_grouper_and_non_mutation(self, tmp_path) -> None:
+        import json
+        import os
+
+        from serena.repl.api.lsp_api import LspApi
+
+        at_widget_dir = tmp_path / "src" / "+pkg" / "@Widget"
+        at_widget_dir.mkdir(parents=True)
+        class_file = at_widget_dir / "Widget.m"
+        helper_file = at_widget_dir / "helper.m"
+        unproto_file = at_widget_dir / "unprototyped.m"
+        priv_dir = at_widget_dir / "private"
+        priv_dir.mkdir()
+        priv_file = priv_dir / "secret.m"
+        for f in (class_file, helper_file, unproto_file, priv_file):
+            f.write_text("% stub\n", encoding="utf-8")
+
+        class_rel = os.path.relpath(class_file, tmp_path)
+        helper_rel = os.path.relpath(helper_file, tmp_path)
+        unproto_rel = os.path.relpath(unproto_file, tmp_path)
+
+        inline_raw = self._make_sym("inlineMethod", SymbolKind.Method, class_rel, line=2, end_line=4)
+        proto_raw = self._make_sym("helper", SymbolKind.Method, class_rel, line=5, end_line=5)
+        cls_raw = self._make_sym("Widget", SymbolKind.Class, class_rel, line=0, end_line=7, children=[inline_raw, proto_raw])
+
+        helper_raw = self._make_sym("helper", SymbolKind.Method, helper_rel, line=0, end_line=6)
+        helper_local_raw = self._make_sym("localHelper", SymbolKind.Function, helper_rel, line=8, end_line=10)
+        unproto_raw = self._make_sym("unprototyped", SymbolKind.Method, unproto_rel, line=0, end_line=4)
+
+        mock_ls = MagicMock()
+        mock_ls.config.is_project_trusted = True
+        mock_ls.is_ignored_path.return_value = False
+        mock_ls.supports_workspace_symbols_narrowing.return_value = False
+
+        def fake_doc_symbols(rel: str):
+            norm = rel.replace("\\", "/")
+            if norm.endswith("helper.m"):
+                return MagicMock(root_symbols=[helper_raw, helper_local_raw])
+            if norm.endswith("unprototyped.m"):
+                return MagicMock(root_symbols=[unproto_raw])
+            return MagicMock(root_symbols=[cls_raw])
+
+        mock_ls.request_document_symbols.side_effect = fake_doc_symbols
+        mock_ls.request_full_symbol_tree.return_value = [cls_raw]
+        mock_ls.request_overview.return_value = {class_rel: [cls_raw]}
+
+        project = MagicMock()
+        project.project_root = str(tmp_path)
+        ls_mgr = MagicMock()
+        ls_mgr.get_language_server.return_value = mock_ls
+        ls_mgr.iter_language_servers.return_value = [mock_ls]
+        ls_mgr.has_suitable_ls_for_file.return_value = True
+        project.get_language_server_manager_or_raise.return_value = ls_mgr
+
+        agent = MagicMock()
+        agent.serena_config.default_max_tool_answer_chars = 10_000
+        agent.get_language_backend.return_value.is_lsp.return_value = True
+        agent.get_active_project_or_raise.return_value = project
+        api = LspApi(agent)
+
+        # 1. get_symbols_overview produces heterogeneous compact grouper without qualified_name
+        overview = json.loads(api.get_symbols_overview(class_rel).represent())
+        widget_methods = overview["Class"][0]["Widget"]["Method"]
+        assert "inlineMethod" in widget_methods
+        external_entries = [m for m in widget_methods if isinstance(m, dict)]
+        assert {e["name"] for e in external_entries} == {"helper", "unprototyped"}
+        assert all("relative_path" in e for e in external_entries)
+        assert all("qualified_name" not in e for e in external_entries)
+        # Prototype stub was replaced by concrete external helper (not duplicated), localHelper/private excluded
+        assert sum(1 for m in widget_methods if m == "helper" or (isinstance(m, dict) and m["name"] == "helper")) == 1
+        assert not any((isinstance(m, dict) and m["name"] == "localHelper") or m == "localHelper" for m in widget_methods)
+
+        # 2. Cached DocumentSymbols and sibling parent links were NEVER mutated
+        assert len(cls_raw["children"]) == 2
+        assert "parent" not in helper_raw
+        assert "parent" not in unproto_raw
+        assert LanguageServerSymbol(helper_raw).get_name_path() == "helper"
+
+        # 3. find_symbol(depth=1, max_matches=1) includes qualified_name, dynamic children do NOT trip max_matches=1
+        found = json.loads(api.find_symbol("pkg.Widget", depth=1, max_matches=1).represent())
+        assert len(found) == 1
+        assert found[0]["name_path"] == "Widget"
+        assert found[0]["qualified_name"] == "pkg.Widget"
+        found_methods = found[0]["children"]["Method"]
+        found_by_name = {m["name"]: m for m in found_methods}
+        assert set(found_by_name.keys()) == {"inlineMethod", "helper", "unprototyped"}
+        assert "relative_path" not in found_by_name["inlineMethod"]
+        assert found_by_name["helper"]["relative_path"] == helper_rel
+        assert found_by_name["unprototyped"]["relative_path"] == unproto_rel
+        project.ls_sync_file_system_changes.assert_called_once()
+
+        # 4. include_body=True forces depth=0 and skips sibling projection
+        found_body = json.loads(api.find_symbol("pkg.Widget", depth=1, include_body=True).represent())
+        assert "children" not in found_body[0]
+
+    def test_code_editor_and_lsp_api_reject_cross_file_symbol_resolution(self) -> None:
+        from unittest.mock import patch
+
+        from serena.code_editor import LanguageServerCodeEditor
+        from serena.repl.api.lsp_api import LspApi
+
+        other_sym = LanguageServerSymbol(self._make_sym("helper", SymbolKind.Method, "src/@Widget/helper.m"))
+        retriever = MagicMock()
+        retriever.project = MagicMock(project_root="/repo")
+        retriever.find_unique.return_value = other_sym
+
+        editor = LanguageServerCodeEditor(retriever)
+        with pytest.raises(ValueError, match="belongs to"):
+            editor._find_unique_symbol("helper", "src/@Widget/Widget.m")
+        with pytest.raises(ValueError, match="belongs to"):
+            editor.safe_delete_symbol("helper", "src/@Widget/Widget.m")
+
+        agent = MagicMock()
+        agent.get_active_project_or_raise.return_value = MagicMock()
+        api = LspApi(agent)
+        with patch.object(api, "_create_symbol_retriever", return_value=retriever):
+            with pytest.raises(ValueError, match="belongs to"):
+                api.safe_delete_symbol("helper", "src/@Widget/Widget.m")

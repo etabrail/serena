@@ -1996,3 +1996,392 @@ class TestMatlabLanguageServerWave9a:
             assert cls_res.status == "unsupported"
         finally:
             agent.on_shutdown()
+
+
+@pytest.mark.skipif(
+    not language_server_tests_enabled(LanguageServerId.MATLAB), reason="MATLAB tests are disabled (MATLAB installation not found)"
+)
+class TestMatlabLanguageServerWave10:
+    @pytest.mark.matlab
+    def test_matlab_wave10_outgoing_calls_live(self, tmp_path: Path) -> None:
+        """
+        Live end-to-end Wave 10 test against MATLAB LS + local MATLAB (including index_workspace=False):
+          1. Clean depth-1 outgoing calls from a package function calling another package function,
+             a static class method, local helpers, nested helpers (excluding nested body calls),
+             an arguments-block validator + default-value call, and a named function handle.
+          2. Hiding external callees (include_external=False) preserves status="complete" and reports
+             external_callees_count; include_external=True surfaces MATLAB builtins/validators.
+          3. Dynamic dispatch (eval / dynamic feval / indirect handle invocation / untyped receiver)
+             downgrades status to "partial" with WARNING banner and unresolved_calls.
+          4. Plain scripts work via name_path="<file>"; classdef headers return status="unsupported".
+        """
+        import json
+
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.project import Project
+        from serena.repl.api.lsp_api import LspApi
+        from serena.tools import FindOutgoingCallsTool
+        from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+        from solidlsp.ls_config import LanguageServerId
+        from test.conftest import create_default_serena_config
+
+        repo_root = tmp_path / "matlab_wave10_live"
+        (repo_root / "+pkg").mkdir(parents=True)
+
+        (repo_root / "+pkg" / "defaultGain.m").write_text(
+            "function g = defaultGain()\n    g = 2.0;\nend\n",
+            encoding="utf-8",
+        )
+        (repo_root / "+pkg" / "mathOps.m").write_text(
+            "classdef mathOps\n"
+            "    methods (Static)\n"
+            "        function y = scale(x, g)\n"
+            "            y = x .* g;\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "+pkg" / "orchestrate.m").write_text(
+            "function [y, fn] = orchestrate(x, gain)\n"
+            "    arguments\n"
+            "        x (1,:) double {mustBeFinite}\n"
+            "        gain (1,1) double = pkg.defaultGain()\n"
+            "    end\n"
+            "    s1 = pkg.mathOps.scale(x, gain);\n"
+            "    s2 = pkg.mathOps.scale(s1, 1.5);\n"
+            "    y = localAdjust(s2);\n"
+            "    y = nestedStep(y);\n"
+            "    fn = @localAdjust;\n"
+            "    function r = nestedStep(v)\n"
+            "        r = zeros(size(v)) + v;\n"
+            "    end\n"
+            "end\n"
+            "\n"
+            "function out = localAdjust(v)\n"
+            "    out = v + 1;\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "+pkg" / "dynamicCaller.m").write_text(
+            "function y = dynamicCaller(u, dynName)\n"
+            "    h = @pkg.defaultGain;\n"
+            "    a = h();\n"
+            "    b = u.compute(a);\n"
+            "    c = feval(dynName, b);\n"
+            "    y = c;\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "runScript.m").write_text(
+            "val = pkg.defaultGain();\n",
+            encoding="utf-8",
+        )
+
+        serena_cfg = create_default_serena_config()
+        serena_cfg.ls_specific_settings = {LanguageServerId.MATLAB: {"index_workspace": False}}
+        project = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(
+                project_name="matlab_wave10_live",
+                language_servers=[LanguageServerId.MATLAB],
+                included_optional_tools=["find_outgoing_calls"],
+                included_apis=["lsp.find_outgoing_calls"],
+            ),
+            serena_config=serena_cfg,
+        )
+        serena_cfg.projects = [RegisteredProject.from_project_instance(project)]
+
+        agent = SerenaAgent(project="matlab_wave10_live", serena_config=serena_cfg)
+        try:
+            agent.execute_task(lambda: None)
+            ls = agent.get_active_project_or_raise().get_language_server_manager_or_raise().get_language_server("+pkg/orchestrate.m")
+            assert isinstance(ls, MatlabLanguageServer)
+            if os.environ.get("MATLAB_EXTENSION_PATH"):
+                assert ls.supports_outgoing_calls_for_server(), (
+                    "Configured MATLAB_EXTENSION_PATH must negotiate experimental.matlabCallHierarchy v1"
+                )
+            elif not ls.supports_outgoing_calls_for_server():
+                pytest.skip("Connected MATLAB LS does not advertise experimental.matlabCallHierarchy v1")
+
+            api = LspApi(agent)
+            tool = agent.get_tool(FindOutgoingCallsTool)
+
+            # 1. Clean depth-1 outgoing calls on `pkg.orchestrate` with include_external=False
+            out_no_ext = tool.apply(name_path="orchestrate", relative_path="+pkg/orchestrate.m", include_external=False)
+            assert not out_no_ext.startswith("WARNING:"), out_no_ext
+            data = json.loads(out_no_ext)
+            assert data["status"] == "complete", data
+            assert data["caller"]["qualified_name"] == "pkg.orchestrate"
+            assert data["external_callees_count"] >= 1
+            assert "external_callees" not in data
+
+            ws_by_qname = {c["qualified_name"]: c for c in data["workspace_callees"]}
+            assert "pkg.defaultGain" in ws_by_qname, ws_by_qname
+            assert "pkg.mathOps.scale" in ws_by_qname, ws_by_qname
+            assert len(ws_by_qname["pkg.mathOps.scale"]["from_ranges"]) == 2
+            assert "pkg.orchestrate/localAdjust" in ws_by_qname, ws_by_qname
+            assert set(ws_by_qname["pkg.orchestrate/localAdjust"]["edge_kinds"]) == {"direct_call", "function_handle"}
+            assert "pkg.orchestrate/nestedStep" in ws_by_qname, ws_by_qname
+
+            # 2. include_external=True surfaces `mustBeFinite` (arguments_validator) and does NOT include nestedStep's `zeros`
+            out_ext = json.loads(tool.apply(name_path="orchestrate", relative_path="+pkg/orchestrate.m", include_external=True))
+            ext_by_name = {c["qualified_name"]: c for c in out_ext["external_callees"]}
+            assert "mustBeFinite" in ext_by_name, ext_by_name
+            assert "arguments_validator" in ext_by_name["mustBeFinite"]["edge_kinds"]
+            assert "zeros" not in ext_by_name, f"Nested function callee leaked to outer caller: {ext_by_name}"
+
+            # 3. Dynamic caller reports partial with WARNING and all 3 unresolved kinds
+            dyn_out = tool.apply(name_path="dynamicCaller", relative_path="+pkg/dynamicCaller.m", include_external=False)
+            assert dyn_out.startswith("WARNING: Outgoing-calls results are partial"), dyn_out
+            dyn_data = json.loads(dyn_out.split("\n", 1)[1])
+            unresolved_kinds = {u["kind"] for u in dyn_data["unresolved_calls"]}
+            assert {"indirect_handle_call", "untyped_receiver", "dynamic_dispatch"}.issubset(unresolved_kinds), dyn_data
+
+            # 4. Script via `<file>` works; classdef header returns unsupported
+            script_res = api.find_outgoing_calls("<file>", "runScript.m").result
+            assert script_res.status == "complete"
+            assert script_res.caller is not None and script_res.caller.kind == "script"
+            assert any(c.qualified_name == "pkg.defaultGain" for c in script_res.workspace_callees)
+
+            cls_res = api.find_outgoing_calls("mathOps", "+pkg/mathOps.m").result
+            assert cls_res.status == "unsupported"
+        finally:
+            agent.on_shutdown()
+
+
+@pytest.mark.matlab
+class TestMatlabLanguageServerWave11:
+    """Live end-to-end Wave 11 tests: MATLAB package-qualified & @Class-unified find_symbol,
+    forced fast-path vs. forced fallback equivalence, and zero unrelated documentSymbol hydration.
+    """
+
+    def test_wave11_package_qualified_at_class_unified_and_fast_path_equivalence(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import json
+        from typing import Any
+
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.project import Project
+        from serena.repl.api.lsp_api import LspApi
+        from serena.tools.symbol_tools import FindSymbolTool, GetSymbolsOverviewTool
+        from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+        from solidlsp.ls_config import LanguageServerId
+        from solidlsp.ls_types import SymbolKind
+        from test.conftest import create_default_serena_config
+
+        repo_root = tmp_path / "wave11_repo"
+        (repo_root / "matlab" / "src" / "+aa" / "+scenario").mkdir(parents=True)
+        (repo_root / "matlab" / "src" / "+aa" / "+internal").mkdir(parents=True)
+        (repo_root / "matlab" / "tests" / "+testutil").mkdir(parents=True)
+        (repo_root / "matlab" / "src" / "+pkg" / "@Widget").mkdir(parents=True)
+        (repo_root / "matlab" / "src" / "+pkg" / "private").mkdir(parents=True)
+
+        (repo_root / "matlab" / "src" / "+aa" / "+scenario" / "compile.m").write_text(
+            "function out = compile(x)\n"
+            "    out = buildResult(inner(x));\n"
+            "    function v = inner(a)\n"
+            "        v = a + 1;\n"
+            "    end\n"
+            "end\n"
+            "\n"
+            "function r = buildResult(val)\n"
+            "    r = struct('value', val);\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "matlab" / "src" / "+aa" / "+internal" / "validate.m").write_text(
+            "classdef validate\n"
+            "    methods (Static)\n"
+            "        function finiteRealScalar(x)\n"
+            "            assert(isscalar(x) && isfinite(x));\n"
+            "        end\n"
+            "        function finiteRealVector(x)\n"
+            "            assert(isvector(x) && all(isfinite(x)));\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "matlab" / "tests" / "+testutil" / "typedJsonCodec.m").write_text(
+            "classdef typedJsonCodec\n"
+            "    methods (Static)\n"
+            "        function txt = encode(s)\n"
+            "            txt = encodeStruct(s);\n"
+            "        end\n"
+            "    end\n"
+            "end\n"
+            "\n"
+            "function txt = encodeStruct(s)\n"
+            "    txt = jsonencode(s);\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "matlab" / "src" / "+pkg" / "@Widget" / "Widget.m").write_text(
+            "classdef Widget\n"
+            "    properties\n"
+            "        Prop = 1\n"
+            "    end\n"
+            "    methods\n"
+            "        function v = get.Prop(obj)\n"
+            "            v = obj.Prop;\n"
+            "        end\n"
+            "        function y = inlineOp(obj, x)\n"
+            "            y = obj.Prop + x;\n"
+            "        end\n"
+            "        out = helper(obj, x)\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "matlab" / "src" / "+pkg" / "@Widget" / "helper.m").write_text(
+            "function out = helper(obj, x)\n"
+            "    out = localHelper(obj.Prop + x);\n"
+            "end\n"
+            "\n"
+            "function y = localHelper(v)\n"
+            "    y = v * 2;\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "matlab" / "src" / "+pkg" / "@Widget" / "unprototyped.m").write_text(
+            "function out = unprototyped(obj, x)\n"
+            "    out = obj.Prop - x;\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "matlab" / "src" / "+pkg" / "private" / "secret.m").write_text(
+            "function y = secret(x)\n"
+            "    y = x + 42;\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "matlab" / "startup.m").write_text(
+            "% symbol-less startup script\n"
+            "disp('ready');\n",
+            encoding="utf-8",
+        )
+
+        serena_cfg = create_default_serena_config()
+        serena_cfg.ls_specific_settings = {LanguageServerId.MATLAB: {"index_workspace": True}}
+        project = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(
+                project_name="matlab_wave11_live",
+                language_servers=[LanguageServerId.MATLAB],
+            ),
+            serena_config=serena_cfg,
+        )
+        serena_cfg.projects = [RegisteredProject.from_project_instance(project)]
+
+        agent = SerenaAgent(project="matlab_wave11_live", serena_config=serena_cfg)
+        try:
+            agent.execute_task(lambda: None)
+            ls = (
+                agent.get_active_project_or_raise()
+                .get_language_server_manager_or_raise()
+                .get_language_server("matlab/src/+aa/+scenario/compile.m")
+            )
+            assert isinstance(ls, MatlabLanguageServer)
+            if os.environ.get("MATLAB_EXTENSION_PATH"):
+                assert ls.supports_workspace_symbols_narrowing(), (
+                    "Configured MATLAB_EXTENSION_PATH must negotiate experimental.matlabWorkspaceSymbols v1"
+                )
+            elif not ls.supports_workspace_symbols_narrowing():
+                pytest.skip("Connected MATLAB LS does not advertise experimental.matlabWorkspaceSymbols v1")
+
+            api = LspApi(agent)
+            find_tool = agent.get_tool(FindSymbolTool)
+            overview_tool = agent.get_tool(GetSymbolsOverviewTool)
+
+            # 1. Verify zero unrelated documentSymbol hydrations on qualified unscoped queries
+            hydrated_files: list[str] = []
+            orig_req_doc = ls.request_document_symbols
+
+            def spy_request_document_symbols(rel_path: str, file_buffer=None):
+                hydrated_files.append(rel_path.replace("\\", "/"))
+                return orig_req_doc(rel_path, file_buffer)
+
+            monkeypatch.setattr(ls, "request_document_symbols", spy_request_document_symbols)
+
+            compile_res = json.loads(find_tool.apply("aa.scenario.compile"))
+            assert len(compile_res) == 1
+            assert compile_res[0]["name_path"] == "compile"
+            assert compile_res[0]["qualified_name"] == "aa.scenario.compile"
+            assert hydrated_files == ["matlab/src/+aa/+scenario/compile.m"], hydrated_files
+
+            hydrated_files.clear()
+            unproto_res = json.loads(find_tool.apply("pkg.Widget.unprototyped"))
+            assert len(unproto_res) == 1
+            assert unproto_res[0]["name_path"] == "unprototyped"
+            assert unproto_res[0]["qualified_name"] == "pkg.Widget.unprototyped"
+            assert hydrated_files == ["matlab/src/+pkg/@Widget/unprototyped.m"], hydrated_files
+
+            monkeypatch.setattr(ls, "request_document_symbols", orig_req_doc)
+
+            # 2. Primary acceptance check: forced fast-path vs. forced fallback equivalence matrix
+            query_matrix: list[dict[str, Any]] = [
+                {"name_path_pattern": "aa.scenario.compile"},
+                {"name_path_pattern": "aa.internal.validate.finiteRealScalar"},
+                {"name_path_pattern": "aa.internal.validate/finiteRealScalar"},
+                {"name_path_pattern": "aa.scenario.compile/buildResult"},
+                {"name_path_pattern": "aa.scenario.buildResult"},
+                {"name_path_pattern": "testutil.typedJsonCodec.encode"},
+                {"name_path_pattern": "testutil.typedJsonCodec/encodeStruct"},
+                {"name_path_pattern": "testutil.typedJsonCodec.encodeStruct"},
+                {"name_path_pattern": "aa.internal.validate.finite", "substring_matching": True},
+                {"name_path_pattern": "pkg.Widget", "depth": 1},
+                {"name_path_pattern": "pkg.Widget", "depth": 1, "include_body": True},
+                {"name_path_pattern": "pkg.Widget.helper"},
+                {"name_path_pattern": "Widget/helper"},
+                {"name_path_pattern": "pkg.Widget.unprototyped"},
+                {"name_path_pattern": "Widget/unprototyped"},
+                {"name_path_pattern": "pkg.Widget.get.Prop"},
+                {"name_path_pattern": "pkg.Widget.helper/localHelper"},
+                {"name_path_pattern": "compile"},
+                {"name_path_pattern": "compile", "include_kinds": [int(SymbolKind.Function)]},
+                {"name_path_pattern": "startup"},
+                {"name_path_pattern": "secret"},
+                {"name_path_pattern": "pkg.secret"},
+            ]
+
+            for q in query_matrix:
+                fast_out = json.loads(find_tool.apply(**q))
+                with monkeypatch.context() as mp:
+                    mp.setattr(ls, "supports_workspace_symbols_narrowing", lambda: False)
+                    fallback_out = json.loads(find_tool.apply(**q))
+                assert fast_out == fallback_out, f"Fast-path/fallback mismatch for query {q!r}:\nfast={fast_out}\nfallback={fallback_out}"
+
+            # 3. Verify key positive & negative semantics directly
+            assert json.loads(find_tool.apply("aa.scenario.buildResult")) == []
+            assert json.loads(find_tool.apply("testutil.typedJsonCodec.encodeStruct")) == []
+            assert json.loads(find_tool.apply("pkg.secret")) == []
+            assert len(json.loads(find_tool.apply("aa.internal.validate.finite", substring_matching=True))) == 2
+
+            # 4. Concrete-over-prototype dedup: unscoped returns @Widget/helper.m; file-scoped to Widget.m keeps prototype
+            helper_unscoped = json.loads(find_tool.apply("pkg.Widget.helper"))
+            assert len(helper_unscoped) == 1
+            assert helper_unscoped[0]["relative_path"].replace("\\", "/") == "matlab/src/+pkg/@Widget/helper.m"
+
+            helper_in_classdef = json.loads(
+                find_tool.apply("helper", relative_path="matlab/src/+pkg/@Widget/Widget.m")
+            )
+            assert len(helper_in_classdef) == 1
+            assert helper_in_classdef[0]["relative_path"].replace("\\", "/") == "matlab/src/+pkg/@Widget/Widget.m"
+
+            # 5. Unified @Widget overview includes inline, prototyped concrete helper, and unprototyped sibling
+            widget_overview = json.loads(overview_tool.apply("matlab/src/+pkg/@Widget/Widget.m"))
+            methods = widget_overview["Class"][0]["Widget"]["Method"]
+            assert "inlineOp" in methods
+            assert "get.Prop" in methods
+            ext_methods = {m["name"]: m["relative_path"].replace("\\", "/") for m in methods if isinstance(m, dict)}
+            assert ext_methods["helper"] == "matlab/src/+pkg/@Widget/helper.m"
+            assert ext_methods["unprototyped"] == "matlab/src/+pkg/@Widget/unprototyped.m"
+            assert api.find_symbol("pkg.Widget", depth=1, max_matches=1).symbols[0].name == "Widget"
+        finally:
+            agent.on_shutdown()

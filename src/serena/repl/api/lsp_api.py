@@ -26,6 +26,7 @@ from serena.tools import (
     FindDeclarationTool,
     FindFieldPathUsagesTool,
     FindImplementationsTool,
+    FindOutgoingCallsTool,
     FindReferencingSymbolsTool,
     FindSymbolTool,
     GetDiagnosticsForFileTool,
@@ -35,8 +36,17 @@ from serena.tools import (
     RestartLanguageServerTool,
     SafeDeleteSymbol,
 )
+from serena.util.matlab_qualification import has_matlab_at_class_classdef_symbol, normalize_platform_path
 from serena.util.text_utils import TextOutputUtils, find_text_coordinates
-from solidlsp.ls import FieldPathCategoryResult, FieldPathOccurrence, FieldPathUsagesResult, SafeDeletePlanResult
+from solidlsp.ls import (
+    FieldPathCategoryResult,
+    FieldPathOccurrence,
+    FieldPathUsagesResult,
+    OutgoingCallsResult,
+    OutgoingExternalCallee,
+    OutgoingWorkspaceCallee,
+    SafeDeletePlanResult,
+)
 from solidlsp.ls_utils import TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
 
@@ -188,6 +198,7 @@ class LspSymbol(RepresentableViaRenderer):
 @dataclass(kw_only=True)
 class SymbolOutputParams:
     name_path: bool = True
+    qualified_name: bool = False
     name: bool = False
     kind: bool = False
     location: bool = False
@@ -232,6 +243,7 @@ class LspSymbolCollectionRenderer(Renderer[LspSymbolCollection]):
             s.to_dict(
                 kind=p.kind,
                 name_path=p.name_path,
+                qualified_name=p.qualified_name,
                 name=p.name,
                 location=p.location,
                 relative_path=p.relative_path,
@@ -625,6 +637,220 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
         return rendered
 
 
+class LspOutgoingCalls(RepresentableViaRenderer):
+    """Structured depth-1 outgoing calls result with tri-state completeness metadata."""
+
+    result: OutgoingCallsResult
+    include_external: bool
+    completeness_warning: str | None
+
+    def __init__(
+        self,
+        result: OutgoingCallsResult,
+        renderer: "LspOutgoingCallsRenderer",
+        *,
+        include_external: bool = False,
+        completeness_warning: str | None = None,
+    ):
+        super().__init__(renderer)
+        self.result = result
+        self.include_external = include_external
+        self.completeness_warning = completeness_warning
+
+
+class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
+    """
+    Renders depth-1 outgoing calls as compact JSON (0-based line numbers) preserving every
+    call-site `from_ranges` entry and always preserving completeness warnings and unresolved calls.
+    """
+
+    def __init__(self, agent: "SerenaAgent", max_answer_chars: int):
+        super().__init__(agent, max_answer_chars)
+
+    @staticmethod
+    def _serialize_range(r: Any) -> dict[str, Any]:
+        return {
+            "start": {"line": r["start"]["line"], "character": r["start"]["character"]},
+            "end": {"line": r["end"]["line"], "character": r["end"]["character"]},
+        }
+
+    def _serialize_workspace_callee(
+        self,
+        callee: OutgoingWorkspaceCallee,
+        *,
+        include_expressions: bool,
+        include_full_ranges: bool,
+    ) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "relative_path": callee.relative_path or callee.uri,
+            "name": callee.name,
+            "qualified_name": callee.qualified_name,
+            "kind": callee.kind,
+            "line": callee.selection_range["start"]["line"],
+            "body_lines": [callee.range["start"]["line"], callee.range["end"]["line"]],
+            "edge_kinds": list(callee.edge_kinds),
+            "is_virtual_dispatch": callee.is_virtual_dispatch,
+            "from_lines": [r["start"]["line"] for r in callee.from_ranges],
+        }
+        if include_full_ranges:
+            entry["from_ranges"] = [self._serialize_range(r) for r in callee.from_ranges]
+        if include_expressions:
+            entry["expressions"] = list(callee.expressions)
+        return entry
+
+    def _serialize_external_callee(
+        self,
+        callee: OutgoingExternalCallee,
+        *,
+        include_expressions: bool,
+        include_full_ranges: bool,
+    ) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "qualified_name": callee.qualified_name,
+            "kind": callee.kind,
+            "edge_kinds": list(callee.edge_kinds),
+            "is_virtual_dispatch": callee.is_virtual_dispatch,
+            "from_lines": [r["start"]["line"] for r in callee.from_ranges],
+        }
+        if callee.fs_path:
+            entry["fs_path"] = callee.fs_path
+        elif callee.uri:
+            entry["uri"] = callee.uri
+        if include_full_ranges:
+            entry["from_ranges"] = [self._serialize_range(r) for r in callee.from_ranges]
+        if include_expressions:
+            entry["expressions"] = list(callee.expressions)
+        return entry
+
+    def _build_payload(
+        self,
+        obj: LspOutgoingCalls,
+        *,
+        include_expressions: bool,
+        include_full_ranges: bool,
+        include_external: bool,
+    ) -> dict[str, Any]:
+        res = obj.result
+        payload: dict[str, Any] = {
+            "status": res.status,
+            "analysis_scope": res.analysis_scope,
+        }
+        if res.reason:
+            payload["reason"] = res.reason
+        if res.caller is not None:
+            payload["caller"] = {
+                "relative_path": res.caller.relative_path or res.caller.uri,
+                "name": res.caller.name,
+                "qualified_name": res.caller.qualified_name,
+                "kind": res.caller.kind,
+                "line": res.caller.selection_range["start"]["line"],
+                "body_lines": [res.caller.range["start"]["line"], res.caller.range["end"]["line"]],
+            }
+        payload["workspace_callees"] = [
+            self._serialize_workspace_callee(
+                c,
+                include_expressions=include_expressions,
+                include_full_ranges=include_full_ranges,
+            )
+            for c in res.workspace_callees
+        ]
+        payload["external_callees_count"] = len(res.external_callees)
+        if include_external:
+            payload["external_callees"] = [
+                self._serialize_external_callee(
+                    c,
+                    include_expressions=include_expressions,
+                    include_full_ranges=include_full_ranges,
+                )
+                for c in res.external_callees
+            ]
+        if res.unresolved_calls:
+            unresolved: list[dict[str, Any]] = []
+            for u in res.unresolved_calls:
+                u_dict: dict[str, Any] = {
+                    "line": u.range["start"]["line"],
+                    "kind": u.kind,
+                    "reason": u.reason,
+                }
+                if include_full_ranges:
+                    u_dict["range"] = self._serialize_range(u.range)
+                if include_expressions:
+                    u_dict["expression"] = u.expression
+                if u.candidates:
+                    u_dict["candidates"] = [c.label for c in u.candidates]
+                unresolved.append(u_dict)
+            payload["unresolved_calls"] = unresolved
+        if res.dropped_locations:
+            payload["dropped_locations"] = [{"path": d.path or d.uri, "reason": d.reason} for d in res.dropped_locations]
+        return payload
+
+    def render(self, obj: LspOutgoingCalls) -> str:
+        res = obj.result
+        warning = obj.completeness_warning
+        warning_prefix = f"{warning}\n" if warning else ""
+
+        full_json = self._to_json(
+            self._build_payload(
+                obj,
+                include_expressions=True,
+                include_full_ranges=True,
+                include_external=obj.include_external,
+            )
+        )
+        result = f"{warning_prefix}{full_json}"
+
+        def make_compact_without_ranges_and_expressions() -> str:
+            compact_json = self._to_json(
+                self._build_payload(
+                    obj,
+                    include_expressions=False,
+                    include_full_ranges=False,
+                    include_external=obj.include_external,
+                )
+            )
+            return f"{warning_prefix}Compact outgoing calls:\n{compact_json}"
+
+        def make_workspace_summary() -> str:
+            summary: dict[str, Any] = {
+                "status": res.status,
+                "caller": res.caller.qualified_name if res.caller is not None else None,
+                "workspace_callees": [
+                    {
+                        "qualified_name": c.qualified_name,
+                        "relative_path": c.relative_path or c.uri,
+                        "call_sites": len(c.from_ranges),
+                    }
+                    for c in res.workspace_callees
+                ],
+                "external_callees_count": len(res.external_callees),
+                "unresolved_calls_count": len(res.unresolved_calls),
+            }
+            if res.reason:
+                summary["reason"] = res.reason
+            return f"{warning_prefix}Outgoing calls summary:\n{self._to_json(summary)}"
+
+        def make_minimal_summary() -> str:
+            caller_part = f" for {res.caller.qualified_name}" if res.caller is not None else ""
+            return (
+                f"{warning_prefix}Outgoing calls{caller_part} (status={res.status}): "
+                f"workspace_callees={len(res.workspace_callees)}, "
+                f"external_callees={len(res.external_callees)}, "
+                f"unresolved_calls={len(res.unresolved_calls)}."
+            )
+
+        rendered = self._limit_length(
+            result,
+            shortened_result_factories=[
+                make_compact_without_ranges_and_expressions,
+                make_workspace_summary,
+                make_minimal_summary,
+            ],
+        )
+        if warning and warning not in rendered:
+            return f"{warning}\n{rendered}"
+        return rendered
+
+
 def _is_not_low_level(symbol: LanguageServerSymbol) -> bool:
     return not symbol.is_low_level()
 
@@ -751,6 +977,8 @@ class LspApi(FacadeApi):
             )
 
         symbols = symbol_retriever.get_symbol_overview(relative_path)[relative_path]
+        if depth > 0 and has_matlab_at_class_classdef_symbol(symbols):
+            symbols = symbol_retriever.project_matlab_at_class_children(symbols)
         output_params = SymbolOutputParams(
             name_path=False,
             name=True,
@@ -816,10 +1044,11 @@ class LspApi(FacadeApi):
              which allows refining the search. -1 (default) means no limit. Set to 1 to search for a unique symbol.
         :return: the symbols (with locations) matching the name path pattern
         """
-        # Note: file system sync not required; the symbol finder opens all relevant source files explicitly in the case of changes
-
         if relative_path:
             self._get_project().validate_relative_path(relative_path)
+
+        # Synchronize external filesystem edits once before workspace/file symbol lookup.
+        self._get_project().ls_sync_file_system_changes()
 
         if include_body:
             depth = 0  # ignore user-specified depth if include_body is True
@@ -836,6 +1065,7 @@ class LspApi(FacadeApi):
         output_params = SymbolOutputParams(
             kind=True,
             name_path=True,
+            qualified_name=True,
             name=False,
             relative_path=True,
             body_location=True,
@@ -846,16 +1076,19 @@ class LspApi(FacadeApi):
             include_info=include_info,
         )
         renderer = LspSymbolCollectionRenderer(self._agent, max_answer_chars, output_params, grouper=self.find_symbol_dict_grouper_)
-        symbol_collection = LspSymbolCollection(symbols, renderer, self._request_info(symbol_retriever, symbols, output_params))
 
-        # check for max_matches limit exceeded
+        # Check max_matches on top-level matched symbols before projecting dynamic @Class children or fetching hover info
         n_matches = len(symbols)
         if 0 < max_matches < n_matches:
+            shortened_collection = LspSymbolCollection(symbols, renderer)
             raise ValueError(
-                f"Matched {n_matches}>{max_matches=} symbols.\n" + TextOutputUtils.to_json(symbol_collection.relative_path_to_name_paths_())
+                f"Matched {n_matches}>{max_matches=} symbols.\n" + TextOutputUtils.to_json(shortened_collection.relative_path_to_name_paths_())
             )
 
-        return symbol_collection
+        if depth > 0 and has_matlab_at_class_classdef_symbol(symbols):
+            symbols = symbol_retriever.project_matlab_at_class_children(symbols)
+
+        return LspSymbolCollection(symbols, renderer, self._request_info(symbol_retriever, symbols, output_params))
 
     @staticmethod
     def _format_reference_completeness_warning(ref_result: ReferencingLanguageServerSymbolsResult) -> str | None:
@@ -1144,6 +1377,58 @@ class LspApi(FacadeApi):
             completeness_warning=completeness_warning,
         )
 
+    @staticmethod
+    def _format_outgoing_calls_completeness_warning(result: OutgoingCallsResult) -> str | None:
+        if result.status == "complete":
+            return None
+        details: list[str] = []
+        if result.unresolved_calls:
+            details.append(f"unresolved_calls={len(result.unresolved_calls)}")
+        if result.dropped_locations:
+            details.append(f"dropped_locations={len(result.dropped_locations)}")
+        detail_str = f" ({', '.join(details)})" if details else ""
+        reason_str = ""
+        if result.reason:
+            compact_reason = " ".join(result.reason.split())
+            if len(compact_reason) > 240:
+                compact_reason = f"{compact_reason[:237]}..."
+            reason_str = f": {compact_reason}"
+        return f"WARNING: Outgoing-calls results are {result.status}{detail_str}{reason_str}"
+
+    @facade_method(uses_project_server=True, optional=True, corresponding_tool=FindOutgoingCallsTool)
+    def find_outgoing_calls(
+        self,
+        name_path: str,
+        relative_path: str,
+        include_external: bool = False,
+        max_answer_chars: int = -1,
+    ) -> LspOutgoingCalls:
+        """
+        Finds depth-1 outgoing calls made by the symbol at `name_path` in `relative_path`
+        (pass `name_path="<file>"` for top-level scripts).
+
+        :param name_path: name path of the caller function/method/constructor, or `<file>` for a script.
+        :param relative_path: the relative path to the file containing the caller.
+        :param include_external: whether to include external/toolbox/builtin callees in the output. Default False.
+        :param max_answer_chars: max result length; -1 for default.
+        :return: structured outgoing-calls results with completeness metadata.
+        """
+        self._get_project().validate_relative_path(relative_path)
+        self._get_project().ls_sync_file_system_changes()
+        symbol_retriever = self._create_symbol_retriever()
+        result = symbol_retriever.find_outgoing_calls(
+            name_path=name_path,
+            relative_file_path=relative_path,
+        )
+        renderer = LspOutgoingCallsRenderer(self._agent, max_answer_chars)
+        completeness_warning = self._format_outgoing_calls_completeness_warning(result)
+        return LspOutgoingCalls(
+            result,
+            renderer,
+            include_external=include_external,
+            completeness_warning=completeness_warning,
+        )
+
     @facade_method(uses_project_server=True, corresponding_tool=FindDeclarationTool)
     def find_declaration(
         self,
@@ -1323,8 +1608,10 @@ class LspApi(FacadeApi):
         symbol_retriever = self._create_symbol_retriever()
         symbol = symbol_retriever.find_unique(name_path_pattern, substring_matching=False, within_relative_path=relative_path)
         symbol_rel_path = symbol.relative_path
-        assert symbol_rel_path is not None, f"Symbol {name_path_pattern} has no relative path, this is likely a bug."
-        assert symbol_rel_path == relative_path, f"Symbol {name_path_pattern} is not in the expected relative path {relative_path}."
+        if symbol_rel_path is None or normalize_platform_path(symbol_rel_path) != normalize_platform_path(relative_path):
+            raise ValueError(
+                f"Resolved symbol '{name_path_pattern}' belongs to '{symbol_rel_path}', expected '{relative_path}'."
+            )
         symbol_name_path = symbol.get_name_path()
 
         # check for references

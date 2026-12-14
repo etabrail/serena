@@ -41,11 +41,13 @@ import shutil
 import threading
 from typing import Any, cast
 
+from serena.util.file_system import is_symlink_or_junction
 from solidlsp import ls_types
 from solidlsp.ls import (
     DefinitionCandidate,
     DefinitionLocationsResult,
     DefinitionResolutionStatus,
+    DroppedReferenceLocation,
     ExternalDefinitionTarget,
     FieldPathCategoryResult,
     FieldPathCompletenessStatus,
@@ -61,6 +63,12 @@ from solidlsp.ls import (
     LSPFileBuffer,
     MutationPlanToken,
     MutationSyncResult,
+    OutgoingCallerInfo,
+    OutgoingCallsCompletenessStatus,
+    OutgoingCallsResult,
+    OutgoingExternalCallee,
+    OutgoingUnresolvedCall,
+    OutgoingWorkspaceCallee,
     ReferenceCompletenessStatus,
     ReferenceLocationsResult,
     ReferenceSymbolScope,
@@ -69,12 +77,16 @@ from solidlsp.ls import (
     UnresolvedReferenceCandidate,
     UnresolvedSuperclassInfo,
     WorkspaceEditPlan,
+    WorkspaceSymbolCompletenessStatus,
+    WorkspaceSymbolEntry,
+    WorkspaceSymbolsResult,
 )
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import FileUtils, PathUtils, TextUtils
 from solidlsp.lsp_protocol_handler.lsp_constants import LSPConstants
-from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, SymbolInformation
+from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, LSPErrorCodes, SymbolInformation
+from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
@@ -154,6 +166,8 @@ class MatlabLanguageServer(SolidLanguageServer):
         self._server_supports_cross_file_rename = False
         self._server_supports_definition_status = False
         self._server_supports_field_paths = False
+        self._server_supports_outgoing_calls = False
+        self._server_supports_workspace_symbols = False
         self._static_hover_support = False
         self._dynamic_hover_registration_ids: set[str] = set()
         self._index_workspace_enabled = False
@@ -467,6 +481,8 @@ class MatlabLanguageServer(SolidLanguageServer):
                             "textDocument/implementation",
                             "matlab/implementationsWithStatus",
                             "matlab/fieldPathUsagesWithStatus",
+                            "workspace/symbol",
+                            "matlab/workspaceSymbolsWithStatus",
                             "textDocument/prepareRename",
                             "textDocument/rename",
                             "matlab/renameWithStatus",
@@ -529,6 +545,41 @@ class MatlabLanguageServer(SolidLanguageServer):
         if not self._is_index_workspace_enabled():
             return "MATLAB workspace indexing (index_workspace) is disabled; find_field_path_usages is unavailable."
         return "MATLAB struct field-path analysis is unavailable."
+
+    def _supports_outgoing_calls(self) -> bool:
+        """Whether the connected MATLAB LS negotiated depth-1 outgoing calls support v1."""
+        return bool(getattr(self, "_server_supports_outgoing_calls", False))
+
+    def supports_outgoing_calls_for_server(self) -> bool:
+        """Outgoing-calls analysis requires negotiated matlabCallHierarchy v1 (works with or without index_workspace)."""
+        return self._supports_outgoing_calls()
+
+    def get_unsupported_outgoing_calls_reason(self) -> str:
+        if not self._supports_outgoing_calls():
+            return (
+                "Connected MATLAB language server does not advertise outgoing-calls support "
+                "(experimental.matlabCallHierarchy v1 with supportsOutgoingCallsStatus=true)."
+            )
+        return "MATLAB outgoing-calls analysis is unavailable."
+
+    def _supports_workspace_symbols(self) -> bool:
+        """Whether the connected MATLAB LS negotiated workspaceSymbolProvider + matlabWorkspaceSymbols v1."""
+        return bool(getattr(self, "_server_supports_workspace_symbols", False))
+
+    def supports_workspace_symbols_narrowing(self) -> bool:
+        """Workspace-symbol narrowing requires negotiated matlabWorkspaceSymbols v1 and enabled workspace indexing."""
+        return self._supports_workspace_symbols() and self._is_index_workspace_enabled()
+
+    def get_unsupported_workspace_symbols_reason(self) -> str:
+        if not self._supports_workspace_symbols():
+            return (
+                "Connected MATLAB language server does not advertise workspace-symbol support "
+                "(workspaceSymbolProvider and experimental.matlabWorkspaceSymbols v1 with "
+                "supportsWorkspaceSymbolStatus=true)."
+            )
+        if not self._is_index_workspace_enabled():
+            return "MATLAB workspace indexing (index_workspace) is disabled; workspace-symbol narrowing is unavailable."
+        return "MATLAB workspace-symbol narrowing is unavailable."
 
     def _supports_hover(self) -> bool:
         """Whether the connected MATLAB LS negotiated hover support statically or dynamically."""
@@ -612,6 +663,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             or self._supports_safe_delete()
             or self._supports_cross_file_rename()
             or self._supports_field_paths()
+            or self._supports_workspace_symbols()
         ):
             return 0.0
         return super()._get_wait_time_for_cross_file_referencing()
@@ -1728,6 +1780,597 @@ class MatlabLanguageServer(SolidLanguageServer):
         assert request.parsed_result is not None
         return request.parsed_result
 
+    class _MatlabOutgoingCallsRequest(SolidLanguageServer.SymbolLocationRequest):
+        _RPC_NAME = "matlab/outgoingCallsWithStatus"
+        _VALID_STATUSES = frozenset({"complete", "partial", "unsupported"})
+        _VALID_ANALYSIS_SCOPE = "targeted_depth_one"
+        _VALID_CALLER_KINDS = frozenset(
+            {"function", "local_function", "nested_function", "method", "static_method", "constructor", "script"}
+        )
+        _VALID_TARGET_KINDS = frozenset(
+            {
+                "function",
+                "local_function",
+                "nested_function",
+                "private_function",
+                "method",
+                "static_method",
+                "constructor",
+                "class",
+                "script",
+                "builtin",
+                "unknown",
+            }
+        )
+        _VALID_EDGE_KINDS = frozenset(
+            {
+                "direct_call",
+                "constructor",
+                "superclass_call",
+                "function_handle",
+                "arguments_validator",
+                "dynamic_literal_call",
+            }
+        )
+        _VALID_UNRESOLVED_KINDS = frozenset(
+            {
+                "untyped_receiver",
+                "indirect_handle_call",
+                "dynamic_dispatch",
+                "eval_taint",
+                "ambiguous",
+                "release_ambiguous",
+                "unsupported",
+                "not_found",
+            }
+        )
+
+        def __init__(self, language_server: "MatlabLanguageServer", relative_file_path: str, line: int, column: int) -> None:
+            super().__init__(language_server, relative_file_path, line, column, request_name=self._RPC_NAME)
+            self.enforce_workspace_containment = True
+            self.parsed_result: OutgoingCallsResult | None = None
+            self.caller_dropped: bool = False
+
+        def send_request(self) -> object | None:
+            return self.language_server.server.send_request(
+                self._RPC_NAME,
+                {
+                    "textDocument": {"uri": self.language_server._resolve_file_uri(self.relative_file_path)},
+                    "position": {"line": self.line, "character": self.column},
+                },
+            )
+
+        @classmethod
+        def _validate_range(cls, value: object, context: str) -> ls_types.Range:
+            return MatlabLanguageServer._MatlabReferencesWithStatusRequest._validate_lsp_range(value, context, rpc_name=cls._RPC_NAME)
+
+        @classmethod
+        def _parse_string_list(cls, value: object, field_name: str, *, allow_none: bool = False) -> list[str]:
+            return MatlabLanguageServer._MatlabReferencesWithStatusRequest._parse_string_list(
+                value, field_name, allow_none=allow_none, rpc_name=cls._RPC_NAME
+            )
+
+        @classmethod
+        def _parse_range_list(cls, value: object, field_name: str) -> list[ls_types.Range]:
+            if not isinstance(value, list) or not value:
+                raise SolidLSPException(f"Invalid {cls._RPC_NAME} response: '{field_name}' must be a non-empty list of LSP ranges")
+            return [cls._validate_range(r, field_name) for r in value]
+
+        def _parse_caller(self, raw_caller: object) -> tuple[OutgoingCallerInfo | None, ls_types.Location | None]:
+            if not isinstance(raw_caller, dict):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'caller' must be an object")
+            item = cast(dict[str, Any], raw_caller)
+            uri = item.get("uri")
+            name = item.get("name")
+            qualified_name = item.get("qualifiedName")
+            kind = item.get("kind")
+            if (
+                not isinstance(uri, str)
+                or not uri
+                or not isinstance(name, str)
+                or not name
+                or not isinstance(qualified_name, str)
+                or not qualified_name
+                or not isinstance(kind, str)
+                or kind not in self._VALID_CALLER_KINDS
+            ):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed caller object: {item!r}")
+            valid_range = self._validate_range(item.get("range"), "caller.range")
+            valid_sel_range = self._validate_range(item.get("selectionRange"), "caller.selectionRange")
+            loc = self.convert_location_item({"uri": uri, "range": valid_sel_range})
+            if loc is None:
+                self.caller_dropped = True
+                return None, None
+            return (
+                OutgoingCallerInfo(
+                    uri=uri,
+                    relative_path=loc.get("relativePath"),
+                    name=name,
+                    qualified_name=qualified_name,
+                    kind=kind,
+                    range=valid_range,
+                    selection_range=valid_sel_range,
+                ),
+                loc,
+            )
+
+        def _parse_workspace_callees(
+            self, raw_callees: object
+        ) -> tuple[list[OutgoingWorkspaceCallee], list[ls_types.Location], int]:
+            if not isinstance(raw_callees, list):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'workspaceCallees' must be a list")
+            parsed: list[OutgoingWorkspaceCallee] = []
+            locs: list[ls_types.Location] = []
+            dropped_count = 0
+            for raw_item in raw_callees:
+                if not isinstance(raw_item, dict):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed item in workspaceCallees")
+                item = cast(dict[str, Any], raw_item)
+                uri = item.get("uri")
+                name = item.get("name")
+                qualified_name = item.get("qualifiedName")
+                kind = item.get("kind")
+                is_virtual = item.get("isVirtualDispatch")
+                if (
+                    not isinstance(uri, str)
+                    or not uri
+                    or not isinstance(name, str)
+                    or not name
+                    or not isinstance(qualified_name, str)
+                    or not qualified_name
+                    or not isinstance(kind, str)
+                    or kind not in self._VALID_TARGET_KINDS
+                    or type(is_virtual) is not bool
+                ):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed workspaceCallee: {item!r}")
+                edge_kinds = self._parse_string_list(item.get("edgeKinds"), "workspaceCallees[].edgeKinds")
+                if not edge_kinds or any(ek not in self._VALID_EDGE_KINDS for ek in edge_kinds):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: invalid edgeKinds {edge_kinds!r}")
+                valid_range = self._validate_range(item.get("range"), "workspaceCallees[].range")
+                valid_sel = self._validate_range(item.get("selectionRange"), "workspaceCallees[].selectionRange")
+                from_ranges = self._parse_range_list(item.get("fromRanges"), "workspaceCallees[].fromRanges")
+                expressions = self._parse_string_list(item.get("expressions"), "workspaceCallees[].expressions")
+                loc = self.convert_location_item({"uri": uri, "range": valid_sel})
+                if loc is None:
+                    dropped_count += 1
+                    continue
+                locs.append(loc)
+                parsed.append(
+                    OutgoingWorkspaceCallee(
+                        uri=uri,
+                        relative_path=loc.get("relativePath"),
+                        name=name,
+                        qualified_name=qualified_name,
+                        kind=kind,
+                        range=valid_range,
+                        selection_range=valid_sel,
+                        edge_kinds=edge_kinds,
+                        is_virtual_dispatch=is_virtual,
+                        from_ranges=from_ranges,
+                        expressions=expressions,
+                    )
+                )
+            return parsed, locs, dropped_count
+
+        def _parse_external_callees(self, raw_externals: object) -> list[OutgoingExternalCallee]:
+            if not isinstance(raw_externals, list):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'externalCallees' must be a list")
+            parsed: list[OutgoingExternalCallee] = []
+            for raw_item in raw_externals:
+                if not isinstance(raw_item, dict):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed item in externalCallees")
+                item = cast(dict[str, Any], raw_item)
+                qualified_name = item.get("qualifiedName")
+                kind = item.get("kind")
+                is_virtual = item.get("isVirtualDispatch")
+                if (
+                    not isinstance(qualified_name, str)
+                    or not qualified_name
+                    or not isinstance(kind, str)
+                    or kind not in self._VALID_TARGET_KINDS
+                    or type(is_virtual) is not bool
+                ):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed externalCallee: {item!r}")
+                uri = item.get("uri")
+                if uri is not None and not isinstance(uri, str):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: externalCallees[].uri must be a string")
+                fs_path = item.get("fsPath")
+                if fs_path is not None and not isinstance(fs_path, str):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: externalCallees[].fsPath must be a string")
+                edge_kinds = self._parse_string_list(item.get("edgeKinds"), "externalCallees[].edgeKinds")
+                if not edge_kinds or any(ek not in self._VALID_EDGE_KINDS for ek in edge_kinds):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: invalid external edgeKinds {edge_kinds!r}")
+                from_ranges = self._parse_range_list(item.get("fromRanges"), "externalCallees[].fromRanges")
+                expressions = self._parse_string_list(item.get("expressions"), "externalCallees[].expressions")
+                parsed.append(
+                    OutgoingExternalCallee(
+                        qualified_name=qualified_name,
+                        kind=kind,
+                        uri=uri,
+                        fs_path=fs_path,
+                        edge_kinds=edge_kinds,
+                        is_virtual_dispatch=is_virtual,
+                        from_ranges=from_ranges,
+                        expressions=expressions,
+                    )
+                )
+            return parsed
+
+        def _parse_unresolved_calls(self, raw_unresolved: object) -> list[OutgoingUnresolvedCall]:
+            if not isinstance(raw_unresolved, list):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'unresolvedCalls' must be a list")
+            parsed: list[OutgoingUnresolvedCall] = []
+            for raw_item in raw_unresolved:
+                if not isinstance(raw_item, dict):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed item in unresolvedCalls")
+                item = cast(dict[str, Any], raw_item)
+                expression = item.get("expression")
+                kind = item.get("kind")
+                reason = item.get("reason")
+                if (
+                    not isinstance(expression, str)
+                    or not expression
+                    or not isinstance(kind, str)
+                    or kind not in self._VALID_UNRESOLVED_KINDS
+                    or not isinstance(reason, str)
+                    or not reason
+                ):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed unresolvedCall: {item!r}")
+                valid_range = self._validate_range(item.get("range"), "unresolvedCalls[].range")
+                candidates: list[DefinitionCandidate] = []
+                raw_cands = item.get("candidates")
+                if raw_cands is not None:
+                    if not isinstance(raw_cands, list):
+                        raise SolidLSPException(f"Invalid {self._RPC_NAME} response: unresolvedCalls[].candidates must be a list")
+                    for raw_cand in raw_cands:
+                        if not isinstance(raw_cand, dict) or not isinstance(raw_cand.get("label"), str):
+                            raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed unresolvedCall candidate")
+                        cand_uri = raw_cand.get("uri")
+                        cand_range = (
+                            self._validate_range(raw_cand["range"], "unresolvedCalls[].candidates[].range")
+                            if raw_cand.get("range") is not None
+                            else None
+                        )
+                        candidates.append(
+                            DefinitionCandidate(
+                                label=raw_cand["label"],
+                                uri=cand_uri if isinstance(cand_uri, str) else None,
+                                range=cand_range,
+                            )
+                        )
+                parsed.append(
+                    OutgoingUnresolvedCall(
+                        range=valid_range,
+                        expression=expression,
+                        kind=kind,
+                        reason=reason,
+                        candidates=candidates,
+                    )
+                )
+            return parsed
+
+        def normalize_response(self, response: object | None) -> list[ls_types.Location]:
+            if not isinstance(response, dict):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: expected object, got {type(response).__name__}")
+            payload = cast(dict[str, Any], response)
+            raw_status = payload.get("status")
+            if not isinstance(raw_status, str) or raw_status not in self._VALID_STATUSES:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: unsupported status {raw_status!r}")
+            status = cast(OutgoingCallsCompletenessStatus, raw_status)
+
+            raw_reason = payload.get("reason")
+            reason: str | None = None
+            if raw_reason is not None:
+                if not isinstance(raw_reason, str) or not raw_reason:
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'reason' must be a non-empty string")
+                reason = raw_reason
+
+            raw_scope = payload.get("analysisScope")
+            if raw_scope != self._VALID_ANALYSIS_SCOPE:
+                raise SolidLSPException(
+                    f"Invalid {self._RPC_NAME} response: 'analysisScope' must be {self._VALID_ANALYSIS_SCOPE!r}, got {raw_scope!r}"
+                )
+
+            if status == "unsupported" and reason is None:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'unsupported' status requires a non-empty reason.")
+            if status == "complete" and reason is not None:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'complete' status cannot carry a reason.")
+            if status == "partial" and reason is None:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'partial' status requires a non-empty reason.")
+
+            all_locations: list[ls_types.Location] = []
+            caller_info: OutgoingCallerInfo | None = None
+            if "caller" in payload and payload["caller"] is not None:
+                caller_info, caller_loc = self._parse_caller(payload["caller"])
+                if caller_loc is not None:
+                    all_locations.append(caller_loc)
+            elif status != "unsupported":
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: status={status!r} requires 'caller'.")
+
+            workspace_callees, callee_locs, dropped_callees = self._parse_workspace_callees(payload.get("workspaceCallees"))
+            external_callees = self._parse_external_callees(payload.get("externalCallees"))
+            unresolved_calls = self._parse_unresolved_calls(payload.get("unresolvedCalls"))
+            all_locations.extend(callee_locs)
+
+            if status == "unsupported" and (workspace_callees or dropped_callees > 0 or external_callees or unresolved_calls):
+                raise SolidLSPException(
+                    f"Invalid {self._RPC_NAME} response: 'unsupported' status cannot carry callees or unresolved calls."
+                )
+            if status == "complete" and unresolved_calls:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'complete' status cannot carry unresolvedCalls.")
+            if status == "partial" and not unresolved_calls:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'partial' status requires non-empty unresolvedCalls.")
+
+            if dropped_callees > 0 and status in ("complete", "partial"):
+                if status == "complete":
+                    status = "partial"
+                drop_msg = f"Filtered out {dropped_callees} workspace callee location(s) (outside repository, ignored, or nonexistent path)."
+                reason = f"{reason}; {drop_msg}" if reason else drop_msg
+
+            self.parsed_result = OutgoingCallsResult(
+                status=status,
+                reason=reason,
+                analysis_scope=self._VALID_ANALYSIS_SCOPE,
+                caller=caller_info,
+                workspace_callees=workspace_callees,
+                external_callees=external_callees,
+                unresolved_calls=unresolved_calls,
+                dropped_locations=list(self.dropped_locations),
+            )
+            return all_locations
+
+    def request_outgoing_calls_with_status(self, relative_file_path: str, line: int, column: int) -> OutgoingCallsResult:
+        if not self.server_started:
+            log.error("request_outgoing_calls_with_status called before Language Server started")
+            raise SolidLSPException("Language Server not started")
+
+        if not self._supports_outgoing_calls():
+            return OutgoingCallsResult.unsupported(self.get_unsupported_outgoing_calls_reason())
+
+        request = self._MatlabOutgoingCallsRequest(self, relative_file_path, line, column)
+        request.execute()
+        dropped = list(request.dropped_locations)
+        if request.caller_dropped:
+            return OutgoingCallsResult.unsupported(
+                "Caller location was filtered out (outside repository, ignored, or nonexistent path).",
+                dropped_locations=dropped,
+            )
+        assert request.parsed_result is not None
+        return request.parsed_result
+
+    @staticmethod
+    def _norm_platform_path(path: str) -> str:
+        return os.path.normcase(os.path.normpath(path.replace("\\", os.sep).replace("/", os.sep)))
+
+    @classmethod
+    def _is_path_within_folder(cls, abs_path: str, folder_abs: str) -> bool:
+        norm_path = cls._norm_platform_path(abs_path)
+        norm_folder = cls._norm_platform_path(folder_abs)
+        try:
+            return os.path.commonpath([norm_path, norm_folder]) == norm_folder
+        except ValueError:
+            return False
+
+    @classmethod
+    def _has_symlink_or_junction_on_path(cls, root_abs: str, target_abs: str) -> bool:
+        try:
+            rel = os.path.relpath(target_abs, root_abs)
+        except ValueError:
+            return True
+        if rel.startswith(".."):
+            return True
+        cur = root_abs
+        if is_symlink_or_junction(cur):
+            return True
+        if rel == ".":
+            return False
+        for part in pathlib.Path(rel).parts:
+            if part in ("", "."):
+                continue
+            cur = os.path.join(cur, part)
+            if is_symlink_or_junction(cur):
+                return True
+        return False
+
+    def request_workspace_symbols_with_status(self, query: str = "") -> WorkspaceSymbolsResult:
+        if not self.server_started:
+            return WorkspaceSymbolsResult.unsupported("Language Server not started.")
+
+        if not self.supports_workspace_symbols_narrowing():
+            return WorkspaceSymbolsResult.unsupported(self.get_unsupported_workspace_symbols_reason())
+
+        response: object | None = None
+        last_error: Exception | None = None
+        for attempt in range(2):
+            try:
+                response = self.server.send_request("matlab/workspaceSymbolsWithStatus", {"query": query})
+                last_error = None
+                break
+            except SolidLSPException as exc:
+                last_error = exc
+                if isinstance(exc.cause, LSPError) and exc.cause.code == LSPErrorCodes.ContentModified and attempt == 0:
+                    continue
+                return WorkspaceSymbolsResult(
+                    status="partial",
+                    reason=f"matlab/workspaceSymbolsWithStatus failed: {exc}",
+                )
+            except Exception as exc:
+                last_error = exc
+                return WorkspaceSymbolsResult(
+                    status="partial",
+                    reason=f"matlab/workspaceSymbolsWithStatus failed: {exc}",
+                )
+
+        if last_error is not None or not isinstance(response, dict):
+            return WorkspaceSymbolsResult(
+                status="partial",
+                reason="Malformed response from matlab/workspaceSymbolsWithStatus.",
+            )
+
+        payload = cast(dict[str, Any], response)
+        raw_status = payload.get("status")
+        if raw_status not in ("complete", "partial", "unsupported"):
+            return WorkspaceSymbolsResult(
+                status="partial",
+                reason=f"Unsupported status in matlab/workspaceSymbolsWithStatus response: {raw_status!r}",
+            )
+        status = cast(WorkspaceSymbolCompletenessStatus, raw_status)
+        reason = payload.get("reason") if isinstance(payload.get("reason"), str) else None
+        workspace_scope = (
+            payload.get("workspaceScope")
+            if isinstance(payload.get("workspaceScope"), str)
+            else "closed_world_indexed_workspace"
+        )
+        raw_failed = payload.get("failedFiles")
+        failed_files = [str(f) for f in raw_failed] if isinstance(raw_failed, list) else []
+        raw_skipped = payload.get("skippedFiles")
+        skipped_files = [str(f) for f in raw_skipped] if isinstance(raw_skipped, list) else []
+
+        if status != "complete":
+            return WorkspaceSymbolsResult(
+                status=status,
+                reason=reason,
+                workspace_scope=workspace_scope,
+                failed_files=failed_files,
+                skipped_files=skipped_files,
+            )
+
+        raw_symbols = payload.get("symbols")
+        if not isinstance(raw_symbols, list):
+            return WorkspaceSymbolsResult(
+                status="partial",
+                reason="Malformed 'symbols' list in matlab/workspaceSymbolsWithStatus response.",
+            )
+
+        indexed_folders = list(getattr(self, "_abs_workspace_folders_indexed", [self.repository_root_path]))
+        additional_folders = list(getattr(self, "_abs_workspace_folders_additional", []))
+        is_trusted = bool(getattr(self.config, "is_project_trusted", False))
+
+        valid_entries: list[WorkspaceSymbolEntry] = []
+        dropped_locations: list[DroppedReferenceLocation] = []
+        has_unexpected_drops = False
+
+        for raw_item in raw_symbols:
+            if not isinstance(raw_item, dict):
+                dropped_locations.append(DroppedReferenceLocation(uri="", reason="invalid_item"))
+                has_unexpected_drops = True
+                continue
+            item = cast(dict[str, Any], raw_item)
+            uri = item.get("uri")
+            name = item.get("name")
+            name_path = item.get("namePath")
+            raw_kind = item.get("kind")
+            raw_range = item.get("range")
+            raw_sel_range = item.get("selectionRange")
+            if (
+                not isinstance(uri, str)
+                or not uri
+                or not isinstance(name, str)
+                or not isinstance(name_path, str)
+                or not isinstance(raw_kind, int)
+                or not isinstance(raw_range, dict)
+                or not isinstance(raw_sel_range, dict)
+            ):
+                dropped_locations.append(DroppedReferenceLocation(uri=str(uri or ""), reason="invalid_item"))
+                has_unexpected_drops = True
+                continue
+
+            try:
+                abs_path = PathUtils.uri_to_path(uri)
+            except Exception:
+                dropped_locations.append(DroppedReferenceLocation(uri=uri, reason="invalid_item"))
+                has_unexpected_drops = True
+                continue
+
+            matched_indexed_folder = next(
+                (folder for folder in indexed_folders if self._is_path_within_folder(abs_path, folder)),
+                None,
+            )
+            if matched_indexed_folder is None:
+                # Intentional scope filter: exclude ls_additional_workspace_folders-only paths cleanly
+                # without downgrading completeness or triggering fallback.
+                if any(self._is_path_within_folder(abs_path, add_folder) for add_folder in additional_folders):
+                    continue
+                dropped_locations.append(DroppedReferenceLocation(uri=uri, path=abs_path, reason="outside_repository"))
+                has_unexpected_drops = True
+                continue
+
+            if not is_trusted:
+                if self._has_symlink_or_junction_on_path(matched_indexed_folder, abs_path):
+                    dropped_locations.append(DroppedReferenceLocation(uri=uri, path=abs_path, reason="outside_repository"))
+                    has_unexpected_drops = True
+                    continue
+                try:
+                    resolved_abs = str(pathlib.Path(abs_path).resolve())
+                    resolved_folder = str(pathlib.Path(matched_indexed_folder).resolve())
+                    if not self._is_path_within_folder(resolved_abs, resolved_folder):
+                        dropped_locations.append(DroppedReferenceLocation(uri=uri, path=abs_path, reason="outside_repository"))
+                        has_unexpected_drops = True
+                        continue
+                except OSError:
+                    dropped_locations.append(DroppedReferenceLocation(uri=uri, path=abs_path, reason="nonexistent_path"))
+                    has_unexpected_drops = True
+                    continue
+
+            try:
+                rel_path = os.path.relpath(abs_path, self.repository_root_path)
+            except ValueError:
+                dropped_locations.append(DroppedReferenceLocation(uri=uri, path=abs_path, reason="outside_repository"))
+                has_unexpected_drops = True
+                continue
+            if rel_path.startswith(".."):
+                dropped_locations.append(DroppedReferenceLocation(uri=uri, path=abs_path, reason="outside_repository"))
+                has_unexpected_drops = True
+                continue
+
+            if self.is_ignored_path(rel_path, check_path_for_ignored_dirnames=True):
+                dropped_locations.append(DroppedReferenceLocation(uri=uri, path=rel_path, reason="ignored_path"))
+                has_unexpected_drops = True
+                continue
+
+            try:
+                sym_kind = ls_types.SymbolKind(raw_kind)
+            except ValueError:
+                dropped_locations.append(DroppedReferenceLocation(uri=uri, path=rel_path, reason="invalid_item"))
+                has_unexpected_drops = True
+                continue
+
+            qualified_name = item.get("qualifiedName") if isinstance(item.get("qualifiedName"), str) else None
+            container_name = item.get("containerName") if isinstance(item.get("containerName"), str) else ""
+            valid_entries.append(
+                WorkspaceSymbolEntry(
+                    uri=uri,
+                    relative_path=rel_path,
+                    name=name,
+                    name_path=name_path,
+                    qualified_name=qualified_name,
+                    container_name=container_name,
+                    kind=sym_kind,
+                    range=cast(ls_types.Range, raw_range),
+                    selection_range=cast(ls_types.Range, raw_sel_range),
+                    is_prototype=bool(item.get("isPrototype", False)),
+                    has_concrete_sibling=bool(item.get("hasConcreteSibling", False)),
+                    is_private_folder=bool(item.get("isPrivateFolder", False)),
+                )
+            )
+
+        final_status: WorkspaceSymbolCompletenessStatus = "partial" if has_unexpected_drops else "complete"
+        final_reason = (
+            "One or more workspace symbol candidates were dropped during containment, symlink, or ignore checks."
+            if has_unexpected_drops
+            else reason
+        )
+        return WorkspaceSymbolsResult(
+            status=final_status,
+            reason=final_reason,
+            workspace_scope=workspace_scope,
+            symbols=valid_entries,
+            failed_files=failed_files,
+            skipped_files=skipped_files,
+            dropped_locations=dropped_locations,
+            has_unexpected_drops=has_unexpected_drops,
+        )
+
     @staticmethod
     def _validate_sha256_hex(value: object, field_name: str) -> str:
         if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
@@ -2505,6 +3148,25 @@ class MatlabLanguageServer(SolidLanguageServer):
             and field_path_version == 1
             and field_path_caps.get("supportsFieldPathStatus") is True
         )
+        call_hierarchy_caps = experimental_caps.get("matlabCallHierarchy") if isinstance(experimental_caps, dict) else None
+        call_hierarchy_version = call_hierarchy_caps.get("version") if isinstance(call_hierarchy_caps, dict) else None
+        self._server_supports_outgoing_calls = (
+            isinstance(call_hierarchy_caps, dict)
+            and type(call_hierarchy_version) is int
+            and call_hierarchy_version == 1
+            and call_hierarchy_caps.get("supportsOutgoingCallsStatus") is True
+        )
+        ws_sym_provider = capabilities.get("workspaceSymbolProvider")
+        has_ws_sym_provider = ws_sym_provider is True or isinstance(ws_sym_provider, dict)
+        ws_sym_caps = experimental_caps.get("matlabWorkspaceSymbols") if isinstance(experimental_caps, dict) else None
+        ws_sym_version = ws_sym_caps.get("version") if isinstance(ws_sym_caps, dict) else None
+        self._server_supports_workspace_symbols = (
+            has_ws_sym_provider
+            and isinstance(ws_sym_caps, dict)
+            and type(ws_sym_version) is int
+            and ws_sym_version == 1
+            and ws_sym_caps.get("supportsWorkspaceSymbolStatus") is True
+        )
         hover_cap = capabilities.get("hoverProvider")
         self._static_hover_support = hover_cap is True or isinstance(hover_cap, dict)
         custom_settings = getattr(self, "_custom_settings", None)
@@ -2515,6 +3177,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             or self._server_supports_safe_delete
             or self._server_supports_cross_file_rename
             or self._server_supports_field_paths
+            or self._server_supports_workspace_symbols
         ) and bool(index_workspace_setting)
 
         # Log available capabilities
@@ -2545,6 +3208,11 @@ class MatlabLanguageServer(SolidLanguageServer):
         if self._server_supports_field_paths:
             log.info(
                 "MATLAB server supports field paths v1 (indexWorkspace=%s)",
+                self._index_workspace_enabled,
+            )
+        if self._server_supports_workspace_symbols:
+            log.info(
+                "MATLAB server supports workspace symbols v1 (indexWorkspace=%s)",
                 self._index_workspace_enabled,
             )
         if "completionProvider" in capabilities:

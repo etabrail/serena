@@ -9,12 +9,23 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from time import perf_counter
 from typing import Any, Generic, Literal, NotRequired, Self, TypedDict, TypeVar
 
 from sensai.util.string import ToStringMixin
 
 import serena.jetbrains.jetbrains_types as jb
+from serena.util.file_system import is_symlink_or_junction
+from serena.util.matlab_qualification import (
+    MatlabQualifiedPatternMatcher,
+    compute_matlab_qualified_name,
+    deduplicate_matlab_at_class_prototypes,
+    is_concrete_at_class_method,
+    is_matlab_file_path,
+    normalize_platform_path,
+    parse_matlab_file_context,
+)
 from solidlsp import SolidLanguageServer, ls_types
 from solidlsp.ls import (
     DefinitionCandidate,
@@ -25,6 +36,7 @@ from solidlsp.ls import (
     HierarchyCycleInfo,
     ImplementationCompletenessStatus,
     LSPFileBuffer,
+    OutgoingCallsResult,
     ReferenceCompletenessStatus,
     ReferenceSymbolScope,
     UnresolvedReferenceCandidate,
@@ -418,13 +430,18 @@ class LanguageServerSymbol(Symbol, ToStringMixin):
         """
         result = []
         name_path_matcher = NamePathMatcher(name_path_pattern, substring_matching)
+        matlab_matcher = MatlabQualifiedPatternMatcher(name_path_pattern, substring_matching)
 
         def should_include(s: "LanguageServerSymbol") -> bool:
             if include_kinds is not None and s.symbol_kind not in include_kinds:
                 return False
             if exclude_kinds is not None and s.symbol_kind in exclude_kinds:
                 return False
-            return name_path_matcher.matches_ls_symbol(s)
+            if name_path_matcher.matches_ls_symbol(s):
+                return True
+            if is_matlab_file_path(s.relative_path) and matlab_matcher.matches_ls_symbol(s):
+                return True
+            return False
 
         def traverse(s: "LanguageServerSymbol") -> None:
             if should_include(s):
@@ -437,6 +454,7 @@ class LanguageServerSymbol(Symbol, ToStringMixin):
 
     class OutputDict(TypedDict):
         name_path: NotRequired[str]
+        qualified_name: NotRequired[str]
         name: NotRequired[str]
         location: NotRequired[dict[str, Any]]
         relative_path: NotRequired[str | None]
@@ -455,6 +473,7 @@ class LanguageServerSymbol(Symbol, ToStringMixin):
     OutputDictKey = Literal[
         "name",
         "name_path",
+        "qualified_name",
         "relative_path",
         "location",
         "body_location",
@@ -469,6 +488,7 @@ class LanguageServerSymbol(Symbol, ToStringMixin):
         self,
         *,
         name_path: bool = True,
+        qualified_name: bool = False,
         name: bool = False,
         kind: bool = False,
         location: bool = False,
@@ -513,6 +533,10 @@ class LanguageServerSymbol(Symbol, ToStringMixin):
 
         if name_path:
             result["name_path"] = self.get_name_path()
+        if qualified_name:
+            computed_qualified_name = compute_matlab_qualified_name(self)
+            if computed_qualified_name is not None and computed_qualified_name != self.get_name_path():
+                result["qualified_name"] = computed_qualified_name
         if name:
             result["name"] = self.name
 
@@ -536,12 +560,17 @@ class LanguageServerSymbol(Symbol, ToStringMixin):
 
         def included_children(s: Self) -> list[LanguageServerSymbol.OutputDict]:
             children = []
+            parent_norm_path = normalize_platform_path(s.relative_path) if s.relative_path is not None else None
             for c in s.iter_children():
                 if not child_inclusion_predicate(c):
                     continue
+                child_is_external = c.relative_path is not None and (
+                    parent_norm_path is None or normalize_platform_path(c.relative_path) != parent_norm_path
+                )
                 children.append(
                     c.to_dict(
                         name_path=children_name_path,
+                        qualified_name=False,
                         name=children_name,
                         kind=kind,
                         location=location,
@@ -550,8 +579,8 @@ class LanguageServerSymbol(Symbol, ToStringMixin):
                         child_inclusion_predicate=child_inclusion_predicate,
                         body=children_body,
                         children_body=children_body,
-                        # all children have the same relative path as the parent
-                        relative_path=False,
+                        # Same-file children omit relative_path; cross-file projection children (e.g. MATLAB @Class siblings) emit it.
+                        relative_path=child_is_external,
                     )
                 )
             return children
@@ -820,24 +849,69 @@ class LanguageServerSymbolRetriever:
         optionally limited to a specific file and filtered by kind.
         """
         symbols: list[LanguageServerSymbol] = []
-        if within_relative_path and os.path.isfile(os.path.join(self.project.project_root, within_relative_path)):
+        within_is_file = bool(within_relative_path and os.path.isfile(os.path.join(self.project.project_root, within_relative_path)))
+        if within_is_file:
             """
             For a specific file, use get_language_server to select the best LS for the file type
             (consistent with get_symbol_overview). This ensures e.g. PHP files are served by the
             PHP language server rather than being rejected by all LSes via is_ignored_path.
             """
+            assert within_relative_path is not None
             lang_servers: Iterable[SolidLanguageServer] = [self._ls_manager.get_language_server(within_relative_path)]
         else:
             lang_servers = self._ls_manager.iter_language_servers()
         for lang_server in lang_servers:
-            symbol_roots = lang_server.request_full_symbol_tree(within_relative_path=within_relative_path)
+            symbol_roots: list[UnifiedSymbolInformation] | None = None
+            if not within_relative_path and lang_server.supports_workspace_symbols_narrowing():
+                ws_result = lang_server.request_workspace_symbols_with_status(query=name_path_pattern)
+                if ws_result.status == "complete" and not ws_result.has_unexpected_drops:
+                    candidate_rel_paths = {
+                        entry.relative_path for entry in ws_result.symbols if entry.relative_path is not None
+                    }
+                    file_allowed = (include_kinds is None or SymbolKind.File in include_kinds) and (
+                        exclude_kinds is None or SymbolKind.File not in exclude_kinds
+                    )
+                    pkg_allowed = (include_kinds is None or SymbolKind.Package in include_kinds) and (
+                        exclude_kinds is None or SymbolKind.Package not in exclude_kinds
+                    )
+                    name_path_matcher = NamePathMatcher(name_path_pattern, substring_matching)
+                    file_match_predicate = (
+                        (lambda file_node, matcher=name_path_matcher: matcher.matches_ls_symbol(LanguageServerSymbol(file_node)))
+                        if file_allowed
+                        else None
+                    )
+                    symbol_roots = lang_server.request_narrowed_symbol_tree(
+                        candidate_rel_paths,
+                        scan_all_directories=file_allowed or pkg_allowed,
+                        file_match_predicate=file_match_predicate,
+                    )
+                else:
+                    log.debug(
+                        "Workspace-symbol narrowing fell back to request_full_symbol_tree (status=%s, reason=%s)",
+                        ws_result.status,
+                        ws_result.reason,
+                    )
+            if symbol_roots is None:
+                symbol_roots = lang_server.request_full_symbol_tree(within_relative_path=within_relative_path)
             for root in symbol_roots:
                 symbols.extend(
                     LanguageServerSymbol(root).find(
                         name_path_pattern, include_kinds=include_kinds, exclude_kinds=exclude_kinds, substring_matching=substring_matching
                     )
                 )
-        return symbols
+        if within_is_file:
+            assert within_relative_path is not None
+            expected_norm_path = normalize_platform_path(within_relative_path)
+            symbols = [
+                s
+                for s in symbols
+                if s.relative_path is not None and normalize_platform_path(s.relative_path) == expected_norm_path
+            ]
+        return deduplicate_matlab_at_class_prototypes(
+            symbols,
+            within_relative_path=within_relative_path,
+            within_is_file=within_is_file,
+        )
 
     def find_unique(
         self,
@@ -860,16 +934,160 @@ class LanguageServerSymbolRetriever:
             raise ValueError(f"No symbol matching '{name_path_pattern}' found")
         else:
             # There are multiple candidates.
-            # If only one of the candidates has the given pattern as its exact name path, return that one
-            exact_matches = [s for s in symbol_candidates if s.get_name_path() == name_path_pattern]
+            # If only one of the candidates has the given pattern as its exact name path or MATLAB qualified name, return that one.
+            normalized_pattern = name_path_pattern.lstrip("/") if name_path_pattern.startswith("/") else name_path_pattern
+            exact_matches = [
+                s
+                for s in symbol_candidates
+                if s.get_name_path() == name_path_pattern
+                or (
+                    (qname := compute_matlab_qualified_name(s)) is not None
+                    and qname in (name_path_pattern, normalized_pattern)
+                )
+            ]
             if len(exact_matches) == 1:
                 return exact_matches[0]
             # otherwise, raise an error
-            include_rel_path = within_relative_path is not None
+            has_matlab_candidates = any(is_matlab_file_path(s.relative_path) for s in symbol_candidates)
+            include_rel_path = within_relative_path is not None or has_matlab_candidates
             raise ValueError(
                 f"Found multiple {len(symbol_candidates)} symbols matching '{name_path_pattern}'. "
-                "They are: \n" + json.dumps([s.to_dict(kind=True, relative_path=include_rel_path) for s in symbol_candidates], indent=2)
+                "They are: \n"
+                + json.dumps(
+                    [
+                        s.to_dict(kind=True, relative_path=include_rel_path, qualified_name=has_matlab_candidates)
+                        for s in symbol_candidates
+                    ],
+                    indent=2,
+                )
             )
+
+    def discover_at_class_sibling_files(self, relative_file_path: str, lang_server: SolidLanguageServer) -> list[str]:
+        """Discover sibling `.m` files in the same MATLAB `@Class` directory as `relative_file_path`.
+
+        Deterministically sorted, excluding `Class.m` itself, `private/` subdirectories,
+        ignored paths, and untrusted symlinks/junctions.
+        """
+        if not is_matlab_file_path(relative_file_path):
+            return []
+        ctx = parse_matlab_file_context(relative_file_path)
+        if not ctx.is_classdef_file:
+            return []
+
+        project_root = self.project.project_root
+        abs_file = os.path.join(project_root, relative_file_path)
+        at_class_dir_abs = os.path.dirname(abs_file)
+        if not os.path.isdir(at_class_dir_abs):
+            return []
+
+        is_trusted = lang_server.config.is_project_trusted
+        if not is_trusted:
+            # Verify neither the @Class directory nor any ancestor under project_root is a symlink/junction.
+            rel_dir = os.path.relpath(at_class_dir_abs, project_root)
+            if rel_dir.startswith(".."):
+                return []
+            cur = project_root
+            for part in Path(rel_dir).parts:
+                if part in ("", "."):
+                    continue
+                cur = os.path.join(cur, part)
+                if is_symlink_or_junction(cur):
+                    return []
+
+        resolved_root = Path(project_root).resolve()
+        norm_classdef_path = normalize_platform_path(abs_file)
+        siblings: list[str] = []
+        try:
+            with os.scandir(at_class_dir_abs) as entries:
+                for entry in entries:
+                    if not is_trusted and is_symlink_or_junction(entry.path):
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                    except OSError:
+                        continue
+                    if not is_matlab_file_path(entry.name):
+                        continue
+                    if normalize_platform_path(entry.path) == norm_classdef_path:
+                        continue
+                    if not is_trusted:
+                        try:
+                            if not Path(entry.path).resolve().is_relative_to(resolved_root):
+                                continue
+                        except OSError:
+                            continue
+                    try:
+                        rel_sibling = os.path.relpath(entry.path, project_root)
+                    except ValueError:
+                        continue
+                    if lang_server.is_ignored_path(rel_sibling, dir_entry=entry, check_path_for_ignored_dirnames=False):
+                        continue
+                    siblings.append(rel_sibling)
+        except OSError:
+            return []
+
+        siblings.sort(key=lambda p: (normalize_platform_path(p), p))
+        return siblings
+
+    def project_matlab_at_class_children(self, symbols: list[LanguageServerSymbol]) -> list[LanguageServerSymbol]:
+        """Attach concrete `@Class/*.m` sibling methods to MATLAB `@Class/Class.m` class symbols for read-only views.
+
+        Never mutates cached `DocumentSymbols` and never reparents sibling symbols under the class root,
+        preserving each sibling's canonical file-internal `name_path`.
+        """
+        projected: list[LanguageServerSymbol] = []
+        for sym in symbols:
+            rel_path = sym.relative_path
+            if sym.symbol_kind != SymbolKind.Class or not is_matlab_file_path(rel_path):
+                projected.append(sym)
+                continue
+            assert rel_path is not None
+            ctx = parse_matlab_file_context(rel_path)
+            if not ctx.is_classdef_file or sym.name != ctx.class_folder:
+                projected.append(sym)
+                continue
+
+            lang_server = self.get_language_server(rel_path)
+            sibling_files = self.discover_at_class_sibling_files(rel_path, lang_server)
+            if not sibling_files:
+                projected.append(sym)
+                continue
+
+            sibling_method_roots: list[UnifiedSymbolInformation] = []
+            concrete_method_names: set[str] = set()
+            for sibling_rel_path in sibling_files:
+                try:
+                    doc_symbols = lang_server.request_document_symbols(sibling_rel_path)
+                except Exception as exc:
+                    log.debug("Skipping @Class sibling %s during projection: %s", sibling_rel_path, exc)
+                    continue
+                for root in doc_symbols.root_symbols:
+                    root_sym = LanguageServerSymbol(root)
+                    if is_concrete_at_class_method(root_sym):
+                        sib_copy = root.copy()
+                        sib_copy.pop("parent", None)
+                        sibling_method_roots.append(sib_copy)
+                        concrete_method_names.add(sib_copy["name"])
+
+            if not sibling_method_roots:
+                projected.append(sym)
+                continue
+
+            new_children = [
+                child
+                for child in sym.symbol_root["children"]
+                if not (
+                    child["kind"] in (SymbolKind.Method, SymbolKind.Constructor)
+                    and child["name"] in concrete_method_names
+                )
+            ]
+            new_children.extend(sibling_method_roots)
+            projected_root = sym.symbol_root.copy()
+            projected_root["children"] = new_children
+            projected.append(LanguageServerSymbol(projected_root))
+
+        return projected
 
     def find_by_location(self, location: LanguageServerSymbolLocation) -> LanguageServerSymbol | None:
         if location.relative_path is None:
@@ -1183,6 +1401,34 @@ class LanguageServerSymbolRetriever:
         """
         lang_server = self.get_language_server(relative_file_path)
         return lang_server.request_field_path_usages_with_status(
+            relative_file_path=relative_file_path,
+            line=line,
+            column=column,
+        )
+
+    def find_outgoing_calls(
+        self,
+        name_path: str,
+        relative_file_path: str,
+    ) -> OutgoingCallsResult:
+        """
+        Find depth-1 outgoing calls (workspace callees, external callees, and unresolved call sites)
+        for the symbol at `name_path` in `relative_file_path` (or `<file>` for top-level scripts).
+
+        :param name_path: the name path of the caller symbol, or `<file>` for a top-level script.
+        :param relative_file_path: the relative path to the file containing the caller symbol.
+        :return: structured outgoing-calls results with tri-state completeness metadata.
+        """
+        lang_server = self.get_language_server(relative_file_path)
+        if name_path == "<file>":
+            line, column = 0, 0
+        else:
+            symbol = self.find_unique(name_path, substring_matching=False, within_relative_path=relative_file_path)
+            if not symbol.location.has_position_in_file():
+                raise ValueError(f"Symbol '{name_path}' in '{relative_file_path}' does not have a valid position in file.")
+            assert symbol.location.line is not None and symbol.location.column is not None
+            line, column = symbol.location.line, symbol.location.column
+        return lang_server.request_outgoing_calls_with_status(
             relative_file_path=relative_file_path,
             line=line,
             column=column,

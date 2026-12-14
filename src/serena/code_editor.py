@@ -35,6 +35,7 @@ from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType, FileEvent
 from .project import Project
 from .util.file_proxy import FileProxy
 from .util.file_system import write_bytes_atomic, write_file_atomic
+from .util.matlab_qualification import normalize_platform_path
 
 log = logging.getLogger(__name__)
 TSymbol = TypeVar("TSymbol", bound=Symbol)
@@ -360,7 +361,12 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         return lang_server.language_server.retrieve_full_file_content(relative_path)
 
     def _find_unique_symbol(self, name_path: str, relative_file_path: str) -> LanguageServerSymbol:
-        return self._symbol_retriever.find_unique(name_path, within_relative_path=relative_file_path)
+        symbol = self._symbol_retriever.find_unique(name_path, within_relative_path=relative_file_path)
+        if symbol.relative_path is None or normalize_platform_path(symbol.relative_path) != normalize_platform_path(relative_file_path):
+            raise ValueError(
+                f"Resolved symbol '{name_path}' belongs to '{symbol.relative_path}', expected '{relative_file_path}'."
+            )
+        return symbol
 
     def _relative_path_from_uri(self, uri: str) -> str:
         return os.path.relpath(PathUtils.uri_to_path(uri), self.project_root)
@@ -1799,7 +1805,10 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         """
         symbol = self._symbol_retriever.find_unique(name_path_pattern, substring_matching=False, within_relative_path=relative_path)
         symbol_rel_path = symbol.relative_path
-        assert symbol_rel_path is not None, f"Symbol {name_path_pattern} has no relative path."
+        if symbol_rel_path is None or normalize_platform_path(symbol_rel_path) != normalize_platform_path(relative_path):
+            raise ValueError(
+                f"Resolved symbol '{name_path_pattern}' belongs to '{symbol_rel_path}', expected '{relative_path}'."
+            )
         symbol_name_path = symbol.get_name_path()
         symbol_line = symbol.line
         symbol_col = symbol.column

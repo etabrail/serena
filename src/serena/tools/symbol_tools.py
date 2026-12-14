@@ -110,6 +110,10 @@ class FindSymbolTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
          * a relative path like "class/method", which will match any symbol with that name path suffix
          * an absolute name path "/class/method" (absolute name path), which requires an exact match of the full name path within the source file.
         Append an index `[i]` to match a specific overload only, e.g. "MyClass/my_method[1]".
+        For MATLAB files in `+package` / `@Class` folders, package-qualified and `@Class`-qualified patterns are also
+        supported (e.g. "aa.scenario.compile", "aa.internal.validate.finiteRealScalar", "aa.internal.validate/finiteRealScalar",
+        "aa.scenario.compile/buildResult", "Widget/helper", or "pkg.Widget.helper"); returned results retain canonical
+        file-internal `name_path` alongside an optional `qualified_name` when applicable.
 
         :param name_path_pattern: the name path matching pattern (see above)
         :param depth: depth up to which descendants shall be retrieved (e.g. use 1 to also retrieve immediate children;
@@ -317,6 +321,44 @@ class FindFieldPathUsagesTool(Tool, ToolMarkerSymbolicRead, ToolMarkerOptional, 
                 regex,
                 containing_symbol_name_path=containing_symbol_name_path,
                 include_snippets=include_snippets,
+                max_answer_chars=max_answer_chars,
+            )
+            .represent()
+        )
+
+
+class FindOutgoingCallsTool(Tool, ToolMarkerSymbolicRead, ToolMarkerOptional, LspApiMixin):
+    """
+    Finds depth-1 outgoing calls made by a function, method, constructor, or script.
+    """
+
+    def apply(
+        self,
+        name_path: str,
+        relative_path: str,
+        include_external: bool = False,
+        max_answer_chars: int = -1,
+    ) -> str:
+        """
+        Finds depth-1 outgoing calls made by the symbol at `name_path` in `relative_path`
+        (pass `name_path="<file>"` for top-level scripts), grouped by callee with call-site
+        ranges, edge kinds, virtual-dispatch flags, and tri-state completeness (`complete`,
+        `partial`, or `unsupported`).
+
+        :param name_path: name path of the caller function/method/constructor, or `<file>` for a script.
+        :param relative_path: the relative path to the file containing the caller.
+        :param include_external: whether to include external/toolbox/builtin callees in the output.
+            Default False (external count is still reported; hiding external callees does not downgrade status).
+        :param max_answer_chars: max result length; -1 for default.
+        :return: compact JSON of workspace callees, optional external callees, and unresolved call sites.
+        """
+        relative_path = self._sanitize_input_param(relative_path)
+        return (
+            self._api()
+            .find_outgoing_calls(
+                name_path,
+                relative_path,
+                include_external=include_external,
                 max_answer_chars=max_answer_chars,
             )
             .represent()
