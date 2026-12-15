@@ -16,7 +16,7 @@ import pathlib
 import re
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from solidlsp.ls import (
     DroppedLocationReason,
@@ -714,7 +714,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             parsed = urlparse(uri)
             if parsed.scheme != "file" or not parsed.path.startswith("/"):
                 raise cls._proto_err(method, f"{ctx}.uri must be a canonical absolute file:// URI.")
-            if ".." in pathlib.PurePosixPath(parsed.path).parts:
+            decoded_uri_path = unquote(parsed.path).replace("\\", "/")
+            if ".." in pathlib.PurePosixPath(parsed.path).parts or ".." in pathlib.PurePosixPath(decoded_uri_path).parts:
                 raise cls._proto_err(method, f"{ctx}.uri must be canonical without '..' segments.")
             try:
                 uri_path = PathUtils.uri_to_path(uri)
@@ -879,11 +880,19 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 raise ValueError("Selected external target was rejected by project admission policy (ignored_path).")
             return False, "ignored_path"
         if drop_reason == "outside_repository":
+            parsed = urlparse(external_target.uri)
+            netloc = parsed.netloc
+            configured_unc = self._ls._get_configured_unc_authorities()
+            if netloc and netloc.lower() != "localhost" and netloc.lower() not in configured_unc:
+                return True, None
             try:
                 raw_abs = PathUtils.uri_to_path(external_target.uri)
             except (ValueError, OSError):
                 raw_abs = ""
             if raw_abs:
+                unc_authority = self._ls._extract_unc_authority(raw_abs)
+                if unc_authority is not None and unc_authority not in configured_unc:
+                    return True, None
                 matched_folder, _ = self._ls._match_workspace_folder(raw_abs)
                 if matched_folder is not None:
                     if refuse_selected:
@@ -1808,7 +1817,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         )
 
     # ------------------------------------------------------------------
-    # Outgoing calls v8 response decoding, verification & admission
+    # Outgoing calls v9 response decoding, verification & admission
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -2100,8 +2109,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                     cobj = cast(dict[str, Any], raw_cand)
                     ckind = cobj.get("kind")
                     clabel = cobj.get("label")
-                    if not isinstance(clabel, str) or not clabel:
-                        raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}].label must be a non-empty string.")
+                    if not isinstance(clabel, str) or not clabel.strip():
+                        raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}].label must be a non-blank string.")
                     if ckind == "local":
                         if set(cobj.keys()) != {"kind", "label", "entityId"}:
                             raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}] local candidate has invalid keys.")
@@ -2122,8 +2131,6 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                     elif ckind == "label":
                         if set(cobj.keys()) != {"kind", "label"}:
                             raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}] label candidate has invalid keys.")
-                        if not clabel.strip():
-                            raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}].label must be a non-blank string.")
                         parsed_cands.append({"kind": "label", "label": clabel})
                     else:
                         raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}].kind invalid: {ckind!r}.")

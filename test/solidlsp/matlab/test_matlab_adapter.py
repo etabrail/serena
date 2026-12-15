@@ -6832,6 +6832,24 @@ def test_v9_external_target_contract(tmp_path: pathlib.Path) -> None:
             "traversal_uri",
             {"origin": "file", "qualifiedName": "extFn", "kind": "function", "uri": outside_dir.as_uri() + "/../outside_toolbox/extFn.m"},
         ),
+        (
+            "encoded_traversal_uri",
+            {
+                "origin": "file",
+                "qualifiedName": "extFn",
+                "kind": "function",
+                "uri": outside_dir.as_uri() + "/%2e%2e/outside_toolbox/extFn.m",
+            },
+        ),
+        (
+            "encoded_backslash_traversal_uri",
+            {
+                "origin": "file",
+                "qualifiedName": "extFn",
+                "kind": "function",
+                "uri": outside_dir.as_uri() + "/%5c..%5coutside_toolbox/extFn.m",
+            },
+        ),
         ("query_uri", {"origin": "file", "qualifiedName": "extFn", "kind": "function", "uri": outside_m.as_uri() + "?x=1"}),
         ("fragment_uri", {"origin": "file", "qualifiedName": "extFn", "kind": "function", "uri": outside_m.as_uri() + "#L1"}),
         ("non_file_uri", {"origin": "file", "qualifiedName": "extFn", "kind": "function", "uri": "https://example.com/extFn.m"}),
@@ -7031,6 +7049,66 @@ def test_v9_external_target_contract(tmp_path: pathlib.Path) -> None:
     assert isinstance(filtered_res.sites[0], ResolvedCallSite) and len(filtered_res.sites[0].edges) == 1
     assert isinstance(filtered_res.sites[1], UnresolvedCallSite) and filtered_res.sites[1].issue == "filtered_target"
     assert "secret.m" not in filtered_res.sites[1].reason
+
+    # 7. Whitespace-only outgoing external candidate label raises SolidLSPException (not ValueError)
+    server.send_request.return_value = {
+        "status": "partial",
+        "reason": "Ambiguous call.",
+        "callerId": "e_caller",
+        "callerKind": "function",
+        "sites": [
+            {
+                "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
+                "expression": "extFn",
+                "kind": "unresolved",
+                "issue": "ambiguous",
+                "reason": "Multiple candidates.",
+                "candidates": [
+                    {
+                        "kind": "external",
+                        "label": "   ",
+                        "externalTarget": {"origin": "metadata", "qualifiedName": "MetaOnly", "kind": "class"},
+                    }
+                ],
+            }
+        ],
+        "entities": [caller_ent],
+        "sources": [caller_src_rec],
+    }
+    with pytest.raises(SolidLSPException, match="matlab/resolveOutgoingCalls.*candidates\\[0\\]\\.label"):
+        nav.resolve_outgoing_calls(named_caller)
+
+    # 8. Unconfigured UNC/SMB external target URI never probes _match_workspace_folder / Path.resolve
+    orig_match = ls._match_workspace_folder
+    probed_unc: list[str] = []
+
+    def _guard_match(abs_path: str) -> tuple[str | None, str]:
+        if "unconfigured-smb-host" in abs_path.lower():
+            probed_unc.append(abs_path)
+            raise AssertionError(f"Unexpected filesystem probe for unconfigured UNC path: {abs_path}")
+        return orig_match(abs_path)
+
+    ls._match_workspace_folder = _guard_match  # type: ignore[method-assign]
+    try:
+        server.send_request.return_value = {
+            "status": "external",
+            "externalTarget": {
+                "origin": "file",
+                "qualifiedName": "remoteFn",
+                "kind": "function",
+                "uri": "file://unconfigured-smb-host/share/dir/remoteFn.m",
+            },
+            "reason": "Remote toolbox function.",
+            "entities": [],
+            "sources": [],
+        }
+        unc_res = nav.resolve_definition(bound_pos)
+        assert unc_res.status == "external"
+        assert isinstance(unc_res.external_target, FileExternalTarget)
+        assert unc_res.external_target.uri == "file://unconfigured-smb-host/share/dir/remoteFn.m"
+        assert probed_unc == []
+    finally:
+        ls._match_workspace_folder = orig_match  # type: ignore[method-assign]
 
 
 def test_v9_partial_implementation_target(tmp_path: pathlib.Path) -> None:

@@ -1885,7 +1885,7 @@ def _make_non_bmp_caller_code_info() -> dict[str, Any]:
 
 def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
     """
-    Paired outgoing-calls v8 contract over real framed stdio using shared matlab-navigation-v9.json vectors:
+    Paired outgoing-calls v9 contract over real framed stdio using shared matlab-navigation-v9.json vectors:
     - All six script caller/target combinations (bare, relative, subfolder, missing absolute; first-col, space, comment)
     - Named selection, repeated sites, mixed direct/handle/anonymous edges, nested body exclusion
     - Open version 0 script evidence, closed BOM+CRLF UTF-16 ranges, non-BMP UTF-16 offsets
