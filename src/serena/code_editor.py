@@ -1922,9 +1922,10 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             file_to_lines[ref_relative_path].append(ref_loc["range"]["start"]["line"])
         if file_to_lines:
             return f"Cannot delete, the symbol {symbol_name_path} is referenced in: {json.dumps(dict(file_to_lines), ensure_ascii=False)}"
-        if references_result.status != "complete":
-            reason_suffix = f": {references_result.reason}" if references_result.reason else ""
-            return f"Cannot safely delete {symbol_name_path}: reference lookup was {references_result.status}{reason_suffix}"
+        coverage = references_result.coverage
+        if coverage.status != "complete":
+            reason_suffix = f": {coverage.reason}" if coverage.reason else ""
+            return f"Cannot safely delete {symbol_name_path}: reference lookup was {coverage.status}{reason_suffix}"
 
         self.delete_symbol(symbol_name_path, relative_file_path=symbol_rel_path)
         return "OK"

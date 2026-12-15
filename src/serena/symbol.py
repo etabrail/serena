@@ -20,15 +20,12 @@ from solidlsp import SolidLanguageServer, ls_types
 from solidlsp.ls import (
     DefinitionCandidate,
     DefinitionResolutionStatus,
-    DroppedReferenceLocation,
     ExternalDefinitionTarget,
     FieldPathUsagesResult,
     HierarchyCycleInfo,
     ImplementationCompletenessStatus,
     ImplementingSymbolsResult,
     LSPFileBuffer,
-    ReferenceCompletenessStatus,
-    ReferenceSymbolScope,
     ReferencingSymbolsResult,
     StructShapeResult,
     StructShapeSiteMode,
@@ -36,7 +33,6 @@ from solidlsp.ls import (
     SymbolQueryAllSelector,
     SymbolQueryCompletenessStatus,
     SymbolQueryScopeKind,
-    UnresolvedReferenceCandidate,
     UnresolvedSuperclassInfo,
 )
 from solidlsp.ls import ReferenceInSymbol as LSPReferenceInSymbol
@@ -48,11 +44,12 @@ from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import (
     AuthoritativeNavigation,
     AuthoritativeOutgoingResult,
-    AuthoritativeReferencesResult,
     BoundPositionTarget,
     DroppedNavigationDiagnostic,
+    DroppedReferenceLocation,
     NavigationCoverageCause,
     NavigationPosition,
+    ReferenceCoverage,
     ScriptTarget,
 )
 from solidlsp.symbol_source import DiskSourceEvidence, OpenSourceEvidence, SymbolSourceSnapshot, SymbolSourceVerifier
@@ -653,21 +650,7 @@ class ReferencingLanguageServerSymbolsResult:
     """Referencing symbols together with tri-state completeness metadata from the language server."""
 
     references: list[ReferenceInLanguageServerSymbol]
-    status: ReferenceCompletenessStatus = "complete"
-    reason: str | None = None
-    failed_files: list[str] = field(default_factory=list)
-    skipped_files: list[str] = field(default_factory=list)
-    unresolved_candidates: list[UnresolvedReferenceCandidate] = field(default_factory=list)
-    symbol_scope: ReferenceSymbolScope = "workspace"
-    dropped_locations: list[DroppedReferenceLocation] = field(default_factory=list)
-    coverage_causes: tuple[NavigationCoverageCause, ...] = ()
-    dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
-
-    @property
-    def unresolved_counts(self) -> dict[str, int]:
-        """Count uncertain matches and confirmed references with unknown owners separately."""
-        owners = sum(item.kind == "owner" for item in self.unresolved_candidates)
-        return {"unresolved_candidates": len(self.unresolved_candidates) - owners, "unresolved_owners": owners}
+    coverage: ReferenceCoverage = field(default_factory=ReferenceCoverage)
 
 
 @dataclass(kw_only=True)
@@ -688,7 +671,7 @@ class ImplementingLanguageServerSymbolsResult:
 
 
 def format_navigation_coverage(
-    result: AuthoritativeReferencesResult | ReferencingLanguageServerSymbolsResult | ImplementingLanguageServerSymbolsResult,
+    result: ReferenceCoverage | ImplementingLanguageServerSymbolsResult,
 ) -> str:
     """Format a coverage suffix for a search warning or a diagnostic refusal."""
     # count only evidence that passed project admission
@@ -701,11 +684,7 @@ def format_navigation_coverage(
     else:
         if result.symbol_scope is not None:
             details.append(f"scope: {result.symbol_scope}")
-        if isinstance(result, AuthoritativeReferencesResult):
-            counts["unresolved_candidates"] = len(result.unresolved_candidates)
-            counts["unresolved_owners"] = sum(occ.owner is None for occ in result.occurrences)
-        else:
-            counts.update(result.unresolved_counts)
+        counts.update(result.unresolved_counts)
     counts["dropped_locations"] = len(result.dropped_locations)
     counts["dropped_diagnostics"] = len(result.dropped_diagnostics)
     details.extend(f"{kind}={count}" for kind, count in counts.items() if count)
@@ -720,7 +699,7 @@ def format_navigation_coverage(
         explanations.append("Some implementations could not be verified.")
     if result.reason:
         reason = " ".join(result.reason.split())
-        if not isinstance(result, ImplementingLanguageServerSymbolsResult) and len(reason) > 240:
+        if isinstance(result, ReferenceCoverage) and len(reason) > 240:
             reason = f"{reason[:237]}..."
         explanations.append(reason)
 
@@ -1387,15 +1366,7 @@ class LanguageServerSymbolRetriever:
             references = [s for s in references if s.symbol["kind"] not in exclude_kinds]
         return ReferencingLanguageServerSymbolsResult(
             references=[ReferenceInLanguageServerSymbol.from_lsp_reference(r) for r in references],
-            status=lsp_result.status,
-            coverage_causes=lsp_result.coverage_causes,
-            dropped_diagnostics=lsp_result.dropped_diagnostics,
-            reason=lsp_result.reason,
-            failed_files=list(lsp_result.failed_files),
-            skipped_files=list(lsp_result.skipped_files),
-            unresolved_candidates=list(lsp_result.unresolved_candidates),
-            symbol_scope=lsp_result.symbol_scope,
-            dropped_locations=list(lsp_result.dropped_locations),
+            coverage=lsp_result.coverage,
         )
 
     def find_referencing_symbols(
@@ -1906,11 +1877,11 @@ class LanguageServerSymbolRetriever:
         return diagnostics
 
     @staticmethod
-    def _reference_diagnostics_error(result: AuthoritativeReferencesResult | ReferencingLanguageServerSymbolsResult) -> ValueError:
+    def _reference_diagnostics_error(coverage: ReferenceCoverage) -> ValueError:
         """Explain why the reference search cannot support a complete diagnostic check."""
         return ValueError(
             f"Cannot verify symbol references for check_symbol_references=True: "
-            f"reference lookup returned status '{result.status}'{format_navigation_coverage(result)}"
+            f"reference lookup returned status '{coverage.status}'{format_navigation_coverage(coverage)}"
         )
 
     def _collect_symbol_diagnostics(
@@ -1976,8 +1947,8 @@ class LanguageServerSymbolRetriever:
                         exclude_kinds=exclude_kinds,
                     )
 
-            if reference_result.status != "complete":
-                raise self._reference_diagnostics_error(reference_result)
+            if reference_result.coverage.status != "complete":
+                raise self._reference_diagnostics_error(reference_result.coverage)
 
             for reference in reference_result.references:
                 if authoritative_owners:
@@ -2034,8 +2005,8 @@ class LanguageServerSymbolRetriever:
                     include_imports=False,
                     include_body=False,
                 )
-                if auth_refs.target is None or auth_refs.status != "complete":
-                    raise self._reference_diagnostics_error(auth_refs)
+                if auth_refs.target is None or auth_refs.coverage.status != "complete":
+                    raise self._reference_diagnostics_error(auth_refs.coverage)
                 return self._collect_symbol_diagnostics(
                     LanguageServerSymbol(auth_refs.target.to_unified_symbol()),
                     check_symbol_references=True,
@@ -2092,8 +2063,8 @@ class LanguageServerSymbolRetriever:
                 include_imports=False,
                 include_body=False,
             )
-            if auth_refs.target is None or auth_refs.status != "complete":
-                raise self._reference_diagnostics_error(auth_refs)
+            if auth_refs.target is None or auth_refs.coverage.status != "complete":
+                raise self._reference_diagnostics_error(auth_refs.coverage)
             return self._collect_symbol_diagnostics(
                 LanguageServerSymbol(auth_refs.target.to_unified_symbol()),
                 check_symbol_references=True,

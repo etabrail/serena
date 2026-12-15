@@ -15,10 +15,12 @@ from solidlsp import ls_types
 from solidlsp.language_servers.angular_language_server import AngularLanguageServer
 from solidlsp.language_servers.astro_language_server import AstroLanguageServer
 from solidlsp.language_servers.svelte_language_server import SvelteLanguageServer
+from solidlsp.language_servers.vue_language_server import VueLanguageServer
 from solidlsp.ls import ReferenceLocationsResult, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_process import LanguageServerInterface
 from solidlsp.lsp_protocol_handler.server import StringDict
+from solidlsp.navigation import ReferenceCoverage
 from solidlsp.settings import SolidLSPSettings
 
 _TARGET_SOURCE = "def run():\n    return 1\n"
@@ -107,9 +109,9 @@ def test_referencing_symbols_with_status_preserves_dropped_locations_when_empty(
     result = language_server.request_referencing_symbols_with_status("target.py", 0, 4, include_imports=False)
 
     assert result.references == []
-    assert result.status == "partial"
-    assert {d.reason for d in result.dropped_locations} == {"nonexistent_path", "invalid_item"}
-    assert "Dropped 2 reference location(s)" in (result.reason or "")
+    assert result.coverage.status == "partial"
+    assert {d.reason for d in result.coverage.dropped_locations} == {"nonexistent_path", "invalid_item"}
+    assert "Dropped 2 reference location(s)" in (result.coverage.reason or "")
 
 
 def test_subclass_overriding_only_request_references_reports_partial_status(tmp_path: Path) -> None:
@@ -123,8 +125,8 @@ def test_subclass_overriding_only_request_references_reports_partial_status(tmp_
     result = ls.request_references_with_status("target.py", 0, 4)
 
     assert result.locations == []
-    assert result.status == "partial"
-    assert "without implementing request_references_with_status" in (result.reason or "")
+    assert result.coverage.status == "partial"
+    assert "without implementing request_references_with_status" in (result.coverage.reason or "")
 
 
 def test_angular_references_with_status_propagates_primary_drops_and_companion_failure(tmp_path: Path) -> None:
@@ -159,11 +161,42 @@ def test_angular_references_with_status_propagates_primary_drops_and_companion_f
 
     result = ng.request_references_with_status("comp.ts", 0, 13)
 
-    assert result.status == "partial"
+    assert result.coverage.status == "partial"
     assert result.locations == []
-    assert len(result.dropped_locations) == 1
-    assert result.dropped_locations[0].reason == "nonexistent_path"
-    assert "Companion TS server failed" in (result.reason or "")
+    assert len(result.coverage.dropped_locations) == 1
+    assert result.coverage.dropped_locations[0].reason == "nonexistent_path"
+    assert "Companion TS server failed" in (result.coverage.reason or "")
+
+    # preserve both sources of missing coverage through the symbol projection
+    ts_companion.request_references_with_status.side_effect = None
+    ts_companion.request_references_with_status.return_value = ReferenceLocationsResult(
+        locations=[],
+        coverage=ReferenceCoverage(
+            failed_files=((tmp_path.parent / "outside.ts").as_uri(),),
+            coverage_causes=("failed_files", "workspace_discovery"),
+        ),
+    )
+    symbols = ng.request_referencing_symbols_with_status("comp.ts", 0, 13)
+    assert symbols.coverage.status == "partial"
+    assert symbols.coverage.coverage_causes == ("failed_files", "workspace_discovery")
+    assert [d.reason for d in symbols.coverage.dropped_locations] == ["nonexistent_path"]
+    assert [(d.kind, d.reason) for d in symbols.coverage.dropped_diagnostics] == [("failed_files", "outside_repository")]
+
+
+def test_vue_references_combine_drops_from_symbol_and_file_lookups(tmp_path: Path) -> None:
+    vue = object.__new__(VueLanguageServer)
+    vue.repository_root_path = str(tmp_path)
+    vue._ls_operational_ready_event = MagicMock()
+    vue._ts_server = ts = MagicMock()
+    vue.server = volar = MagicMock()
+    cast(Any, vue).open_file = MagicMock()
+    ts.handler.send.references.return_value = [{"uri": (tmp_path.parent / "outside.ts").as_uri(), "range": _range(1, 0, 1, 3)}]
+    volar.send_request.return_value = [{"uri": (tmp_path.parent / "outside.vue").as_uri(), "range": _range(3, 1, 3, 4)}]
+
+    result = vue.request_references_with_status("App.vue", 0, 1)
+
+    assert result.coverage.status == "partial"
+    assert [d.reason for d in result.coverage.dropped_locations] == ["outside_repository", "outside_repository"]
 
 
 def test_open_file_buffer_resyncs_on_reverted_mtime_and_same_mtime_size_change(tmp_path: Path) -> None:
@@ -206,7 +239,9 @@ def test_instance_mock_request_references_keeps_complete_status(tmp_path: Path) 
 
     result = ls.request_references_with_status("target.py", 0, 4)
 
-    assert result == ReferenceLocationsResult(locations=[], status="complete", symbol_scope="workspace")
+    assert result.locations == []
+    assert result.coverage.status == "complete"
+    assert result.coverage.symbol_scope == "workspace"
     ls_any.request_references.assert_called_once_with("target.py", 0, 4)
 
 
@@ -237,12 +272,12 @@ def test_astro_references_with_status_marks_partial_when_companion_unavailable(t
     astro_any.is_ignored_path = lambda _rel, **_kw: False
 
     ts_res = astro.request_references_with_status("util.ts", 0, 13)
-    assert ts_res.status == "partial"
-    assert "Companion TypeScript server is unavailable" in (ts_res.reason or "")
+    assert ts_res.coverage.status == "partial"
+    assert "Companion TypeScript server is unavailable" in (ts_res.coverage.reason or "")
 
     astro_res = astro.request_references_with_status("Card.astro", 1, 6)
-    assert astro_res.status == "partial"
-    assert "Companion TypeScript server is unavailable" in (astro_res.reason or "")
+    assert astro_res.coverage.status == "partial"
+    assert "Companion TypeScript server is unavailable" in (astro_res.coverage.reason or "")
 
 
 def test_svelte_references_with_status_companion_unavailable_and_malformed_aux_responses(tmp_path: Path) -> None:
@@ -274,17 +309,17 @@ def test_svelte_references_with_status_companion_unavailable_and_malformed_aux_r
     # 1. TS file with unavailable companion + valid empty $/getFileReferences -> partial
     server.send_request.return_value = []
     ts_unavail = svelte.request_references_with_status("util.ts", 0, 13)
-    assert ts_unavail.status == "partial"
-    assert "Companion TypeScript server is unavailable" in (ts_unavail.reason or "")
+    assert ts_unavail.coverage.status == "partial"
+    assert "Companion TypeScript server is unavailable" in (ts_unavail.coverage.reason or "")
 
     # 2. TS file with malformed $/getFileReferences (non-list dict) -> partial mentioning $/getFileReferences
     server.send_request.return_value = {"unexpected": True}
     ts_bad_aux = svelte.request_references_with_status("util.ts", 0, 13)
-    assert ts_bad_aux.status == "partial"
-    assert "$/getFileReferences" in (ts_bad_aux.reason or "")
+    assert ts_bad_aux.coverage.status == "partial"
+    assert "$/getFileReferences" in (ts_bad_aux.coverage.reason or "")
 
     # 3. .svelte file with malformed $/getComponentReferences (non-list string) -> partial mentioning $/getComponentReferences
     server.send_request.return_value = "not-a-list"
     svelte_bad_aux = svelte.request_references_with_status("App.svelte", 0, 19)
-    assert svelte_bad_aux.status == "partial"
-    assert "$/getComponentReferences" in (svelte_bad_aux.reason or "")
+    assert svelte_bad_aux.coverage.status == "partial"
+    assert "$/getComponentReferences" in (svelte_bad_aux.coverage.reason or "")

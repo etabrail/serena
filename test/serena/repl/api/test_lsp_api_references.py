@@ -24,9 +24,18 @@ from serena.symbol import (
     ReferencingLanguageServerSymbolsResult,
 )
 from solidlsp import ls_types
-from solidlsp.ls import DroppedReferenceLocation, ReferenceLocationsResult, UnresolvedReferenceCandidate
+from solidlsp.ls import ReferenceLocationsResult
 from solidlsp.ls_config import FilenameMatcher
 from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType, SymbolKind
+from solidlsp.navigation import (
+    AuthoritativeReferenceOccurrence,
+    DroppedReferenceLocation,
+    NavigationPosition,
+    NavigationRange,
+    NavigationUnresolvedCandidate,
+    ReferenceCoverage,
+)
+from solidlsp.symbol_source import DiskSourceEvidence, SymbolSourceSnapshot
 
 
 def _make_ref(name: str, rel_path: str, line: int) -> ReferenceInLanguageServerSymbol:
@@ -115,11 +124,11 @@ def test_lsp_api_find_referencing_symbols_syncs_unconditionally_and_attaches_war
     retriever = MagicMock()
     retriever.find_referencing_symbols_with_status.return_value = ReferencingLanguageServerSymbolsResult(
         references=[ref],
-        status="partial",
-        reason="1 workspace file failed",
-        failed_files=["file:///repo/broken.m"],
-        dropped_locations=[DroppedReferenceLocation(uri="file:///repo/ignored/a.m", reason="ignored_path")],
-        symbol_scope="workspace",
+        coverage=ReferenceCoverage(
+            reason="1 workspace file failed",
+            failed_files=("file:///repo/broken.m",),
+            dropped_locations=(DroppedReferenceLocation(uri="file:///repo/ignored/a.m", reason="ignored_path"),),
+        ),
     )
     monkeypatch.setattr(api, "_create_symbol_retriever", lambda: retriever)
     project.retrieve_content_around_line.return_value.to_display_string.return_value = "  2: foo();"
@@ -152,13 +161,35 @@ def _make_candidate(
     expression: str = "sharedFn",
     reason: str = "Unresolved conditional import",
     uri: str | None = None,
-) -> UnresolvedReferenceCandidate:
-    return UnresolvedReferenceCandidate(
+) -> NavigationUnresolvedCandidate:
+    return NavigationUnresolvedCandidate(
         uri=uri or (f"file:///repo/{rel_path}" if rel_path else "file:///secret/outside.m"),
         relative_path=rel_path,
-        range={"start": {"line": line, "character": start_char}, "end": {"line": line, "character": end_char}},
+        range=NavigationRange(
+            start=NavigationPosition(line=line, character=start_char),
+            end=NavigationPosition(line=line, character=end_char),
+        ),
         expression=expression,
         reason=reason,
+    )
+
+
+def _make_unresolved_owner() -> AuthoritativeReferenceOccurrence:
+    snapshot = SymbolSourceSnapshot(
+        uri="file:///repo/script.m",
+        relative_path="script.m",
+        absolute_path="/repo/script.m",
+        evidence=DiskSourceEvidence(raw_byte_sha256="a" * 64),
+    )
+    return AuthoritativeReferenceOccurrence(
+        uri=snapshot.uri,
+        relative_path=snapshot.relative_path,
+        absolute_path=snapshot.absolute_path,
+        range=NavigationRange(start=NavigationPosition(line=2, character=4), end=NavigationPosition(line=2, character=12)),
+        source_kind="identifier",
+        is_declaration=False,
+        source_snapshot=snapshot,
+        unresolved_owner_reason="Ambiguous enclosing section",
     )
 
 
@@ -181,13 +212,13 @@ def test_find_referencing_symbols_partial_zero_confirmed_exposes_typed_result_an
     )
     ref_result = ReferencingLanguageServerSymbolsResult(
         references=[],
-        status="partial",
-        reason="1 candidate reference unresolved",
-        failed_files=["matlab/src/broken.m"],
-        skipped_files=["matlab/src/huge.m"],
-        unresolved_candidates=[cand],
-        symbol_scope="workspace",
-        dropped_locations=[DroppedReferenceLocation(uri="", reason="ignored_path")],
+        coverage=ReferenceCoverage(
+            reason="1 candidate reference unresolved",
+            failed_files=("matlab/src/broken.m",),
+            skipped_files=("matlab/src/huge.m",),
+            unresolved_candidates=(cand,),
+            dropped_locations=(DroppedReferenceLocation(uri="", reason="ignored_path"),),
+        ),
     )
     retriever = MagicMock()
     retriever.find_referencing_symbols_with_status.return_value = ref_result
@@ -195,15 +226,15 @@ def test_find_referencing_symbols_partial_zero_confirmed_exposes_typed_result_an
 
     refs = api.find_referencing_symbols("sharedFn", relative_path="matlab/src/sharedFn.m")
 
-    # 1. REPL interface retains typed completeness metadata while keeping .references & len() compatible
+    # retain typed evidence independently of the number of confirmed matches
     assert len(refs) == 0
     assert refs.references == []
-    assert refs.result.status == "partial"
-    assert refs.result.symbol_scope == "workspace"
-    assert refs.result.unresolved_candidates == [cand]
-    assert refs.result.failed_files == ["matlab/src/broken.m"]
-    assert refs.result.skipped_files == ["matlab/src/huge.m"]
-    assert refs.result.dropped_locations == [DroppedReferenceLocation(uri="", reason="ignored_path")]
+    assert refs.result.coverage.status == "partial"
+    assert refs.result.coverage.symbol_scope == "workspace"
+    assert refs.result.coverage.unresolved_candidates == (cand,)
+    assert refs.result.coverage.failed_files == ("matlab/src/broken.m",)
+    assert refs.result.coverage.skipped_files == ("matlab/src/huge.m",)
+    assert refs.result.coverage.dropped_locations == (DroppedReferenceLocation(uri="", reason="ignored_path"),)
 
     # 2. MCP output preserves WARNING, {} confirmed references, and actionable bounded evidence section
     rendered = refs.represent()
@@ -233,12 +264,14 @@ def test_find_referencing_symbols_partial_zero_confirmed_exposes_typed_result_an
 def test_reference_evidence_separates_unresolved_owners_from_possible_matches() -> None:
     """Count each kind of evidence independently, including items beyond the shared display limit."""
     candidate = _make_candidate("conditional.m", 1)
-    owner = replace(_make_candidate("script.m", 2), kind="owner", expression="", reason="Ambiguous enclosing section")
+    owner = _make_unresolved_owner()
     result = ReferencingLanguageServerSymbolsResult(
         references=[],
-        status="partial",
-        coverage_causes=("unresolved_candidates", "unresolved_owners"),
-        unresolved_candidates=[candidate, owner],
+        coverage=ReferenceCoverage(
+            coverage_causes=("unresolved_candidates", "unresolved_owners"),
+            unresolved_candidates=(candidate,),
+            unresolved_owners=(owner,),
+        ),
     )
     warning = LspApi._format_navigation_completeness_warning(result)
     assert warning is not None and "unresolved_candidates=1" in warning and "unresolved_owners=1" in warning
@@ -246,10 +279,19 @@ def test_reference_evidence_separates_unresolved_owners_from_possible_matches() 
     evidence = _extract_evidence_json(rendered)
     assert evidence["unresolved_candidates_total"] == evidence["unresolved_owners_total"] == 1
     assert [item["relative_path"] for item in evidence["unresolved_candidates"]] == ["conditional.m"]
-    assert evidence["unresolved_owners"] == [{"relative_path": "script.m", "range": owner.range, "reason": owner.reason}]
+    assert evidence["unresolved_owners"] == [
+        {
+            "relative_path": "script.m",
+            "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 12}},
+            "reason": "Ambiguous enclosing section",
+        }
+    ]
 
     # keep separate omitted counts when only the possible matches fit
-    many = replace(result, unresolved_candidates=[_make_candidate("conditional.m", i) for i in range(30)] + [owner])
+    many = replace(
+        result,
+        coverage=replace(result.coverage, unresolved_candidates=tuple(_make_candidate("conditional.m", i) for i in range(30))),
+    )
     shortened = LspReferenceCollection([], [], _make_renderer(50_000), result=many).represent()
     omitted = _extract_evidence_json(shortened)
     assert omitted["unresolved_candidates_omitted"] == 5
@@ -262,17 +304,19 @@ def test_empty_outcomes_remain_distinct_across_complete_unsupported_and_partial(
     renderer = _make_renderer(10_000)
 
     # 1. Complete empty -> plain "{}"
-    complete_res = ReferencingLanguageServerSymbolsResult(references=[], status="complete", symbol_scope="workspace")
+    complete_res = ReferencingLanguageServerSymbolsResult(references=[])
     complete_coll = LspReferenceCollection([], [], renderer, completeness_warning=None, result=complete_res)
     assert complete_coll.represent() == "{}"
-    assert complete_coll.result.status == "complete"
+    assert complete_coll.result.coverage.status == "complete"
 
     # 2. Unsupported empty (no evidence) -> WARNING + "{}"
     unsupported_res = ReferencingLanguageServerSymbolsResult(
         references=[],
-        status="unsupported",
-        reason="Untyped instance member reference resolution is unsupported.",
-        symbol_scope="class",
+        coverage=ReferenceCoverage(
+            status="unsupported",
+            reason="Untyped instance member reference resolution is unsupported.",
+            symbol_scope="class",
+        ),
     )
     unsupported_warn = LspApi._format_navigation_completeness_warning(unsupported_res)
     assert unsupported_warn is not None
@@ -284,9 +328,10 @@ def test_empty_outcomes_remain_distinct_across_complete_unsupported_and_partial(
     # 3. Partial with reason only (no candidates/files/drops) -> WARNING + "{}"
     partial_reason_only = ReferencingLanguageServerSymbolsResult(
         references=[],
-        status="partial",
-        reason="Workspace indexing timed out.",
-        symbol_scope="workspace",
+        coverage=ReferenceCoverage(
+            status="partial",
+            reason="Workspace indexing timed out.",
+        ),
     )
     partial_warn = LspApi._format_navigation_completeness_warning(partial_reason_only)
     assert partial_warn is not None
@@ -296,10 +341,14 @@ def test_empty_outcomes_remain_distinct_across_complete_unsupported_and_partial(
     # 4. Unsupported with dropped_locations -> WARNING + "{}" + evidence section WITHOUT range_coordinates
     unsupported_dropped = ReferencingLanguageServerSymbolsResult(
         references=[],
-        status="unsupported",
-        reason="Legacy LS fallback",
-        symbol_scope="file",
-        dropped_locations=[DroppedReferenceLocation(uri="file:///secret/outside.m", path="/secret/outside.m", reason="outside_repository")],
+        coverage=ReferenceCoverage(
+            status="unsupported",
+            reason="Legacy LS fallback",
+            symbol_scope="file",
+            dropped_locations=(
+                DroppedReferenceLocation(uri="file:///secret/outside.m", path="/secret/outside.m", reason="outside_repository"),
+            ),
+        ),
     )
     ud_warn = LspApi._format_navigation_completeness_warning(unsupported_dropped)
     ud_rendered = LspReferenceCollection([], [], renderer, completeness_warning=ud_warn, result=unsupported_dropped).represent()
@@ -312,17 +361,16 @@ def test_empty_outcomes_remain_distinct_across_complete_unsupported_and_partial(
     assert ud_evidence["dropped_location_reasons"] == {"outside_repository": 1}
 
 
-def test_reference_renderer_redacts_unnormalized_uris_and_bounds_warning_reason(monkeypatch: pytest.MonkeyPatch) -> None:
-    # 1. Raw file:// URIs on unnormalized candidates/failed_files never leak in MCP output
+def test_reference_renderer_redacts_unnormalized_uris_and_bounds_warning_reason() -> None:
     cand_unnormalized = _make_candidate(None, 3, uri="file:///secret/outside.m", expression="foo", reason="unresolved")
     res = ReferencingLanguageServerSymbolsResult(
         references=[],
-        status="partial",
-        reason="line1\nline2   " + ("x" * 300),
-        failed_files=["file:///secret/broken.m"],
-        unresolved_candidates=[cand_unnormalized],
-        dropped_locations=[DroppedReferenceLocation(uri="file:///secret/drop.m", path="/secret/drop.m", reason="outside_repository")],
-        symbol_scope="workspace",
+        coverage=ReferenceCoverage(
+            reason="line1\nline2   " + ("x" * 300),
+            failed_files=("file:///secret/broken.m",),
+            unresolved_candidates=(cand_unnormalized,),
+            dropped_locations=(DroppedReferenceLocation(uri="file:///secret/drop.m", path="/secret/drop.m", reason="outside_repository"),),
+        ),
     )
     warning = LspApi._format_navigation_completeness_warning(res)
     assert warning is not None
@@ -337,41 +385,45 @@ def test_reference_renderer_redacts_unnormalized_uris_and_bounds_warning_reason(
     assert evidence["unresolved_candidates"][0]["relative_path"] == "<unresolved_path>"
     assert evidence["failed_files"] == ["<unresolved_path>"]
 
-    # 2. Defense-in-depth in LspApi: complete status with non-empty evidence downgrades to partial
+
+def test_reference_result_exposes_confirmed_sites_without_a_known_owner(monkeypatch: pytest.MonkeyPatch) -> None:
     agent = MagicMock()
     agent.serena_config.default_max_tool_answer_chars = 10_000
     project = MagicMock()
     api = LspApi(agent)
     monkeypatch.setattr(api, "_get_project", lambda: project)
     retriever = MagicMock()
+    owner = _make_unresolved_owner()
     retriever.find_referencing_symbols_with_status.return_value = ReferencingLanguageServerSymbolsResult(
         references=[],
-        status="complete",
-        unresolved_candidates=[_make_candidate("condCaller.m", 2)],
-        symbol_scope="workspace",
+        coverage=ReferenceCoverage(unresolved_owners=(owner,)),
     )
     monkeypatch.setattr(api, "_create_symbol_retriever", lambda: retriever)
 
     coll = api.find_referencing_symbols("foo", relative_path="foo.m")
-    assert coll.result.status == "partial"
+    assert coll.result.coverage.status == "partial"
     assert coll.completeness_warning is not None
     assert "partial" in coll.completeness_warning
-    assert "condCaller.m" in coll.represent()
+    assert "unresolved_owners=1" in coll.completeness_warning
+    assert coll.result.coverage.unresolved_candidates == ()
+    assert coll.result.coverage.unresolved_owners == (owner,)
+    evidence = _extract_evidence_json(coll.represent())
+    assert evidence["unresolved_owners"][0]["relative_path"] == "script.m"
 
 
 def test_reference_renderer_caps_and_budget_fits_evidence_without_dropping_or_starving() -> None:
-    # 1. Default cap (25 candidates) reports omitted count in MCP while REPL .result keeps full list
-    many_cands = [_make_candidate(f"src/cand_{i:02d}.m", i + 1, expression=f"fn_{i}", reason=f"reason {i}") for i in range(30)]
+    # limit the display to 25 entries while preserving all evidence in the REPL
+    many_cands = tuple(_make_candidate(f"src/cand_{i:02d}.m", i + 1, expression=f"fn_{i}", reason=f"reason {i}") for i in range(30))
     many_res = ReferencingLanguageServerSymbolsResult(
         references=[],
-        status="partial",
-        reason="30 candidate references unresolved",
-        unresolved_candidates=many_cands,
-        symbol_scope="workspace",
+        coverage=ReferenceCoverage(
+            reason="30 candidate references unresolved",
+            unresolved_candidates=many_cands,
+        ),
     )
     warn = LspApi._format_navigation_completeness_warning(many_res)
     coll_many = LspReferenceCollection([], [], _make_renderer(50_000), completeness_warning=warn, result=many_res)
-    assert len(coll_many.result.unresolved_candidates) == 30
+    assert len(coll_many.result.coverage.unresolved_candidates) == 30
     ev_full = _extract_evidence_json(coll_many.represent())
     assert ev_full["unresolved_candidates_total"] == 30
     assert ev_full["unresolved_candidates_omitted"] == 5
@@ -388,13 +440,13 @@ def test_reference_renderer_caps_and_budget_fits_evidence_without_dropping_or_st
     # 3. Huge confirmed refs + few candidates under tight budget: never silently drops evidence on Tier 2/3
     refs = [_make_ref(f"caller_{i}", f"pkg/dir_{i % 5}/caller_file_{i}.m", i + 1) for i in range(20)]
     contents = [f"  {i}: " + ("res = targetSymbol(arg1, arg2);\n" * 4) for i in range(20)]
-    few_cands = [_make_candidate(f"src/unresolved_{i}.m", i + 2, reason=f"conditional import {i}") for i in range(3)]
+    few_cands = tuple(_make_candidate(f"src/unresolved_{i}.m", i + 2, reason=f"conditional import {i}") for i in range(3))
     huge_res = ReferencingLanguageServerSymbolsResult(
         references=refs,
-        status="partial",
-        reason="3 candidate references unresolved",
-        unresolved_candidates=few_cands,
-        symbol_scope="workspace",
+        coverage=ReferenceCoverage(
+            reason="3 candidate references unresolved",
+            unresolved_candidates=few_cands,
+        ),
     )
     huge_warn = LspApi._format_navigation_completeness_warning(huge_res)
     # Budget large enough for "Found 20 references." + all 3 candidates (~1050 chars), too small for no-context refs + candidates
@@ -408,12 +460,12 @@ def test_reference_renderer_caps_and_budget_fits_evidence_without_dropping_or_st
     # 4. Mixed candidates + failed_files + skipped_files under tight budget: file gaps are not starved by candidates
     mixed_res = ReferencingLanguageServerSymbolsResult(
         references=[],
-        status="partial",
-        reason="Partial indexing and unresolved candidates",
-        unresolved_candidates=many_cands[:15],
-        failed_files=["src/broken_a.m", "src/broken_b.m"],
-        skipped_files=["src/huge_a.m", "src/huge_b.m"],
-        symbol_scope="workspace",
+        coverage=ReferenceCoverage(
+            reason="Partial indexing and unresolved candidates",
+            unresolved_candidates=many_cands[:15],
+            failed_files=("src/broken_a.m", "src/broken_b.m"),
+            skipped_files=("src/huge_a.m", "src/huge_b.m"),
+        ),
     )
     mixed_warn = LspApi._format_navigation_completeness_warning(mixed_res)
     mixed_rendered = LspReferenceCollection([], [], _make_renderer(1_200), completeness_warning=mixed_warn, result=mixed_res).represent()
@@ -426,13 +478,13 @@ def test_reference_renderer_caps_and_budget_fits_evidence_without_dropping_or_st
     # 5. Tiny-budget fallback preserves warning, omitted counts (including dropped_locations), and works with warning=None
     dropped_only = ReferencingLanguageServerSymbolsResult(
         references=[],
-        status="partial",
-        reason="Dropped 2 locations",
-        dropped_locations=[
-            DroppedReferenceLocation(uri="", reason="ignored_path"),
-            DroppedReferenceLocation(uri="", reason="outside_repository"),
-        ],
-        symbol_scope="workspace",
+        coverage=ReferenceCoverage(
+            reason="Dropped 2 locations",
+            dropped_locations=(
+                DroppedReferenceLocation(uri="", reason="ignored_path"),
+                DroppedReferenceLocation(uri="", reason="outside_repository"),
+            ),
+        ),
     )
     drop_warn = LspApi._format_navigation_completeness_warning(dropped_only)
     tiny_drop = LspReferenceCollection([], [], _make_renderer(40), completeness_warning=drop_warn, result=dropped_only).represent()
@@ -461,10 +513,10 @@ def test_lsp_api_kind_filter_removing_all_confirmed_refs_preserves_partial_and_c
     retriever = MagicMock()
     retriever.find_referencing_symbols_with_status.return_value = ReferencingLanguageServerSymbolsResult(
         references=[],
-        status="partial",
-        reason="1 candidate reference unresolved",
-        unresolved_candidates=[cand],
-        symbol_scope="workspace",
+        coverage=ReferenceCoverage(
+            reason="1 candidate reference unresolved",
+            unresolved_candidates=(cand,),
+        ),
     )
     monkeypatch.setattr(api, "_create_symbol_retriever", lambda: retriever)
 
@@ -475,8 +527,8 @@ def test_lsp_api_kind_filter_removing_all_confirmed_refs_preserves_partial_and_c
         exclude_kinds=[int(SymbolKind.Function)],
     )
     assert len(refs) == 0
-    assert refs.result.status == "partial"
-    assert refs.result.unresolved_candidates == [cand]
+    assert refs.result.coverage.status == "partial"
+    assert refs.result.coverage.unresolved_candidates == (cand,)
     rendered = refs.represent()
     assert rendered.startswith("WARNING: Reference results are partial")
     evidence = _extract_evidence_json(rendered)
@@ -488,13 +540,13 @@ def test_reference_collection_invariants_and_pickle_roundtrip() -> None:
     cand = _make_candidate("condCaller.m", 5)
     res = ReferencingLanguageServerSymbolsResult(
         references=[],  # intentionally out of sync with passed refs to verify sync
-        status="partial",
-        reason="1 candidate reference unresolved",
-        failed_files=["broken.m"],
-        skipped_files=["huge.m"],
-        unresolved_candidates=[cand],
-        dropped_locations=[DroppedReferenceLocation(uri="", reason="ignored_path")],
-        symbol_scope="workspace",
+        coverage=ReferenceCoverage(
+            reason="1 candidate reference unresolved",
+            failed_files=("broken.m",),
+            skipped_files=("huge.m",),
+            unresolved_candidates=(cand,),
+            dropped_locations=(DroppedReferenceLocation(uri="", reason="ignored_path"),),
+        ),
     )
     renderer = _make_renderer(10_000)
 
@@ -508,11 +560,11 @@ def test_reference_collection_invariants_and_pickle_roundtrip() -> None:
 
     restored = pickle.loads(pickle.dumps(coll))
     assert len(restored) == 1
-    assert restored.result.status == "partial"
-    assert restored.result.unresolved_candidates == [cand]
-    assert restored.result.failed_files == ["broken.m"]
-    assert restored.result.skipped_files == ["huge.m"]
-    assert restored.result.dropped_locations == [DroppedReferenceLocation(uri="", reason="ignored_path")]
+    assert restored.result.coverage.status == "partial"
+    assert restored.result.coverage.unresolved_candidates == (cand,)
+    assert restored.result.coverage.failed_files == ("broken.m",)
+    assert restored.result.coverage.skipped_files == ("huge.m",)
+    assert restored.result.coverage.dropped_locations == (DroppedReferenceLocation(uri="", reason="ignored_path"),)
     assert restored.represent() == coll.represent()
 
 
@@ -545,9 +597,11 @@ def test_safe_delete_symbol_refuses_when_reference_status_is_incomplete_or_unsup
     lang_server = MagicMock()
     lang_server.request_references_with_status.return_value = ReferenceLocationsResult(
         locations=[],
-        status=cast(Literal["complete", "partial", "unsupported"], status),
-        reason=reason,
-        symbol_scope="class",
+        coverage=ReferenceCoverage(
+            status=cast(Literal["complete", "partial", "unsupported"], status),
+            reason=reason,
+            symbol_scope="class",
+        ),
     )
 
     retriever = MagicMock()
@@ -584,7 +638,6 @@ def test_safe_delete_preserves_unicode_reference_paths(monkeypatch: pytest.Monke
                 "range": {"start": {"line": 3, "character": 0}, "end": {"line": 3, "character": 6}},
             }
         ],
-        status="complete",
     )
     monkeypatch.setattr(api, "_create_symbol_retriever", lambda: retriever)
 
@@ -607,8 +660,6 @@ def test_safe_delete_symbol_succeeds_when_complete_and_unreferenced(monkeypatch:
     lang_server = MagicMock()
     lang_server.request_references_with_status.return_value = ReferenceLocationsResult(
         locations=[],
-        status="complete",
-        symbol_scope="workspace",
     )
 
     retriever = MagicMock()

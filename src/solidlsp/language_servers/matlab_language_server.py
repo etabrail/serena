@@ -77,6 +77,7 @@ from solidlsp.navigation import (
     AuthoritativeNavigation,
     BoundPositionTarget,
     NavigationPosition,
+    ReferenceCoverage,
 )
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.symbol_source import (
@@ -89,7 +90,7 @@ log = logging.getLogger(__name__)
 
 # Environment variable for MATLAB installation path
 MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
-MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 27
+MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 28
 
 
 class MatlabLanguageServer(SolidLanguageServer):
@@ -663,15 +664,18 @@ class MatlabLanguageServer(SolidLanguageServer):
     def request_references(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
         return self.request_references_with_status(relative_file_path, line, column).locations
 
+    @staticmethod
+    def disabled_reference_coverage() -> ReferenceCoverage:
+        """Explain why reference search cannot run without workspace indexing."""
+        return ReferenceCoverage(
+            status="unsupported",
+            reason="MATLAB workspace indexing (index_workspace) is disabled; cross-file reference search is unavailable.",
+        )
+
     def request_references_with_status(self, relative_file_path: str, line: int, column: int) -> ReferenceLocationsResult:
         session = self._require_protocol_session()
         if not session.index_workspace:
-            return ReferenceLocationsResult(
-                locations=[],
-                status="unsupported",
-                reason="MATLAB workspace indexing (index_workspace) is disabled; cross-file reference search is unavailable.",
-                symbol_scope="workspace",
-            )
+            return ReferenceLocationsResult(locations=[], coverage=self.disabled_reference_coverage())
 
         nav = self.get_authoritative_navigation()
         snapshot, _view = nav.capture_source_view(relative_file_path)
@@ -690,36 +694,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             )
             for occ in auth_result.occurrences
         ]
-        unresolved_candidates = [
-            UnresolvedReferenceCandidate(
-                uri=cand.uri,
-                range=cand.range.to_lsp_range(),
-                expression=cand.expression,
-                reason=cand.reason,
-                relative_path=cand.relative_path,
-            )
-            for cand in auth_result.unresolved_candidates
-        ]
-        dropped_locations = [
-            DroppedReferenceLocation(
-                uri=d.uri,
-                reason=cast(DroppedLocationReason, d.reason),
-                path=d.path,
-            )
-            for d in auth_result.dropped_locations
-        ]
-        return ReferenceLocationsResult(
-            locations=locations,
-            status=auth_result.status,
-            coverage_causes=auth_result.coverage_causes,
-            dropped_diagnostics=auth_result.dropped_diagnostics,
-            reason=auth_result.reason,
-            failed_files=list(auth_result.failed_files),
-            skipped_files=list(auth_result.skipped_files),
-            unresolved_candidates=unresolved_candidates,
-            symbol_scope=auth_result.symbol_scope or "workspace",
-            dropped_locations=dropped_locations,
-        )
+        return ReferenceLocationsResult(locations=locations, coverage=auth_result.coverage)
 
     def request_implementation(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
         return self.request_implementation_with_status(relative_file_path, line, column).locations

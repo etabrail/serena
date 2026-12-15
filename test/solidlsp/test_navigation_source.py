@@ -34,6 +34,7 @@ from solidlsp.navigation import (
     NavigationEntity,
     NavigationPosition,
     NavigationRange,
+    ReferenceCoverage,
 )
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.symbol_source import DiskSourceEvidence, OpenSourceEvidence, SymbolSourceSnapshot, SymbolSourceVerifier, VerifiedSourceView
@@ -415,9 +416,7 @@ def test_n20_symbol_diagnostics_uses_authoritative_owners_and_verifies_source_be
         source_snapshot=script_snap,
     )
     auth_refs = AuthoritativeReferencesResult(
-        status="complete",
         target=target_entity,
-        symbol_scope="workspace",
         occurrences=(
             AuthoritativeReferenceOccurrence(
                 uri=script_path.as_uri(),
@@ -504,11 +503,13 @@ def test_n23_pickled_facade_and_reference_results_preserve_source_evidence(tmp_p
         }
     )
     ref = ReferenceInLanguageServerSymbol(symbol=sym, line=1, character=4, source_snapshot=snap)
-    res = ReferencingLanguageServerSymbolsResult(references=[ref], status="partial", reason="1 failed file", failed_files=["bad.m"])
+    res = ReferencingLanguageServerSymbolsResult(
+        references=[ref], coverage=ReferenceCoverage(reason="1 failed file", failed_files=("bad.m",))
+    )
 
     unpickled_res: ReferencingLanguageServerSymbolsResult = pickle.loads(pickle.dumps(res))
-    assert unpickled_res.status == "partial"
-    assert unpickled_res.failed_files == ["bad.m"]
+    assert unpickled_res.coverage.status == "partial"
+    assert unpickled_res.coverage.failed_files == ("bad.m",)
     assert len(unpickled_res.references) == 1
     assert unpickled_res.references[0].source_snapshot == snap
     assert unpickled_res.references[0].symbol.source_snapshot == snap
@@ -556,10 +557,8 @@ def test_symbol_diagnostics_by_location_fails_closed_without_duplicate_reference
     nav = ls.get_authoritative_navigation()
     mock_refs = Mock(
         return_value=AuthoritativeReferencesResult(
-            status="unsupported",
             target=None,
-            symbol_scope=None,
-            reason="Unsupported construct",
+            coverage=ReferenceCoverage(status="unsupported", symbol_scope=None, reason="Unsupported construct"),
         )
     )
     nav.resolve_references = mock_refs  # type: ignore[method-assign]
@@ -691,10 +690,10 @@ def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dr
 
     outside_uri = (tmp_path / "outside.m").as_uri()
     raw_refs = {
-        "status": "partial",
+        "outcome": "analyzed",
         "targetEntityId": "e0",
         "symbolScope": "workspace",
-        "coverageCauses": ["unresolved_owners"],
+        "limitations": [],
         "entities": [
             {
                 "id": "e0",
@@ -743,9 +742,10 @@ def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dr
 
     ls.server = Mock(send_request=Mock(return_value=raw_refs))
     res = nav.resolve_references(nav.bind_name_target("target.m", "/target"))
-    assert res.status == "partial"
-    assert len(res.dropped_locations) == 1
-    assert res.coverage_causes == ("unresolved_owners",)
+    assert res.coverage.status == "partial"
+    assert len(res.coverage.dropped_locations) == 1
+    assert res.coverage.coverage_causes == ("unresolved_owners",)
+    assert res.coverage.unresolved_owners == res.occurrences
     assert [(occ.relative_path, occ.unresolved_owner_reason) for occ in res.occurrences] == [
         ("caller.m", "Conflicting enclosing script section ranges")
     ]

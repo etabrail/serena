@@ -46,12 +46,12 @@ from solidlsp.navigation import (
     BuiltinExternalTarget,
     CallEdge,
     DroppedNavigationDiagnostic,
+    DroppedReferenceLocation,
     ExternalDefinitionCandidate,
     ExternalFileTargetKind,
     ExternalMetadataTargetKind,
     ExternalNavigationTarget,
     FileExternalTarget,
-    ImplementationCompletenessStatus,
     LabelOnlyDefinitionCandidate,
     LocalDefinitionCandidate,
     MetadataExternalTarget,
@@ -76,7 +76,7 @@ from solidlsp.navigation import (
     OutgoingCallTargetKind,
     OutgoingCallUnresolvedKind,
     OutgoingTarget,
-    ReferenceCompletenessStatus,
+    ReferenceCoverage,
     ReferenceOccurrenceSourceKind,
     ReferenceSymbolScope,
     ResolvedCallSite,
@@ -174,6 +174,29 @@ class _ReferenceSite:
     owner: str | _UnresolvedOwner
 
 
+@dataclass(frozen=True, kw_only=True)
+class _NavigationAnalysis:
+    """Common evidence from one reference or implementation response before project admission."""
+
+    payload: dict[str, Any]
+    unsupported_reason: str | None
+    limitations: tuple[NavigationCoverageCause, ...]
+    failed_files: list[str]
+    skipped_files: list[str]
+
+    def causes(self, evidence: dict[NavigationCoverageCause, bool]) -> tuple[NavigationCoverageCause, ...]:
+        """Combine independent limitations with the causes demonstrated by the unfiltered result."""
+        if self.unsupported_reason is not None:
+            return ()
+        causes = set(self.limitations)
+        if self.failed_files:
+            causes.add("failed_files")
+        if self.skipped_files:
+            causes.add("skipped_files")
+        causes.update(cause for cause, present in evidence.items() if present)
+        return tuple(sorted(causes))
+
+
 class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     """
     MATLAB navigation provider executing bound declaration, named/bound reference,
@@ -263,12 +286,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     ) -> AuthoritativeReferencesResult:
         session = self._ls._require_protocol_session()
         if not session.index_workspace:
-            return AuthoritativeReferencesResult(
-                status="unsupported",
-                target=None,
-                symbol_scope="workspace",
-                reason="MATLAB workspace indexing (index_workspace) is disabled; cross-file reference search is unavailable.",
-            )
+            return AuthoritativeReferencesResult(target=None, coverage=self._ls.disabled_reference_coverage())
         if type(include_declaration) is not bool:
             raise TypeError(f"include_declaration must be bool, got {include_declaration!r}.")
         if type(include_imports) is not bool:
@@ -857,25 +875,55 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                     return False, "outside_repository"
         return True, None
 
-    @classmethod
-    def _parse_coverage_causes(
-        cls,
-        raw: object,
-        method: str,
-        evidence: dict[NavigationCoverageCause, bool],
-    ) -> tuple[NavigationCoverageCause, ...]:
-        """Check the reported causes against all diagnostics and sites before project filtering."""
-        causes = cls._parse_string_list(raw, method, "coverageCauses")
-        reported = set(causes)
-        if not reported or len(reported) != len(causes):
-            raise cls._proto_err(method, "coverageCauses requires a non-empty list of distinct causes.")
+    def _parse_navigation_analysis(self, response: object, method: str) -> _NavigationAnalysis:
+        """Validate the exact outcome and method-specific fields before decoding local evidence."""
+        if not isinstance(response, dict):
+            raise self._proto_err(method, f"expected object, got {type(response).__name__}.")
+        payload = cast(dict[str, Any], response)
+        outcome = payload.get("outcome")
+        keys = {"outcome", "entities", "failedFiles", "skippedFiles"}
+        reason: str | None = None
+        limitations: tuple[NavigationCoverageCause, ...] = ()
 
-        independent = {"workspace_discovery", "release_unavailable"}
-        if method == cls.METHOD_IMPLEMENTATIONS:
-            independent.add("unverified_implementation")
-        if reported - independent != {kind for kind, present in evidence.items() if present}:
-            raise cls._proto_err(method, "coverageCauses must match the method and its diagnostic evidence.")
-        return cast(tuple[NavigationCoverageCause, ...], tuple(causes))
+        if outcome == "analyzed":
+            keys.add("limitations")
+            raw = self._parse_string_list(payload.get("limitations"), method, "limitations")
+            allowed = {"workspace_discovery", "release_unavailable"}
+            if method == self.METHOD_IMPLEMENTATIONS:
+                allowed.add("unverified_implementation")
+            if len(set(raw)) != len(raw) or not set(raw).issubset(allowed):
+                raise self._proto_err(method, "limitations must contain distinct codes supported by this method.")
+            limitations = cast(tuple[NavigationCoverageCause, ...], tuple(raw))
+        elif outcome == "unsupported":
+            keys.add("reason")
+            raw_reason = payload.get("reason")
+            if not isinstance(raw_reason, str) or not raw_reason.strip():
+                raise self._proto_err(method, "unsupported outcome requires a non-empty reason.")
+            reason = self._ls._sanitize_reference_reason_text(raw_reason)
+        else:
+            raise self._proto_err(method, f"invalid outcome {outcome!r}.")
+
+        if method == self.METHOD_REFERENCES:
+            keys.update({"files", "unresolvedCandidates"})
+            if outcome == "analyzed":
+                keys.update({"targetEntityId", "symbolScope"})
+            elif "targetEntityId" in payload:
+                keys.add("targetEntityId")
+                if "symbolScope" in payload:
+                    keys.add("symbolScope")
+        else:
+            keys.update({"sources", "implementationIds", "unresolvedSuperclasses", "cycles"})
+            if "target" in payload:
+                keys.add("target")
+        if payload.keys() != keys or any(value is None for value in payload.values()):
+            raise self._proto_err(method, f"{outcome} requires exactly these non-null fields: {sorted(keys)}.")
+        return _NavigationAnalysis(
+            payload=payload,
+            unsupported_reason=reason,
+            limitations=limitations,
+            failed_files=self._parse_string_list(payload["failedFiles"], method, "failedFiles"),
+            skipped_files=self._parse_string_list(payload["skippedFiles"], method, "skippedFiles"),
+        )
 
     # ------------------------------------------------------------------
     # Materialization with source verification
@@ -1127,7 +1175,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         cls,
         raw_files: object,
         submitted_target: BoundSymbolTarget,
-        status: ReferenceCompletenessStatus,
+        unsupported: bool,
         entities: dict[str, dict[str, Any]],
         target_id: str | None,
     ) -> tuple[MatlabSourceTable, dict[str, list[_ReferenceSite]]]:
@@ -1161,8 +1209,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             uri = group["revision"]["uri"]
             if not group["sites"] and uri != target_uri:
                 raise cls._proto_err(method, f"files[{idx}] has no sites and does not contain the target.")
-            if group["sites"] and status == "unsupported":
-                raise cls._proto_err(method, "unsupported status forbids reference sites.")
+            if group["sites"] and unsupported:
+                raise cls._proto_err(method, "unsupported outcome forbids reference sites.")
             sites: list[_ReferenceSite] = []
             for site_idx, raw_site in enumerate(group["sites"]):
                 context = f"files[{idx}].sites[{site_idx}]"
@@ -1171,8 +1219,6 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                     if site.owner not in entities or entities[site.owner]["uri"] != uri:
                         raise cls._proto_err(method, f"{context}.owner must identify an entity in the same file.")
                     referenced_ids.add(site.owner)
-                elif status != "partial":
-                    raise cls._proto_err(method, f"{context} with unresolved owner requires partial status.")
                 sites.append(site)
             sites_by_uri[uri] = sites
 
@@ -1188,43 +1234,10 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         include_body: bool,
     ) -> AuthoritativeReferencesResult:
         method = self.METHOD_REFERENCES
-        if not isinstance(response, dict):
-            raise self._proto_err(method, f"expected object, got {type(response).__name__}.")
-        payload = cast(dict[str, Any], response)
-        status = payload.get("status")
-        if status not in ("complete", "partial", "unsupported"):
-            raise self._proto_err(method, f"invalid status {status!r}.")
-        keys = set(payload.keys())
-        for k in keys:
-            if payload[k] is None:
-                raise self._proto_err(method, f"field '{k}' must not be null.")
-
-        # check the exact fields for each status and target variant
-        expected_keys = {"status", "entities", "files", "failedFiles", "skippedFiles", "unresolvedCandidates"}
-        if status != "unsupported":
-            expected_keys.update({"targetEntityId", "symbolScope"})
-        elif "targetEntityId" in keys:
-            expected_keys.add("targetEntityId")
-            if "symbolScope" in keys:
-                expected_keys.add("symbolScope")
-        if status == "partial":
-            expected_keys.add("coverageCauses")
-        elif status == "unsupported":
-            expected_keys.add("reason")
-        if keys != expected_keys:
-            raise self._proto_err(method, f"{status} keys {sorted(keys)} != {sorted(expected_keys)}.")
-
-        # decode completeness evidence independently of file admission
+        analysis = self._parse_navigation_analysis(response, method)
+        payload = analysis.payload
         _, entities_by_id = self._parse_entities_table(payload["entities"], method)
-        failed_files = self._parse_string_list(payload["failedFiles"], method, "failedFiles")
-        skipped_files = self._parse_string_list(payload["skippedFiles"], method, "skippedFiles")
         unresolved_candidates = self._parse_unresolved_candidates(payload["unresolvedCandidates"], method)
-        reason = payload.get("reason")
-        if status == "complete":
-            if failed_files or skipped_files or unresolved_candidates:
-                raise self._proto_err(method, "complete status forbids non-empty failedFiles/skippedFiles/unresolvedCandidates.")
-        elif status == "unsupported" and (not isinstance(reason, str) or not reason.strip()):
-            raise self._proto_err(method, "unsupported status requires a non-empty reason.")
 
         # bind the response to the selected source before applying project rules
         symbol_scope: ReferenceSymbolScope | None = payload.get("symbolScope")
@@ -1234,21 +1247,14 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if target_entity_id is not None and (not isinstance(target_entity_id, str) or target_entity_id not in entities_by_id):
             raise self._proto_err(method, f"targetEntityId {target_entity_id!r} not found in entities.")
         source_table, sites_by_uri = self._parse_reference_files(
-            payload["files"], submitted_target, status, entities_by_id, target_entity_id
+            payload["files"], submitted_target, analysis.unsupported_reason is not None, entities_by_id, target_entity_id
         )
-
-        coverage_causes = ()
-        if status == "partial":
-            coverage_causes = self._parse_coverage_causes(
-                payload["coverageCauses"],
-                method,
-                {
-                    "failed_files": bool(failed_files),
-                    "skipped_files": bool(skipped_files),
-                    "unresolved_candidates": bool(unresolved_candidates),
-                    "unresolved_owners": any(isinstance(site.owner, _UnresolvedOwner) for sites in sites_by_uri.values() for site in sites),
-                },
-            )
+        coverage_causes = analysis.causes(
+            {
+                "unresolved_candidates": bool(unresolved_candidates),
+                "unresolved_owners": any(isinstance(site.owner, _UnresolvedOwner) for sites in sites_by_uri.values() for site in sites),
+            }
+        )
 
         # refuse a rejected target and count other dropped references individually
         admission = self._admit_sources(source_table)
@@ -1263,10 +1269,10 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             target_entity = self._materialize_entity(target_raw, admission.snapshots[target_uri], include_body=False, views_cache={})
 
         occurrences_out: list[AuthoritativeReferenceOccurrence] = []
-        dropped_locations: list[NavigationDroppedLocation] = []
+        dropped_locations: list[DroppedReferenceLocation] = []
 
         # admit diagnostic metadata separately from confirmed matches
-        diagnostics = MatlabFileDiagnostics.admit(self._ls, failed_files, skipped_files)
+        diagnostics = MatlabFileDiagnostics.admit(self._ls, analysis.failed_files, analysis.skipped_files)
         dropped_diagnostics = list(diagnostics.dropped)
 
         normalized_candidates: list[NavigationUnresolvedCandidate] = []
@@ -1289,7 +1295,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         for uri, sites in sites_by_uri.items():
             snapshot = admission.snapshots.get(uri)
             if snapshot is None:
-                dropped_locations.extend(NavigationDroppedLocation(uri="", path=None, reason=admission.rejected[uri]) for _ in sites)
+                dropped_locations.extend(DroppedReferenceLocation(uri="", reason=admission.rejected[uri]) for _ in sites)
                 continue
 
             views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView] = {}
@@ -1321,23 +1327,19 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                     )
                 )
 
-        final_status = cast(ReferenceCompletenessStatus, status)
-        if final_status == "complete" and dropped_locations:
-            final_status = "partial"
-
-        return AuthoritativeReferencesResult(
-            status=final_status,
-            target=target_entity,
+        coverage = ReferenceCoverage(
+            status="unsupported" if analysis.unsupported_reason is not None else "complete",
             symbol_scope=symbol_scope,
-            occurrences=tuple(occurrences_out),
-            reason=self._ls._sanitize_reference_reason_text(reason) if reason is not None else None,
+            reason=analysis.unsupported_reason,
             coverage_causes=coverage_causes,
             dropped_diagnostics=tuple(dropped_diagnostics),
             failed_files=diagnostics.failed_files,
             skipped_files=diagnostics.skipped_files,
             unresolved_candidates=tuple(normalized_candidates),
+            unresolved_owners=tuple(occ for occ in occurrences_out if occ.owner is None),
             dropped_locations=tuple(dropped_locations),
         )
+        return AuthoritativeReferencesResult(target=target_entity, occurrences=tuple(occurrences_out), coverage=coverage)
 
     # ------------------------------------------------------------------
     # Implementations response decoding & admission
@@ -1351,21 +1353,10 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         include_body: bool,
     ) -> AuthoritativeImplementationsResult:
         method = self.METHOD_IMPLEMENTATIONS
-        if not isinstance(response, dict):
-            raise self._proto_err(method, f"expected object, got {type(response).__name__}.")
-        payload = cast(dict[str, Any], response)
-        status = payload.get("status")
-        if status not in ("complete", "partial", "unsupported"):
-            raise self._proto_err(method, f"invalid status {status!r}.")
-        keys = set(payload.keys())
-        for k in keys:
-            if payload[k] is None:
-                raise self._proto_err(method, f"field '{k}' must not be null.")
-
-        source_table = MatlabSourceTable(payload.get("sources"), method, submitted_target.source)
-        entities_ordered, entities_by_id = self._parse_entities_table(payload.get("entities"), method)
-        failed_files = self._parse_string_list(payload.get("failedFiles"), method, "failedFiles")
-        skipped_files = self._parse_string_list(payload.get("skippedFiles"), method, "skippedFiles")
+        analysis = self._parse_navigation_analysis(response, method)
+        payload = analysis.payload
+        source_table = MatlabSourceTable(payload["sources"], method, submitted_target.source)
+        entities_ordered, entities_by_id = self._parse_entities_table(payload["entities"], method)
         unresolved_superclasses = self._parse_unresolved_superclasses(payload.get("unresolvedSuperclasses"), method)
         cycles = self._parse_cycles(payload.get("cycles"), method)
 
@@ -1385,106 +1376,27 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
         target_entity_id: str | None = None
         target_external: ExternalNavigationTarget | None = None
-        reason: str | None = None
-        coverage_causes = ()
-
-        if status == "complete":
-            expected_keys = {
-                "status",
-                "target",
-                "implementationIds",
-                "entities",
-                "sources",
-                "failedFiles",
-                "skippedFiles",
-                "unresolvedSuperclasses",
-                "cycles",
-            }
-            if keys != expected_keys:
-                raise self._proto_err(method, f"complete keys {sorted(keys)} != {sorted(expected_keys)}.")
-            if failed_files or skipped_files or unresolved_superclasses or cycles:
-                raise self._proto_err(
-                    method,
-                    "complete status forbids non-empty failedFiles/skippedFiles/unresolvedSuperclasses/cycles.",
-                )
+        unsupported = analysis.unsupported_reason is not None
+        if unsupported and raw_impl_ids:
+            raise self._proto_err(method, "unsupported outcome forbids non-empty implementationIds.")
+        if "target" in payload:
             target_entity_id, target_external = self._parse_implementation_target(payload["target"], entities_by_id, method)
-            if target_entity_id is not None and entities_by_id[target_entity_id]["entityKind"] != "symbol":
-                raise self._proto_err(
-                    method,
-                    f"complete local target entity must have entityKind 'symbol', got {entities_by_id[target_entity_id]['entityKind']!r}.",
-                )
-        elif status == "partial":
-            base_partial = {
-                "status",
-                "coverageCauses",
-                "implementationIds",
-                "entities",
-                "sources",
-                "failedFiles",
-                "skippedFiles",
-                "unresolvedSuperclasses",
-                "cycles",
-            }
-            coverage_causes = self._parse_coverage_causes(
-                payload.get("coverageCauses"),
-                method,
-                {
-                    "failed_files": bool(failed_files),
-                    "skipped_files": bool(skipped_files),
-                    "unresolved_superclasses": bool(unresolved_superclasses),
-                    "inheritance_cycles": bool(cycles),
-                },
-            )
-            if "target" in keys:
-                expected_keys = base_partial | {"target"}
-                if keys != expected_keys:
-                    raise self._proto_err(method, f"partial keys {sorted(keys)} != {sorted(expected_keys)}.")
-                target_entity_id, target_external = self._parse_implementation_target(payload["target"], entities_by_id, method)
-                if target_entity_id is not None and entities_by_id[target_entity_id]["entityKind"] != "symbol":
-                    raise self._proto_err(
-                        method,
-                        f"partial local target entity must have entityKind 'symbol', got {entities_by_id[target_entity_id]['entityKind']!r}.",
-                    )
-            else:
-                if keys != base_partial:
-                    raise self._proto_err(method, f"targetless partial keys {sorted(keys)} != {sorted(base_partial)}.")
-                if raw_impl_ids or entities_ordered or source_table.uris:
-                    raise self._proto_err(method, "targetless partial requires empty implementationIds, entities, and sources.")
-                if not unresolved_superclasses:
-                    raise self._proto_err(method, "targetless partial requires at least one unresolvedSuperclasses diagnostic.")
+            if target_entity_id is not None:
+                kind = entities_by_id[target_entity_id]["entityKind"]
+                if kind not in (("symbol", "section", "file") if unsupported else ("symbol",)):
+                    raise self._proto_err(method, f"invalid implementation target kind {kind!r} for {payload['outcome']}.")
         else:
-            # unsupported: either targetless (forbids target, requires empty entities/sources) or target-verified
-            base_unsup = {
-                "status",
-                "reason",
-                "implementationIds",
-                "entities",
-                "sources",
-                "failedFiles",
-                "skippedFiles",
-                "unresolvedSuperclasses",
-                "cycles",
+            if raw_impl_ids or entities_ordered or source_table.uris:
+                raise self._proto_err(method, "targetless outcome requires empty implementationIds, entities, and sources.")
+            if not unsupported and not unresolved_superclasses:
+                raise self._proto_err(method, "targetless analysis requires at least one unresolvedSuperclasses diagnostic.")
+
+        coverage_causes = analysis.causes(
+            {
+                "unresolved_superclasses": bool(unresolved_superclasses),
+                "inheritance_cycles": bool(cycles),
             }
-            r = payload.get("reason")
-            if not isinstance(r, str) or not r.strip():
-                raise self._proto_err(method, "unsupported status requires a non-empty reason.")
-            reason = r
-            if raw_impl_ids:
-                raise self._proto_err(method, "unsupported status forbids non-empty implementationIds.")
-            if "target" in keys:
-                if keys != (base_unsup | {"target"}):
-                    raise self._proto_err(method, f"target-verified unsupported keys {sorted(keys)} are invalid.")
-                target_entity_id, target_external = self._parse_implementation_target(payload["target"], entities_by_id, method)
-                if target_entity_id is not None and entities_by_id[target_entity_id]["entityKind"] not in ("symbol", "section", "file"):
-                    raise self._proto_err(
-                        method,
-                        f"unsupported local target entityKind invalid: {entities_by_id[target_entity_id]['entityKind']!r}.",
-                    )
-            else:
-                if keys != base_unsup:
-                    raise self._proto_err(method, f"targetless unsupported keys {sorted(keys)} != {sorted(base_unsup)}.")
-                if entities_ordered or source_table.uris:
-                    raise self._proto_err(method, "targetless unsupported requires empty entities and sources.")
+        )
 
         # verify exact 1-to-1 closure across entities and sources
         referenced_entity_ids: set[str] = {cast(str, eid) for eid in raw_impl_ids}
@@ -1538,7 +1450,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             )
 
         # admit diagnostic metadata separately from confirmed matches
-        diagnostics = MatlabFileDiagnostics.admit(self._ls, failed_files, skipped_files)
+        diagnostics = MatlabFileDiagnostics.admit(self._ls, analysis.failed_files, analysis.skipped_files)
         dropped_diagnostics = list(diagnostics.dropped)
 
         normalized_unresolved: list[NavigationUnresolvedSuperclass] = []
@@ -1576,15 +1488,11 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             else:
                 normalized_cycles.append(NavigationHierarchyCycle(classes=cycle.classes, uris=tuple(admitted_cycle_uris)))
 
-        final_status = cast(ImplementationCompletenessStatus, status)
-        if final_status == "complete" and dropped_locations:
-            final_status = "partial"
-
         return AuthoritativeImplementationsResult(
-            status=final_status,
+            status="unsupported" if unsupported else ("partial" if coverage_causes or dropped_locations else "complete"),
             target=resolved_target,
             implementations=tuple(implementations_out),
-            reason=self._ls._sanitize_reference_reason_text(reason) if reason is not None else None,
+            reason=analysis.unsupported_reason,
             coverage_causes=coverage_causes,
             dropped_diagnostics=tuple(dropped_diagnostics),
             failed_files=diagnostics.failed_files,

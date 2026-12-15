@@ -242,7 +242,10 @@ class TestReplExecution:
         assert "type LspReferenceCollection" in first
         assert "type ReferenceInLanguageServerSymbol" in first and "type LanguageServerSymbol" in first
         assert "type ReferencingLanguageServerSymbolsResult" in first
-        assert "type UnresolvedReferenceCandidate" in first
+        assert "coverage: ReferenceCoverage" in first
+        assert "type ReferenceCoverage" in first
+        assert "unresolved_candidates: tuple[NavigationUnresolvedCandidate, ...]" in first
+        assert "unresolved_owners: tuple[AuthoritativeReferenceOccurrence, ...]" in first
 
         # a contained type documented earlier in the session is only pointed to; an explicit request yields it again
         second = repl.execute('s.info("LspSymbolCollection")', session)

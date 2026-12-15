@@ -16,10 +16,11 @@ from serena.symbol import (
     ReferencingLanguageServerSymbolsResult,
 )
 from solidlsp import ls_types
-from solidlsp.ls import DroppedReferenceLocation, ReferencingSymbolsResult
+from solidlsp.ls import ReferencingSymbolsResult
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes, SymbolKind
 from solidlsp.lsp_protocol_handler.server import LSPError
+from solidlsp.navigation import DroppedReferenceLocation, ReferenceCoverage
 from test.solidlsp.conftest import PYTHON_BACKEND_LANGUAGES
 
 
@@ -395,11 +396,13 @@ class TestUnsupportedLanguageServerRequests:
             "find_referencing_symbols_with_status_by_location",
             lambda *_args, **_kwargs: ReferencingLanguageServerSymbolsResult(
                 references=[],
-                status=typed_status,
-                reason=reason,
-                dropped_locations=[DroppedReferenceLocation(uri="file:///repo/ignored/a.m", reason="ignored_path")]
-                if status == "partial"
-                else [],
+                coverage=ReferenceCoverage(
+                    status=typed_status,
+                    reason=reason,
+                    dropped_locations=(DroppedReferenceLocation(uri="file:///repo/ignored/a.m", reason="ignored_path"),)
+                    if status == "partial"
+                    else (),
+                ),
             ),
         )
 
@@ -447,7 +450,6 @@ class TestUnsupportedLanguageServerRequests:
                 ReferenceInSymbol(symbol=file_caller_raw, line=1, character=0),
                 ReferenceInSymbol(symbol=section_caller_raw, line=6, character=0),
             ],
-            status="complete",
         )
         language_server.request_symbol_at_location.side_effect = lambda relative_file_path, line, column: (
             section_caller_raw if relative_file_path == "main.m" else None
@@ -3144,8 +3146,6 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     assert len(summary) <= 60 and "fields=1" in summary and "unresolved=1" in summary
 
     # M9: rendered dropped_locations omits raw outside/symlinked filesystem paths
-    from solidlsp.ls import DroppedReferenceLocation
-
     dropped_res = StructShapeResult(
         site_mode="sampled",
         coverage=FieldAnalysisCoverage(filtered=(FieldExclusionCount(dimension="produced", count=1),)),
@@ -3469,12 +3469,8 @@ def test_lsp_api_get_struct_shape_rejects_untrusted_symlink_before_read(tmp_path
 
 
 def test_find_referencing_symbols_with_status_preserves_uncertainty_when_kind_filter_empties_references() -> None:
-    from solidlsp.ls import (
-        DroppedReferenceLocation,
-        ReferencingSymbolsResult,
-        UnresolvedReferenceCandidate,
-    )
     from solidlsp.ls import ReferenceInSymbol as LSPReferenceInSymbol
+    from solidlsp.navigation import NavigationPosition, NavigationRange, NavigationUnresolvedCandidate
 
     project = MagicMock()
     ls_manager = MagicMock()
@@ -3497,41 +3493,31 @@ def test_find_referencing_symbols_with_status_preserves_uncertainty_when_kind_fi
         },
         "children": [],
     }
-    cand = UnresolvedReferenceCandidate(
+    cand = NavigationUnresolvedCandidate(
         uri="file:///repo/condCaller.m",
         relative_path="condCaller.m",
-        range=rng,
+        range=NavigationRange(start=NavigationPosition(line=4, character=8), end=NavigationPosition(line=4, character=16)),
         expression="sharedFn",
         reason="Unresolved conditional import",
     )
-    dropped = DroppedReferenceLocation(uri="", reason="ignored_path")
+    coverage = ReferenceCoverage(
+        reason="1 candidate reference unresolved",
+        failed_files=("broken.m",),
+        skipped_files=("huge.m",),
+        unresolved_candidates=(cand,),
+        dropped_locations=(DroppedReferenceLocation(uri="", reason="ignored_path"),),
+    )
     lang_server.request_referencing_symbols_with_status.return_value = ReferencingSymbolsResult(
         references=[LSPReferenceInSymbol(symbol=fn_symbol, line=4, character=8)],
-        status="partial",
-        reason="1 candidate reference unresolved",
-        failed_files=["broken.m"],
-        skipped_files=["huge.m"],
-        unresolved_candidates=[cand],
-        symbol_scope="workspace",
-        dropped_locations=[dropped],
+        coverage=coverage,
     )
 
     target_loc = LanguageServerSymbolLocation("src/sharedFn.m", 0, 9)
 
     filtered_include = retriever.find_referencing_symbols_with_status_by_location(target_loc, include_kinds=[SymbolKind.Class])
     assert filtered_include.references == []
-    assert filtered_include.status == "partial"
-    assert filtered_include.symbol_scope == "workspace"
-    assert filtered_include.reason == "1 candidate reference unresolved"
-    assert filtered_include.unresolved_candidates == [cand]
-    assert filtered_include.failed_files == ["broken.m"]
-    assert filtered_include.skipped_files == ["huge.m"]
-    assert filtered_include.dropped_locations == [dropped]
+    assert filtered_include.coverage is coverage
 
     filtered_exclude = retriever.find_referencing_symbols_with_status_by_location(target_loc, exclude_kinds=[SymbolKind.Function])
     assert filtered_exclude.references == []
-    assert filtered_exclude.status == "partial"
-    assert filtered_exclude.unresolved_candidates == [cand]
-    assert filtered_exclude.failed_files == ["broken.m"]
-    assert filtered_exclude.skipped_files == ["huge.m"]
-    assert filtered_exclude.dropped_locations == [dropped]
+    assert filtered_exclude.coverage is coverage

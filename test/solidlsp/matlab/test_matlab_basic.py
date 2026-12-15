@@ -269,8 +269,8 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
 
             # 1. Cross-tree function (includeDeclaration=False excludes src/crossTreeFunction.m:0:18-35)
             fn_res = ls.request_references_with_status("src/crossTreeFunction.m", 0, 18)
-            assert fn_res.status == "complete", fn_res
-            assert fn_res.symbol_scope == "workspace"
+            assert fn_res.coverage.status == "complete", fn_res
+            assert fn_res.coverage.symbol_scope == "workspace"
             assert _location_tuples(fn_res.locations) == {
                 ("tests/crossTreeCaller.m", 1, 9, 1, 26),
                 ("plainScriptCaller.m", 0, 12, 0, 29),
@@ -278,8 +278,8 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
 
             # 2. Class/constructor references (Calculator.m <-> main.m + Calculator.m static self-call)
             class_res = ls.request_references_with_status("Calculator.m", 0, 9)
-            assert class_res.status == "complete", class_res
-            assert class_res.symbol_scope == "workspace"
+            assert class_res.coverage.status == "complete", class_res
+            assert class_res.coverage.symbol_scope == "workspace"
             assert _location_tuples(class_res.locations) == {
                 ("Calculator.m", 16, 21, 16, 31),
                 ("main.m", 1, 7, 1, 17),
@@ -289,8 +289,8 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
 
             # 3. Static method references (self-call, external call, @Calculator.power handle)
             static_res = ls.request_references_with_status("Calculator.m", 28, 26)
-            assert static_res.status == "complete", static_res
-            assert static_res.symbol_scope == "workspace"
+            assert static_res.coverage.status == "complete", static_res
+            assert static_res.coverage.symbol_scope == "workspace"
             assert _location_tuples(static_res.locations) == {
                 ("Calculator.m", 16, 32, 16, 37),
                 ("main.m", 6, 26, 6, 31),
@@ -299,8 +299,8 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
 
             # 4. Class-private method references (complete, class-scoped)
             private_res = ls.request_references_with_status("Calculator.m", 22, 17)
-            assert private_res.status == "complete", private_res
-            assert private_res.symbol_scope == "class"
+            assert private_res.coverage.status == "complete", private_res
+            assert private_res.coverage.symbol_scope == "class"
             assert _location_tuples(private_res.locations) == {
                 ("Calculator.m", 12, 16, 12, 27),
                 ("Calculator.m", 17, 16, 17, 27),
@@ -308,7 +308,7 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
 
             # 5. Unsupported untyped instance method (Calculator.add -> unsupported, rejected by check_symbol_references)
             add_res = ls.request_references_with_status("Calculator.m", 10, 26)
-            assert add_res.status == "unsupported", add_res
+            assert add_res.coverage.status == "unsupported", add_res
             with pytest.raises(ValueError, match="unsupported"):
                 retriever.get_symbol_diagnostics_by_location(
                     LanguageServerSymbolLocation("Calculator.m", 10, 26),
@@ -345,7 +345,7 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
             )
             assert project.ls_sync_file_system_changes() >= 1
             after_create = ls.request_references_with_status("src/crossTreeFunction.m", 0, 18)
-            assert after_create.status == "complete", after_create
+            assert after_create.coverage.status == "complete", after_create
             assert ("tests/newDynamicCaller.m", 1, 6, 1, 23) in _location_tuples(after_create.locations)
 
             # Reverted-mtime edit on disk (no sleeps!)
@@ -357,7 +357,7 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
             os.utime(dynamic_caller, ns=(prev_stat.st_atime_ns, prev_stat.st_mtime_ns - 60_000_000_000))
             assert project.ls_sync_file_system_changes() >= 1
             after_edit = ls.request_references_with_status("src/crossTreeFunction.m", 0, 18)
-            assert after_edit.status == "complete", after_edit
+            assert after_edit.coverage.status == "complete", after_edit
             assert {
                 ("tests/newDynamicCaller.m", 1, 6, 1, 23),
                 ("tests/newDynamicCaller.m", 1, 29, 1, 46),
@@ -375,7 +375,7 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
                 os.utime(dynamic_caller, ns=(open_stat.st_atime_ns, open_stat.st_mtime_ns - 120_000_000_000))
                 assert project.ls_sync_file_system_changes() >= 1
                 after_open_edit = ls.request_references_with_status("src/crossTreeFunction.m", 0, 18)
-                assert after_open_edit.status == "complete", after_open_edit
+                assert after_open_edit.coverage.status == "complete", after_open_edit
                 assert {
                     ("tests/newDynamicCaller.m", 1, 6, 1, 23),
                     ("tests/newDynamicCaller.m", 1, 29, 1, 46),
@@ -387,8 +387,8 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
             broken_file.write_text("function bad(\n", encoding="utf-8")
             assert project.ls_sync_file_system_changes() >= 1
             partial_res = ls.request_references_with_status("src/crossTreeFunction.m", 0, 18)
-            assert partial_res.status == "partial", partial_res
-            assert any(uri.endswith("broken_sibling.m") for uri in partial_res.failed_files), partial_res.failed_files
+            assert partial_res.coverage.status == "partial", partial_res
+            assert any(uri.endswith("broken_sibling.m") for uri in partial_res.coverage.failed_files), partial_res.coverage.failed_files
             with pytest.raises(ValueError, match="partial"):
                 retriever.get_symbol_diagnostics_by_location(
                     LanguageServerSymbolLocation("src/crossTreeFunction.m", 0, 18),

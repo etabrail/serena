@@ -498,7 +498,7 @@ class AuthoritativeReferenceOccurrence:
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class NavigationUnresolvedCandidate:
     """
-    Immutable record describing a potential reference site whose resolution or ownership remained uncertain.
+    A possible match whose identity could not be confirmed.
     """
 
     uri: str
@@ -535,23 +535,66 @@ class NavigationDroppedLocation:
     reason: str
 
 
+DroppedLocationReason = Literal["outside_repository", "nonexistent_path", "ignored_path", "invalid_item"]
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class AuthoritativeReferencesResult:
-    """
-    Immutable result of a source-backed authoritative reference lookup.
+class DroppedReferenceLocation:
+    """A reference location excluded during project admission."""
+
+    uri: str
+    reason: DroppedLocationReason
+    path: str | None = None
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ReferenceCoverage:
+    """Completeness of one reference search, independent of how its matches are displayed.
+
+    :ivar coverage_causes: Analysis limitations and causes derived before project admission.
+    :ivar unresolved_candidates: Admitted possible matches.
+    :ivar unresolved_owners: Confirmed sites without a unique enclosing symbol.
     """
 
-    status: ReferenceCompletenessStatus
-    target: NavigationEntity | None
-    symbol_scope: ReferenceSymbolScope | None
-    occurrences: tuple[AuthoritativeReferenceOccurrence, ...] = ()
+    status: ReferenceCompletenessStatus = "complete"
     reason: str | None = None
+    symbol_scope: ReferenceSymbolScope | None = "workspace"
     failed_files: tuple[str, ...] = ()
     skipped_files: tuple[str, ...] = ()
     unresolved_candidates: tuple[NavigationUnresolvedCandidate, ...] = ()
-    dropped_locations: tuple[NavigationDroppedLocation, ...] = ()
+    unresolved_owners: tuple[AuthoritativeReferenceOccurrence, ...] = ()
+    dropped_locations: tuple[DroppedReferenceLocation, ...] = ()
     coverage_causes: tuple[NavigationCoverageCause, ...] = ()
     dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
+
+    def __post_init__(self) -> None:
+        evidence = (
+            self.failed_files,
+            self.skipped_files,
+            self.unresolved_candidates,
+            self.unresolved_owners,
+            self.dropped_locations,
+            self.coverage_causes,
+            self.dropped_diagnostics,
+        )
+        if not all(isinstance(items, tuple) for items in evidence):
+            raise TypeError("Reference evidence must use immutable tuples.")
+        if self.status == "complete" and any(evidence):
+            object.__setattr__(self, "status", "partial")
+
+    @property
+    def unresolved_counts(self) -> dict[str, int]:
+        """Count possible matches and confirmed sites with unknown owners independently."""
+        return {"unresolved_candidates": len(self.unresolved_candidates), "unresolved_owners": len(self.unresolved_owners)}
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class AuthoritativeReferencesResult:
+    """Source-backed occurrences and coverage of the selected target."""
+
+    target: NavigationEntity | None
+    occurrences: tuple[AuthoritativeReferenceOccurrence, ...] = ()
+    coverage: ReferenceCoverage = dataclasses.field(default_factory=ReferenceCoverage)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

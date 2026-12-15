@@ -181,11 +181,11 @@ class FindReferencingSymbolsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         max_answer_chars: int = -1,
     ) -> str:
         """
-        Finds references to the symbol at the given `name_path`. The result will contain metadata about the referencing symbols
-        as well as a short code snippet around the reference. When reference analysis is incomplete (`partial` or `unsupported`),
-        the output includes a `WARNING:` banner and a bounded evidence section with repository-relative paths, 0-based
-        line/character ranges, unresolved candidate expressions/reasons, and failed or skipped files.
-        Note: `include_kinds` and `exclude_kinds` filter only confirmed references, never unresolved candidates or completeness status.
+        Finds references to the symbol at the given ``name_path``. Each referencing symbol includes a short code snippet.
+        Partial or unsupported searches include a warning. When evidence is available, the display separates possible
+        matches from confirmed references with unknown owners. It reports repository-relative paths, 0-based UTF-16
+        ranges, reasons, and failed or skipped files within the output limit.
+        ``include_kinds`` and ``exclude_kinds`` filter only the referencing symbols. Search coverage stays unchanged.
 
         :param name_path: name path of the symbol
         :param relative_path: the relative path to the file containing the symbol for which to find references.

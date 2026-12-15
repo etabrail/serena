@@ -980,9 +980,16 @@ Supported settings:
 
 #### MATLAB
 
-Serena requires a built maintained MATLAB Language Server implementing `experimental.matlabAnalysisProtocol` v8. Serena does not discover installed VS Code extensions or download stock VSIX packages, and `serena project download-ls-dependencies matlab` only validates configuration and prerequisites.
+Use a MATLAB Language Server build that implements exactly version 28 of `experimental.matlabAnalysisProtocol`.
+Update both checkouts together and run `npm run package` in the server checkout.
+Set `server_script` to the absolute path of the resulting `out/index.js`.
+The command `serena project download-ls-dependencies matlab` checks the configuration and prerequisites.
+Serena does not discover installed VS Code extensions or download VSIX packages.
 
-Supported settings (note: use `server_script`, not `ls_path`):
+The Python result for a reference search exposes the status, scope and evidence through `result.coverage`.
+Use `result.coverage.unresolved_candidates` for possible matches and `result.coverage.unresolved_owners`
+for confirmed references whose enclosing symbol could not be identified.
+Filtering the referencing symbols by kind preserves the search coverage.
 
 | Setting | Default | Description |
 |---|---|---|

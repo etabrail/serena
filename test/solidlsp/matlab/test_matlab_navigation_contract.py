@@ -378,6 +378,7 @@ def test_runtime_matlab_navigation_coverage(tmp_path: pathlib.Path, operation: s
         if operation == "references":
             result = api.find_referencing_symbols(target.stem, target.name)
             assert [ref.get_relative_path() for ref in result.references] == ["caller.m"]
+            assert set(result.result.coverage.coverage_causes) == {"release_unavailable", "skipped_files"}
         else:
             result = api.find_implementations(target.stem, target.name)
             assert [symbol.relative_path for symbol in result.symbols] == ["Child.m"]
@@ -464,7 +465,8 @@ def test_runtime_matlab_reference_files(tmp_path: pathlib.Path) -> None:
                 "includeImports": False,
             },
         )
-        assert result["status"] == "complete"
+        assert result["outcome"] == "analyzed"
+        assert result["limitations"] == []
         assert [(PathUtils.uri_to_path(f["revision"]["uri"]), len(f["sites"])) for f in result["files"]] == [
             (str(root / "callee.m"), 0),
             (str(root / "caller.m"), 50),
@@ -474,7 +476,7 @@ def test_runtime_matlab_reference_files(tmp_path: pathlib.Path) -> None:
         # verify order and snippet alignment after projection into the user-facing collection
         api = _make_navigation_api(ls)
         all_refs = api.find_referencing_symbols("callee", "callee.m")
-        assert all_refs.result.status == "complete"
+        assert all_refs.result.coverage.status == "complete"
         expected = [
             *(("caller.m", "caller", line) for line in range(1, len(calls) + 1)),
             ("run_demo.m", "run_demo", 0),
@@ -506,7 +508,7 @@ def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> 
     - Structured exact/suffix tiebreak, target_not_found, target_ambiguous, and target_incomplete outcomes
     - Selected-target admission refusal raises ValueError (never target_not_found or targetless partial)
     - Target/owner closure, function/section/file owners, recursive self-call with body, and import provenance filtering
-    - Unresolved physical owner remains explicit & partial (mapped to UnresolvedReferenceCandidate, never synthetic File)
+    - A confirmed site with an unresolved physical owner retains its source snapshot and makes the result partial
     - Kind filtering removing all visible references preserves partial status and diagnostic metadata
     - Former unbound textDocument/position/context request shape is rejected with InvalidParams
     """
@@ -702,36 +704,46 @@ def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> 
 
         # 1. Named reference lookup via Serena retriever: 1 referencesWithStatus RPC, 0 querySymbols/documentSymbol preflights
         refs_res = retriever.find_referencing_symbols_with_status("callee", "callee.m", include_body=True)
-        # Because straddle_owner.m has an unresolved physical owner, overall result MUST be partial
-        assert refs_res.status == "partial"
-        assert refs_res.symbol_scope == "workspace"
+        assert refs_res.coverage.status == "partial"
+        assert refs_res.coverage.symbol_scope == "workspace"
         owner_summary = {(r.symbol.name, r.symbol.symbol_kind, r.line) for r in refs_res.references}
         assert ("caller", SymbolKind.Function, 1) in owner_summary
         assert ("Analysis Section", SymbolKind.Module, 2) in owner_summary
         assert ("run_demo", SymbolKind.File, 0) in owner_summary
-        # Unresolved owner MUST NOT become a synthetic File ReferenceInSymbol; must appear in unresolved_candidates
+
+        # retain the confirmed site and its disk revision when its enclosing section is ambiguous
         assert all(r.get_relative_path() != "straddle_owner.m" for r in refs_res.references)
-        assert any(c.relative_path == "straddle_owner.m" and c.range["start"]["line"] == 1 for c in refs_res.unresolved_candidates)
-        # Every confirmed reference retains its committed source snapshot and verified owner body
+        (site,) = refs_res.coverage.unresolved_owners
+        assert (site.relative_path, site.range.start.line, site.range.start.character) == ("straddle_owner.m", 1, 4)
+        assert site.unresolved_owner_reason
+        assert site.source_snapshot.evidence == DiskSourceEvidence(raw_byte_sha256=hashlib.sha256(bad_owner_file.read_bytes()).hexdigest())
+        assert refs_res.coverage.unresolved_candidates == ()
+
+        # check the admitted source snapshot and verified body for each resolved owner
         for ref in refs_res.references:
             assert ref.source_snapshot is not None
             assert isinstance(ref.source_snapshot.evidence, DiskSourceEvidence)
             assert ref.symbol.symbol_root.get("body") is not None
 
-        # 2. Kind filtering removing ALL visible references MUST still preserve partial status and diagnostics
-        filtered = _make_navigation_api(ls).find_referencing_symbols("callee", "callee.m", include_kinds=[SymbolKind.Class])
+        # retain coverage when the kind filter removes all visible references
+        api = _make_navigation_api(ls)
+        filtered = api.find_referencing_symbols("callee", "callee.m", include_kinds=[SymbolKind.Class])
         filtered_res = filtered.result
         assert filtered.completeness_warning is not None
         assert "unresolved_owners=1" in filtered.completeness_warning
         assert "unresolved_candidates=" not in filtered.completeness_warning
-        assert filtered_res.references == []
-        assert filtered_res.status == "partial"
-        assert "unresolved_owners" in filtered_res.coverage_causes
-        assert any(c.relative_path == "straddle_owner.m" for c in filtered_res.unresolved_candidates)
+        assert not filtered_res.references
+        assert "unresolved_owners" in filtered_res.coverage.coverage_causes
+        assert filtered_res.coverage == refs_res.coverage
+
+        # report the same confirmed site when diagnostics require complete references
+        with pytest.raises(ValueError, match="unresolved_owners=1") as refusal:
+            api.get_diagnostics_for_symbol("callee", reference_file="callee.m", check_symbol_references=True)
+        assert "unresolved_candidates=" not in str(refusal.value)
 
         # 3. Structured exact/suffix tiebreak: suffix "tiebreak" matches outer + nested, exact tiebreak picks outer uniquely
         tb_res = retriever.find_referencing_symbols_with_status("tiebreak", "tiebreak.m", include_body=False)
-        assert tb_res.status == "partial" or tb_res.status == "complete"
+        assert tb_res.coverage.status in {"partial", "complete"}
         assert any(r.symbol.name == "call_tiebreak" and r.line == 1 for r in tb_res.references)
 
         # 4. Target selection errors: target_not_found, target_ambiguous, target_incomplete
@@ -806,7 +818,7 @@ def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> 
     # Zero preflight catalog or documentSymbol calls; all lookups went directly through matlab/referencesWithStatus
     assert stats["rpcCounts"].get("matlab/querySymbols", 0) == 0
     assert stats["rpcCounts"].get("textDocument/documentSymbol", 0) == 0
-    assert stats["rpcCounts"]["matlab/referencesWithStatus"] == 9
+    assert stats["rpcCounts"]["matlab/referencesWithStatus"] == 10
 
 
 def test_runtime_matlab_navigation_input_revision(tmp_path: pathlib.Path) -> None:
@@ -1409,7 +1421,8 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
             },
         )
         assert isinstance(raw_direct_ext, dict)
-        assert raw_direct_ext["status"] == "complete"
+        assert raw_direct_ext["outcome"] == "analyzed"
+        assert raw_direct_ext["limitations"] == []
         assert raw_direct_ext["target"]["kind"] == "external"
         assert raw_direct_ext["target"]["externalTarget"]["qualifiedName"] == "CustomExtBase"
         assert len(raw_direct_ext["entities"]) == 1

@@ -68,7 +68,9 @@ from solidlsp.navigation import (
     AuthoritativeNavigation,
     AuthoritativeReferencesResult,
     BoundPositionTarget,
+    DroppedLocationReason,
     DroppedNavigationDiagnostic,
+    DroppedReferenceLocation,
     ExternalDefinitionCandidate,
     ExternalNavigationTarget,
     ExternalTargetOrigin,
@@ -78,6 +80,10 @@ from solidlsp.navigation import (
     NavigationCoverageCause,
     NavigationDefinitionCandidate,
     NavigationPosition,
+    NavigationUnresolvedCandidate,
+    ReferenceCompletenessStatus,
+    ReferenceCoverage,
+    ReferenceSymbolScope,
     SymbolBody,
 )
 from solidlsp.settings import SolidLSPSettings
@@ -116,7 +122,6 @@ class ReferenceInSymbol:
     source_snapshot: SymbolSourceSnapshot | None = None
 
 
-ReferenceCompletenessStatus = Literal["complete", "partial", "unsupported"]
 ImplementationCompletenessStatus = Literal["complete", "partial", "unsupported"]
 FieldPathCompletenessStatus = Literal["complete", "partial", "unsupported"]
 SymbolQueryCompletenessStatus = Literal["complete", "partial", "unsupported"]
@@ -124,29 +129,17 @@ SymbolQueryScopeKind = Literal["workspace", "directory", "file"]
 SymbolQueryView = Literal["physical", "logical"]
 SymbolMatchMode = Literal["exact", "suffix", "substring", "anchored_substring"]
 DefinitionResolutionStatus = Literal["resolved", "external", "ambiguous", "unsupported", "not_found"]
-ReferenceSymbolScope = Literal["file", "class", "workspace"]
-DroppedLocationReason = Literal["outside_repository", "nonexistent_path", "ignored_path", "invalid_item"]
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class DroppedReferenceLocation:
-    """A raw LSP reference location that was dropped during SolidLSP normalization."""
-
-    uri: str
-    reason: DroppedLocationReason
-    path: str | None = None
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class UnresolvedReferenceCandidate:
-    """A possible reference or a confirmed reference whose enclosing symbol is unresolved."""
+    """A possible reference that the safe-delete planner could not resolve."""
 
     uri: str
     range: ls_types.Range
     expression: str
     reason: str
     relative_path: str | None = None
-    kind: Literal["candidate", "owner"] = "candidate"
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -154,15 +147,7 @@ class ReferenceLocationsResult:
     """Reference locations together with completeness metadata from the language server and SolidLSP normalization."""
 
     locations: list[ls_types.Location]
-    status: ReferenceCompletenessStatus = "complete"
-    reason: str | None = None
-    failed_files: list[str] = dataclasses.field(default_factory=list)
-    skipped_files: list[str] = dataclasses.field(default_factory=list)
-    unresolved_candidates: list[UnresolvedReferenceCandidate] = dataclasses.field(default_factory=list)
-    symbol_scope: ReferenceSymbolScope = "workspace"
-    dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
-    coverage_causes: tuple[NavigationCoverageCause, ...] = ()
-    dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
+    coverage: ReferenceCoverage = dataclasses.field(default_factory=ReferenceCoverage)
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -170,15 +155,7 @@ class ReferencingSymbolsResult:
     """Referencing symbols together with completeness metadata."""
 
     references: list[ReferenceInSymbol]
-    status: ReferenceCompletenessStatus = "complete"
-    reason: str | None = None
-    failed_files: list[str] = dataclasses.field(default_factory=list)
-    skipped_files: list[str] = dataclasses.field(default_factory=list)
-    unresolved_candidates: list[UnresolvedReferenceCandidate] = dataclasses.field(default_factory=list)
-    symbol_scope: ReferenceSymbolScope = "workspace"
-    dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
-    coverage_causes: tuple[NavigationCoverageCause, ...] = ()
-    dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
+    coverage: ReferenceCoverage = dataclasses.field(default_factory=ReferenceCoverage)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -2957,11 +2934,10 @@ class SolidLanguageServer(ABC):
         request = self.ImplementationLocationRequest(self, relative_file_path, line, column)
         locations = request.execute()
         dropped = list(request.dropped_locations)
-        status, reason = self._downgrade_for_dropped_locations("complete", None, dropped, kind_label="implementation")
         return ImplementationLocationsResult(
             locations=locations,
-            status=status,
-            reason=reason,
+            status="partial" if dropped else "complete",
+            reason=self._summarize_dropped_locations(dropped, kind_label="implementation"),
             dropped_locations=dropped,
         )
 
@@ -3318,28 +3294,20 @@ class SolidLanguageServer(ABC):
         sanitized = self._REASON_QUOTED_ABS_PATH_RE.sub(_replace_quoted_abs_path, sanitized)
         return sanitized
 
-    @staticmethod
-    def _reconstruct_partial_reference_reason(
-        *,
-        retained_candidates: Sequence[UnresolvedReferenceCandidate],
-        retained_failed_files: Sequence[str],
-        retained_skipped_files: Sequence[str],
-        dropped_locations: Sequence[DroppedReferenceLocation],
-    ) -> str:
-        """Build a clean, non-disclosing summary reason from retained metadata and drop counts."""
-        counts_by_reason: dict[str, int] = defaultdict(int)
-        for dropped in dropped_locations:
-            counts_by_reason[dropped.reason] += 1
-        breakdown = ", ".join(f"{drop_reason}={count}" for drop_reason, count in sorted(counts_by_reason.items()))
+    @classmethod
+    def _reconstruct_partial_reference_reason(cls, coverage: ReferenceCoverage) -> str:
+        """Summarize admitted diagnostics and drop counts without disclosing rejected details."""
         parts: list[str] = []
-        if dropped_locations:
-            parts.append(f"Dropped {len(dropped_locations)} reference location(s) during SolidLSP normalization ({breakdown}).")
-        if retained_failed_files:
-            parts.append(f"{len(retained_failed_files)} file(s) failed to index.")
-        if retained_skipped_files:
-            parts.append(f"{len(retained_skipped_files)} file(s) skipped due to size limits.")
-        if retained_candidates:
-            parts.append(f"{len(retained_candidates)} candidate reference(s) unresolved or ambiguous.")
+        if summary := cls._summarize_dropped_locations(coverage.dropped_locations):
+            parts.append(summary)
+        if coverage.dropped_diagnostics:
+            parts.append(f"Dropped {len(coverage.dropped_diagnostics)} reference diagnostic(s) during SolidLSP normalization.")
+        if coverage.failed_files:
+            parts.append(f"{len(coverage.failed_files)} file(s) failed to index.")
+        if coverage.skipped_files:
+            parts.append(f"{len(coverage.skipped_files)} file(s) skipped due to size limits.")
+        if coverage.unresolved_candidates:
+            parts.append(f"{len(coverage.unresolved_candidates)} candidate reference(s) unresolved or ambiguous.")
         return " ".join(parts) if parts else "Reference search is partial."
 
     def _normalize_reference_locations_result_metadata(
@@ -3350,16 +3318,16 @@ class SolidLanguageServer(ABC):
         Central, idempotent containment and reason sanitization for ``unresolved_candidates``,
         ``failed_files``, and ``skipped_files`` across all language servers.
         """
-        if not ref_result.unresolved_candidates and not ref_result.failed_files and not ref_result.skipped_files:
-            if ref_result.reason:
-                sanitized_reason = self._sanitize_reference_reason_text(ref_result.reason)
-                if sanitized_reason != ref_result.reason:
-                    return dataclasses.replace(ref_result, reason=sanitized_reason)
+        coverage = ref_result.coverage
+        reason = self._sanitize_reference_reason_text(coverage.reason) if coverage.reason else coverage.reason
+        if not coverage.unresolved_candidates and not coverage.failed_files and not coverage.skipped_files:
+            if reason != coverage.reason:
+                return dataclasses.replace(ref_result, coverage=dataclasses.replace(coverage, reason=reason))
             return ref_result
 
         new_drops: list[DroppedNavigationDiagnostic] = []
-        retained_candidates: list[UnresolvedReferenceCandidate] = []
-        for cand in ref_result.unresolved_candidates:
+        retained_candidates: list[NavigationUnresolvedCandidate] = []
+        for cand in coverage.unresolved_candidates:
             if cand.relative_path is not None:
                 rel_path, drop_reason = self._normalize_diagnostic_file_entry(cand.relative_path)
                 if drop_reason is None and rel_path is not None:
@@ -3377,7 +3345,7 @@ class SolidLanguageServer(ABC):
 
         retained_failed: list[str] = []
         seen_failed: set[str] = set()
-        for entry in ref_result.failed_files:
+        for entry in coverage.failed_files:
             rel_path, drop_reason = self._normalize_diagnostic_file_entry(entry)
             if drop_reason is not None or rel_path is None:
                 new_drops.append(DroppedNavigationDiagnostic(kind="failed_files", reason=drop_reason or "invalid_item"))
@@ -3389,7 +3357,7 @@ class SolidLanguageServer(ABC):
 
         retained_skipped: list[str] = []
         seen_skipped: set[str] = set()
-        for entry in ref_result.skipped_files:
+        for entry in coverage.skipped_files:
             rel_path, drop_reason = self._normalize_diagnostic_file_entry(entry)
             if drop_reason is not None or rel_path is None:
                 new_drops.append(DroppedNavigationDiagnostic(kind="skipped_files", reason=drop_reason or "invalid_item"))
@@ -3399,82 +3367,30 @@ class SolidLanguageServer(ABC):
                 seen_skipped.add(key)
                 retained_skipped.append(rel_path)
 
-        # preserve the independent analysis causes when normalizing an admitted result
-        if ref_result.coverage_causes:
-            return dataclasses.replace(
-                ref_result,
-                failed_files=retained_failed,
-                skipped_files=retained_skipped,
-                unresolved_candidates=retained_candidates,
-                dropped_diagnostics=(*ref_result.dropped_diagnostics, *new_drops),
-            )
-
-        all_drops = [
-            *ref_result.dropped_locations,
-            *(DroppedReferenceLocation(uri="", reason=cast(DroppedLocationReason, d.reason)) for d in new_drops),
-        ]
-        status = ref_result.status
-        if status == "complete" and (retained_candidates or retained_failed or retained_skipped or all_drops):
-            status = "partial"
-
-        if new_drops and status == "partial":
-            reason: str | None = self._reconstruct_partial_reference_reason(
-                retained_candidates=retained_candidates,
-                retained_failed_files=retained_failed,
-                retained_skipped_files=retained_skipped,
-                dropped_locations=all_drops,
-            )
-        elif ref_result.reason is not None:
-            reason = self._sanitize_reference_reason_text(ref_result.reason)
-        elif status == "partial":
-            reason = self._reconstruct_partial_reference_reason(
-                retained_candidates=retained_candidates,
-                retained_failed_files=retained_failed,
-                retained_skipped_files=retained_skipped,
-                dropped_locations=all_drops,
-            )
-        else:
-            reason = None
-
-        return dataclasses.replace(
-            ref_result,
-            status=status,
+        # preserve analysis causes independently of local admission
+        normalized = dataclasses.replace(
+            coverage,
             reason=reason,
-            failed_files=retained_failed,
-            skipped_files=retained_skipped,
-            unresolved_candidates=retained_candidates,
-            symbol_scope=ref_result.symbol_scope,
-            dropped_locations=all_drops,
+            failed_files=tuple(retained_failed),
+            skipped_files=tuple(retained_skipped),
+            unresolved_candidates=tuple(retained_candidates),
+            dropped_diagnostics=(*coverage.dropped_diagnostics, *new_drops),
         )
+        if normalized.status == "partial" and not normalized.coverage_causes and (new_drops or reason is None):
+            normalized = dataclasses.replace(normalized, reason=self._reconstruct_partial_reference_reason(normalized))
+        return ref_result if normalized == coverage else dataclasses.replace(ref_result, coverage=normalized)
 
     @staticmethod
-    def _downgrade_for_dropped_locations(
-        status: ReferenceCompletenessStatus,
-        reason: str | None,
-        dropped_locations: Sequence[DroppedReferenceLocation],
-        *,
-        kind_label: str = "reference",
-    ) -> tuple[ReferenceCompletenessStatus, str | None]:
-        """Downgrade a ``complete`` result to ``partial`` when raw locations were dropped."""
+    def _summarize_dropped_locations(dropped_locations: Sequence[DroppedReferenceLocation], *, kind_label: str = "reference") -> str | None:
+        """Summarize excluded locations without disclosing their paths."""
         if not dropped_locations:
-            return status, reason
+            return None
 
         counts_by_reason: dict[str, int] = defaultdict(int)
         for dropped in dropped_locations:
             counts_by_reason[dropped.reason] += 1
         breakdown = ", ".join(f"{drop_reason}={count}" for drop_reason, count in sorted(counts_by_reason.items()))
-        drop_summary = f"Dropped {len(dropped_locations)} {kind_label} location(s) during SolidLSP normalization ({breakdown})."
-
-        if status == "complete":
-            new_status: ReferenceCompletenessStatus = "partial"
-            new_reason = f"{reason}; {drop_summary}" if reason else drop_summary
-            return new_status, new_reason
-
-        if status == "partial":
-            new_reason = f"{reason}; {drop_summary}" if reason else drop_summary
-            return status, new_reason
-
-        return status, reason
+        return f"Dropped {len(dropped_locations)} {kind_label} location(s) during SolidLSP normalization ({breakdown})."
 
     @staticmethod
     def _downgrade_for_dropped_implementation_symbols(
@@ -3514,55 +3430,31 @@ class SolidLanguageServer(ABC):
         symbol_scope: ReferenceSymbolScope = "workspace",
     ) -> ReferenceLocationsResult:
         """Merge multiple :class:`ReferenceLocationsResult` payloads while preserving worst status and diagnostics."""
-        dropped: list[DroppedReferenceLocation] = []
-        failed_files: list[str] = []
-        skipped_files: list[str] = []
-        unresolved_candidates: list[UnresolvedReferenceCandidate] = []
-        reasons: list[str] = []
-
+        coverages = [result.coverage for result in results]
         status_rank: dict[ReferenceCompletenessStatus, int] = {"complete": 0, "partial": 1, "unsupported": 2}
-        worst_status: ReferenceCompletenessStatus = "complete"
+        worst_status = max((coverage.status for coverage in coverages), key=status_rank.__getitem__, default="complete")
+        if extra_partial_reasons and worst_status == "complete":
+            worst_status = "partial"
 
-        for res in results:
-            if status_rank[res.status] > status_rank[worst_status]:
-                worst_status = res.status
-            if res.reason:
-                reasons.append(res.reason)
-            dropped.extend(res.dropped_locations)
-            for f in res.failed_files:
-                if f not in failed_files:
-                    failed_files.append(f)
-            for f in res.skipped_files:
-                if f not in skipped_files:
-                    skipped_files.append(f)
-            unresolved_candidates.extend(res.unresolved_candidates)
-
-        if extra_partial_reasons:
-            if status_rank["partial"] > status_rank[worst_status]:
-                worst_status = "partial"
-            reasons.extend(r for r in extra_partial_reasons if r)
-
-        if extra_dropped:
-            dropped.extend(extra_dropped)
-            worst_status, merged_reason = cls._downgrade_for_dropped_locations(
-                worst_status,
-                "; ".join(reasons) if reasons else None,
-                extra_dropped,
-            )
-        else:
-            merged_reason = "; ".join(reasons) if reasons else None
+        reasons = [coverage.reason for coverage in coverages if coverage.reason]
+        reasons.extend(reason for reason in extra_partial_reasons if reason)
+        if worst_status != "unsupported" and (summary := cls._summarize_dropped_locations(extra_dropped)):
+            reasons.append(summary)
 
         return ReferenceLocationsResult(
             locations=merged_locations,
-            coverage_causes=tuple(dict.fromkeys(cause for result in results for cause in result.coverage_causes)),
-            dropped_diagnostics=tuple(d for result in results for d in result.dropped_diagnostics),
-            status=worst_status,
-            reason=merged_reason,
-            failed_files=failed_files,
-            skipped_files=skipped_files,
-            unresolved_candidates=unresolved_candidates,
-            symbol_scope=symbol_scope,
-            dropped_locations=dropped,
+            coverage=ReferenceCoverage(
+                status=worst_status,
+                reason="; ".join(reasons) or None,
+                symbol_scope=symbol_scope,
+                failed_files=tuple(dict.fromkeys(path for coverage in coverages for path in coverage.failed_files)),
+                skipped_files=tuple(dict.fromkeys(path for coverage in coverages for path in coverage.skipped_files)),
+                unresolved_candidates=tuple(candidate for coverage in coverages for candidate in coverage.unresolved_candidates),
+                unresolved_owners=tuple(owner for coverage in coverages for owner in coverage.unresolved_owners),
+                coverage_causes=tuple(dict.fromkeys(cause for coverage in coverages for cause in coverage.coverage_causes)),
+                dropped_diagnostics=tuple(d for coverage in coverages for d in coverage.dropped_diagnostics),
+                dropped_locations=tuple(d for coverage in coverages for d in coverage.dropped_locations) + tuple(extra_dropped),
+            ),
         )
 
     def request_references(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
@@ -3580,18 +3472,20 @@ class SolidLanguageServer(ABC):
         request = self.ReferencesLocationRequest(self, relative_file_path, line, column)
         return request.execute()
 
+    @classmethod
+    def _normalized_reference_locations(
+        cls, locations: list[ls_types.Location], dropped: Sequence[DroppedReferenceLocation]
+    ) -> ReferenceLocationsResult:
+        """Collect retained locations and the evidence of local filtering."""
+        return ReferenceLocationsResult(
+            locations=locations,
+            coverage=ReferenceCoverage(reason=cls._summarize_dropped_locations(dropped), dropped_locations=tuple(dropped)),
+        )
+
     def _execute_references_request_with_status(self, relative_file_path: str, line: int, column: int) -> ReferenceLocationsResult:
         request = self.ReferencesLocationRequest(self, relative_file_path, line, column)
         locations = request.execute()
-        dropped = list(request.dropped_locations)
-        status, reason = self._downgrade_for_dropped_locations("complete", None, dropped)
-        return ReferenceLocationsResult(
-            locations=locations,
-            status=status,
-            reason=reason,
-            symbol_scope="workspace",
-            dropped_locations=dropped,
-        )
+        return self._normalized_reference_locations(locations, request.dropped_locations)
 
     def request_references_with_status(self, relative_file_path: str, line: int, column: int) -> ReferenceLocationsResult:
         """
@@ -3600,11 +3494,7 @@ class SolidLanguageServer(ABC):
         """
         if "request_references" in self.__dict__:
             locations = self.request_references(relative_file_path, line, column)
-            return ReferenceLocationsResult(
-                locations=locations,
-                status="complete",
-                symbol_scope="workspace",
-            )
+            return ReferenceLocationsResult(locations=locations)
 
         if (
             type(self).request_references is SolidLanguageServer.request_references
@@ -3615,12 +3505,13 @@ class SolidLanguageServer(ABC):
         locations = self.request_references(relative_file_path, line, column)
         return ReferenceLocationsResult(
             locations=locations,
-            status="partial",
-            reason=(
-                f"{type(self).__name__} overrides request_references() without implementing "
-                "request_references_with_status(); reference completeness cannot be verified."
+            coverage=ReferenceCoverage(
+                status="partial",
+                reason=(
+                    f"{type(self).__name__} overrides request_references() without implementing "
+                    "request_references_with_status(); reference completeness cannot be verified."
+                ),
             ),
-            symbol_scope="workspace",
         )
 
     def retrieve_full_file_content(self, file_path: str) -> str:
@@ -4349,28 +4240,8 @@ class SolidLanguageServer(ABC):
         using server-selected physical owners directly without client-side reconstruction.
         """
         references: list[ReferenceInSymbol] = []
-        unresolved_candidates: list[UnresolvedReferenceCandidate] = [
-            UnresolvedReferenceCandidate(
-                uri=cand.uri,
-                range=cand.range.to_lsp_range(),
-                expression=cand.expression,
-                reason=cand.reason,
-                relative_path=cand.relative_path,
-            )
-            for cand in auth_result.unresolved_candidates
-        ]
         for occ in auth_result.occurrences:
             if occ.owner is None:
-                unresolved_candidates.append(
-                    UnresolvedReferenceCandidate(
-                        uri=occ.uri,
-                        range=occ.range.to_lsp_range(),
-                        expression="",
-                        reason=occ.unresolved_owner_reason or "Physical owner symbol could not be determined.",
-                        kind="owner",
-                        relative_path=occ.relative_path,
-                    )
-                )
                 continue
             if not include_file_symbols and occ.owner.entity_kind == "file":
                 continue
@@ -4382,26 +4253,7 @@ class SolidLanguageServer(ABC):
                     source_snapshot=occ.source_snapshot,
                 )
             )
-        dropped_locations = [
-            DroppedReferenceLocation(
-                uri=d.uri,
-                reason=cast(DroppedLocationReason, d.reason),
-                path=d.path,
-            )
-            for d in auth_result.dropped_locations
-        ]
-        return ReferencingSymbolsResult(
-            references=references,
-            status=auth_result.status,
-            coverage_causes=auth_result.coverage_causes,
-            dropped_diagnostics=auth_result.dropped_diagnostics,
-            reason=auth_result.reason,
-            failed_files=list(auth_result.failed_files),
-            skipped_files=list(auth_result.skipped_files),
-            unresolved_candidates=unresolved_candidates,
-            symbol_scope=auth_result.symbol_scope or "workspace",
-            dropped_locations=dropped_locations,
-        )
+        return ReferencingSymbolsResult(references=references, coverage=auth_result.coverage)
 
     def request_referencing_symbols_with_status(
         self,
@@ -4441,16 +4293,7 @@ class SolidLanguageServer(ABC):
         )
         references = ref_result.locations
         if not references:
-            return ReferencingSymbolsResult(
-                references=[],
-                status=ref_result.status,
-                reason=ref_result.reason,
-                failed_files=list(ref_result.failed_files),
-                skipped_files=list(ref_result.skipped_files),
-                unresolved_candidates=list(ref_result.unresolved_candidates),
-                symbol_scope=ref_result.symbol_scope,
-                dropped_locations=list(ref_result.dropped_locations),
-            )
+            return ReferencingSymbolsResult(references=[], coverage=ref_result.coverage)
 
         debug_enabled = log.isEnabledFor(logging.DEBUG)
         t0_loop = perf_counter() if debug_enabled else 0.0
@@ -4578,16 +4421,7 @@ class SolidLanguageServer(ABC):
                 unique_files,
             )
 
-        return ReferencingSymbolsResult(
-            references=result,
-            status=ref_result.status,
-            reason=ref_result.reason,
-            failed_files=list(ref_result.failed_files),
-            skipped_files=list(ref_result.skipped_files),
-            unresolved_candidates=list(ref_result.unresolved_candidates),
-            symbol_scope=ref_result.symbol_scope,
-            dropped_locations=list(ref_result.dropped_locations),
-        )
+        return ReferencingSymbolsResult(references=result, coverage=ref_result.coverage)
 
     def request_containing_symbol(
         self,

@@ -50,7 +50,6 @@ from solidlsp.ls import (
     StructShapeFieldNode,
     StructShapeResult,
     StructShapeSiteMode,
-    UnresolvedReferenceCandidate,
 )
 from solidlsp.ls_utils import PathUtils, TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
@@ -65,6 +64,7 @@ from solidlsp.navigation import (
     NavigationPosition,
     NavigationRange,
     OutgoingCallTargetKind,
+    ReferenceCoverage,
     ResolvedCallSite,
 )
 from solidlsp.symbol_source import StaleSymbolSourceError, SymbolSourceSnapshot, SymbolSourceVerifier, VerifiedSourceView
@@ -355,8 +355,7 @@ class LspSymbolsOverviewRenderer(LspSymbolCollectionRenderer):
 
 class LspReferenceCollection(RepresentableViaRenderer):
     """
-    The references to a symbol (`ReferenceInLanguageServerSymbol`) together with typed
-    completeness metadata (`ReferencingLanguageServerSymbolsResult`).
+    Confirmed references with known owners and the full search coverage in ``result.coverage``.
     """
 
     references: list[ReferenceInLanguageServerSymbol]
@@ -376,8 +375,7 @@ class LspReferenceCollection(RepresentableViaRenderer):
         :param contents_around_references: for each reference, the code around it (for display)
         :param renderer: the renderer to use for representing the collection
         :param completeness_warning: optional warning surfaced when reference results are partial or unsupported
-        :param result: typed reference result including completeness status, scope, unresolved candidates,
-            failed/skipped files, and dropped locations
+        :param result: confirmed references and their search coverage
         """
         if len(references) != len(contents_around_references):
             raise ValueError(
@@ -403,11 +401,11 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
     """
     Renders references as grouped JSON including the code around each reference, falling back to
     references without code, per-file counts and finally the total count if the length limit is exceeded.
-    When incomplete-analysis evidence is present (unresolved candidates, failed/skipped files, or dropped
-    locations), appends a bounded, budget-aware evidence section preserved across shortening tiers.
+    A bounded evidence section reports possible matches, confirmed references with unknown owners,
+    failed or skipped files, and dropped evidence.
     """
 
-    DEFAULT_MAX_UNRESOLVED_CANDIDATES = 25
+    DEFAULT_MAX_UNRESOLVED_SITES = 25
     DEFAULT_MAX_FAILED_FILES = 20
     DEFAULT_MAX_SKIPPED_FILES = 20
     MAX_EXPRESSION_CHARS = 160
@@ -426,66 +424,65 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
         return f"{compact[: max_chars - 3]}..."
 
     @staticmethod
-    def _format_candidate_path(cand: UnresolvedReferenceCandidate) -> str:
-        if cand.relative_path:
-            lowered = cand.relative_path.lower()
-            if not lowered.startswith("file:") and "://" not in cand.relative_path:
-                return cand.relative_path
-        # Never disclose raw file: URIs or unnormalized filesystem URIs in MCP output
-        return "<unresolved_path>"
-
-    @staticmethod
-    def _format_diagnostic_file_path(entry: str) -> str:
-        lowered = entry.lower()
-        if lowered.startswith("file:") or "://" in entry:
+    def _format_evidence_path(path: str | None) -> str:
+        """Display repository-relative paths without disclosing raw URIs."""
+        if not path or path.lower().startswith("file:") or "://" in path:
             return "<unresolved_path>"
-        return entry
+        return path
 
     @staticmethod
-    def _serialize_range(r: Any) -> dict[str, Any]:
-        return {
-            "start": {"line": r["start"]["line"], "character": r["start"]["character"]},
-            "end": {"line": r["end"]["line"], "character": r["end"]["character"]},
-        }
-
-    @staticmethod
-    def _has_incomplete_evidence(res: ReferencingLanguageServerSymbolsResult) -> bool:
-        return res.status != "complete" and bool(
-            res.unresolved_candidates or res.failed_files or res.skipped_files or res.dropped_locations or res.dropped_diagnostics
+    def _has_incomplete_evidence(coverage: ReferenceCoverage) -> bool:
+        return bool(
+            coverage.unresolved_candidates
+            or coverage.unresolved_owners
+            or coverage.failed_files
+            or coverage.skipped_files
+            or coverage.dropped_locations
+            or coverage.dropped_diagnostics
         )
 
     def _build_evidence_payload(
         self,
-        res: ReferencingLanguageServerSymbolsResult,
+        coverage: ReferenceCoverage,
         *,
-        unresolved_counts: dict[str, int],
-        max_candidates: int,
+        max_sites: int,
         max_failed_files: int,
         max_skipped_files: int,
         include_expression: bool = True,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "status": res.status,
-            "symbol_scope": res.symbol_scope,
+            "status": coverage.status,
+            "symbol_scope": coverage.symbol_scope,
             "non_exhaustive": True,
         }
 
-        shown_candidates = res.unresolved_candidates[:max_candidates] if max_candidates > 0 else []
-        if shown_candidates:
+        # give possible matches priority within the shared display limit
+        candidates = coverage.unresolved_candidates[:max_sites]
+        owners = coverage.unresolved_owners[: max_sites - len(candidates)]
+        if candidates or owners:
             payload["range_coordinates"] = self.RANGE_CONVENTION
 
-        # share the display limit while keeping separate totals and omissions
+        # keep separate totals for possible matches and confirmed sites with unknown owners
         shown: dict[str, list[dict[str, Any]]] = {"unresolved_candidates": [], "unresolved_owners": []}
-        for cand in shown_candidates:
-            item = {
-                "relative_path": self._format_candidate_path(cand),
-                "range": self._serialize_range(cand.range),
+        for candidate in candidates:
+            item: dict[str, Any] = {
+                "relative_path": self._format_evidence_path(candidate.relative_path),
+                "range": candidate.range.to_lsp_range(),
             }
-            if include_expression and cand.kind == "candidate":
-                item["expression"] = self._truncate_text(cand.expression, self.MAX_EXPRESSION_CHARS)
-            item["reason"] = self._truncate_text(cand.reason, self.MAX_REASON_CHARS)
-            shown["unresolved_owners" if cand.kind == "owner" else "unresolved_candidates"].append(item)
-        for key, total in unresolved_counts.items():
+            if include_expression:
+                item["expression"] = self._truncate_text(candidate.expression, self.MAX_EXPRESSION_CHARS)
+            item["reason"] = self._truncate_text(candidate.reason, self.MAX_REASON_CHARS)
+            shown["unresolved_candidates"].append(item)
+        for occurrence in owners:
+            reason = occurrence.unresolved_owner_reason or "Physical owner symbol could not be determined."
+            shown["unresolved_owners"].append(
+                {
+                    "relative_path": self._format_evidence_path(occurrence.relative_path),
+                    "range": occurrence.range.to_lsp_range(),
+                    "reason": self._truncate_text(reason, self.MAX_REASON_CHARS),
+                }
+            )
+        for key, total in coverage.unresolved_counts.items():
             if total:
                 payload[f"{key}_total"] = total
                 if total > len(shown[key]):
@@ -493,32 +490,32 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
                 if shown[key]:
                     payload[key] = shown[key]
 
-        if res.failed_files:
-            total_failed = len(res.failed_files)
-            shown_failed = res.failed_files[:max_failed_files] if max_failed_files > 0 else []
+        if coverage.failed_files:
+            total_failed = len(coverage.failed_files)
+            shown_failed = coverage.failed_files[:max_failed_files] if max_failed_files > 0 else []
             omitted_failed = total_failed - len(shown_failed)
             payload["failed_files_total"] = total_failed
             if omitted_failed > 0:
                 payload["failed_files_omitted"] = omitted_failed
             if shown_failed:
-                payload["failed_files"] = [self._format_diagnostic_file_path(f) for f in shown_failed]
+                payload["failed_files"] = [self._format_evidence_path(f) for f in shown_failed]
 
-        if res.skipped_files:
-            total_skipped = len(res.skipped_files)
-            shown_skipped = res.skipped_files[:max_skipped_files] if max_skipped_files > 0 else []
+        if coverage.skipped_files:
+            total_skipped = len(coverage.skipped_files)
+            shown_skipped = coverage.skipped_files[:max_skipped_files] if max_skipped_files > 0 else []
             omitted_skipped = total_skipped - len(shown_skipped)
             payload["skipped_files_total"] = total_skipped
             if omitted_skipped > 0:
                 payload["skipped_files_omitted"] = omitted_skipped
             if shown_skipped:
-                payload["skipped_files"] = [self._format_diagnostic_file_path(f) for f in shown_skipped]
+                payload["skipped_files"] = [self._format_evidence_path(f) for f in shown_skipped]
 
-        if res.dropped_locations:
+        if coverage.dropped_locations:
             # Never disclose raw outside/symlinked/ignored paths or URIs in rendered output
-            payload["dropped_locations_count"] = len(res.dropped_locations)
-            payload["dropped_location_reasons"] = dict(sorted(Counter(d.reason for d in res.dropped_locations).items()))
-        if res.dropped_diagnostics:
-            payload["dropped_diagnostic_reasons"] = dict(sorted(Counter(d.reason for d in res.dropped_diagnostics).items()))
+            payload["dropped_locations_count"] = len(coverage.dropped_locations)
+            payload["dropped_location_reasons"] = dict(sorted(Counter(d.reason for d in coverage.dropped_locations).items()))
+        if coverage.dropped_diagnostics:
+            payload["dropped_diagnostic_reasons"] = dict(sorted(Counter(d.reason for d in coverage.dropped_diagnostics).items()))
 
         return payload
 
@@ -531,33 +528,31 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
 
     def _fit_evidence_section(
         self,
-        res: ReferencingLanguageServerSymbolsResult,
+        coverage: ReferenceCoverage,
         budget: int,
         *,
-        unresolved_counts: dict[str, int],
         allow_counts_only: bool = True,
     ) -> str | None:
         if budget <= 0:
             return None
 
-        def _render_counts(n_cands: int, n_failed: int, n_skipped: int, *, include_expr: bool) -> str:
+        def _render_counts(n_sites: int, n_failed: int, n_skipped: int, *, include_expr: bool) -> str:
             return self._format_evidence_section(
                 self._build_evidence_payload(
-                    res,
-                    unresolved_counts=unresolved_counts,
-                    max_candidates=n_cands,
+                    coverage,
+                    max_sites=n_sites,
                     max_failed_files=n_failed,
                     max_skipped_files=n_skipped,
                     include_expression=include_expr,
                 )
             )
 
-        cap_cands = min(len(res.unresolved_candidates), self.DEFAULT_MAX_UNRESOLVED_CANDIDATES)
-        cap_failed = min(len(res.failed_files), self.DEFAULT_MAX_FAILED_FILES)
-        cap_skipped = min(len(res.skipped_files), self.DEFAULT_MAX_SKIPPED_FILES)
-        has_list_items = (cap_cands + cap_failed + cap_skipped) > 0
+        cap_sites = min(sum(coverage.unresolved_counts.values()), self.DEFAULT_MAX_UNRESOLVED_SITES)
+        cap_failed = min(len(coverage.failed_files), self.DEFAULT_MAX_FAILED_FILES)
+        cap_skipped = min(len(coverage.skipped_files), self.DEFAULT_MAX_SKIPPED_FILES)
+        has_list_items = (cap_sites + cap_failed + cap_skipped) > 0
 
-        full_section = _render_counts(cap_cands, cap_failed, cap_skipped, include_expr=True)
+        full_section = _render_counts(cap_sites, cap_failed, cap_skipped, include_expr=True)
         if len(full_section) <= budget:
             return full_section
 
@@ -565,11 +560,11 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
         if len(counts_only) > budget:
             return None
 
-        def _fit_cands_given(n_failed: int, n_skipped: int) -> tuple[int, bool, str | None]:
-            if cap_cands == 0:
+        def _fit_sites_given(n_failed: int, n_skipped: int) -> tuple[int, bool, str | None]:
+            if cap_sites == 0:
                 return 0, True, None
             for try_expr in (True, False):
-                lo, hi = 1, cap_cands
+                lo, hi = 1, cap_sites
                 fit = 0
                 fit_sec: str | None = None
                 while lo <= hi:
@@ -585,37 +580,37 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
                     return fit, try_expr, fit_sec
             return 0, True, None
 
-        # Reserve up to 2 slots each for failed_files and skipped_files so candidates do not starve file gaps
+        # Reserve up to 2 slots each for failed_files and skipped_files so unresolved sites do not starve file gaps
         best_section = counts_only
         n_failed = 0
         n_skipped = 0
         for target in range(1, min(cap_failed, 2) + 1):
-            cand_sec = _render_counts(0, target, n_skipped, include_expr=True)
-            if len(cand_sec) <= budget:
+            trial_sec = _render_counts(0, target, n_skipped, include_expr=True)
+            if len(trial_sec) <= budget:
                 n_failed = target
-                best_section = cand_sec
+                best_section = trial_sec
             else:
                 break
         for target in range(1, min(cap_skipped, 2) + 1):
-            cand_sec = _render_counts(0, n_failed, target, include_expr=True)
-            if len(cand_sec) <= budget:
+            trial_sec = _render_counts(0, n_failed, target, include_expr=True)
+            if len(trial_sec) <= budget:
                 n_skipped = target
-                best_section = cand_sec
+                best_section = trial_sec
             else:
                 break
 
-        n_cands, include_expr, cand_sec_opt = _fit_cands_given(n_failed, n_skipped)
-        if cand_sec_opt is not None:
-            best_section = cand_sec_opt
-        elif cap_cands > 0 and (n_failed > 1 or n_skipped > 1):
-            # If reserving 2 file slots prevented even 1 candidate from fitting, trim reservation to 1 each
+        n_sites, include_expr, trial_sec_opt = _fit_sites_given(n_failed, n_skipped)
+        if trial_sec_opt is not None:
+            best_section = trial_sec_opt
+        elif cap_sites > 0 and (n_failed > 1 or n_skipped > 1):
+            # If reserving 2 file slots prevented even 1 site from fitting, trim reservation to 1 each
             reduced_failed = min(n_failed, 1)
             reduced_skipped = min(n_skipped, 1)
-            alt_cands, alt_expr, alt_sec = _fit_cands_given(reduced_failed, reduced_skipped)
+            alt_sites, alt_expr, alt_sec = _fit_sites_given(reduced_failed, reduced_skipped)
             if alt_sec is not None:
                 n_failed = reduced_failed
                 n_skipped = reduced_skipped
-                n_cands = alt_cands
+                n_sites = alt_sites
                 include_expr = alt_expr
                 best_section = alt_sec
 
@@ -624,7 +619,7 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
             lo, hi = n_failed + 1, cap_failed
             while lo <= hi:
                 mid = (lo + hi) // 2
-                sec = _render_counts(n_cands, mid, n_skipped, include_expr=include_expr)
+                sec = _render_counts(n_sites, mid, n_skipped, include_expr=include_expr)
                 if len(sec) <= budget:
                     n_failed = mid
                     best_section = sec
@@ -636,7 +631,7 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
             lo, hi = n_skipped + 1, cap_skipped
             while lo <= hi:
                 mid = (lo + hi) // 2
-                sec = _render_counts(n_cands, n_failed, mid, include_expr=include_expr)
+                sec = _render_counts(n_sites, n_failed, mid, include_expr=include_expr)
                 if len(sec) <= budget:
                     n_skipped = mid
                     best_section = sec
@@ -644,7 +639,7 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
                 else:
                     hi = mid - 1
 
-        if has_list_items and (n_cands + n_failed + n_skipped) == 0 and not allow_counts_only:
+        if has_list_items and (n_sites + n_failed + n_skipped) == 0 and not allow_counts_only:
             return None
         return best_section
 
@@ -672,7 +667,8 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
         warning_prefix = f"{warning}\n" if warning else ""
         grouped_refs_json = self._to_json(self._grouper.group(reference_dicts))
 
-        if not self._has_incomplete_evidence(obj.result):
+        coverage = obj.result.coverage
+        if not self._has_incomplete_evidence(coverage):
             result = f"{warning_prefix}{grouped_refs_json}"
 
             # shortened result closures, from least to most aggressive shortening
@@ -697,13 +693,10 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
                 return f"{warning}\n{rendered}"
             return rendered
 
-        res = obj.result
-        unresolved_counts = res.unresolved_counts
         full_evidence = self._format_evidence_section(
             self._build_evidence_payload(
-                res,
-                unresolved_counts=unresolved_counts,
-                max_candidates=self.DEFAULT_MAX_UNRESOLVED_CANDIDATES,
+                coverage,
+                max_sites=self.DEFAULT_MAX_UNRESOLVED_SITES,
                 max_failed_files=self.DEFAULT_MAX_FAILED_FILES,
                 max_skipped_files=self.DEFAULT_MAX_SKIPPED_FILES,
                 include_expression=True,
@@ -721,7 +714,7 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
                 candidate = f"{too_long_msg}\n{prefix}{full_evidence}"
                 return candidate if len(candidate) <= budget else None
             remaining = budget - fixed_overhead - len(prefix)
-            fitted = self._fit_evidence_section(res, remaining, unresolved_counts=unresolved_counts, allow_counts_only=allow_counts_only)
+            fitted = self._fit_evidence_section(coverage, remaining, allow_counts_only=allow_counts_only)
             if fitted is None:
                 return None
             candidate = f"{too_long_msg}\n{prefix}{fitted}"
@@ -752,15 +745,15 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
         # retain the counts in the warning when the evidence section cannot fit
         if warning:
             return f"{warning_prefix}{too_long_msg}\nDetailed evidence omitted."
-        omitted_parts = [f"{key}={count}" for key, count in unresolved_counts.items() if count]
-        if res.failed_files:
-            omitted_parts.append(f"failed_files={len(res.failed_files)}")
-        if res.skipped_files:
-            omitted_parts.append(f"skipped_files={len(res.skipped_files)}")
-        if res.dropped_locations:
-            omitted_parts.append(f"dropped_locations={len(res.dropped_locations)}")
-        if res.dropped_diagnostics:
-            omitted_parts.append(f"dropped_diagnostics={len(res.dropped_diagnostics)}")
+        omitted_parts = [f"{key}={count}" for key, count in coverage.unresolved_counts.items() if count]
+        if coverage.failed_files:
+            omitted_parts.append(f"failed_files={len(coverage.failed_files)}")
+        if coverage.skipped_files:
+            omitted_parts.append(f"skipped_files={len(coverage.skipped_files)}")
+        if coverage.dropped_locations:
+            omitted_parts.append(f"dropped_locations={len(coverage.dropped_locations)}")
+        if coverage.dropped_diagnostics:
+            omitted_parts.append(f"dropped_diagnostics={len(coverage.dropped_diagnostics)}")
         omitted_note = f"\nOmitted evidence: {', '.join(omitted_parts)}." if omitted_parts else ""
         return f"{warning_prefix}{too_long_msg}{omitted_note}"
 
@@ -1829,11 +1822,15 @@ class LspApi(FacadeApi):
         result: ReferencingLanguageServerSymbolsResult | ImplementingLanguageServerSymbolsResult,
     ) -> str | None:
         """Describe retained evidence and independent analysis limits once per search."""
-        if result.status == "complete":
+        if isinstance(result, ReferencingLanguageServerSymbolsResult):
+            label = "Reference"
+            coverage = result.coverage
+        else:
+            label = "Implementation"
+            coverage = result
+        if coverage.status == "complete":
             return None
-
-        label = "Reference" if isinstance(result, ReferencingLanguageServerSymbolsResult) else "Implementation"
-        return f"WARNING: {label} results are {result.status}{format_navigation_coverage(result)}"
+        return f"WARNING: {label} results are {coverage.status}{format_navigation_coverage(coverage)}"
 
     @facade_method(uses_project_server=True, corresponding_tool=FindReferencingSymbolsTool)
     def find_referencing_symbols(
@@ -1847,14 +1844,11 @@ class LspApi(FacadeApi):
         """
         Finds references to the symbol at the given `name_path`.
 
-        The result contains metadata about the confirmed referencing symbols, a short code snippet around each
-        reference, and typed completeness metadata on `.result` (status, symbol_scope, unresolved_candidates,
-        failed_files, skipped_files, coverage_causes, dropped_locations, dropped_diagnostics). Each unresolved
-        record identifies an uncertain match (kind "candidate") or a confirmed reference with an unknown
-        owner (kind "owner"). The bounded evidence section reports separate counts for each kind, with
-        repository-relative paths and 0-based line/character ranges.
-        Note: `include_kinds` and `exclude_kinds` filter only confirmed `references`, never `unresolved_candidates`
-        or completeness status.
+        The result includes a short code snippet around each confirmed reference with a known owner.
+        ``result.coverage`` reports search completeness, scope, and evidence. Its ``unresolved_candidates``
+        are possible matches. Its ``unresolved_owners`` are confirmed references with no unique enclosing
+        symbol. The display gives separate counts, repository-relative paths, and 0-based UTF-16 ranges.
+        ``include_kinds`` and ``exclude_kinds`` filter only ``references``. Search coverage stays unchanged.
 
         :param name_path: name path of the symbol
         :param relative_path: the relative path to the file containing the symbol for which to find references.
@@ -1875,20 +1869,7 @@ class LspApi(FacadeApi):
             include_kinds=self._parse_kinds(include_kinds),
             exclude_kinds=self._parse_kinds(exclude_kinds),
         )
-        # Defense-in-depth: never treat non-empty unresolved/file/drop evidence as complete
-        if ref_result.status == "complete" and (
-            ref_result.unresolved_candidates
-            or ref_result.failed_files
-            or ref_result.skipped_files
-            or ref_result.dropped_locations
-            or ref_result.dropped_diagnostics
-            or ref_result.coverage_causes
-        ):
-            ref_result = replace(
-                ref_result,
-                status="partial",
-                reason=ref_result.reason or "Reference results include incomplete analysis evidence.",
-            )
+
         references = ref_result.references
         contents_around_references = self._retrieve_reference_contexts(references)
         renderer = LspReferenceCollectionRenderer(self._agent, max_answer_chars, self.references_grouper_)
