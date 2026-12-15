@@ -1,7 +1,9 @@
-"""Paired cross-repository MATLAB navigation v7 contract tests over real framed JSON-RPC stdio."""
+"""Paired cross-repository MATLAB navigation v8 contract tests over real framed JSON-RPC stdio."""
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import pathlib
@@ -26,6 +28,9 @@ from solidlsp.navigation import (
     NamedReferenceTarget,
     NavigationEntity,
     NavigationPosition,
+    ResolvedCallSite,
+    ScriptTarget,
+    UnresolvedCallSite,
 )
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.symbol_source import (
@@ -108,8 +113,8 @@ def test_runtime_matlab_declaration_contract(tmp_path: pathlib.Path) -> None:
     - Former unbound textDocument/position request shape is strictly rejected with InvalidParams
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v7_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v7.json").read_text(encoding="utf-8"))
-    fixtures = v7_fixture["fixtures"]
+    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v8.json").read_text(encoding="utf-8"))
+    fixtures = v8_fixture["fixtures"]
 
     scenario_dir = tmp_path / "declaration_contract"
     repo_root = scenario_dir / "repo"
@@ -313,8 +318,8 @@ def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> 
     - Former unbound textDocument/position/context request shape is rejected with InvalidParams
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v7_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v7.json").read_text(encoding="utf-8"))
-    fixtures = v7_fixture["fixtures"]
+    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v8.json").read_text(encoding="utf-8"))
+    fixtures = v8_fixture["fixtures"]
 
     scenario_dir = tmp_path / "references_contract"
     repo_root = scenario_dir / "repo"
@@ -619,8 +624,8 @@ def test_runtime_matlab_navigation_input_revision(tmp_path: pathlib.Path) -> Non
     - Stale post-response disk mutation causes SymbolSourceVerifier to fail closed with StaleSymbolSourceError
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v7_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v7.json").read_text(encoding="utf-8"))
-    stale_fix = v7_fixture["fixtures"]["stale_replacement"]
+    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v8.json").read_text(encoding="utf-8"))
+    stale_fix = v8_fixture["fixtures"]["stale_replacement"]
 
     scenario_dir = tmp_path / "input_revision"
     repo_root = scenario_dir / "repo"
@@ -961,8 +966,8 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
     - REPL LspApi and MCP FindImplementationsTool output/warning parity
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v7_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v7.json").read_text(encoding="utf-8"))
-    hier = v7_fixture["fixtures"]["implementations_hierarchy"]
+    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v8.json").read_text(encoding="utf-8"))
+    hier = v8_fixture["fixtures"]["implementations_hierarchy"]
 
     # ------------------------------------------------------------------
     # Scenario A: Complete OOP hierarchy, external targets, admission, REPL/MCP parity
@@ -1447,8 +1452,8 @@ def test_runtime_matlab_implementations_consistency_and_attempt_budget(tmp_path:
       body verification fails StaleSymbolSourceError, optional hover is omitted with 0 hover/didOpen RPCs, while fresh files still hover
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v7_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v7.json").read_text(encoding="utf-8"))
-    race = v7_fixture["fixtures"]["implementations_replacement_race"]
+    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v8.json").read_text(encoding="utf-8"))
+    race = v8_fixture["fixtures"]["implementations_replacement_race"]
 
     base_before_src = race["baseBefore"]["source"]
     base_after_src = race["baseAfter"]["source"]
@@ -1719,3 +1724,1129 @@ def test_runtime_matlab_implementations_consistency_and_attempt_budget(tmp_path:
     assert stats_3["rpcCounts"].get("matlab/querySymbols", 0) == 0
     assert stats_3["rpcCounts"]["matlab/resolveImplementations"] == 1
     assert stats_3["rpcCounts"]["textDocument/hover"] == 1
+
+
+def _make_raw_ident(line: int, col: int, dotted_name: str) -> dict[str, Any]:
+    parts = dotted_name.split(".")
+    components: list[dict[str, Any]] = []
+    cursor = col
+    for part in parts:
+        components.append({"name": part, "range": [line, cursor, line, cursor + len(part)]})
+        cursor += len(part) + 1
+    return {
+        "name": dotted_name,
+        "range": [line, col, line, col + len(dotted_name)],
+        "components": components,
+    }
+
+
+def _make_script_code_info(
+    unbound_refs: list[dict[str, Any]],
+    *,
+    var_defs: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return {
+        "package": "",
+        "sections": [],
+        "classReferences": [],
+        "conditionalBlocks": [],
+        "hasClassInfo": False,
+        "globalScope": {
+            "variableDefinitions": var_defs or [],
+            "variableReferences": [],
+            "functionOrUnboundReferences": unbound_refs,
+            "globals": [],
+            "functionScopes": [],
+        },
+    }
+
+
+def _make_main_fn_code_info() -> dict[str, Any]:
+    return {
+        "package": "",
+        "sections": [],
+        "classReferences": [],
+        "conditionalBlocks": [],
+        "hasClassInfo": False,
+        "globalScope": {
+            "variableDefinitions": [],
+            "variableReferences": [],
+            "functionOrUnboundReferences": [],
+            "globals": [],
+            "functionScopes": [
+                {
+                    "declarationNameId": {"name": "mainFn", "range": [0, 13, 0, 19]},
+                    "range": [0, 0, 10, 3],
+                    "isPublic": True,
+                    "isPrototype": False,
+                    "isConstructor": False,
+                    "isStaticMethod": False,
+                    "variableDefinitions": [
+                        _make_raw_ident(1, 4, "p1"),
+                        _make_raw_ident(2, 4, "p2"),
+                        _make_raw_ident(3, 4, "y"),
+                        _make_raw_ident(4, 4, "fn"),
+                        _make_raw_ident(5, 4, "z"),
+                        _make_raw_ident(6, 4, "g"),
+                    ],
+                    "variableReferences": [
+                        _make_raw_ident(1, 22, "a"),
+                        _make_raw_ident(2, 22, "a"),
+                        _make_raw_ident(3, 20, "p1"),
+                        _make_raw_ident(3, 25, "p2"),
+                        _make_raw_ident(5, 21, "y"),
+                    ],
+                    "functionOrUnboundReferences": [
+                        _make_raw_ident(1, 9, "aa.dbToPower"),
+                        _make_raw_ident(2, 9, "aa.dbToPower"),
+                        _make_raw_ident(3, 8, "localHelper"),
+                        _make_raw_ident(4, 10, "localHelper"),
+                        _make_raw_ident(5, 8, "nestedHelper"),
+                        _make_raw_ident(6, 13, "localHelper"),
+                    ],
+                    "globals": [],
+                    "nestedScopes": [
+                        {
+                            "declarationNameId": {"name": "nestedHelper", "range": [7, 17, 7, 29]},
+                            "range": [7, 4, 9, 7],
+                            "isPublic": False,
+                            "isPrototype": False,
+                            "isConstructor": False,
+                            "isStaticMethod": False,
+                            "variableDefinitions": [_make_raw_ident(8, 8, "r")],
+                            "variableReferences": [_make_raw_ident(8, 21, "v")],
+                            "functionOrUnboundReferences": [_make_raw_ident(8, 12, "zeros")],
+                            "globals": [],
+                            "nestedScopes": [],
+                            "inputArgs": ["v"],
+                            "outputArgs": ["r"],
+                            "argumentsBlocks": [],
+                        }
+                    ],
+                    "inputArgs": ["a"],
+                    "outputArgs": ["y"],
+                    "argumentsBlocks": [],
+                },
+                {
+                    "declarationNameId": {"name": "localHelper", "range": [11, 15, 11, 26]},
+                    "range": [11, 0, 13, 3],
+                    "isPublic": False,
+                    "isPrototype": False,
+                    "isConstructor": False,
+                    "isStaticMethod": False,
+                    "variableDefinitions": [_make_raw_ident(12, 4, "out")],
+                    "variableReferences": [_make_raw_ident(12, 10, "x")],
+                    "functionOrUnboundReferences": [],
+                    "globals": [],
+                    "nestedScopes": [],
+                    "inputArgs": ["x"],
+                    "outputArgs": ["out"],
+                    "argumentsBlocks": [],
+                },
+            ],
+        },
+    }
+
+
+def _make_non_bmp_caller_code_info() -> dict[str, Any]:
+    return {
+        "package": "",
+        "sections": [],
+        "classReferences": [],
+        "conditionalBlocks": [],
+        "hasClassInfo": False,
+        "globalScope": {
+            "variableDefinitions": [],
+            "variableReferences": [],
+            "functionOrUnboundReferences": [],
+            "globals": [],
+            "functionScopes": [
+                {
+                    "declarationNameId": {"name": "nonBmpCaller", "range": [0, 13, 0, 25]},
+                    "range": [0, 0, 2, 3],
+                    "isPublic": True,
+                    "isPrototype": False,
+                    "isConstructor": False,
+                    "isStaticMethod": False,
+                    "variableDefinitions": [_make_raw_ident(1, 4, "s"), _make_raw_ident(1, 14, "y")],
+                    "variableReferences": [_make_raw_ident(1, 25, "x")],
+                    "functionOrUnboundReferences": [_make_raw_ident(1, 18, "helper")],
+                    "globals": [],
+                    "nestedScopes": [],
+                    "inputArgs": ["x"],
+                    "outputArgs": ["y"],
+                    "argumentsBlocks": [],
+                }
+            ],
+        },
+    }
+
+
+def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
+    """
+    Paired outgoing-calls v8 contract over real framed stdio using shared matlab-navigation-v8.json vectors:
+    - All six script caller/target combinations (bare, relative, subfolder, missing absolute; first-col, space, comment)
+    - Named selection, repeated sites, mixed direct/handle/anonymous edges, nested body exclusion
+    - Open version 0 script evidence, closed BOM+CRLF UTF-16 ranges, non-BMP UTF-16 offsets
+    - Linked @ProtoCls prototype -> concrete body ranges
+    - Legitimate external builtin + partial unresolved site, unsupported classdef / script-on-function
+    - On-demand lazy resolution with index_workspace=False
+    """
+    server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
+    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v8.json").read_text(encoding="utf-8"))
+    assert v8_fixture["protocolVersion"] == 8
+    outgoing_scripts = v8_fixture["fixtures"]["outgoing_scripts"]
+    outgoing_sites = v8_fixture["fixtures"]["outgoing_sites"]
+
+    # 1. All 6 script caller/target baseline cases (each in a fresh harness + directory)
+    script_cases = [
+        ("bare_first_col", "bare_name", "first_column", False),
+        ("bare_one_space", "bare_name", "one_space", False),
+        ("bare_comment", "bare_name", "comment", False),
+        ("rel_first_col", "relative_name", "first_column", False),
+        ("sub_comment", "subfolder_name", "comment", True),
+        ("missing_abs", "missing_absolute", "first_column", False),
+    ]
+    for case_name, caller_key, target_key, is_subfolder in script_cases:
+        sc_dir = tmp_path / f"script_{case_name}"
+        repo = sc_dir / "repo"
+        repo.mkdir(parents=True)
+        caller_spec = outgoing_scripts["callers"][caller_key]
+        target_spec = outgoing_scripts["variants"][target_key]
+
+        target_rel = "sub/setup.m" if is_subfolder else target_spec["relativePath"]
+        target_file = repo / target_rel
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        target_file.write_bytes(target_spec["source"].encode("utf-8"))
+
+        if caller_key == "missing_absolute":
+            missing_abs = str((repo / "no_such_setup.m").resolve()).replace("\\", "/")
+            caller_src = caller_spec["callTemplate"].replace("{MISSING_ABS}", missing_abs)
+        else:
+            caller_src = caller_spec["source"]
+        caller_file = repo / caller_spec["relativePath"]
+        caller_file.write_bytes(caller_src.encode("utf-8"))
+
+        files_cfg: list[dict[str, Any]] = [
+            {
+                "uri": caller_file.as_uri(),
+                "source": caller_src,
+                "codeInfo": _make_script_code_info([_make_raw_ident(0, 0, "run")]),
+                "lifecycleState": "closed",
+            },
+            {
+                "uri": target_file.as_uri(),
+                "source": target_spec["source"],
+                "lifecycleState": "closed",
+            },
+        ]
+        path_map = {"setup": target_file.as_uri()} if caller_key in ("bare_name", "relative_name") else {}
+        ls, stats_path = _launch_paired_navigation_server(
+            sc_dir,
+            repo_root=repo,
+            fixture_payload={
+                "workspaceRootUri": repo.as_uri(),
+                "indexWorkspace": True,
+                "workingDirectory": str(repo),
+                "files": files_cfg,
+                "pathMap": path_map,
+            },
+            stdio_harness=stdio_harness,
+            server_package_json=server_package_json,
+        )
+        try:
+            ls.start()
+            retriever = _make_retriever_for_ls(ls)
+            res = retriever.find_outgoing_calls(relative_file_path=caller_spec["relativePath"], caller_kind="script")
+            assert res.status == caller_spec["expectedStatus"], f"{case_name}: {res}"
+            assert res.caller is not None and res.caller_kind == "script"
+            assert res.caller.entity_kind == "file"
+            assert res.caller.relative_path == caller_spec["relativePath"]
+            assert isinstance(res.caller.source_snapshot.evidence, DiskSourceEvidence)
+            if caller_key == "missing_absolute":
+                assert len(res.sites) == 1
+                assert isinstance(res.sites[0], UnresolvedCallSite)
+                assert res.sites[0].issue == caller_spec["expectedIssue"]
+            else:
+                assert res.caller.source_snapshot.evidence.raw_byte_sha256 == caller_spec["sha256"]
+                assert len(res.sites) == 1
+                site = res.sites[0]
+                assert isinstance(site, ResolvedCallSite)
+                exp_r = caller_spec["expectedRange"]
+                assert [site.range.start.line, site.range.start.character, site.range.end.line, site.range.end.character] == exp_r
+                assert len(site.edges) == 1
+                edge = site.edges[0]
+                assert edge.target_kind == target_spec["expectedTargetKind"]
+                assert edge.edge_kind == target_spec["expectedEdgeKind"]
+                assert isinstance(edge.target, NavigationEntity)
+                assert edge.target.entity_kind == "file"
+                assert edge.target.id != res.caller.id
+                assert edge.target.relative_path.replace("\\", "/") == target_rel
+                assert isinstance(edge.target.source_snapshot.evidence, DiskSourceEvidence)
+                assert edge.target.source_snapshot.evidence.raw_byte_sha256 == target_spec["sha256"]
+        finally:
+            ls.stop()
+        stats = json.loads(stats_path.read_text(encoding="utf-8"))
+        assert stats["rpcCounts"]["matlab/resolveOutgoingCalls"] == 1
+        assert stats["outgoingAttempts"] == 1
+        assert stats["didOpenUris"] == [], f"Closed script caller {case_name} must never be opened"
+
+    # 2. Named selection, repeated sites, open version 0, closed BOM+CRLF, non-BMP UTF-16,
+    #    linked @ProtoCls body, legitimate external builtin + partial, unsupported callers, and index_workspace=False
+    for idx_enabled in (True, False):
+        sc_dir = tmp_path / f"sites_idx_{idx_enabled}"
+        repo = sc_dir / "repo"
+        repo.mkdir(parents=True)
+
+        db_spec = outgoing_sites["dbToPower"]
+        main_spec = outgoing_sites["mainFn"]
+        helper_spec = outgoing_sites["helper"]
+        non_bmp_spec = outgoing_sites["nonBmpCaller"]
+        bom_spec = outgoing_sites["bomCrlfScript"]
+        builtin_spec = outgoing_sites["builtinPartial"]
+        proto_cls_spec = outgoing_sites["protoClassdef"]
+        proto_body_spec = outgoing_sites["protoBody"]
+        unsup_spec = outgoing_sites["unsupportedClass"]
+
+        db_file = repo / db_spec["relativePath"]
+        db_file.parent.mkdir(parents=True, exist_ok=True)
+        db_file.write_bytes(db_spec["source"].encode("utf-8"))
+
+        main_file = repo / main_spec["relativePath"]
+        main_file.write_bytes(main_spec["source"].encode("utf-8"))
+
+        helper_file = repo / helper_spec["relativePath"]
+        helper_file.write_bytes(helper_spec["source"].encode("utf-8"))
+
+        non_bmp_file = repo / non_bmp_spec["relativePath"]
+        non_bmp_file.write_bytes(non_bmp_spec["source"].encode("utf-8"))
+
+        bom_file = repo / bom_spec["relativePath"]
+        bom_raw_bytes = base64.b64decode(bom_spec["rawBytesBase64"])
+        bom_file.write_bytes(bom_raw_bytes)
+
+        builtin_file = repo / builtin_spec["relativePath"]
+        builtin_file.write_bytes(builtin_spec["source"].encode("utf-8"))
+
+        proto_dir = repo / "@ProtoCls"
+        proto_dir.mkdir(parents=True, exist_ok=True)
+        proto_cls_file = repo / proto_cls_spec["relativePath"]
+        proto_cls_file.write_bytes(proto_cls_spec["source"].encode("utf-8"))
+        proto_body_file = repo / proto_body_spec["relativePath"]
+        proto_body_file.write_bytes(proto_body_spec["source"].encode("utf-8"))
+
+        unsup_file = repo / unsup_spec["relativePath"]
+        unsup_file.write_bytes(unsup_spec["source"].encode("utf-8"))
+
+        open_v0_script = repo / "openV0Script.m"
+        open_v0_src = "y = helper(7);\n"
+        open_v0_script.write_bytes(open_v0_src.encode("utf-8"))
+
+        ls, stats_path = _launch_paired_navigation_server(
+            sc_dir,
+            repo_root=repo,
+            index_workspace=idx_enabled,
+            fixture_payload={
+                "workspaceRootUri": repo.as_uri(),
+                "indexWorkspace": idx_enabled,
+                "builtins": [builtin_spec["expectedBuiltin"]],
+                "files": [
+                    {
+                        "uri": db_file.as_uri(),
+                        "source": db_spec["source"],
+                        "pkg": db_spec["package"],
+                        "lifecycleState": "closed",
+                        "lazyOnly": not idx_enabled,
+                    },
+                    {
+                        "uri": main_file.as_uri(),
+                        "source": main_spec["source"],
+                        "codeInfo": _make_main_fn_code_info(),
+                        "lifecycleState": "closed",
+                        "lazyOnly": not idx_enabled,
+                    },
+                    {
+                        "uri": helper_file.as_uri(),
+                        "source": helper_spec["source"],
+                        "lifecycleState": "closed",
+                        "lazyOnly": not idx_enabled,
+                    },
+                    {
+                        "uri": non_bmp_file.as_uri(),
+                        "source": non_bmp_spec["source"],
+                        "codeInfo": _make_non_bmp_caller_code_info(),
+                        "lifecycleState": "closed",
+                        "lazyOnly": not idx_enabled,
+                    },
+                    {
+                        "uri": bom_file.as_uri(),
+                        "source": "y = helper(1);\n",
+                        "rawBytesBase64": bom_spec["rawBytesBase64"],
+                        "codeInfo": _make_script_code_info(
+                            [_make_raw_ident(0, 4, "helper")],
+                            var_defs=[_make_raw_ident(0, 0, "y")],
+                        ),
+                        "lifecycleState": "closed",
+                        "lazyOnly": not idx_enabled,
+                    },
+                    {
+                        "uri": builtin_file.as_uri(),
+                        "source": builtin_spec["source"],
+                        "lifecycleState": "closed",
+                        "lazyOnly": not idx_enabled,
+                    },
+                    {
+                        "uri": proto_cls_file.as_uri(),
+                        "source": proto_cls_spec["source"],
+                        "classDefFolder": proto_dir.as_uri(),
+                        "lifecycleState": "closed",
+                        "lazyOnly": not idx_enabled,
+                    },
+                    {
+                        "uri": proto_body_file.as_uri(),
+                        "source": proto_body_spec["source"],
+                        "classDefFolder": proto_dir.as_uri(),
+                        "isExternalClassMethod": True,
+                        "lifecycleState": "closed",
+                        "lazyOnly": not idx_enabled,
+                    },
+                    {
+                        "uri": unsup_file.as_uri(),
+                        "source": unsup_spec["source"],
+                        "lifecycleState": "closed",
+                        "lazyOnly": not idx_enabled,
+                    },
+                    {
+                        "uri": open_v0_script.as_uri(),
+                        "source": open_v0_src,
+                        "lifecycleState": "closed",
+                        "lazyOnly": True,
+                    },
+                ],
+                "pathMap": {
+                    "aa.dbToPower": db_file.as_uri(),
+                    "helper": helper_file.as_uri(),
+                },
+            },
+            stdio_harness=stdio_harness,
+            server_package_json=server_package_json,
+        )
+        try:
+            ls.start()
+            retriever = _make_retriever_for_ls(ls)
+
+            # 2a. Named selection + repeated sites + 3-site localHelper oracle + nested exclusion
+            main_res = retriever.find_outgoing_calls(
+                relative_file_path=main_spec["relativePath"],
+                caller_kind="name",
+                name_path="/mainFn",
+            )
+            assert main_res.status == "complete", main_res
+            assert main_res.caller is not None and main_res.caller.name == "mainFn" and main_res.caller.name_path == "mainFn"
+            resolved_main = [s for s in main_res.sites if isinstance(s, ResolvedCallSite)]
+            db_sites = [
+                s for s in resolved_main if isinstance(s.edges[0].target, NavigationEntity) and s.edges[0].target.name == "dbToPower"
+            ]
+            assert len(db_sites) == 2
+            db_target_0 = db_sites[0].edges[0].target
+            db_target_1 = db_sites[1].edges[0].target
+            assert isinstance(db_target_0, NavigationEntity) and isinstance(db_target_1, NavigationEntity)
+            assert db_target_0.id == db_target_1.id
+            assert isinstance(db_target_0.source_snapshot.evidence, DiskSourceEvidence)
+            assert db_target_0.source_snapshot.evidence.raw_byte_sha256 == db_spec["sha256"]
+
+            local_sites = [
+                s for s in resolved_main if isinstance(s.edges[0].target, NavigationEntity) and s.edges[0].target.name == "localHelper"
+            ]
+            assert [(s.range.start.line, s.edges[0].edge_kind) for s in local_sites] == [
+                (item["line"], item["edgeKind"]) for item in main_spec["expectedLocalHelperSites"]
+            ]
+            assert not any(
+                (isinstance(e.target, ExternalNavigationTarget) and e.target.qualified_name == "zeros")
+                or (isinstance(e.target, NavigationEntity) and e.target.name == "zeros")
+                for s in resolved_main
+                for e in s.edges
+            ), "Nested function body calls must not leak into outer caller"
+
+            # 2b. Non-BMP UTF-16 offsets
+            nb_res = retriever.find_outgoing_calls(
+                relative_file_path=non_bmp_spec["relativePath"],
+                caller_kind="name",
+                name_path="/nonBmpCaller",
+            )
+            assert nb_res.status == "complete"
+            assert len(nb_res.sites) == 1 and isinstance(nb_res.sites[0], ResolvedCallSite)
+            nb_r = nb_res.sites[0].range
+            assert [nb_r.start.line, nb_r.start.character, nb_r.end.line, nb_r.end.character] == non_bmp_spec["expectedHelperRange"]
+
+            # 2c. Closed BOM+CRLF script
+            bom_res = retriever.find_outgoing_calls(relative_file_path=bom_spec["relativePath"], caller_kind="script")
+            assert bom_res.status == "complete"
+            assert bom_res.caller is not None
+            assert isinstance(bom_res.caller.source_snapshot.evidence, DiskSourceEvidence)
+            assert bom_res.caller.source_snapshot.evidence.raw_byte_sha256 == bom_spec["rawByteSha256"]
+            assert len(bom_res.sites) == 1 and isinstance(bom_res.sites[0], ResolvedCallSite)
+            bom_r = bom_res.sites[0].range
+            assert [bom_r.start.line, bom_r.start.character, bom_r.end.line, bom_r.end.character] == bom_spec["expectedHelperRange"]
+
+            # 2d. Linked @ProtoCls prototype -> concrete body ranges
+            proto_res = retriever.find_outgoing_calls(
+                relative_file_path=proto_cls_spec["relativePath"],
+                caller_kind="name",
+                name_path="ProtoCls/compute",
+            )
+            assert proto_res.status == "complete", proto_res
+            assert proto_res.caller is not None
+            assert proto_res.caller.relative_path.replace("\\", "/") == proto_body_spec["relativePath"]
+            assert proto_res.prototype is not None
+            assert proto_res.prototype.relative_path.replace("\\", "/") == proto_cls_spec["relativePath"]
+            assert len(proto_res.sites) == 1 and isinstance(proto_res.sites[0], ResolvedCallSite)
+            pr = proto_res.sites[0].range
+            assert [pr.start.line, pr.start.character, pr.end.line, pr.end.character] == proto_body_spec["expectedHelperRange"]
+
+            # 2e. Legitimate external builtin + partial unresolved site
+            bi_res = retriever.find_outgoing_calls(
+                relative_file_path=builtin_spec["relativePath"],
+                caller_kind="name",
+                name_path="/checkBuiltins",
+            )
+            assert bi_res.status == builtin_spec["expectedStatus"]
+            ext_targets = [
+                e.target
+                for s in bi_res.sites
+                if isinstance(s, ResolvedCallSite)
+                for e in s.edges
+                if isinstance(e.target, ExternalNavigationTarget)
+            ]
+            assert any(t.qualified_name == builtin_spec["expectedBuiltin"] and t.kind == "builtin" for t in ext_targets)
+            unres = [s for s in bi_res.sites if isinstance(s, UnresolvedCallSite)]
+            assert any(u.expression == builtin_spec["expectedMissing"] and u.issue == "not_found" for u in unres)
+
+            # 2f. Unsupported classdef and script-request-on-function-file
+            cls_res = retriever.find_outgoing_calls(
+                relative_file_path=unsup_spec["relativePath"],
+                caller_kind="name",
+                name_path="UnsupportedCls",
+            )
+            assert cls_res.status == "unsupported"
+            fn_as_script = retriever.find_outgoing_calls(
+                relative_file_path=helper_spec["relativePath"],
+                caller_kind="script",
+            )
+            assert fn_as_script.status == "unsupported"
+
+            # Verify no closed caller was opened before opening openV0Script.m
+            stats_before_open = json.loads(stats_path.read_text(encoding="utf-8"))
+            assert stats_before_open["didOpenUris"] == []
+
+            # 2g. Open version 0 script evidence
+            with ls.open_file("openV0Script.m") as fb:
+                assert fb.version == 0
+                open_res = retriever.find_outgoing_calls(relative_file_path="openV0Script.m", caller_kind="script")
+                assert open_res.status == "complete"
+                assert open_res.caller is not None
+                assert isinstance(open_res.caller.source_snapshot.evidence, OpenSourceEvidence)
+                assert open_res.caller.source_snapshot.evidence.open_version == 0
+                assert len(open_res.sites) == 1 and isinstance(open_res.sites[0], ResolvedCallSite)
+                assert isinstance(open_res.sites[0].edges[0].target, NavigationEntity)
+                assert open_res.sites[0].edges[0].target.name == "helper"
+        finally:
+            ls.stop()
+
+
+def test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget(tmp_path: pathlib.Path) -> None:
+    """
+    Paired outgoing-calls v8 consistency and attempt-budget matrix over real framed stdio:
+    - Locally rejected path: 0 RPCs, 0 attempts, local ValueError
+    - Ordinary lookup & first lazy dependency load: 1 RPC, 1 attempt, correct result
+    - Stale script digest, open-version change, lifecycle change: 1 RPC, 1 attempt, terminal ContentModified
+    - Named caller replaced at same coordinates (original name gone): 1 RPC, 2 attempts, target_not_found
+    - Dependency changes once across all 6 axes (file rev, class membership, path epoch, resolver cache,
+      session rev, working directory): 1 RPC, 2 attempts, only fresh evidence survives
+    - Dependency changes on both attempts across all 6 axes: 1 RPC (0 client replay), 2 attempts, terminal ContentModified
+    - Bound input + dependency change together: 1 RPC, 1 attempt (bound failure takes priority)
+    - Resolver error during attempt: 1 RPC, 1 attempt, original error/cause preserved
+    """
+    server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
+    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v8.json").read_text(encoding="utf-8"))
+    races = v8_fixture["fixtures"]["outgoing_races"]
+    sites_fx = v8_fixture["fixtures"]["outgoing_sites"]
+
+    caller_before = races["callerBefore"]
+    caller_after = races["callerAfter"]
+    helper_v1 = races["helperV1"]
+    helper_v2 = races["helperV2"]
+    script_before = races["scriptBefore"]
+    script_after = races["scriptAfter"]
+    setup_src = "x = 1;\n"
+
+    # 1. Locally rejected path (ignored file) -> 0 RPCs, 0 attempts
+    sc_ign = tmp_path / "row1_ignored"
+    repo_ign = sc_ign / "repo"
+    (repo_ign / "ignored").mkdir(parents=True)
+    ign_file = repo_ign / "ignored" / "secret.m"
+    ign_file.write_bytes(script_before["source"].encode("utf-8"))
+    ls_ign, stats_ign_path = _launch_paired_navigation_server(
+        sc_ign,
+        repo_root=repo_ign,
+        ignored_paths=["ignored"],
+        fixture_payload={
+            "workspaceRootUri": repo_ign.as_uri(),
+            "indexWorkspace": True,
+            "files": [{"uri": ign_file.as_uri(), "source": script_before["source"], "lifecycleState": "closed"}],
+        },
+        stdio_harness=stdio_harness,
+        server_package_json=server_package_json,
+    )
+    try:
+        ls_ign.start()
+        nav_ign = ls_ign.get_authoritative_navigation()
+        with pytest.raises(ValueError):
+            nav_ign.resolve_outgoing_calls(
+                NamedReferenceTarget(relative_path="ignored/secret.m", selector=nav_ign.parse_named_selector("/secret"))
+            )
+    finally:
+        ls_ign.stop()
+    stats_ign = json.loads(stats_ign_path.read_text(encoding="utf-8"))
+    assert stats_ign["rpcCounts"].get("matlab/resolveOutgoingCalls", 0) == 0
+    assert stats_ign["outgoingAttempts"] == 0
+
+    # 2. Ordinary lookup & first lazy dependency load -> 1 RPC, 1 attempt each, closed caller never opened
+    for lazy_mode in (False, True):
+        sc_ok = tmp_path / f"row2_ok_lazy_{lazy_mode}"
+        repo_ok = sc_ok / "repo"
+        repo_ok.mkdir(parents=True)
+        cf = repo_ok / caller_before["relativePath"]
+        hf = repo_ok / helper_v1["relativePath"]
+        cf.write_bytes(caller_before["source"].encode("utf-8"))
+        hf.write_bytes(helper_v1["source"].encode("utf-8"))
+        ls_ok, stats_ok_path = _launch_paired_navigation_server(
+            sc_ok,
+            repo_root=repo_ok,
+            index_workspace=not lazy_mode,
+            fixture_payload={
+                "workspaceRootUri": repo_ok.as_uri(),
+                "indexWorkspace": not lazy_mode,
+                "files": [
+                    {"uri": cf.as_uri(), "source": caller_before["source"], "lifecycleState": "closed", "lazyOnly": lazy_mode},
+                    {"uri": hf.as_uri(), "source": helper_v1["source"], "lifecycleState": "closed", "lazyOnly": lazy_mode},
+                ],
+                "pathMap": {"helper": hf.as_uri()},
+            },
+            stdio_harness=stdio_harness,
+            server_package_json=server_package_json,
+        )
+        try:
+            ls_ok.start()
+            res_ok = _make_retriever_for_ls(ls_ok).find_outgoing_calls(
+                relative_file_path=caller_before["relativePath"],
+                caller_kind="name",
+                name_path=caller_before["selectorName"],
+            )
+            assert res_ok.status == "complete"
+            assert len(res_ok.sites) == 1 and isinstance(res_ok.sites[0], ResolvedCallSite)
+            assert isinstance(res_ok.sites[0].edges[0].target, NavigationEntity)
+            assert res_ok.sites[0].edges[0].target.source_snapshot.evidence == DiskSourceEvidence(raw_byte_sha256=helper_v1["sha256"])
+        finally:
+            ls_ok.stop()
+        stats_ok = json.loads(stats_ok_path.read_text(encoding="utf-8"))
+        assert stats_ok["rpcCounts"]["matlab/resolveOutgoingCalls"] == 1
+        assert stats_ok["outgoingAttempts"] == 1
+        assert stats_ok["didOpenUris"] == []
+        if lazy_mode:
+            assert len(stats_ok["lazyIndexedUris"]) >= 1
+
+    # 3a. Stale script digest (bound disk change during attempt) -> 1 RPC, 1 attempt, terminal ContentModified
+    # 3b. Open-version change on open script -> 1 RPC, 1 attempt, terminal ContentModified
+    # 3c. Lifecycle change (closed script opened mid-attempt) -> 1 RPC, 1 attempt, terminal ContentModified
+    for bound_case in ("stale_digest", "open_version", "lifecycle_open"):
+        sc_b = tmp_path / f"row3_{bound_case}"
+        repo_b = sc_b / "repo"
+        repo_b.mkdir(parents=True)
+        sf = repo_b / script_before["relativePath"]
+        tf = repo_b / "setup.m"
+        sf.write_bytes(script_before["source"].encode("utf-8"))
+        tf.write_bytes(setup_src.encode("utf-8"))
+
+        if bound_case == "stale_digest":
+            mut = {"trigger": "resolvePath", "onCall": 1, "kind": "bound_input_disk", "uri": sf.as_uri(), "source": script_after["source"]}
+        elif bound_case == "open_version":
+            mut = {
+                "trigger": "resolvePath",
+                "onCall": 1,
+                "kind": "open_document",
+                "uri": sf.as_uri(),
+                "source": script_after["source"],
+                "version": 1,
+            }
+        else:
+            mut = {
+                "trigger": "resolvePath",
+                "onCall": 1,
+                "kind": "lifecycle_open",
+                "uri": sf.as_uri(),
+                "source": script_before["source"],
+                "version": 0,
+            }
+
+        ls_b, stats_b_path = _launch_paired_navigation_server(
+            sc_b,
+            repo_root=repo_b,
+            fixture_payload={
+                "workspaceRootUri": repo_b.as_uri(),
+                "indexWorkspace": True,
+                "files": [
+                    {
+                        "uri": sf.as_uri(),
+                        "source": script_before["source"],
+                        "codeInfo": _make_script_code_info([_make_raw_ident(0, 0, "run")]),
+                        "lifecycleState": "closed",
+                    },
+                    {"uri": tf.as_uri(), "source": setup_src, "lifecycleState": "closed"},
+                ],
+                "pathMap": {"setup": tf.as_uri()},
+                "mutations": [mut],
+            },
+            stdio_harness=stdio_harness,
+            server_package_json=server_package_json,
+        )
+        try:
+            ls_b.start()
+            nav_b = ls_b.get_authoritative_navigation()
+            if bound_case == "open_version":
+                with ls_b.open_file(script_before["relativePath"]):
+                    snap_b, _ = nav_b.capture_source_view(script_before["relativePath"])
+                    with pytest.raises(SolidLSPException) as exc_b:
+                        nav_b.resolve_outgoing_calls(ScriptTarget(source=snap_b))
+            else:
+                snap_b, _ = nav_b.capture_source_view(script_before["relativePath"])
+                with pytest.raises(SolidLSPException) as exc_b:
+                    nav_b.resolve_outgoing_calls(ScriptTarget(source=snap_b))
+            assert isinstance(exc_b.value.cause, LSPError)
+            assert exc_b.value.cause.code == LSPErrorCodes.ContentModified
+        finally:
+            ls_b.stop()
+        stats_b = json.loads(stats_b_path.read_text(encoding="utf-8"))
+        assert stats_b["rpcCounts"]["matlab/resolveOutgoingCalls"] == 1
+        assert stats_b["outgoingAttempts"] == 1
+        assert len(stats_b["mutationsApplied"]) == 1
+        if bound_case != "open_version":
+            assert stats_b["didOpenUris"] == []
+
+    # 4. Named caller replaced at same coordinates (original name gone) -> 1 RPC, 2 attempts, target_not_found
+    sc_rep = tmp_path / "row4_named_replaced"
+    repo_rep = sc_rep / "repo"
+    repo_rep.mkdir(parents=True)
+    cf_rep = repo_rep / caller_before["relativePath"]
+    hf_rep = repo_rep / helper_v1["relativePath"]
+    cf_rep.write_bytes(caller_before["source"].encode("utf-8"))
+    hf_rep.write_bytes(helper_v1["source"].encode("utf-8"))
+    ls_rep, stats_rep_path = _launch_paired_navigation_server(
+        sc_rep,
+        repo_root=repo_rep,
+        fixture_payload={
+            "workspaceRootUri": repo_rep.as_uri(),
+            "indexWorkspace": True,
+            "files": [
+                {"uri": cf_rep.as_uri(), "source": caller_before["source"], "lifecycleState": "closed"},
+                {"uri": hf_rep.as_uri(), "source": helper_v1["source"], "lifecycleState": "closed"},
+            ],
+            "pathMap": {"helper": hf_rep.as_uri()},
+            "mutations": [
+                {
+                    "trigger": "resolvePath",
+                    "onCall": 1,
+                    "kind": "disk_file",
+                    "uri": cf_rep.as_uri(),
+                    "source": caller_after["source"],
+                }
+            ],
+        },
+        stdio_harness=stdio_harness,
+        server_package_json=server_package_json,
+    )
+    try:
+        ls_rep.start()
+        with pytest.raises(ValueError, match="No matching symbol"):
+            _make_retriever_for_ls(ls_rep).find_outgoing_calls(
+                relative_file_path=caller_before["relativePath"],
+                caller_kind="name",
+                name_path=caller_before["selectorName"],
+            )
+    finally:
+        ls_rep.stop()
+    stats_rep = json.loads(stats_rep_path.read_text(encoding="utf-8"))
+    assert stats_rep["rpcCounts"]["matlab/resolveOutgoingCalls"] == 1
+    assert stats_rep["outgoingAttempts"] == 2
+    assert stats_rep["mutationsApplied"] == ["resolvePath#1:disk_file"]
+    assert stats_rep["didOpenUris"] == []
+
+    # 5 & 6. Dependency changes once (1 RPC, 2 attempts, fresh evidence) & twice (1 RPC, 2 attempts, ContentModified)
+    #        across all 6 dependency axes: file_revision, class_membership, path_epoch, resolver_cache_epoch,
+    #        session_revision, and working_directory (for subfolder run)
+    dep_axes = ("file_revision", "class_membership", "path_epoch", "resolver_cache_epoch", "session_revision", "working_directory")
+    for repeat_both in (False, True):
+        for axis in dep_axes:
+            sc_d = tmp_path / f"row{'6' if repeat_both else '5'}_{axis}"
+            repo_d = sc_d / "repo"
+            repo_d.mkdir(parents=True)
+
+            if axis == "working_directory":
+                alt1 = repo_d / "alt_cwd_1"
+                alt2 = repo_d / "alt_cwd_2"
+                (repo_d / "sub").mkdir(parents=True)
+                (alt1 / "sub").mkdir(parents=True)
+                (alt2 / "sub").mkdir(parents=True)
+                sub_v1 = repo_d / "sub" / "setup.m"
+                sub_v2 = alt1 / "sub" / "setup.m"
+                sub_v3 = alt2 / "sub" / "setup.m"
+                sub_v1_src = "x = 1;\n"
+                sub_v2_src = "x = 2;\n"
+                sub_v3_src = "x = 3;\n"
+                sub_v1.write_bytes(sub_v1_src.encode("utf-8"))
+                sub_v2.write_bytes(sub_v2_src.encode("utf-8"))
+                sub_v3.write_bytes(sub_v3_src.encode("utf-8"))
+                caller_d = repo_d / "caller.m"
+                caller_d_src = "run('sub/setup.m')\n"
+                caller_d.write_bytes(caller_d_src.encode("utf-8"))
+                muts = [{"trigger": "indexFile", "onCall": 1, "kind": "working_directory", "workingDirectory": str(alt1)}]
+                if repeat_both:
+                    muts.append({"trigger": "indexFile", "onCall": 2, "kind": "working_directory", "workingDirectory": str(alt2)})
+                ls_d, stats_d_path = _launch_paired_navigation_server(
+                    sc_d,
+                    repo_root=repo_d,
+                    fixture_payload={
+                        "workspaceRootUri": repo_d.as_uri(),
+                        "indexWorkspace": True,
+                        "workingDirectory": str(repo_d),
+                        "files": [
+                            {
+                                "uri": caller_d.as_uri(),
+                                "source": caller_d_src,
+                                "codeInfo": _make_script_code_info([_make_raw_ident(0, 0, "run")]),
+                                "lifecycleState": "closed",
+                            },
+                            {"uri": sub_v1.as_uri(), "source": sub_v1_src, "lifecycleState": "closed", "lazyOnly": True},
+                            {"uri": sub_v2.as_uri(), "source": sub_v2_src, "lifecycleState": "closed", "lazyOnly": True},
+                            {"uri": sub_v3.as_uri(), "source": sub_v3_src, "lifecycleState": "closed", "lazyOnly": True},
+                        ],
+                        "mutations": muts,
+                    },
+                    stdio_harness=stdio_harness,
+                    server_package_json=server_package_json,
+                )
+                try:
+                    ls_d.start()
+                    nav_d = ls_d.get_authoritative_navigation()
+                    snap_d, _ = nav_d.capture_source_view("caller.m")
+                    if repeat_both:
+                        with pytest.raises(SolidLSPException) as exc_d:
+                            nav_d.resolve_outgoing_calls(ScriptTarget(source=snap_d))
+                        assert isinstance(exc_d.value.cause, LSPError)
+                        assert exc_d.value.cause.code == LSPErrorCodes.ContentModified
+                    else:
+                        res_d = nav_d.resolve_outgoing_calls(ScriptTarget(source=snap_d))
+                        assert res_d.status == "complete", res_d
+                        assert len(res_d.sites) == 1 and isinstance(res_d.sites[0], ResolvedCallSite)
+                        edge_t = res_d.sites[0].edges[0].target
+                        assert isinstance(edge_t, NavigationEntity)
+                        assert edge_t.relative_path.replace("\\", "/") == "alt_cwd_1/sub/setup.m"
+                        assert edge_t.source_snapshot.evidence == DiskSourceEvidence(
+                            raw_byte_sha256=hashlib.sha256(sub_v2_src.encode("utf-8")).hexdigest()
+                        )
+                finally:
+                    ls_d.stop()
+                stats_d = json.loads(stats_d_path.read_text(encoding="utf-8"))
+                assert stats_d["rpcCounts"]["matlab/resolveOutgoingCalls"] == 1
+                assert stats_d["outgoingAttempts"] == 2
+                assert len(stats_d["mutationsApplied"]) == (2 if repeat_both else 1)
+                assert stats_d["didOpenUris"] == []
+                continue
+
+            if axis == "class_membership":
+                proto_dir = repo_d / "@ProtoCls"
+                proto_dir.mkdir(parents=True)
+                p_cls = repo_d / sites_fx["protoClassdef"]["relativePath"]
+                p_body = repo_d / sites_fx["protoBody"]["relativePath"]
+                p_extra = proto_dir / "extra.m"
+                p_extra2 = proto_dir / "extra2.m"
+                hf_d = repo_d / helper_v1["relativePath"]
+                p_cls.write_bytes(sites_fx["protoClassdef"]["source"].encode("utf-8"))
+                p_body.write_bytes(sites_fx["protoBody"]["source"].encode("utf-8"))
+                hf_d.write_bytes(helper_v1["source"].encode("utf-8"))
+                extra_src = "function extra(obj)\nend\n"
+                muts = [
+                    {
+                        "trigger": "resolvePath",
+                        "onCall": 1,
+                        "kind": "disk_file",
+                        "uri": p_extra.as_uri(),
+                        "source": extra_src,
+                        "classDefFolder": proto_dir.as_uri(),
+                        "isExternalClassMethod": True,
+                    }
+                ]
+                if repeat_both:
+                    muts.append(
+                        {
+                            "trigger": "resolvePath",
+                            "onCall": 2,
+                            "kind": "disk_file",
+                            "uri": p_extra2.as_uri(),
+                            "source": extra_src,
+                            "classDefFolder": proto_dir.as_uri(),
+                            "isExternalClassMethod": True,
+                        }
+                    )
+                ls_d, stats_d_path = _launch_paired_navigation_server(
+                    sc_d,
+                    repo_root=repo_d,
+                    fixture_payload={
+                        "workspaceRootUri": repo_d.as_uri(),
+                        "indexWorkspace": True,
+                        "files": [
+                            {
+                                "uri": p_cls.as_uri(),
+                                "source": sites_fx["protoClassdef"]["source"],
+                                "classDefFolder": proto_dir.as_uri(),
+                                "lifecycleState": "closed",
+                            },
+                            {
+                                "uri": p_body.as_uri(),
+                                "source": sites_fx["protoBody"]["source"],
+                                "classDefFolder": proto_dir.as_uri(),
+                                "isExternalClassMethod": True,
+                                "lifecycleState": "closed",
+                            },
+                            {"uri": hf_d.as_uri(), "source": helper_v1["source"], "lifecycleState": "closed"},
+                        ],
+                        "pathMap": {"helper": hf_d.as_uri()},
+                        "mutations": muts,
+                    },
+                    stdio_harness=stdio_harness,
+                    server_package_json=server_package_json,
+                )
+                try:
+                    ls_d.start()
+                    ret_d = _make_retriever_for_ls(ls_d)
+                    if repeat_both:
+                        with pytest.raises(SolidLSPException) as exc_d:
+                            ret_d.find_outgoing_calls(
+                                relative_file_path=sites_fx["protoClassdef"]["relativePath"],
+                                caller_kind="name",
+                                name_path="ProtoCls/compute",
+                            )
+                        assert isinstance(exc_d.value.cause, LSPError)
+                        assert exc_d.value.cause.code == LSPErrorCodes.ContentModified
+                    else:
+                        res_d = ret_d.find_outgoing_calls(
+                            relative_file_path=sites_fx["protoClassdef"]["relativePath"],
+                            caller_kind="name",
+                            name_path="ProtoCls/compute",
+                        )
+                        assert res_d.status == "complete"
+                finally:
+                    ls_d.stop()
+                stats_d = json.loads(stats_d_path.read_text(encoding="utf-8"))
+                assert stats_d["rpcCounts"]["matlab/resolveOutgoingCalls"] == 1
+                assert stats_d["outgoingAttempts"] == 2
+                assert len(stats_d["mutationsApplied"]) == (2 if repeat_both else 1)
+                assert stats_d["didOpenUris"] == []
+                continue
+
+            # Standard caller -> helper setup for file_revision, path_epoch, resolver_cache_epoch, session_revision
+            cf_d = repo_d / caller_before["relativePath"]
+            hf_d = repo_d / helper_v1["relativePath"]
+            hf_d.write_bytes(helper_v1["source"].encode("utf-8"))
+
+            if axis == "file_revision":
+                # Mutate helper.m AFTER it has been read & pinned on resolvePath#1 (during resolvePath#2 for helper2)
+                two_call_src = "function y = origFn(x)\n    y = helper(x) + helper2(x);\nend\n"
+                helper2_src = "function z = helper2(a)\n    z = a * 2;\nend\n"
+                cf_d.write_bytes(two_call_src.encode("utf-8"))
+                hf2_d = repo_d / "helper2.m"
+                hf2_d.write_bytes(helper2_src.encode("utf-8"))
+                mut1: dict[str, Any] = {
+                    "trigger": "resolvePath",
+                    "onCall": 2,
+                    "kind": "disk_file",
+                    "uri": hf_d.as_uri(),
+                    "source": helper_v2["source"],
+                }
+                mut2: dict[str, Any] = {
+                    "trigger": "resolvePath",
+                    "onCall": 4,
+                    "kind": "disk_file",
+                    "uri": hf_d.as_uri(),
+                    "source": "function z = helper(a)\n    z = a + 3;\nend\n",
+                }
+                files_d = [
+                    {"uri": cf_d.as_uri(), "source": two_call_src, "lifecycleState": "closed"},
+                    {"uri": hf_d.as_uri(), "source": helper_v1["source"], "lifecycleState": "closed"},
+                    {"uri": hf2_d.as_uri(), "source": helper2_src, "lifecycleState": "closed"},
+                ]
+                path_map_d = {"helper": hf_d.as_uri(), "helper2": hf2_d.as_uri()}
+            else:
+                cf_d.write_bytes(caller_before["source"].encode("utf-8"))
+                files_d = [
+                    {"uri": cf_d.as_uri(), "source": caller_before["source"], "lifecycleState": "closed"},
+                    {"uri": hf_d.as_uri(), "source": helper_v1["source"], "lifecycleState": "closed"},
+                ]
+                path_map_d = {"helper": hf_d.as_uri()}
+                if axis == "path_epoch":
+                    mut1 = {"trigger": "resolvePath", "onCall": 1, "kind": "path_epoch"}
+                    mut2 = {"trigger": "resolvePath", "onCall": 2, "kind": "path_epoch"}
+                elif axis == "resolver_cache_epoch":
+                    mut1 = {"trigger": "resolvePath", "onCall": 1, "kind": "resolver_cache_epoch"}
+                    mut2 = {"trigger": "resolvePath", "onCall": 2, "kind": "resolver_cache_epoch"}
+                else:
+                    mut1 = {"trigger": "resolvePath", "onCall": 1, "kind": "session_change"}
+                    mut2 = {"trigger": "resolvePath", "onCall": 2, "kind": "session_change"}
+
+            ls_d, stats_d_path = _launch_paired_navigation_server(
+                sc_d,
+                repo_root=repo_d,
+                fixture_payload={
+                    "workspaceRootUri": repo_d.as_uri(),
+                    "indexWorkspace": True,
+                    "files": files_d,
+                    "pathMap": path_map_d,
+                    "mutations": [mut1, mut2] if repeat_both else [mut1],
+                },
+                stdio_harness=stdio_harness,
+                server_package_json=server_package_json,
+            )
+            try:
+                ls_d.start()
+                ret_d = _make_retriever_for_ls(ls_d)
+                if repeat_both:
+                    with pytest.raises(SolidLSPException) as exc_d:
+                        ret_d.find_outgoing_calls(
+                            relative_file_path=caller_before["relativePath"],
+                            caller_kind="name",
+                            name_path=caller_before["selectorName"],
+                        )
+                    assert isinstance(exc_d.value.cause, LSPError)
+                    assert exc_d.value.cause.code == LSPErrorCodes.ContentModified
+                else:
+                    res_d = ret_d.find_outgoing_calls(
+                        relative_file_path=caller_before["relativePath"],
+                        caller_kind="name",
+                        name_path=caller_before["selectorName"],
+                    )
+                    assert res_d.status == "complete"
+                    helper_edges = [
+                        e
+                        for s in res_d.sites
+                        if isinstance(s, ResolvedCallSite)
+                        for e in s.edges
+                        if isinstance(e.target, NavigationEntity) and e.target.name == "helper"
+                    ]
+                    assert len(helper_edges) == 1
+                    assert isinstance(helper_edges[0].target, NavigationEntity)
+                    expected_sha = helper_v2["sha256"] if axis == "file_revision" else helper_v1["sha256"]
+                    assert helper_edges[0].target.source_snapshot.evidence == DiskSourceEvidence(raw_byte_sha256=expected_sha)
+            finally:
+                ls_d.stop()
+            stats_d = json.loads(stats_d_path.read_text(encoding="utf-8"))
+            assert stats_d["rpcCounts"]["matlab/resolveOutgoingCalls"] == 1
+            assert stats_d["outgoingAttempts"] == 2
+            assert len(stats_d["mutationsApplied"]) == (2 if repeat_both else 1)
+            assert stats_d["didOpenUris"] == []
+
+    # 7. Bound input and dependency change together -> 1 RPC, 1 attempt (bound failure takes priority)
+    sc_both = tmp_path / "row7_bound_plus_dep"
+    repo_both = sc_both / "repo"
+    repo_both.mkdir(parents=True)
+    sf_both = repo_both / script_before["relativePath"]
+    tf_both = repo_both / "setup.m"
+    sf_both.write_bytes(script_before["source"].encode("utf-8"))
+    tf_both.write_bytes(setup_src.encode("utf-8"))
+    ls_both, stats_both_path = _launch_paired_navigation_server(
+        sc_both,
+        repo_root=repo_both,
+        fixture_payload={
+            "workspaceRootUri": repo_both.as_uri(),
+            "indexWorkspace": True,
+            "files": [
+                {
+                    "uri": sf_both.as_uri(),
+                    "source": script_before["source"],
+                    "codeInfo": _make_script_code_info([_make_raw_ident(0, 0, "run")]),
+                    "lifecycleState": "closed",
+                },
+                {"uri": tf_both.as_uri(), "source": setup_src, "lifecycleState": "closed"},
+            ],
+            "pathMap": {"setup": tf_both.as_uri()},
+            "mutations": [
+                {"trigger": "resolvePath", "onCall": 1, "kind": "path_epoch"},
+                {
+                    "trigger": "resolvePath",
+                    "onCall": 1,
+                    "kind": "bound_input_disk",
+                    "uri": sf_both.as_uri(),
+                    "source": script_after["source"],
+                },
+            ],
+        },
+        stdio_harness=stdio_harness,
+        server_package_json=server_package_json,
+    )
+    try:
+        ls_both.start()
+        nav_both = ls_both.get_authoritative_navigation()
+        snap_both, _ = nav_both.capture_source_view(script_before["relativePath"])
+        with pytest.raises(SolidLSPException) as exc_both:
+            nav_both.resolve_outgoing_calls(ScriptTarget(source=snap_both))
+        assert isinstance(exc_both.value.cause, LSPError)
+        assert exc_both.value.cause.code == LSPErrorCodes.ContentModified
+    finally:
+        ls_both.stop()
+    stats_both = json.loads(stats_both_path.read_text(encoding="utf-8"))
+    assert stats_both["rpcCounts"]["matlab/resolveOutgoingCalls"] == 1
+    assert stats_both["outgoingAttempts"] == 1, "Bound input drift must terminate immediately without retrying"
+    assert len(stats_both["mutationsApplied"]) == 2
+    assert stats_both["didOpenUris"] == []
+
+    # 8. Resolver error during attempt -> 1 RPC, 1 attempt, original error and cause preserved
+    sc_err = tmp_path / "row8_resolver_error"
+    repo_err = sc_err / "repo"
+    repo_err.mkdir(parents=True)
+    cf_err = repo_err / caller_before["relativePath"]
+    hf_err = repo_err / helper_v1["relativePath"]
+    cf_err.write_bytes(caller_before["source"].encode("utf-8"))
+    hf_err.write_bytes(helper_v1["source"].encode("utf-8"))
+    ls_err, stats_err_path = _launch_paired_navigation_server(
+        sc_err,
+        repo_root=repo_err,
+        fixture_payload={
+            "workspaceRootUri": repo_err.as_uri(),
+            "indexWorkspace": True,
+            "files": [
+                {"uri": cf_err.as_uri(), "source": caller_before["source"], "lifecycleState": "closed"},
+                {"uri": hf_err.as_uri(), "source": helper_v1["source"], "lifecycleState": "closed"},
+            ],
+            "pathMap": {"helper": hf_err.as_uri()},
+            "mutations": [{"trigger": "resolvePath", "onCall": 1, "kind": "path_error", "message": "synthetic resolver boom"}],
+        },
+        stdio_harness=stdio_harness,
+        server_package_json=server_package_json,
+    )
+    try:
+        ls_err.start()
+        with pytest.raises(SolidLSPException) as exc_err:
+            _make_retriever_for_ls(ls_err).find_outgoing_calls(
+                relative_file_path=caller_before["relativePath"],
+                caller_kind="name",
+                name_path=caller_before["selectorName"],
+            )
+        assert isinstance(exc_err.value.cause, LSPError)
+        assert exc_err.value.cause.code != LSPErrorCodes.ContentModified
+        assert "synthetic resolver boom" in str(exc_err.value)
+    finally:
+        ls_err.stop()
+    stats_err = json.loads(stats_err_path.read_text(encoding="utf-8"))
+    assert stats_err["rpcCounts"]["matlab/resolveOutgoingCalls"] == 1
+    assert stats_err["outgoingAttempts"] == 1
+    assert stats_err["mutationsApplied"] == ["resolvePath#1:path_error"]
+    assert stats_err["didOpenUris"] == []

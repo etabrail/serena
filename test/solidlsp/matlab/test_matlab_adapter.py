@@ -5265,7 +5265,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
     }
 
-    # 1. Maintained client sending Serena's real capabilities negotiates protocol v7 and routes custom RPCs
+    # 1. Maintained client sending Serena's real capabilities negotiates protocol v8 and routes custom RPCs
     serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
     srv_ok = spawn_bundle()
     try:
@@ -5276,8 +5276,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 7
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 7}}
+        assert session.version == 8
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 8}}
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
@@ -5295,9 +5295,9 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         assert query_res["symbols"] == []
         assert query_res["sources"] == []
 
-        # Under accepted v7 with --matlabConnectionTiming never, field-analysis methods and
-        # matlab/resolveImplementations route cleanly, bare params fail InvalidParams, and deleted
-        # legacy matlab/implementationsWithStatus fails with MethodNotFound (-32601).
+        # Under accepted v8 with --matlabConnectionTiming never, field-analysis methods,
+        # matlab/resolveImplementations, and matlab/resolveOutgoingCalls route cleanly, legacy/bare
+        # params fail InvalidParams, and deleted legacy methods fail with MethodNotFound (-32601).
         with pytest.raises(SolidLSPException) as fp_exc:
             srv_ok.send_request(
                 "matlab/fieldPathUsagesWithStatus",
@@ -5322,7 +5322,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         assert isinstance(impl_bare_exc.value.cause, LSPError)
         assert impl_bare_exc.value.cause.code == ErrorCodes.InvalidParams
 
-        with pytest.raises(SolidLSPException) as impl_v7_exc:
+        with pytest.raises(SolidLSPException) as impl_v8_exc:
             srv_ok.send_request(
                 "matlab/resolveImplementations",
                 {
@@ -5333,8 +5333,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
                     }
                 },
             )
-        assert isinstance(impl_v7_exc.value.cause, LSPError)
-        assert impl_v7_exc.value.cause.code == LSPErrorCodes.RequestFailed
+        assert isinstance(impl_v8_exc.value.cause, LSPError)
+        assert impl_v8_exc.value.cause.code == LSPErrorCodes.RequestFailed
 
         with pytest.raises(SolidLSPException) as legacy_impl_exc:
             srv_ok.send_request(
@@ -5343,11 +5343,41 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             )
         assert isinstance(legacy_impl_exc.value.cause, LSPError)
         assert legacy_impl_exc.value.cause.code == ErrorCodes.MethodNotFound
+
+        with pytest.raises(SolidLSPException) as legacy_out_exc:
+            srv_ok.send_request(
+                "matlab/outgoingCallsWithStatus",
+                {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}},
+            )
+        assert isinstance(legacy_out_exc.value.cause, LSPError)
+        assert legacy_out_exc.value.cause.code == ErrorCodes.MethodNotFound
+
+        with pytest.raises(SolidLSPException) as out_bare_exc:
+            srv_ok.send_request(
+                "matlab/resolveOutgoingCalls",
+                {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}},
+            )
+        assert isinstance(out_bare_exc.value.cause, LSPError)
+        assert out_bare_exc.value.cause.code == ErrorCodes.InvalidParams
+
+        with pytest.raises(SolidLSPException) as out_v8_exc:
+            srv_ok.send_request(
+                "matlab/resolveOutgoingCalls",
+                {
+                    "target": {
+                        "kind": "name",
+                        "uri": sample_file.as_uri(),
+                        "selector": {"kind": "namePath", "segments": [{"name": "demo"}], "matchMode": "exact"},
+                    }
+                },
+            )
+        assert isinstance(out_v8_exc.value.cause, LSPError)
+        assert out_v8_exc.value.cause.code == LSPErrorCodes.RequestFailed
     finally:
         srv_ok.stop()
 
-    # 2. Wrong protocol versions (v1..v6 and v8) are rejected with InvalidParams
-    for rejected_version in (1, 2, 3, 4, 5, 6, 8):
+    # 2. Wrong protocol versions (v1..v7 and v9) are rejected with InvalidParams
+    for rejected_version in (1, 2, 3, 4, 5, 6, 7, 9):
         srv_bad = spawn_bundle()
         try:
             with pytest.raises(SolidLSPException) as exc_info:
@@ -5421,6 +5451,20 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             )
         assert isinstance(shape_editor_exc.value.cause, LSPError)
         assert shape_editor_exc.value.cause.code == ErrorCodes.InvalidRequest
+
+        with pytest.raises(SolidLSPException) as out_editor_exc:
+            srv_editor.send_request(
+                "matlab/resolveOutgoingCalls",
+                {
+                    "target": {
+                        "kind": "name",
+                        "uri": sample_file.as_uri(),
+                        "selector": {"kind": "namePath", "segments": [{"name": "demo"}], "matchMode": "exact"},
+                    }
+                },
+            )
+        assert isinstance(out_editor_exc.value.cause, LSPError)
+        assert out_editor_exc.value.cause.code == ErrorCodes.InvalidRequest
     finally:
         srv_editor.stop()
 
@@ -6017,11 +6061,11 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         assert "out = obj.Prop + 10;" in helper_file.read_text(encoding="utf-8")
         assert widget_file.read_bytes() == widget_bytes
 
-        # 9. Shared v7 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
-        v7_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v7.json"
-        assert v7_fixture_path.is_file(), f"Shared v7 fixture missing at {v7_fixture_path}"
-        v7_fixture = json.loads(v7_fixture_path.read_text(encoding="utf-8"))
-        vectors = v7_fixture["vectors"]
+        # 9. Shared v8 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
+        v8_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v8.json"
+        assert v8_fixture_path.is_file(), f"Shared v8 fixture missing at {v8_fixture_path}"
+        v8_fixture = json.loads(v8_fixture_path.read_text(encoding="utf-8"))
+        vectors = v8_fixture["vectors"]
 
         bom_crlf_vec = vectors["bom_crlf"]
         bom_crlf_file = repo_root / "src" / "bomCrlfVec.m"
