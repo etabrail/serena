@@ -4,7 +4,7 @@ MATLAB language server integration using the maintained MATLAB Language Server f
 Architecture:
     This module launches a Node.js-based MATLAB Language Server configured via
     ``ls_specific_settings.matlab.server_script`` and validates exact agreement on
-    ``experimental.matlabAnalysisProtocol`` v19 during LSP initialization. The server
+    ``experimental.matlabAnalysisProtocol`` v20 during LSP initialization. The server
     spawns a local MATLAB session to perform semantic analysis, diagnostics, and
     cross-file refactoring.
 
@@ -38,6 +38,7 @@ from solidlsp.language_servers.matlab_mutation import MatlabAuthoritativeMutatio
 from solidlsp.language_servers.matlab_navigation import MatlabAuthoritativeNavigation
 from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
+from solidlsp.language_servers.matlab_struct_shape import MatlabStructShapeDecoder
 from solidlsp.ls import (
     CatalogSymbolRecord,
     DefinitionLocationsResult,
@@ -48,7 +49,6 @@ from solidlsp.ls import (
     FieldCoverageCauseKind,
     FieldCoverageDimension,
     FieldExclusionCount,
-    FieldPathCompletenessStatus,
     FieldPathOccurrence,
     FieldPathQueryInfo,
     FieldPathUnresolvedCandidate,
@@ -61,12 +61,8 @@ from solidlsp.ls import (
     MutationSyncResult,
     ReferenceLocationsResult,
     SolidLanguageServer,
-    StructFieldConsumption,
-    StructFieldPresence,
-    StructShapeFieldNode,
     StructShapeQueryInfo,
     StructShapeResult,
-    StructShapeSite,
     StructShapeSiteContext,
     SymbolBody,
     SymbolMatchMode,
@@ -108,7 +104,7 @@ MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
 class MatlabLanguageServer(SolidLanguageServer):
     """
     MATLAB-specific instantiation of :class:`SolidLanguageServer` targeting the maintained
-    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v19).
+    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v20).
 
     Requirements:
         - MATLAB R2021b or later installed on the system
@@ -129,7 +125,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Validated maintained MATLAB analysis protocol session."""
 
         PROTOCOL_KEY: ClassVar[str] = "matlabAnalysisProtocol"
-        PROTOCOL_VERSION: ClassVar[int] = 19
+        PROTOCOL_VERSION: ClassVar[int] = 20
 
         version: int
         index_workspace: bool
@@ -170,7 +166,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not valid_sync:
                 raise SolidLSPException(f"MATLAB language server does not advertise valid Full or Incremental textDocumentSync: {sync!r}.")
 
-            # validate exact experimental.matlabAnalysisProtocol v19 agreement
+            # validate exact experimental.matlabAnalysisProtocol v20 agreement
             raw_experimental = capabilities.get("experimental")
             if not isinstance(raw_experimental, dict) or cls.PROTOCOL_KEY not in raw_experimental:
                 raise SolidLSPException(
@@ -1256,18 +1252,15 @@ class MatlabLanguageServer(SolidLanguageServer):
         return self._MatlabFieldPathUsagesRequest(self, target).execute(include_snippets=include_snippets)
 
     class _MatlabStructShapeRequest(_MatlabFieldRequest):
-        _RPC_NAME = "matlab/structShapeWithStatus"
-        _RESULT_KEYS = frozenset({"maxDepth", "truncatedByDepth", "fieldCount", "fields", "siteContexts"})
+        _RPC_NAME = MatlabStructShapeDecoder.RPC_NAME
+        _RESULT_KEYS = frozenset({"maxDepth", "truncatedByDepth", "fields", "siteContexts"})
+        _QUERY_KEYS = frozenset({"uri", "range", "rootVariable", "prefixPath", "enclosingScope", "origins"})
         _DIMENSIONS: ClassVar[frozenset[FieldCoverageDimension]] = frozenset({"produced", "consumed"})
-        _VALID_NODE_STATUSES = frozenset({"complete", "partial"})
-        _VALID_PRESENCE = frozenset({"always", "conditional", "never"})
-        _VALID_CONSUMPTION = frozenset({"required", "optional", "never"})
         _MAX_DEPTH_CAP = 8
-        _MAX_NODE_CAP = 500
 
         def _parse_query(self, raw_query: object) -> StructShapeQueryInfo | None:
-            if not isinstance(raw_query, dict):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'query' must be an object")
+            if not isinstance(raw_query, dict) or raw_query.keys() != self._QUERY_KEYS:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: unexpected query fields.")
             item = cast(dict[str, Any], raw_query)
             uri = item.get("uri")
             if not isinstance(uri, str) or not uri:
@@ -1279,12 +1272,6 @@ class MatlabLanguageServer(SolidLanguageServer):
             prefix_path = self._parse_string_list(item.get("prefixPath"), "query.prefixPath")
             if any(not seg for seg in prefix_path):
                 raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query.prefixPath cannot contain empty segments")
-            canonical_prefix = item.get("canonicalPrefix")
-            expected_canonical_prefix = ".".join(prefix_path)
-            if not isinstance(canonical_prefix, str) or canonical_prefix != expected_canonical_prefix:
-                raise SolidLSPException(
-                    f"Invalid {self._RPC_NAME} response: query.canonicalPrefix must be {expected_canonical_prefix!r}, got {canonical_prefix!r}"
-                )
             enclosing_scope = item.get("enclosingScope")
             if not isinstance(enclosing_scope, str):
                 raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query.enclosingScope must be a string")
@@ -1299,7 +1286,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                 range=valid_range,
                 root_variable=root_variable,
                 prefix_path=prefix_path,
-                canonical_prefix=canonical_prefix,
+                canonical_prefix=".".join(prefix_path),
                 enclosing_scope=enclosing_scope,
                 origins=origins,
             )
@@ -1357,183 +1344,14 @@ class MatlabLanguageServer(SolidLanguageServer):
                 )
             return contexts
 
-        def _parse_sites(self, raw_sites: object, field_name: str) -> tuple[list[StructShapeSite], int]:
-            """Resolve references in first-use order and account for every range, including repeated contexts."""
-            if not isinstance(raw_sites, list):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: '{field_name}' must be a list")
-            sites: list[StructShapeSite] = []
-            dropped_count = 0
-            for raw_item in raw_sites:
-                if not isinstance(raw_item, dict) or raw_item.keys() != {"contextId", "range"}:
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed site in {field_name}.")
-                item = cast(dict[str, Any], raw_item)
-                context_id = item["contextId"]
-                if type(context_id) is not int or not 0 <= context_id < len(self._site_contexts) or context_id > self._next_context_id:
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: invalid contextId in {field_name}.")
-                if context_id == self._next_context_id:
-                    self._next_context_id += 1
-
-                # verify ranges per occurrence, including different keys in the same constructor
-                location = self._validate_range(item["range"], field_name)
-                context = self._site_contexts[context_id]
-                if isinstance(context, DroppedReferenceLocation):
-                    self.dropped_locations.append(context)
-                    dropped_count += 1
-                    continue
+        def read_site_range(self, context: StructShapeSiteContext | DroppedReferenceLocation, raw: object, label: str) -> ls_types.Range:
+            """Register each range for source verification or record its exclusion."""
+            location = self._validate_range(raw, label)
+            if isinstance(context, DroppedReferenceLocation):
+                self.dropped_locations.append(context)
+            else:
                 self._files[context.uri].ranges.append(location)
-                sites.append(StructShapeSite(context=context, range=location))
-            return sites, dropped_count
-
-        def _parse_fields(
-            self,
-            raw_fields: object,
-            *,
-            expected_prefix: list[str],
-            depth: int,
-            max_depth: int,
-            node_counter: list[int],
-        ) -> tuple[dict[str, StructShapeFieldNode], bool, int, int]:
-            if not isinstance(raw_fields, dict):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'fields'/'children' must be an object")
-            if raw_fields and (depth > self._MAX_DEPTH_CAP or depth > max_depth):
-                raise SolidLSPException(
-                    f"Invalid {self._RPC_NAME} response: field tree depth {depth} exceeds allowed limit {min(self._MAX_DEPTH_CAP, max_depth)}"
-                )
-
-            parsed: dict[str, StructShapeFieldNode] = {}
-            raw_any_node_partial = False
-            dropped_producers_total = 0
-            dropped_consumed_total = 0
-
-            for key, raw_node in raw_fields.items():
-                if not isinstance(key, str) or not key:
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: field map key must be a non-empty string")
-                node_counter[0] += 1
-                if node_counter[0] > self._MAX_NODE_CAP:
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: field node count exceeds cap ({self._MAX_NODE_CAP})")
-                if not isinstance(raw_node, dict):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: field node {key!r} must be an object")
-                node = cast(dict[str, Any], raw_node)
-
-                expected_path_parts = [*expected_prefix, key]
-                expected_path = ".".join(expected_path_parts)
-                name = node.get("name")
-                path_str = node.get("path")
-                if not isinstance(name, str) or name != key:
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: field node name {name!r} does not match key {key!r}")
-                if not isinstance(path_str, str) or path_str != expected_path:
-                    raise SolidLSPException(
-                        f"Invalid {self._RPC_NAME} response: field node path {path_str!r} does not match expected {expected_path!r}"
-                    )
-
-                raw_produced = node.get("produced")
-                raw_consumed = node.get("consumed")
-                has_existence_check = node.get("hasExistenceCheck")
-                raw_node_status = node.get("status")
-                if (
-                    not isinstance(raw_produced, str)
-                    or raw_produced not in self._VALID_PRESENCE
-                    or not isinstance(raw_consumed, str)
-                    or raw_consumed not in self._VALID_CONSUMPTION
-                    or type(has_existence_check) is not bool
-                    or not isinstance(raw_node_status, str)
-                    or raw_node_status not in self._VALID_NODE_STATUSES
-                ):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed field node metadata at {expected_path!r}")
-
-                truncated_by_depth = False
-                if "truncatedByDepth" in node and node["truncatedByDepth"] is not None:
-                    raw_trunc = node["truncatedByDepth"]
-                    if type(raw_trunc) is not bool:
-                        raise SolidLSPException(f"Invalid {self._RPC_NAME} response: {expected_path}.truncatedByDepth must be a boolean")
-                    truncated_by_depth = raw_trunc
-
-                producer_count = node.get("producerCount")
-                reader_count = node.get("readerCount")
-                existence_check_count = node.get("existenceCheckCount")
-                if (
-                    type(producer_count) is not int
-                    or producer_count < 0
-                    or type(reader_count) is not int
-                    or reader_count < 0
-                    or type(existence_check_count) is not int
-                    or existence_check_count < 0
-                ):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: negative or non-int counts at {expected_path!r}")
-
-                raw_producers = node.get("producers")
-                raw_readers = node.get("readers")
-                raw_checks = node.get("existenceChecks")
-                if not isinstance(raw_producers, list) or not isinstance(raw_readers, list) or not isinstance(raw_checks, list):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: site arrays must be lists at {expected_path!r}")
-
-                if len(raw_producers) > producer_count:
-                    raise SolidLSPException(
-                        f"Invalid {self._RPC_NAME} response: len(producers)={len(raw_producers)} > producerCount={producer_count} at {expected_path!r}"
-                    )
-                if len(raw_readers) > reader_count:
-                    raise SolidLSPException(
-                        f"Invalid {self._RPC_NAME} response: len(readers)={len(raw_readers)} > readerCount={reader_count} at {expected_path!r}"
-                    )
-                if len(raw_checks) > existence_check_count:
-                    raise SolidLSPException(
-                        f"Invalid {self._RPC_NAME} response: len(existenceChecks)={len(raw_checks)} > existenceCheckCount={existence_check_count} at {expected_path!r}"
-                    )
-
-                if raw_produced == "never" and (producer_count > 0 or len(raw_producers) > 0):
-                    raise SolidLSPException(
-                        f"Invalid {self._RPC_NAME} response: produced='never' forbids producers/producerCount at {expected_path!r}"
-                    )
-                if raw_consumed == "never" and (reader_count > 0 or len(raw_readers) > 0):
-                    raise SolidLSPException(
-                        f"Invalid {self._RPC_NAME} response: consumed='never' forbids readers/readerCount at {expected_path!r}"
-                    )
-                if not has_existence_check and (existence_check_count > 0 or len(raw_checks) > 0):
-                    raise SolidLSPException(
-                        f"Invalid {self._RPC_NAME} response: hasExistenceCheck=False forbids existenceChecks/existenceCheckCount at {expected_path!r}"
-                    )
-
-                producers, p_drops = self._parse_sites(raw_producers, f"{expected_path}.producers")
-                readers, r_drops = self._parse_sites(raw_readers, f"{expected_path}.readers")
-                checks, c_drops = self._parse_sites(raw_checks, f"{expected_path}.existenceChecks")
-
-                children, child_raw_partial, child_p_drops, child_c_drops = self._parse_fields(
-                    node.get("children"),
-                    expected_prefix=expected_path_parts,
-                    depth=depth + 1,
-                    max_depth=max_depth,
-                    node_counter=node_counter,
-                )
-
-                if raw_node_status == "partial" or child_raw_partial:
-                    raw_any_node_partial = True
-
-                subtree_p_drops = p_drops + child_p_drops
-                subtree_c_drops = r_drops + c_drops + child_c_drops
-                dropped_producers_total += subtree_p_drops
-                dropped_consumed_total += subtree_c_drops
-
-                effective_node_status: FieldPathCompletenessStatus = (
-                    "partial" if (raw_node_status == "partial" or subtree_p_drops > 0 or subtree_c_drops > 0) else "complete"
-                )
-                parsed[key] = StructShapeFieldNode(
-                    name=name,
-                    path=path_str,
-                    produced=cast(StructFieldPresence, raw_produced),
-                    consumed=cast(StructFieldConsumption, raw_consumed),
-                    has_existence_check=has_existence_check,
-                    status=effective_node_status,
-                    truncated_by_depth=truncated_by_depth,
-                    producer_count=producer_count,
-                    reader_count=reader_count,
-                    existence_check_count=existence_check_count,
-                    producers=producers,
-                    readers=readers,
-                    existence_checks=checks,
-                    children=children,
-                )
-
-            return parsed, raw_any_node_partial, dropped_producers_total, dropped_consumed_total
+            return location
 
         def execute(self, max_depth: int) -> StructShapeResult:
             payload = self._send(max_depth=max_depth)
@@ -1552,37 +1370,13 @@ class MatlabLanguageServer(SolidLanguageServer):
             raw_truncated_by_depth = payload.get("truncatedByDepth")
             if type(raw_truncated_by_depth) is not bool:
                 raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'truncatedByDepth' must be a boolean")
-            raw_field_count = payload.get("fieldCount")
-            if type(raw_field_count) is not int or not (0 <= raw_field_count <= self._MAX_NODE_CAP):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'fieldCount' must be an int in 0..{self._MAX_NODE_CAP}")
 
-            # check coverage of the full tree before applying project exclusions
+            # derive the tree from all reported fields before verifying admitted sources
             findings = self._decode_findings(payload)
             query_info = self._parse_query(payload["query"])
-            self._site_contexts = self._parse_site_contexts(payload.get("siteContexts"))
-            self._next_context_id = 0
-            node_counter = [0]
-            fields, raw_any_node_partial, dropped_prod_sites, dropped_cons_sites = self._parse_fields(
-                payload.get("fields"),
-                expected_prefix=[],
-                depth=1,
-                max_depth=raw_max_depth,
-                node_counter=node_counter,
-            )
-
-            if self._next_context_id != len(self._site_contexts):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: siteContexts contains an unreferenced context.")
-            if raw_field_count != node_counter[0]:
-                raise SolidLSPException(
-                    f"Invalid {self._RPC_NAME} response: fieldCount={raw_field_count} does not match actual recursive node count {node_counter[0]}."
-                )
-
-            if not findings.causes and raw_any_node_partial:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: complete results cannot contain partial field nodes.")
-
-            coverage = findings.coverage({"produced": dropped_prod_sites, "consumed": dropped_cons_sites})
-            if coverage.truncated_by_field_limit and raw_field_count != self._MAX_NODE_CAP:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: field_limit requires {self._MAX_NODE_CAP} fields.")
+            contexts = self._parse_site_contexts(payload["siteContexts"])
+            tree = MatlabStructShapeDecoder(self, contexts, raw_max_depth).decode(payload["fields"], findings.causes)
+            coverage = findings.coverage({"produced": tree.dropped_producers, "consumed": tree.dropped_consumers})
 
             self._check_source_coverage()
             if query_info is None:
@@ -1596,11 +1390,11 @@ class MatlabLanguageServer(SolidLanguageServer):
                 query=query_info,
                 max_depth=raw_max_depth,
                 truncated_by_depth=raw_truncated_by_depth,
-                field_count=raw_field_count,
+                field_count=tree.field_count,
                 unresolved_candidate_count=findings.candidate_count,
                 unresolved_candidates_received=findings.received,
                 unresolved_candidates=findings.candidates,
-                fields=fields,
+                fields=tree.fields,
                 failed_files=findings.failed_files,
                 skipped_files=findings.skipped_files,
                 dropped_locations=list(self.dropped_locations),
@@ -1609,7 +1403,7 @@ class MatlabLanguageServer(SolidLanguageServer):
     def request_struct_shape_with_status(self, target: BoundPositionTarget, max_depth: int = 4) -> StructShapeResult:
         session = self._require_protocol_session()
 
-        if type(max_depth) is not int or not (1 <= max_depth <= 8):
+        if type(max_depth) is not int or not (1 <= max_depth <= self._MatlabStructShapeRequest._MAX_DEPTH_CAP):
             raise ValueError(f"max_depth must be an integer between 1 and 8; got {max_depth!r}")
 
         if not session.index_workspace:

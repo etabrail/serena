@@ -1,5 +1,5 @@
 """
-Cross-repository release gate verifying paired Serena <-> MATLAB-language-server protocol v19 contract.
+Cross-repository release gate verifying paired Serena <-> MATLAB-language-server protocol v20 contract.
 
 Requires clean committed source trees in both repositories, validates both shared fixture files
 and their protocolVersion, builds the selected server bundle (`npm run package`), hashes the built
@@ -24,7 +24,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from typing import Any
 
-PROTOCOL_VERSION = 19
+PROTOCOL_VERSION = 20
 
 REQUIRED_TESTS: tuple[str, ...] = (
     "test/solidlsp/matlab/test_matlab_adapter.py::test_runtime_matlab_server_bundle_protocol_handshake_and_teardown",
@@ -77,7 +77,7 @@ REQUIRED_TESTS += (
     ),
     *(
         f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_sites[{case}]"
-        for case in ("flat500", "flat501", "assignments420", "assignments", "excluded_helper")
+        for case in ("flat500", "flat501", "assignments420", "assignments", "excluded_helper", "nested_prefix")
     ),
     *(
         f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_field_coverage[{operation}-{read}-{cause}]"

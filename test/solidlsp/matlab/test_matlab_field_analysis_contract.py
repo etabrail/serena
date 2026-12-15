@@ -239,11 +239,19 @@ def _check_struct_shape_coverage(result: StructShapeResult, size: int) -> None:
             assert "field_limit=true" in answer
 
 
-_SiteCase = Literal["flat500", "flat501", "assignments420", "assignments", "excluded_helper"]
+_SiteCase = Literal["flat500", "flat501", "assignments420", "assignments", "excluded_helper", "nested_prefix"]
 
 
 def _site_source(case: _SiteCase) -> str:
     """Construct a wide shape with either shared or distinct producer contexts."""
+    if case == "nested_prefix":
+        return (
+            "function cfg = consumer()\n"
+            "cfg = struct();\n"
+            "cfg.radio = struct('channel', struct('gain', 1));\n"
+            "v = cfg.radio.channel.gain;\n"
+            "end\n"
+        )
     if case in ("assignments420", "assignments"):
         count = 420 if case == "assignments420" else 500
         body = "cfg = struct();\n" + "\n".join(f"cfg.field{i} = {i};" for i in range(count))
@@ -271,6 +279,19 @@ def _check_site_contexts(result: StructShapeResult, case: _SiteCase, source: str
     rendered = json.loads(body)
     contexts = rendered["site_contexts"]
 
+    # paths start at the selected substructure and include each nested field once
+    if case == "nested_prefix":
+        assert result.query is not None
+        assert result.query.prefix_path == ["radio"]
+        assert result.query.canonical_prefix == rendered["query"]["canonical_prefix"] == "radio"
+        assert result.field_count == rendered["field_count"] == 2
+        channel = result.fields["channel"]
+        gain = channel.children["gain"]
+        assert (channel.name, channel.path) == ("channel", "channel")
+        assert (gain.name, gain.path) == ("gain", "channel.gain")
+        assert rendered["fields"]["channel"]["children"]["gain"]["producer_count"] == gain.producer_count == 1
+        return
+
     # only the retained reader contributes to the displayed table
     if case == "excluded_helper":
         assert (result.status, result.produced_status, result.consumed_status) == ("partial", "partial", "complete")
@@ -290,6 +311,7 @@ def _check_site_contexts(result: StructShapeResult, case: _SiteCase, source: str
     assert len(contexts) == (field_count if separate_writes else 1)
     lines = source.splitlines()
     for name, field in result.fields.items():
+        assert field.name == field.path == name
         (site,) = field.producers
         (ref,) = rendered["fields"][name]["producers"]
         context = contexts[ref["context_id"]]
@@ -568,7 +590,7 @@ def _run_paired_field_scenarios(
                     else:
                         result = ls.request_struct_shape_with_status(_capture_target(ls, "src/consumer.m", 3, 6))
                 elif site_case is not None:
-                    line, column = (1, 0) if site_case == "excluded_helper" else (0, 9)
+                    line, column = {"excluded_helper": (1, 0), "nested_prefix": (3, 8)}.get(site_case, (0, 9))
                     target = _capture_target(ls, "src/consumer.m", line, column)
                     result = ls.request_struct_shape_with_status(target, max_depth=4)
                 elif coverage_size is not None and operation == "field_path":
@@ -656,6 +678,8 @@ def _run_paired_field_scenarios(
                 assert isinstance(result, StructShapeResult)
                 assert result.query is not None
                 assert result.query.root_variable == "cfg"
+                assert result.query.canonical_prefix == ""
+                assert result.field_count == len(result.fields)
                 assert result.max_depth == requested_depth
                 assert scenario["expected_field"] in result.fields, (
                     f"Scenario {scenario['name']!r}: expected field {scenario['expected_field']!r} in {list(result.fields)!r}"
@@ -713,7 +737,7 @@ def test_runtime_matlab_struct_shape_coverage(tmp_path: pathlib.Path, size: int)
     _run_paired_field_scenarios("struct_shape", tmp_path, coverage_size=size)
 
 
-@pytest.mark.parametrize("case", ["flat500", "flat501", "assignments420", "assignments", "excluded_helper"])
+@pytest.mark.parametrize("case", ["flat500", "flat501", "assignments420", "assignments", "excluded_helper", "nested_prefix"])
 def test_runtime_matlab_struct_shape_sites(tmp_path: pathlib.Path, case: _SiteCase) -> None:
     """Preserve distinct field locations and publish only admitted contexts over stdio."""
     _run_paired_field_scenarios("struct_shape", tmp_path, site_case=case)

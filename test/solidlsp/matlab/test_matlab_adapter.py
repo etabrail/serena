@@ -34,7 +34,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 19}},
+        "experimental": {"matlabAnalysisProtocol": {"version": 20}},
     }
     caps.update(overrides)
     return caps
@@ -337,7 +337,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 19}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 20}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -405,7 +405,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v19_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_v20_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -465,12 +465,12 @@ def test_matlab_protocol_handshake_accepts_v19_and_serves_workspace_configuratio
         *[
             (
                 {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": version}})},
-                "expected exact version 19",
+                "expected exact version 20",
             )
-            for version in (*range(1, 19), 20, True, "19", 19.5)
+            for version in (*range(1, 20), 21, True, "20", 20.5)
         ],
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 19, "extra": True}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 20, "extra": True}})},
             "malformed",
         ),
         (
@@ -5568,7 +5568,6 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
             "range": r0,
             "rootVariable": "cfg",
             "prefixPath": [],
-            "canonicalPrefix": "",
             "enclosingScope": "cfg",
             "origins": ["cfg:cfg"],
         },
@@ -5576,11 +5575,8 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         "truncatedByDepth": False,
         "unresolvedCandidateCount": 0,
         "coverageCauses": [],
-        "fieldCount": 2,
         "fields": {
             "channel": {
-                "name": "channel",
-                "path": "channel",
                 "produced": "always",
                 "consumed": "required",
                 "hasExistenceCheck": False,
@@ -5593,8 +5589,6 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
                 "existenceChecks": [],
                 "children": {
                     "cfoMax": {
-                        "name": "cfoMax",
-                        "path": "channel.cfoMax",
                         "produced": "always",
                         "consumed": "required",
                         "hasExistenceCheck": True,
@@ -5624,13 +5618,26 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     assert res_ok.field_count == 2
     assert res_ok.truncated_by_field_limit is False
     assert res_ok.unresolved_candidate_count == 0
-    assert res_ok.fields["channel"].producer_count == 0
-    child = res_ok.fields["channel"].children["cfoMax"]
+    assert res_ok.query is not None and res_ok.query.canonical_prefix == ""
+    channel = res_ok.fields["channel"]
+    assert (channel.name, channel.path, channel.producer_count) == ("channel", "channel", 0)
+    child = channel.children["cfoMax"]
+    assert (child.name, child.path) == ("cfoMax", "channel.cfoMax")
     assert child.producers[0].context.relative_path == "cfg.m"
     assert child.readers[0].context.syntax_kind == "dotted_read"
     assert child.existence_checks[0].context.syntax_kind == "isfield_literal"
 
-    # 2. Valid partial response with `unbound_param` candidate passes
+    # keep paths relative to the selected struct
+    subtree = copy.deepcopy(base_payload)
+    subtree["query"]["prefixPath"] = ["channel"]
+    subtree["fields"] = subtree["fields"]["channel"]["children"]
+    mock_server.send_request.return_value = subtree
+    projected = ls.request_struct_shape_with_status(_field_position(ls, "cfg.m", 0, 4))
+    assert projected.query is not None and projected.query.canonical_prefix == "channel"
+    assert projected.field_count == 1
+    assert projected.fields["cfoMax"].path == "cfoMax"
+
+    # 2. Valid partial response with an unbound parameter
     unbound_payload = copy.deepcopy(base_payload)
     unbound_payload["coverageCauses"] = [{"kind": "unresolved_candidates", "affects": ["produced"]}]
     unbound_payload["unresolvedCandidateCount"] = 1
@@ -5733,15 +5740,16 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(produced="never")),
         mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(consumed="never")),
         mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(hasExistenceCheck=False)),
-        # bool counts, len(sites) > count, fieldCount mismatch, key/name/path mismatch, depth/maxDepth checks
+        # check occurrence counts and requested depth
         mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(producerCount=True)),
         mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(producerCount=0)),
-        mut(lambda d: d.update(fieldCount=1)),
-        mut(lambda d: d["fields"]["channel"].update(name="other")),
-        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(path="wrong.path")),
         mut(lambda d: d.update(maxDepth=1)),
         mut(lambda d: d.update(maxDepth=True)),
-        mut(lambda d: d["query"].update(canonicalPrefix="mismatch")),
+        # reject redundant wire values even when they agree with the tree
+        mut(lambda d: d.update(fieldCount=2)),
+        mut(lambda d: d["fields"]["channel"].update(name="channel")),
+        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(path="channel.cfoMax")),
+        mut(lambda d: d["query"].update(canonicalPrefix="")),
     ]
     for invalid_id in (False, 0.0, "0", None, -1, 3):
         payload = copy.deepcopy(base_payload)
@@ -5906,7 +5914,6 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         "unresolvedCandidateCount": 0,
         "coverageCauses": [],
         "siteContexts": [],
-        "fieldCount": 0,
         "fields": {},
         "unresolvedCandidates": [],
         "failedFiles": [],
@@ -5936,12 +5943,9 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     rollup_ok = copy.deepcopy(empty_ok)
     rollup_ok["maxDepth"] = 1
     rollup_ok["truncatedByDepth"] = True
-    rollup_ok["fieldCount"] = 1
     rollup_ok["siteContexts"] = [{**make_context(cfg_file, "helper_write"), "viaHelper": "writeField"}]
     rollup_ok["fields"] = {
         "constructor": {
-            "name": "constructor",
-            "path": "constructor",
             "produced": "always",
             "consumed": "required",
             "hasExistenceCheck": True,
@@ -6015,8 +6019,6 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     # 7d. field-limit truncation requires a partial tree of 500 nodes
     fields_500 = {
         f"f{i}": {
-            "name": f"f{i}",
-            "path": f"f{i}",
             "produced": "always",
             "consumed": "never",
             "hasExistenceCheck": False,
@@ -6033,7 +6035,6 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     }
     payload_500 = copy.deepcopy(empty_ok)
     payload_500["coverageCauses"] = [{"kind": "field_limit", "affects": ["produced", "consumed"]}]
-    payload_500["fieldCount"] = 500
     payload_500["fields"] = fields_500
     mock_server.send_request.return_value = payload_500
     res_500 = ls.request_struct_shape_with_status(target)
@@ -6043,10 +6044,18 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     assert res_500.coverage.causes == (FieldCoverageCause(kind="field_limit", affects=("produced", "consumed")),)
 
     # an exact fit is complete, even when the tree contains the maximum number of fields
-    mock_server.send_request.return_value = {**empty_ok, "fieldCount": 500, "fields": fields_500}
+    mock_server.send_request.return_value = {**empty_ok, "fields": fields_500}
     exact_fit = ls.request_struct_shape_with_status(target)
     assert exact_fit.status == exact_fit.produced_status == exact_fit.consumed_status == "complete"
+    assert exact_fit.field_count == 500
     assert exact_fit.truncated_by_field_limit is False
+
+    # count descendants against the same limit as root fields
+    overflow = copy.deepcopy(fields_500)
+    overflow["f0"]["children"] = {"nested": fields_500["f1"]}
+    mock_server.send_request.return_value = {**empty_ok, "fields": overflow}
+    with pytest.raises(SolidLSPException, match="Invalid matlab/structShapeWithStatus response"):
+        ls.request_struct_shape_with_status(target)
 
     # a nested reader in a changed file makes the whole shape stale
     from solidlsp.ls_exceptions import StaleSymbolSourceError
@@ -6184,7 +6193,6 @@ def test_field_analysis_respects_project_policy_before_sending(
                 "range": r0,
                 "rootVariable": "s",
                 "prefixPath": [],
-                "canonicalPrefix": "",
                 "enclosingScope": "ok",
                 "origins": [],
             },
@@ -6193,7 +6201,6 @@ def test_field_analysis_respects_project_policy_before_sending(
             "unresolvedCandidateCount": 0,
             "coverageCauses": [],
             "siteContexts": [],
-            "fieldCount": 0,
             "fields": {},
             "unresolvedCandidates": [],
             "failedFiles": [],
@@ -6296,7 +6303,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
     }
 
-    # 1. Maintained client sending Serena's real capabilities negotiates protocol v19 and routes custom RPCs
+    # 1. Maintained client sending Serena's real capabilities negotiates protocol v20 and routes custom RPCs
     serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
     srv_ok = spawn_bundle()
     try:
@@ -6307,8 +6314,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 19
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 19}}
+        assert session.version == 20
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 20}}
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
@@ -6354,7 +6361,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         srv_ok.stop()
 
     # 2. Other protocol versions are rejected with InvalidParams
-    for rejected_version in (*range(1, 19), 20):
+    for rejected_version in (*range(1, 20), 21):
         srv_bad = spawn_bundle()
         try:
             with pytest.raises(SolidLSPException) as exc_info:
@@ -6987,12 +6994,12 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         assert "out = obj.Prop + 10;" in helper_file.read_text(encoding="utf-8")
         assert widget_file.read_bytes() == widget_bytes
 
-        # 9. Shared v19 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
-        v19_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v19.json"
-        assert v19_fixture_path.is_file(), f"Shared v19 fixture missing at {v19_fixture_path}"
-        v19_fixture = json.loads(v19_fixture_path.read_text(encoding="utf-8"))
-        assert v19_fixture["protocolVersion"] == 19
-        vectors = v19_fixture["vectors"]
+        # 9. Shared v20 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
+        source_revision_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v20.json"
+        assert source_revision_path.is_file(), f"Shared v20 fixture missing at {source_revision_path}"
+        revision_fixture = json.loads(source_revision_path.read_text(encoding="utf-8"))
+        assert revision_fixture["protocolVersion"] == 20
+        vectors = revision_fixture["vectors"]
 
         bom_crlf_vec = vectors["bom_crlf"]
         bom_crlf_file = repo_root / "src" / "bomCrlfVec.m"
@@ -7341,8 +7348,8 @@ def test_runtime_matlab_query_symbols_attempt_budget(tmp_path: pathlib.Path) -> 
         assert not ls.server.is_running()
 
 
-def test_v19_external_target_contract(tmp_path: pathlib.Path) -> None:
-    """Validate strict v19 externalTarget wire decoding, callability, and workspace admission."""
+def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
+    """Validate strict externalTarget wire decoding, callability, and workspace admission."""
     import hashlib
 
     import pathspec
@@ -7851,7 +7858,7 @@ def test_v19_external_target_contract(tmp_path: pathlib.Path) -> None:
         ls._match_workspace_folder = orig_match  # type: ignore[method-assign]
 
 
-def test_v19_partial_implementation_target(tmp_path: pathlib.Path) -> None:
+def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
     """Permit omitted target on partial implementations only with unresolved superclass evidence."""
     from solidlsp.navigation import BoundPositionTarget, MetadataExternalTarget, NavigationPosition
 
