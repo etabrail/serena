@@ -27,6 +27,7 @@ from solidlsp.ls import (
 )
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_types import SymbolKind
+from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import (
@@ -713,6 +714,60 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             ext = cls._parse_external_target(obj["externalTarget"], method, "target.externalTarget")
             return None, ext
         raise cls._proto_err(method, f"target.kind must be 'entity' or 'external', got {kind!r}.")
+
+    def _validate_external_target_not_in_workspace(
+        self,
+        external_target: ExternalNavigationTarget,
+        method: str,
+    ) -> None:
+        """
+        Ensures an external target's optional ``uri`` or ``fs_path`` does not point inside a
+        configured workspace folder (refusing ignored/disallowed workspace targets and rejecting
+        admitted workspace files misclassified as external).
+        """
+        if external_target.uri is not None and external_target.uri.lower().startswith("file://"):
+            _abs_ext, _rel_ext, drop_reason = self._ls._normalize_workspace_file_uri(external_target.uri, require_exists=False)
+            if drop_reason is None:
+                raise self._proto_err(
+                    method,
+                    f"external target URI '{external_target.uri}' resolves inside a configured workspace folder.",
+                )
+            if drop_reason == "ignored_path":
+                raise ValueError(
+                    f"Selected implementation target at '{external_target.uri}' was rejected by project admission policy (ignored_path)."
+                )
+            if drop_reason == "outside_repository":
+                try:
+                    raw_abs = PathUtils.uri_to_path(external_target.uri)
+                except (ValueError, OSError):
+                    raw_abs = ""
+                if raw_abs:
+                    matched_folder, _ = self._ls._match_workspace_folder(raw_abs)
+                    if matched_folder is not None:
+                        raise ValueError(
+                            "Selected implementation target at outside-repository path was rejected by project admission policy "
+                            "(outside_repository)."
+                        )
+
+        if external_target.fs_path is not None:
+            _abs_ext, _rel_ext, drop_reason = self._ls._normalize_workspace_abs_path(external_target.fs_path, require_exists=False)
+            if drop_reason is None:
+                raise self._proto_err(
+                    method,
+                    f"external target fsPath '{external_target.fs_path}' resolves inside a configured workspace folder.",
+                )
+            if drop_reason == "ignored_path":
+                raise ValueError(
+                    f"Selected implementation target at '{external_target.fs_path}' was rejected by project admission policy "
+                    "(ignored_path)."
+                )
+            if drop_reason == "outside_repository":
+                matched_folder, _ = self._ls._match_workspace_folder(external_target.fs_path)
+                if matched_folder is not None:
+                    raise ValueError(
+                        "Selected implementation target at outside-repository path was rejected by project admission policy "
+                        "(outside_repository)."
+                    )
 
     @staticmethod
     def _reconstruct_partial_implementation_reason(
@@ -1490,6 +1545,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
         views_cache: dict[str, VerifiedSourceView] = {}
         resolved_target: AuthoritativeImplementationTarget | None = target_external
+        if target_external is not None:
+            self._validate_external_target_not_in_workspace(target_external, method)
         if target_entity_id is not None:
             target_raw = entities_by_id[target_entity_id]
             target_uri = target_raw["uri"]
@@ -1524,11 +1581,13 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             )
 
         # normalize diagnostic metadata through project admission
+        diagnostic_dropped = False
         normalized_failed: list[str] = []
         seen_failed: set[str] = set()
         for raw_entry in failed_files:
             _abs, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(raw_entry, require_exists=False)
             if drop_reason is not None or rel_path is None:
+                diagnostic_dropped = True
                 dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "invalid_item"))
                 continue
             key = os.path.normcase(rel_path)
@@ -1541,6 +1600,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         for raw_entry in skipped_files:
             _abs, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(raw_entry, require_exists=False)
             if drop_reason is not None or rel_path is None:
+                diagnostic_dropped = True
                 dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "invalid_item"))
                 continue
             key = os.path.normcase(rel_path)
@@ -1552,6 +1612,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         for unresolved in unresolved_superclasses:
             _abs, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(unresolved.subclass_uri, require_exists=True)
             if drop_reason is not None or rel_path is None:
+                diagnostic_dropped = True
                 dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "invalid_item"))
                 continue
             normalized_unresolved.append(
@@ -1571,6 +1632,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             for cycle_uri in cycle.uris:
                 _abs, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(cycle_uri, require_exists=True)
                 if drop_reason is not None or rel_path is None:
+                    diagnostic_dropped = True
                     dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "invalid_item"))
                     continue
                 norm_key = os.path.normcase(rel_path)
@@ -1592,7 +1654,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                     retained_cycles=normalized_cycles,
                     dropped_locations=dropped_locations,
                 )
-                if reason is not None and not failed_files and not skipped_files and not unresolved_superclasses and not cycles:
+                if reason is not None and not diagnostic_dropped:
                     sanitized_server_reason = self._ls._sanitize_reference_reason_text(reason)
                     final_reason = f"{reconstructed} {sanitized_server_reason}" if sanitized_server_reason else reconstructed
                 else:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import pathlib
 import pickle
 import threading
@@ -730,70 +731,83 @@ def test_implementation_symbol_snapshots_survive_filtering_pickling_and_verify_b
 
 
 def test_revision_checked_hover_open_disk_drift_cache_isolation_and_cross_drive(tmp_path: pathlib.Path) -> None:
-    """Optional hover verifies committed snapshots without opening stale/open-evidence files and isolates cache by snapshot."""
-    from contextlib import contextmanager
-
-    from solidlsp.ls import LSPFileBufferState
+    """
+    Revision-checked optional hover using real ``LSPFileBuffer`` + ``SolidLanguageServer``:
+    - OpenSourceEvidence never calls open_file/didOpen when closed or when local buffer has open_in_ls=False
+    - OpenSourceEvidence hovers unsaved in-memory buffers without refreshing from disk or sending didChange
+    - OpenSourceEvidence handles Windows case-variant open buffer URIs without AssertionError
+    - OpenSourceEvidence omits hover (None) when buffer mutates during hover
+    - DiskSourceEvidence rejects unsaved version-0 open buffers without clobbering or sending didChange
+    - DiskSourceEvidence verifies disk bytes before opening, verifies before/after hover, and omits on drift
+    - Cache key isolates different SourceSnapshots at identical (line, column)
+    - Cross-drive absolute relative_path works cleanly with DiskSourceEvidence
+    """
+    from solidlsp.ls import LSPFileBuffer
 
     root = tmp_path / "repo"
     root.mkdir()
+    sub_dir = root / "Sub"
+    sub_dir.mkdir()
     extra_dir = tmp_path / "other_drive"
     extra_dir.mkdir()
 
     open_file_path = root / "OpenTarget.m"
+    case_file_path = sub_dir / "CaseTarget.m"
     disk_file_path = root / "DiskTarget.m"
     cross_file_path = extra_dir / "CrossTarget.m"
 
     open_v1 = "function y = alpha()\n    y = 1;\nend\n"
     open_v2 = "function y = beta()\n    y = 2;\nend\n"
+    open_disk_changed = "function y = unrelated_disk_change()\n    y = 999;\nend\n"
+    case_v1 = "function y = gamma()\n    y = 3;\nend\n"
     disk_v1 = "function y = run()\n    y = 10;\nend\n"
     disk_v2 = "function y = log()\n    y = 20;\nend\n"
+    disk_unsaved_v0 = "function y = unsaved_v0()\n    y = 777;\nend\n"
     cross_v1 = "function y = extra()\n    y = 30;\nend\n"
 
     open_file_path.write_bytes(open_v1.encode("utf-8"))
+    case_file_path.write_bytes(case_v1.encode("utf-8"))
     disk_file_path.write_bytes(disk_v1.encode("utf-8"))
     cross_file_path.write_bytes(cross_v1.encode("utf-8"))
 
     ls = _make_stub_matlab_ls(root)
-    ls_any = cast(Any, ls)
+    ls.server_started = True
+    ls._encoding = "utf-8"
 
-    open_file_calls: list[str] = []
+    did_open_uris: list[str] = []
+    did_change_uris: list[str] = []
+    did_close_uris: list[str] = []
     hover_calls: list[tuple[str, int, int]] = []
     hover_side_effect: Any = None
 
-    class _FakeOpenBuffer:
-        def __init__(self, abs_path: pathlib.Path, contents: str, version: int) -> None:
-            self.abs_path = abs_path
-            self.uri = abs_path.as_uri()
-            self.contents = contents
-            self.version = version
-            self.encoding = "utf-8"
-            st = abs_path.stat() if abs_path.exists() else None
-            self.read_file_stat = (st.st_mtime_ns, st.st_size) if st is not None else None
+    class _FakeNotify:
+        @staticmethod
+        def did_open_text_document(params: dict[str, Any]) -> None:
+            did_open_uris.append(params["textDocument"]["uri"])
 
-        def capture_state(self) -> LSPFileBufferState:
-            return LSPFileBufferState(
-                version=self.version,
-                contents=self.contents,
-                encoding=self.encoding,
-                read_file_stat=self.read_file_stat,
-            )
+        @staticmethod
+        def did_change_text_document(params: dict[str, Any]) -> None:
+            did_change_uris.append(params["textDocument"]["uri"])
 
-    @contextmanager
-    def _fake_open_file(rel_path: str):
-        open_file_calls.append(rel_path)
-        abs_p = pathlib.Path(root, rel_path)
-        fb = _FakeOpenBuffer(abs_p, abs_p.read_text(encoding="utf-8"), version=0)
-        yield fb
+        @staticmethod
+        def did_close_text_document(params: dict[str, Any]) -> None:
+            did_close_uris.append(params["textDocument"]["uri"])
 
-    def _fake_request_hover(relative_file_path: str, line: int, column: int, file_buffer: Any = None) -> dict[str, Any]:
-        hover_calls.append((relative_file_path, line, column))
-        if callable(hover_side_effect):
-            hover_side_effect(relative_file_path, file_buffer)
-        return {"contents": {"kind": "markdown", "value": f"hover:{relative_file_path}:{line}:{column}"}}
+    class _FakeSend:
+        @staticmethod
+        def hover(params: dict[str, Any]) -> dict[str, Any]:
+            uri = params["textDocument"]["uri"]
+            line = params["position"]["line"]
+            col = params["position"]["character"]
+            hover_calls.append((uri, line, col))
+            if callable(hover_side_effect):
+                hover_side_effect(uri, line, col)
+            return {"contents": {"kind": "markdown", "value": f"hover:{pathlib.Path(uri).name}:{line}:{col}"}}
 
-    ls_any.open_file = _fake_open_file
-    ls_any.request_hover = _fake_request_hover
+    fake_server = Mock()
+    fake_server.notify = _FakeNotify()
+    fake_server.send = _FakeSend()
+    ls.server = fake_server
 
     mock_ls_manager = Mock()
     mock_ls_manager.get_language_server.return_value = ls
@@ -837,27 +851,66 @@ def test_revision_checked_hover_open_disk_drift_cache_isolation_and_cross_drive(
     sym_open_v1 = _make_sym("alpha", "OpenTarget.m", open_file_path, open_snap_v1)
     sym_open_v2 = _make_sym("beta", "OpenTarget.m", open_file_path, open_snap_v2)
 
-    # 1. OpenSourceEvidence when buffer is closed -> omitted WITHOUT calling open_file or request_hover
+    # 1. OpenSourceEvidence when buffer is closed -> omitted WITHOUT didOpen or hover
     assert retriever.request_info_for_symbol(sym_open_v1) is None
     assert retriever.request_info_for_symbol_batch([sym_open_v1]) == {sym_open_v1: None}
-    assert open_file_calls == []
+    assert did_open_uris == []
+    assert did_change_uris == []
     assert hover_calls == []
 
-    # 2. OpenSourceEvidence when matching open buffer exists -> verified hover succeeds without open_file
-    fb_open = _FakeOpenBuffer(open_file_path, open_v1, version=1)
-    ls.open_file_buffers[open_file_path.as_uri()] = cast(Any, fb_open)
+    # 2. OpenSourceEvidence when local buffer has open_in_ls=False -> omitted WITHOUT didOpen or hover
+    fb_local_only = LSPFileBuffer(
+        uri=open_file_path.as_uri(),
+        encoding="utf-8",
+        version=1,
+        language_id="matlab",
+        ref_count=1,
+        language_server=ls,
+        open_in_ls=False,
+        abs_path=open_file_path,
+    )
+    fb_local_only.contents = open_v1
+    ls.open_file_buffers[open_file_path.as_uri()] = fb_local_only
+    assert retriever.request_info_for_symbol(sym_open_v1) is None
+    assert retriever.request_info_for_symbol_batch([sym_open_v1]) == {sym_open_v1: None}
+    assert did_open_uris == []
+    assert hover_calls == []
+    ls.open_file_buffers.clear()
+
+    # 3. OpenSourceEvidence with real open LSPFileBuffer + concurrent disk change:
+    #    hover MUST succeed against the unsaved open buffer WITHOUT refreshing from disk or sending didChange!
+    fb_open = LSPFileBuffer(
+        uri=open_file_path.as_uri(),
+        encoding="utf-8",
+        version=1,
+        language_id="matlab",
+        ref_count=1,
+        language_server=ls,
+        open_in_ls=True,
+        abs_path=open_file_path,
+    )
+    assert len(did_open_uris) == 1
+    did_open_uris.clear()
+    # Mutate disk with different size/bytes while open buffer holds unsaved v1 text
+    open_file_path.write_bytes(open_disk_changed.encode("utf-8"))
+    ls.open_file_buffers[open_file_path.as_uri()] = fb_open
+
     assert retriever.request_info_for_symbol(sym_open_v1) == "hover:OpenTarget.m:0:13"
-    assert open_file_calls == []
+    assert did_open_uris == []
+    assert did_change_uris == [], "Hover on OpenSourceEvidence must never refresh from disk or send didChange"
+    assert fb_open.version == 1
+    assert fb_open.capture_state().contents == open_v1
     assert len(hover_calls) == 1
 
-    # 3. Cache isolation: same (line, column) with two different snapshots must NOT share cache entry!
+    # 4. Cache isolation: same (line, column) with two different snapshots must NOT share cache entry!
     batch_two_snaps = retriever.request_info_for_symbol_batch([sym_open_v1, sym_open_v2])
     assert batch_two_snaps[sym_open_v1] == "hover:OpenTarget.m:0:13"
     assert batch_two_snaps[sym_open_v2] is None
-    assert open_file_calls == []
+    assert did_open_uris == []
+    assert did_change_uris == []
 
-    # 4. OpenSourceEvidence mutating DURING hover -> post-hover check detects drift and omits (None)
-    def _mutate_open_during_hover(_rel: str, _fb: Any) -> None:
+    # 5. OpenSourceEvidence mutating DURING hover -> post-hover check detects drift and omits (None)
+    def _mutate_open_during_hover(_uri: str, _line: int, _col: int) -> None:
         fb_open.version = 2
         fb_open.contents = open_v2
 
@@ -866,27 +919,80 @@ def test_revision_checked_hover_open_disk_drift_cache_isolation_and_cross_drive(
     hover_side_effect = None
     ls.open_file_buffers.clear()
 
-    # 5. DiskSourceEvidence: valid disk file verifies before opening and before/after hover
+    # 6. Windows case-variant open buffer URI ("sub/CaseTarget.m" vs "Sub/CaseTarget.m") works without AssertionError
+    if os.name == "nt":
+        alt_case_path = root / "sub" / "CaseTarget.m"
+        fb_case = LSPFileBuffer(
+            uri=alt_case_path.as_uri(),
+            encoding="utf-8",
+            version=1,
+            language_id="matlab",
+            ref_count=1,
+            language_server=ls,
+            open_in_ls=True,
+            abs_path=alt_case_path,
+        )
+        did_open_uris.clear()
+        ls.open_file_buffers[fb_case.uri] = fb_case
+        case_snap = SymbolSourceSnapshot(
+            uri=case_file_path.as_uri(),
+            absolute_path=str(case_file_path),
+            relative_path=os.path.join("Sub", "CaseTarget.m"),
+            evidence=OpenSourceEvidence(open_version=1, text_utf8_sha256=hashlib.sha256(case_v1.encode("utf-8")).hexdigest()),
+        )
+        sym_case = _make_sym("gamma", os.path.join("Sub", "CaseTarget.m"), case_file_path, case_snap)
+        assert retriever.request_info_for_symbol(sym_case) == "hover:CaseTarget.m:0:13"
+        ls.open_file_buffers.clear()
+
+    # 7. DiskSourceEvidence when file is ALREADY open at version=0 with unsaved in-memory edit:
+    #    MUST return None WITHOUT clobbering the unsaved buffer or sending didChange/hover!
     disk_snap = _disk_snapshot(root, "DiskTarget.m")
     sym_disk = _make_sym("run", "DiskTarget.m", disk_file_path, disk_snap)
-    assert retriever.request_info_for_symbol(sym_disk) == "hover:DiskTarget.m:0:13"
-    assert open_file_calls == ["DiskTarget.m"]
+    fb_v0_unsaved = LSPFileBuffer(
+        uri=disk_file_path.as_uri(),
+        encoding="utf-8",
+        version=0,
+        language_id="matlab",
+        ref_count=1,
+        language_server=ls,
+        open_in_ls=True,
+        abs_path=disk_file_path,
+    )
+    did_open_uris.clear()
+    fb_v0_unsaved.contents = disk_unsaved_v0
+    ls.open_file_buffers[disk_file_path.as_uri()] = fb_v0_unsaved
+    hover_before_v0 = len(hover_calls)
+    assert retriever.request_info_for_symbol(sym_disk) is None
+    assert retriever.request_info_for_symbol_batch([sym_disk]) == {sym_disk: None}
+    assert fb_v0_unsaved.version == 0
+    assert fb_v0_unsaved.capture_state().contents == disk_unsaved_v0
+    assert did_change_uris == []
+    assert len(hover_calls) == hover_before_v0
+    ls.open_file_buffers.clear()
 
-    # 6. DiskSourceEvidence mutating DURING hover -> post-hover verify_edit_buffer omits (None)
-    def _mutate_disk_during_hover(_rel: str, _fb: Any) -> None:
+    # 8. DiskSourceEvidence when closed and valid -> verifies before opening and before/after hover
+    assert retriever.request_info_for_symbol(sym_disk) == "hover:DiskTarget.m:0:13"
+    assert len(did_open_uris) == 1
+    assert len(did_close_uris) == 1
+    assert not ls.open_file_buffers
+
+    # 9. DiskSourceEvidence mutating DURING hover -> post-hover verify_edit_buffer omits (None)
+    def _mutate_disk_during_hover(_uri: str, _line: int, _col: int) -> None:
         disk_file_path.write_bytes(disk_v2.encode("utf-8"))
 
     hover_side_effect = _mutate_disk_during_hover
     assert retriever.request_info_for_symbol(sym_disk) is None
     hover_side_effect = None
 
-    # 7. DiskSourceEvidence already stale BEFORE opening -> omits WITHOUT calling open_file
-    calls_before = len(open_file_calls)
+    # 10. DiskSourceEvidence already stale BEFORE opening -> omits WITHOUT sending didOpen or hover
+    opens_before = len(did_open_uris)
+    hovers_before = len(hover_calls)
     assert retriever.request_info_for_symbol(sym_disk) is None
     assert retriever.request_info_for_symbol_batch([sym_disk]) == {sym_disk: None}
-    assert len(open_file_calls) == calls_before
+    assert len(did_open_uris) == opens_before
+    assert len(hover_calls) == hovers_before
 
-    # 8. Cross-drive absolute relative_path with DiskSourceEvidence works cleanly
+    # 11. Cross-drive absolute relative_path with DiskSourceEvidence works cleanly
     cross_snap = SymbolSourceSnapshot(
         uri=cross_file_path.as_uri(),
         absolute_path=str(cross_file_path),
@@ -895,4 +1001,4 @@ def test_revision_checked_hover_open_disk_drift_cache_isolation_and_cross_drive(
     )
     sym_cross = _make_sym("extra", str(cross_file_path), cross_file_path, cross_snap)
     cross_batch = retriever.request_info_for_symbol_batch([sym_cross])
-    assert cross_batch[sym_cross] == f"hover:{cross_file_path}:0:13"
+    assert cross_batch[sym_cross] == "hover:CrossTarget.m:0:13"

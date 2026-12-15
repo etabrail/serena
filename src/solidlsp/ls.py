@@ -860,6 +860,11 @@ class LSPFileBuffer:
                 }
             )
 
+    @property
+    def is_open_in_ls(self) -> bool:
+        """Whether this buffer is currently opened in the language server."""
+        return self._is_open_in_ls
+
     def ensure_open_in_ls(self) -> None:
         """
         Ensure that the file is opened in the language server (or, if it is already open,
@@ -4270,6 +4275,19 @@ class SolidLanguageServer(ABC):
         """
         with self._open_file_context(relative_file_path, file_buffer=file_buffer) as fb:
             return self._request_hover(fb, line, column)
+
+    def request_hover_for_open_buffer(self, file_buffer: LSPFileBuffer, line: int, column: int) -> ls_types.Hover | None:
+        """
+        Sends a ``textDocument/hover`` request directly against an already-open
+        :class:`LSPFileBuffer` without refreshing cached contents from disk or sending
+        ``didOpen`` / ``didChange``.
+        """
+        if not self.server_started:
+            log.error("request_hover_for_open_buffer called before Language Server started")
+            raise SolidLSPException("Language Server not started")
+        if not file_buffer.is_open_in_ls:
+            return None
+        return self._request_hover(file_buffer, line, column)
 
     def _request_hover(self, file_buffer: LSPFileBuffer, line: int, column: int) -> ls_types.Hover | None:
         """

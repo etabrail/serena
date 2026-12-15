@@ -701,19 +701,8 @@ class LanguageServerSymbolRetriever:
         self._ls_manager: LanguageServerManager = project.get_language_server_manager_or_raise()
         self.project = project
 
-    def _request_info(self, relative_file_path: str, line: int, column: int, file_buffer: LSPFileBuffer | None = None) -> str | None:
-        """Retrieves information (in a sanitized format) about the symbol at the desired location,
-        typically containing the docstring and signature.
-
-        Returns None if no information is available.
-        """
-        lang_server = self.get_language_server(relative_file_path)
-        try:
-            hover_info = lang_server.request_hover(relative_file_path=relative_file_path, line=line, column=column, file_buffer=file_buffer)
-        except SolidLSPException as e:
-            if isinstance(e.cause, LSPError) and e.cause.code == ErrorCodes.MethodNotFound:
-                return None
-            raise
+    @staticmethod
+    def _extract_hover_info(hover_info: ls_types.Hover | None) -> str | None:
         if hover_info is None:
             return None
 
@@ -739,6 +728,36 @@ class LanguageServerSymbolRetriever:
 
         return None
 
+    def _request_info(self, relative_file_path: str, line: int, column: int, file_buffer: LSPFileBuffer | None = None) -> str | None:
+        """Retrieves information (in a sanitized format) about the symbol at the desired location,
+        typically containing the docstring and signature.
+
+        Returns None if no information is available.
+        """
+        lang_server = self.get_language_server(relative_file_path)
+        try:
+            hover_info = lang_server.request_hover(relative_file_path=relative_file_path, line=line, column=column, file_buffer=file_buffer)
+        except SolidLSPException as e:
+            if isinstance(e.cause, LSPError) and e.cause.code == ErrorCodes.MethodNotFound:
+                return None
+            raise
+        return self._extract_hover_info(hover_info)
+
+    def _request_info_for_open_buffer(
+        self,
+        ls: SolidLanguageServer,
+        file_buffer: LSPFileBuffer,
+        line: int,
+        column: int,
+    ) -> str | None:
+        try:
+            hover_info = ls.request_hover_for_open_buffer(file_buffer=file_buffer, line=line, column=column)
+        except SolidLSPException as e:
+            if isinstance(e.cause, LSPError) and e.cause.code == ErrorCodes.MethodNotFound:
+                return None
+            raise
+        return self._extract_hover_info(hover_info)
+
     def request_info_at_position(
         self, relative_file_path: str, line: int, column: int, file_buffer: LSPFileBuffer | None = None
     ) -> str | None:
@@ -747,24 +766,23 @@ class LanguageServerSymbolRetriever:
     def _request_verified_info_for_open_snapshot(
         self,
         ls: SolidLanguageServer,
-        file_path: str,
         line: int,
         column: int,
         snapshot: SymbolSourceSnapshot,
     ) -> str | None:
-        # check the existing open buffer directly without opening closed files
+        # check the existing LS-open buffer directly without refreshing from disk or opening closed files
         open_buf = ls.find_open_buffer_for_path(snapshot.absolute_path)
-        if open_buf is None:
+        if open_buf is None or not open_buf.is_open_in_ls:
             return None
         try:
             SymbolSourceVerifier.read_verified_source(snapshot, open_buffer=open_buf)
         except StaleSymbolSourceError:
             return None
 
-        info = self._request_info(file_path, line, column, file_buffer=open_buf)
+        info = self._request_info_for_open_buffer(ls, open_buf, line, column)
 
         open_buf_after = ls.find_open_buffer_for_path(snapshot.absolute_path)
-        if open_buf_after is not open_buf:
+        if open_buf_after is not open_buf or not open_buf_after.is_open_in_ls:
             return None
         try:
             SymbolSourceVerifier.read_verified_source(snapshot, open_buffer=open_buf_after)
@@ -780,19 +798,42 @@ class LanguageServerSymbolRetriever:
         column: int,
         snapshot: SymbolSourceSnapshot,
     ) -> str | None:
-        # verify disk bytes before opening so stale closed files never send didOpen
         existing_open = ls.find_open_buffer_for_path(snapshot.absolute_path)
+        if existing_open is not None:
+            # verify the live buffer before hovering without triggering any disk reload or didOpen/didChange
+            if not existing_open.is_open_in_ls:
+                return None
+            try:
+                SymbolSourceVerifier.verify_edit_buffer(snapshot, existing_open)
+            except StaleSymbolSourceError:
+                return None
+            info = self._request_info_for_open_buffer(ls, existing_open, line, column)
+            open_after = ls.find_open_buffer_for_path(snapshot.absolute_path)
+            if open_after is not existing_open or not open_after.is_open_in_ls:
+                return None
+            try:
+                SymbolSourceVerifier.verify_edit_buffer(snapshot, existing_open)
+            except StaleSymbolSourceError:
+                return None
+            return info
+
+        # verify disk bytes before opening so stale closed files never send didOpen
         try:
-            SymbolSourceVerifier.read_verified_source(snapshot, open_buffer=existing_open)
+            SymbolSourceVerifier.read_verified_source(snapshot, open_buffer=None)
         except StaleSymbolSourceError:
             return None
 
-        with ls.open_file(file_path) as file_buffer:
+        with ls.open_file(file_path, open_in_ls=False) as file_buffer:
             try:
                 SymbolSourceVerifier.verify_edit_buffer(snapshot, file_buffer)
             except StaleSymbolSourceError:
                 return None
-            info = self._request_info(file_path, line, column, file_buffer=file_buffer)
+            file_buffer.ensure_open_in_ls()
+            try:
+                SymbolSourceVerifier.verify_edit_buffer(snapshot, file_buffer)
+            except StaleSymbolSourceError:
+                return None
+            info = self._request_info_for_open_buffer(ls, file_buffer, line, column)
             try:
                 SymbolSourceVerifier.verify_edit_buffer(snapshot, file_buffer)
             except StaleSymbolSourceError:
@@ -811,7 +852,7 @@ class LanguageServerSymbolRetriever:
             return self._request_info(relative_file_path=file_path, line=line, column=column)
         ls = self.get_language_server(file_path)
         if isinstance(snapshot.evidence, OpenSourceEvidence):
-            return self._request_verified_info_for_open_snapshot(ls, file_path, line, column, snapshot)
+            return self._request_verified_info_for_open_snapshot(ls, line, column, snapshot)
         return self._request_verified_info_for_disk_snapshot(ls, file_path, line, column, snapshot)
 
     def _get_symbol_info_budget(self) -> float:
@@ -931,7 +972,7 @@ class LanguageServerSymbolRetriever:
                         log.debug("Skipping further hover operations due to budget exceeded")
                 else:
                     t0_hover = perf_counter()
-                    info = self._request_verified_info_for_open_snapshot(ls, file_path, line, column, snap)
+                    info = self._request_verified_info_for_open_snapshot(ls, line, column, snap)
                     hover_spent_seconds += perf_counter() - t0_hover
                     file_hover_cache[coord_key] = info
                     file_hover_lookups += 1
@@ -950,14 +991,69 @@ class LanguageServerSymbolRetriever:
                     continue
 
                 existing_open = ls.find_open_buffer_for_path(disk_snap.absolute_path)
+                if existing_open is not None:
+                    if not existing_open.is_open_in_ls:
+                        for sym in group_syms:
+                            info_by_symbol[sym] = None
+                        continue
+                    try:
+                        SymbolSourceVerifier.verify_edit_buffer(disk_snap, existing_open)
+                    except StaleSymbolSourceError:
+                        for sym in group_syms:
+                            info_by_symbol[sym] = None
+                        continue
+                    for sym in group_syms:
+                        line = sym.line
+                        column = sym.column
+                        assert line is not None and column is not None
+                        coord_key = (line, column, disk_snap)
+                        if coord_key in file_hover_cache:
+                            hover_cache_hits += 1
+                            info = file_hover_cache[coord_key]
+                        elif 0 < symbol_info_budget_seconds <= hover_spent_seconds:
+                            skipped_due_to_budget += 1
+                            info = None
+                            if skipped_due_to_budget == 1:
+                                log.debug("Skipping further hover operations due to budget exceeded")
+                        else:
+                            t0_hover = perf_counter()
+                            try:
+                                open_before = ls.find_open_buffer_for_path(disk_snap.absolute_path)
+                                if open_before is not existing_open or not open_before.is_open_in_ls:
+                                    info = None
+                                else:
+                                    SymbolSourceVerifier.verify_edit_buffer(disk_snap, existing_open)
+                                    raw_info = self._request_info_for_open_buffer(ls, existing_open, line, column)
+                                    open_after = ls.find_open_buffer_for_path(disk_snap.absolute_path)
+                                    if open_after is not existing_open or not open_after.is_open_in_ls:
+                                        info = None
+                                    else:
+                                        SymbolSourceVerifier.verify_edit_buffer(disk_snap, existing_open)
+                                        info = raw_info
+                            except StaleSymbolSourceError:
+                                info = None
+                            hover_spent_seconds += perf_counter() - t0_hover
+                            file_hover_cache[coord_key] = info
+                            file_hover_lookups += 1
+                            total_hover_lookups += 1
+                        info_by_symbol[sym] = info
+                    continue
+
                 try:
-                    SymbolSourceVerifier.read_verified_source(disk_snap, open_buffer=existing_open)
+                    SymbolSourceVerifier.read_verified_source(disk_snap, open_buffer=None)
                 except StaleSymbolSourceError:
                     for sym in group_syms:
                         info_by_symbol[sym] = None
                     continue
 
-                with ls.open_file(file_path) as file_buffer:
+                with ls.open_file(file_path, open_in_ls=False) as file_buffer:
+                    try:
+                        SymbolSourceVerifier.verify_edit_buffer(disk_snap, file_buffer)
+                    except StaleSymbolSourceError:
+                        for sym in group_syms:
+                            info_by_symbol[sym] = None
+                        continue
+                    file_buffer.ensure_open_in_ls()
                     for sym in group_syms:
                         line = sym.line
                         column = sym.column
@@ -975,7 +1071,7 @@ class LanguageServerSymbolRetriever:
                             t0_hover = perf_counter()
                             try:
                                 SymbolSourceVerifier.verify_edit_buffer(disk_snap, file_buffer)
-                                raw_info = self._request_info(file_path, line, column, file_buffer=file_buffer)
+                                raw_info = self._request_info_for_open_buffer(ls, file_buffer, line, column)
                                 SymbolSourceVerifier.verify_edit_buffer(disk_snap, file_buffer)
                                 info = raw_info
                             except StaleSymbolSourceError:

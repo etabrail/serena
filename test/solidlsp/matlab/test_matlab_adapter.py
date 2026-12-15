@@ -1630,6 +1630,147 @@ def test_matlab_implementations_with_status_fails_closed_when_index_workspace_di
     server.send.implementation.assert_not_called()
 
 
+def test_matlab_implementations_v7_external_target_workspace_containment_and_partial_reason_preservation(tmp_path: pathlib.Path) -> None:
+    """
+    Defense-in-depth admission and partial-reason preservation for matlab/resolveImplementations:
+    - An 'external' target URI pointing to an ignored workspace file is refused with ValueError
+    - An 'external' target URI pointing to an admitted workspace file fails closed as a protocol error
+    - A genuinely outside-repository 'external' target URI is admitted cleanly
+    - When implementing entities are dropped while diagnostic lists are all admitted, extra server
+      partial reasons (e.g. missing release info) are preserved; when a diagnostic entry itself is
+      dropped, the raw server reason is withheld so dropped diagnostic details are not disclosed
+    """
+    import pathspec
+
+    language_server, server, root = _setup_impl_with_status_server(tmp_path)
+    base_file = root / "Base.m"
+    sub_file = root / "Sub.m"
+    broken_file = root / "Broken.m"
+    ignored_dir = root / "ignored"
+    ignored_dir.mkdir()
+    ignored_base = ignored_dir / "SecretBase.m"
+    ignored_sub = ignored_dir / "SecretSub.m"
+    outside_dir = tmp_path / "external_lib"
+    outside_dir.mkdir()
+    outside_base = outside_dir / "RealExtBase.m"
+
+    for p, txt in (
+        (base_file, "classdef Base\nend\n"),
+        (sub_file, "classdef Sub < Base\nend\n"),
+        (broken_file, "classdef Broken\n"),
+        (ignored_base, "classdef SecretBase\nend\n"),
+        (ignored_sub, "classdef SecretSub < Base\nend\n"),
+        (outside_base, "classdef RealExtBase\nend\n"),
+    ):
+        p.write_text(txt, encoding="utf-8")
+
+    spec = pathspec.PathSpec.from_lines("gitwildmatch", ["ignored/**"])
+    language_server._ignored_path_spec = spec  # type: ignore[attr-defined]
+    language_server.is_ignored_path = lambda rel, **_kw: spec.match_file(str(rel).replace("\\", "/"))  # type: ignore[method-assign]
+
+    base_ent = _make_v7_class_entity("ent_base", base_file, "Base")
+    sub_ent = _make_v7_class_entity("ent_sub", sub_file, "Sub")
+    ignored_sub_ent = _make_v7_class_entity("ent_ign_sub", ignored_sub, "SecretSub")
+    base_src = _make_closed_source_record(base_file)
+    sub_src = _make_closed_source_record(sub_file)
+    ignored_sub_src = _make_closed_source_record(ignored_sub)
+
+    # 1. External target pointing to ignored workspace file -> ValueError (ignored_path)
+    server.send_request.return_value = {
+        "status": "complete",
+        "target": {"kind": "external", "externalTarget": {"qualifiedName": "SecretBase", "kind": "class", "uri": ignored_base.as_uri()}},
+        "implementationIds": ["ent_sub"],
+        "entities": [sub_ent],
+        "sources": [sub_src],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedSuperclasses": [],
+        "cycles": [],
+    }
+    with pytest.raises(ValueError, match="ignored_path"):
+        language_server.request_implementation_with_status("Sub.m", 0, 15)
+
+    # 2. External target pointing to admitted workspace file -> SolidLSPException (protocol error)
+    server.send_request.return_value = {
+        "status": "complete",
+        "target": {"kind": "external", "externalTarget": {"qualifiedName": "Base", "kind": "class", "uri": base_file.as_uri()}},
+        "implementationIds": ["ent_sub"],
+        "entities": [sub_ent],
+        "sources": [sub_src],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedSuperclasses": [],
+        "cycles": [],
+    }
+    with pytest.raises(SolidLSPException, match="resolves inside a configured workspace folder"):
+        language_server.request_implementation_with_status("Sub.m", 0, 15)
+
+    # 3. Genuine outside-repository external target URI -> admitted
+    server.send_request.return_value = {
+        "status": "complete",
+        "target": {"kind": "external", "externalTarget": {"qualifiedName": "RealExtBase", "kind": "class", "uri": outside_base.as_uri()}},
+        "implementationIds": ["ent_sub"],
+        "entities": [sub_ent],
+        "sources": [sub_src],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedSuperclasses": [],
+        "cycles": [],
+    }
+    ext_ok = language_server.request_implementation_with_status("Sub.m", 0, 15)
+    assert ext_ok.status == "complete"
+    assert len(ext_ok.locations) == 1
+
+    # 4. Implementing entity dropped + admitted failedFiles + extra server reason (e.g. missing release info):
+    #    extra server partial reason MUST be preserved alongside drop summary!
+    server.send_request.return_value = {
+        "status": "partial",
+        "target": {"kind": "entity", "entityId": "ent_base"},
+        "reason": "1 workspace file(s) failed to index. Could not determine MATLAB release information from MVM.",
+        "implementationIds": ["ent_sub", "ent_ign_sub"],
+        "entities": [base_ent, sub_ent, ignored_sub_ent],
+        "sources": [base_src, sub_src, ignored_sub_src],
+        "failedFiles": [broken_file.as_uri()],
+        "skippedFiles": [],
+        "unresolvedSuperclasses": [],
+        "cycles": [],
+    }
+    res_preserved = language_server.request_implementation_with_status("Base.m", 0, 9)
+    assert res_preserved.status == "partial"
+    assert res_preserved.reason is not None
+    assert "Dropped 1 implementation location(s)" in res_preserved.reason
+    assert "Could not determine MATLAB release information from MVM" in res_preserved.reason
+    assert res_preserved.failed_files == ["Broken.m"]
+
+    # 5. Ignored unresolvedSuperclasses entry dropped (diagnostic_dropped=True):
+    #    raw server reason mentioning the dropped secret superclass MUST NOT be disclosed!
+    server.send_request.return_value = {
+        "status": "partial",
+        "target": {"kind": "entity", "entityId": "ent_base"},
+        "reason": "Implementation search is partial: 1 unresolved superclass(es) (TopSecretInternalBase).",
+        "implementationIds": ["ent_sub"],
+        "entities": [base_ent, sub_ent],
+        "sources": [base_src, sub_src],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedSuperclasses": [
+            {
+                "subclassUri": ignored_sub.as_uri(),
+                "subclassName": "SecretSub",
+                "superclassName": "TopSecretInternalBase",
+                "reason": "Failed to inspect TopSecretInternalBase",
+            }
+        ],
+        "cycles": [],
+    }
+    res_redacted = language_server.request_implementation_with_status("Base.m", 0, 9)
+    assert res_redacted.status == "partial"
+    assert res_redacted.reason is not None
+    assert "Dropped 1 implementation location(s)" in res_redacted.reason
+    assert "TopSecretInternalBase" not in res_redacted.reason
+    assert res_redacted.unresolved_superclasses == []
+
+
 def test_request_implementing_symbols_downgrades_on_dropped_symbol_but_not_on_dedup(tmp_path: pathlib.Path) -> None:
     language_server, _server, root = _setup_impl_with_status_server(tmp_path)
     sub_a = root / "SubA.m"
@@ -4738,7 +4879,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
 def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: pathlib.Path) -> None:
     """Bidirectional cross-repository contract test routing Serena's actual serialized
     ``matlab/querySymbols`` requests into the real TypeScript ``WorkspaceSymbolProvider`` and
-    ``MatlabSymbolCatalog`` via the server-owned harness, consuming real non-empty v6 JSON
+    ``MatlabSymbolCatalog`` via the server-owned harness, consuming real non-empty v7 JSON
     responses through Serena's adapter, materializer, and public code editor.
     """
     import base64
