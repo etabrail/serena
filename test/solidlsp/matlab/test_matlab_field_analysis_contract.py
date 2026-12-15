@@ -8,6 +8,7 @@ import logging
 import os
 import pathlib
 import shutil
+from dataclasses import dataclass
 from typing import Any, Literal, cast
 from unittest.mock import MagicMock, Mock, patch
 
@@ -181,7 +182,7 @@ def _struct_shape_coverage_source(size: int) -> tuple[str, int]:
 
 def _check_struct_shape_coverage(result: StructShapeResult, size: int) -> None:
     """Check the reported totals, retained evidence and short answers for the same analysis."""
-    from serena.repl.api.lsp_api import LspApi, LspStructShape, LspStructShapeRenderer
+    from serena.repl.api.lsp_api import LspStructShape, LspStructShapeRenderer
 
     expected_fields = 500 if size >= 500 else 1
     unresolved = 5 if size >= 500 else size
@@ -193,9 +194,8 @@ def _check_struct_shape_coverage(result: StructShapeResult, size: int) -> None:
 
     # check both answer budgets independently of the retained evidence sample
     agent = MagicMock()
-    warning = LspApi._format_struct_shape_completeness_warning(result)
     for budget in (150, 200):
-        answer = LspStructShape(result, LspStructShapeRenderer(agent, budget), completeness_warning=warning).represent()
+        answer = LspStructShape(result, LspStructShapeRenderer(agent, budget)).represent()
         assert len(answer) <= budget
         assert answer.startswith("WARNING:")
         assert f"fields={expected_fields}" in answer
@@ -226,14 +226,14 @@ def _site_source(case: _SiteCase) -> str:
 
 def _check_site_contexts(result: StructShapeResult, case: _SiteCase, source: str) -> None:
     """Check exact locations and resolve displayed references after local filtering."""
-    from serena.repl.api.lsp_api import LspApi, LspStructShape, LspStructShapeRenderer
+    from serena.repl.api.lsp_api import LspStructShape, LspStructShapeRenderer
 
     # 420 distinct assignments must retain all sites at the default answer limit
     budget = 250_000 if case == "assignments" else 150_000
-    warning = LspApi._format_struct_shape_completeness_warning(result)
-    answer = LspStructShape(result, LspStructShapeRenderer(MagicMock(), budget), completeness_warning=warning).represent()
+    answer = LspStructShape(result, LspStructShapeRenderer(MagicMock(), budget)).represent()
     assert len(answer) <= budget
-    body = answer.split("\n", 1)[1] if warning else answer
+    assert answer.startswith("WARNING:") == (result.status == "partial")
+    body = answer.split("\n", 1)[1] if result.status == "partial" else answer
     assert body.startswith("{"), answer[:200]
     rendered = json.loads(body)
     contexts = rendered["site_contexts"]
@@ -273,12 +273,80 @@ def _check_site_contexts(result: StructShapeResult, case: _SiteCase, source: str
             assert site.range == {"start": {"line": 1, "character": column}, "end": {"line": 1, "character": column + len(name)}}
 
 
+_HelperRead = Literal["dynamic", "literal"]
+_WorkspaceCause = Literal["workspace_discovery", "release_unavailable"]
+
+
+@dataclass(frozen=True)
+class _FieldCoverageCase:
+    """One excluded helper read with or without an independent workspace limitation."""
+
+    read: _HelperRead
+    cause: _WorkspaceCause | None = None
+
+    def check(self, result: FieldPathUsagesResult | StructShapeResult) -> None:
+        from serena.repl.api.lsp_api import LspFieldPathUsages, LspFieldPathUsagesRenderer, LspStructShape, LspStructShapeRenderer
+
+        # distinguish filtered unresolved evidence from a filtered known occurrence
+        unresolved = int(self.read == "dynamic")
+        assert result.status == "partial"
+        assert result.failed_files == result.skipped_files == []
+        assert result.unresolved_candidate_count == result.unresolved_candidates_received == unresolved
+        assert result.unresolved_candidates_filtered == unresolved
+        assert result.unresolved_candidates_omitted == 0
+        assert result.unresolved_candidates == []
+        assert result.filtered_occurrence_count == 1 - unresolved
+        assert len(result.dropped_locations) == 1
+
+        # a filtered helper affects only reads unless workspace coverage is also incomplete
+        other_status = "complete" if self.cause is None else "partial"
+        if isinstance(result, FieldPathUsagesResult):
+            workspace_dimensions = {"producer", "reader", "existence_check"}
+            read_dimension = "reader"
+            assert result.readers.status == "partial"
+            assert result.producers.status == result.existence_checks.status == other_status
+        else:
+            workspace_dimensions = {"produced", "consumed"}
+            read_dimension = "consumed"
+            assert result.consumed_status == "partial"
+            assert result.produced_status == other_status
+        expected_causes: dict[str, set[str]] = {}
+        if self.cause is not None:
+            expected_causes[self.cause] = workspace_dimensions
+        if unresolved:
+            expected_causes["unresolved_candidates"] = {read_dimension}
+        assert {cause.kind: set(cause.affects) for cause in result.coverage_causes} == expected_causes
+
+        # an extra unresolved-candidate cause makes the per-file summary longer
+        summary_budget = 700 if unresolved else 600
+        for budget in (60, 500, summary_budget, 10_000):
+            if isinstance(result, FieldPathUsagesResult):
+                answer = LspFieldPathUsages(result, LspFieldPathUsagesRenderer(MagicMock(), budget)).represent()
+            else:
+                answer = LspStructShape(result, LspStructShapeRenderer(MagicMock(), budget)).represent()
+            assert len(answer) <= budget
+            assert answer.startswith("WARNING:")
+            assert "makeConfig" not in answer and "cfg.(key)" not in answer and "privateScan" not in answer
+            if budget >= 500 and self.cause is not None:
+                assert self.cause in answer
+            if "\n" not in answer:
+                assert budget < summary_budget, answer
+                assert f"unresolved={unresolved}" in answer
+                assert ("filtered=1" if unresolved else "filtered_sites=1") in answer
+            else:
+                body = json.loads(answer.rsplit("\n", 1)[1])
+                assert body["unresolved_candidate_count"] == body["unresolved_candidates_filtered"] == unresolved
+                assert body["filtered_occurrence_count"] == 1 - unresolved
+                assert {cause["kind"]: set(cause["affects"]) for cause in body["coverage_causes"]} == expected_causes
+
+
 def _run_paired_field_scenarios(
     operation: Literal["field_path", "struct_shape"],
     tmp_path: pathlib.Path,
     *,
     coverage_size: int | None = None,
     site_case: _SiteCase | None = None,
+    coverage_case: _FieldCoverageCase | None = None,
     scenario_group: Literal["budget", "replace_target", "before_verification", "before_render"] = "budget",
 ) -> None:
     replace_target = scenario_group == "replace_target"
@@ -354,6 +422,13 @@ def _run_paired_field_scenarios(
     if site_case is not None and site_case != "excluded_helper":
         consumer_src = _site_source(site_case)
 
+    if coverage_case is not None:
+        consumer_src = (
+            "function out = consumer(key)\ncfg = struct();\ncfg.value = 10;\nout = cfg.value;\nout = out + makeConfig(cfg, key);\nend\n"
+        )
+        expression = "cfg.(key)" if coverage_case.read == "dynamic" else "cfg.value"
+        helper_v0 = f"function out = makeConfig(cfg, key)\nout = {expression};\nend\n"
+
     if replace_target:
         scenarios = [
             {
@@ -364,7 +439,7 @@ def _run_paired_field_scenarios(
                 "expected_status": "invalidated",
             }
         ]
-    elif scenario_group != "budget" or coverage_size is not None or site_case is not None:
+    elif scenario_group != "budget" or coverage_size is not None or site_case is not None or coverage_case is not None:
         scenarios = [next(s for s in scenarios if s["name"] == "stable")]
 
     for scenario in scenarios:
@@ -398,6 +473,11 @@ def _run_paired_field_scenarios(
                 "continuousInvalidation": scenario["continuous_invalidation"],
             },
         }
+        if coverage_case is not None:
+            if coverage_case.cause == "workspace_discovery":
+                fixture_payload["discoveryError"] = "Directory scan incomplete for privateScan"
+            elif coverage_case.cause == "release_unavailable":
+                fixture_payload["releaseAvailable"] = False
         fixture_path.write_text(json.dumps(fixture_payload), encoding="utf-8")
 
         launcher_path = scenario_dir / "launch_field_analysis_stdio_harness.cjs"
@@ -417,7 +497,7 @@ def _run_paired_field_scenarios(
         ls = MatlabLanguageServer(
             LanguageServerConfig(
                 ls_id=LanguageServerId.MATLAB,
-                ignored_paths=["src/makeConfig.m"] if site_case == "excluded_helper" else [],
+                ignored_paths=["src/makeConfig.m"] if site_case == "excluded_helper" or coverage_case is not None else [],
             ),
             str(repo_root),
             SolidLSPSettings(
@@ -436,7 +516,12 @@ def _run_paired_field_scenarios(
         try:
             ls.start()
             try:
-                if site_case is not None:
+                if coverage_case is not None:
+                    if operation == "field_path":
+                        result = ls.request_field_path_usages_with_status(_capture_target(ls, "src/consumer.m", 3, 10))
+                    else:
+                        result = ls.request_struct_shape_with_status(_capture_target(ls, "src/consumer.m", 3, 6))
+                elif site_case is not None:
                     line, column = (1, 0) if site_case == "excluded_helper" else (0, 9)
                     target = _capture_target(ls, "src/consumer.m", line, column)
                     result = ls.request_struct_shape_with_status(target, max_depth=4)
@@ -479,7 +564,11 @@ def _run_paired_field_scenarios(
             f"Scenario {scenario['name']!r}: expected {scenario['expected_passes']} preparation passes, "
             f"got {stats['preparationPasses']}; stats={stats_summary}"
         )
-        if site_case is not None:
+        if coverage_case is not None:
+            assert caught_exc is None, f"Unexpected exception {caught_exc!r}; stats={stats_summary}"
+            assert result is not None
+            coverage_case.check(result)
+        elif site_case is not None:
             assert caught_exc is None, f"Unexpected exception {caught_exc!r}; stats={stats_summary}"
             assert isinstance(result, StructShapeResult)
             _check_site_contexts(result, site_case, consumer_src)
@@ -545,6 +634,19 @@ def test_runtime_matlab_field_path_attempt_budget(tmp_path: pathlib.Path) -> Non
 def test_runtime_matlab_struct_shape_attempt_budget(tmp_path: pathlib.Path) -> None:
     """Exercise the real Python adapter, JSON-RPC transport, and TypeScript FieldPathProvider for struct shape."""
     _run_paired_field_scenarios("struct_shape", tmp_path)
+
+
+@pytest.mark.parametrize("cause", ["workspace_discovery", "release_unavailable"])
+@pytest.mark.parametrize("read", ["dynamic", "literal"])
+@pytest.mark.parametrize("operation", ["field_path", "struct_shape"])
+def test_runtime_matlab_field_coverage(
+    tmp_path: pathlib.Path, operation: Literal["field_path", "struct_shape"], read: _HelperRead, cause: _WorkspaceCause
+) -> None:
+    """Keep workspace coverage and evidence counts distinct after excluding a helper on the client."""
+    # compare complete and partial discovery for the same source and exclusion
+    if cause == "workspace_discovery":
+        _run_paired_field_scenarios(operation, tmp_path / "complete", coverage_case=_FieldCoverageCase(read))
+    _run_paired_field_scenarios(operation, tmp_path, coverage_case=_FieldCoverageCase(read, cause))
 
 
 @pytest.mark.parametrize("size", [39, 40, 41, 80, 500, 501], ids=str)

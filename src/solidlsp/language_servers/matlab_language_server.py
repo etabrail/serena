@@ -4,7 +4,7 @@ MATLAB language server integration using the maintained MATLAB Language Server f
 Architecture:
     This module launches a Node.js-based MATLAB Language Server configured via
     ``ls_specific_settings.matlab.server_script`` and validates exact agreement on
-    ``experimental.matlabAnalysisProtocol`` v16 during LSP initialization. The server
+    ``experimental.matlabAnalysisProtocol`` v17 during LSP initialization. The server
     spawns a local MATLAB session to perform semantic analysis, diagnostics, and
     cross-file refactoring.
 
@@ -29,7 +29,7 @@ import shutil
 import threading
 from collections import deque
 from dataclasses import dataclass, field, replace
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, cast, get_args
 
 from serena.util.file_system import is_symlink_or_junction
 from solidlsp import ls_types
@@ -42,6 +42,9 @@ from solidlsp.ls import (
     DefinitionLocationsResult,
     DroppedLocationReason,
     DroppedReferenceLocation,
+    FieldCoverageCause,
+    FieldCoverageCauseKind,
+    FieldCoverageDimension,
     FieldPathCategoryResult,
     FieldPathCompletenessStatus,
     FieldPathOccurrence,
@@ -103,7 +106,7 @@ MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
 class MatlabLanguageServer(SolidLanguageServer):
     """
     MATLAB-specific instantiation of :class:`SolidLanguageServer` targeting the maintained
-    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v16).
+    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v17).
 
     Requirements:
         - MATLAB R2021b or later installed on the system
@@ -124,7 +127,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Validated maintained MATLAB analysis protocol session."""
 
         PROTOCOL_KEY: ClassVar[str] = "matlabAnalysisProtocol"
-        PROTOCOL_VERSION: ClassVar[int] = 16
+        PROTOCOL_VERSION: ClassVar[int] = 17
 
         version: int
         index_workspace: bool
@@ -165,7 +168,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not valid_sync:
                 raise SolidLSPException(f"MATLAB language server does not advertise valid Full or Incremental textDocumentSync: {sync!r}.")
 
-            # validate exact experimental.matlabAnalysisProtocol v16 agreement
+            # validate exact experimental.matlabAnalysisProtocol v17 agreement
             raw_experimental = capabilities.get("experimental")
             if not isinstance(raw_experimental, dict) or cls.PROTOCOL_KEY not in raw_experimental:
                 raise SolidLSPException(
@@ -819,6 +822,19 @@ class MatlabLanguageServer(SolidLanguageServer):
                         snippets[line] = text
             return snippets
 
+    @dataclass(frozen=True, kw_only=True)
+    class _FieldCoverage:
+        """Server coverage and admitted examples before any local status changes."""
+
+        status: FieldPathCompletenessStatus
+        unsupported_reason: str | None
+        causes: tuple[FieldCoverageCause, ...]
+        candidate_count: int
+        received: int
+        candidates: list[FieldPathUnresolvedCandidate]
+        failed_files: list[str]
+        skipped_files: list[str]
+
     class _MatlabFieldRequest:
         """One field analysis over the exact source used to select its position."""
 
@@ -925,20 +941,95 @@ class MatlabLanguageServer(SolidLanguageServer):
             if self._sources.uris != self._referenced_uris:
                 raise SolidLSPException(f"Invalid {self._RPC_NAME} response: sources must match the returned locations exactly.")
 
-        @staticmethod
-        def _filtered_reason(
-            dropped: int, candidates: list[FieldPathUnresolvedCandidate], failed_files: list[str], skipped_files: list[str]
-        ) -> str:
-            """Describe coverage without quoting source text from excluded locations."""
-            parts = [f"Filtered out {dropped} location(s) (outside the workspace or excluded by project policy)."]
-            if candidates:
-                kinds = sorted({c.kind for c in candidates})
-                parts.append(f"Retained {len(candidates)} unresolved candidate(s) ({', '.join(kinds)}).")
-            if failed_files:
-                parts.append(f"{len(failed_files)} workspace file(s) failed to index.")
-            if skipped_files:
-                parts.append(f"{len(skipped_files)} workspace file(s) were skipped due to size limits.")
-            return " ".join(parts)
+        _GLOBAL_CAUSES = frozenset({"workspace_discovery", "release_unavailable", "failed_files", "skipped_files", "field_limit"})
+
+        def _decode_coverage(
+            self,
+            payload: dict[str, Any],
+            categories: dict[FieldCoverageDimension, FieldPathCompletenessStatus],
+            *,
+            truncated_by_field_limit: bool = False,
+            sample_limit: int | None = None,
+        ) -> "MatlabLanguageServer._FieldCoverage":
+            """Check server findings against the original category statuses and sample, then admit examples."""
+            prefix = f"Invalid {self._RPC_NAME} response: "
+            status = payload.get("status")
+            if not isinstance(status, str) or status not in self._VALID_STATUSES:
+                raise SolidLSPException(prefix + "invalid status.")
+            if payload.get("workspaceScope") != self._VALID_WORKSPACE_SCOPE:
+                raise SolidLSPException(prefix + "invalid workspaceScope.")
+            if "reason" in payload:
+                raise SolidLSPException(prefix + "unexpected aggregate reason.")
+            unsupported_reason = payload.get("unsupportedReason")
+            if status == "unsupported":
+                if not isinstance(unsupported_reason, str) or not unsupported_reason:
+                    raise SolidLSPException(prefix + "unsupported results require unsupportedReason.")
+            elif "unsupportedReason" in payload or payload.get("query") is None:
+                raise SolidLSPException(prefix + "analyzed results require a query and forbid unsupportedReason.")
+
+            # account for every candidate before project filtering
+            total = payload.get("unresolvedCandidateCount")
+            raw_candidates = payload.get("unresolvedCandidates")
+            if type(total) is not int or total < 0 or (status != "partial" and total):
+                raise SolidLSPException(prefix + "invalid unresolvedCandidateCount for this status.")
+            expected = total if sample_limit is None else min(total, sample_limit)
+            if not isinstance(raw_candidates, list) or len(raw_candidates) != expected:
+                raise SolidLSPException(prefix + "unresolvedCandidates does not match unresolvedCandidateCount and the sample limit.")
+            failed = self._parse_string_list(payload.get("failedFiles"), "failedFiles")
+            skipped = self._parse_string_list(payload.get("skippedFiles"), "skippedFiles")
+
+            # an impact can extend beyond the category of an individual example
+            raw_causes = payload.get("coverageCauses")
+            if not isinstance(raw_causes, list) or bool(raw_causes) != (status == "partial"):
+                raise SolidLSPException(prefix + "only partial results require nonempty coverageCauses.")
+            causes: list[FieldCoverageCause] = []
+            seen: set[str] = set()
+            affected: set[str] = set()
+            for raw in raw_causes:
+                if not isinstance(raw, dict) or raw.keys() != {"kind", "affects"}:
+                    raise SolidLSPException(prefix + "invalid coverageCauses entry.")
+                kind = raw["kind"]
+                if not isinstance(kind, str) or kind not in get_args(FieldCoverageCauseKind) or kind in seen:
+                    raise SolidLSPException(prefix + "invalid or duplicate coverage cause kind.")
+                dimensions = self._parse_string_list(raw["affects"], "coverageCauses.affects")
+                impacts = set(dimensions)
+                if not impacts or len(impacts) != len(dimensions) or not impacts.issubset(categories):
+                    raise SolidLSPException(prefix + "coverageCauses.affects requires distinct categories for this method.")
+                if kind in self._GLOBAL_CAUSES and impacts != categories.keys():
+                    raise SolidLSPException(prefix + f"{kind} must affect all categories.")
+                seen.add(kind)
+                affected.update(impacts)
+                causes.append(
+                    FieldCoverageCause(
+                        kind=cast(FieldCoverageCauseKind, kind),
+                        affects=cast(tuple[FieldCoverageDimension, ...], tuple(dimensions)),
+                    )
+                )
+
+            # check independent evidence even when several causes affect the same categories
+            for kind, present in (
+                ("unresolved_candidates", total > 0),
+                ("field_limit", truncated_by_field_limit),
+                ("failed_files", bool(failed) and status != "unsupported"),
+                ("skipped_files", bool(skipped) and status != "unsupported"),
+            ):
+                if (kind in seen) != present:
+                    raise SolidLSPException(prefix + f"coverageCauses disagrees with {kind}.")
+            for key, category_status in categories.items():
+                expected_status = "unsupported" if status == "unsupported" else "partial" if key in affected else "complete"
+                if category_status != expected_status:
+                    raise SolidLSPException(prefix + f"coverageCauses disagrees with {key} status.")
+
+            return MatlabLanguageServer._FieldCoverage(
+                status=cast(FieldPathCompletenessStatus, status),
+                unsupported_reason=unsupported_reason,
+                causes=tuple(causes),
+                candidate_count=total,
+                received=len(raw_candidates),
+                candidates=self._parse_unresolved_candidates(raw_candidates),
+                failed_files=failed,
+                skipped_files=skipped,
+            )
 
         def _verify_sources(self, *, include_snippets: bool = False) -> dict[str, dict[int, str]]:
             """Verify each admitted source once and retain only requested lines."""
@@ -951,11 +1042,8 @@ class MatlabLanguageServer(SolidLanguageServer):
                     snippets[uri] = lines
             return snippets
 
-        def _parse_unresolved_candidates(self, raw_candidates: object) -> tuple[list[FieldPathUnresolvedCandidate], dict[str, int]]:
-            if not isinstance(raw_candidates, list):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'unresolvedCandidates' must be a list")
+        def _parse_unresolved_candidates(self, raw_candidates: list[Any]) -> list[FieldPathUnresolvedCandidate]:
             parsed: list[FieldPathUnresolvedCandidate] = []
-            dropped_by_category: dict[str, int] = {"producer": 0, "reader": 0, "existence_check": 0, "all": 0}
             for raw_item in raw_candidates:
                 if not isinstance(raw_item, dict):
                     raise SolidLSPException(f"Invalid {self._RPC_NAME} response: unresolved candidate must be an object")
@@ -980,7 +1068,6 @@ class MatlabLanguageServer(SolidLanguageServer):
                 valid_range = self._validate_range(item.get("range"), "unresolvedCandidates")
                 relative_path = self._admit_file(uri, valid_range)
                 if relative_path is None:
-                    dropped_by_category[str(category)] += 1
                     continue
                 parsed.append(
                     FieldPathUnresolvedCandidate(
@@ -993,7 +1080,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                         reason=reason,
                     )
                 )
-            return parsed, dropped_by_category
+            return parsed
 
     class _MatlabFieldPathUsagesRequest(_MatlabFieldRequest):
         _RPC_NAME = "matlab/fieldPathUsagesWithStatus"
@@ -1036,24 +1123,17 @@ class MatlabLanguageServer(SolidLanguageServer):
             )
 
         def _parse_category(self, raw_category: object, field_name: str) -> tuple[FieldPathCategoryResult, int]:
-            if not isinstance(raw_category, dict):
+            if not isinstance(raw_category, dict) or raw_category.keys() != {"status", "items"}:
                 raise SolidLSPException(f"Invalid {self._RPC_NAME} response: '{field_name}' must be an object")
             cat = cast(dict[str, Any], raw_category)
             raw_status = cat.get("status")
             if not isinstance(raw_status, str) or raw_status not in self._VALID_STATUSES:
                 raise SolidLSPException(f"Invalid {self._RPC_NAME} response: '{field_name}.status' has unsupported value {raw_status!r}")
             status = cast(FieldPathCompletenessStatus, raw_status)
-            reasons = self._parse_string_list(cat.get("reasons"), f"{field_name}.reasons", allow_none=False)
             raw_items = cat.get("items")
             if not isinstance(raw_items, list):
                 raise SolidLSPException(f"Invalid {self._RPC_NAME} response: '{field_name}.items' must be a list")
 
-            if status == "complete" and reasons:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: '{field_name}' with status='complete' cannot carry reasons.")
-            if status == "partial" and not reasons:
-                raise SolidLSPException(
-                    f"Invalid {self._RPC_NAME} response: '{field_name}' with status='partial' requires non-empty reasons."
-                )
             if status == "unsupported" and raw_items:
                 raise SolidLSPException(f"Invalid {self._RPC_NAME} response: '{field_name}' with status='unsupported' cannot carry items.")
 
@@ -1107,104 +1187,17 @@ class MatlabLanguageServer(SolidLanguageServer):
                     )
                 )
 
-            return FieldPathCategoryResult(status=status, reasons=reasons, items=items), dropped_count
+            return FieldPathCategoryResult(status=status, items=items), dropped_count
 
         def execute(self, *, include_snippets: bool) -> FieldPathUsagesResult:
             payload = self._send()
-            raw_status = payload.get("status")
-            if not isinstance(raw_status, str) or raw_status not in self._VALID_STATUSES:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: unsupported status {raw_status!r}")
-            status = cast(FieldPathCompletenessStatus, raw_status)
-
-            reason: str | None = None
-            if "reason" in payload and payload["reason"] is not None:
-                raw_reason = payload["reason"]
-                if not isinstance(raw_reason, str) or not raw_reason:
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'reason' must be a non-empty string")
-                reason = raw_reason
-
-            raw_workspace_scope = payload.get("workspaceScope")
-            if raw_workspace_scope != self._VALID_WORKSPACE_SCOPE:
-                raise SolidLSPException(
-                    f"Invalid {self._RPC_NAME} response: 'workspaceScope' must be {self._VALID_WORKSPACE_SCOPE!r}, got {raw_workspace_scope!r}"
-                )
-            workspace_scope: str = self._VALID_WORKSPACE_SCOPE
-
-            if "failedFiles" not in payload or "skippedFiles" not in payload or "unresolvedCandidates" not in payload:
-                raise SolidLSPException(
-                    f"Invalid {self._RPC_NAME} response: 'failedFiles', 'skippedFiles', and 'unresolvedCandidates' are required."
-                )
-            failed_files = self._parse_string_list(payload.get("failedFiles"), "failedFiles", allow_none=False)
-            skipped_files = self._parse_string_list(payload.get("skippedFiles"), "skippedFiles", allow_none=False)
-
-            # Validate cross-field invariants before location filtering
-            if status == "unsupported" and reason is None:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'unsupported' status requires a non-empty reason.")
-            if status == "complete" and reason is not None:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'complete' status cannot carry a reason.")
-            if status == "partial" and reason is None:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'partial' status requires a non-empty reason.")
-
-            query_info: FieldPathQueryInfo | None = None
-            if "query" in payload and payload["query"] is not None:
-                query_info = self._parse_query(payload["query"])
-            elif status != "unsupported":
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: status={status!r} requires 'query'.")
-
-            raw_producers = payload.get("producers")
-            raw_readers = payload.get("readers")
-            raw_checks = payload.get("existenceChecks")
-            raw_candidates = payload.get("unresolvedCandidates")
-
-            producers, prod_drops = self._parse_category(raw_producers, "producers")
-            readers, read_drops = self._parse_category(raw_readers, "readers")
-            checks, check_drops = self._parse_category(raw_checks, "existenceChecks")
-            candidates, cand_drops = self._parse_unresolved_candidates(raw_candidates)
-
-            # Enforce pre-drop server contract invariants across overall and per-category statuses
-            raw_prod_status = cast(dict[str, Any], raw_producers).get("status")
-            raw_read_status = cast(dict[str, Any], raw_readers).get("status")
-            raw_check_status = cast(dict[str, Any], raw_checks).get("status")
-            if status == "unsupported":
-                if (
-                    raw_prod_status != "unsupported"
-                    or raw_read_status != "unsupported"
-                    or raw_check_status != "unsupported"
-                    or cast(dict[str, Any], raw_producers).get("items")
-                    or cast(dict[str, Any], raw_readers).get("items")
-                    or cast(dict[str, Any], raw_checks).get("items")
-                ):
-                    raise SolidLSPException(
-                        f"Invalid {self._RPC_NAME} response: 'unsupported' status requires all categories to be 'unsupported' with no items."
-                    )
-            elif status == "complete":
-                if (
-                    failed_files
-                    or skipped_files
-                    or cast(list[Any], raw_candidates)
-                    or raw_prod_status != "complete"
-                    or raw_read_status != "complete"
-                    or raw_check_status != "complete"
-                ):
-                    raise SolidLSPException(
-                        f"Invalid {self._RPC_NAME} response: 'complete' status cannot carry failedFiles, skippedFiles, "
-                        "unresolvedCandidates, or non-complete categories."
-                    )
-            elif status == "partial":
-                if "unsupported" in (raw_prod_status, raw_read_status, raw_check_status):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'partial' status cannot contain 'unsupported' categories.")
-                if (
-                    raw_prod_status == "complete"
-                    and raw_read_status == "complete"
-                    and raw_check_status == "complete"
-                    and not failed_files
-                    and not skipped_files
-                    and not cast(list[Any], raw_candidates)
-                ):
-                    raise SolidLSPException(
-                        f"Invalid {self._RPC_NAME} response: 'partial' status requires at least one partial category, "
-                        "unresolved candidate, failed file, or skipped file."
-                    )
+            query_info = self._parse_query(payload["query"]) if payload.get("query") is not None else None
+            producers, prod_drops = self._parse_category(payload.get("producers"), "producers")
+            readers, read_drops = self._parse_category(payload.get("readers"), "readers")
+            checks, check_drops = self._parse_category(payload.get("existenceChecks"), "existenceChecks")
+            coverage = self._decode_coverage(
+                payload, {"producer": producers.status, "reader": readers.status, "existence_check": checks.status}
+            )
 
             self._check_source_coverage()
             if query_info is None and payload.get("query") is not None:
@@ -1212,43 +1205,29 @@ class MatlabLanguageServer(SolidLanguageServer):
                     "Query location was filtered out by project policy.", dropped_locations=self.dropped_locations
                 )
 
+            # only known sites add local category downgrades. The server already accounts for unresolved candidates.
             snippets = self._verify_sources(include_snippets=include_snippets)
-            if include_snippets:
-                for category in (producers, readers, checks):
+            for category, dropped in ((producers, prod_drops), (readers, read_drops), (checks, check_drops)):
+                if dropped:
+                    category.status = "partial"
+                if include_snippets:
                     category.items = [replace(occ, snippet=snippets[occ.uri][occ.range["start"]["line"]]) for occ in category.items]
 
-            # server summaries can repeat an excluded candidate's expression in several categories
-            total_drops = prod_drops + read_drops + check_drops + sum(cand_drops.values())
-            if total_drops:
-                if status == "complete":
-                    status = "partial"
-                reason = self._filtered_reason(total_drops, candidates, failed_files, skipped_files)
-                for category, key, site_drops in (
-                    (producers, "producer", prod_drops),
-                    (readers, "reader", read_drops),
-                    (checks, "existence_check", check_drops),
-                ):
-                    dropped = site_drops + cand_drops[key] + cand_drops["all"]
-                    if dropped:
-                        if category.status == "complete":
-                            category.status = "partial"
-                        category.reasons = [f"Filtered out {dropped} location(s) by project policy."]
-                    elif category.reasons:
-                        category.reasons = [
-                            "The server reported incomplete coverage. Project policy excludes details from other categories."
-                        ]
-
+            site_drops = prod_drops + read_drops + check_drops
             return FieldPathUsagesResult(
-                status=status,
-                reason=reason,
-                workspace_scope=workspace_scope,
+                status="partial" if site_drops else coverage.status,
+                unsupported_reason=coverage.unsupported_reason,
+                coverage_causes=coverage.causes,
                 query=query_info,
                 producers=producers,
                 readers=readers,
                 existence_checks=checks,
-                unresolved_candidates=candidates,
-                failed_files=failed_files,
-                skipped_files=skipped_files,
+                unresolved_candidate_count=coverage.candidate_count,
+                unresolved_candidates_received=coverage.received,
+                unresolved_candidates=coverage.candidates,
+                filtered_occurrence_count=site_drops,
+                failed_files=coverage.failed_files,
+                skipped_files=coverage.skipped_files,
                 dropped_locations=list(self.dropped_locations),
             )
 
@@ -1543,25 +1522,6 @@ class MatlabLanguageServer(SolidLanguageServer):
 
         def execute(self, max_depth: int) -> StructShapeResult:
             payload = self._send(max_depth=max_depth)
-            raw_status = payload.get("status")
-            if not isinstance(raw_status, str) or raw_status not in self._VALID_STATUSES:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: unsupported status {raw_status!r}")
-            status = cast(FieldPathCompletenessStatus, raw_status)
-
-            reason: str | None = None
-            if "reason" in payload and payload["reason"] is not None:
-                raw_reason = payload["reason"]
-                if not isinstance(raw_reason, str) or not raw_reason:
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'reason' must be a non-empty string")
-                reason = raw_reason
-
-            raw_workspace_scope = payload.get("workspaceScope")
-            if raw_workspace_scope != self._VALID_WORKSPACE_SCOPE:
-                raise SolidLSPException(
-                    f"Invalid {self._RPC_NAME} response: 'workspaceScope' must be {self._VALID_WORKSPACE_SCOPE!r}, got {raw_workspace_scope!r}"
-                )
-            workspace_scope: str = self._VALID_WORKSPACE_SCOPE
-
             raw_produced_status = payload.get("producedStatus")
             raw_consumed_status = payload.get("consumedStatus")
             if not isinstance(raw_produced_status, str) or raw_produced_status not in self._VALID_STATUSES:
@@ -1589,40 +1549,23 @@ class MatlabLanguageServer(SolidLanguageServer):
             truncated_by_field_limit = payload.get("truncatedByFieldLimit")
             if type(truncated_by_field_limit) is not bool:
                 raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'truncatedByFieldLimit' must be a boolean")
-            if truncated_by_field_limit and (status != "partial" or raw_field_count != self._MAX_NODE_CAP):
+            if truncated_by_field_limit and (payload.get("status") != "partial" or raw_field_count != self._MAX_NODE_CAP):
                 raise SolidLSPException(
                     f"Invalid {self._RPC_NAME} response: truncatedByFieldLimit requires partial status and {self._MAX_NODE_CAP} fields."
                 )
 
-            # validate the sample against the server total before filtering any locations
-            candidate_count = payload.get("unresolvedCandidateCount")
-            if type(candidate_count) is not int or candidate_count < 0:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'unresolvedCandidateCount' must be a nonnegative integer")
-            if status != "partial" and candidate_count:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: {status} requires unresolvedCandidateCount=0.")
-            raw_candidates = payload.get("unresolvedCandidates")
-            if not isinstance(raw_candidates, list) or len(raw_candidates) != min(candidate_count, self._MAX_CANDIDATE_EXAMPLES):
+            # preserve category effects from the entire analysis, including unsampled candidates
+            coverage = self._decode_coverage(
+                payload,
+                {"produced": produced_status, "consumed": consumed_status},
+                truncated_by_field_limit=truncated_by_field_limit,
+                sample_limit=self._MAX_CANDIDATE_EXAMPLES,
+            )
+            if coverage.status == "unsupported" and (raw_field_count or raw_truncated_by_depth):
                 raise SolidLSPException(
-                    f"Invalid {self._RPC_NAME} response: unresolvedCandidates must match unresolvedCandidateCount up to "
-                    f"{self._MAX_CANDIDATE_EXAMPLES} examples."
+                    f"Invalid {self._RPC_NAME} response: unsupported results cannot contain a field tree or depth truncation."
                 )
-
-            failed_files = self._parse_string_list(payload.get("failedFiles"), "failedFiles", allow_none=False)
-            skipped_files = self._parse_string_list(payload.get("skippedFiles"), "skippedFiles", allow_none=False)
-
-            if status == "unsupported" and reason is None:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'unsupported' status requires a non-empty reason.")
-            if status == "complete" and reason is not None:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'complete' status cannot carry a reason.")
-            if status == "partial" and reason is None:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'partial' status requires a non-empty reason.")
-
-            query_info: StructShapeQueryInfo | None = None
-            if "query" in payload and payload["query"] is not None:
-                query_info = self._parse_query(payload["query"])
-            elif status != "unsupported":
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: status={status!r} requires 'query'.")
-
+            query_info = self._parse_query(payload["query"]) if payload.get("query") is not None else None
             self._site_contexts = self._parse_site_contexts(payload.get("siteContexts"))
             self._next_context_id = 0
             node_counter = [0]
@@ -1641,93 +1584,35 @@ class MatlabLanguageServer(SolidLanguageServer):
                     f"Invalid {self._RPC_NAME} response: fieldCount={raw_field_count} does not match actual recursive node count {node_counter[0]}."
                 )
 
-            candidates, cand_drops = self._parse_unresolved_candidates(raw_candidates)
-
-            # Enforce strict pre-drop cross-field invariants
-            if status == "unsupported":
-                if (
-                    raw_produced_status != "unsupported"
-                    or raw_consumed_status != "unsupported"
-                    or bool(fields)
-                    or raw_field_count != 0
-                    or raw_truncated_by_depth is not False
-                ):
-                    raise SolidLSPException(
-                        f"Invalid {self._RPC_NAME} response: 'unsupported' status requires producedStatus='unsupported', "
-                        "consumedStatus='unsupported', empty fields, fieldCount=0, and truncatedByDepth=False."
-                    )
-            elif status == "complete":
-                if (
-                    failed_files
-                    or skipped_files
-                    or raw_produced_status != "complete"
-                    or raw_consumed_status != "complete"
-                    or raw_any_node_partial
-                ):
-                    raise SolidLSPException(
-                        f"Invalid {self._RPC_NAME} response: 'complete' status cannot carry failedFiles, skippedFiles, "
-                        "unresolvedCandidates, non-complete producedStatus/consumedStatus, or partial field nodes."
-                    )
-            elif status == "partial":
-                if "unsupported" in (raw_produced_status, raw_consumed_status):
-                    raise SolidLSPException(
-                        f"Invalid {self._RPC_NAME} response: 'partial' status cannot contain 'unsupported' producedStatus/consumedStatus."
-                    )
-                if (
-                    raw_produced_status == "complete"
-                    and raw_consumed_status == "complete"
-                    and not raw_any_node_partial
-                    and not candidate_count
-                    and not truncated_by_field_limit
-                    and not failed_files
-                    and not skipped_files
-                ):
-                    raise SolidLSPException(
-                        f"Invalid {self._RPC_NAME} response: 'partial' status requires at least one partial category/node, "
-                        "field limit truncation, unresolved candidate, failed file, or skipped file."
-                    )
+            if coverage.status == "complete" and raw_any_node_partial:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: complete results cannot contain partial field nodes.")
 
             self._check_source_coverage()
             if query_info is None and payload.get("query") is not None:
                 return StructShapeResult.unsupported(
                     "Query location was filtered out by project policy.", max_depth=max_depth, dropped_locations=self.dropped_locations
                 )
-
             self._verify_sources()
 
-            # Category-scoped post-drop downgrades
-            producer_impacted = dropped_prod_sites > 0 or cand_drops["producer"] > 0 or cand_drops["all"] > 0
-            consumed_impacted = (
-                dropped_cons_sites > 0 or cand_drops["reader"] > 0 or cand_drops["existence_check"] > 0 or cand_drops["all"] > 0
-            )
-            if producer_impacted and produced_status == "complete":
-                produced_status = "partial"
-            if consumed_impacted and consumed_status == "complete":
-                consumed_status = "partial"
-
-            total_non_query_drops = dropped_prod_sites + dropped_cons_sites + sum(cand_drops.values())
-            if total_non_query_drops > 0:
-                if status == "complete":
-                    status = "partial"
-                reason = self._filtered_reason(total_non_query_drops, candidates, failed_files, skipped_files)
-
+            site_drops = dropped_prod_sites + dropped_cons_sites
             return StructShapeResult(
-                status=status,
-                reason=reason,
-                workspace_scope=workspace_scope,
+                status="partial" if site_drops else coverage.status,
+                unsupported_reason=coverage.unsupported_reason,
+                coverage_causes=coverage.causes,
                 query=query_info,
-                produced_status=produced_status,
-                consumed_status=consumed_status,
+                produced_status="partial" if dropped_prod_sites else produced_status,
+                consumed_status="partial" if dropped_cons_sites else consumed_status,
                 max_depth=raw_max_depth,
                 truncated_by_depth=raw_truncated_by_depth,
                 truncated_by_field_limit=truncated_by_field_limit,
                 field_count=raw_field_count,
-                unresolved_candidate_count=candidate_count,
-                unresolved_candidates_received=len(raw_candidates),
+                unresolved_candidate_count=coverage.candidate_count,
+                unresolved_candidates_received=coverage.received,
+                unresolved_candidates=coverage.candidates,
+                filtered_occurrence_count=site_drops,
                 fields=fields,
-                unresolved_candidates=candidates,
-                failed_files=failed_files,
-                skipped_files=skipped_files,
+                failed_files=coverage.failed_files,
+                skipped_files=coverage.skipped_files,
                 dropped_locations=list(self.dropped_locations),
             )
 

@@ -7,7 +7,7 @@ import json
 import logging
 import os
 from collections import Counter, defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
@@ -778,23 +778,167 @@ class LspDiagnosticsRenderer(Renderer[LspDiagnostics]):
         return self._limit_length(self._to_json(obj.grouped.get_dict()))
 
 
+@dataclass(frozen=True)
+class _FieldAnswer:
+    """Coverage, admitted examples and final answer length for a field analysis."""
+
+    result: FieldPathUsagesResult | StructShapeResult
+
+    @staticmethod
+    def to_json(payload: dict[str, Any]) -> str:
+        """Omit JSON padding so more field data fits within the answer limit."""
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    def coverage(self) -> dict[str, Any]:
+        """Return the same coverage for detailed and summary JSON."""
+        res = self.result
+        data: dict[str, Any] = {
+            "status": res.status,
+            "coverage_causes": [{"kind": cause.kind, "affects": list(cause.affects)} for cause in res.coverage_causes],
+            "unresolved_candidate_count": res.unresolved_candidate_count,
+            "unresolved_candidates_omitted": res.unresolved_candidates_omitted,
+            "unresolved_candidates_filtered": res.unresolved_candidates_filtered,
+            "unresolved_candidates_retained": len(res.unresolved_candidates),
+            "filtered_occurrence_count": res.filtered_occurrence_count,
+        }
+        if res.unsupported_reason:
+            data["unsupported_reason"] = res.unsupported_reason
+        if isinstance(res, StructShapeResult):
+            data.update(
+                field_count=res.field_count,
+                truncated_by_depth=res.truncated_by_depth,
+                truncated_by_field_limit=res.truncated_by_field_limit,
+            )
+        return data
+
+    def details(self, *, include_expression: bool) -> dict[str, Any]:
+        """Display source details only for admitted examples."""
+        res = self.result
+        data: dict[str, Any] = {}
+        if res.unresolved_candidates:
+            data["unresolved_candidates"] = [
+                {
+                    "relative_path": cand.relative_path or cand.uri,
+                    "line": cand.range["start"]["line"],
+                    "category": cand.category,
+                    "kind": cand.kind,
+                    "reason": cand.reason,
+                    **({"expression": cand.expression} if include_expression else {}),
+                }
+                for cand in res.unresolved_candidates
+            ]
+        if res.failed_files:
+            data["failed_files"] = list(res.failed_files)
+        if res.skipped_files:
+            data["skipped_files"] = list(res.skipped_files)
+        if res.dropped_locations:
+            data["dropped_locations_count"] = len(res.dropped_locations)
+            data["dropped_locations"] = [{"reason": d.reason} for d in res.dropped_locations]
+        return data
+
+    def _summary(self) -> Iterator[str]:
+        """Yield counts first, then independent causes with no source text."""
+        res = self.result
+        if isinstance(res, StructShapeResult):
+            yield f"fields={res.field_count}"
+        yield f"unresolved={res.unresolved_candidate_count}"
+        if res.unresolved_candidates_omitted:
+            yield f"omitted={res.unresolved_candidates_omitted}"
+        if res.unresolved_candidates_filtered:
+            yield f"filtered={res.unresolved_candidates_filtered}"
+        if res.filtered_occurrence_count:
+            yield f"filtered_sites={res.filtered_occurrence_count}"
+        if isinstance(res, StructShapeResult):
+            if res.truncated_by_field_limit:
+                yield "field_limit=true"
+            if res.truncated_by_depth:
+                yield "truncated_by_depth=true"
+        if res.failed_files:
+            yield f"failed_files={len(res.failed_files)}"
+        if res.skipped_files:
+            yield f"skipped_files={len(res.skipped_files)}"
+        for cause in res.coverage_causes:
+            if cause.kind not in {"unresolved_candidates", "field_limit", "failed_files", "skipped_files"}:
+                yield cause.kind
+
+    def _warning(self) -> str | None:
+        """Describe the coverage of this answer or explain why analysis is unavailable."""
+        res = self.result
+        if res.status == "complete":
+            return None
+        if res.status == "unsupported":
+            reason = " ".join((res.unsupported_reason or "").split())
+            return f"WARNING: unsupported {reason}".rstrip()
+        if isinstance(res, FieldPathUsagesResult):
+            label = "Field-path"
+            categories = [
+                f"producers={res.producers.status}[{len(res.producers.items)}]",
+                f"readers={res.readers.status}[{len(res.readers.items)}]",
+                f"existence_checks={res.existence_checks.status}[{len(res.existence_checks.items)}]",
+            ]
+        else:
+            label = "Struct-shape"
+            categories = [f"produced={res.produced_status}", f"consumed={res.consumed_status}"]
+        details = ", ".join([*categories, *self._summary()])
+        return f"WARNING: {label} results are {res.status} ({details})"
+
+    def fit(self, budget: int, bodies: Iterator[str]) -> str:
+        """Preserve the warning and the most detailed result that fits the answer limit."""
+        res = self.result
+        if budget <= 0:
+            raise ValueError(f"max_answer_chars must be positive, got {budget}")
+        if res.status != "complete" and budget < len("WARNING:"):
+            raise ValueError("max_answer_chars must be at least 8 for field analysis warnings.")
+
+        warning = self._warning()
+        prefix = f"{warning}\n" if warning else ""
+        text = f"WARNING: {res.status}" if warning else res.status
+        # each JSON body already contains all coverage facts
+        compact_answer = None
+        for body in bodies:
+            if len(prefix) + len(body) <= budget:
+                return prefix + body
+            if warning and compact_answer is None and len(text) + 1 + len(body) <= budget:
+                compact_answer = f"{text}\n{body}"
+        if compact_answer is not None:
+            return compact_answer
+        if warning and len(warning) <= budget:
+            return warning
+
+        # retain the status and as many whole coverage facts as fit
+        if len(text) > budget:
+            return "WARNING:" if warning else res.status[:budget]
+        parts = list(self._summary())
+        if isinstance(res, FieldPathUsagesResult):
+            parts.extend(
+                [
+                    f"producers={len(res.producers.items)}",
+                    f"readers={len(res.readers.items)}",
+                    f"existence_checks={len(res.existence_checks.items)}",
+                ]
+            )
+        separator = " "
+        for part in parts:
+            if len(text) + len(separator) + len(part) <= budget:
+                text += separator + part
+                separator = ", "
+        return text
+
+
 class LspFieldPathUsages(RepresentableViaRenderer):
     """
     Cross-file struct field-path producers, readers, and existence checks with per-category completeness metadata.
     """
 
     result: FieldPathUsagesResult
-    completeness_warning: str | None
 
     def __init__(
         self,
         result: FieldPathUsagesResult,
         renderer: "LspFieldPathUsagesRenderer",
-        completeness_warning: str | None = None,
     ):
         super().__init__(renderer)
         self.result = result
-        self.completeness_warning = completeness_warning
 
 
 class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
@@ -848,14 +992,11 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
                     include_snippets=include_snippets,
                 )
             )
-        cat_dict: dict[str, Any] = {
+        return {
             "status": category.status,
             "count": len(category.items),
             "by_file": dict(by_file),
         }
-        if category.reasons:
-            cat_dict["reasons"] = list(category.reasons)
-        return cat_dict
 
     def _build_payload(
         self,
@@ -866,11 +1007,9 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
     ) -> dict[str, Any]:
         res = obj.result
         payload: dict[str, Any] = {
-            "status": res.status,
+            **_FieldAnswer(res).coverage(),
             "workspace_scope": res.workspace_scope,
         }
-        if res.reason:
-            payload["reason"] = res.reason
         if res.query is not None:
             payload["query"] = {
                 "relative_path": res.query.relative_path or res.query.uri,
@@ -896,86 +1035,34 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
             include_expression=include_expression,
             include_snippets=include_snippets,
         )
-        if res.unresolved_candidates:
-            cands: list[dict[str, Any]] = []
-            for cand in res.unresolved_candidates:
-                c_dict: dict[str, Any] = {
-                    "relative_path": cand.relative_path or cand.uri,
-                    "line": cand.range["start"]["line"],
-                    "category": cand.category,
-                    "kind": cand.kind,
-                    "reason": cand.reason,
-                }
-                if include_expression:
-                    c_dict["expression"] = cand.expression
-                cands.append(c_dict)
-            payload["unresolved_candidates"] = cands
-        if res.failed_files:
-            payload["failed_files"] = list(res.failed_files)
-        if res.skipped_files:
-            payload["skipped_files"] = list(res.skipped_files)
-        if res.dropped_locations:
-            # Never disclose raw outside/symlinked filesystem paths or URIs in rendered output
-            payload["dropped_locations_count"] = len(res.dropped_locations)
-            payload["dropped_locations"] = [{"reason": d.reason} for d in res.dropped_locations]
+        payload.update(_FieldAnswer(res).details(include_expression=include_expression))
         return payload
 
-    def render(self, obj: LspFieldPathUsages) -> str:
+    def _bodies(self, obj: LspFieldPathUsages) -> Iterator[str]:
+        """Group usage sites by file and omit detail progressively."""
         res = obj.result
-        warning = obj.completeness_warning
-        warning_prefix = f"{warning}\n" if warning else ""
+        yield _FieldAnswer.to_json(self._build_payload(obj, include_expression=True, include_snippets=True))
+        compact = self._build_payload(obj, include_expression=False, include_snippets=False)
+        yield f"Compact field-path usages:\n{_FieldAnswer.to_json(compact)}"
 
-        full_json = self._to_json(self._build_payload(obj, include_expression=True, include_snippets=True))
-        result = f"{warning_prefix}{full_json}"
-
-        def make_compact_without_snippets_and_expressions() -> str:
-            compact_json = self._to_json(self._build_payload(obj, include_expression=False, include_snippets=False))
-            return f"{warning_prefix}Compact field-path usages:\n{compact_json}"
-
-        def make_per_file_counts() -> str:
-            def _counts(cat: FieldPathCategoryResult) -> dict[str, Any]:
-                out: dict[str, Any] = {
-                    "status": cat.status,
-                    "count": len(cat.items),
-                    "per_file": dict(Counter(occ.relative_path or occ.uri for occ in cat.items)),
-                }
-                if cat.reasons:
-                    out["top_reasons"] = list(cat.reasons[:3])
-                return out
-
-            summary_payload: dict[str, Any] = {
-                "status": res.status,
-                "canonical_path": res.query.canonical_path if res.query is not None else None,
-                "producers": _counts(res.producers),
-                "readers": _counts(res.readers),
-                "existence_checks": _counts(res.existence_checks),
-                "unresolved_candidates": len(res.unresolved_candidates),
+        def counts(category: FieldPathCategoryResult) -> dict[str, Any]:
+            return {
+                "status": category.status,
+                "count": len(category.items),
+                "per_file": dict(Counter(occ.relative_path or occ.uri for occ in category.items)),
             }
-            if res.reason:
-                summary_payload["reason"] = res.reason
-            return f"{warning_prefix}Field-path usage counts per file:\n{self._to_json(summary_payload)}"
 
-        def make_minimal_summary() -> str:
-            path_part = f" for {res.query.canonical_path}" if res.query is not None else ""
-            return (
-                f"{warning_prefix}Field-path usages{path_part} (status={res.status}): "
-                f"producers={len(res.producers.items)} ({res.producers.status}), "
-                f"readers={len(res.readers.items)} ({res.readers.status}), "
-                f"existence_checks={len(res.existence_checks.items)} ({res.existence_checks.status}), "
-                f"unresolved={len(res.unresolved_candidates)}."
-            )
+        summary = {
+            **_FieldAnswer(res).coverage(),
+            "canonical_path": res.query.canonical_path if res.query is not None else None,
+            "producers": counts(res.producers),
+            "readers": counts(res.readers),
+            "existence_checks": counts(res.existence_checks),
+        }
+        yield f"Field-path usage counts per file:\n{_FieldAnswer.to_json(summary)}"
 
-        rendered = self._limit_length(
-            result,
-            shortened_result_factories=[
-                make_compact_without_snippets_and_expressions,
-                make_per_file_counts,
-                make_minimal_summary,
-            ],
-        )
-        if warning and warning not in rendered:
-            return f"{warning}\n{rendered}"
-        return rendered
+    def render(self, obj: LspFieldPathUsages) -> str:
+        return _FieldAnswer(obj.result).fit(self._get_max_answer_chars(), self._bodies(obj))
 
 
 class LspStructShape(RepresentableViaRenderer):
@@ -983,7 +1070,6 @@ class LspStructShape(RepresentableViaRenderer):
 
     result: StructShapeResult
     include_sites: bool
-    completeness_warning: str | None
 
     def __init__(
         self,
@@ -991,26 +1077,19 @@ class LspStructShape(RepresentableViaRenderer):
         renderer: "LspStructShapeRenderer",
         *,
         include_sites: bool = True,
-        completeness_warning: str | None = None,
     ):
         super().__init__(renderer)
         self.result = result
         self.include_sites = include_sites
-        self.completeness_warning = completeness_warning
 
 
 class LspStructShapeRenderer(Renderer[LspStructShape]):
     """
-    Renders cross-file struct shape trees as compact JSON (0-based line numbers) with 4-tier
-    progressive shortening and budget-aware WARNING banner reservation.
+    Render cross-file struct shape trees as compact JSON with zero-based line numbers.
     """
 
     def __init__(self, agent: "SerenaAgent", max_answer_chars: int):
         super().__init__(agent, max_answer_chars)
-
-    def _to_json(self, x: Any) -> str:
-        """Omit JSON padding to retain more site details within the answer budget."""
-        return json.dumps(x, ensure_ascii=False, separators=(",", ":"))
 
     class _SiteContexts:
         """Index the admitted contexts of one detailed answer in first-use order."""
@@ -1060,45 +1139,15 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
             entry["children"] = {k: self._serialize_field_node(child, contexts) for k, child in node.children.items()}
         return entry
 
-    @staticmethod
-    def _coverage_payload(res: StructShapeResult) -> dict[str, int | bool]:
-        """Return the same coverage metadata for the tree and flat map."""
-        return {
-            "field_count": res.field_count,
-            "truncated_by_depth": res.truncated_by_depth,
-            "truncated_by_field_limit": res.truncated_by_field_limit,
-            "unresolved_candidate_count": res.unresolved_candidate_count,
-            "unresolved_candidates_omitted": res.unresolved_candidates_omitted,
-            "unresolved_candidates_filtered": res.unresolved_candidates_filtered,
-        }
-
-    @staticmethod
-    def coverage_summary(res: StructShapeResult) -> str:
-        """Describe sample and field limits independently of the free-text reason."""
-        parts = [f"fields={res.field_count}"]
-        if res.truncated_by_field_limit:
-            parts.append("field_limit=true")
-        if res.truncated_by_depth:
-            parts.append("truncated_by_depth=true")
-        parts.append(f"unresolved={res.unresolved_candidate_count}")
-        if res.unresolved_candidates_omitted:
-            parts.append(f"omitted={res.unresolved_candidates_omitted}")
-        if res.unresolved_candidates_filtered:
-            parts.append(f"filtered={res.unresolved_candidates_filtered}")
-        return ", ".join(parts)
-
     def _build_payload(self, obj: LspStructShape, *, include_sites: bool) -> dict[str, Any]:
         res = obj.result
         payload: dict[str, Any] = {
-            "status": res.status,
+            **_FieldAnswer(res).coverage(),
             "produced_status": res.produced_status,
             "consumed_status": res.consumed_status,
             "workspace_scope": res.workspace_scope,
             "max_depth": res.max_depth,
-            **self._coverage_payload(res),
         }
-        if res.reason:
-            payload["reason"] = res.reason
         if res.query is not None:
             payload["query"] = {
                 "relative_path": res.query.relative_path or res.query.uri,
@@ -1116,26 +1165,7 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
         if contexts is not None:
             payload["site_contexts"] = contexts.serialize()
 
-        if res.unresolved_candidates:
-            payload["unresolved_candidates"] = [
-                {
-                    "relative_path": cand.relative_path or cand.uri,
-                    "line": cand.range["start"]["line"],
-                    "category": cand.category,
-                    "kind": cand.kind,
-                    "expression": cand.expression,
-                    "reason": cand.reason,
-                }
-                for cand in res.unresolved_candidates
-            ]
-        if res.failed_files:
-            payload["failed_files"] = list(res.failed_files)
-        if res.skipped_files:
-            payload["skipped_files"] = list(res.skipped_files)
-        if res.dropped_locations:
-            # Never disclose raw outside/symlinked filesystem paths or URIs in rendered output
-            payload["dropped_locations_count"] = len(res.dropped_locations)
-            payload["dropped_locations"] = [{"reason": d.reason} for d in res.dropped_locations]
+        payload.update(_FieldAnswer(res).details(include_expression=True))
         return payload
 
     @classmethod
@@ -1160,145 +1190,27 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
             return f"{res.query.root_variable}.{res.query.canonical_prefix}"
         return res.query.root_variable
 
-    def render(self, obj: LspStructShape) -> str:
-        budget = self._get_max_answer_chars()
-        if budget <= 0:
-            raise ValueError(f"max_answer_chars must be positive; got: max_answer_chars={budget}")
-
+    def _bodies(self, obj: LspStructShape) -> Iterator[str]:
+        """Prefer the requested tree, then omit sites and flatten field paths."""
         res = obj.result
-        warning = obj.completeness_warning
-        min_warning_budget = len("WARNING:")
-        if warning is not None and budget < min_warning_budget:
-            raise ValueError(
-                f"max_answer_chars must be at least {min_warning_budget} for warning-bearing struct-shape results; "
-                f"got: max_answer_chars={budget}"
-            )
-        target_label = self._query_target_label(res)
-        target_part = f" for {target_label}" if target_label else ""
-
-        def make_compact_tree() -> str:
-            return self._to_json(self._build_payload(obj, include_sites=False))
-
-        def make_flat_path_map() -> str:
-            flat_fields: dict[str, str] = {}
-            self._flatten_fields(res.fields, flat_fields)
-            flat_payload: dict[str, Any] = {
-                "status": res.status,
-                "produced_status": res.produced_status,
-                "consumed_status": res.consumed_status,
-                "target": target_label or None,
-                **self._coverage_payload(res),
-                "fields": flat_fields,
-            }
-            if res.reason:
-                flat_payload["reason"] = res.reason
-            return f"Flat struct shape map:\n{self._to_json(flat_payload)}"
-
-        def make_minimal_summary() -> str:
-            return (
-                f"Struct shape{target_part} ({res.status}, produced={res.produced_status}, "
-                f"consumed={res.consumed_status}) {self.coverage_summary(res)}."
-            )
-
+        yield _FieldAnswer.to_json(self._build_payload(obj, include_sites=obj.include_sites))
         if obj.include_sites:
-            initial_body = self._to_json(self._build_payload(obj, include_sites=True))
-            shortened_factories: list[Callable[[], str]] = [
-                lambda: f"Compact struct shape (sites omitted):\n{make_compact_tree()}",
-                make_flat_path_map,
-                make_minimal_summary,
-            ]
-        else:
-            initial_body = make_compact_tree()
-            shortened_factories = [
-                make_flat_path_map,
-                make_minimal_summary,
-            ]
+            compact = _FieldAnswer.to_json(self._build_payload(obj, include_sites=False))
+            yield f"Compact struct shape (sites omitted):\n{compact}"
 
-        if warning is None:
-            if len(initial_body) <= budget:
-                return initial_body
-            too_long_msg = (
-                f"The answer is too long ({len(initial_body)} characters). "
-                "You can adjust your query or raise the max_answer_chars parameter."
-            )
-            shortened_bodies: list[str] = []
-            for make_body in shortened_factories:
-                body = make_body()
-                shortened_bodies.append(body)
-                candidate = f"{too_long_msg}\n{body}"
-                if len(candidate) <= budget:
-                    return candidate
-            for body in shortened_bodies:
-                if len(body) <= budget:
-                    return body
+        flat_fields: dict[str, str] = {}
+        self._flatten_fields(res.fields, flat_fields)
+        flat = {
+            **_FieldAnswer(res).coverage(),
+            "produced_status": res.produced_status,
+            "consumed_status": res.consumed_status,
+            "target": self._query_target_label(res) or None,
+            "fields": flat_fields,
+        }
+        yield f"Flat struct shape map:\n{_FieldAnswer.to_json(flat)}"
 
-            # keep coverage when the full status or target label exceeds the budget
-            label = f"Struct shape{target_part} ({res.status})"
-            coverage = self.coverage_summary(res)
-            for summary in (f"{label} {coverage}.", f"{res.status} {coverage}", label):
-                if len(summary) <= budget:
-                    return summary
-            return res.status[:budget]
-
-        # Budget-aware WARNING banner reservation: always keep WARNING: and stay <= budget
-        full_initial = f"{warning}\n{initial_body}"
-        if len(full_initial) <= budget:
-            return full_initial
-
-        too_long_msg = (
-            f"The answer is too long ({len(full_initial)} characters). You can adjust your query or raise the max_answer_chars parameter."
-        )
-        shortened_bodies = [make_body() for make_body in shortened_factories]
-
-        # 1. Try shortened tiers with the full WARNING banner
-        for body in shortened_bodies:
-            cand_with_note = f"{warning}\n{too_long_msg}\n{body}"
-            if len(cand_with_note) <= budget:
-                return cand_with_note
-            cand = f"{warning}\n{body}"
-            if len(cand) <= budget:
-                return cand
-
-        # 2. Shorten the WARNING banner (reason first, then status-only) to fit alongside shortened tiers
-        compact_reason = " ".join(res.reason.split()) if res.reason else ""
-        compact_banner = f"WARNING: Struct-shape results are {res.status} (produced={res.produced_status}, consumed={res.consumed_status})"
-        short_banner = f"WARNING: Struct shape is {res.status}"
-        tiny_banner = f"WARNING: {res.status}"
-
-        for body in shortened_bodies:
-            # Try compact_banner + as much reason as fits + body
-            if compact_reason:
-                rem = budget - len(compact_banner) - 1 - len(body)
-                if rem >= 10:
-                    avail = rem - 2  # ": "
-                    snippet = f"{compact_reason[: avail - 3]}..." if len(compact_reason) > avail else compact_reason
-                    cand = f"{compact_banner}: {snippet}\n{body}"
-                    if len(cand) <= budget:
-                        return cand
-            for banner in (compact_banner, short_banner, tiny_banner):
-                cand = f"{banner}\n{body}"
-                if len(cand) <= budget:
-                    return cand
-
-        # prefer complete counts over a clipped reason when the target label is too long
-        coverage_banner = f"{tiny_banner} {self.coverage_summary(res)}"
-        if len(coverage_banner) <= budget:
-            return coverage_banner
-
-        # preserve the warning even when the counts cannot fit
-        if len(warning) <= budget:
-            return warning
-        if len(compact_banner) <= budget:
-            if compact_reason and budget - len(compact_banner) >= 10:
-                avail = budget - len(compact_banner) - 2
-                snippet = f"{compact_reason[: avail - 3]}..." if len(compact_reason) > avail else compact_reason
-                return f"{compact_banner}: {snippet}"
-            return compact_banner
-        if len(short_banner) <= budget:
-            return short_banner
-        if len(tiny_banner) <= budget:
-            return tiny_banner
-        return "WARNING:"
+    def render(self, obj: LspStructShape) -> str:
+        return _FieldAnswer(obj.result).fit(self._get_max_answer_chars(), self._bodies(obj))
 
 
 class LspOutgoingCalls(RepresentableViaRenderer):
@@ -2224,38 +2136,6 @@ class LspApi(FacadeApi):
         lsp_col = TextUtils.codepoint_col_to_utf16_col(line_text, coords.col)
         return coords.line + body_line_numbers[0], lsp_col
 
-    @staticmethod
-    def _format_field_path_completeness_warning(result: FieldPathUsagesResult) -> str | None:
-        if (
-            result.status == "complete"
-            and result.producers.status == "complete"
-            and result.readers.status == "complete"
-            and result.existence_checks.status == "complete"
-        ):
-            return None
-
-        details: list[str] = [
-            f"producers={result.producers.status}[{len(result.producers.items)}]",
-            f"readers={result.readers.status}[{len(result.readers.items)}]",
-            f"existence_checks={result.existence_checks.status}[{len(result.existence_checks.items)}]",
-        ]
-        if result.unresolved_candidates:
-            details.append(f"unresolved_candidates={len(result.unresolved_candidates)}")
-        if result.failed_files:
-            details.append(f"failed_files={len(result.failed_files)}")
-        if result.skipped_files:
-            details.append(f"skipped_files={len(result.skipped_files)}")
-        if result.dropped_locations:
-            details.append(f"dropped_locations={len(result.dropped_locations)}")
-
-        reason_str = ""
-        if result.reason:
-            compact_reason = " ".join(result.reason.split())
-            if len(compact_reason) > 240:
-                compact_reason = f"{compact_reason[:237]}..."
-            reason_str = f": {compact_reason}"
-        return f"WARNING: Field-path results are {result.status} ({', '.join(details)}){reason_str}"
-
     @facade_method(uses_project_server=True, corresponding_tool=FindFieldPathUsagesTool)
     def find_field_path_usages(
         self,
@@ -2267,6 +2147,9 @@ class LspApi(FacadeApi):
     ) -> LspFieldPathUsages:
         r"""
         Finds cross-file struct field-path producers, readers, and existence checks for the field access matched by `regex`.
+
+        The unresolved total includes candidates excluded by project policy.
+        Coverage causes identify affected categories separately from filtered occurrences.
 
         :param relative_path: the relative path to the source file containing the struct field access to trace.
         :param regex: a regular expression with one capturing group matching the target field segment (or literal key).
@@ -2296,36 +2179,7 @@ class LspApi(FacadeApi):
             result = symbol_retriever.find_field_path_usages(target, include_snippets=include_snippets)
 
         renderer = LspFieldPathUsagesRenderer(self._agent, max_answer_chars)
-        completeness_warning = self._format_field_path_completeness_warning(result)
-        return LspFieldPathUsages(
-            result,
-            renderer,
-            completeness_warning=completeness_warning,
-        )
-
-    @staticmethod
-    def _format_struct_shape_completeness_warning(result: StructShapeResult) -> str | None:
-        if result.status == "complete":
-            return None
-        details = [
-            f"produced={result.produced_status}",
-            f"consumed={result.consumed_status}",
-            LspStructShapeRenderer.coverage_summary(result),
-        ]
-        if result.failed_files:
-            details.append(f"failed_files={len(result.failed_files)}")
-        if result.skipped_files:
-            details.append(f"skipped_files={len(result.skipped_files)}")
-        if result.dropped_locations:
-            details.append(f"dropped_locations={len(result.dropped_locations)}")
-
-        reason_str = ""
-        if result.reason:
-            compact_reason = " ".join(result.reason.split())
-            if len(compact_reason) > 240:
-                compact_reason = f"{compact_reason[:237]}..."
-            reason_str = f": {compact_reason}"
-        return f"WARNING: Struct-shape results are {result.status} ({', '.join(details)}){reason_str}"
+        return LspFieldPathUsages(result, renderer)
 
     @facade_method(uses_project_server=True, corresponding_tool=GetStructShapeTool)
     def get_struct_shape(
@@ -2343,6 +2197,7 @@ class LspApi(FacadeApi):
 
         The unresolved count includes examples omitted by the server and examples filtered by the project.
         Field count describes the returned tree. Field and depth limits are reported separately.
+        Coverage causes identify production or consumption limits separately from filtered sites.
 
         :param relative_path: the relative path to the source file containing the struct reference.
         :param regex: a regular expression with one capturing group matching the target struct variable
@@ -2408,13 +2263,7 @@ class LspApi(FacadeApi):
             )
             result = symbol_retriever.get_struct_shape(target, max_depth=max_depth)
         renderer = LspStructShapeRenderer(self._agent, max_answer_chars)
-        completeness_warning = self._format_struct_shape_completeness_warning(result)
-        return LspStructShape(
-            result,
-            renderer,
-            include_sites=include_sites,
-            completeness_warning=completeness_warning,
-        )
+        return LspStructShape(result, renderer, include_sites=include_sites)
 
     @staticmethod
     def _format_outgoing_calls_completeness_warning(result: AuthoritativeOutgoingResult) -> str | None:

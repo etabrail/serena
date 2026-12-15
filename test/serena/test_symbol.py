@@ -1132,12 +1132,32 @@ def test_find_field_path_usages_default_tool_registration_and_jetbrains_exclusio
     assert "find_field_path_usages" in jetbrains_mode.excluded_tools
 
 
+@pytest.mark.parametrize("method", ["find_field_path_usages", "get_struct_shape"])
+def test_field_analysis_reports_why_workspace_indexing_is_required(method: str) -> None:
+    from unittest.mock import MagicMock
+
+    from serena.repl.api.lsp_api import LspFieldPathUsages, LspFieldPathUsagesRenderer, LspStructShape, LspStructShapeRenderer
+    from solidlsp.ls import FieldPathUsagesResult, StructShapeResult
+
+    reason = f"MATLAB workspace indexing (index_workspace) is disabled; {method} is unavailable."
+    budget = 200
+    if method == "find_field_path_usages":
+        usages = FieldPathUsagesResult.unsupported(reason)
+        answer = LspFieldPathUsages(usages, LspFieldPathUsagesRenderer(MagicMock(), budget)).represent()
+    else:
+        shape = StructShapeResult.unsupported(reason)
+        answer = LspStructShape(shape, LspStructShapeRenderer(MagicMock(), budget)).represent()
+    assert len(answer) <= budget
+    assert answer.startswith("WARNING:") and "unsupported" in answer and reason in answer
+
+
 def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path: Path) -> None:
     import json
     from unittest.mock import MagicMock, patch
 
     from serena.repl.api.lsp_api import LspApi, LspFieldPathUsages, LspFieldPathUsagesRenderer
     from solidlsp.ls import (
+        FieldCoverageCause,
         FieldPathCategoryResult,
         FieldPathOccurrence,
         FieldPathQueryInfo,
@@ -1177,7 +1197,9 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
 
     partial_res = FieldPathUsagesResult(
         status="partial",
-        reason="Dynamic field read detected.",
+        coverage_causes=(FieldCoverageCause(kind="unresolved_candidates", affects=("reader",)),),
+        unresolved_candidate_count=1,
+        unresolved_candidates_received=1,
         query=FieldPathQueryInfo(
             uri="file:///repo/run.m",
             relative_path="run.m",
@@ -1206,7 +1228,6 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
         ),
         readers=FieldPathCategoryResult(
             status="partial",
-            reasons=["Dynamic field read at inspect.m:3"],
             items=[
                 FieldPathOccurrence(
                     uri="file:///repo/run.m",
@@ -1234,20 +1255,13 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
             )
         ],
     )
-    warning = LspApi._format_field_path_completeness_warning(partial_res)
-    assert warning is not None
+    renderer = LspFieldPathUsagesRenderer(mock_agent, max_answer_chars=-1)
+    rendered_full = LspFieldPathUsages(partial_res, renderer).represent()
+    warning = rendered_full.split("\n", 1)[0]
     assert warning.startswith("WARNING: Field-path results are partial")
     assert "producers=complete[1]" in warning
     assert "readers=partial[1]" in warning
 
-    full_renderer = LspFieldPathUsagesRenderer(mock_agent, max_answer_chars=-1)
-    full_obj = LspFieldPathUsages(
-        partial_res,
-        full_renderer,
-        completeness_warning=warning,
-    )
-    rendered_full = full_obj.represent()
-    assert rendered_full.startswith(warning + "\n")
     parsed = json.loads(rendered_full.split("\n", 1)[1])
     assert parsed["query"]["line"] == 4
     assert parsed["query"]["canonical_path"] == "cfg.channel.cfoMax"
@@ -1256,10 +1270,36 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
     assert parsed["readers"]["by_file"]["run.m"][0]["via_helper"] == "getField"
     assert len(parsed["unresolved_candidates"]) == 1
 
-    # Tiny max_answer_chars must still preserve the WARNING banner
-    tiny_renderer = LspFieldPathUsagesRenderer(mock_agent, max_answer_chars=60)
-    rendered_tiny = LspFieldPathUsages(partial_res, tiny_renderer, completeness_warning=warning).represent()
-    assert warning in rendered_tiny
+    assert parsed["coverage_causes"] == [{"kind": "unresolved_candidates", "affects": ["reader"]}]
+    assert parsed["unresolved_candidate_count"] == parsed["unresolved_candidates_retained"] == 1
+
+    # a short warning leaves room for complete per-file counts
+    counts_answer = LspFieldPathUsages(partial_res, LspFieldPathUsagesRenderer(mock_agent, 650)).represent()
+    assert len(counts_answer) <= 650 and counts_answer.startswith("WARNING:")
+    counts = json.loads(counts_answer.split("\n")[-1])
+    assert counts["canonical_path"] == "cfg.channel.cfoMax"
+    assert counts["readers"]["per_file"] == {"run.m": 1}
+    assert counts["coverage_causes"] == parsed["coverage_causes"]
+    assert counts["unresolved_candidate_count"] == 1
+
+    # reserve room for both the warning and the server total
+    for budget in (8, 60, 150, 500):
+        renderer = LspFieldPathUsagesRenderer(mock_agent, max_answer_chars=budget)
+        answer = LspFieldPathUsages(partial_res, renderer).represent()
+        assert len(answer) <= budget
+        assert answer.startswith("WARNING:")
+        if budget >= 60:
+            assert "partial" in answer and "unresolved=1" in answer
+
+    # check the unsupported result through the same answer limits
+    for budget in (60, 10_000):
+        unavailable = LspFieldPathUsages(
+            default_res,
+            LspFieldPathUsagesRenderer(mock_agent, budget),
+        ).represent()
+        assert len(unavailable) <= budget
+        assert unavailable.startswith("WARNING:") and "unsupported" in unavailable
+    assert json.loads(unavailable.split("\n", 1)[1])["unsupported_reason"] == default_res.unsupported_reason
 
     # 3. LspApi.find_field_path_usages converts emoji UTF-16 columns and applies containing_symbol_name_path offset
     mock_project = MagicMock()
@@ -2804,6 +2844,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     from serena.tools import GetStructShapeTool, ToolRegistry
     from serena.tools.tools_base import ToolMarkerOptional
     from solidlsp.ls import (
+        FieldCoverageCause,
         FieldPathUnresolvedCandidate,
         SolidLanguageServer,
         StructShapeFieldNode,
@@ -2916,7 +2957,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         unresolved_candidate_count=1,
         unresolved_candidates_received=1,
         status="partial",
-        reason="Dynamic field read cfg.channel.(k) detected in inspect.m while traversing consumer graph.",
+        coverage_causes=(FieldCoverageCause(kind="unresolved_candidates", affects=("consumed",)),),
         query=StructShapeQueryInfo(
             uri="file:///repo/config.m",
             relative_path="config.m",
@@ -2963,10 +3004,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         field_count=2,
         fields={"channel": container_node},
     )
-    assert LspApi._format_struct_shape_completeness_warning(complete_res) is None
-    complete_rendered = LspStructShape(
-        complete_res, LspStructShapeRenderer(mock_agent, -1), include_sites=True, completeness_warning=None
-    ).represent()
+    complete_rendered = LspStructShape(complete_res, LspStructShapeRenderer(mock_agent, -1), include_sites=True).represent()
     assert not complete_rendered.startswith("WARNING:")
     complete_data = json.loads(complete_rendered)
     assert complete_data["status"] == "complete"
@@ -2974,14 +3012,10 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     assert complete_data["unresolved_candidate_count"] == 0
 
     # Partial status: full render with sites vs include_sites=False (starts at tier 2 without sites)
-    warning = LspApi._format_struct_shape_completeness_warning(partial_res)
-    assert warning is not None and warning.startswith("WARNING: Struct-shape results are partial")
+    full_rendered = LspStructShape(partial_res, LspStructShapeRenderer(mock_agent, -1), include_sites=True).represent()
+    warning = full_rendered.split("\n", 1)[0]
+    assert warning.startswith("WARNING: Struct-shape results are partial")
     assert "produced=complete" in warning and "consumed=partial" in warning
-
-    full_rendered = LspStructShape(
-        partial_res, LspStructShapeRenderer(mock_agent, -1), include_sites=True, completeness_warning=warning
-    ).represent()
-    assert full_rendered.startswith(warning + "\n")
     full_parsed = json.loads(full_rendered.split("\n", 1)[1])
     leaf_json = full_parsed["fields"]["channel"]["children"]["cfoMax"]
     assert leaf_json["producers"] == [{"context_id": 0, "line": 5}, {"context_id": 0, "line": 7}]
@@ -3000,9 +3034,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     assert reader_context["conditional"] is True
     assert check_context["syntax_kind"] == "isfield_literal"
 
-    no_sites_rendered = LspStructShape(
-        partial_res, LspStructShapeRenderer(mock_agent, -1), include_sites=False, completeness_warning=warning
-    ).represent()
+    no_sites_rendered = LspStructShape(partial_res, LspStructShapeRenderer(mock_agent, -1), include_sites=False).represent()
     assert no_sites_rendered.startswith(warning + "\n")
     no_sites_parsed = json.loads(no_sites_rendered.split("\n", 1)[1])
     leaf_no_sites = no_sites_parsed["fields"]["channel"]["children"]["cfoMax"]
@@ -3016,26 +3048,29 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     # 4. Progressive tier truncation & budget-aware WARNING reservation (NEVER exceeds max_answer_chars)
     tier2_budget = len(no_sites_rendered) + 60
     assert tier2_budget < len(full_rendered)
-    rendered_t2 = LspStructShape(
-        partial_res, LspStructShapeRenderer(mock_agent, tier2_budget), include_sites=True, completeness_warning=warning
-    ).represent()
+    rendered_t2 = LspStructShape(partial_res, LspStructShapeRenderer(mock_agent, tier2_budget), include_sites=True).represent()
     assert rendered_t2.startswith("WARNING:")
     assert "Compact struct shape (sites omitted):" in rendered_t2
     assert len(rendered_t2) <= tier2_budget
 
     # Flat path map tier
     flat_budget = len(no_sites_rendered) - 10
-    rendered_t3 = LspStructShape(
-        partial_res, LspStructShapeRenderer(mock_agent, flat_budget), include_sites=True, completeness_warning=warning
-    ).represent()
+    rendered_t3 = LspStructShape(partial_res, LspStructShapeRenderer(mock_agent, flat_budget), include_sites=True).represent()
     assert rendered_t3.startswith("WARNING:")
     assert "Flat struct shape map:" in rendered_t3
     assert "channel.cfoMax" in rendered_t3
     flat_parsed = json.loads(rendered_t3.split("Flat struct shape map:\n", 1)[1])
     for data in (full_parsed, no_sites_parsed, flat_parsed):
+        assert data["coverage_causes"] == [{"kind": "unresolved_candidates", "affects": ["consumed"]}]
         assert data["unresolved_candidate_count"] == 1
         assert data["truncated_by_field_limit"] is False
     assert len(rendered_t3) <= flat_budget
+
+    # the same map fits with a shorter warning
+    map_budget = len(rendered_t3) - 1
+    short_map = LspStructShape(partial_res, LspStructShapeRenderer(mock_agent, map_budget)).represent()
+    assert len(short_map) <= map_budget and short_map.startswith("WARNING:")
+    assert json.loads(short_map.split("\n")[-1]) == flat_parsed
 
     # Tight / tiny budgets must ALWAYS preserve WARNING: AND satisfy len(rendered) <= budget
     for small_budget in (260, 180, 120, 80, 40, 20, 8):
@@ -3043,7 +3078,6 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
             partial_res,
             LspStructShapeRenderer(mock_agent, small_budget),
             include_sites=True,
-            completeness_warning=warning,
         ).represent()
         assert rendered_small.startswith("WARNING:"), f"budget={small_budget}: {rendered_small!r}"
         assert len(rendered_small) <= small_budget, f"budget={small_budget}, len={len(rendered_small)}: {rendered_small!r}"
@@ -3052,7 +3086,6 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
             partial_res,
             LspStructShapeRenderer(mock_agent, 8),
             include_sites=True,
-            completeness_warning=warning,
         ).represent()
         == "WARNING:"
     )
@@ -3064,7 +3097,6 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
                 partial_res,
                 LspStructShapeRenderer(mock_agent, invalid_budget),
                 include_sites=True,
-                completeness_warning=warning,
             ).represent()
 
     # retain coverage when the target and the full status description cannot both fit
@@ -3083,6 +3115,17 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         assert "complete" in summary and "fields=1" in summary
         assert "truncated_by_depth=true" in summary and "unresolved=0" in summary
 
+    # depth truncation must not hide whether a helper read was resolved
+    limited = replace(
+        partial_res,
+        max_depth=1,
+        truncated_by_depth=True,
+        field_count=1,
+        fields=trunc_complete.fields,
+    )
+    summary = LspStructShape(limited, LspStructShapeRenderer(mock_agent, 60)).represent()
+    assert len(summary) <= 60 and "fields=1" in summary and "unresolved=1" in summary
+
     # M9: rendered dropped_locations omits raw outside/symlinked filesystem paths
     from solidlsp.ls import DroppedReferenceLocation
 
@@ -3091,7 +3134,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         unresolved_candidate_count=0,
         unresolved_candidates_received=0,
         status="partial",
-        reason="Filtered out 1 location(s).",
+        filtered_occurrence_count=1,
         workspace_scope="closed_world_indexed_workspace",
         query=partial_res.query,
         produced_status="partial",
@@ -3102,12 +3145,10 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         fields={},
         dropped_locations=[DroppedReferenceLocation(uri="file:///secret/outside.m", path="/secret/outside.m", reason="outside_repository")],
     )
-    dropped_warning = LspApi._format_struct_shape_completeness_warning(dropped_res)
     dropped_rendered = LspStructShape(
         dropped_res,
         LspStructShapeRenderer(mock_agent, -1),
         include_sites=True,
-        completeness_warning=dropped_warning,
     ).represent()
     assert "/secret/outside.m" not in dropped_rendered
     dropped_json = json.loads(dropped_rendered.split("\n", 1)[1])
@@ -3115,6 +3156,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     assert dropped_json["dropped_locations_count"] == 1
     assert dropped_json["dropped_locations"] == [{"reason": "outside_repository"}]
     assert dropped_json["unresolved_candidates_filtered"] == 0
+    assert dropped_json["filtered_occurrence_count"] == 1
 
     # preserve the total before sampling and distinguish filtered examples from dropped field sites
     sampled = replace(
@@ -3122,12 +3164,10 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         unresolved_candidate_count=41,
         unresolved_candidates_received=40,
         unresolved_candidates=[],
-        reason="Filtered out 40 locations.",
         dropped_locations=dropped_res.dropped_locations * 40,
     )
-    sampled_warning = LspApi._format_struct_shape_completeness_warning(sampled)
     for budget in (150, 200, 100_000):
-        answer = LspStructShape(sampled, LspStructShapeRenderer(mock_agent, budget), completeness_warning=sampled_warning).represent()
+        answer = LspStructShape(sampled, LspStructShapeRenderer(mock_agent, budget)).represent()
         assert len(answer) <= budget
         assert "unresolved=41" in answer and "omitted=1" in answer and "filtered=40" in answer
     sampled_json = json.loads(answer.split("\n", 1)[1])

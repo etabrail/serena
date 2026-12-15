@@ -12,6 +12,7 @@ import pytest
 from solidlsp import ls_types
 from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 from solidlsp.ls import (
+    FieldCoverageCause,
     HierarchyCycleInfo,
     ImplementationLocationsResult,
     MutationPlanToken,
@@ -33,7 +34,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 16}},
+        "experimental": {"matlabAnalysisProtocol": {"version": 17}},
     }
     caps.update(overrides)
     return caps
@@ -336,7 +337,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 16}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 17}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -404,7 +405,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v16_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_v17_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -464,12 +465,12 @@ def test_matlab_protocol_handshake_accepts_v16_and_serves_workspace_configuratio
         *[
             (
                 {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": version}})},
-                "expected exact version 16",
+                "expected exact version 17",
             )
-            for version in (*range(1, 16), 17, True, "16", 16.5)
+            for version in (*range(1, 17), 18, True, "17", 17.5)
         ],
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 16, "extra": True}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 17, "extra": True}})},
             "malformed",
         ),
         (
@@ -2840,7 +2841,7 @@ def test_field_path_index_workspace_and_started_guards(tmp_path: pathlib.Path) -
     assert res_no_idx.producers.status == "unsupported"
     assert res_no_idx.readers.status == "unsupported"
     assert res_no_idx.existence_checks.status == "unsupported"
-    assert "index_workspace" in (res_no_idx.reason or "")
+    assert "index_workspace" in (res_no_idx.unsupported_reason or "")
     mock_no_idx.send_request.assert_not_called()
 
     # Pre-start server_started=False must raise SolidLSPException before index_workspace short-circuits
@@ -2864,6 +2865,8 @@ def _field_producer_response(tmp_path: pathlib.Path) -> tuple[MatlabLanguageServ
     response: dict[str, Any] = {
         "status": "complete",
         "workspaceScope": "closed_world_indexed_workspace",
+        "unresolvedCandidateCount": 0,
+        "coverageCauses": [],
         "sources": sources,
         "query": {
             "uri": selector.as_uri(),
@@ -2876,7 +2879,6 @@ def _field_producer_response(tmp_path: pathlib.Path) -> tuple[MatlabLanguageServ
         },
         "producers": {
             "status": "complete",
-            "reasons": [],
             "items": [
                 {
                     "uri": producer.as_uri(),
@@ -2889,8 +2891,8 @@ def _field_producer_response(tmp_path: pathlib.Path) -> tuple[MatlabLanguageServ
                 }
             ],
         },
-        "readers": {"status": "complete", "reasons": [], "items": []},
-        "existenceChecks": {"status": "complete", "reasons": [], "items": []},
+        "readers": {"status": "complete", "items": []},
+        "existenceChecks": {"status": "complete", "items": []},
         "unresolvedCandidates": [],
         "failedFiles": [],
         "skippedFiles": [],
@@ -3103,6 +3105,43 @@ def test_field_path_snippet_uses_the_verified_buffer(tmp_path: pathlib.Path) -> 
         ls.request_field_path_usages_with_status(target)
 
 
+def test_field_path_keeps_all_candidates_when_a_producer_is_filtered(tmp_path: pathlib.Path) -> None:
+    """Field usage can return more than 40 candidates independently of excluded occurrences."""
+    ls, target, producer, response = _field_producer_response(tmp_path)
+
+    # provide a separate, verified source with 41 dynamic reads
+    reads = producer.with_name("dynamic.m")
+    expressions = [f"c.(k{i})" for i in range(41)]
+    reads.write_text("".join(f"{expr};\n" for expr in expressions), encoding="utf-8")
+    response["sources"].append(_make_closed_source_record(reads))
+    response["status"] = "partial"
+    response["readers"]["status"] = "partial"
+    response["coverageCauses"] = [{"kind": "unresolved_candidates", "affects": ["reader"]}]
+    response["unresolvedCandidateCount"] = len(expressions)
+    response["unresolvedCandidates"] = [
+        {
+            "uri": reads.as_uri(),
+            "range": {"start": {"line": i, "character": 0}, "end": {"line": i, "character": len(expr)}},
+            "expression": expr,
+            "category": "reader",
+            "kind": "dynamic_field_access",
+            "reason": f"Dynamic read of {expr}.",
+        }
+        for i, expr in enumerate(expressions)
+    ]
+
+    # exclude a known producer without changing the server's findings
+    cast(Any, ls).is_ignored_path = Mock(side_effect=lambda path, **_kwargs: path == producer.name)
+    result = ls.request_field_path_usages_with_status(target)
+    assert result.producers.status == result.readers.status == "partial"
+    assert result.existence_checks.status == "complete"
+    assert result.coverage_causes == (FieldCoverageCause(kind="unresolved_candidates", affects=("reader",)),)
+    assert result.filtered_occurrence_count == 1
+    assert result.unresolved_candidate_count == result.unresolved_candidates_received == 41
+    assert result.unresolved_candidates_omitted == result.unresolved_candidates_filtered == 0
+    assert [candidate.expression for candidate in result.unresolved_candidates] == expressions
+
+
 def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) -> None:
     ls, mock_server, _ = _start_mock_matlab_server(
         tmp_path,
@@ -3129,9 +3168,11 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
 
     valid_range = {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 3}}
     src_record = _make_closed_source_record(src_file)
-    base_payload = {
+    base_payload: dict[str, Any] = {
         "status": "complete",
         "workspaceScope": "closed_world_indexed_workspace",
+        "unresolvedCandidateCount": 0,
+        "coverageCauses": [],
         "sources": [src_record],
         "query": {
             "uri": src_uri,
@@ -3144,7 +3185,6 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
         },
         "producers": {
             "status": "complete",
-            "reasons": [],
             "items": [
                 {
                     "uri": src_uri,
@@ -3157,8 +3197,8 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
                 }
             ],
         },
-        "readers": {"status": "complete", "reasons": [], "items": []},
-        "existenceChecks": {"status": "complete", "reasons": [], "items": []},
+        "readers": {"status": "complete", "items": []},
+        "existenceChecks": {"status": "complete", "items": []},
         "unresolvedCandidates": [],
         "failedFiles": [],
         "skippedFiles": [],
@@ -3183,7 +3223,6 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
         "sources": [src_record, outside_record, _make_closed_source_record(ignored_file)],
         "readers": {
             "status": "complete",
-            "reasons": [],
             "items": [
                 {
                     "uri": outside_uri,
@@ -3219,6 +3258,8 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
     assert res_dropped.readers.status == "partial"
     assert res_dropped.readers.items == []
     assert len(res_dropped.dropped_locations) == 2
+    assert res_dropped.filtered_occurrence_count == 2
+    assert res_dropped.unresolved_candidate_count == 0
 
     # 3. Dropped query location -> unsupported with dropped_locations populated
     payload_outside_query = {
@@ -3232,14 +3273,16 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
     assert len(res_q_drop.dropped_locations) == 1
     assert res_q_drop.dropped_locations[0].reason == "outside_repository"
 
-    # a filtered location can also appear in the server's aggregate reasons
+    # retain the server total even if the only candidate is excluded
+    reader_cause = {"kind": "unresolved_candidates", "affects": ["reader"]}
     excluded_reason = "Dynamic read of privateConfig.(key) in outside.m."
-    payload_partial_cand_drop = {
+    payload_partial_cand_drop: dict[str, Any] = {
         **base_payload,
         "sources": [src_record, outside_record],
         "status": "partial",
-        "reason": excluded_reason,
-        "readers": {"status": "partial", "reasons": [excluded_reason], "items": []},
+        "unresolvedCandidateCount": 1,
+        "coverageCauses": [reader_cause],
+        "readers": {"status": "partial", "items": []},
         "unresolvedCandidates": [
             {
                 "uri": outside_uri,
@@ -3259,29 +3302,51 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
     assert res_p_drop.readers.status == "partial"
     assert res_p_drop.unresolved_candidates == []
     assert len(res_p_drop.dropped_locations) == 1
-    assert (res_p_drop.reason or "").startswith("Filtered out 1 location(s)")
-    assert len(res_p_drop.readers.reasons) == 1
-    assert res_p_drop.readers.reasons[0].startswith("Filtered out 1")
-    assert "privateConfig" not in (res_p_drop.reason or "")
-    assert "privateConfig" not in res_p_drop.readers.reasons[0]
+    assert res_p_drop.unresolved_candidate_count == 1
+    assert res_p_drop.unresolved_candidates_received == 1
+    assert res_p_drop.unresolved_candidates_filtered == 1
+    assert res_p_drop.unresolved_candidates_omitted == 0
+    assert res_p_drop.filtered_occurrence_count == 0
+    assert res_p_drop.coverage_causes == (FieldCoverageCause(kind="unresolved_candidates", affects=("reader",)),)
+    assert "privateConfig" not in repr(res_p_drop)
 
-    # A partial category can repeat an excluded expression without losing any sites of its own.
+    # workspace causes apply to all three categories independently of source admission
+    all_categories = ["producer", "reader", "existence_check"]
+    for kind in ("workspace_discovery", "release_unavailable"):
+        mock_server.send_request.return_value = {
+            **payload_partial_cand_drop,
+            "producers": {**base_payload["producers"], "status": "partial"},
+            "existenceChecks": {"status": "partial", "items": []},
+            "coverageCauses": [reader_cause, {"kind": kind, "affects": all_categories}],
+        }
+        mixed = ls.request_field_path_usages_with_status(target)
+        assert mixed.producers.status == mixed.readers.status == mixed.existence_checks.status == "partial"
+        assert mixed.unresolved_candidates_filtered == 1
+        assert {(cause.kind, cause.affects) for cause in mixed.coverage_causes} == {
+            ("unresolved_candidates", ("reader",)),
+            (kind, tuple(all_categories)),
+        }
+
+    # upstream uncertainty also affects downstream readers and checks
     mock_server.send_request.return_value = {
         **payload_partial_cand_drop,
-        "producers": {"status": "partial", "reasons": [excluded_reason], "items": []},
+        "producers": {**base_payload["producers"], "status": "partial"},
+        "existenceChecks": {"status": "partial", "items": []},
+        "coverageCauses": [{"kind": "unresolved_candidates", "affects": all_categories}],
+        "unresolvedCandidates": [{**payload_partial_cand_drop["unresolvedCandidates"][0], "category": "producer"}],
     }
-    mixed = ls.request_field_path_usages_with_status(target)
-    assert mixed.producers.status == "partial"
-    assert len(mixed.producers.reasons) == 1
-    assert "privateConfig" not in mixed.producers.reasons[0]
-    assert "Filtered out 1" not in mixed.producers.reasons[0]
+    propagated = ls.request_field_path_usages_with_status(target)
+    assert propagated.coverage_causes[0].affects == ("producer", "reader", "existence_check")
+    assert propagated.readers.status == propagated.existence_checks.status == "partial"
 
     # a response without locations needs an empty table, including when diagnostics mention a file
-    unsupported_category = {"status": "unsupported", "reasons": ["Not a field."], "items": []}
+    unsupported_category = {"status": "unsupported", "items": []}
     unsupported = {
         "status": "unsupported",
         "workspaceScope": "closed_world_indexed_workspace",
-        "reason": "Not a field.",
+        "unresolvedCandidateCount": 0,
+        "coverageCauses": [],
+        "unsupportedReason": "Not a field.",
         "producers": unsupported_category,
         "readers": unsupported_category,
         "existenceChecks": unsupported_category,
@@ -3291,7 +3356,9 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
         "sources": [],
     }
     mock_server.send_request.return_value = unsupported
-    assert ls.request_field_path_usages_with_status(target).status == "unsupported"
+    unsupported_result = ls.request_field_path_usages_with_status(target)
+    assert unsupported_result.status == "unsupported"
+    assert unsupported_result.unsupported_reason == "Not a field."
 
     # 4. Strict schema validation rejects contradictory / malformed payloads (#20)
     bad_payloads: list[object] = [
@@ -3303,27 +3370,41 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
         {**base_payload, "status": "complete", "failedFiles": ["a.m"]},
         {**base_payload, "failedFiles": None},
         {k: v for k, v in base_payload.items() if k != "skippedFiles"},
-        {**base_payload, "status": "partial", "reason": "no concrete cause"},
-        {**base_payload, "status": "partial", "reason": "missing cat reason", "readers": {"status": "partial", "reasons": [], "items": []}},
+        {**base_payload, "status": "partial"},
+        {**base_payload, "status": "partial", "readers": {"status": "partial", "items": []}},
+        {**base_payload, "readers": {"status": "complete", "reasons": [], "items": []}},
+        {key: value for key, value in base_payload.items() if key != "coverageCauses"},
+        {key: value for key, value in base_payload.items() if key != "unresolvedCandidateCount"},
+        {**base_payload, "unresolvedCandidateCount": False},
+        {**payload_partial_cand_drop, "unresolvedCandidateCount": 2},
+        {**payload_partial_cand_drop, "coverageCauses": [reader_cause, reader_cause]},
+        {**payload_partial_cand_drop, "coverageCauses": [{"kind": "unknown", "affects": ["reader"]}]},
+        {**payload_partial_cand_drop, "coverageCauses": [{**reader_cause, "affects": []}]},
+        {**payload_partial_cand_drop, "coverageCauses": [{**reader_cause, "affects": ["reader", "reader"]}]},
+        {**payload_partial_cand_drop, "coverageCauses": [{**reader_cause, "affects": ["consumed"]}]},
+        {**payload_partial_cand_drop, "coverageCauses": [{**reader_cause, "expression": "c.(k)"}]},
+        {**payload_partial_cand_drop, "failedFiles": ["a.m"]},
+        {**payload_partial_cand_drop, "skippedFiles": ["b.m"]},
+        {**payload_partial_cand_drop, "coverageCauses": [reader_cause, {"kind": "workspace_discovery", "affects": ["reader"]}]},
+        {key: value for key, value in unsupported.items() if key != "unsupportedReason"},
         {
             **base_payload,
             "status": "unsupported",
-            "reason": "bad",
+            "unsupportedReason": "bad",
             "producers": base_payload["producers"],
         },
         {
             **base_payload,
             "status": "unsupported",
-            "reason": "mixed unsupported and complete",
-            "producers": {"status": "unsupported", "reasons": ["bad"], "items": []},
-            "readers": {"status": "complete", "reasons": [], "items": []},
-            "existenceChecks": {"status": "unsupported", "reasons": ["bad"], "items": []},
+            "unsupportedReason": "mixed unsupported and complete",
+            "producers": {"status": "unsupported", "items": []},
+            "readers": {"status": "complete", "items": []},
+            "existenceChecks": {"status": "unsupported", "items": []},
         },
         {
             **base_payload,
             "producers": {
                 "status": "complete",
-                "reasons": [],
                 "items": [{**base_payload["producers"]["items"][0], "conditional": 1}],
             },
         },
@@ -3331,7 +3412,6 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
             **base_payload,
             "producers": {
                 "status": "complete",
-                "reasons": [],
                 "items": [{**base_payload["producers"]["items"][0], "syntaxKind": "bogus_syntax"}],
             },
         },
@@ -3339,15 +3419,15 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
             **base_payload,
             "producers": {
                 "status": "complete",
-                "reasons": [],
                 "items": [{**base_payload["producers"]["items"][0], "matchRole": "bogus_role"}],
             },
         },
         {
             **base_payload,
             "status": "partial",
-            "reason": "bad cand kind",
-            "readers": {"status": "partial", "reasons": ["bad"], "items": []},
+            "unresolvedCandidateCount": 1,
+            "coverageCauses": [reader_cause],
+            "readers": {"status": "partial", "items": []},
             "unresolvedCandidates": [
                 {
                     "uri": src_uri,
@@ -3374,7 +3454,6 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
             **base_payload,
             "producers": {
                 "status": "complete",
-                "reasons": [],
                 "items": [{**base_payload["producers"]["items"][0], "syntaxKind": ["bad"]}],
             },
         },
@@ -3382,22 +3461,22 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
             **base_payload,
             "producers": {
                 "status": "complete",
-                "reasons": [],
                 "items": [{**base_payload["producers"]["items"][0], "matchRole": {"bad": 1}}],
             },
         },
         {
             **base_payload,
             "status": "partial",
-            "reason": "bad unhashable cand category",
-            "readers": {"status": "partial", "reasons": ["bad"], "items": []},
+            "unresolvedCandidateCount": 1,
+            "coverageCauses": [reader_cause],
+            "readers": {"status": "partial", "items": []},
             "unresolvedCandidates": [
                 {
                     "uri": src_uri,
                     "range": valid_range,
                     "expression": "c.(k)",
                     "category": ["reader"],
-                    "kind": "dynamic_field",
+                    "kind": "dynamic_field_access",
                     "reason": "bad",
                 }
             ],
@@ -3405,8 +3484,9 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
         {
             **base_payload,
             "status": "partial",
-            "reason": "bad unhashable cand kind",
-            "readers": {"status": "partial", "reasons": ["bad"], "items": []},
+            "unresolvedCandidateCount": 1,
+            "coverageCauses": [reader_cause],
+            "readers": {"status": "partial", "items": []},
             "unresolvedCandidates": [
                 {
                     "uri": src_uri,
@@ -5479,7 +5559,7 @@ def test_struct_shape_index_workspace_max_depth_and_started_guards(tmp_path: pat
         ls_no_idx.request_struct_shape_with_status(target, max_depth=0)
     no_idx_res = ls_no_idx.request_struct_shape_with_status(target)
     assert no_idx_res.status == "unsupported"
-    assert "index_workspace" in (no_idx_res.reason or "")
+    assert "index_workspace" in (no_idx_res.unsupported_reason or "")
     mock_no_idx.send_request.assert_not_called()
 
     ls_no_idx.server_started = False
@@ -5554,6 +5634,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         "truncatedByDepth": False,
         "truncatedByFieldLimit": False,
         "unresolvedCandidateCount": 0,
+        "coverageCauses": [],
         "fieldCount": 2,
         "fields": {
             "channel": {
@@ -5612,7 +5693,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     unbound_payload = copy.deepcopy(base_payload)
     unbound_payload["status"] = "partial"
     unbound_payload["producedStatus"] = "partial"
-    unbound_payload["reason"] = "Parameter has no callers."
+    unbound_payload["coverageCauses"] = [{"kind": "unresolved_candidates", "affects": ["produced"]}]
     unbound_payload["unresolvedCandidateCount"] = 1
     unbound_payload["unresolvedCandidates"] = [
         {
@@ -5635,7 +5716,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     unsupported = {
         **base_payload,
         "status": "unsupported",
-        "reason": "No struct at the selection.",
+        "unsupportedReason": "No struct at the selection.",
         "producedStatus": "unsupported",
         "consumedStatus": "unsupported",
         "fieldCount": 0,
@@ -5672,7 +5753,16 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         mut(lambda d: d.pop("truncatedByFieldLimit")),
         mut(lambda d: d.pop("unresolvedCandidateCount")),
         mut(lambda d: d.update(truncatedByFieldLimit=0)),
-        mut(lambda d: d.update(truncatedByFieldLimit=True, status="partial", reason="Limit", producedStatus="partial")),
+        mut(
+            lambda d: d.update(
+                truncatedByFieldLimit=True,
+                status="partial",
+                producedStatus="partial",
+                consumedStatus="partial",
+                coverageCauses=[{"kind": "field_limit", "affects": ["produced", "consumed"]}],
+            )
+        ),
+        mut(lambda d: d.pop("coverageCauses")),
         mut(lambda d: d.update(unresolvedCandidateCount=False)),
         mut(lambda d: d.update(unresolvedCandidateCount=0.0)),
         mut(lambda d: d.update(unresolvedCandidateCount=-1)),
@@ -5681,6 +5771,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         {
             **unbound_payload,
             "status": "unsupported",
+            "unsupportedReason": "Unsupported selection.",
             "producedStatus": "unsupported",
             "consumedStatus": "unsupported",
             "fields": {},
@@ -5697,22 +5788,25 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         ),
         mut(lambda d: d.update(workspaceScope="wrong")),
         # complete forbids reason / failedFiles / skippedFiles / unresolvedCandidates / non-complete categories / partial node
-        mut(lambda d: d.update(reason="not allowed")),
+        mut(lambda d: d.update(unsupportedReason="not allowed")),
         mut(lambda d: d.update(failedFiles=["a.m"])),
         mut(lambda d: d.update(skippedFiles=["a.m"])),
         mut(lambda d: d.update(producedStatus="partial")),
         mut(lambda d: d.update(consumedStatus="partial")),
         mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(status="partial")),
-        # partial requires reason, forbids unsupported categories, requires >=1 partial cause
+        # partial results require causes for affected dimensions
         mut(lambda d: d.update(status="partial")),
-        mut(lambda d: d.update(status="partial", reason="no partial cause")),
-        mut(lambda d: d.update(status="partial", reason="has unsupported", producedStatus="unsupported")),
-        # unsupported requires a reason and an empty result
-        {key: value for key, value in unsupported.items() if key != "reason"},
+        {**unbound_payload, "producedStatus": "unsupported"},
+        {**unbound_payload, "coverageCauses": []},
+        {**unbound_payload, "coverageCauses": [{"kind": "unresolved_candidates", "affects": ["producer"]}]},
+        {**unbound_payload, "coverageCauses": [{"kind": "analysis_incomplete", "affects": ["produced"]}]},
+        {**unbound_payload, "coverageCauses": [{"kind": "unresolved_candidates", "affects": ["consumed"]}]},
+        # unsupported selections need an explanation and an empty result
+        {key: value for key, value in unsupported.items() if key != "unsupportedReason"},
         {key: value for key, value in unsupported.items() if key != "siteContexts"},
         {**unsupported, "producedStatus": "partial"},
         {**unsupported, "truncatedByDepth": True},
-        mut(lambda d: d.update(status="unsupported", reason="x", producedStatus="unsupported", consumedStatus="unsupported")),
+        mut(lambda d: d.update(status="unsupported", unsupportedReason="x", producedStatus="unsupported", consumedStatus="unsupported")),
         # never / false existence check forbids counts & sites
         mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(produced="never")),
         mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(consumed="never")),
@@ -5772,7 +5866,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     assert res_pdrop.fields["channel"].children["cfoMax"].status == "partial"
     assert res_pdrop.fields["channel"].children["cfoMax"].producers == []
     assert len(res_pdrop.dropped_locations) == 2
-    assert "Filtered out 2 location" in (res_pdrop.reason or "")
+    assert res_pdrop.filtered_occurrence_count == 2
     assert res_pdrop.fields["channel"].children["cfoMax"].readers[0].context.relative_path == "use.m"
 
     # 4b. Untrusted project: symlinked reader site inside child -> downgrades child, parent, consumed_status, overall status ONLY (produced stays complete)
@@ -5817,23 +5911,23 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     assert res_outside.produced_status == "partial"
     assert res_outside.consumed_status == "complete"
 
-    # 4e. Dropped unresolved candidate downgrades by candidate.category
+    # count a filtered unresolved reader separately from excluded read sites
     ls.config = dataclasses.replace(ls.config, is_project_trusted=False)
     cand_drop_payload = mut(
         lambda d: d.update(
             status="partial",
-            reason="Dynamic read",
-            consumedStatus="complete",
+            coverageCauses=[{"kind": "unresolved_candidates", "affects": ["consumed"]}],
+            consumedStatus="partial",
             producedStatus="complete",
             unresolvedCandidateCount=1,
             unresolvedCandidates=[
                 {
                     "uri": ignored_file.as_uri(),
                     "range": r0,
-                    "expression": "cfg.(k)",
+                    "expression": "secretIgnoredExpr.(dynKey)",
                     "category": "reader",
                     "kind": "dynamic_field_access",
-                    "reason": "Dynamic read",
+                    "reason": 'Dynamic field read "secretIgnoredExpr.(dynKey)".',
                 }
             ],
         )
@@ -5858,37 +5952,29 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     assert res_qdrop.status == "unsupported"
     assert res_qdrop.unresolved_candidate_count == 0
     assert res_qdrop.truncated_by_field_limit is False
-    assert "Query location was filtered out" in (res_qdrop.reason or "")
+    assert "Query location was filtered out" in (res_qdrop.unsupported_reason or "")
     assert len(res_qdrop.dropped_locations) == 1
 
-    # 5. M9: filtered candidate's raw source-bearing MLS reason MUST NOT leak through sanitized summary
-    ls.config = dataclasses.replace(ls.config, is_project_trusted=False)
-    leak_payload = mut(
-        lambda d: d.update(
-            status="partial",
-            reason='Dynamic field read "secretIgnoredExpr.(dynKey)" in ignored/hidden.m.',
-            consumedStatus="partial",
-            producedStatus="complete",
-            unresolvedCandidateCount=1,
-            unresolvedCandidates=[
-                {
-                    "uri": ignored_file.as_uri(),
-                    "range": r0,
-                    "expression": "secretIgnoredExpr.(dynKey)",
-                    "category": "reader",
-                    "kind": "dynamic_field_access",
-                    "reason": 'Dynamic field read "secretIgnoredExpr.(dynKey)".',
-                }
+    # preserve an independent workspace cause when the example is excluded
+    for kind in ("workspace_discovery", "release_unavailable"):
+        mock_server.send_request.return_value = {
+            **cand_drop_payload,
+            "producedStatus": "partial",
+            "coverageCauses": [
+                *cand_drop_payload["coverageCauses"],
+                {"kind": kind, "affects": ["produced", "consumed"]},
             ],
-        )
-    )
-    leak_payload["sources"].append(_make_closed_source_record(ignored_file))
-    mock_server.send_request.return_value = leak_payload
-    res_sanitized = ls.request_struct_shape_with_status(target)
-    assert res_sanitized.status == "partial"
-    assert res_sanitized.unresolved_candidates == []
-    assert "secretIgnoredExpr" not in (res_sanitized.reason or "")
-    assert "Filtered out 1 location" in (res_sanitized.reason or "")
+        }
+        mixed_shape = ls.request_struct_shape_with_status(target)
+        assert mixed_shape.status == "partial"
+        assert mixed_shape.unresolved_candidates == []
+        assert mixed_shape.unresolved_candidates_filtered == 1
+        assert mixed_shape.filtered_occurrence_count == 0
+        assert {(cause.kind, cause.affects) for cause in mixed_shape.coverage_causes} == {
+            ("unresolved_candidates", ("consumed",)),
+            (kind, ("produced", "consumed")),
+        }
+        assert "secretIgnoredExpr" not in repr(mixed_shape)
 
     # 6. M10: response maxDepth and query.uri MUST match originating request
     # 6a. Empty complete struct with mismatched maxDepth=2 for requested max_depth=4 is rejected
@@ -5903,6 +5989,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         "truncatedByDepth": False,
         "truncatedByFieldLimit": False,
         "unresolvedCandidateCount": 0,
+        "coverageCauses": [],
         "siteContexts": [],
         "fieldCount": 0,
         "fields": {},
@@ -5968,7 +6055,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     capped_40["status"] = "partial"
     capped_40["producedStatus"] = "partial"
     capped_40["consumedStatus"] = "partial"
-    capped_40["reason"] = "Dynamic access."
+    capped_40["coverageCauses"] = [{"kind": "unresolved_candidates", "affects": ["produced", "consumed"]}]
     capped_40["unresolvedCandidateCount"] = 41
     capped_40["sources"] = [cfg_record, _make_closed_source_record(candidate_file)]
     examples = [
@@ -5991,7 +6078,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     assert res_40.unresolved_candidates_omitted == 1
     assert res_40.unresolved_candidates_filtered == 0
 
-    # keep server omissions separate from excluded examples when project policy replaces the reason
+    # keep server omissions separate from excluded examples
     mixed = {
         **capped_40,
         "unresolvedCandidates": [cand_drop_payload["unresolvedCandidates"][0], *examples[1:]],
@@ -6036,7 +6123,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     payload_500["status"] = "partial"
     payload_500["producedStatus"] = "partial"
     payload_500["consumedStatus"] = "partial"
-    payload_500["reason"] = "Struct shape exceeded maximum returned field node cap (500)."
+    payload_500["coverageCauses"] = [{"kind": "field_limit", "affects": ["produced", "consumed"]}]
     payload_500["truncatedByFieldLimit"] = True
     payload_500["fieldCount"] = 500
     payload_500["fields"] = fields_500
@@ -6045,6 +6132,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     assert res_500.status == "partial"
     assert res_500.field_count == 500
     assert res_500.truncated_by_field_limit is True
+    assert res_500.coverage_causes == (FieldCoverageCause(kind="field_limit", affects=("produced", "consumed")),)
 
     mock_server.send_request.return_value = {**empty_ok, "fieldCount": 500, "fields": fields_500, "truncatedByFieldLimit": True}
     with pytest.raises(SolidLSPException, match="truncatedByFieldLimit"):
@@ -6196,6 +6284,7 @@ def test_field_analysis_respects_project_policy_before_sending(
             "truncatedByDepth": False,
             "truncatedByFieldLimit": False,
             "unresolvedCandidateCount": 0,
+            "coverageCauses": [],
             "siteContexts": [],
             "fieldCount": 0,
             "fields": {},
@@ -6300,7 +6389,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
     }
 
-    # 1. Maintained client sending Serena's real capabilities negotiates protocol v16 and routes custom RPCs
+    # 1. Maintained client sending Serena's real capabilities negotiates protocol v17 and routes custom RPCs
     serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
     srv_ok = spawn_bundle()
     try:
@@ -6311,8 +6400,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 16
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 16}}
+        assert session.version == 17
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 17}}
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
@@ -6358,7 +6447,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         srv_ok.stop()
 
     # 2. Other protocol versions are rejected with InvalidParams
-    for rejected_version in (*range(1, 16), 17):
+    for rejected_version in (*range(1, 17), 18):
         srv_bad = spawn_bundle()
         try:
             with pytest.raises(SolidLSPException) as exc_info:
@@ -6991,12 +7080,12 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         assert "out = obj.Prop + 10;" in helper_file.read_text(encoding="utf-8")
         assert widget_file.read_bytes() == widget_bytes
 
-        # 9. Shared v16 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
-        v16_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v16.json"
-        assert v16_fixture_path.is_file(), f"Shared v16 fixture missing at {v16_fixture_path}"
-        v16_fixture = json.loads(v16_fixture_path.read_text(encoding="utf-8"))
-        assert v16_fixture["protocolVersion"] == 16
-        vectors = v16_fixture["vectors"]
+        # 9. Shared v17 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
+        v17_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v17.json"
+        assert v17_fixture_path.is_file(), f"Shared v17 fixture missing at {v17_fixture_path}"
+        v17_fixture = json.loads(v17_fixture_path.read_text(encoding="utf-8"))
+        assert v17_fixture["protocolVersion"] == 17
+        vectors = v17_fixture["vectors"]
 
         bom_crlf_vec = vectors["bom_crlf"]
         bom_crlf_file = repo_root / "src" / "bomCrlfVec.m"
@@ -7345,8 +7434,8 @@ def test_runtime_matlab_query_symbols_attempt_budget(tmp_path: pathlib.Path) -> 
         assert not ls.server.is_running()
 
 
-def test_v16_external_target_contract(tmp_path: pathlib.Path) -> None:
-    """Validate strict v16 externalTarget wire decoding, callability, and workspace admission."""
+def test_v17_external_target_contract(tmp_path: pathlib.Path) -> None:
+    """Validate strict v17 externalTarget wire decoding, callability, and workspace admission."""
     import hashlib
 
     import pathspec
@@ -7855,7 +7944,7 @@ def test_v16_external_target_contract(tmp_path: pathlib.Path) -> None:
         ls._match_workspace_folder = orig_match  # type: ignore[method-assign]
 
 
-def test_v16_partial_implementation_target(tmp_path: pathlib.Path) -> None:
+def test_v17_partial_implementation_target(tmp_path: pathlib.Path) -> None:
     """Permit omitted target on partial implementations only with unresolved superclass evidence."""
     from solidlsp.navigation import BoundPositionTarget, MetadataExternalTarget, NavigationPosition
 

@@ -312,9 +312,11 @@ class FindFieldPathUsagesTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         :param containing_symbol_name_path: optional name path of a containing symbol whose body shall be searched
             instead of the full file.
         :param include_snippets: whether to include a 1-line source snippet for each reported occurrence. Default False.
-        :param max_answer_chars: max result length; -1 for default.
-        :return: compact JSON grouped by category (`producers`, `readers`, `existence_checks`) and file with
-            0-based line numbers and explicit completeness metadata.
+        :param max_answer_chars: maximum answer length including warnings. Use -1 for the default.
+            Incomplete results need at least 8 characters for a warning.
+        :return: field usages by category and file with zero-based line numbers. Coverage causes identify
+            affected categories. The unresolved total includes filtered candidates. Filtered occurrences
+            are counted separately. Small limits return a summary.
         """
         relative_path = self._sanitize_input_param(relative_path)
         regex = self._sanitize_input_param(regex)
@@ -404,8 +406,10 @@ class GetStructShapeTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         :param include_sites: whether to include representative producers, readers and existence checks.
             Each site gives a zero-based ``line`` and a zero-based ``context_id`` that indexes ``site_contexts``.
             Each context gives the project-relative path, expression, scope and syntax information. Default True.
-        :param max_answer_chars: max result length; -1 for default.
-        :return: compact JSON describing the unified struct contract tree and tri-state completeness metadata.
+        :param max_answer_chars: maximum answer length including warnings. Use -1 for the default.
+            Incomplete results need at least 8 characters for a warning.
+        :return: field tree and coverage causes. The unresolved total includes omitted and filtered
+            candidates. Filtered sites are counted separately. Small limits return a summary.
         """
         relative_path = self._sanitize_input_param(relative_path)
         regex = self._sanitize_input_param(regex)
