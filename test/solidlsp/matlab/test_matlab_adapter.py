@@ -31,7 +31,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 8}},
+        "experimental": {"matlabAnalysisProtocol": {"version": 9}},
     }
     caps.update(overrides)
     return caps
@@ -334,7 +334,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 8}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 9}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -404,7 +404,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v8_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_v9_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -463,46 +463,54 @@ def test_matlab_protocol_handshake_accepts_v8_and_serves_workspace_configuration
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 1}})},
-            "expected exact version 8",
+            "expected exact version 9",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 2}})},
-            "expected exact version 8",
+            "expected exact version 9",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 3}})},
-            "expected exact version 8",
+            "expected exact version 9",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 4}})},
-            "expected exact version 8",
+            "expected exact version 9",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 5}})},
-            "expected exact version 8",
+            "expected exact version 9",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 6}})},
-            "expected exact version 8",
+            "expected exact version 9",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 7}})},
-            "expected exact version 8",
+            "expected exact version 9",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 9}})},
-            "expected exact version 8",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 8}})},
+            "expected exact version 9",
+        ),
+        (
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 10}})},
+            "expected exact version 9",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": True}})},
-            "expected exact version 8",
+            "expected exact version 9",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "8"}})},
-            "expected exact version 8",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "9"}})},
+            "expected exact version 9",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 8, "extra": True}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 9.5}})},
+            "expected exact version 9",
+        ),
+        (
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 9, "extra": True}})},
             "malformed",
         ),
         (
@@ -1489,7 +1497,7 @@ def test_matlab_implementations_with_status_complete_partial_unsupported_and_dro
     # 5. External target keeps admitted local workspace implementations
     server.send_request.return_value = {
         "status": "complete",
-        "target": {"kind": "external", "externalTarget": {"qualifiedName": "CustomTestBase", "kind": "class"}},
+        "target": {"kind": "external", "externalTarget": {"origin": "metadata", "qualifiedName": "CustomTestBase", "kind": "class"}},
         "implementationIds": ["ent_sub"],
         "entities": [sub_ent],
         "sources": [sub_src],
@@ -1690,7 +1698,10 @@ def test_matlab_implementations_v7_external_target_workspace_containment_and_par
     # 1. External target pointing to ignored workspace file -> ValueError (ignored_path)
     server.send_request.return_value = {
         "status": "complete",
-        "target": {"kind": "external", "externalTarget": {"qualifiedName": "SecretBase", "kind": "class", "uri": ignored_base.as_uri()}},
+        "target": {
+            "kind": "external",
+            "externalTarget": {"origin": "file", "qualifiedName": "SecretBase", "kind": "class", "uri": ignored_base.as_uri()},
+        },
         "implementationIds": ["ent_sub"],
         "entities": [sub_ent],
         "sources": [sub_src],
@@ -1705,7 +1716,10 @@ def test_matlab_implementations_v7_external_target_workspace_containment_and_par
     # 2. External target pointing to admitted workspace file -> SolidLSPException (protocol error)
     server.send_request.return_value = {
         "status": "complete",
-        "target": {"kind": "external", "externalTarget": {"qualifiedName": "Base", "kind": "class", "uri": base_file.as_uri()}},
+        "target": {
+            "kind": "external",
+            "externalTarget": {"origin": "file", "qualifiedName": "Base", "kind": "class", "uri": base_file.as_uri()},
+        },
         "implementationIds": ["ent_sub"],
         "entities": [sub_ent],
         "sources": [sub_src],
@@ -1720,7 +1734,10 @@ def test_matlab_implementations_v7_external_target_workspace_containment_and_par
     # 3. Genuine outside-repository external target URI -> admitted
     server.send_request.return_value = {
         "status": "complete",
-        "target": {"kind": "external", "externalTarget": {"qualifiedName": "RealExtBase", "kind": "class", "uri": outside_base.as_uri()}},
+        "target": {
+            "kind": "external",
+            "externalTarget": {"origin": "file", "qualifiedName": "RealExtBase", "kind": "class", "uri": outside_base.as_uri()},
+        },
         "implementationIds": ["ent_sub"],
         "entities": [sub_ent],
         "sources": [sub_src],
@@ -2235,12 +2252,16 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
     assert res.locations[0]["relativePath"] == "validate.m"
     assert res.locations[0]["range"]["start"]["line"] == 2
 
-    # 2. External MATLAB/toolbox target
+    # 2. External MATLAB/toolbox target (file-backed and metadata-backed through both projections)
+    outside_toolbox = tmp_path / "toolbox" / "TestCase.m"
+    outside_toolbox.parent.mkdir(parents=True, exist_ok=True)
+    outside_toolbox.write_bytes(b"classdef TestCase\nend\n")
     server.send_request.return_value = {
         "status": "external",
         "externalTarget": {
+            "origin": "file",
             "qualifiedName": "matlab.unittest.TestCase",
-            "fsPath": str(tmp_path / "toolbox" / "TestCase.m"),
+            "uri": outside_toolbox.as_uri(),
             "kind": "class",
         },
         "reason": "Superclass matlab.unittest.TestCase is declared outside the workspace.",
@@ -2251,8 +2272,37 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
     assert ext_res.status == "external"
     assert ext_res.locations == []
     assert ext_res.external_target is not None
+    assert ext_res.external_target.origin == "file"
     assert ext_res.external_target.qualified_name == "matlab.unittest.TestCase"
     assert ext_res.external_target.kind == "class"
+    assert ext_res.external_target.uri == outside_toolbox.as_uri()
+    assert ext_res.external_target.fs_path is None
+
+    ext_sym_res = ls.request_defining_symbol_with_status("caller.m", 0, 12)
+    assert ext_sym_res.status == "external"
+    assert ext_sym_res.external_target == ext_res.external_target
+
+    server.send_request.return_value = {
+        "status": "external",
+        "externalTarget": {
+            "origin": "metadata",
+            "qualifiedName": "MetaOnly",
+            "kind": "class",
+        },
+        "reason": "Class MetaOnly is an external MATLAB class.",
+        "entities": [],
+        "sources": [],
+    }
+    meta_res = ls.request_definition_with_status("caller.m", 0, 12)
+    meta_sym_res = ls.request_defining_symbol_with_status("caller.m", 0, 12)
+    for proj in (meta_res, meta_sym_res):
+        assert proj.status == "external"
+        assert proj.external_target is not None
+        assert proj.external_target.origin == "metadata"
+        assert proj.external_target.qualified_name == "MetaOnly"
+        assert proj.external_target.kind == "class"
+        assert proj.external_target.uri is None
+        assert proj.external_target.fs_path is None
 
     # 3. Unsupported dynamic receiver
     server.send_request.return_value = {
@@ -2266,20 +2316,35 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
     assert unsup_res.locations == []
     assert "statically known" in (unsup_res.reason or "")
 
-    # 4. Ambiguous wildcard/superclass resolution (local + external candidates)
+    # 4. Ambiguous wildcard/superclass resolution (local + metadata external + label candidates through both projections)
     server.send_request.return_value = {
         "status": "ambiguous",
         "reason": "Multiple wildcard imports match 'compute'.",
         "candidates": [
             {"kind": "local", "label": "pkgA.compute", "entityId": "e0"},
-            {"kind": "external", "label": "pkgB.compute", "externalTarget": {"qualifiedName": "pkgB.compute"}},
+            {
+                "kind": "external",
+                "label": "MetaOnly",
+                "externalTarget": {"origin": "metadata", "qualifiedName": "MetaOnly", "kind": "class"},
+            },
+            {"kind": "label", "label": "pkgB.compute"},
         ],
         "entities": [_v6_symbol_entity("e0", target_file, "compute")],
         "sources": [_v6_closed_source(target_file)],
     }
     amb_res = ls.request_definition_with_status("caller.m", 0, 12)
-    assert amb_res.status == "ambiguous"
-    assert [c.label for c in amb_res.candidates] == ["pkgA.compute", "pkgB.compute"]
+    amb_sym_res = ls.request_defining_symbol_with_status("caller.m", 0, 12)
+    for proj in (amb_res, amb_sym_res):
+        assert proj.status == "ambiguous"
+        assert [c.label for c in proj.candidates] == ["pkgA.compute", "MetaOnly", "pkgB.compute"]
+        assert proj.candidates[0].uri == target_file.as_uri()
+        assert proj.candidates[0].range is not None and proj.candidates[0].range["start"]["line"] == 0
+        assert proj.candidates[1].uri is None
+        assert proj.candidates[1].external_target is not None
+        assert proj.candidates[1].external_target.origin == "metadata"
+        assert proj.candidates[1].external_target.qualified_name == "MetaOnly"
+        assert proj.candidates[1].external_target.kind == "class"
+        assert proj.candidates[2].uri is None and proj.candidates[2].range is None and proj.candidates[2].external_target is None
 
     # 5. Resolved payload whose entity URI is outside repository is refused by project admission (ValueError, never not_found)
     outside_file = tmp_path / "outside_toolbox.m"
@@ -2307,11 +2372,29 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
         {"status": "bogus", "entities": [], "sources": []},
         {"status": "resolved", "declarationIds": [], "entities": [], "sources": []},
         {"status": "external", "reason": "missing externalTarget", "entities": [], "sources": []},
-        {"status": "external", "externalTarget": {"qualifiedName": "foo"}, "entities": [], "sources": []},
+        # Deliberately untagged v8 externalTarget MUST fail closed under v9
+        {
+            "status": "external",
+            "reason": "untagged v8 target",
+            "externalTarget": {"qualifiedName": "foo", "kind": "class"},
+            "entities": [],
+            "sources": [],
+        },
+        {
+            "status": "external",
+            "externalTarget": {"origin": "metadata", "qualifiedName": "foo", "kind": "class"},
+            "entities": [],
+            "sources": [],
+        },
         {"status": "unsupported", "entities": [], "sources": []},
         {"status": "ambiguous", "reason": "empty candidates", "candidates": [], "entities": [], "sources": []},
         {"status": "not_found", "entities": [_v6_symbol_entity("e0", target_file, "x")], "sources": [_v6_closed_source(target_file)]},
-        {"status": "not_found", "entities": [], "sources": [], "externalTarget": {"qualifiedName": "plot"}},
+        {
+            "status": "not_found",
+            "entities": [],
+            "sources": [],
+            "externalTarget": {"origin": "builtin", "qualifiedName": "plot", "kind": "builtin"},
+        },
         {"status": "unsupported", "reason": "Dynamic receiver", "entities": [], "sources": [], "candidates": []},
     ]
     for bad in bad_payloads:
@@ -2343,6 +2426,25 @@ def test_matlab_definition_error_formatting(tmp_path: pathlib.Path) -> None:
     assert "matlab.unittest.TestCase" in ext_msg
     assert "outside the repository" in ext_msg
     assert "TestCase.m" in ext_msg
+
+    meta_msg = LspApi._format_unresolved_declaration_error(
+        DefiningLanguageServerSymbolResult(
+            symbol=None,
+            status="external",
+            external_target=ExternalDefinitionTarget(
+                qualified_name="MetaOnly",
+                origin="metadata",
+                kind="class",
+            ),
+            reason="External metadata class",
+        ),
+        "caller.m",
+        2,
+        8,
+    )
+    assert "MetaOnly" in meta_msg
+    assert "metadata" in meta_msg
+    assert "file://" not in meta_msg
 
     unsup_msg = LspApi._format_unresolved_declaration_error(
         DefiningLanguageServerSymbolResult(symbol=None, status="unsupported", reason="Dynamic receiver u.step"),
@@ -3238,9 +3340,9 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
                                 "target": {
                                     "kind": "external",
                                     "externalTarget": {
+                                        "origin": "file",
                                         "qualifiedName": "helper",
                                         "uri": helper_file.as_uri(),
-                                        "fsPath": str(helper_file),
                                         "kind": "function",
                                     },
                                 },
@@ -3256,7 +3358,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
             },
         ),
         (
-            "external_uri_fspath_disagreement",
+            "external_legacy_fspath_rejected",
             {
                 "status": "complete",
                 "callerId": "e_caller",
@@ -3269,9 +3371,10 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
                                 "target": {
                                     "kind": "external",
                                     "externalTarget": {
+                                        "origin": "file",
                                         "qualifiedName": "ext",
                                         "uri": outside_file.as_uri(),
-                                        "fsPath": str(tmp_path / "different.m"),
+                                        "fsPath": str(outside_file),
                                         "kind": "function",
                                     },
                                 },
@@ -3287,7 +3390,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
             },
         ),
         (
-            "external_relative_fspath",
+            "external_relative_uri_rejected",
             {
                 "status": "complete",
                 "callerId": "e_caller",
@@ -3300,8 +3403,9 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
                                 "target": {
                                     "kind": "external",
                                     "externalTarget": {
+                                        "origin": "file",
                                         "qualifiedName": "setup",
-                                        "fsPath": "setup.m",
+                                        "uri": "file://setup.m",
                                         "kind": "script",
                                     },
                                 },
@@ -3496,7 +3600,10 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
                 "kind": "resolved",
                 "edges": [
                     {
-                        "target": {"kind": "external", "externalTarget": {"qualifiedName": "nargin", "kind": "builtin"}},
+                        "target": {
+                            "kind": "external",
+                            "externalTarget": {"origin": "builtin", "qualifiedName": "nargin", "kind": "builtin"},
+                        },
                         "targetKind": "builtin",
                         "edgeKind": "direct_call",
                         "isVirtualDispatch": False,
@@ -3545,9 +3652,9 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
                         "target": {
                             "kind": "external",
                             "externalTarget": {
+                                "origin": "file",
                                 "qualifiedName": "secret",
                                 "uri": ignored_file.as_uri(),
-                                "fsPath": str(ignored_file),
                                 "kind": "function",
                             },
                         },
@@ -3582,9 +3689,9 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
                         "target": {
                             "kind": "external",
                             "externalTarget": {
+                                "origin": "file",
                                 "qualifiedName": "ext",
                                 "uri": outside_file.as_uri(),
-                                "fsPath": str(outside_file),
                                 "kind": "function",
                             },
                         },
@@ -5350,8 +5457,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 8
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 8}}
+        assert session.version == 9
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 9}}
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
@@ -5450,8 +5557,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     finally:
         srv_ok.stop()
 
-    # 2. Wrong protocol versions (v1..v7 and v9) are rejected with InvalidParams
-    for rejected_version in (1, 2, 3, 4, 5, 6, 7, 9):
+    # 2. Wrong protocol versions (v1..v8 and v10) are rejected with InvalidParams
+    for rejected_version in (1, 2, 3, 4, 5, 6, 7, 8, 10):
         srv_bad = spawn_bundle()
         try:
             with pytest.raises(SolidLSPException) as exc_info:
@@ -6135,11 +6242,12 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         assert "out = obj.Prop + 10;" in helper_file.read_text(encoding="utf-8")
         assert widget_file.read_bytes() == widget_bytes
 
-        # 9. Shared v8 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
-        v8_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v8.json"
-        assert v8_fixture_path.is_file(), f"Shared v8 fixture missing at {v8_fixture_path}"
-        v8_fixture = json.loads(v8_fixture_path.read_text(encoding="utf-8"))
-        vectors = v8_fixture["vectors"]
+        # 9. Shared v9 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
+        v9_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v9.json"
+        assert v9_fixture_path.is_file(), f"Shared v9 fixture missing at {v9_fixture_path}"
+        v9_fixture = json.loads(v9_fixture_path.read_text(encoding="utf-8"))
+        assert v9_fixture["protocolVersion"] == 9
+        vectors = v9_fixture["vectors"]
 
         bom_crlf_vec = vectors["bom_crlf"]
         bom_crlf_file = repo_root / "src" / "bomCrlfVec.m"
@@ -6485,3 +6593,594 @@ def test_runtime_matlab_query_symbols_attempt_budget(tmp_path: pathlib.Path) -> 
         assert ls._protocol_session is None
         assert not ls.server_ready.is_set()
         assert not ls.server.is_running()
+
+
+def test_v9_external_target_contract(tmp_path: pathlib.Path) -> None:
+    """Validate strict v9 externalTarget wire decoding, callability, and workspace admission."""
+    import hashlib
+
+    import pathspec
+
+    from solidlsp.ls_types import SymbolKind
+    from solidlsp.navigation import (
+        BoundPositionTarget,
+        BuiltinExternalTarget,
+        ExternalDefinitionCandidate,
+        ExternalNavigationTarget,
+        FileExternalTarget,
+        LabelOnlyDefinitionCandidate,
+        MetadataExternalTarget,
+        NamedReferenceTarget,
+        NavigationNamePathSelector,
+        NavigationPathSegment,
+        NavigationPosition,
+        ResolvedCallSite,
+        UnresolvedCallSite,
+    )
+
+    repo_root = tmp_path / "repo"
+    extra_root = tmp_path / "extra_root"
+    outside_dir = tmp_path / "outside_toolbox"
+    for d in (repo_root, extra_root, outside_dir):
+        d.mkdir()
+
+    caller_file = repo_root / "caller.m"
+    helper_file = repo_root / "helper.m"
+    ignored_dir = repo_root / "ignored"
+    ignored_dir.mkdir()
+    ignored_file = ignored_dir / "secret.m"
+    extra_file = extra_root / "shared.m"
+    outside_m = outside_dir / "extFn.m"
+    outside_mex = outside_dir / "extBin.mexw64"
+
+    caller_src = "function caller()\n    helper();\n    extFn();\nend\n"
+    caller_file.write_bytes(caller_src.encode("utf-8"))
+    helper_file.write_bytes(b"function helper()\nend\n")
+    ignored_file.write_bytes(b"function secret()\nend\n")
+    extra_file.write_bytes(b"function shared()\nend\n")
+    outside_m.write_bytes(b"function extFn()\nend\n")
+    outside_mex.touch()
+
+    ls, server, _ = _setup_impl_with_status_server(tmp_path)
+    ls.repository_root_path = str(repo_root)
+    ls._abs_workspace_folders_all = [str(repo_root), str(extra_root)]
+    spec = pathspec.PathSpec.from_lines("gitwildmatch", ["ignored/**"])
+    ls._ignored_path_spec = spec  # type: ignore[attr-defined]
+    ls.is_ignored_path = lambda rel, **_kw: spec.match_file(str(rel).replace("\\", "/"))  # type: ignore[method-assign]
+
+    nav = ls.get_authoritative_navigation()
+    assert nav is not None
+
+    caller_sha = hashlib.sha256(caller_file.read_bytes()).hexdigest()
+    helper_sha = hashlib.sha256(helper_file.read_bytes()).hexdigest()
+    caller_ent = {
+        "id": "e_caller",
+        "entityKind": "symbol",
+        "uri": caller_file.as_uri(),
+        "name": "caller",
+        "namePath": "caller",
+        "containerName": "",
+        "symbolKind": int(SymbolKind.Function),
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 3, "character": 3}},
+        "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}},
+    }
+    helper_ent = {
+        "id": "e_helper",
+        "entityKind": "symbol",
+        "uri": helper_file.as_uri(),
+        "name": "helper",
+        "namePath": "helper",
+        "containerName": "",
+        "symbolKind": int(SymbolKind.Function),
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 3}},
+        "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}},
+    }
+    caller_src_rec = {"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha}
+    helper_src_rec = {"uri": helper_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": helper_sha}
+
+    snap, _ = nav.capture_source_view("caller.m")
+    bound_pos = BoundPositionTarget(source=snap, position=NavigationPosition(line=2, character=4))
+    named_caller = NamedReferenceTarget(
+        relative_path="caller.m",
+        selector=NavigationNamePathSelector(segments=(NavigationPathSegment(name="caller"),), match_mode="exact"),
+    )
+
+    # 1. Valid variants through definition, implementation, outgoing, and both candidate lists
+    valid_variants: list[tuple[dict[str, Any], ExternalNavigationTarget]] = [
+        (
+            {"origin": "file", "qualifiedName": "pkg.extFn", "kind": "function", "uri": outside_m.as_uri()},
+            FileExternalTarget(qualified_name="pkg.extFn", kind="function", uri=outside_m.as_uri()),
+        ),
+        (
+            {"origin": "file", "qualifiedName": "extBin", "kind": "unknown", "uri": outside_mex.as_uri()},
+            FileExternalTarget(qualified_name="extBin", kind="unknown", uri=outside_mex.as_uri()),
+        ),
+        (
+            {"origin": "metadata", "qualifiedName": "MetaOnly", "kind": "class"},
+            MetadataExternalTarget(qualified_name="MetaOnly", kind="class"),
+        ),
+        (
+            {"origin": "builtin", "qualifiedName": "nargin", "kind": "builtin"},
+            BuiltinExternalTarget(qualified_name="nargin"),
+        ),
+    ]
+    for raw_ext, expected_ext in valid_variants:
+        server.send_request.return_value = {
+            "status": "external",
+            "externalTarget": raw_ext,
+            "reason": "External symbol.",
+            "entities": [],
+            "sources": [],
+        }
+        def_res = nav.resolve_definition(bound_pos)
+        assert def_res.status == "external"
+        assert def_res.external_target == expected_ext
+        assert isinstance(def_res.external_target, ExternalNavigationTarget)
+
+        server.send_request.return_value = {
+            "status": "complete",
+            "target": {"kind": "external", "externalTarget": raw_ext},
+            "implementationIds": [],
+            "entities": [],
+            "sources": [],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedSuperclasses": [],
+            "cycles": [],
+        }
+        impl_res = nav.resolve_implementations(bound_pos)
+        assert impl_res.status == "complete"
+        assert impl_res.target == expected_ext
+
+        server.send_request.return_value = {
+            "status": "complete",
+            "callerId": "e_caller",
+            "callerKind": "function",
+            "sites": [
+                {
+                    "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
+                    "expression": "extFn",
+                    "kind": "resolved",
+                    "edges": [
+                        {
+                            "target": {"kind": "external", "externalTarget": raw_ext},
+                            "targetKind": raw_ext["kind"],
+                            "edgeKind": "constructor" if raw_ext["kind"] == "class" else "direct_call",
+                            "isVirtualDispatch": False,
+                        }
+                    ],
+                }
+            ],
+            "entities": [caller_ent],
+            "sources": [caller_src_rec],
+        }
+        out_res = nav.resolve_outgoing_calls(named_caller)
+        assert out_res.status == "complete"
+        assert isinstance(out_res.sites[0], ResolvedCallSite)
+        assert out_res.sites[0].edges[0].target == expected_ext
+
+    # Both candidate lists accept external + label candidates
+    server.send_request.return_value = {
+        "status": "ambiguous",
+        "reason": "Ambiguous symbol.",
+        "candidates": [
+            {"kind": "label", "label": "pkgB.compute"},
+            {
+                "kind": "external",
+                "label": "MetaOnly",
+                "externalTarget": {"origin": "metadata", "qualifiedName": "MetaOnly", "kind": "class"},
+            },
+        ],
+        "entities": [],
+        "sources": [],
+    }
+    def_amb = nav.resolve_definition(bound_pos)
+    assert def_amb.candidates == (
+        LabelOnlyDefinitionCandidate(label="pkgB.compute"),
+        ExternalDefinitionCandidate(label="MetaOnly", target=MetadataExternalTarget(qualified_name="MetaOnly", kind="class")),
+    )
+
+    server.send_request.return_value = {
+        "status": "partial",
+        "reason": "Ambiguous call.",
+        "callerId": "e_caller",
+        "callerKind": "function",
+        "sites": [
+            {
+                "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
+                "expression": "extFn",
+                "kind": "unresolved",
+                "issue": "ambiguous",
+                "reason": "Multiple candidates.",
+                "candidates": [
+                    {"kind": "label", "label": "pkgB.compute"},
+                    {
+                        "kind": "external",
+                        "label": "MetaOnly",
+                        "externalTarget": {"origin": "metadata", "qualifiedName": "MetaOnly", "kind": "class"},
+                    },
+                ],
+            }
+        ],
+        "entities": [caller_ent],
+        "sources": [caller_src_rec],
+    }
+    out_amb = nav.resolve_outgoing_calls(named_caller)
+    assert isinstance(out_amb.sites[0], UnresolvedCallSite)
+    assert out_amb.sites[0].candidates == (
+        LabelOnlyDefinitionCandidate(label="pkgB.compute"),
+        ExternalDefinitionCandidate(label="MetaOnly", target=MetadataExternalTarget(qualified_name="MetaOnly", kind="class")),
+    )
+
+    # 2. Invalid externalTarget wire shapes -> SolidLSPException naming method and failing field
+    bad_targets: list[tuple[str, dict[str, Any]]] = [
+        ("missing_origin", {"qualifiedName": "MetaOnly", "kind": "class"}),
+        ("unknown_origin", {"origin": "guess", "qualifiedName": "MetaOnly", "kind": "class"}),
+        ("extra_key", {"origin": "metadata", "qualifiedName": "MetaOnly", "kind": "class", "extra": 1}),
+        ("null_field", {"origin": "metadata", "qualifiedName": "MetaOnly", "kind": None}),
+        ("blank_name", {"origin": "metadata", "qualifiedName": "   ", "kind": "class"}),
+        ("wrong_metadata_kind", {"origin": "metadata", "qualifiedName": "f", "kind": "function"}),
+        ("wrong_builtin_kind", {"origin": "builtin", "qualifiedName": "nargin", "kind": "function"}),
+        ("wrong_file_kind", {"origin": "file", "qualifiedName": "nargin", "kind": "builtin", "uri": outside_m.as_uri()}),
+        (
+            "legacy_fspath",
+            {"origin": "file", "qualifiedName": "extFn", "kind": "function", "uri": outside_m.as_uri(), "fsPath": str(outside_m)},
+        ),
+        ("metadata_with_uri", {"origin": "metadata", "qualifiedName": "MetaOnly", "kind": "class", "uri": outside_m.as_uri()}),
+        ("relative_uri", {"origin": "file", "qualifiedName": "extFn", "kind": "function", "uri": "file://extFn.m"}),
+        (
+            "traversal_uri",
+            {"origin": "file", "qualifiedName": "extFn", "kind": "function", "uri": outside_dir.as_uri() + "/../outside_toolbox/extFn.m"},
+        ),
+        ("query_uri", {"origin": "file", "qualifiedName": "extFn", "kind": "function", "uri": outside_m.as_uri() + "?x=1"}),
+        ("fragment_uri", {"origin": "file", "qualifiedName": "extFn", "kind": "function", "uri": outside_m.as_uri() + "#L1"}),
+        ("non_file_uri", {"origin": "file", "qualifiedName": "extFn", "kind": "function", "uri": "https://example.com/extFn.m"}),
+    ]
+    for label, bad_ext in bad_targets:
+        server.send_request.return_value = {
+            "status": "external",
+            "externalTarget": bad_ext,
+            "reason": "External.",
+            "entities": [],
+            "sources": [],
+        }
+        with pytest.raises(SolidLSPException, match="matlab/definitionWithStatus.*externalTarget") as exc_def:
+            nav.resolve_definition(bound_pos)
+        assert label or exc_def.value
+
+        server.send_request.return_value = {
+            "status": "complete",
+            "target": {"kind": "external", "externalTarget": bad_ext},
+            "implementationIds": [],
+            "entities": [],
+            "sources": [],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedSuperclasses": [],
+            "cycles": [],
+        }
+        with pytest.raises(SolidLSPException, match="matlab/resolveImplementations.*target\\.externalTarget"):
+            nav.resolve_implementations(bound_pos)
+
+        server.send_request.return_value = {
+            "status": "complete",
+            "callerId": "e_caller",
+            "callerKind": "function",
+            "sites": [
+                {
+                    "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
+                    "expression": "extFn",
+                    "kind": "resolved",
+                    "edges": [
+                        {
+                            "target": {"kind": "external", "externalTarget": bad_ext},
+                            "targetKind": "function",
+                            "edgeKind": "direct_call",
+                            "isVirtualDispatch": False,
+                        }
+                    ],
+                }
+            ],
+            "entities": [caller_ent],
+            "sources": [caller_src_rec],
+        }
+        with pytest.raises(SolidLSPException, match="matlab/resolveOutgoingCalls.*sites\\[0\\]\\.edges\\[0\\]\\.target\\.externalTarget"):
+            nav.resolve_outgoing_calls(named_caller)
+
+    # 3. External edge with contradictory targetKind or non-callable kind -> protocol error
+    for bad_edge_target, bad_target_kind in (
+        ({"origin": "metadata", "qualifiedName": "MetaOnly", "kind": "class"}, "function"),
+        ({"origin": "metadata", "qualifiedName": "MetaOnly.Prop", "kind": "property"}, "unknown"),
+        ({"origin": "file", "qualifiedName": "ExtCls.Evt", "kind": "event", "uri": outside_m.as_uri()}, "unknown"),
+    ):
+        server.send_request.return_value = {
+            "status": "complete",
+            "callerId": "e_caller",
+            "callerKind": "function",
+            "sites": [
+                {
+                    "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
+                    "expression": "extFn",
+                    "kind": "resolved",
+                    "edges": [
+                        {
+                            "target": {"kind": "external", "externalTarget": bad_edge_target},
+                            "targetKind": bad_target_kind,
+                            "edgeKind": "direct_call",
+                            "isVirtualDispatch": False,
+                        }
+                    ],
+                }
+            ],
+            "entities": [caller_ent],
+            "sources": [caller_src_rec],
+        }
+        with pytest.raises(SolidLSPException, match="matlab/resolveOutgoingCalls"):
+            nav.resolve_outgoing_calls(named_caller)
+
+    # 4. Admitted workspace URI (main root AND additional root) presented as external -> protocol error
+    for ws_uri in (helper_file.as_uri(), extra_file.as_uri()):
+        ws_ext = {"origin": "file", "qualifiedName": "shared", "kind": "function", "uri": ws_uri}
+        server.send_request.return_value = {
+            "status": "external",
+            "externalTarget": ws_ext,
+            "reason": "Misclassified.",
+            "entities": [],
+            "sources": [],
+        }
+        with pytest.raises(SolidLSPException, match="matlab/definitionWithStatus"):
+            nav.resolve_definition(bound_pos)
+
+        server.send_request.return_value = {
+            "status": "complete",
+            "target": {"kind": "external", "externalTarget": ws_ext},
+            "implementationIds": [],
+            "entities": [],
+            "sources": [],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedSuperclasses": [],
+            "cycles": [],
+        }
+        with pytest.raises(SolidLSPException, match="matlab/resolveImplementations"):
+            nav.resolve_implementations(bound_pos)
+
+        server.send_request.return_value = {
+            "status": "complete",
+            "callerId": "e_caller",
+            "callerKind": "function",
+            "sites": [
+                {
+                    "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
+                    "expression": "shared",
+                    "kind": "resolved",
+                    "edges": [
+                        {
+                            "target": {"kind": "external", "externalTarget": ws_ext},
+                            "targetKind": "function",
+                            "edgeKind": "direct_call",
+                            "isVirtualDispatch": False,
+                        }
+                    ],
+                }
+            ],
+            "entities": [caller_ent],
+            "sources": [caller_src_rec],
+        }
+        with pytest.raises(SolidLSPException, match="matlab/resolveOutgoingCalls"):
+            nav.resolve_outgoing_calls(named_caller)
+
+    # 5. Ignored workspace file as selected external target -> ValueError without exposing disallowed path
+    ignored_ext = {"origin": "file", "qualifiedName": "secret", "kind": "function", "uri": ignored_file.as_uri()}
+    server.send_request.return_value = {
+        "status": "external",
+        "externalTarget": ignored_ext,
+        "reason": "Ignored target.",
+        "entities": [],
+        "sources": [],
+    }
+    with pytest.raises(ValueError, match="ignored_path") as exc_ign_def:
+        nav.resolve_definition(bound_pos)
+    assert "secret.m" not in str(exc_ign_def.value) and "ignored/" not in str(exc_ign_def.value)
+
+    # 6. Blocked outgoing secondary external target retains verified sibling and redacts dropped target
+    server.send_request.return_value = {
+        "status": "complete",
+        "callerId": "e_caller",
+        "callerKind": "function",
+        "sites": [
+            {
+                "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}},
+                "expression": "helper",
+                "kind": "resolved",
+                "edges": [
+                    {
+                        "target": {"kind": "entity", "entityId": "e_helper"},
+                        "targetKind": "function",
+                        "edgeKind": "direct_call",
+                        "isVirtualDispatch": False,
+                    },
+                    {
+                        "target": {"kind": "external", "externalTarget": ignored_ext},
+                        "targetKind": "function",
+                        "edgeKind": "direct_call",
+                        "isVirtualDispatch": False,
+                    },
+                ],
+            },
+            {
+                "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
+                "expression": "extFn",
+                "kind": "resolved",
+                "edges": [
+                    {
+                        "target": {"kind": "external", "externalTarget": ignored_ext},
+                        "targetKind": "function",
+                        "edgeKind": "direct_call",
+                        "isVirtualDispatch": False,
+                    }
+                ],
+            },
+        ],
+        "entities": [caller_ent, helper_ent],
+        "sources": [caller_src_rec, helper_src_rec],
+    }
+    filtered_res = nav.resolve_outgoing_calls(named_caller)
+    assert filtered_res.status == "partial"
+    assert filtered_res.reason is not None and "secret.m" not in filtered_res.reason
+    assert isinstance(filtered_res.sites[0], ResolvedCallSite) and len(filtered_res.sites[0].edges) == 1
+    assert isinstance(filtered_res.sites[1], UnresolvedCallSite) and filtered_res.sites[1].issue == "filtered_target"
+    assert "secret.m" not in filtered_res.sites[1].reason
+
+
+def test_v9_partial_implementation_target(tmp_path: pathlib.Path) -> None:
+    """Permit omitted target on partial implementations only with unresolved superclass evidence."""
+    from solidlsp.navigation import BoundPositionTarget, MetadataExternalTarget, NavigationPosition
+
+    ls, server, root = _setup_impl_with_status_server(tmp_path)
+    base_file = root / "Base.m"
+    sub_file = root / "FlakySub.m"
+    base_file.write_bytes(b"classdef Base\nend\n")
+    sub_file.write_bytes(b"classdef FlakySub < FlakyExt\nend\n")
+    base_ent = _make_v7_class_entity("ent_base", base_file, "Base")
+    sub_ent = _make_v7_class_entity("ent_sub", sub_file, "FlakySub")
+    base_src = _make_closed_source_record(base_file)
+    sub_src = _make_closed_source_record(sub_file)
+
+    nav = ls.get_authoritative_navigation()
+    assert nav is not None
+    snap, _ = nav.capture_source_view("FlakySub.m")
+    bound = BoundPositionTarget(source=snap, position=NavigationPosition(line=0, character=22))
+
+    unresolved_diag = {
+        "subclassUri": sub_file.as_uri(),
+        "subclassName": "FlakySub",
+        "superclassName": "FlakyExt",
+        "reason": "MATLAB metadata lookup failed for FlakyExt.",
+    }
+
+    # 1. Valid targetless partial with unresolved superclass evidence
+    server.send_request.return_value = {
+        "status": "partial",
+        "reason": "MATLAB metadata lookup failed for FlakyExt.",
+        "implementationIds": [],
+        "entities": [],
+        "sources": [],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedSuperclasses": [unresolved_diag],
+        "cycles": [],
+    }
+    res_targetless = nav.resolve_implementations(bound)
+    assert res_targetless.status == "partial" and res_targetless.reason
+    assert res_targetless.target is None
+    assert res_targetless.implementations == ()
+    assert len(res_targetless.unresolved_superclasses) == 1
+    assert (res_targetless.unresolved_superclasses[0].subclass_name, res_targetless.unresolved_superclasses[0].superclass_name) == (
+        "FlakySub",
+        "FlakyExt",
+    )
+
+    # 2. Verified selected target preserved when only a dependency superclass failed
+    server.send_request.return_value = {
+        "status": "partial",
+        "target": {"kind": "external", "externalTarget": {"origin": "metadata", "qualifiedName": "VerifiedExt", "kind": "class"}},
+        "reason": "Dependency superclass lookup failed.",
+        "implementationIds": ["ent_sub"],
+        "entities": [sub_ent],
+        "sources": [sub_src],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedSuperclasses": [unresolved_diag],
+        "cycles": [],
+    }
+    res_with_target = nav.resolve_implementations(bound)
+    assert res_with_target.status == "partial"
+    assert res_with_target.target == MetadataExternalTarget(qualified_name="VerifiedExt", kind="class")
+    assert len(res_with_target.implementations) == 1
+
+    # 3. Existing unsupported variants remain accepted (both targetless and target-verified)
+    server.send_request.return_value = {
+        "status": "unsupported",
+        "reason": "Not a class.",
+        "implementationIds": [],
+        "entities": [],
+        "sources": [],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedSuperclasses": [],
+        "cycles": [],
+    }
+    res_unsup_none = nav.resolve_implementations(bound)
+    assert res_unsup_none.status == "unsupported" and res_unsup_none.target is None
+
+    server.send_request.return_value = {
+        "status": "unsupported",
+        "target": {"kind": "entity", "entityId": "ent_base"},
+        "reason": "Private class.",
+        "implementationIds": [],
+        "entities": [base_ent],
+        "sources": [base_src],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedSuperclasses": [],
+        "cycles": [],
+    }
+    res_unsup_target = nav.resolve_implementations(bound)
+    assert res_unsup_target.status == "unsupported" and res_unsup_target.target is not None
+
+    # 4. Invalid targetless shapes MUST raise SolidLSPException
+    invalid_payloads: list[dict[str, Any]] = [
+        # Explicit null target
+        {
+            "status": "partial",
+            "target": None,
+            "reason": "Failed lookup.",
+            "implementationIds": [],
+            "entities": [],
+            "sources": [],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedSuperclasses": [unresolved_diag],
+            "cycles": [],
+        },
+        # Complete response omitting target
+        {
+            "status": "complete",
+            "implementationIds": [],
+            "entities": [],
+            "sources": [],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedSuperclasses": [],
+            "cycles": [],
+        },
+        # Targetless partial with implementationIds
+        {
+            "status": "partial",
+            "reason": "Failed lookup.",
+            "implementationIds": ["ent_sub"],
+            "entities": [sub_ent],
+            "sources": [sub_src],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedSuperclasses": [unresolved_diag],
+            "cycles": [],
+        },
+        # Targetless partial without unresolvedSuperclasses diagnostic evidence
+        {
+            "status": "partial",
+            "reason": "Failed lookup.",
+            "implementationIds": [],
+            "entities": [],
+            "sources": [],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedSuperclasses": [],
+            "cycles": [],
+        },
+    ]
+    for bad in invalid_payloads:
+        server.send_request.return_value = bad
+        with pytest.raises(SolidLSPException, match="Invalid matlab/resolveImplementations response"):
+            nav.resolve_implementations(bound)

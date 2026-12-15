@@ -51,7 +51,7 @@ from solidlsp.ls import (
     StructShapeSite,
     UnresolvedReferenceCandidate,
 )
-from solidlsp.ls_utils import TextUtils
+from solidlsp.ls_utils import PathUtils, TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
 from solidlsp.navigation import (
     AuthoritativeNavigation,
@@ -59,6 +59,7 @@ from solidlsp.navigation import (
     BoundPositionTarget,
     CallEdge,
     ExternalNavigationTarget,
+    FileExternalTarget,
     NavigationEntity,
     NavigationPosition,
     NavigationRange,
@@ -1296,7 +1297,18 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
         }
 
     @staticmethod
+    def _external_target_group_key(target: ExternalNavigationTarget) -> tuple[str, str, str, str | None]:
+        file_key: str | None = None
+        if isinstance(target, FileExternalTarget):
+            try:
+                file_key = os.path.normcase(os.path.normpath(PathUtils.uri_to_path(target.uri)))
+            except (ValueError, OSError):
+                file_key = target.uri.lower()
+        return (target.origin, target.qualified_name, target.kind, file_key)
+
+    @classmethod
     def _group_sites(
+        cls,
         res: AuthoritativeOutgoingResult,
     ) -> tuple[
         list[tuple[NavigationEntity, OutgoingCallTargetKind, list[tuple[ResolvedCallSite, CallEdge]]]],
@@ -1305,9 +1317,9 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
     ]:
         workspace_order: list[str] = []
         workspace_map: dict[str, tuple[NavigationEntity, OutgoingCallTargetKind, list[tuple[ResolvedCallSite, CallEdge]]]] = {}
-        external_order: list[tuple[str, str | None, str | None, str | None]] = []
+        external_order: list[tuple[str, str, str, str | None]] = []
         external_map: dict[
-            tuple[str, str | None, str | None, str | None],
+            tuple[str, str, str, str | None],
             tuple[ExternalNavigationTarget, OutgoingCallTargetKind, list[tuple[ResolvedCallSite, CallEdge]]],
         ] = {}
         unresolved: list[UnresolvedCallSite] = []
@@ -1324,7 +1336,7 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
                         workspace_map[key] = (edge.target, edge.target_kind, [])
                     workspace_map[key][2].append((site, edge))
                 else:
-                    ext_key = (edge.target.qualified_name, edge.target.kind, edge.target.uri, edge.target.fs_path)
+                    ext_key = cls._external_target_group_key(edge.target)
                     if ext_key not in external_map:
                         external_order.append(ext_key)
                         external_map[ext_key] = (edge.target, edge.target_kind, [])
@@ -1393,6 +1405,7 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
         include_full_ranges: bool,
     ) -> dict[str, Any]:
         entry: dict[str, Any] = {
+            "origin": target.origin,
             "qualified_name": target.qualified_name,
             "kind": target_kind,
             "sites": [
@@ -1405,9 +1418,7 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
                 for site, edge in entries
             ],
         }
-        if target.fs_path:
-            entry["fs_path"] = target.fs_path
-        elif target.uri:
+        if isinstance(target, FileExternalTarget):
             entry["uri"] = target.uri
         return entry
 
@@ -2053,8 +2064,15 @@ class LspApi(FacadeApi):
         if result.status == "external":
             ext = result.external_target
             if ext is not None:
-                kind_str = f"external {ext.kind}" if ext.kind else "external target"
-                path_detail = f", {ext.fs_path}" if ext.fs_path else (f", {ext.uri}" if ext.uri else "")
+                if ext.origin == "metadata":
+                    kind_str = f"external MATLAB metadata {ext.kind}" if ext.kind else "external MATLAB metadata target"
+                    path_detail = ""
+                elif ext.origin == "builtin":
+                    kind_str = "external MATLAB built-in"
+                    path_detail = ""
+                else:
+                    kind_str = f"external {ext.kind}" if ext.kind else "external target"
+                    path_detail = f", {ext.fs_path}" if ext.fs_path else (f", {ext.uri}" if ext.uri else "")
                 return f"Symbol '{ext.qualified_name}' is declared outside the repository ({kind_str}{path_detail}). Location: {loc}."
             reason = result.reason or "Symbol is declared outside the repository."
             return f"Symbol is declared outside the repository: {reason} Location: {loc}."

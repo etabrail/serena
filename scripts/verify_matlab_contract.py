@@ -1,10 +1,11 @@
 """
-Cross-repository release gate verifying paired Serena <-> MATLAB-language-server protocol v8 contract.
+Cross-repository release gate verifying paired Serena <-> MATLAB-language-server protocol v9 contract.
 
-Requires clean committed source trees in both repositories, builds the selected server bundle
-(`npm run package`), hashes the built `out/index.js` artifact and lockfiles, executes all thirteen
-required paired tests without skips, verifies source trees and built artifact remained unchanged
-throughout test execution, and optionally writes a truthful JSON verification receipt.
+Requires clean committed source trees in both repositories, validates both shared v9 fixture files
+and their protocolVersion, builds the selected server bundle (`npm run package`), hashes the built
+`out/index.js` artifact and lockfiles, executes all 23 required paired tests without skips, verifies
+source trees and built artifact remained unchanged throughout test execution, and optionally writes
+a truthful JSON verification receipt.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from typing import Any
 
-PROTOCOL_VERSION = 8
+PROTOCOL_VERSION = 9
 
 REQUIRED_TESTS: tuple[str, ...] = (
     "test/solidlsp/matlab/test_matlab_adapter.py::test_runtime_matlab_server_bundle_protocol_handshake_and_teardown",
@@ -39,6 +40,11 @@ REQUIRED_TESTS: tuple[str, ...] = (
     "test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_implementations_consistency_and_attempt_budget",
     "test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_outgoing_calls_contract",
     "test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget",
+)
+REQUIRED_TESTS += tuple(
+    f"test/solidlsp/matlab/test_matlab_external_targets.py::test_runtime_matlab_external_target[{case}-{mode}]"
+    for case in ("metadata", "workspace_mex", "builtin", "external_mex", "missing")
+    for mode in ("on", "off")
 )
 
 REQUIRED_TEST_NAMES: frozenset[str] = frozenset(test_id.split("::")[-1] for test_id in REQUIRED_TESTS)
@@ -133,18 +139,33 @@ def _validate_prerequisites(serena_root: pathlib.Path, server_repo: pathlib.Path
 
     npm_path = _resolve_npm_executable()
 
+    source_rev_fixture = server_repo / "tests" / "fixtures" / f"matlab-source-revision-v{PROTOCOL_VERSION}.json"
+    navigation_fixture = server_repo / "tests" / "fixtures" / f"matlab-navigation-v{PROTOCOL_VERSION}.json"
     required_server_files = (
         ("TypeScript producer harness", server_repo / "tests" / "helpers" / "querySymbolsHarness.ts"),
         ("TypeScript symbol-query stdio harness", server_repo / "tests" / "helpers" / "querySymbolsStdioHarness.ts"),
         ("TypeScript field-analysis stdio harness", server_repo / "tests" / "helpers" / "fieldAnalysisStdioHarness.ts"),
         ("TypeScript navigation stdio harness", server_repo / "tests" / "helpers" / "navigationStdioHarness.ts"),
-        ("shared v8 source-revision fixture file", server_repo / "tests" / "fixtures" / "matlab-source-revision-v8.json"),
-        ("shared v8 navigation fixture file", server_repo / "tests" / "fixtures" / "matlab-navigation-v8.json"),
+        (f"shared v{PROTOCOL_VERSION} source-revision fixture file", source_rev_fixture),
+        (f"shared v{PROTOCOL_VERSION} navigation fixture file", navigation_fixture),
         ("tsx CLI", server_repo / "node_modules" / "tsx" / "dist" / "cli.mjs"),
     )
     for label, path in required_server_files:
         if not path.is_file():
             raise RuntimeError(f"Required {label} missing at {path}.")
+
+    for fixture_path in (source_rev_fixture, navigation_fixture):
+        try:
+            fixture_data = json.loads(fixture_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise RuntimeError(f"Failed to parse shared fixture JSON at {fixture_path}: {exc}") from exc
+        if not isinstance(fixture_data, dict):
+            raise RuntimeError(f"Shared fixture at {fixture_path} must be a JSON object.")
+        fixture_version = fixture_data.get("protocolVersion")
+        if type(fixture_version) is not int or fixture_version != PROTOCOL_VERSION:
+            raise RuntimeError(
+                f"Shared fixture {fixture_path} has invalid protocolVersion {fixture_version!r}; expected integer {PROTOCOL_VERSION}."
+            )
 
     # Resolve each required test module path directly from its node ID.
     seen_test_files: set[pathlib.Path] = set()
@@ -211,7 +232,7 @@ def _write_receipt(receipt_path: pathlib.Path | None, record: dict[str, Any]) ->
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify paired Serena and MATLAB-language-server protocol v8 contract without skips.",
+        description=f"Verify paired Serena and MATLAB-language-server protocol v{PROTOCOL_VERSION} contract without skips.",
     )
     parser.add_argument(
         "--server-repo",
@@ -328,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
         record["bundle"]["sha256_before"] = bundle_sha_before
         print(f"Built bundle:                    {bundle_path} (sha256={bundle_sha_before})")
 
-        # 4. Execute all thirteen required paired tests against the built bundle.
+        # 4. Execute all required paired tests against the built bundle.
         env = os.environ.copy()
         env["SERENA_TEST_MATLAB_SERVER_SCRIPT"] = str(bundle_path)
 
@@ -373,6 +394,20 @@ def main(argv: list[str] | None = None) -> int:
                 return fail(f"Required paired contract tests failed: {list(junit_summary.failed_names)}")
             if junit_summary.error_names:
                 return fail(f"Required paired contract tests errored: {list(junit_summary.error_names)}")
+            expected_count = len(REQUIRED_TESTS)
+            executed_set = set(junit_summary.executed_names)
+            unexpected_names = sorted(executed_set - REQUIRED_TEST_NAMES)
+            if unexpected_names:
+                return fail(f"Unexpected paired contract test names executed: {unexpected_names}")
+            if executed_set != REQUIRED_TEST_NAMES:
+                return fail(
+                    f"Executed test name set does not match required set (expected {len(REQUIRED_TEST_NAMES)}, got {len(executed_set)})."
+                )
+            if junit_summary.total_count != expected_count or junit_summary.passed_count != expected_count:
+                return fail(
+                    f"Paired contract test count mismatch: expected total={expected_count} and passed={expected_count}, "
+                    f"got total={junit_summary.total_count}, passed={junit_summary.passed_count}."
+                )
 
         # 5. Re-verify source trees, lockfiles, and built bundle remained unchanged throughout test execution.
         serena_after = _capture_repo_snapshot(serena_root, "uv.lock")

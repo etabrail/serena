@@ -68,7 +68,12 @@ from solidlsp.navigation import (
     AuthoritativeReferencesResult,
     BoundPositionTarget,
     ExternalDefinitionCandidate,
+    ExternalNavigationTarget,
+    ExternalTargetOrigin,
+    FileExternalTarget,
+    LabelOnlyDefinitionCandidate,
     LocalDefinitionCandidate,
+    NavigationDefinitionCandidate,
     NavigationPosition,
     SymbolBody,
 )
@@ -220,6 +225,7 @@ class ExternalDefinitionTarget:
     """Metadata for a symbol whose declaration resolves outside the repository (e.g., MATLAB toolbox/built-in)."""
 
     qualified_name: str
+    origin: ExternalTargetOrigin | None = None
     uri: str | None = None
     fs_path: str | None = None
     kind: str | None = None
@@ -232,6 +238,7 @@ class DefinitionCandidate:
     label: str
     uri: str | None = None
     range: ls_types.Range | None = None
+    external_target: ExternalDefinitionTarget | None = None
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -4896,22 +4903,25 @@ class SolidLanguageServer(ABC):
         return None
 
     @staticmethod
-    def _defining_symbol_result_from_authoritative(
-        auth_result: AuthoritativeDefinitionResult,
-    ) -> DefiningSymbolResult:
-        primary = auth_result.primary_declaration
-        ext = (
-            ExternalDefinitionTarget(
-                qualified_name=auth_result.external_target.qualified_name,
-                uri=auth_result.external_target.uri,
-                fs_path=auth_result.external_target.fs_path,
-                kind=auth_result.external_target.kind,
-            )
-            if auth_result.external_target is not None
-            else None
+    def _external_definition_target_from_authoritative(
+        target: ExternalNavigationTarget | None,
+    ) -> ExternalDefinitionTarget | None:
+        if target is None:
+            return None
+        return ExternalDefinitionTarget(
+            qualified_name=target.qualified_name,
+            origin=target.origin,
+            uri=target.uri if isinstance(target, FileExternalTarget) else None,
+            kind=target.kind,
         )
+
+    @classmethod
+    def _definition_candidates_from_authoritative(
+        cls,
+        raw_candidates: tuple[NavigationDefinitionCandidate, ...],
+    ) -> list[DefinitionCandidate]:
         candidates: list[DefinitionCandidate] = []
-        for cand in auth_result.candidates:
+        for cand in raw_candidates:
             if isinstance(cand, LocalDefinitionCandidate):
                 candidates.append(
                     DefinitionCandidate(
@@ -4921,7 +4931,26 @@ class SolidLanguageServer(ABC):
                     )
                 )
             elif isinstance(cand, ExternalDefinitionCandidate):
-                candidates.append(DefinitionCandidate(label=cand.label, uri=cand.uri))
+                projected_ext = cls._external_definition_target_from_authoritative(cand.target)
+                candidates.append(
+                    DefinitionCandidate(
+                        label=cand.label,
+                        uri=cand.target.uri if isinstance(cand.target, FileExternalTarget) else None,
+                        external_target=projected_ext,
+                    )
+                )
+            elif isinstance(cand, LabelOnlyDefinitionCandidate):
+                candidates.append(DefinitionCandidate(label=cand.label))
+        return candidates
+
+    @classmethod
+    def _defining_symbol_result_from_authoritative(
+        cls,
+        auth_result: AuthoritativeDefinitionResult,
+    ) -> DefiningSymbolResult:
+        primary = auth_result.primary_declaration
+        ext = cls._external_definition_target_from_authoritative(auth_result.external_target)
+        candidates = cls._definition_candidates_from_authoritative(auth_result.candidates)
         return DefiningSymbolResult(
             symbol=primary.to_unified_symbol() if primary is not None else None,
             status=auth_result.status,

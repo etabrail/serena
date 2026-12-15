@@ -113,7 +113,7 @@ def test_runtime_matlab_declaration_contract(tmp_path: pathlib.Path) -> None:
     - Former unbound textDocument/position request shape is strictly rejected with InvalidParams
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v8.json").read_text(encoding="utf-8"))
+    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v9.json").read_text(encoding="utf-8"))
     fixtures = v8_fixture["fixtures"]
 
     scenario_dir = tmp_path / "declaration_contract"
@@ -318,7 +318,7 @@ def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> 
     - Former unbound textDocument/position/context request shape is rejected with InvalidParams
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v8.json").read_text(encoding="utf-8"))
+    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v9.json").read_text(encoding="utf-8"))
     fixtures = v8_fixture["fixtures"]
 
     scenario_dir = tmp_path / "references_contract"
@@ -624,7 +624,7 @@ def test_runtime_matlab_navigation_input_revision(tmp_path: pathlib.Path) -> Non
     - Stale post-response disk mutation causes SymbolSourceVerifier to fail closed with StaleSymbolSourceError
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v8.json").read_text(encoding="utf-8"))
+    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v9.json").read_text(encoding="utf-8"))
     stale_fix = v8_fixture["fixtures"]["stale_replacement"]
 
     scenario_dir = tmp_path / "input_revision"
@@ -966,7 +966,7 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
     - REPL LspApi and MCP FindImplementationsTool output/warning parity
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v8.json").read_text(encoding="utf-8"))
+    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v9.json").read_text(encoding="utf-8"))
     hier = v8_fixture["fixtures"]["implementations_hierarchy"]
 
     # ------------------------------------------------------------------
@@ -1381,13 +1381,14 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
         flaky_res = nav_b.resolve_implementations(
             BoundPositionTarget(source=flaky_snap, position=NavigationPosition(line=0, character=22)),
         )
-        assert flaky_res.status == "partial"
-        assert isinstance(flaky_res.target, ExternalNavigationTarget)
-        assert flaky_res.target.qualified_name == "FlakyExt"
+        assert flaky_res.status == "partial" and flaky_res.reason
+        assert flaky_res.target is None
+        assert flaky_res.implementations == ()
         assert len(flaky_res.unresolved_superclasses) == 1
-        assert pathlib.Path(PathUtils.uri_to_path(flaky_res.unresolved_superclasses[0].subclass_uri)).resolve() == flaky_sub.resolve()
-        assert flaky_res.unresolved_superclasses[0].subclass_name == "FlakySub"
-        assert flaky_res.unresolved_superclasses[0].superclass_name == "FlakyExt"
+        diagnostic = flaky_res.unresolved_superclasses[0]
+        assert pathlib.Path(PathUtils.uri_to_path(diagnostic.subclass_uri)).resolve() == flaky_sub.resolve()
+        assert (diagnostic.subclass_name, diagnostic.superclass_name) == ("FlakySub", "FlakyExt")
+        assert diagnostic.reason.strip()
 
         # 2. Inheritance cycle reported cleanly
         cycle_res = nav_b.resolve_implementations(
@@ -1452,7 +1453,7 @@ def test_runtime_matlab_implementations_consistency_and_attempt_budget(tmp_path:
       body verification fails StaleSymbolSourceError, optional hover is omitted with 0 hover/didOpen RPCs, while fresh files still hover
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v8.json").read_text(encoding="utf-8"))
+    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v9.json").read_text(encoding="utf-8"))
     race = v8_fixture["fixtures"]["implementations_replacement_race"]
 
     base_before_src = race["baseBefore"]["source"]
@@ -1884,7 +1885,7 @@ def _make_non_bmp_caller_code_info() -> dict[str, Any]:
 
 def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
     """
-    Paired outgoing-calls v8 contract over real framed stdio using shared matlab-navigation-v8.json vectors:
+    Paired outgoing-calls v8 contract over real framed stdio using shared matlab-navigation-v9.json vectors:
     - All six script caller/target combinations (bare, relative, subfolder, missing absolute; first-col, space, comment)
     - Named selection, repeated sites, mixed direct/handle/anonymous edges, nested body exclusion
     - Open version 0 script evidence, closed BOM+CRLF UTF-16 ranges, non-BMP UTF-16 offsets
@@ -1893,8 +1894,8 @@ def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
     - On-demand lazy resolution with index_workspace=False
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v8.json").read_text(encoding="utf-8"))
-    assert v8_fixture["protocolVersion"] == 8
+    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v9.json").read_text(encoding="utf-8"))
+    assert v8_fixture["protocolVersion"] == 9
     outgoing_scripts = v8_fixture["fixtures"]["outgoing_scripts"]
     outgoing_sites = v8_fixture["fixtures"]["outgoing_sites"]
 
@@ -2268,7 +2269,7 @@ def test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget(tmp_path: 
     - Resolver error during attempt: 1 RPC, 1 attempt, original error/cause preserved
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v8.json").read_text(encoding="utf-8"))
+    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v9.json").read_text(encoding="utf-8"))
     races = v8_fixture["fixtures"]["outgoing_races"]
     sites_fx = v8_fixture["fixtures"]["outgoing_sites"]
 

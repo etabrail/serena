@@ -129,6 +129,16 @@ OutgoingCallUnresolvedKind = Literal[
 ]
 
 
+ExternalTargetOrigin = Literal["file", "metadata", "builtin"]
+ExternalFileTargetKind = Literal["class", "function", "method", "property", "event", "script", "unknown"]
+ExternalMetadataTargetKind = Literal["class", "method", "property"]
+ExternalBuiltinTargetKind = Literal["builtin"]
+ExternalTargetKind = ExternalFileTargetKind | ExternalBuiltinTargetKind
+
+_VALID_EXTERNAL_FILE_KINDS = frozenset({"class", "function", "method", "property", "event", "script", "unknown"})
+_VALID_EXTERNAL_METADATA_KINDS = frozenset({"class", "method", "property"})
+
+
 def _require_non_negative_int(value: int, field_name: str) -> None:
     if type(value) is not int or value < 0:
         raise ValueError(f"{field_name} must be a non-negative integer, got {value!r}.")
@@ -137,6 +147,11 @@ def _require_non_negative_int(value: int, field_name: str) -> None:
 def _require_non_empty_str(value: str, field_name: str) -> None:
     if not isinstance(value, str) or not value:
         raise ValueError(f"{field_name} must be a non-empty string.")
+
+
+def _require_non_blank_str(value: str, field_name: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-blank string.")
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -333,6 +348,67 @@ class NavigationEntity:
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
+class FileExternalTarget:
+    """
+    Immutable verified external symbol backed by a canonical file URI outside all workspace roots.
+    """
+
+    qualified_name: str
+    kind: ExternalFileTargetKind
+    uri: str
+    origin: Literal["file"] = "file"
+
+    def __post_init__(self) -> None:
+        if self.origin != "file":
+            raise ValueError(f"FileExternalTarget.origin must be 'file', got {self.origin!r}.")
+        _require_non_blank_str(self.qualified_name, "qualified_name")
+        if self.kind not in _VALID_EXTERNAL_FILE_KINDS:
+            raise ValueError(f"FileExternalTarget.kind invalid: {self.kind!r}.")
+        _require_non_blank_str(self.uri, "uri")
+        if not self.uri.startswith("file://"):
+            raise ValueError(f"FileExternalTarget.uri must start with 'file://', got {self.uri!r}.")
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class MetadataExternalTarget:
+    """
+    Immutable verified external symbol identified through MATLAB class or member metadata.
+    """
+
+    qualified_name: str
+    kind: ExternalMetadataTargetKind
+    origin: Literal["metadata"] = "metadata"
+
+    def __post_init__(self) -> None:
+        if self.origin != "metadata":
+            raise ValueError(f"MetadataExternalTarget.origin must be 'metadata', got {self.origin!r}.")
+        _require_non_blank_str(self.qualified_name, "qualified_name")
+        if self.kind not in _VALID_EXTERNAL_METADATA_KINDS:
+            raise ValueError(f"MetadataExternalTarget.kind invalid: {self.kind!r}.")
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class BuiltinExternalTarget:
+    """
+    Immutable verified external symbol confirmed as a MATLAB built-in.
+    """
+
+    qualified_name: str
+    origin: Literal["builtin"] = "builtin"
+    kind: Literal["builtin"] = "builtin"
+
+    def __post_init__(self) -> None:
+        if self.origin != "builtin":
+            raise ValueError(f"BuiltinExternalTarget.origin must be 'builtin', got {self.origin!r}.")
+        if self.kind != "builtin":
+            raise ValueError(f"BuiltinExternalTarget.kind must be 'builtin', got {self.kind!r}.")
+        _require_non_blank_str(self.qualified_name, "qualified_name")
+
+
+ExternalNavigationTarget = FileExternalTarget | MetadataExternalTarget | BuiltinExternalTarget
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
 class LocalDefinitionCandidate:
     """
     Immutable local ambiguity candidate backed by a verified navigation entity.
@@ -345,29 +421,31 @@ class LocalDefinitionCandidate:
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class ExternalDefinitionCandidate:
     """
-    Immutable external ambiguity candidate carrying display metadata only.
+    Immutable external ambiguity candidate carrying a verified external target.
     """
 
     label: str
-    qualified_name: str
-    uri: str | None = None
-    fs_path: str | None = None
-    kind: str | None = None
+    target: ExternalNavigationTarget
 
-
-NavigationDefinitionCandidate = LocalDefinitionCandidate | ExternalDefinitionCandidate
+    def __post_init__(self) -> None:
+        _require_non_blank_str(self.label, "label")
+        if not isinstance(self.target, ExternalNavigationTarget):
+            raise TypeError(f"ExternalDefinitionCandidate.target must be an ExternalNavigationTarget, got {type(self.target).__name__}.")
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class ExternalNavigationTarget:
+class LabelOnlyDefinitionCandidate:
     """
-    Immutable display metadata for a symbol declared outside the workspace.
+    Immutable ambiguity candidate carrying only a display label without verified target evidence.
     """
 
-    qualified_name: str
-    uri: str | None = None
-    fs_path: str | None = None
-    kind: str | None = None
+    label: str
+
+    def __post_init__(self) -> None:
+        _require_non_blank_str(self.label, "label")
+
+
+NavigationDefinitionCandidate = LocalDefinitionCandidate | ExternalDefinitionCandidate | LabelOnlyDefinitionCandidate
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

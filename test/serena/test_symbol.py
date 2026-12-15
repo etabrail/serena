@@ -1320,8 +1320,10 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
     from solidlsp.ls_types import SymbolKind
     from solidlsp.navigation import (
         AuthoritativeOutgoingResult,
+        BuiltinExternalTarget,
         CallEdge,
-        ExternalNavigationTarget,
+        FileExternalTarget,
+        MetadataExternalTarget,
         NavigationDroppedLocation,
         NavigationEntity,
         NavigationPosition,
@@ -1383,9 +1385,11 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
         source_snapshot=snap_main,
         qualified_name="mainFn/localHelper",
     )
-    ext_isfield = ExternalNavigationTarget(qualified_name="isfield", kind="builtin")
+    ext_isfield = BuiltinExternalTarget(qualified_name="isfield")
+    ext_meta_dup = MetadataExternalTarget(qualified_name="Dup", kind="class")
+    ext_file_dup = FileExternalTarget(qualified_name="Dup", kind="function", uri="file:///C:/toolbox/Dup.m")
 
-    # Three-site oracle for mainFn/localHelper + two sites on the same line (line 3) + external builtin
+    # Three-site oracle for mainFn/localHelper + two sites on the same line (line 3) + three distinct external identities
     complete_res = AuthoritativeOutgoingResult(
         status="complete",
         caller=caller_ent,
@@ -1407,6 +1411,14 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
                 edges=(CallEdge(target=helper_ent, target_kind="local_function", edge_kind="function_handle", is_virtual_dispatch=False),),
             ),
             ResolvedCallSite(
+                range=mk_range(5, 4, 5, 7),
+                expression="Dup",
+                edges=(
+                    CallEdge(target=ext_meta_dup, target_kind="class", edge_kind="constructor", is_virtual_dispatch=False),
+                    CallEdge(target=ext_file_dup, target_kind="function", edge_kind="direct_call", is_virtual_dispatch=False),
+                ),
+            ),
+            ResolvedCallSite(
                 range=mk_range(6, 13, 6, 24),
                 expression="localHelper",
                 edges=(CallEdge(target=helper_ent, target_kind="local_function", edge_kind="direct_call", is_virtual_dispatch=False),),
@@ -1421,7 +1433,7 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
     assert not rendered_no_ext.startswith("WARNING:")
     parsed_no_ext = json.loads(rendered_no_ext)
     assert parsed_no_ext["status"] == "complete"
-    assert parsed_no_ext["external_callees_count"] == 1
+    assert parsed_no_ext["external_callees_count"] == 3
     assert "external_callees" not in parsed_no_ext
     assert len(parsed_no_ext["workspace_callees"]) == 1
     helper_group = parsed_no_ext["workspace_callees"][0]
@@ -1434,9 +1446,45 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
 
     rendered_with_ext = LspOutgoingCalls(complete_res, renderer, include_external=True, completeness_warning=None).represent()
     parsed_with_ext = json.loads(rendered_with_ext)
-    assert len(parsed_with_ext["external_callees"]) == 1
-    assert parsed_with_ext["external_callees"][0]["qualified_name"] == "isfield"
-    assert parsed_with_ext["external_callees"][0]["sites"][0]["range"]["start"] == {"line": 3, "character": 25}
+    assert len(parsed_with_ext["external_callees"]) == 3
+    ext_builtin, ext_meta, ext_file = parsed_with_ext["external_callees"]
+    assert ext_builtin["origin"] == "builtin"
+    assert ext_builtin["qualified_name"] == "isfield"
+    assert ext_builtin["kind"] == "builtin"
+    assert "uri" not in ext_builtin and "fs_path" not in ext_builtin
+    assert ext_builtin["sites"] == [
+        {
+            "range": {"start": {"line": 3, "character": 25}, "end": {"line": 3, "character": 32}},
+            "expression": "isfield",
+            "edge_kind": "direct_call",
+            "is_virtual_dispatch": False,
+        }
+    ]
+    assert ext_meta["origin"] == "metadata"
+    assert ext_meta["qualified_name"] == "Dup"
+    assert ext_meta["kind"] == "class"
+    assert "uri" not in ext_meta and "fs_path" not in ext_meta
+    assert ext_meta["sites"] == [
+        {
+            "range": {"start": {"line": 5, "character": 4}, "end": {"line": 5, "character": 7}},
+            "expression": "Dup",
+            "edge_kind": "constructor",
+            "is_virtual_dispatch": False,
+        }
+    ]
+    assert ext_file["origin"] == "file"
+    assert ext_file["qualified_name"] == "Dup"
+    assert ext_file["kind"] == "function"
+    assert ext_file["uri"] == "file:///C:/toolbox/Dup.m"
+    assert "fs_path" not in ext_file
+    assert ext_file["sites"] == [
+        {
+            "range": {"start": {"line": 5, "character": 4}, "end": {"line": 5, "character": 7}},
+            "expression": "Dup",
+            "edge_kind": "direct_call",
+            "is_virtual_dispatch": False,
+        }
+    ]
 
     # 3. Partial status with unresolved call + filtered target preserves warning, unresolved_sites & counts under small budget
     partial_res = AuthoritativeOutgoingResult(

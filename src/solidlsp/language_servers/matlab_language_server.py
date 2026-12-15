@@ -4,7 +4,7 @@ MATLAB language server integration using the maintained MATLAB Language Server f
 Architecture:
     This module launches a Node.js-based MATLAB Language Server configured via
     ``ls_specific_settings.matlab.server_script`` and validates exact agreement on
-    ``experimental.matlabAnalysisProtocol`` v8 during LSP initialization. The server
+    ``experimental.matlabAnalysisProtocol`` v9 during LSP initialization. The server
     spawns a local MATLAB session to perform semantic analysis, diagnostics, and
     cross-file refactoring.
 
@@ -35,11 +35,9 @@ from solidlsp import ls_types
 from solidlsp.language_servers.matlab_navigation import MatlabAuthoritativeNavigation
 from solidlsp.ls import (
     CatalogSymbolRecord,
-    DefinitionCandidate,
     DefinitionLocationsResult,
     DroppedLocationReason,
     DroppedReferenceLocation,
-    ExternalDefinitionTarget,
     FieldPathCategoryResult,
     FieldPathCompletenessStatus,
     FieldPathOccurrence,
@@ -86,8 +84,6 @@ from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import (
     AuthoritativeNavigation,
     BoundPositionTarget,
-    ExternalDefinitionCandidate,
-    LocalDefinitionCandidate,
     NavigationPosition,
 )
 from solidlsp.settings import SolidLSPSettings
@@ -111,7 +107,7 @@ MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
 class MatlabLanguageServer(SolidLanguageServer):
     """
     MATLAB-specific instantiation of :class:`SolidLanguageServer` targeting the maintained
-    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v8).
+    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v9).
 
     Requirements:
         - MATLAB R2021b or later installed on the system
@@ -132,7 +128,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Validated maintained MATLAB analysis protocol session."""
 
         PROTOCOL_KEY: ClassVar[str] = "matlabAnalysisProtocol"
-        PROTOCOL_VERSION: ClassVar[int] = 8
+        PROTOCOL_VERSION: ClassVar[int] = 9
 
         version: int
         index_workspace: bool
@@ -173,7 +169,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not valid_sync:
                 raise SolidLSPException(f"MATLAB language server does not advertise valid Full or Incremental textDocumentSync: {sync!r}.")
 
-            # validate exact experimental.matlabAnalysisProtocol v8 agreement
+            # validate exact experimental.matlabAnalysisProtocol v9 agreement
             raw_experimental = capabilities.get("experimental")
             if not isinstance(raw_experimental, dict) or cls.PROTOCOL_KEY not in raw_experimental:
                 raise SolidLSPException(
@@ -665,28 +661,8 @@ class MatlabLanguageServer(SolidLanguageServer):
             )
             for decl in auth_result.declarations
         ]
-        ext = (
-            ExternalDefinitionTarget(
-                qualified_name=auth_result.external_target.qualified_name,
-                uri=auth_result.external_target.uri,
-                fs_path=auth_result.external_target.fs_path,
-                kind=auth_result.external_target.kind,
-            )
-            if auth_result.external_target is not None
-            else None
-        )
-        candidates: list[DefinitionCandidate] = []
-        for cand in auth_result.candidates:
-            if isinstance(cand, LocalDefinitionCandidate):
-                candidates.append(
-                    DefinitionCandidate(
-                        label=cand.label,
-                        uri=cand.entity.uri,
-                        range=cand.entity.selection_range.to_lsp_range(),
-                    )
-                )
-            elif isinstance(cand, ExternalDefinitionCandidate):
-                candidates.append(DefinitionCandidate(label=cand.label, uri=cand.uri))
+        ext = self._external_definition_target_from_authoritative(auth_result.external_target)
+        candidates = self._definition_candidates_from_authoritative(auth_result.candidates)
         return DefinitionLocationsResult(
             locations=locations,
             status=auth_result.status,

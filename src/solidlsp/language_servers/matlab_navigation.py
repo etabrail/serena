@@ -16,6 +16,7 @@ import pathlib
 import re
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+from urllib.parse import urlparse
 
 from solidlsp.ls import (
     DroppedLocationReason,
@@ -39,11 +40,17 @@ from solidlsp.navigation import (
     AuthoritativeReferenceOccurrence,
     AuthoritativeReferencesResult,
     BoundPositionTarget,
+    BuiltinExternalTarget,
     CallEdge,
     ExternalDefinitionCandidate,
+    ExternalFileTargetKind,
+    ExternalMetadataTargetKind,
     ExternalNavigationTarget,
+    FileExternalTarget,
     ImplementationCompletenessStatus,
+    LabelOnlyDefinitionCandidate,
     LocalDefinitionCandidate,
+    MetadataExternalTarget,
     NamedNavigationSelector,
     NamedReferenceTarget,
     NavigationDeclarationRole,
@@ -89,7 +96,11 @@ if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 
 _SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
-_VALID_EXTERNAL_KINDS = frozenset({"class", "function", "method", "property", "event", "builtin", "script", "unknown"})
+_VALID_EXTERNAL_FILE_KINDS = frozenset({"class", "function", "method", "property", "event", "script", "unknown"})
+_VALID_EXTERNAL_METADATA_KINDS = frozenset({"class", "method", "property"})
+_CALLABLE_EXTERNAL_KINDS = frozenset({"class", "function", "method", "builtin", "script", "unknown"})
+_FILE_EXTERNAL_TARGET_KEYS = frozenset({"origin", "qualifiedName", "kind", "uri"})
+_PATHLESS_EXTERNAL_TARGET_KEYS = frozenset({"origin", "qualifiedName", "kind"})
 _VALID_DECLARATION_ROLES = frozenset({"definition", "prototype", "implementation"})
 _VALID_OCCURRENCE_SOURCES = frozenset({"identifier", "import", "metaclass", "string_dispatch", "run_script"})
 _VALID_SYMBOL_SCOPES = frozenset({"file", "class", "workspace"})
@@ -141,7 +152,6 @@ _OPTIONAL_ENTITY_KEYS_BY_KIND: dict[str, frozenset[str]] = {
 }
 _OPEN_SOURCE_KEYS = frozenset({"uri", "lifecycleState", "openVersion", "textUtf8Sha256"})
 _CLOSED_SOURCE_KEYS = frozenset({"uri", "lifecycleState", "rawByteSha256"})
-_EXTERNAL_TARGET_ALLOWED_KEYS = frozenset({"qualifiedName", "uri", "fsPath", "kind"})
 
 
 class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
@@ -675,27 +685,62 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             raise cls._proto_err(method, f"{ctx} must be an object.")
         obj = cast(dict[str, Any], raw)
         keys = set(obj.keys())
-        if "qualifiedName" not in keys:
-            raise cls._proto_err(method, f"{ctx} missing required key 'qualifiedName'.")
-        extra = keys - _EXTERNAL_TARGET_ALLOWED_KEYS
-        if extra:
-            raise cls._proto_err(method, f"{ctx} has disallowed keys {sorted(extra)}.")
         for k in keys:
             if obj[k] is None:
                 raise cls._proto_err(method, f"{ctx}.{k} must not be null.")
+
+        origin = obj.get("origin")
+        if origin not in ("file", "metadata", "builtin"):
+            raise cls._proto_err(method, f"{ctx}.origin must be 'file', 'metadata', or 'builtin', got {origin!r}.")
+
+        expected_keys = _FILE_EXTERNAL_TARGET_KEYS if origin == "file" else _PATHLESS_EXTERNAL_TARGET_KEYS
+        if keys != expected_keys:
+            raise cls._proto_err(
+                method,
+                f"{ctx} keys {sorted(keys)} do not match exact '{origin}' externalTarget keys {sorted(expected_keys)}.",
+            )
+
         qname = obj["qualifiedName"]
         if not isinstance(qname, str) or not qname.strip():
-            raise cls._proto_err(method, f"{ctx}.qualifiedName must be a non-empty string.")
-        uri = obj.get("uri")
-        if uri is not None and (not isinstance(uri, str) or not uri):
-            raise cls._proto_err(method, f"{ctx}.uri must be a non-empty string.")
-        fs_path = obj.get("fsPath")
-        if fs_path is not None and (not isinstance(fs_path, str) or not fs_path):
-            raise cls._proto_err(method, f"{ctx}.fsPath must be a non-empty string.")
-        kind = obj.get("kind")
-        if kind is not None and (not isinstance(kind, str) or kind not in _VALID_EXTERNAL_KINDS):
-            raise cls._proto_err(method, f"{ctx}.kind invalid: {kind!r}.")
-        return ExternalNavigationTarget(qualified_name=qname, uri=uri, fs_path=fs_path, kind=kind)
+            raise cls._proto_err(method, f"{ctx}.qualifiedName must be a non-blank string.")
+
+        kind = obj["kind"]
+        if origin == "file":
+            if not isinstance(kind, str) or kind not in _VALID_EXTERNAL_FILE_KINDS:
+                raise cls._proto_err(method, f"{ctx}.kind invalid for origin 'file': {kind!r}.")
+            uri = obj["uri"]
+            if not isinstance(uri, str) or not uri.startswith("file://") or "?" in uri or "#" in uri:
+                raise cls._proto_err(method, f"{ctx}.uri must be a canonical file:// URI without query/fragment.")
+            parsed = urlparse(uri)
+            if parsed.scheme != "file" or not parsed.path.startswith("/"):
+                raise cls._proto_err(method, f"{ctx}.uri must be a canonical absolute file:// URI.")
+            if ".." in pathlib.PurePosixPath(parsed.path).parts:
+                raise cls._proto_err(method, f"{ctx}.uri must be canonical without '..' segments.")
+            try:
+                uri_path = PathUtils.uri_to_path(uri)
+            except (ValueError, OSError) as exc:
+                raise cls._proto_err(method, f"{ctx}.uri is not a valid file URI: {exc}") from exc
+            if not cls._is_absolute_fs_path(uri_path):
+                raise cls._proto_err(method, f"{ctx}.uri must resolve to an absolute path.")
+            if ".." in pathlib.PurePosixPath(uri_path.replace("\\", "/")).parts:
+                raise cls._proto_err(method, f"{ctx}.uri must be canonical without '..' segments.")
+            return FileExternalTarget(
+                qualified_name=qname,
+                kind=cast(ExternalFileTargetKind, kind),
+                uri=uri,
+            )
+
+        if origin == "metadata":
+            if not isinstance(kind, str) or kind not in _VALID_EXTERNAL_METADATA_KINDS:
+                raise cls._proto_err(method, f"{ctx}.kind invalid for origin 'metadata': {kind!r}.")
+            return MetadataExternalTarget(
+                qualified_name=qname,
+                kind=cast(ExternalMetadataTargetKind, kind),
+            )
+
+        if kind != "builtin":
+            raise cls._proto_err(method, f"{ctx}.kind must be 'builtin' for origin 'builtin', got {kind!r}.")
+        return BuiltinExternalTarget(qualified_name=qname)
 
     @classmethod
     def _parse_string_list(cls, raw: object, method: str, field_name: str) -> list[str]:
@@ -805,59 +850,49 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             return None, ext
         raise cls._proto_err(method, f"target.kind must be 'entity' or 'external', got {kind!r}.")
 
-    def _validate_external_target_not_in_workspace(
+    def _check_external_target_admission(
         self,
         external_target: ExternalNavigationTarget,
         method: str,
-    ) -> None:
+        ctx: str,
+        *,
+        refuse_selected: bool,
+    ) -> tuple[bool, str | None]:
         """
-        Ensures an external target's optional ``uri`` or ``fs_path`` does not point inside a
-        configured workspace folder (refusing ignored/disallowed workspace targets and rejecting
-        admitted workspace files misclassified as external).
+        Enforces workspace exclusion and project admission policy on file-backed external targets.
+
+        Admitted workspace files misclassified as external always raise a protocol error.
+        Ignored or disallowed workspace targets either raise ``ValueError`` (for selected targets,
+        without exposing disallowed paths) or return ``(False, drop_reason)`` (for secondary targets).
         """
-        if external_target.uri is not None and external_target.uri.lower().startswith("file://"):
-            _abs_ext, _rel_ext, drop_reason = self._ls._normalize_workspace_file_uri(external_target.uri, require_exists=False)
-            if drop_reason is None:
-                raise self._proto_err(
-                    method,
-                    f"external target URI '{external_target.uri}' resolves inside a configured workspace folder.",
-                )
-            if drop_reason == "ignored_path":
-                raise ValueError(
-                    f"Selected implementation target at '{external_target.uri}' was rejected by project admission policy (ignored_path)."
-                )
-            if drop_reason == "outside_repository":
-                try:
-                    raw_abs = PathUtils.uri_to_path(external_target.uri)
-                except (ValueError, OSError):
-                    raw_abs = ""
-                if raw_abs:
-                    matched_folder, _ = self._ls._match_workspace_folder(raw_abs)
-                    if matched_folder is not None:
+        if not isinstance(external_target, FileExternalTarget):
+            return True, None
+
+        _abs_ext, _rel_ext, drop_reason = self._ls._normalize_workspace_file_uri(external_target.uri, require_exists=False)
+        if drop_reason is None:
+            raise self._proto_err(
+                method,
+                f"{ctx}.uri resolves inside a configured workspace folder.",
+            )
+        if drop_reason == "ignored_path":
+            if refuse_selected:
+                raise ValueError("Selected external target was rejected by project admission policy (ignored_path).")
+            return False, "ignored_path"
+        if drop_reason == "outside_repository":
+            try:
+                raw_abs = PathUtils.uri_to_path(external_target.uri)
+            except (ValueError, OSError):
+                raw_abs = ""
+            if raw_abs:
+                matched_folder, _ = self._ls._match_workspace_folder(raw_abs)
+                if matched_folder is not None:
+                    if refuse_selected:
                         raise ValueError(
-                            "Selected implementation target at outside-repository path was rejected by project admission policy "
+                            "Selected external target at outside-repository path was rejected by project admission policy "
                             "(outside_repository)."
                         )
-
-        if external_target.fs_path is not None:
-            _abs_ext, _rel_ext, drop_reason = self._ls._normalize_workspace_abs_path(external_target.fs_path, require_exists=False)
-            if drop_reason is None:
-                raise self._proto_err(
-                    method,
-                    f"external target fsPath '{external_target.fs_path}' resolves inside a configured workspace folder.",
-                )
-            if drop_reason == "ignored_path":
-                raise ValueError(
-                    f"Selected implementation target at '{external_target.fs_path}' was rejected by project admission policy "
-                    "(ignored_path)."
-                )
-            if drop_reason == "outside_repository":
-                matched_folder, _ = self._ls._match_workspace_folder(external_target.fs_path)
-                if matched_folder is not None:
-                    raise ValueError(
-                        "Selected implementation target at outside-repository path was rejected by project admission policy "
-                        "(outside_repository)."
-                    )
+                    return False, "outside_repository"
+        return True, None
 
     @staticmethod
     def _reconstruct_partial_implementation_reason(
@@ -1004,6 +1039,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             if not isinstance(reason, str) or not reason.strip():
                 raise self._proto_err(method, "external status requires a non-empty reason.")
             ext_target = self._parse_external_target(payload["externalTarget"], method, "externalTarget")
+            self._check_external_target_admission(ext_target, method, "externalTarget", refuse_selected=True)
             return AuthoritativeDefinitionResult(status="external", reason=reason, external_target=ext_target)
 
         if status == "unsupported":
@@ -1062,9 +1098,14 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 if set(rc.keys()) != {"kind", "label", "externalTarget"}:
                     raise self._proto_err(method, f"candidates[{idx}] external candidate has invalid keys.")
                 ext = self._parse_external_target(rc["externalTarget"], method, f"candidates[{idx}].externalTarget")
+                self._check_external_target_admission(ext, method, f"candidates[{idx}].externalTarget", refuse_selected=True)
                 parsed_cand_specs.append(("external", (label, ext)))
+            elif ckind == "label":
+                if set(rc.keys()) != {"kind", "label"}:
+                    raise self._proto_err(method, f"candidates[{idx}] label candidate has invalid keys.")
+                parsed_cand_specs.append(("label", label))
             else:
-                raise self._proto_err(method, f"candidates[{idx}].kind must be 'local' or 'external'.")
+                raise self._proto_err(method, f"candidates[{idx}].kind must be 'local', 'external', or 'label'.")
 
         if referenced_local_ids != set(entities_by_id.keys()):
             raise self._proto_err(method, "ambiguous entities table must match local candidate entityIds 1-to-1.")
@@ -1096,17 +1137,11 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                         views_cache=views_cache,
                     )
                 candidates_out.append(LocalDefinitionCandidate(label=label, entity=mat_by_id[eid]))
-            else:
+            elif kind_tag == "external":
                 label, ext = spec
-                candidates_out.append(
-                    ExternalDefinitionCandidate(
-                        label=label,
-                        qualified_name=ext.qualified_name,
-                        uri=ext.uri,
-                        fs_path=ext.fs_path,
-                        kind=ext.kind,
-                    )
-                )
+                candidates_out.append(ExternalDefinitionCandidate(label=label, target=ext))
+            else:
+                candidates_out.append(LabelOnlyDefinitionCandidate(label=spec))
 
         return AuthoritativeDefinitionResult(status="ambiguous", reason=reason, candidates=tuple(candidates_out))
 
@@ -1549,9 +1584,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                     f"complete local target entity must have entityKind 'symbol', got {entities_by_id[target_entity_id]['entityKind']!r}.",
                 )
         elif status == "partial":
-            expected_keys = {
+            base_partial = {
                 "status",
-                "target",
                 "reason",
                 "implementationIds",
                 "entities",
@@ -1561,18 +1595,27 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 "unresolvedSuperclasses",
                 "cycles",
             }
-            if keys != expected_keys:
-                raise self._proto_err(method, f"partial keys {sorted(keys)} != {sorted(expected_keys)}.")
-            r = payload["reason"]
+            r = payload.get("reason")
             if not isinstance(r, str) or not r.strip():
                 raise self._proto_err(method, "partial status requires a non-empty reason.")
             reason = r
-            target_entity_id, target_external = self._parse_implementation_target(payload["target"], entities_by_id, method)
-            if target_entity_id is not None and entities_by_id[target_entity_id]["entityKind"] != "symbol":
-                raise self._proto_err(
-                    method,
-                    f"partial local target entity must have entityKind 'symbol', got {entities_by_id[target_entity_id]['entityKind']!r}.",
-                )
+            if "target" in keys:
+                expected_keys = base_partial | {"target"}
+                if keys != expected_keys:
+                    raise self._proto_err(method, f"partial keys {sorted(keys)} != {sorted(expected_keys)}.")
+                target_entity_id, target_external = self._parse_implementation_target(payload["target"], entities_by_id, method)
+                if target_entity_id is not None and entities_by_id[target_entity_id]["entityKind"] != "symbol":
+                    raise self._proto_err(
+                        method,
+                        f"partial local target entity must have entityKind 'symbol', got {entities_by_id[target_entity_id]['entityKind']!r}.",
+                    )
+            else:
+                if keys != base_partial:
+                    raise self._proto_err(method, f"targetless partial keys {sorted(keys)} != {sorted(base_partial)}.")
+                if raw_impl_ids or entities_ordered or sources_raw:
+                    raise self._proto_err(method, "targetless partial requires empty implementationIds, entities, and sources.")
+                if not unresolved_superclasses:
+                    raise self._proto_err(method, "targetless partial requires at least one unresolvedSuperclasses diagnostic.")
         else:
             # unsupported: either targetless (forbids target, requires empty entities/sources) or target-verified
             base_unsup = {
@@ -1636,7 +1679,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         views_cache: dict[str, VerifiedSourceView] = {}
         resolved_target: AuthoritativeImplementationTarget | None = target_external
         if target_external is not None:
-            self._validate_external_target_not_in_workspace(target_external, method)
+            self._check_external_target_admission(target_external, method, "target.externalTarget", refuse_selected=True)
         if target_entity_id is not None:
             target_raw = entities_by_id[target_entity_id]
             target_uri = target_raw["uri"]
@@ -1819,73 +1862,6 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         self._validate_range_utf16_bounds(verified_view, raw_ent["selectionRange"], method, f"{ctx}.selectionRange")
         entity = self._materialize_entity(raw_ent, snapshot, include_body=False, views_cache=views_cache)
         return entity, verified_view
-
-    def _validate_and_admit_external_outgoing_target(
-        self,
-        ext: ExternalNavigationTarget,
-        method: str,
-        ctx: str,
-    ) -> tuple[bool, str | None]:
-        """
-        Validates canonical URI, absolute fsPath, mutual agreement, and workspace exclusion
-        for an external outgoing target or ambiguity candidate.
-
-        :return: ``(True, None)`` if admitted, or ``(False, drop_reason)`` if disallowed workspace target
-        """
-        if ext.uri is None and ext.fs_path is None:
-            if ext.kind == "builtin":
-                return True, None
-            raise self._proto_err(method, f"{ctx} without uri/fsPath is permitted only for confirmed builtins.")
-
-        uri_path: str | None = None
-        if ext.uri is not None:
-            if not ext.uri.startswith("file://") or "?" in ext.uri or "#" in ext.uri:
-                raise self._proto_err(method, f"{ctx}.uri must be a canonical file:// URI without query/fragment.")
-            try:
-                uri_path = PathUtils.uri_to_path(ext.uri)
-            except (ValueError, OSError) as exc:
-                raise self._proto_err(method, f"{ctx}.uri is not a valid file URI: {exc}") from exc
-            if not self._is_absolute_fs_path(uri_path):
-                raise self._proto_err(method, f"{ctx}.uri must resolve to an absolute path.")
-            if ".." in pathlib.PurePosixPath(uri_path.replace("\\", "/")).parts:
-                raise self._proto_err(method, f"{ctx}.uri must be canonical without '..' segments.")
-
-        if ext.fs_path is not None:
-            if not self._is_absolute_fs_path(ext.fs_path):
-                raise self._proto_err(method, f"{ctx}.fsPath must be an absolute path.")
-            if ".." in pathlib.PurePosixPath(ext.fs_path.replace("\\", "/")).parts:
-                raise self._proto_err(method, f"{ctx}.fsPath must be canonical without '..' segments.")
-
-        if uri_path is not None and ext.fs_path is not None:
-            norm_uri_path = os.path.normcase(os.path.normpath(uri_path))
-            norm_fs_path = os.path.normcase(os.path.normpath(ext.fs_path))
-            if norm_uri_path != norm_fs_path:
-                raise self._proto_err(method, f"{ctx}.uri and {ctx}.fsPath disagree.")
-
-        # check workspace membership on both supplied fields
-        if ext.uri is not None:
-            _abs_ext, _rel_ext, drop_reason = self._ls._normalize_workspace_file_uri(ext.uri, require_exists=False)
-            if drop_reason is None:
-                raise self._proto_err(method, f"{ctx}.uri resolves inside a configured workspace folder.")
-            if drop_reason == "ignored_path":
-                return False, "ignored_path"
-            if drop_reason == "outside_repository" and uri_path is not None:
-                matched_folder, _ = self._ls._match_workspace_folder(uri_path)
-                if matched_folder is not None:
-                    return False, "outside_repository"
-
-        if ext.fs_path is not None:
-            _abs_ext, _rel_ext, drop_reason = self._ls._normalize_workspace_abs_path(ext.fs_path, require_exists=False)
-            if drop_reason is None:
-                raise self._proto_err(method, f"{ctx}.fsPath resolves inside a configured workspace folder.")
-            if drop_reason == "ignored_path":
-                return False, "ignored_path"
-            if drop_reason == "outside_repository":
-                matched_folder, _ = self._ls._match_workspace_folder(ext.fs_path)
-                if matched_folder is not None:
-                    return False, "outside_repository"
-
-        return True, None
 
     def _decode_and_admit_outgoing_response(
         self,
@@ -2081,6 +2057,16 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                             method,
                             f"sites[{idx}].edges[{eidx}].target.externalTarget",
                         )
+                        if ext.kind not in _CALLABLE_EXTERNAL_KINDS:
+                            raise self._proto_err(
+                                method,
+                                f"sites[{idx}].edges[{eidx}].target.externalTarget.kind {ext.kind!r} is not callable.",
+                            )
+                        if target_kind != ext.kind:
+                            raise self._proto_err(
+                                method,
+                                f"sites[{idx}].edges[{eidx}].targetKind {target_kind!r} disagrees with externalTarget.kind {ext.kind!r}.",
+                            )
                         parsed_edges.append(
                             {
                                 "targetKindType": "external",
@@ -2133,6 +2119,12 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                             f"sites[{idx}].candidates[{cidx}].externalTarget",
                         )
                         parsed_cands.append({"kind": "external", "label": clabel, "externalTarget": cext})
+                    elif ckind == "label":
+                        if set(cobj.keys()) != {"kind", "label"}:
+                            raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}] label candidate has invalid keys.")
+                        if not clabel.strip():
+                            raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}].label must be a non-blank string.")
+                        parsed_cands.append({"kind": "label", "label": clabel})
                     else:
                         raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}].kind invalid: {ckind!r}.")
                 parsed_sites.append(
@@ -2251,10 +2243,11 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                         )
                     else:
                         ext: ExternalNavigationTarget = pedge["externalTarget"]
-                        ok, drop_reason = self._validate_and_admit_external_outgoing_target(
+                        ok, drop_reason = self._check_external_target_admission(
                             ext,
                             method,
                             f"sites[{idx}].edges[{eidx}].target.externalTarget",
+                            refuse_selected=False,
                         )
                         if not ok:
                             dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "ignored_path"))
@@ -2298,25 +2291,20 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                             continue
                         cand_ent, _ = get_verified_entity(ceid, f"sites[{idx}].candidates[{cidx}]")
                         kept_cands.append(LocalDefinitionCandidate(label=pcand["label"], entity=cand_ent))
-                    else:
+                    elif pcand["kind"] == "external":
                         cext: ExternalNavigationTarget = pcand["externalTarget"]
-                        ok, drop_reason = self._validate_and_admit_external_outgoing_target(
+                        ok, drop_reason = self._check_external_target_admission(
                             cext,
                             method,
                             f"sites[{idx}].candidates[{cidx}].externalTarget",
+                            refuse_selected=False,
                         )
                         if not ok:
                             dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "ignored_path"))
                             continue
-                        kept_cands.append(
-                            ExternalDefinitionCandidate(
-                                label=pcand["label"],
-                                qualified_name=cext.qualified_name,
-                                uri=cext.uri,
-                                fs_path=cext.fs_path,
-                                kind=cext.kind,
-                            )
-                        )
+                        kept_cands.append(ExternalDefinitionCandidate(label=pcand["label"], target=cext))
+                    else:
+                        kept_cands.append(LabelOnlyDefinitionCandidate(label=pcand["label"]))
                 sites_out.append(
                     UnresolvedCallSite(
                         range=site_range,
