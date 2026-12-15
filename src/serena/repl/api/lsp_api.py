@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from serena.code_editor import LanguageServerCodeEditor
 from serena.lsp.lsp_diagnostics import GroupedDiagnostics
@@ -45,9 +45,6 @@ from solidlsp.ls import (
     FieldPathCategoryResult,
     FieldPathOccurrence,
     FieldPathUsagesResult,
-    OutgoingCallsResult,
-    OutgoingExternalCallee,
-    OutgoingWorkspaceCallee,
     SafeDeletePlanResult,
     StructShapeFieldNode,
     StructShapeResult,
@@ -56,7 +53,19 @@ from solidlsp.ls import (
 )
 from solidlsp.ls_utils import TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
-from solidlsp.navigation import AuthoritativeNavigation, BoundPositionTarget, NavigationPosition
+from solidlsp.navigation import (
+    AuthoritativeNavigation,
+    AuthoritativeOutgoingResult,
+    BoundPositionTarget,
+    CallEdge,
+    ExternalNavigationTarget,
+    NavigationEntity,
+    NavigationPosition,
+    NavigationRange,
+    OutgoingCallTargetKind,
+    ResolvedCallSite,
+    UnresolvedCallSite,
+)
 from solidlsp.symbol_source import StaleSymbolSourceError, SymbolSourceSnapshot, SymbolSourceVerifier
 
 from ..facade import SUCCESS_RESULT, FacadeApi, ReferencedType, facade_method
@@ -1249,15 +1258,15 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
 
 
 class LspOutgoingCalls(RepresentableViaRenderer):
-    """Structured depth-1 outgoing calls result with tri-state completeness metadata."""
+    """Structured depth-1 outgoing calls result with site-preserving verified evidence and completeness metadata."""
 
-    result: OutgoingCallsResult
+    result: AuthoritativeOutgoingResult
     include_external: bool
     completeness_warning: str | None
 
     def __init__(
         self,
-        result: OutgoingCallsResult,
+        result: AuthoritativeOutgoingResult,
         renderer: "LspOutgoingCallsRenderer",
         *,
         include_external: bool = False,
@@ -1271,66 +1280,135 @@ class LspOutgoingCalls(RepresentableViaRenderer):
 
 class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
     """
-    Renders depth-1 outgoing calls as compact JSON (0-based line numbers) preserving every
-    call-site `from_ranges` entry and always preserving completeness warnings and unresolved calls.
+    Renders depth-1 outgoing calls as compact JSON (0-based UTF-16 ranges), grouping verified sites by
+    callee identity only for display while preserving paired per-site ``range``, ``expression``,
+    ``edge_kind``, and ``is_virtual_dispatch``, plus unresolved sites, status, counts, and redacted warnings.
     """
 
     def __init__(self, agent: "SerenaAgent", max_answer_chars: int):
         super().__init__(agent, max_answer_chars)
 
     @staticmethod
-    def _serialize_range(r: Any) -> dict[str, Any]:
+    def _serialize_range(r: NavigationRange) -> dict[str, Any]:
         return {
-            "start": {"line": r["start"]["line"], "character": r["start"]["character"]},
-            "end": {"line": r["end"]["line"], "character": r["end"]["character"]},
+            "start": {"line": r.start.line, "character": r.start.character},
+            "end": {"line": r.end.line, "character": r.end.character},
         }
 
-    def _serialize_workspace_callee(
+    @staticmethod
+    def _group_sites(
+        res: AuthoritativeOutgoingResult,
+    ) -> tuple[
+        list[tuple[NavigationEntity, OutgoingCallTargetKind, list[tuple[ResolvedCallSite, CallEdge]]]],
+        list[tuple[ExternalNavigationTarget, OutgoingCallTargetKind, list[tuple[ResolvedCallSite, CallEdge]]]],
+        list[UnresolvedCallSite],
+    ]:
+        workspace_order: list[str] = []
+        workspace_map: dict[str, tuple[NavigationEntity, OutgoingCallTargetKind, list[tuple[ResolvedCallSite, CallEdge]]]] = {}
+        external_order: list[tuple[str, str | None, str | None, str | None]] = []
+        external_map: dict[
+            tuple[str, str | None, str | None, str | None],
+            tuple[ExternalNavigationTarget, OutgoingCallTargetKind, list[tuple[ResolvedCallSite, CallEdge]]],
+        ] = {}
+        unresolved: list[UnresolvedCallSite] = []
+
+        for site in res.sites:
+            if isinstance(site, UnresolvedCallSite):
+                unresolved.append(site)
+                continue
+            for edge in site.edges:
+                if isinstance(edge.target, NavigationEntity):
+                    key = edge.target.id
+                    if key not in workspace_map:
+                        workspace_order.append(key)
+                        workspace_map[key] = (edge.target, edge.target_kind, [])
+                    workspace_map[key][2].append((site, edge))
+                else:
+                    ext_key = (edge.target.qualified_name, edge.target.kind, edge.target.uri, edge.target.fs_path)
+                    if ext_key not in external_map:
+                        external_order.append(ext_key)
+                        external_map[ext_key] = (edge.target, edge.target_kind, [])
+                    external_map[ext_key][2].append((site, edge))
+
+        return (
+            [workspace_map[k] for k in workspace_order],
+            [external_map[k] for k in external_order],
+            unresolved,
+        )
+
+    def _serialize_site_entry(
         self,
-        callee: OutgoingWorkspaceCallee,
+        site: ResolvedCallSite,
+        edge: CallEdge,
         *,
         include_expressions: bool,
         include_full_ranges: bool,
     ) -> dict[str, Any]:
-        entry: dict[str, Any] = {
-            "relative_path": callee.relative_path or callee.uri,
-            "name": callee.name,
-            "qualified_name": callee.qualified_name,
-            "kind": callee.kind,
-            "line": callee.selection_range["start"]["line"],
-            "body_lines": [callee.range["start"]["line"], callee.range["end"]["line"]],
-            "edge_kinds": list(callee.edge_kinds),
-            "is_virtual_dispatch": callee.is_virtual_dispatch,
-            "from_lines": [r["start"]["line"] for r in callee.from_ranges],
-        }
+        entry: dict[str, Any] = {}
         if include_full_ranges:
-            entry["from_ranges"] = [self._serialize_range(r) for r in callee.from_ranges]
+            entry["range"] = self._serialize_range(site.range)
+        else:
+            entry["line"] = site.range.start.line
         if include_expressions:
-            entry["expressions"] = list(callee.expressions)
+            entry["expression"] = site.expression
+        entry["edge_kind"] = edge.edge_kind
+        entry["is_virtual_dispatch"] = edge.is_virtual_dispatch
         return entry
 
-    def _serialize_external_callee(
+    def _serialize_workspace_group(
         self,
-        callee: OutgoingExternalCallee,
+        entity: NavigationEntity,
+        target_kind: OutgoingCallTargetKind,
+        entries: list[tuple[ResolvedCallSite, CallEdge]],
+        *,
+        include_expressions: bool,
+        include_full_ranges: bool,
+    ) -> dict[str, Any]:
+        return {
+            "entity_id": entity.id,
+            "relative_path": entity.relative_path,
+            "name": entity.name,
+            "qualified_name": entity.qualified_name or entity.name_path,
+            "kind": target_kind,
+            "line": entity.selection_range.start.line,
+            "body_lines": [entity.range.start.line, entity.range.end.line],
+            "sites": [
+                self._serialize_site_entry(
+                    site,
+                    edge,
+                    include_expressions=include_expressions,
+                    include_full_ranges=include_full_ranges,
+                )
+                for site, edge in entries
+            ],
+        }
+
+    def _serialize_external_group(
+        self,
+        target: ExternalNavigationTarget,
+        target_kind: OutgoingCallTargetKind,
+        entries: list[tuple[ResolvedCallSite, CallEdge]],
         *,
         include_expressions: bool,
         include_full_ranges: bool,
     ) -> dict[str, Any]:
         entry: dict[str, Any] = {
-            "qualified_name": callee.qualified_name,
-            "kind": callee.kind,
-            "edge_kinds": list(callee.edge_kinds),
-            "is_virtual_dispatch": callee.is_virtual_dispatch,
-            "from_lines": [r["start"]["line"] for r in callee.from_ranges],
+            "qualified_name": target.qualified_name,
+            "kind": target_kind,
+            "sites": [
+                self._serialize_site_entry(
+                    site,
+                    edge,
+                    include_expressions=include_expressions,
+                    include_full_ranges=include_full_ranges,
+                )
+                for site, edge in entries
+            ],
         }
-        if callee.fs_path:
-            entry["fs_path"] = callee.fs_path
-        elif callee.uri:
-            entry["uri"] = callee.uri
-        if include_full_ranges:
-            entry["from_ranges"] = [self._serialize_range(r) for r in callee.from_ranges]
-        if include_expressions:
-            entry["expressions"] = list(callee.expressions)
+        if target.fs_path:
+            entry["fs_path"] = target.fs_path
+        elif target.uri:
+            entry["uri"] = target.uri
         return entry
 
     def _build_payload(
@@ -1342,45 +1420,54 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
         include_external: bool,
     ) -> dict[str, Any]:
         res = obj.result
+        workspace_groups, external_groups, unresolved_sites = self._group_sites(res)
         payload: dict[str, Any] = {
             "status": res.status,
-            "analysis_scope": res.analysis_scope,
         }
         if res.reason:
             payload["reason"] = res.reason
         if res.caller is not None:
-            payload["caller"] = {
-                "relative_path": res.caller.relative_path or res.caller.uri,
+            caller_dict: dict[str, Any] = {
+                "entity_id": res.caller.id,
+                "relative_path": res.caller.relative_path,
                 "name": res.caller.name,
-                "qualified_name": res.caller.qualified_name,
-                "kind": res.caller.kind,
-                "line": res.caller.selection_range["start"]["line"],
-                "body_lines": [res.caller.range["start"]["line"], res.caller.range["end"]["line"]],
+                "qualified_name": res.caller.qualified_name or res.caller.name_path,
+                "kind": res.caller_kind,
+                "line": res.caller.selection_range.start.line,
+                "body_lines": [res.caller.range.start.line, res.caller.range.end.line],
             }
+            if res.prototype is not None:
+                caller_dict["prototype_relative_path"] = res.prototype.relative_path
+                caller_dict["prototype_line"] = res.prototype.selection_range.start.line
+            payload["caller"] = caller_dict
         payload["workspace_callees"] = [
-            self._serialize_workspace_callee(
-                c,
+            self._serialize_workspace_group(
+                entity,
+                target_kind,
+                entries,
                 include_expressions=include_expressions,
                 include_full_ranges=include_full_ranges,
             )
-            for c in res.workspace_callees
+            for entity, target_kind, entries in workspace_groups
         ]
-        payload["external_callees_count"] = len(res.external_callees)
+        payload["external_callees_count"] = len(external_groups)
         if include_external:
             payload["external_callees"] = [
-                self._serialize_external_callee(
-                    c,
+                self._serialize_external_group(
+                    target,
+                    target_kind,
+                    entries,
                     include_expressions=include_expressions,
                     include_full_ranges=include_full_ranges,
                 )
-                for c in res.external_callees
+                for target, target_kind, entries in external_groups
             ]
-        if res.unresolved_calls:
-            unresolved: list[dict[str, Any]] = []
-            for u in res.unresolved_calls:
+        if unresolved_sites:
+            unresolved_list: list[dict[str, Any]] = []
+            for u in unresolved_sites:
                 u_dict: dict[str, Any] = {
-                    "line": u.range["start"]["line"],
-                    "kind": u.kind,
+                    "line": u.range.start.line,
+                    "issue": u.issue,
                     "reason": u.reason,
                 }
                 if include_full_ranges:
@@ -1389,16 +1476,17 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
                     u_dict["expression"] = u.expression
                 if u.candidates:
                     u_dict["candidates"] = [c.label for c in u.candidates]
-                unresolved.append(u_dict)
-            payload["unresolved_calls"] = unresolved
+                unresolved_list.append(u_dict)
+            payload["unresolved_sites"] = unresolved_list
         if res.dropped_locations:
-            # Never disclose raw outside/symlinked filesystem paths or URIs in rendered output
+            # Never disclose raw outside/symlinked/ignored filesystem paths or URIs in rendered output
             payload["dropped_locations_count"] = len(res.dropped_locations)
             payload["dropped_locations"] = [{"reason": d.reason} for d in res.dropped_locations]
         return payload
 
     def render(self, obj: LspOutgoingCalls) -> str:
         res = obj.result
+        workspace_groups, external_groups, unresolved_sites = self._group_sites(res)
         warning = obj.completeness_warning
         warning_prefix = f"{warning}\n" if warning else ""
 
@@ -1426,29 +1514,39 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
         def make_workspace_summary() -> str:
             summary: dict[str, Any] = {
                 "status": res.status,
-                "caller": res.caller.qualified_name if res.caller is not None else None,
+                "caller": (res.caller.qualified_name or res.caller.name_path) if res.caller is not None else None,
                 "workspace_callees": [
                     {
-                        "qualified_name": c.qualified_name,
-                        "relative_path": c.relative_path or c.uri,
-                        "call_sites": len(c.from_ranges),
+                        "entity_id": entity.id,
+                        "qualified_name": entity.qualified_name or entity.name_path,
+                        "relative_path": entity.relative_path,
+                        "call_sites": len(entries),
                     }
-                    for c in res.workspace_callees
+                    for entity, _target_kind, entries in workspace_groups
                 ],
-                "external_callees_count": len(res.external_callees),
-                "unresolved_calls_count": len(res.unresolved_calls),
+                "external_callees_count": len(external_groups),
+                "unresolved_sites_count": len(unresolved_sites),
             }
+            if unresolved_sites:
+                summary["unresolved_sites"] = [{"line": u.range.start.line, "issue": u.issue, "reason": u.reason} for u in unresolved_sites]
+            if res.dropped_locations:
+                summary["dropped_locations_count"] = len(res.dropped_locations)
             if res.reason:
                 summary["reason"] = res.reason
             return f"{warning_prefix}Outgoing calls summary:\n{self._to_json(summary)}"
 
         def make_minimal_summary() -> str:
-            caller_part = f" for {res.caller.qualified_name}" if res.caller is not None else ""
+            caller_part = f" for {res.caller.qualified_name or res.caller.name_path}" if res.caller is not None else ""
+            unresolved_part = ""
+            if unresolved_sites:
+                issues = ", ".join(f"L{u.range.start.line}:{u.issue}" for u in unresolved_sites)
+                unresolved_part = f" unresolved=[{issues}]"
+            dropped_part = f", dropped_locations={len(res.dropped_locations)}" if res.dropped_locations else ""
             return (
                 f"{warning_prefix}Outgoing calls{caller_part} (status={res.status}): "
-                f"workspace_callees={len(res.workspace_callees)}, "
-                f"external_callees={len(res.external_callees)}, "
-                f"unresolved_calls={len(res.unresolved_calls)}."
+                f"workspace_callees={len(workspace_groups)}, "
+                f"external_callees={len(external_groups)}, "
+                f"unresolved_sites={len(unresolved_sites)}{dropped_part}.{unresolved_part}"
             )
 
         rendered = self._limit_length(
@@ -1459,6 +1557,9 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
                 make_minimal_summary,
             ],
         )
+        # Always preserve redacted completeness warning, status, counts, and unresolved site issues even under tiny budgets
+        if f'"status": "{res.status}"' not in rendered and f"(status={res.status})" not in rendered:
+            return f"{make_minimal_summary()}\n{rendered}"
         if warning and warning not in rendered:
             return f"{warning}\n{rendered}"
         return rendered
@@ -1501,6 +1602,24 @@ class LspApi(FacadeApi):
                         "iter_children",
                         "iter_ancestors",
                         "get_parent",
+                    ],
+                ),
+                ReferencedType(
+                    NavigationEntity,
+                    members=[
+                        "id",
+                        "entity_kind",
+                        "uri",
+                        "relative_path",
+                        "name",
+                        "name_path",
+                        "container_name",
+                        "qualified_name",
+                        "symbol_kind",
+                        "range",
+                        "selection_range",
+                        "overload_index",
+                        "declaration_role",
                     ],
                 ),
             ],
@@ -2244,12 +2363,13 @@ class LspApi(FacadeApi):
         )
 
     @staticmethod
-    def _format_outgoing_calls_completeness_warning(result: OutgoingCallsResult) -> str | None:
+    def _format_outgoing_calls_completeness_warning(result: AuthoritativeOutgoingResult) -> str | None:
         if result.status == "complete":
             return None
+        unresolved_count = sum(1 for s in result.sites if isinstance(s, UnresolvedCallSite))
         details: list[str] = []
-        if result.unresolved_calls:
-            details.append(f"unresolved_calls={len(result.unresolved_calls)}")
+        if unresolved_count:
+            details.append(f"unresolved_sites={unresolved_count}")
         if result.dropped_locations:
             details.append(f"dropped_locations={len(result.dropped_locations)}")
         detail_str = f" ({', '.join(details)})" if details else ""
@@ -2264,27 +2384,42 @@ class LspApi(FacadeApi):
     @facade_method(uses_project_server=True, corresponding_tool=FindOutgoingCallsTool)
     def find_outgoing_calls(
         self,
-        name_path: str,
         relative_path: str,
+        caller_kind: Literal["name", "script"],
+        name_path: str | None = None,
         include_external: bool = False,
         max_answer_chars: int = -1,
     ) -> LspOutgoingCalls:
         """
-        Finds depth-1 outgoing calls made by the symbol at `name_path` in `relative_path`
-        (pass `name_path="<file>"` for top-level scripts).
+        Finds depth-1 outgoing calls made by an explicit named callable (``caller_kind="name"``)
+        or script file (``caller_kind="script"``) in ``relative_path``.
 
-        :param name_path: name path of the caller function/method/constructor, or `<file>` for a script.
         :param relative_path: the relative path to the file containing the caller.
+        :param caller_kind: explicit caller kind, either ``"name"`` or ``"script"``.
+        :param name_path: required non-blank name path when ``caller_kind="name"``; must be ``None``
+            when ``caller_kind="script"``. The legacy ``"<file>"`` sentinel is rejected.
         :param include_external: whether to include external/toolbox/builtin callees in the output. Default False.
         :param max_answer_chars: max result length; -1 for default.
         :return: structured outgoing-calls results with completeness metadata.
         """
+        if caller_kind == "name":
+            if not isinstance(name_path, str) or not name_path.strip():
+                raise ValueError("name_path must be a non-empty string when caller_kind='name'.")
+            if name_path.strip() == "<file>":
+                raise ValueError("Legacy '<file>' sentinel is unsupported; pass caller_kind='script' with name_path=None.")
+        elif caller_kind == "script":
+            if name_path is not None:
+                raise ValueError("name_path must be None when caller_kind='script'.")
+        else:
+            raise ValueError(f"caller_kind must be 'name' or 'script', got {caller_kind!r}.")
+
         self._get_project().validate_relative_path(relative_path)
         self._get_project().ls_sync_file_system_changes()
         symbol_retriever = self._create_symbol_retriever()
         result = symbol_retriever.find_outgoing_calls(
-            name_path=name_path,
             relative_file_path=relative_path,
+            caller_kind=caller_kind,
+            name_path=name_path,
         )
         renderer = LspOutgoingCallsRenderer(self._agent, max_answer_chars)
         completeness_warning = self._format_outgoing_calls_completeness_warning(result)

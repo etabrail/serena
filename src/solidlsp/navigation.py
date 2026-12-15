@@ -9,14 +9,72 @@ from __future__ import annotations
 
 import dataclasses
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
+
+from sensai.util.string import ToStringMixin
 
 from solidlsp import ls_types
+from solidlsp.ls_exceptions import InvalidTextLocationError
 from solidlsp.ls_types import SymbolKind
 from solidlsp.symbol_source import SymbolSourceSnapshot, VerifiedSourceView
 
-if TYPE_CHECKING:
-    from solidlsp.ls import SymbolBody
+
+class SymbolBody(ToStringMixin):
+    """
+    Representation of the body of a symbol, which allows the extraction of the symbol's text
+    from the lines of the file it is defined in.
+
+    Instances that share the same lines buffer are memory-efficient,
+    using only 4 integers and a reference to the lines buffer from which the text can be extracted,
+    i.e. a core representation of only about 40 bytes per body.
+    """
+
+    def __init__(self, lines: list[str], start_line: int, start_col: int, end_line: int, end_col: int) -> None:
+        self._lines = lines
+        self._start_line = start_line
+        self._start_col = start_col
+        self._end_line = end_line
+        self._end_col = end_col
+
+    def _tostring_excludes(self) -> list[str]:
+        return ["_lines"]
+
+    def get_text(self) -> str:
+        end_line = self._end_line
+        end_col = self._end_col
+        if end_line >= len(self._lines):
+            if end_line == len(self._lines) and end_col == 0:
+                # LSP convention: a range covering whole lines through EOF sometimes ends
+                # at the start of the following, non-existent line (exactly one line past
+                # the last valid index, at column 0). That is well-defined: it means
+                # "through EOF", so treat it as ending at the end of the actual last line.
+                end_line = len(self._lines) - 1
+                end_col = len(self._lines[end_line])
+            else:
+                # Any other out-of-range end position (further past EOF, or exactly one
+                # line past EOF but not at column 0) is not the well-defined convention
+                # above; applying the same correction there would silently assume that
+                # a column meant for a nonexistent line still applies to the corrected
+                # one, which can produce a garbage body. Reject it instead of guessing.
+                raise InvalidTextLocationError(
+                    f"Symbol range end (line {self._end_line}, col {self._end_col}) is out of bounds "
+                    f"for a file with {len(self._lines)} lines"
+                )
+
+        # extract relevant lines
+        symbol_body = "\n".join(self._lines[self._start_line : end_line + 1])
+
+        # remove leading content from the first line
+        symbol_body = symbol_body[self._start_col :]
+
+        # remove trailing content from the last line
+        last_line = self._lines[end_line]
+        trailing_length = len(last_line) - end_col
+        if trailing_length > 0:
+            symbol_body = symbol_body[: -(len(last_line) - end_col)]
+
+        return symbol_body
+
 
 NavigationEntityKind = Literal["symbol", "binding", "file", "section"]
 NavigationDeclarationRole = Literal["definition", "prototype", "implementation"]
@@ -26,6 +84,49 @@ DefinitionStatus = Literal["resolved", "external", "ambiguous", "unsupported", "
 ReferenceCompletenessStatus = Literal["complete", "partial", "unsupported"]
 ImplementationCompletenessStatus = Literal["complete", "partial", "unsupported"]
 ReferenceSymbolScope = Literal["file", "class", "workspace"]
+OutgoingCallsCompletenessStatus = Literal["complete", "partial", "unsupported"]
+OutgoingCallerKind = Literal[
+    "function",
+    "local_function",
+    "nested_function",
+    "method",
+    "static_method",
+    "constructor",
+    "script",
+]
+OutgoingCallTargetKind = Literal[
+    "function",
+    "local_function",
+    "nested_function",
+    "private_function",
+    "method",
+    "static_method",
+    "constructor",
+    "class",
+    "script",
+    "builtin",
+    "unknown",
+]
+OutgoingCallEdgeKind = Literal[
+    "direct_call",
+    "constructor",
+    "superclass_call",
+    "function_handle",
+    "arguments_validator",
+    "dynamic_literal_call",
+]
+OutgoingCallUnresolvedKind = Literal[
+    "untyped_receiver",
+    "indirect_handle_call",
+    "dynamic_dispatch",
+    "eval_taint",
+    "ambiguous",
+    "release_ambiguous",
+    "unsupported",
+    "not_found",
+    "unverified_target",
+    "filtered_target",
+]
 
 
 def _require_non_negative_int(value: int, field_name: str) -> None:
@@ -160,6 +261,18 @@ class NamedReferenceTarget:
 
 
 NavigationReferenceTarget = BoundPositionTarget | NamedReferenceTarget
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ScriptTarget:
+    """
+    Immutable outgoing-calls target binding a plain script file to its exact captured source snapshot.
+    """
+
+    source: SymbolSourceSnapshot
+
+
+OutgoingTarget = NamedReferenceTarget | ScriptTarget
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -378,6 +491,97 @@ class AuthoritativeImplementationsResult:
     dropped_locations: tuple[NavigationDroppedLocation, ...] = ()
 
 
+OutgoingCallTarget = NavigationEntity | ExternalNavigationTarget
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class CallEdge:
+    """
+    Immutable verified depth-1 outgoing call edge from a single call-site occurrence.
+    """
+
+    target: OutgoingCallTarget
+    target_kind: OutgoingCallTargetKind
+    edge_kind: OutgoingCallEdgeKind
+    is_virtual_dispatch: bool
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ResolvedCallSite:
+    """
+    Immutable resolved call-site occurrence carrying one or more verified outgoing edges.
+    """
+
+    range: NavigationRange
+    expression: str
+    edges: tuple[CallEdge, ...]
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.expression, "expression")
+        if not isinstance(self.edges, tuple) or not self.edges:
+            raise ValueError("ResolvedCallSite.edges must be a non-empty tuple of CallEdge.")
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class UnresolvedCallSite:
+    """
+    Immutable unresolved call-site occurrence carrying an explicit issue kind, reason, and optional candidates.
+    """
+
+    range: NavigationRange
+    expression: str
+    issue: OutgoingCallUnresolvedKind
+    reason: str
+    candidates: tuple[NavigationDefinitionCandidate, ...] = ()
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.expression, "expression")
+        _require_non_empty_str(self.reason, "reason")
+        if not isinstance(self.candidates, tuple):
+            raise TypeError("UnresolvedCallSite.candidates must be a tuple.")
+
+
+OutgoingCallSite = ResolvedCallSite | UnresolvedCallSite
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class AuthoritativeOutgoingResult:
+    """
+    Immutable result of a source-verified depth-1 outgoing calls lookup.
+    """
+
+    status: OutgoingCallsCompletenessStatus
+    caller: NavigationEntity | None = None
+    caller_kind: OutgoingCallerKind | None = None
+    prototype: NavigationEntity | None = None
+    sites: tuple[OutgoingCallSite, ...] = ()
+    reason: str | None = None
+    dropped_locations: tuple[NavigationDroppedLocation, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.sites, tuple):
+            raise TypeError("AuthoritativeOutgoingResult.sites must be a tuple.")
+        if not isinstance(self.dropped_locations, tuple):
+            raise TypeError("AuthoritativeOutgoingResult.dropped_locations must be a tuple.")
+        if self.status == "unsupported":
+            if self.caller is not None or self.caller_kind is not None or self.prototype is not None:
+                raise ValueError("Unsupported AuthoritativeOutgoingResult forbids caller, caller_kind, and prototype.")
+            if self.sites:
+                raise ValueError("Unsupported AuthoritativeOutgoingResult forbids sites.")
+            if not isinstance(self.reason, str) or not self.reason.strip():
+                raise ValueError("Unsupported AuthoritativeOutgoingResult requires a non-blank reason.")
+            return
+        if self.caller is None or self.caller_kind is None:
+            raise ValueError(f"Analyzed AuthoritativeOutgoingResult ({self.status}) requires caller and caller_kind.")
+        if self.status == "complete":
+            if self.reason is not None:
+                raise ValueError("Complete AuthoritativeOutgoingResult forbids a reason.")
+            if any(isinstance(site, UnresolvedCallSite) for site in self.sites):
+                raise ValueError("Complete AuthoritativeOutgoingResult forbids unresolved sites.")
+        elif not isinstance(self.reason, str) or not self.reason.strip():
+            raise ValueError("Partial AuthoritativeOutgoingResult requires a non-blank reason.")
+
+
 class AuthoritativeNavigation(ABC):
     """
     Typed navigation extension implemented by language servers that own declaration selection,
@@ -451,4 +655,13 @@ class AuthoritativeNavigation(ABC):
         :param target: bound position or file-scoped named target
         :param include_body: whether to attach verified :class:`SymbolBody` objects to implementing entities
         :return: authoritative implementations result
+        """
+
+    @abstractmethod
+    def resolve_outgoing_calls(self, target: OutgoingTarget) -> AuthoritativeOutgoingResult:
+        """
+        Resolves verified depth-1 outgoing call sites for a file-scoped named callable or bound script target.
+
+        :param target: file-scoped named target or source-bound script target
+        :return: authoritative outgoing calls result
         """

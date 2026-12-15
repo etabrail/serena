@@ -27,7 +27,6 @@ from solidlsp.ls import (
     ImplementationCompletenessStatus,
     ImplementingSymbolsResult,
     LSPFileBuffer,
-    OutgoingCallsResult,
     ReferenceCompletenessStatus,
     ReferenceSymbolScope,
     ReferencingSymbolsResult,
@@ -45,7 +44,14 @@ from solidlsp.ls_types import Position, SymbolKind, UnifiedSymbolInformation
 from solidlsp.ls_utils import TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
-from solidlsp.navigation import AuthoritativeNavigation, BoundPositionTarget, NamedReferenceTarget, NavigationPosition
+from solidlsp.navigation import (
+    AuthoritativeNavigation,
+    AuthoritativeOutgoingResult,
+    BoundPositionTarget,
+    NamedReferenceTarget,
+    NavigationPosition,
+    ScriptTarget,
+)
 from solidlsp.symbol_source import DiskSourceEvidence, OpenSourceEvidence, SymbolSourceSnapshot, SymbolSourceVerifier
 
 from .ls_manager import LanguageServerManager
@@ -1743,31 +1749,47 @@ class LanguageServerSymbolRetriever:
 
     def find_outgoing_calls(
         self,
-        name_path: str,
         relative_file_path: str,
-    ) -> OutgoingCallsResult:
+        caller_kind: Literal["name", "script"],
+        name_path: str | None = None,
+    ) -> AuthoritativeOutgoingResult:
         """
-        Find depth-1 outgoing calls (workspace callees, external callees, and unresolved call sites)
-        for the symbol at `name_path` in `relative_file_path` (or `<file>` for top-level scripts).
+        Find depth-1 outgoing calls (verified resolved sites and unresolved sites) for an explicit
+        caller in ``relative_file_path``.
 
-        :param name_path: the name path of the caller symbol, or `<file>` for a top-level script.
-        :param relative_file_path: the relative path to the file containing the caller symbol.
-        :return: structured outgoing-calls results with tri-state completeness metadata.
+        :param relative_file_path: the relative path to the file containing the caller.
+        :param caller_kind: ``"name"`` for a named function/method/constructor caller, or ``"script"``
+            for a top-level script file.
+        :param name_path: required non-blank name path when ``caller_kind == "name"``; must be ``None``
+            when ``caller_kind == "script"``. The legacy ``"<file>"`` sentinel is rejected.
+        :return: immutable, source-verified outgoing-calls result with tri-state completeness metadata.
         """
-        lang_server = self.get_language_server(relative_file_path)
-        if name_path == "<file>":
-            line, column = 0, 0
+        if caller_kind == "name":
+            if not isinstance(name_path, str) or not name_path.strip():
+                raise ValueError("name_path must be a non-empty string when caller_kind='name'.")
+            if name_path.strip() == "<file>":
+                raise ValueError("Legacy '<file>' sentinel is unsupported; pass caller_kind='script' with name_path=None.")
+        elif caller_kind == "script":
+            if name_path is not None:
+                raise ValueError("name_path must be None when caller_kind='script'.")
         else:
-            symbol = self.find_unique(name_path, substring_matching=False, within_relative_path=relative_file_path)
-            if not symbol.location.has_position_in_file():
-                raise ValueError(f"Symbol '{name_path}' in '{relative_file_path}' does not have a valid position in file.")
-            assert symbol.location.line is not None and symbol.location.column is not None
-            line, column = symbol.location.line, symbol.location.column
-        return lang_server.request_outgoing_calls_with_status(
-            relative_file_path=relative_file_path,
-            line=line,
-            column=column,
-        )
+            raise ValueError(f"caller_kind must be 'name' or 'script', got {caller_kind!r}.")
+
+        lang_server = self.get_language_server(relative_file_path)
+        nav = lang_server.get_authoritative_navigation()
+        if not isinstance(nav, AuthoritativeNavigation):
+            return AuthoritativeOutgoingResult(
+                status="unsupported",
+                reason=f"Language server '{lang_server.language_id}' does not support authoritative outgoing-call analysis.",
+            )
+
+        if caller_kind == "script":
+            snapshot, _view = nav.capture_source_view(relative_file_path)
+            return nav.resolve_outgoing_calls(ScriptTarget(source=snapshot))
+
+        assert name_path is not None
+        selector = nav.parse_named_selector(name_path)
+        return nav.resolve_outgoing_calls(NamedReferenceTarget(relative_path=relative_file_path, selector=selector))
 
     def get_file_diagnostics(
         self,

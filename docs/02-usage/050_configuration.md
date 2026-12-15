@@ -980,7 +980,7 @@ Supported settings:
 
 #### MATLAB
 
-Serena requires a built maintained MATLAB Language Server implementing `experimental.matlabAnalysisProtocol` v7. Serena does not discover installed VS Code extensions or download stock VSIX packages, and `serena project download-ls-dependencies matlab` only validates configuration and prerequisites.
+Serena requires a built maintained MATLAB Language Server implementing `experimental.matlabAnalysisProtocol` v8. Serena does not discover installed VS Code extensions or download stock VSIX packages, and `serena project download-ls-dependencies matlab` only validates configuration and prerequisites.
 
 Supported settings (note: use `server_script`, not `ls_path`):
 
@@ -988,7 +988,7 @@ Supported settings (note: use `server_script`, not `ls_path`):
 |---|---|---|
 | `server_script` | **required** | Absolute path to the built maintained MATLAB Language Server entry script (for example `.../MATLAB-language-server/out/index.js`). A leading `~` is expanded. |
 | `matlab_path` | auto-detected | Path to the local MATLAB installation directory (overrides `MATLAB_PATH` and platform auto-detection). A leading `~` is expanded. |
-| `index_workspace` | `true` | Boolean controlling MATLAB workspace indexing. When `false`, on-demand operations (`find_declaration`, `find_outgoing_calls`) still work while workspace-dependent analysis and mutation operations report their documented limit. |
+| `index_workspace` | `true` | Boolean controlling MATLAB workspace indexing. When `false`, on-demand operations (`find_declaration`, `find_outgoing_calls(relative_path=..., caller_kind="name", name_path=...)`, `find_outgoing_calls(relative_path=..., caller_kind="script")`) still work while workspace-dependent analysis and mutation operations report their documented limit. |
 
 Example (recommended in global `~/.serena/serena_config.yml` so it applies across all MATLAB projects and worktrees):
 

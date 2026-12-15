@@ -31,7 +31,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 7}},
+        "experimental": {"matlabAnalysisProtocol": {"version": 8}},
     }
     caps.update(overrides)
     return caps
@@ -334,12 +334,11 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 7}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 8}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
             "retryOnContentModified": [
-                "matlab/outgoingCallsWithStatus",
                 "matlab/renameWithStatus",
                 "matlab/safeDelete",
                 "matlab/validatePlanFreshness",
@@ -405,7 +404,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v7_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_v8_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -464,42 +463,46 @@ def test_matlab_protocol_handshake_accepts_v7_and_serves_workspace_configuration
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 1}})},
-            "expected exact version 7",
+            "expected exact version 8",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 2}})},
-            "expected exact version 7",
+            "expected exact version 8",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 3}})},
-            "expected exact version 7",
+            "expected exact version 8",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 4}})},
-            "expected exact version 7",
+            "expected exact version 8",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 5}})},
-            "expected exact version 7",
+            "expected exact version 8",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 6}})},
-            "expected exact version 7",
+            "expected exact version 8",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 8}})},
-            "expected exact version 7",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 7}})},
+            "expected exact version 8",
+        ),
+        (
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 9}})},
+            "expected exact version 8",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": True}})},
-            "expected exact version 7",
+            "expected exact version 8",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "7"}})},
-            "expected exact version 7",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "8"}})},
+            "expected exact version 8",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 7, "extra": True}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 8, "extra": True}})},
             "malformed",
         ),
         (
@@ -595,6 +598,7 @@ def test_matlab_stop_clears_protocol_session_and_blocks_custom_requests(tmp_path
     ls.open_file_buffers = {}
 
     from solidlsp.ls import SymbolQuery, SymbolQueryAllSelector
+    from solidlsp.navigation import NamedReferenceTarget, NavigationNamePathSelector, NavigationPathSegment
 
     # Direct standard workspace/symbol bypass fails closed even while running
     with pytest.raises(SolidLSPException, match="request_symbol_query"):
@@ -623,7 +627,15 @@ def test_matlab_stop_clears_protocol_session_and_blocks_custom_requests(tmp_path
         lambda: ls.request_implementation_with_status("foo.m", 0, 0),
         lambda: ls.request_field_path_usages_with_status("foo.m", 0, 0),
         lambda: ls.request_struct_shape_with_status("foo.m", 0, 0),
-        lambda: ls.request_outgoing_calls_with_status("foo.m", 0, 0),
+        lambda: ls.get_authoritative_navigation().resolve_outgoing_calls(
+            NamedReferenceTarget(
+                relative_path="foo.m",
+                selector=NavigationNamePathSelector(
+                    segments=(NavigationPathSegment(name="foo"),),
+                    match_mode="exact",
+                ),
+            )
+        ),
         lambda: ls.request_symbol_query(ws_query),
         lambda: ls.request_safe_delete_plan("foo.m", 0, 0),
         lambda: ls.request_rename_symbol_plan("foo.m", 0, 0, "bar"),
@@ -2809,173 +2821,712 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
             ls.request_field_path_usages_with_status("cfg.m", 1, 2)
 
 
-def test_outgoing_calls_works_with_index_workspace_disabled_and_requires_started_session(tmp_path: pathlib.Path) -> None:
-    # Outgoing calls work on-demand even when index_workspace=False
-    ls_no_idx, mock_no_idx, _ = _start_mock_matlab_server(
+@pytest.mark.parametrize("index_workspace", [False, True])
+def test_outgoing_calls_single_rpc_and_local_rejection(tmp_path: pathlib.Path, index_workspace: bool) -> None:
+    import hashlib
+
+    import pathspec
+
+    from solidlsp.ls_types import SymbolKind
+    from solidlsp.navigation import (
+        NamedReferenceTarget,
+        NavigationNamePathSelector,
+        NavigationPathSegment,
+        ScriptTarget,
+    )
+
+    ls, server, _ = _start_mock_matlab_server(
         tmp_path,
         _valid_protocol_capabilities(textDocumentSync=1),
-        custom_settings={"index_workspace": False},
+        custom_settings={"index_workspace": index_workspace},
+        ignored_paths=["ignored/**"],
     )
-    from contextlib import nullcontext
+    ls.ls_id = LanguageServerId.MATLAB
+    ls.language_id = "matlab"
+    ls._ignore_spec = pathspec.PathSpec.from_lines(pathspec.patterns.GitWildMatchPattern, ls.config.ignored_paths)
+    ls._encoding = "utf-8"
+    ls._abs_workspace_folders_additional = []
+    repo_root = pathlib.Path(ls.repository_root_path)
+    fn_file = repo_root / "foo.m"
+    fn_text = "function foo()\nend\n"
+    fn_file.write_text(fn_text, encoding="utf-8")
+    script_file = repo_root / "run_demo.m"
+    script_text = "x = 1;\n"
+    script_file.write_text(script_text, encoding="utf-8")
+    ignored_dir = repo_root / "ignored"
+    ignored_dir.mkdir(exist_ok=True)
+    (ignored_dir / "secret.m").write_text("x = 1;\n", encoding="utf-8")
 
-    repo_root = pathlib.Path(ls_no_idx.repository_root_path)
-    caller_file = repo_root / "foo.m"
-    caller_file.write_text("function foo()\nend\n", encoding="utf-8")
-    cast(Any, ls_no_idx).open_file = Mock(return_value=nullcontext())
-    cast(Any, ls_no_idx).is_ignored_path = Mock(return_value=False)
-    valid_range = {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 3}}
-    mock_no_idx.send_request.return_value = {
+    nav = ls.get_authoritative_navigation()
+
+    # 1. Named target emits exactly one matlab/resolveOutgoingCalls RPC with exact payload
+    fn_sha = hashlib.sha256(fn_file.read_bytes()).hexdigest()
+    server.send_request.reset_mock()
+    server.send_request.return_value = {
         "status": "complete",
-        "analysisScope": "targeted_depth_one",
-        "caller": {
-            "uri": caller_file.as_uri(),
-            "name": "foo",
-            "qualifiedName": "foo",
-            "kind": "function",
-            "range": valid_range,
-            "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 12}},
-        },
-        "workspaceCallees": [],
-        "externalCallees": [],
-        "unresolvedCalls": [],
+        "callerId": "e1",
+        "callerKind": "function",
+        "sites": [],
+        "entities": [
+            {
+                "id": "e1",
+                "entityKind": "symbol",
+                "uri": fn_file.as_uri(),
+                "name": "foo",
+                "namePath": "foo",
+                "containerName": "",
+                "symbolKind": int(SymbolKind.Function),
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 3}},
+                "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 12}},
+            }
+        ],
+        "sources": [{"uri": fn_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": fn_sha}],
     }
-    res_no_idx = ls_no_idx.request_outgoing_calls_with_status("foo.m", 0, 9)
-    assert res_no_idx.status == "complete"
-    assert res_no_idx.caller is not None and res_no_idx.caller.qualified_name == "foo"
+    named_target = NamedReferenceTarget(
+        relative_path="foo.m",
+        selector=NavigationNamePathSelector(segments=(NavigationPathSegment(name="foo"),), match_mode="exact"),
+    )
+    res_named = nav.resolve_outgoing_calls(named_target)
+    assert res_named.status == "complete"
+    assert res_named.caller is not None and res_named.caller.name == "foo"
+    assert [c.args[0] for c in server.send_request.call_args_list] == ["matlab/resolveOutgoingCalls"]
+    assert server.send_request.call_args.args[1] == {
+        "target": {
+            "kind": "name",
+            "uri": fn_file.as_uri(),
+            "selector": {"kind": "namePath", "segments": [{"name": "foo"}], "matchMode": "exact"},
+        }
+    }
 
-    # Unstarted server must raise SolidLSPException
-    ls_no_idx.server_started = False
-    with pytest.raises(SolidLSPException, match="Language Server not started"):
-        ls_no_idx.request_outgoing_calls_with_status("foo.m", 0, 9)
+    # 2. Bound ScriptTarget sends its already-captured snapshot without refreshing
+    snapshot, _view = nav.capture_source_view("run_demo.m")
+    script_sha = hashlib.sha256(script_file.read_bytes()).hexdigest()
+    server.send_request.reset_mock()
+    server.send_request.return_value = {
+        "status": "complete",
+        "callerId": "e_script",
+        "callerKind": "script",
+        "sites": [],
+        "entities": [
+            {
+                "id": "e_script",
+                "entityKind": "file",
+                "uri": script_file.as_uri(),
+                "name": "run_demo",
+                "namePath": "run_demo",
+                "containerName": "",
+                "symbolKind": int(SymbolKind.File),
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+                "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+            }
+        ],
+        "sources": [{"uri": script_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": script_sha}],
+    }
+    res_script = nav.resolve_outgoing_calls(ScriptTarget(source=snapshot))
+    assert res_script.status == "complete"
+    assert res_script.caller_kind == "script"
+    assert [c.args[0] for c in server.send_request.call_args_list] == ["matlab/resolveOutgoingCalls"]
+    assert server.send_request.call_args.args[1] == {
+        "target": {
+            "kind": "script",
+            "source": {"uri": script_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": script_sha},
+        }
+    }
+
+    # 3. Ignored local path is rejected before transport with zero RPCs
+    server.send_request.reset_mock()
+    ignored_target = NamedReferenceTarget(
+        relative_path="ignored/secret.m",
+        selector=NavigationNamePathSelector(segments=(NavigationPathSegment(name="secret"),), match_mode="exact"),
+    )
+    with pytest.raises(ValueError, match="ignored"):
+        nav.resolve_outgoing_calls(ignored_target)
+    server.send_request.assert_not_called()
 
 
-def test_outgoing_calls_response_validation_and_containment(tmp_path: pathlib.Path) -> None:
-    ls, mock_server, _ = _start_mock_matlab_server(
+def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.Path) -> None:
+    import hashlib
+
+    import pathspec
+
+    from solidlsp.ls_exceptions import StaleSymbolSourceError
+    from solidlsp.ls_types import SymbolKind
+    from solidlsp.navigation import (
+        NamedReferenceTarget,
+        NavigationNamePathSelector,
+        NavigationPathSegment,
+        ScriptTarget,
+    )
+
+    ls, server, _ = _start_mock_matlab_server(tmp_path, _valid_protocol_capabilities(textDocumentSync=1))
+    ls.ls_id = LanguageServerId.MATLAB
+    ls.language_id = "matlab"
+    ls._ignore_spec = pathspec.PathSpec.from_lines(pathspec.patterns.GitWildMatchPattern, ls.config.ignored_paths)
+    ls._encoding = "utf-8"
+    ls._abs_workspace_folders_additional = []
+    repo_root = pathlib.Path(ls.repository_root_path)
+    caller_file = repo_root / "caller.m"
+    caller_text = "function caller()\n    s = '\U0001f680'; helper();\nend\n"
+    caller_file.write_text(caller_text, encoding="utf-8")
+    helper_file = repo_root / "helper.m"
+    helper_file.write_text("function helper()\nend\n", encoding="utf-8")
+    other_file = repo_root / "other.m"
+    other_file.write_text("function other()\nend\n", encoding="utf-8")
+    outside_file = tmp_path / "outside.m"
+    outside_file.write_text("function ext()\nend\n", encoding="utf-8")
+
+    caller_sha = hashlib.sha256(caller_file.read_bytes()).hexdigest()
+    helper_sha = hashlib.sha256(helper_file.read_bytes()).hexdigest()
+    other_sha = hashlib.sha256(other_file.read_bytes()).hexdigest()
+
+    nav = ls.get_authoritative_navigation()
+    named_target = NamedReferenceTarget(
+        relative_path="caller.m",
+        selector=NavigationNamePathSelector(segments=(NavigationPathSegment(name="caller"),), match_mode="exact"),
+    )
+
+    caller_ent = {
+        "id": "e_caller",
+        "entityKind": "symbol",
+        "uri": caller_file.as_uri(),
+        "name": "caller",
+        "namePath": "caller",
+        "containerName": "",
+        "symbolKind": int(SymbolKind.Function),
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+        "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}},
+    }
+    helper_ent = {
+        "id": "e_helper",
+        "entityKind": "symbol",
+        "uri": helper_file.as_uri(),
+        "name": "helper",
+        "namePath": "helper",
+        "containerName": "",
+        "symbolKind": int(SymbolKind.Function),
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 3}},
+        "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}},
+    }
+    other_ent = {
+        "id": "e_other",
+        "entityKind": "symbol",
+        "uri": other_file.as_uri(),
+        "name": "other",
+        "namePath": "other",
+        "containerName": "",
+        "symbolKind": int(SymbolKind.Function),
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 3}},
+        "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 14}},
+    }
+    valid_site = {
+        "range": {"start": {"line": 1, "character": 14}, "end": {"line": 1, "character": 20}},
+        "expression": "helper",
+        "kind": "resolved",
+        "edges": [
+            {
+                "target": {"kind": "entity", "entityId": "e_helper"},
+                "targetKind": "function",
+                "edgeKind": "direct_call",
+                "isVirtualDispatch": False,
+            }
+        ],
+    }
+    base_ok: dict[str, Any] = {
+        "status": "complete",
+        "callerId": "e_caller",
+        "callerKind": "function",
+        "sites": [valid_site],
+        "entities": [caller_ent, helper_ent],
+        "sources": [
+            {"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha},
+            {"uri": helper_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": helper_sha},
+        ],
+    }
+
+    bad_payloads: list[tuple[str, Any]] = [
+        ("null_response", None),
+        ("extra_top_key", {**base_ok, "extra": 1}),
+        ("null_field", {**base_ok, "prototypeId": None}),
+        ("duplicate_entity_id", {**base_ok, "entities": [caller_ent, helper_ent, helper_ent]}),
+        (
+            "dangling_edge_id",
+            {
+                **base_ok,
+                "sites": [
+                    {
+                        **valid_site,
+                        "edges": [
+                            {
+                                "target": {"kind": "entity", "entityId": "e_missing"},
+                                "targetKind": "function",
+                                "edgeKind": "direct_call",
+                                "isVirtualDispatch": False,
+                            }
+                        ],
+                    }
+                ],
+            },
+        ),
+        (
+            "unused_source",
+            {
+                **base_ok,
+                "sources": [
+                    *base_ok["sources"],
+                    {"uri": other_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": other_sha},
+                ],
+            },
+        ),
+        ("empty_edge_list", {**base_ok, "sites": [{**valid_site, "edges": []}]}),
+        (
+            "foreign_caller_uri",
+            {
+                "status": "complete",
+                "callerId": "e_other",
+                "callerKind": "function",
+                "sites": [],
+                "entities": [other_ent],
+                "sources": [{"uri": other_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": other_sha}],
+            },
+        ),
+        (
+            "invalid_prototype_self_link",
+            {
+                **base_ok,
+                "prototypeId": "e_caller",
+            },
+        ),
+        (
+            "invalid_prototype_role",
+            {
+                "status": "complete",
+                "callerId": "e_caller",
+                "callerKind": "method",
+                "prototypeId": "e_other",
+                "sites": [],
+                "entities": [caller_ent, other_ent],
+                "sources": [
+                    {"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha},
+                    {"uri": other_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": other_sha},
+                ],
+            },
+        ),
+        (
+            "invalid_utf16_mid_surrogate",
+            {
+                **base_ok,
+                "sites": [
+                    {
+                        **valid_site,
+                        "range": {"start": {"line": 1, "character": 10}, "end": {"line": 1, "character": 20}},
+                    }
+                ],
+            },
+        ),
+        (
+            "complete_with_unresolved_site",
+            {
+                **base_ok,
+                "sites": [
+                    valid_site,
+                    {
+                        "range": {"start": {"line": 1, "character": 14}, "end": {"line": 1, "character": 20}},
+                        "expression": "dyn",
+                        "kind": "unresolved",
+                        "issue": "not_found",
+                        "reason": "missing",
+                        "candidates": [],
+                    },
+                ],
+            },
+        ),
+        (
+            "unsupported_with_sites",
+            {
+                "status": "unsupported",
+                "reason": "unsupported",
+                "sites": [valid_site],
+                "entities": [],
+                "sources": [],
+            },
+        ),
+        (
+            "workspace_file_presented_as_external",
+            {
+                "status": "complete",
+                "callerId": "e_caller",
+                "callerKind": "function",
+                "sites": [
+                    {
+                        **valid_site,
+                        "edges": [
+                            {
+                                "target": {
+                                    "kind": "external",
+                                    "externalTarget": {
+                                        "qualifiedName": "helper",
+                                        "uri": helper_file.as_uri(),
+                                        "fsPath": str(helper_file),
+                                        "kind": "function",
+                                    },
+                                },
+                                "targetKind": "function",
+                                "edgeKind": "direct_call",
+                                "isVirtualDispatch": False,
+                            }
+                        ],
+                    }
+                ],
+                "entities": [caller_ent],
+                "sources": [{"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha}],
+            },
+        ),
+        (
+            "external_uri_fspath_disagreement",
+            {
+                "status": "complete",
+                "callerId": "e_caller",
+                "callerKind": "function",
+                "sites": [
+                    {
+                        **valid_site,
+                        "edges": [
+                            {
+                                "target": {
+                                    "kind": "external",
+                                    "externalTarget": {
+                                        "qualifiedName": "ext",
+                                        "uri": outside_file.as_uri(),
+                                        "fsPath": str(tmp_path / "different.m"),
+                                        "kind": "function",
+                                    },
+                                },
+                                "targetKind": "function",
+                                "edgeKind": "direct_call",
+                                "isVirtualDispatch": False,
+                            }
+                        ],
+                    }
+                ],
+                "entities": [caller_ent],
+                "sources": [{"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha}],
+            },
+        ),
+        (
+            "external_relative_fspath",
+            {
+                "status": "complete",
+                "callerId": "e_caller",
+                "callerKind": "function",
+                "sites": [
+                    {
+                        **valid_site,
+                        "edges": [
+                            {
+                                "target": {
+                                    "kind": "external",
+                                    "externalTarget": {
+                                        "qualifiedName": "setup",
+                                        "fsPath": "setup.m",
+                                        "kind": "script",
+                                    },
+                                },
+                                "targetKind": "script",
+                                "edgeKind": "dynamic_literal_call",
+                                "isVirtualDispatch": False,
+                            }
+                        ],
+                    }
+                ],
+                "entities": [caller_ent],
+                "sources": [{"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha}],
+            },
+        ),
+    ]
+
+    for case_name, bad in bad_payloads:
+        server.send_request.return_value = bad
+        with pytest.raises(SolidLSPException) as exc_info:
+            nav.resolve_outgoing_calls(named_target)
+        assert not isinstance(exc_info.value, StaleSymbolSourceError), (
+            f"{case_name} must raise SolidLSPException, not StaleSymbolSourceError"
+        )
+
+    # Incorrect source evidence for a bound ScriptTarget (server returned wrong digest) -> SolidLSPException
+    script_file = repo_root / "s.m"
+    script_file.write_text("x = 1;\n", encoding="utf-8")
+    snap, _ = nav.capture_source_view("s.m")
+    server.send_request.return_value = {
+        "status": "complete",
+        "callerId": "e_s",
+        "callerKind": "script",
+        "sites": [],
+        "entities": [
+            {
+                "id": "e_s",
+                "entityKind": "file",
+                "uri": script_file.as_uri(),
+                "name": "s",
+                "namePath": "s",
+                "containerName": "",
+                "symbolKind": int(SymbolKind.File),
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+                "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+            }
+        ],
+        "sources": [{"uri": script_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": "0" * 64}],
+    }
+    with pytest.raises(SolidLSPException) as exc_wrong_ev:
+        nav.resolve_outgoing_calls(ScriptTarget(source=snap))
+    assert not isinstance(exc_wrong_ev.value, StaleSymbolSourceError)
+
+    # Local disk mismatch against valid server-returned digest -> StaleSymbolSourceError preserved!
+    server.send_request.return_value = base_ok
+    helper_file.write_text("function helper()\n    y = 99;\nend\n", encoding="utf-8")
+    with pytest.raises(StaleSymbolSourceError):
+        nav.resolve_outgoing_calls(named_target)
+
+
+def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+
+    import pathspec
+
+    from solidlsp.ls_types import SymbolKind
+    from solidlsp.navigation import (
+        NamedReferenceTarget,
+        NavigationNamePathSelector,
+        NavigationPathSegment,
+        ResolvedCallSite,
+        UnresolvedCallSite,
+    )
+    from solidlsp.symbol_source import SymbolSourceVerifier
+
+    ls, server, _ = _start_mock_matlab_server(
         tmp_path,
         _valid_protocol_capabilities(textDocumentSync=1),
         ignored_paths=["ignored/**"],
     )
+    ls.ls_id = LanguageServerId.MATLAB
+    ls.language_id = "matlab"
+    ls._ignore_spec = pathspec.PathSpec.from_lines(pathspec.patterns.GitWildMatchPattern, ls.config.ignored_paths)
+    ls._encoding = "utf-8"
+    ls._abs_workspace_folders_additional = []
     repo_root = pathlib.Path(ls.repository_root_path)
     caller_file = repo_root / "caller.m"
+    caller_file.write_text("function caller()\n    helper();\n    secret();\n    nargin;\nend\n", encoding="utf-8")
     helper_file = repo_root / "helper.m"
+    helper_file.write_text("function helper()\nend\n", encoding="utf-8")
     ignored_dir = repo_root / "ignored"
     ignored_dir.mkdir(exist_ok=True)
     ignored_file = ignored_dir / "secret.m"
+    ignored_file.write_text("function secret()\nend\n", encoding="utf-8")
     outside_file = tmp_path / "outside.m"
-    for f in (caller_file, helper_file, ignored_file, outside_file):
-        f.write_text("function f()\nend\n", encoding="utf-8")
+    outside_file.write_text("function ext()\nend\n", encoding="utf-8")
 
-    from contextlib import nullcontext
+    caller_sha = hashlib.sha256(caller_file.read_bytes()).hexdigest()
+    helper_sha = hashlib.sha256(helper_file.read_bytes()).hexdigest()
+    ignored_sha = hashlib.sha256(ignored_file.read_bytes()).hexdigest()
 
-    ls_any = cast(Any, ls)
-    ls_any.open_file = Mock(return_value=nullcontext())
-    ls_any.is_ignored_path = Mock(side_effect=lambda rel_path, **_kwargs: str(rel_path).replace("\\", "/").startswith("ignored/"))
+    nav = ls.get_authoritative_navigation()
+    named_target = NamedReferenceTarget(
+        relative_path="caller.m",
+        selector=NavigationNamePathSelector(segments=(NavigationPathSegment(name="caller"),), match_mode="exact"),
+    )
 
-    r0 = {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 3}}
-    r_sel = {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}}
-    r_call = {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}}
+    caller_ent = {
+        "id": "e_caller",
+        "entityKind": "symbol",
+        "uri": caller_file.as_uri(),
+        "name": "caller",
+        "namePath": "caller",
+        "containerName": "",
+        "symbolKind": int(SymbolKind.Function),
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 4, "character": 3}},
+        "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}},
+    }
+    helper_ent = {
+        "id": "e_helper",
+        "entityKind": "symbol",
+        "uri": helper_file.as_uri(),
+        "name": "helper",
+        "namePath": "helper",
+        "containerName": "",
+        "symbolKind": int(SymbolKind.Function),
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 3}},
+        "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}},
+    }
+    ignored_ent = {
+        "id": "e_secret",
+        "entityKind": "symbol",
+        "uri": ignored_file.as_uri(),
+        "name": "secret",
+        "namePath": "secret",
+        "containerName": "",
+        "symbolKind": int(SymbolKind.Function),
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 3}},
+        "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}},
+    }
 
-    base_payload: dict[str, Any] = {
+    # Count disk verifications to confirm each retained URI is verified once
+    orig_read_verified = SymbolSourceVerifier.read_verified_source
+    verified_uris: list[str] = []
+
+    def counting_read_verified(snapshot, open_buf=None):
+        verified_uris.append(snapshot.uri)
+        return orig_read_verified(snapshot, open_buf)
+
+    monkeypatch.setattr(SymbolSourceVerifier, "read_verified_source", staticmethod(counting_read_verified))
+
+    # Multi-edge site (one valid + one ignored), single-edge ignored site -> filtered_target, plus pathless builtin
+    server.send_request.return_value = {
         "status": "complete",
-        "analysisScope": "targeted_depth_one",
-        "caller": {
-            "uri": caller_file.as_uri(),
-            "name": "caller",
-            "qualifiedName": "caller",
-            "kind": "function",
-            "range": r0,
-            "selectionRange": r_sel,
-        },
-        "workspaceCallees": [
+        "callerId": "e_caller",
+        "callerKind": "function",
+        "sites": [
             {
-                "uri": helper_file.as_uri(),
-                "name": "helper",
-                "qualifiedName": "helper",
-                "kind": "function",
-                "range": r0,
-                "selectionRange": r_sel,
-                "edgeKinds": ["direct_call"],
-                "isVirtualDispatch": False,
-                "fromRanges": [r_call],
-                "expressions": ["helper"],
+                "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}},
+                "expression": "helper",
+                "kind": "resolved",
+                "edges": [
+                    {
+                        "target": {"kind": "entity", "entityId": "e_helper"},
+                        "targetKind": "function",
+                        "edgeKind": "direct_call",
+                        "isVirtualDispatch": False,
+                    },
+                    {
+                        "target": {"kind": "entity", "entityId": "e_secret"},
+                        "targetKind": "function",
+                        "edgeKind": "direct_call",
+                        "isVirtualDispatch": False,
+                    },
+                ],
+            },
+            {
+                "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 10}},
+                "expression": "secret",
+                "kind": "resolved",
+                "edges": [
+                    {
+                        "target": {"kind": "entity", "entityId": "e_secret"},
+                        "targetKind": "function",
+                        "edgeKind": "direct_call",
+                        "isVirtualDispatch": False,
+                    }
+                ],
+            },
+            {
+                "range": {"start": {"line": 3, "character": 4}, "end": {"line": 3, "character": 10}},
+                "expression": "nargin",
+                "kind": "resolved",
+                "edges": [
+                    {
+                        "target": {"kind": "external", "externalTarget": {"qualifiedName": "nargin", "kind": "builtin"}},
+                        "targetKind": "builtin",
+                        "edgeKind": "direct_call",
+                        "isVirtualDispatch": False,
+                    }
+                ],
+            },
+        ],
+        "entities": [caller_ent, helper_ent, ignored_ent],
+        "sources": [
+            {"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha},
+            {"uri": helper_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": helper_sha},
+            {"uri": ignored_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": ignored_sha},
+        ],
+    }
+
+    res = nav.resolve_outgoing_calls(named_target)
+    assert res.status == "partial"
+    assert res.reason is not None
+    assert "secret.m" not in res.reason and "ignored/" not in res.reason
+    assert len(res.sites) == 3
+    # Site 0 keeps remaining edge (e_helper)
+    assert isinstance(res.sites[0], ResolvedCallSite)
+    assert len(res.sites[0].edges) == 1
+    # Site 1 lost its last edge -> client-side filtered_target
+    assert isinstance(res.sites[1], UnresolvedCallSite)
+    assert res.sites[1].issue == "filtered_target"
+    assert "secret.m" not in res.sites[1].reason and "ignored" not in res.sites[1].reason
+    # Site 2 pathless confirmed builtin preserved
+    assert isinstance(res.sites[2], ResolvedCallSite)
+    assert res.sites[2].edges[0].target_kind == "builtin"
+    # Each retained URI verified once (never verifying ignored_file)
+    assert sorted(verified_uris) == sorted([caller_file.as_uri(), helper_file.as_uri()])
+
+    # Ignored workspace file disguised as external is dropped without exposing path
+    server.send_request.return_value = {
+        "status": "complete",
+        "callerId": "e_caller",
+        "callerKind": "function",
+        "sites": [
+            {
+                "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 10}},
+                "expression": "secret",
+                "kind": "resolved",
+                "edges": [
+                    {
+                        "target": {
+                            "kind": "external",
+                            "externalTarget": {
+                                "qualifiedName": "secret",
+                                "uri": ignored_file.as_uri(),
+                                "fsPath": str(ignored_file),
+                                "kind": "function",
+                            },
+                        },
+                        "targetKind": "function",
+                        "edgeKind": "direct_call",
+                        "isVirtualDispatch": False,
+                    }
+                ],
             }
         ],
-        "externalCallees": [
+        "entities": [caller_ent],
+        "sources": [{"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha}],
+    }
+    res_ext_ignored = nav.resolve_outgoing_calls(named_target)
+    assert res_ext_ignored.status == "partial"
+    assert isinstance(res_ext_ignored.sites[0], UnresolvedCallSite)
+    assert res_ext_ignored.sites[0].issue == "filtered_target"
+    assert "secret.m" not in (res_ext_ignored.reason or "")
+
+    # Legitimate external outside-workspace target succeeds
+    server.send_request.return_value = {
+        "status": "complete",
+        "callerId": "e_caller",
+        "callerKind": "function",
+        "sites": [
             {
-                "qualifiedName": "zeros",
-                "kind": "builtin",
-                "uri": outside_file.as_uri(),
-                "fsPath": str(outside_file),
-                "edgeKinds": ["direct_call"],
-                "isVirtualDispatch": False,
-                "fromRanges": [r_call],
-                "expressions": ["zeros"],
+                "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}},
+                "expression": "ext",
+                "kind": "resolved",
+                "edges": [
+                    {
+                        "target": {
+                            "kind": "external",
+                            "externalTarget": {
+                                "qualifiedName": "ext",
+                                "uri": outside_file.as_uri(),
+                                "fsPath": str(outside_file),
+                                "kind": "function",
+                            },
+                        },
+                        "targetKind": "function",
+                        "edgeKind": "direct_call",
+                        "isVirtualDispatch": False,
+                    }
+                ],
             }
         ],
-        "unresolvedCalls": [],
+        "entities": [caller_ent],
+        "sources": [{"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha}],
     }
-
-    # 1. Valid complete response preserves workspace callee AND external callee (outside repo)
-    mock_server.send_request.return_value = base_payload
-    res = ls.request_outgoing_calls_with_status("caller.m", 0, 9)
-    assert res.status == "complete"
-    assert res.reason is None
-    assert len(res.workspace_callees) == 1
-    assert res.workspace_callees[0].relative_path == "helper.m"
-    assert len(res.external_callees) == 1
-    assert res.external_callees[0].qualified_name == "zeros"
-    assert res.dropped_locations == []
-
-    # 2. Workspace callee in ignored/ or outside repo is filtered and downgrades complete -> partial
-    mock_server.send_request.return_value = {
-        **base_payload,
-        "workspaceCallees": [
-            base_payload["workspaceCallees"][0],
-            {**base_payload["workspaceCallees"][0], "uri": ignored_file.as_uri(), "name": "secret", "qualifiedName": "secret"},
-        ],
-    }
-    res_drop = ls.request_outgoing_calls_with_status("caller.m", 0, 9)
-    assert res_drop.status == "partial"
-    assert len(res_drop.workspace_callees) == 1
-    assert len(res_drop.dropped_locations) == 1
-    assert "Filtered out 1 workspace callee" in (res_drop.reason or "")
-
-    # 3. Dropped caller returns unsupported
-    mock_server.send_request.return_value = {
-        **base_payload,
-        "caller": {**base_payload["caller"], "uri": outside_file.as_uri()},
-    }
-    res_caller_drop = ls.request_outgoing_calls_with_status("caller.m", 0, 9)
-    assert res_caller_drop.status == "unsupported"
-    assert "Caller location was filtered out" in (res_caller_drop.reason or "")
-
-    # 4. Malformed payloads raise SolidLSPException
-    bad_payloads: list[Any] = [
-        None,
-        "not_a_dict",
-        {**base_payload, "status": "bogus"},
-        {**base_payload, "analysisScope": "wrong"},
-        {**base_payload, "status": "complete", "reason": "not allowed"},
-        {**base_payload, "status": "partial"},
-        {**base_payload, "status": "partial", "reason": "missing unresolved", "unresolvedCalls": []},
-        {**base_payload, "status": "unsupported", "reason": "has callee"},
-        {
-            **base_payload,
-            "workspaceCallees": [{**base_payload["workspaceCallees"][0], "edgeKinds": ["invalid_edge"]}],
-        },
-        {
-            **base_payload,
-            "workspaceCallees": [{**base_payload["workspaceCallees"][0], "isVirtualDispatch": 1}],
-        },
-        {
-            **base_payload,
-            "workspaceCallees": [{**base_payload["workspaceCallees"][0], "fromRanges": []}],
-        },
-    ]
-    for bad in bad_payloads:
-        mock_server.send_request.return_value = bad
-        with pytest.raises(SolidLSPException, match="Invalid matlab/outgoingCallsWithStatus response"):
-            ls.request_outgoing_calls_with_status("caller.m", 0, 9)
+    res_ext_ok = nav.resolve_outgoing_calls(named_target)
+    assert res_ext_ok.status == "complete"
+    assert isinstance(res_ext_ok.sites[0], ResolvedCallSite)
 
 
 def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
@@ -3971,19 +4522,26 @@ def test_symbol_query_enforces_exact_source_shapes_and_version_bounds(tmp_path: 
             ls.request_symbol_query(query), f"Expected rejection for {case_name}"
 
 
-def test_outgoing_calls_content_modified_retry(
+@pytest.mark.parametrize("index_workspace", [False, True])
+@pytest.mark.parametrize("target_kind", ["name", "script"])
+def test_outgoing_content_modified_is_terminal(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    index_workspace: bool,
+    target_kind: str,
 ) -> None:
-    """Verify matlab/outgoingCallsWithStatus retries ContentModified (-32801) via
-    SolidLanguageServer's retryOnContentModified plumbing and succeeds on retry.
-    """
-    from contextlib import nullcontext
-
+    """Verify matlab/resolveOutgoingCalls never client-retries ContentModified (-32801)."""
     from solidlsp import ls_process
     from solidlsp.ls_process import LanguageServerInterface, Request
+    from solidlsp.ls_types import SymbolKind
     from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
     from solidlsp.lsp_protocol_handler.server import LSPError
+    from solidlsp.navigation import (
+        NamedReferenceTarget,
+        NavigationNamePathSelector,
+        NavigationPathSegment,
+        ScriptTarget,
+    )
 
     monkeypatch.setattr(ls_process.time, "sleep", lambda _seconds: None)
 
@@ -4013,54 +4571,73 @@ def test_outgoing_calls_content_modified_retry(
 
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
-    src_file = repo_root / "demo.m"
-    src_file.write_text("function cfg = demo()\n    cfg.a = 1;\nend\n", encoding="utf-8")
+    src_file = repo_root / ("demo.m" if target_kind == "name" else "script_demo.m")
+    src_file.write_text(
+        "function demo()\nend\n" if target_kind == "name" else "x = 1;\n",
+        encoding="utf-8",
+    )
 
-    r0 = {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}}
-    r_sel = {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 12}}
     cm_err = Request.Result(error=LSPError(LSPErrorCodes.ContentModified, "workspace changed"))
-
-    outgoing_ok = Request.Result(
+    trap_ok = Request.Result(
         payload={
             "status": "complete",
-            "analysisScope": "targeted_depth_one",
-            "caller": {
-                "uri": src_file.as_uri(),
-                "name": "demo",
-                "qualifiedName": "demo",
-                "kind": "function",
-                "range": r0,
-                "selectionRange": r_sel,
-            },
-            "workspaceCallees": [],
-            "externalCallees": [],
-            "unresolvedCalls": [],
+            "callerId": "e1",
+            "callerKind": "function" if target_kind == "name" else "script",
+            "sites": [],
+            "entities": [
+                {
+                    "id": "e1",
+                    "entityKind": "symbol" if target_kind == "name" else "file",
+                    "uri": src_file.as_uri(),
+                    "name": src_file.stem,
+                    "namePath": src_file.stem,
+                    "containerName": "",
+                    "symbolKind": int(SymbolKind.Function if target_kind == "name" else SymbolKind.File),
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+                    "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+                }
+            ],
+            "sources": [],
         }
     )
 
-    scripted = _ScriptedMatlabLsp([cm_err, outgoing_ok])
+    scripted = _ScriptedMatlabLsp([cm_err, trap_ok])
 
     ls = object.__new__(MatlabLanguageServer)
     ls.repository_root_path = str(repo_root)
     ls._abs_workspace_folders_all = [str(repo_root.resolve())]
     ls.config = LanguageServerConfig(ls_id=LanguageServerId.MATLAB, ignored_paths=[])
-    ls._custom_settings = SolidLSPSettings.CustomLSSettings({})
+    ls._custom_settings = SolidLSPSettings.CustomLSSettings({"index_workspace": index_workspace})
     ls.server = scripted
     ls.server_started = True
+    ls.open_file_buffers = {}
+    ls._open_file_buffers_lock = threading.Lock()
     ls._has_waited_for_cross_file_references = True
     ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(
         version=MatlabLanguageServer._MatlabAnalysisProtocolSession.PROTOCOL_VERSION,
-        index_workspace=True,
+        index_workspace=index_workspace,
     )
-    cast(Any, ls).open_file = Mock(return_value=nullcontext())
     cast(Any, ls).is_ignored_path = Mock(return_value=False)
 
     # Wire retryOnContentModified through the exact SolidLanguageServer._create_initialize_params hook
     ls._create_initialize_params()
+    nav = ls.get_authoritative_navigation()
 
-    out_res = ls.request_outgoing_calls_with_status("demo.m", 0, 9)
-    assert out_res.status == "complete"
-    assert scripted.sent_methods == ["matlab/outgoingCallsWithStatus", "matlab/outgoingCallsWithStatus"]
+    if target_kind == "name":
+        req_target: Any = NamedReferenceTarget(
+            relative_path="demo.m",
+            selector=NavigationNamePathSelector(segments=(NavigationPathSegment(name="demo"),), match_mode="exact"),
+        )
+    else:
+        snap, _view = nav.capture_source_view("script_demo.m")
+        req_target = ScriptTarget(source=snap)
+
+    with pytest.raises(SolidLSPException) as exc_info:
+        nav.resolve_outgoing_calls(req_target)
+
+    assert isinstance(exc_info.value.cause, LSPError)
+    assert exc_info.value.cause.code == LSPErrorCodes.ContentModified
+    assert scripted.sent_methods == ["matlab/resolveOutgoingCalls"]
 
 
 def test_struct_shape_index_workspace_max_depth_and_started_guards(tmp_path: pathlib.Path) -> None:

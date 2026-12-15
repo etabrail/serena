@@ -1960,8 +1960,8 @@ class TestMatlabLanguageServerWave10:
           2. Hiding external callees (include_external=False) preserves status="complete" and reports
              external_callees_count; include_external=True surfaces MATLAB builtins/validators.
           3. Dynamic dispatch (eval / dynamic feval / indirect handle invocation / untyped receiver)
-             downgrades status to "partial" with WARNING banner and unresolved_calls.
-          4. Plain scripts work via name_path="<file>"; classdef headers return status="unsupported".
+             downgrades status to "partial" with WARNING banner and unresolved_sites.
+          4. Plain scripts work via caller_kind="script"; classdef headers return status="unsupported".
         """
         import json
 
@@ -1972,6 +1972,7 @@ class TestMatlabLanguageServerWave10:
         from serena.tools import FindOutgoingCallsTool
         from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
         from solidlsp.ls_config import LanguageServerId
+        from solidlsp.navigation import NavigationEntity, ResolvedCallSite
         from test.conftest import create_default_serena_config
 
         repo_root = tmp_path / "matlab_wave10_live"
@@ -2051,7 +2052,12 @@ class TestMatlabLanguageServerWave10:
             tool = agent.get_tool(FindOutgoingCallsTool)
 
             # 1. Clean depth-1 outgoing calls on `pkg.orchestrate` with include_external=False
-            out_no_ext = tool.apply(name_path="orchestrate", relative_path="+pkg/orchestrate.m", include_external=False)
+            out_no_ext = tool.apply(
+                relative_path="+pkg/orchestrate.m",
+                caller_kind="name",
+                name_path="orchestrate",
+                include_external=False,
+            )
             assert not out_no_ext.startswith("WARNING:"), out_no_ext
             data = json.loads(out_no_ext)
             assert data["status"] == "complete", data
@@ -2062,32 +2068,52 @@ class TestMatlabLanguageServerWave10:
             ws_by_qname = {c["qualified_name"]: c for c in data["workspace_callees"]}
             assert "pkg.defaultGain" in ws_by_qname, ws_by_qname
             assert "pkg.mathOps.scale" in ws_by_qname, ws_by_qname
-            assert len(ws_by_qname["pkg.mathOps.scale"]["from_ranges"]) == 2
+            assert len(ws_by_qname["pkg.mathOps.scale"]["sites"]) == 2
             assert "pkg.orchestrate/localAdjust" in ws_by_qname, ws_by_qname
-            assert set(ws_by_qname["pkg.orchestrate/localAdjust"]["edge_kinds"]) == {"direct_call", "function_handle"}
+            assert {s["edge_kind"] for s in ws_by_qname["pkg.orchestrate/localAdjust"]["sites"]} == {
+                "direct_call",
+                "function_handle",
+            }
             assert "pkg.orchestrate/nestedStep" in ws_by_qname, ws_by_qname
 
             # 2. include_external=True surfaces `mustBeFinite` (arguments_validator) and does NOT include nestedStep's `zeros`
-            out_ext = json.loads(tool.apply(name_path="orchestrate", relative_path="+pkg/orchestrate.m", include_external=True))
+            out_ext = json.loads(
+                tool.apply(
+                    relative_path="+pkg/orchestrate.m",
+                    caller_kind="name",
+                    name_path="orchestrate",
+                    include_external=True,
+                )
+            )
             ext_by_name = {c["qualified_name"]: c for c in out_ext["external_callees"]}
             assert "mustBeFinite" in ext_by_name, ext_by_name
-            assert "arguments_validator" in ext_by_name["mustBeFinite"]["edge_kinds"]
+            assert any(s["edge_kind"] == "arguments_validator" for s in ext_by_name["mustBeFinite"]["sites"])
             assert "zeros" not in ext_by_name, f"Nested function callee leaked to outer caller: {ext_by_name}"
 
-            # 3. Dynamic caller reports partial with WARNING and all 3 unresolved kinds
-            dyn_out = tool.apply(name_path="dynamicCaller", relative_path="+pkg/dynamicCaller.m", include_external=False)
+            # 3. Dynamic caller reports partial with WARNING and all 3 unresolved issues
+            dyn_out = tool.apply(
+                relative_path="+pkg/dynamicCaller.m",
+                caller_kind="name",
+                name_path="dynamicCaller",
+                include_external=False,
+            )
             assert dyn_out.startswith("WARNING: Outgoing-calls results are partial"), dyn_out
             dyn_data = json.loads(dyn_out.split("\n", 1)[1])
-            unresolved_kinds = {u["kind"] for u in dyn_data["unresolved_calls"]}
-            assert {"indirect_handle_call", "untyped_receiver", "dynamic_dispatch"}.issubset(unresolved_kinds), dyn_data
+            unresolved_issues = {u["issue"] for u in dyn_data["unresolved_sites"]}
+            assert {"indirect_handle_call", "untyped_receiver", "dynamic_dispatch"}.issubset(unresolved_issues), dyn_data
 
-            # 4. Script via `<file>` works; classdef header returns unsupported
-            script_res = api.find_outgoing_calls("<file>", "runScript.m").result
+            # 4. Script via caller_kind="script" works; classdef header returns unsupported
+            script_res = api.find_outgoing_calls(relative_path="runScript.m", caller_kind="script").result
             assert script_res.status == "complete"
-            assert script_res.caller is not None and script_res.caller.kind == "script"
-            assert any(c.qualified_name == "pkg.defaultGain" for c in script_res.workspace_callees)
+            assert script_res.caller is not None and script_res.caller_kind == "script"
+            assert any(
+                isinstance(edge.target, NavigationEntity) and edge.target.qualified_name == "pkg.defaultGain"
+                for site in script_res.sites
+                if isinstance(site, ResolvedCallSite)
+                for edge in site.edges
+            )
 
-            cls_res = api.find_outgoing_calls("mathOps", "+pkg/mathOps.m").result
+            cls_res = api.find_outgoing_calls(relative_path="+pkg/mathOps.m", caller_kind="name", name_path="mathOps").result
             assert cls_res.status == "unsupported"
         finally:
             agent.on_shutdown()

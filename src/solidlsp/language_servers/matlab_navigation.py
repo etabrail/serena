@@ -25,7 +25,7 @@ from solidlsp.ls import (
     SymbolQueryQualifiedNameSelector,
     UnresolvedReferenceCandidate,
 )
-from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
 from solidlsp.ls_types import SymbolKind
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
@@ -35,9 +35,11 @@ from solidlsp.navigation import (
     AuthoritativeImplementationsResult,
     AuthoritativeImplementationTarget,
     AuthoritativeNavigation,
+    AuthoritativeOutgoingResult,
     AuthoritativeReferenceOccurrence,
     AuthoritativeReferencesResult,
     BoundPositionTarget,
+    CallEdge,
     ExternalDefinitionCandidate,
     ExternalNavigationTarget,
     ImplementationCompletenessStatus,
@@ -58,9 +60,19 @@ from solidlsp.navigation import (
     NavigationReferenceTarget,
     NavigationUnresolvedCandidate,
     NavigationUnresolvedSuperclass,
+    OutgoingCallEdgeKind,
+    OutgoingCallerKind,
+    OutgoingCallsCompletenessStatus,
+    OutgoingCallSite,
+    OutgoingCallTargetKind,
+    OutgoingCallUnresolvedKind,
+    OutgoingTarget,
     ReferenceCompletenessStatus,
     ReferenceOccurrenceSourceKind,
     ReferenceSymbolScope,
+    ResolvedCallSite,
+    ScriptTarget,
+    UnresolvedCallSite,
 )
 from solidlsp.symbol_source import (
     LSP_INT32_MAX,
@@ -82,6 +94,43 @@ _VALID_DECLARATION_ROLES = frozenset({"definition", "prototype", "implementation
 _VALID_OCCURRENCE_SOURCES = frozenset({"identifier", "import", "metaclass", "string_dispatch", "run_script"})
 _VALID_SYMBOL_SCOPES = frozenset({"file", "class", "workspace"})
 _VALID_SYMBOL_KIND_VALUES = frozenset(int(k) for k in SymbolKind)
+_VALID_OUTGOING_CALLER_KINDS = frozenset(
+    {"function", "local_function", "nested_function", "method", "static_method", "constructor", "script"}
+)
+_VALID_OUTGOING_TARGET_KINDS = frozenset(
+    {
+        "function",
+        "local_function",
+        "nested_function",
+        "private_function",
+        "method",
+        "static_method",
+        "constructor",
+        "class",
+        "script",
+        "builtin",
+        "unknown",
+    }
+)
+_VALID_OUTGOING_EDGE_KINDS = frozenset(
+    {"direct_call", "constructor", "superclass_call", "function_handle", "arguments_validator", "dynamic_literal_call"}
+)
+_VALID_WIRE_OUTGOING_UNRESOLVED_KINDS = frozenset(
+    {
+        "untyped_receiver",
+        "indirect_handle_call",
+        "dynamic_dispatch",
+        "eval_taint",
+        "ambiguous",
+        "release_ambiguous",
+        "unsupported",
+        "not_found",
+        "unverified_target",
+    }
+)
+_CALLABLE_CALLER_SYMBOL_KINDS = frozenset({SymbolKind.Function, SymbolKind.Method, SymbolKind.Constructor})
+_CALLABLE_TARGET_SYMBOL_KINDS = frozenset({SymbolKind.Function, SymbolKind.Method, SymbolKind.Constructor, SymbolKind.Class})
+_WINDOWS_ABS_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]|^\\\\")
 
 _COMMON_ENTITY_KEYS = frozenset({"id", "entityKind", "uri", "name", "namePath", "containerName", "symbolKind", "range", "selectionRange"})
 _OPTIONAL_ENTITY_KEYS_BY_KIND: dict[str, frozenset[str]] = {
@@ -105,6 +154,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     METHOD_DEFINITION: ClassVar[str] = "matlab/definitionWithStatus"
     METHOD_REFERENCES: ClassVar[str] = "matlab/referencesWithStatus"
     METHOD_IMPLEMENTATIONS: ClassVar[str] = "matlab/resolveImplementations"
+    METHOD_OUTGOING_CALLS: ClassVar[str] = "matlab/resolveOutgoingCalls"
 
     def __init__(self, language_server: MatlabLanguageServer) -> None:
         self._ls = language_server
@@ -242,6 +292,44 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             raise
 
         return self._decode_and_admit_implementations_response(raw_response, include_body=include_body)
+
+    def resolve_outgoing_calls(self, target: OutgoingTarget) -> AuthoritativeOutgoingResult:
+        self._ls._require_protocol_session()
+
+        # enforce local input admission before sending any wire request
+        submitted_script_evidence: SymbolSourceEvidence | None = None
+        if isinstance(target, NamedReferenceTarget):
+            _abs_path, _rel_path, request_uri = self._admit_local_input_path(target.relative_path)
+            wire_target: dict[str, Any] = {
+                "kind": "name",
+                "uri": request_uri,
+                "selector": self._encode_named_selector(target.selector),
+            }
+        elif isinstance(target, ScriptTarget):
+            if not isinstance(target.source, SymbolSourceSnapshot):
+                raise TypeError(f"Expected SymbolSourceSnapshot on ScriptTarget.source, got {type(target.source).__name__}.")
+            self._admit_local_input_path(target.source.relative_path)
+            request_uri = target.source.uri
+            submitted_script_evidence = target.source.evidence
+            wire_target = {
+                "kind": "script",
+                "source": self._encode_source_record(target.source),
+            }
+        else:
+            raise TypeError(f"Expected NamedReferenceTarget or ScriptTarget, got {type(target).__name__}.")
+
+        payload = {"target": wire_target}
+        try:
+            raw_response = self._ls.server.send_request(self.METHOD_OUTGOING_CALLS, payload)
+        except SolidLSPException as exc:
+            self._raise_if_target_selection_error(exc, method=self.METHOD_OUTGOING_CALLS)
+            raise
+
+        return self._decode_and_admit_outgoing_response(
+            raw_response,
+            request_uri=request_uri,
+            submitted_script_evidence=submitted_script_evidence,
+        )
 
     # ------------------------------------------------------------------
     # Wire encoding
@@ -1671,5 +1759,582 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             skipped_files=tuple(normalized_skipped),
             unresolved_superclasses=tuple(normalized_unresolved),
             cycles=tuple(normalized_cycles),
+            dropped_locations=tuple(dropped_locations),
+        )
+
+    # ------------------------------------------------------------------
+    # Outgoing calls v8 response decoding, verification & admission
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _canonical_file_uri_key(uri: str) -> str:
+        try:
+            fs_path = PathUtils.uri_to_path(uri)
+            return os.path.normcase(os.path.normpath(fs_path))
+        except (ValueError, OSError):
+            return uri.lower()
+
+    @staticmethod
+    def _is_absolute_fs_path(fs_path: str) -> bool:
+        return os.path.isabs(fs_path) or bool(_WINDOWS_ABS_PATH_RE.match(fs_path))
+
+    @staticmethod
+    def _range_within(inner: NavigationRange, outer: NavigationRange) -> bool:
+        return (outer.start.line, outer.start.character) <= (inner.start.line, inner.start.character) and (
+            inner.end.line,
+            inner.end.character,
+        ) <= (outer.end.line, outer.end.character)
+
+    def _validate_range_utf16_bounds(
+        self,
+        verified_view: VerifiedSourceView,
+        nav_range: NavigationRange,
+        method: str,
+        ctx: str,
+    ) -> None:
+        try:
+            verified_view.resolve_analysis_range(
+                nav_range.start.line,
+                nav_range.start.character,
+                nav_range.end.line,
+                nav_range.end.character,
+            )
+        except StaleSymbolSourceError as exc:
+            raise self._proto_err(method, f"{ctx} has invalid UTF-16 boundaries: {exc}") from exc
+
+    def _verify_and_materialize_outgoing_entity(
+        self,
+        raw_ent: dict[str, Any],
+        snapshot: SymbolSourceSnapshot,
+        *,
+        views_cache: dict[str, VerifiedSourceView],
+        method: str,
+        ctx: str,
+    ) -> tuple[NavigationEntity, VerifiedSourceView]:
+        # verify local source bytes/buffer once per URI (preserving StaleSymbolSourceError on local drift)
+        verified_view = self._ls._get_verified_source_view(snapshot, views_cache)
+        self._validate_range_utf16_bounds(verified_view, raw_ent["range"], method, f"{ctx}.range")
+        self._validate_range_utf16_bounds(verified_view, raw_ent["selectionRange"], method, f"{ctx}.selectionRange")
+        entity = self._materialize_entity(raw_ent, snapshot, include_body=False, views_cache=views_cache)
+        return entity, verified_view
+
+    def _validate_and_admit_external_outgoing_target(
+        self,
+        ext: ExternalNavigationTarget,
+        method: str,
+        ctx: str,
+    ) -> tuple[bool, str | None]:
+        """
+        Validates canonical URI, absolute fsPath, mutual agreement, and workspace exclusion
+        for an external outgoing target or ambiguity candidate.
+
+        :return: ``(True, None)`` if admitted, or ``(False, drop_reason)`` if disallowed workspace target
+        """
+        if ext.uri is None and ext.fs_path is None:
+            if ext.kind == "builtin":
+                return True, None
+            raise self._proto_err(method, f"{ctx} without uri/fsPath is permitted only for confirmed builtins.")
+
+        uri_path: str | None = None
+        if ext.uri is not None:
+            if not ext.uri.startswith("file://") or "?" in ext.uri or "#" in ext.uri:
+                raise self._proto_err(method, f"{ctx}.uri must be a canonical file:// URI without query/fragment.")
+            try:
+                uri_path = PathUtils.uri_to_path(ext.uri)
+            except (ValueError, OSError) as exc:
+                raise self._proto_err(method, f"{ctx}.uri is not a valid file URI: {exc}") from exc
+            if not self._is_absolute_fs_path(uri_path):
+                raise self._proto_err(method, f"{ctx}.uri must resolve to an absolute path.")
+            if ".." in pathlib.PurePosixPath(uri_path.replace("\\", "/")).parts:
+                raise self._proto_err(method, f"{ctx}.uri must be canonical without '..' segments.")
+
+        if ext.fs_path is not None:
+            if not self._is_absolute_fs_path(ext.fs_path):
+                raise self._proto_err(method, f"{ctx}.fsPath must be an absolute path.")
+            if ".." in pathlib.PurePosixPath(ext.fs_path.replace("\\", "/")).parts:
+                raise self._proto_err(method, f"{ctx}.fsPath must be canonical without '..' segments.")
+
+        if uri_path is not None and ext.fs_path is not None:
+            norm_uri_path = os.path.normcase(os.path.normpath(uri_path))
+            norm_fs_path = os.path.normcase(os.path.normpath(ext.fs_path))
+            if norm_uri_path != norm_fs_path:
+                raise self._proto_err(method, f"{ctx}.uri and {ctx}.fsPath disagree.")
+
+        # check workspace membership on both supplied fields
+        if ext.uri is not None:
+            _abs_ext, _rel_ext, drop_reason = self._ls._normalize_workspace_file_uri(ext.uri, require_exists=False)
+            if drop_reason is None:
+                raise self._proto_err(method, f"{ctx}.uri resolves inside a configured workspace folder.")
+            if drop_reason == "ignored_path":
+                return False, "ignored_path"
+            if drop_reason == "outside_repository" and uri_path is not None:
+                matched_folder, _ = self._ls._match_workspace_folder(uri_path)
+                if matched_folder is not None:
+                    return False, "outside_repository"
+
+        if ext.fs_path is not None:
+            _abs_ext, _rel_ext, drop_reason = self._ls._normalize_workspace_abs_path(ext.fs_path, require_exists=False)
+            if drop_reason is None:
+                raise self._proto_err(method, f"{ctx}.fsPath resolves inside a configured workspace folder.")
+            if drop_reason == "ignored_path":
+                return False, "ignored_path"
+            if drop_reason == "outside_repository":
+                matched_folder, _ = self._ls._match_workspace_folder(ext.fs_path)
+                if matched_folder is not None:
+                    return False, "outside_repository"
+
+        return True, None
+
+    def _decode_and_admit_outgoing_response(
+        self,
+        response: object,
+        *,
+        request_uri: str,
+        submitted_script_evidence: SymbolSourceEvidence | None,
+    ) -> AuthoritativeOutgoingResult:
+        method = self.METHOD_OUTGOING_CALLS
+        if not isinstance(response, dict):
+            raise self._proto_err(method, f"expected object, got {type(response).__name__}.")
+        payload = cast(dict[str, Any], response)
+        keys = set(payload.keys())
+        for k in keys:
+            if payload[k] is None:
+                raise self._proto_err(method, f"field '{k}' must not be null.")
+
+        status = payload.get("status")
+        if status not in ("complete", "partial", "unsupported"):
+            raise self._proto_err(method, f"invalid status {status!r}.")
+
+        sources_raw = self._parse_sources_table(payload.get("sources"), method)
+        entities_ordered, entities_by_id = self._parse_entities_table(payload.get("entities"), method)
+
+        raw_sites = payload.get("sites")
+        if not isinstance(raw_sites, list):
+            raise self._proto_err(method, "'sites' must be a list.")
+
+        if status == "unsupported":
+            expected_unsup = {"status", "reason", "sites", "entities", "sources"}
+            if keys != expected_unsup:
+                raise self._proto_err(method, f"unsupported keys {sorted(keys)} != {sorted(expected_unsup)}.")
+            reason = payload["reason"]
+            if not isinstance(reason, str) or not reason.strip():
+                raise self._proto_err(method, "unsupported status requires a non-blank reason.")
+            if raw_sites or entities_ordered or sources_raw:
+                raise self._proto_err(method, "unsupported status requires empty sites, entities, and sources.")
+            return AuthoritativeOutgoingResult(
+                status="unsupported",
+                reason=self._ls._sanitize_reference_reason_text(reason),
+            )
+
+        required_analyzed = {"status", "callerId", "callerKind", "sites", "entities", "sources"}
+        if status == "partial":
+            required_analyzed.add("reason")
+        allowed_analyzed = required_analyzed | {"prototypeId"}
+        missing_keys = required_analyzed - keys
+        extra_keys = keys - allowed_analyzed
+        if missing_keys or extra_keys:
+            raise self._proto_err(
+                method,
+                f"{status} keys mismatch (missing={sorted(missing_keys)}, extra={sorted(extra_keys)}).",
+            )
+
+        server_reason: str | None = None
+        if status == "partial":
+            r = payload["reason"]
+            if not isinstance(r, str) or not r.strip():
+                raise self._proto_err(method, "partial status requires a non-blank reason.")
+            server_reason = r
+
+        caller_id = payload["callerId"]
+        if not isinstance(caller_id, str) or caller_id not in entities_by_id:
+            raise self._proto_err(method, f"callerId {caller_id!r} not found in entities.")
+        caller_kind = payload["callerKind"]
+        if not isinstance(caller_kind, str) or caller_kind not in _VALID_OUTGOING_CALLER_KINDS:
+            raise self._proto_err(method, f"invalid callerKind {caller_kind!r}.")
+
+        caller_raw = entities_by_id[caller_id]
+        if caller_kind == "script":
+            if caller_raw["entityKind"] != "file":
+                raise self._proto_err(method, f"script caller must have entityKind 'file', got {caller_raw['entityKind']!r}.")
+        else:
+            if caller_raw["entityKind"] != "symbol" or caller_raw["symbolKind"] not in _CALLABLE_CALLER_SYMBOL_KINDS:
+                raise self._proto_err(
+                    method,
+                    f"callable caller must be a function/method/constructor symbol, got {caller_raw['entityKind']!r}/{caller_raw['symbolKind']!r}.",
+                )
+        if submitted_script_evidence is not None and caller_kind != "script":
+            raise self._proto_err(method, f"script request must resolve to callerKind 'script', got {caller_kind!r}.")
+
+        prototype_id: str | None = None
+        proto_raw: dict[str, Any] | None = None
+        if "prototypeId" in payload:
+            raw_proto_id = payload["prototypeId"]
+            if not isinstance(raw_proto_id, str) or raw_proto_id not in entities_by_id:
+                raise self._proto_err(method, f"prototypeId {raw_proto_id!r} not found in entities.")
+            if raw_proto_id == caller_id:
+                raise self._proto_err(method, "prototypeId must be distinct from callerId.")
+            if submitted_script_evidence is not None or caller_kind not in ("method", "static_method", "constructor"):
+                raise self._proto_err(method, f"prototypeId is only valid for method/constructor callers, not {caller_kind!r}.")
+            proto_ent = entities_by_id[raw_proto_id]
+            if (
+                proto_ent["entityKind"] != "symbol"
+                or proto_ent["declarationRole"] != "prototype"
+                or proto_ent["symbolKind"] not in _CALLABLE_CALLER_SYMBOL_KINDS
+            ):
+                raise self._proto_err(method, f"prototypeId {raw_proto_id!r} does not reference a valid method prototype entity.")
+            prototype_id = raw_proto_id
+            proto_raw = proto_ent
+
+        # parse sites strictly and collect all referenced entity IDs for pre-filter closure
+        referenced_ids: set[str] = {caller_id}
+        if prototype_id is not None:
+            referenced_ids.add(prototype_id)
+
+        parsed_sites: list[dict[str, Any]] = []
+        for idx, raw_site in enumerate(raw_sites):
+            if not isinstance(raw_site, dict):
+                raise self._proto_err(method, f"sites[{idx}] must be an object.")
+            site_obj = cast(dict[str, Any], raw_site)
+            for k in site_obj:
+                if site_obj[k] is None:
+                    raise self._proto_err(method, f"sites[{idx}].{k} must not be null.")
+            site_kind = site_obj.get("kind")
+            site_range = self._parse_range(site_obj.get("range"), method, f"sites[{idx}].range")
+            expr = site_obj.get("expression")
+            if not isinstance(expr, str) or not expr:
+                raise self._proto_err(method, f"sites[{idx}].expression must be a non-empty string.")
+
+            if site_kind == "resolved":
+                if set(site_obj.keys()) != {"range", "expression", "kind", "edges"}:
+                    raise self._proto_err(method, f"sites[{idx}] resolved keys {sorted(site_obj.keys())} are invalid.")
+                raw_edges = site_obj["edges"]
+                if not isinstance(raw_edges, list) or not raw_edges:
+                    raise self._proto_err(method, f"sites[{idx}].edges must be a non-empty list.")
+                parsed_edges: list[dict[str, Any]] = []
+                for eidx, raw_edge in enumerate(raw_edges):
+                    if not isinstance(raw_edge, dict):
+                        raise self._proto_err(method, f"sites[{idx}].edges[{eidx}] must be an object.")
+                    eobj = cast(dict[str, Any], raw_edge)
+                    if set(eobj.keys()) != {"target", "targetKind", "edgeKind", "isVirtualDispatch"}:
+                        raise self._proto_err(method, f"sites[{idx}].edges[{eidx}] has invalid keys {sorted(eobj.keys())}.")
+                    target_kind = eobj["targetKind"]
+                    edge_kind = eobj["edgeKind"]
+                    is_virtual = eobj["isVirtualDispatch"]
+                    if not isinstance(target_kind, str) or target_kind not in _VALID_OUTGOING_TARGET_KINDS:
+                        raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].targetKind invalid: {target_kind!r}.")
+                    if not isinstance(edge_kind, str) or edge_kind not in _VALID_OUTGOING_EDGE_KINDS:
+                        raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].edgeKind invalid: {edge_kind!r}.")
+                    if type(is_virtual) is not bool:
+                        raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].isVirtualDispatch must be bool.")
+
+                    raw_target = eobj["target"]
+                    if not isinstance(raw_target, dict):
+                        raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].target must be an object.")
+                    tobj = cast(dict[str, Any], raw_target)
+                    tkind = tobj.get("kind")
+                    if tkind == "entity":
+                        if set(tobj.keys()) != {"kind", "entityId"}:
+                            raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].target has invalid keys.")
+                        eid = tobj["entityId"]
+                        if not isinstance(eid, str) or eid not in entities_by_id:
+                            raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].target.entityId {eid!r} not found in entities.")
+                        ent = entities_by_id[eid]
+                        if target_kind == "unknown":
+                            raise self._proto_err(
+                                method, f"sites[{idx}].edges[{eidx}] local entity target cannot have targetKind 'unknown'."
+                            )
+                        if ent["entityKind"] == "file":
+                            if target_kind != "script":
+                                raise self._proto_err(method, f"sites[{idx}].edges[{eidx}] file target requires targetKind 'script'.")
+                        elif ent["entityKind"] == "symbol":
+                            if ent["symbolKind"] not in _CALLABLE_TARGET_SYMBOL_KINDS:
+                                raise self._proto_err(method, f"sites[{idx}].edges[{eidx}] local symbol target must be callable.")
+                        else:
+                            raise self._proto_err(
+                                method,
+                                f"sites[{idx}].edges[{eidx}] local target cannot have entityKind {ent['entityKind']!r}.",
+                            )
+                        referenced_ids.add(eid)
+                        parsed_edges.append(
+                            {
+                                "targetKindType": "entity",
+                                "entityId": eid,
+                                "targetKind": cast(OutgoingCallTargetKind, target_kind),
+                                "edgeKind": cast(OutgoingCallEdgeKind, edge_kind),
+                                "isVirtualDispatch": is_virtual,
+                            }
+                        )
+                    elif tkind == "external":
+                        if set(tobj.keys()) != {"kind", "externalTarget"}:
+                            raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].target has invalid keys.")
+                        ext = self._parse_external_target(
+                            tobj["externalTarget"],
+                            method,
+                            f"sites[{idx}].edges[{eidx}].target.externalTarget",
+                        )
+                        parsed_edges.append(
+                            {
+                                "targetKindType": "external",
+                                "externalTarget": ext,
+                                "targetKind": cast(OutgoingCallTargetKind, target_kind),
+                                "edgeKind": cast(OutgoingCallEdgeKind, edge_kind),
+                                "isVirtualDispatch": is_virtual,
+                            }
+                        )
+                    else:
+                        raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].target.kind invalid: {tkind!r}.")
+                parsed_sites.append({"kind": "resolved", "range": site_range, "expression": expr, "edges": parsed_edges})
+            elif site_kind == "unresolved":
+                if status == "complete":
+                    raise self._proto_err(method, "complete outgoing result forbids unresolved sites.")
+                if set(site_obj.keys()) != {"range", "expression", "kind", "issue", "reason", "candidates"}:
+                    raise self._proto_err(method, f"sites[{idx}] unresolved keys {sorted(site_obj.keys())} are invalid.")
+                issue = site_obj["issue"]
+                if not isinstance(issue, str) or issue not in _VALID_WIRE_OUTGOING_UNRESOLVED_KINDS:
+                    raise self._proto_err(method, f"sites[{idx}].issue invalid: {issue!r}.")
+                s_reason = site_obj["reason"]
+                if not isinstance(s_reason, str) or not s_reason.strip():
+                    raise self._proto_err(method, f"sites[{idx}].reason must be a non-blank string.")
+                raw_cands = site_obj["candidates"]
+                if not isinstance(raw_cands, list):
+                    raise self._proto_err(method, f"sites[{idx}].candidates must be a list.")
+                parsed_cands: list[dict[str, Any]] = []
+                for cidx, raw_cand in enumerate(raw_cands):
+                    if not isinstance(raw_cand, dict):
+                        raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}] must be an object.")
+                    cobj = cast(dict[str, Any], raw_cand)
+                    ckind = cobj.get("kind")
+                    clabel = cobj.get("label")
+                    if not isinstance(clabel, str) or not clabel:
+                        raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}].label must be a non-empty string.")
+                    if ckind == "local":
+                        if set(cobj.keys()) != {"kind", "label", "entityId"}:
+                            raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}] local candidate has invalid keys.")
+                        ceid = cobj["entityId"]
+                        if not isinstance(ceid, str) or ceid not in entities_by_id:
+                            raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}].entityId {ceid!r} not found in entities.")
+                        referenced_ids.add(ceid)
+                        parsed_cands.append({"kind": "local", "label": clabel, "entityId": ceid})
+                    elif ckind == "external":
+                        if set(cobj.keys()) != {"kind", "label", "externalTarget"}:
+                            raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}] external candidate has invalid keys.")
+                        cext = self._parse_external_target(
+                            cobj["externalTarget"],
+                            method,
+                            f"sites[{idx}].candidates[{cidx}].externalTarget",
+                        )
+                        parsed_cands.append({"kind": "external", "label": clabel, "externalTarget": cext})
+                    else:
+                        raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}].kind invalid: {ckind!r}.")
+                parsed_sites.append(
+                    {
+                        "kind": "unresolved",
+                        "range": site_range,
+                        "expression": expr,
+                        "issue": cast(OutgoingCallUnresolvedKind, issue),
+                        "reason": s_reason,
+                        "candidates": parsed_cands,
+                    }
+                )
+            else:
+                raise self._proto_err(method, f"sites[{idx}].kind must be 'resolved' or 'unresolved', got {site_kind!r}.")
+
+        # validate exact table closure BEFORE any project-policy filtering
+        if referenced_ids != set(entities_by_id.keys()):
+            raise self._proto_err(method, "outgoing entity table must match referenced IDs 1-to-1.")
+        referenced_uris = {entities_by_id[eid]["uri"] for eid in referenced_ids}
+        if referenced_uris != set(sources_raw.keys()):
+            raise self._proto_err(method, "outgoing sources table must match referenced entity URIs 1-to-1.")
+
+        # require request URI to match caller or verified prototype; for scripts also match submitted revision
+        req_key = self._canonical_file_uri_key(request_uri)
+        caller_key = self._canonical_file_uri_key(caller_raw["uri"])
+        proto_key = self._canonical_file_uri_key(proto_raw["uri"]) if proto_raw is not None else None
+        if submitted_script_evidence is not None:
+            if req_key != caller_key:
+                raise self._proto_err(method, "script response caller URI does not match the requested script URI.")
+            returned_script_ev = sources_raw[caller_raw["uri"]][1]
+            if returned_script_ev != submitted_script_evidence:
+                raise self._proto_err(method, "script response source evidence does not match the submitted revision.")
+        elif req_key != caller_key and (proto_key is None or req_key != proto_key):
+            raise self._proto_err(method, "outgoing response caller/prototype URI does not match the requested file URI.")
+
+        # evaluate project admission on all local source URIs
+        admitted_snapshots: dict[str, SymbolSourceSnapshot] = {}
+        rejected_reasons: dict[str, str] = {}
+        for uri, (_, evidence) in sources_raw.items():
+            admitted, reject_reason = self._check_uri_admission(uri)
+            if admitted is None:
+                rejected_reasons[uri] = reject_reason or "outside_repository"
+            else:
+                abs_path, rel_path = admitted
+                admitted_snapshots[uri] = SymbolSourceSnapshot(
+                    uri=uri,
+                    absolute_path=abs_path,
+                    relative_path=rel_path,
+                    evidence=evidence,
+                )
+
+        # refuse disallowed caller or prototype
+        caller_uri = caller_raw["uri"]
+        if caller_uri not in admitted_snapshots:
+            reject_reason = rejected_reasons.get(caller_uri, "outside_repository")
+            label = self._format_admission_refusal_target(caller_uri, reject_reason)
+            raise ValueError(f"Selected outgoing-calls caller at {label} was rejected by project admission policy ({reject_reason}).")
+        if proto_raw is not None and proto_raw["uri"] not in admitted_snapshots:
+            reject_reason = rejected_reasons.get(proto_raw["uri"], "outside_repository")
+            label = self._format_admission_refusal_target(proto_raw["uri"], reject_reason)
+            raise ValueError(f"Linked method prototype at {label} was rejected by project admission policy ({reject_reason}).")
+
+        # verify retained sources once per URI via request-local cache
+        views_cache: dict[str, VerifiedSourceView] = {}
+        materialized_entities: dict[str, NavigationEntity] = {}
+
+        def get_verified_entity(eid: str, ctx_label: str) -> tuple[NavigationEntity, VerifiedSourceView]:
+            ent_raw = entities_by_id[eid]
+            snap = admitted_snapshots[ent_raw["uri"]]
+            if eid in materialized_entities:
+                view = self._ls._get_verified_source_view(snap, views_cache)
+                return materialized_entities[eid], view
+            ent, view = self._verify_and_materialize_outgoing_entity(
+                ent_raw,
+                snap,
+                views_cache=views_cache,
+                method=method,
+                ctx=ctx_label,
+            )
+            materialized_entities[eid] = ent
+            return ent, view
+
+        caller_entity, caller_view = get_verified_entity(caller_id, "caller")
+        prototype_entity: NavigationEntity | None = None
+        if prototype_id is not None:
+            prototype_entity, _ = get_verified_entity(prototype_id, "prototype")
+
+        # validate every site range against physical caller and filter secondary targets
+        sites_out: list[OutgoingCallSite] = []
+        dropped_locations: list[NavigationDroppedLocation] = []
+
+        for idx, psite in enumerate(parsed_sites):
+            site_range: NavigationRange = psite["range"]
+            self._validate_range_utf16_bounds(caller_view, site_range, method, f"sites[{idx}].range")
+            if not self._range_within(site_range, caller_entity.range):
+                raise self._proto_err(method, f"sites[{idx}].range lies outside the physical caller range.")
+
+            if psite["kind"] == "resolved":
+                kept_edges: list[CallEdge] = []
+                for eidx, pedge in enumerate(psite["edges"]):
+                    if pedge["targetKindType"] == "entity":
+                        eid = pedge["entityId"]
+                        ent_uri = entities_by_id[eid]["uri"]
+                        if ent_uri not in admitted_snapshots:
+                            reject_reason = rejected_reasons.get(ent_uri, "outside_repository")
+                            dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=reject_reason))
+                            continue
+                        target_ent, _ = get_verified_entity(eid, f"sites[{idx}].edges[{eidx}]")
+                        kept_edges.append(
+                            CallEdge(
+                                target=target_ent,
+                                target_kind=pedge["targetKind"],
+                                edge_kind=pedge["edgeKind"],
+                                is_virtual_dispatch=pedge["isVirtualDispatch"],
+                            )
+                        )
+                    else:
+                        ext: ExternalNavigationTarget = pedge["externalTarget"]
+                        ok, drop_reason = self._validate_and_admit_external_outgoing_target(
+                            ext,
+                            method,
+                            f"sites[{idx}].edges[{eidx}].target.externalTarget",
+                        )
+                        if not ok:
+                            dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "ignored_path"))
+                            continue
+                        kept_edges.append(
+                            CallEdge(
+                                target=ext,
+                                target_kind=pedge["targetKind"],
+                                edge_kind=pedge["edgeKind"],
+                                is_virtual_dispatch=pedge["isVirtualDispatch"],
+                            )
+                        )
+
+                if kept_edges:
+                    sites_out.append(
+                        ResolvedCallSite(
+                            range=site_range,
+                            expression=psite["expression"],
+                            edges=tuple(kept_edges),
+                        )
+                    )
+                else:
+                    sites_out.append(
+                        UnresolvedCallSite(
+                            range=site_range,
+                            expression=psite["expression"],
+                            issue="filtered_target",
+                            reason="Call target was omitted by project access policy.",
+                            candidates=(),
+                        )
+                    )
+            else:
+                kept_cands: list[NavigationDefinitionCandidate] = []
+                for cidx, pcand in enumerate(psite["candidates"]):
+                    if pcand["kind"] == "local":
+                        ceid = pcand["entityId"]
+                        cand_uri = entities_by_id[ceid]["uri"]
+                        if cand_uri not in admitted_snapshots:
+                            reject_reason = rejected_reasons.get(cand_uri, "outside_repository")
+                            dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=reject_reason))
+                            continue
+                        cand_ent, _ = get_verified_entity(ceid, f"sites[{idx}].candidates[{cidx}]")
+                        kept_cands.append(LocalDefinitionCandidate(label=pcand["label"], entity=cand_ent))
+                    else:
+                        cext: ExternalNavigationTarget = pcand["externalTarget"]
+                        ok, drop_reason = self._validate_and_admit_external_outgoing_target(
+                            cext,
+                            method,
+                            f"sites[{idx}].candidates[{cidx}].externalTarget",
+                        )
+                        if not ok:
+                            dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "ignored_path"))
+                            continue
+                        kept_cands.append(
+                            ExternalDefinitionCandidate(
+                                label=pcand["label"],
+                                qualified_name=cext.qualified_name,
+                                uri=cext.uri,
+                                fs_path=cext.fs_path,
+                                kind=cext.kind,
+                            )
+                        )
+                sites_out.append(
+                    UnresolvedCallSite(
+                        range=site_range,
+                        expression=psite["expression"],
+                        issue=psite["issue"],
+                        reason=self._ls._sanitize_reference_reason_text(psite["reason"]),
+                        candidates=tuple(kept_cands),
+                    )
+                )
+
+        final_status: OutgoingCallsCompletenessStatus = cast(OutgoingCallsCompletenessStatus, status)
+        final_reason: str | None = self._ls._sanitize_reference_reason_text(server_reason) if server_reason is not None else None
+        if dropped_locations:
+            final_status = "partial"
+            counts_by_reason: dict[str, int] = defaultdict(int)
+            for dropped in dropped_locations:
+                counts_by_reason[dropped.reason] += 1
+            breakdown = ", ".join(f"{r}={c}" for r, c in sorted(counts_by_reason.items()))
+            drop_msg = f"Omitted {len(dropped_locations)} outgoing call target(s) by project access policy ({breakdown})."
+            final_reason = f"{drop_msg} {final_reason}" if final_reason else drop_msg
+
+        return AuthoritativeOutgoingResult(
+            status=final_status,
+            caller=caller_entity,
+            caller_kind=cast(OutgoingCallerKind, caller_kind),
+            prototype=prototype_entity,
+            sites=tuple(sites_out),
+            reason=final_reason,
             dropped_locations=tuple(dropped_locations),
         )

@@ -26,7 +26,6 @@ import pathspec
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString, SingleQuotedScalarString
 from sensai.util.helper import mark_used
 from sensai.util.pickle import getstate
-from sensai.util.string import ToStringMixin
 
 from serena.util.file_system import is_symlink_or_junction, match_path
 from serena.util.text_utils import MatchedConsecutiveLines
@@ -39,7 +38,7 @@ from solidlsp.dependency_provider import (
 )
 from solidlsp.initialize_params import DefaultInitializeParamsBuilder, InitializeParamsBuilder
 from solidlsp.ls_config import FilenameMatcher, LanguageServerConfig
-from solidlsp.ls_exceptions import InvalidTextLocationError, SolidLSPException
+from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_process import DEFAULT_LS_REQUEST_TIMEOUT, LanguageServerInterface, StdioLanguageServer
 from solidlsp.ls_types import UnifiedSymbolInformation
 from solidlsp.ls_utils import FileUtils, PathUtils, TextUtils
@@ -71,6 +70,7 @@ from solidlsp.navigation import (
     ExternalDefinitionCandidate,
     LocalDefinitionCandidate,
     NavigationPosition,
+    SymbolBody,
 )
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.symbol_source import SymbolSourceSnapshot
@@ -111,7 +111,6 @@ class ReferenceInSymbol:
 ReferenceCompletenessStatus = Literal["complete", "partial", "unsupported"]
 ImplementationCompletenessStatus = Literal["complete", "partial", "unsupported"]
 FieldPathCompletenessStatus = Literal["complete", "partial", "unsupported"]
-OutgoingCallsCompletenessStatus = Literal["complete", "partial", "unsupported"]
 SymbolQueryCompletenessStatus = Literal["complete", "partial", "unsupported"]
 SymbolQueryScopeKind = Literal["workspace", "directory", "file"]
 SymbolQueryView = Literal["physical", "logical"]
@@ -489,88 +488,6 @@ class StructShapeResult:
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class OutgoingCallerInfo:
-    """Resolved caller metadata for a depth-1 outgoing-calls request."""
-
-    uri: str
-    relative_path: str | None
-    name: str
-    qualified_name: str
-    kind: str
-    range: ls_types.Range
-    selection_range: ls_types.Range
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class OutgoingWorkspaceCallee:
-    """A workspace callee grouped across all direct/handle/validator call sites inside the caller."""
-
-    uri: str
-    relative_path: str | None
-    name: str
-    qualified_name: str
-    kind: str
-    range: ls_types.Range
-    selection_range: ls_types.Range
-    edge_kinds: list[str]
-    is_virtual_dispatch: bool
-    from_ranges: list[ls_types.Range]
-    expressions: list[str]
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class OutgoingExternalCallee:
-    """An external (outside-workspace / toolbox / builtin) callee grouped across call sites."""
-
-    qualified_name: str
-    kind: str
-    uri: str | None = None
-    fs_path: str | None = None
-    edge_kinds: list[str] = dataclasses.field(default_factory=list)
-    is_virtual_dispatch: bool = False
-    from_ranges: list[ls_types.Range] = dataclasses.field(default_factory=list)
-    expressions: list[str] = dataclasses.field(default_factory=list)
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class OutgoingUnresolvedCall:
-    """An unresolved, dynamic, or ambiguous call site that downgrades outgoing-calls completeness."""
-
-    range: ls_types.Range
-    expression: str
-    kind: str
-    reason: str
-    candidates: list[DefinitionCandidate] = dataclasses.field(default_factory=list)
-
-
-@dataclasses.dataclass(kw_only=True)
-class OutgoingCallsResult:
-    """Depth-1 outgoing calls (workspace callees, external callees, unresolved sites) with tri-state completeness."""
-
-    status: OutgoingCallsCompletenessStatus = "unsupported"
-    reason: str | None = None
-    analysis_scope: str = "targeted_depth_one"
-    caller: OutgoingCallerInfo | None = None
-    workspace_callees: list[OutgoingWorkspaceCallee] = dataclasses.field(default_factory=list)
-    external_callees: list[OutgoingExternalCallee] = dataclasses.field(default_factory=list)
-    unresolved_calls: list[OutgoingUnresolvedCall] = dataclasses.field(default_factory=list)
-    dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
-
-    @classmethod
-    def unsupported(
-        cls,
-        reason: str,
-        *,
-        dropped_locations: list[DroppedReferenceLocation] | None = None,
-    ) -> "OutgoingCallsResult":
-        return cls(
-            status="unsupported",
-            reason=reason,
-            dropped_locations=list(dropped_locations or ()),
-        )
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
 class SymbolQueryPathSegment:
     """A single file-local path component with an optional 0-based overload index."""
 
@@ -931,63 +848,6 @@ class LSPFileBuffer:
             read_file_stat=self._read_file_stat,
             encoding=self.encoding,
         )
-
-
-class SymbolBody(ToStringMixin):
-    """
-    Representation of the body of a symbol, which allows the extraction of the symbol's text
-    from the lines of the file it is defined in.
-
-    Instances that share the same lines buffer are memory-efficient,
-    using only 4 integers and a reference to the lines buffer from which the text can be extracted,
-    i.e. a core representation of only about 40 bytes per body.
-    """
-
-    def __init__(self, lines: list[str], start_line: int, start_col: int, end_line: int, end_col: int) -> None:
-        self._lines = lines
-        self._start_line = start_line
-        self._start_col = start_col
-        self._end_line = end_line
-        self._end_col = end_col
-
-    def _tostring_excludes(self) -> list[str]:
-        return ["_lines"]
-
-    def get_text(self) -> str:
-        end_line = self._end_line
-        end_col = self._end_col
-        if end_line >= len(self._lines):
-            if end_line == len(self._lines) and end_col == 0:
-                # LSP convention: a range covering whole lines through EOF sometimes ends
-                # at the start of the following, non-existent line (exactly one line past
-                # the last valid index, at column 0). That is well-defined: it means
-                # "through EOF", so treat it as ending at the end of the actual last line.
-                end_line = len(self._lines) - 1
-                end_col = len(self._lines[end_line])
-            else:
-                # Any other out-of-range end position (further past EOF, or exactly one
-                # line past EOF but not at column 0) is not the well-defined convention
-                # above; applying the same correction there would silently assume that
-                # a column meant for a nonexistent line still applies to the corrected
-                # one, which can produce a garbage body. Reject it instead of guessing.
-                raise InvalidTextLocationError(
-                    f"Symbol range end (line {self._end_line}, col {self._end_col}) is out of bounds "
-                    f"for a file with {len(self._lines)} lines"
-                )
-
-        # extract relevant lines
-        symbol_body = "\n".join(self._lines[self._start_line : end_line + 1])
-
-        # remove leading content from the first line
-        symbol_body = symbol_body[self._start_col :]
-
-        # remove trailing content from the last line
-        last_line = self._lines[end_line]
-        trailing_length = len(last_line) - end_col
-        if trailing_length > 0:
-            symbol_body = symbol_body[: -(len(last_line) - end_col)]
-
-        return symbol_body
 
 
 class SymbolBodyFactory:
@@ -5145,18 +5005,6 @@ class SolidLanguageServer(ABC):
         Unsupported by default unless overridden.
         """
         return StructShapeResult.unsupported(self.get_unsupported_struct_shape_reason(), max_depth=max_depth)
-
-    def request_outgoing_calls_with_status(
-        self,
-        relative_file_path: str,
-        line: int,
-        column: int,
-    ) -> OutgoingCallsResult:
-        """
-        Requests depth-1 outgoing calls (workspace callees, external callees, and unresolved call sites)
-        with tri-state completeness. Unsupported by default unless overridden.
-        """
-        return OutgoingCallsResult.unsupported(f"Outgoing-calls analysis is not supported by {type(self).__name__}.")
 
     def supports_authoritative_symbol_query(self) -> bool:
         """Whether this language server owns authoritative symbol queries via :meth:`request_symbol_query`."""

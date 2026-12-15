@@ -1310,19 +1310,26 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation() -> None
 
 def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
     import json
+    from typing import cast
     from unittest.mock import MagicMock, patch
 
     from serena.config.context_mode import SerenaAgentMode
     from serena.repl.api.lsp_api import LspApi, LspOutgoingCalls, LspOutgoingCallsRenderer
     from serena.tools import FindOutgoingCallsTool, ToolRegistry
     from serena.tools.tools_base import ToolMarkerOptional
-    from solidlsp.ls import (
-        OutgoingCallerInfo,
-        OutgoingCallsResult,
-        OutgoingExternalCallee,
-        OutgoingUnresolvedCall,
-        OutgoingWorkspaceCallee,
+    from solidlsp.ls_types import SymbolKind
+    from solidlsp.navigation import (
+        AuthoritativeOutgoingResult,
+        CallEdge,
+        ExternalNavigationTarget,
+        NavigationDroppedLocation,
+        NavigationEntity,
+        NavigationPosition,
+        NavigationRange,
+        ResolvedCallSite,
+        UnresolvedCallSite,
     )
+    from solidlsp.symbol_source import DiskSourceEvidence, SymbolSourceSnapshot
 
     # 1. Default tool registration (non-optional) and JetBrains mode exclusion
     registry = ToolRegistry()
@@ -1337,51 +1344,77 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
     mock_agent = MagicMock()
     mock_agent.serena_config.default_max_tool_answer_chars = 100_000
 
-    r_caller = {"start": {"line": 0, "character": 0}, "end": {"line": 20, "character": 3}}
-    r_sel = {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 16}}
-    r_from_1 = {"start": {"line": 3, "character": 4}, "end": {"line": 3, "character": 16}}
-    r_from_2 = {"start": {"line": 7, "character": 4}, "end": {"line": 7, "character": 16}}
+    def mk_range(sl: int, sc: int, el: int, ec: int) -> NavigationRange:
+        return NavigationRange(start=NavigationPosition(line=sl, character=sc), end=NavigationPosition(line=el, character=ec))
 
-    complete_res = OutgoingCallsResult(
+    snap_main = SymbolSourceSnapshot(
+        uri="file:///repo/mainFn.m",
+        absolute_path="/repo/mainFn.m",
+        relative_path="mainFn.m",
+        evidence=DiskSourceEvidence(raw_byte_sha256="a" * 64),
+    )
+    caller_ent = NavigationEntity(
+        id="e_main",
+        entity_kind="symbol",
+        uri=snap_main.uri,
+        relative_path="mainFn.m",
+        absolute_path="/repo/mainFn.m",
+        name="mainFn",
+        name_path="mainFn",
+        container_name="",
+        symbol_kind=SymbolKind.Function,
+        range=mk_range(0, 0, 10, 3),
+        selection_range=mk_range(0, 13, 0, 19),
+        source_snapshot=snap_main,
+        qualified_name="mainFn",
+    )
+    helper_ent = NavigationEntity(
+        id="e_helper",
+        entity_kind="symbol",
+        uri=snap_main.uri,
+        relative_path="mainFn.m",
+        absolute_path="/repo/mainFn.m",
+        name="localHelper",
+        name_path="localHelper",
+        container_name="mainFn",
+        symbol_kind=SymbolKind.Function,
+        range=mk_range(11, 0, 13, 3),
+        selection_range=mk_range(11, 15, 11, 26),
+        source_snapshot=snap_main,
+        qualified_name="mainFn/localHelper",
+    )
+    ext_isfield = ExternalNavigationTarget(qualified_name="isfield", kind="builtin")
+
+    # Three-site oracle for mainFn/localHelper + two sites on the same line (line 3) + external builtin
+    complete_res = AuthoritativeOutgoingResult(
         status="complete",
-        caller=OutgoingCallerInfo(
-            uri="file:///repo/compile.m",
-            relative_path="matlab/src/+aa/+scenario/compile.m",
-            name="compile",
-            qualified_name="aa.scenario.compile",
-            kind="function",
-            range=r_caller,
-            selection_range=r_sel,
+        caller=caller_ent,
+        caller_kind="function",
+        sites=(
+            ResolvedCallSite(
+                range=mk_range(3, 8, 3, 19),
+                expression="localHelper",
+                edges=(CallEdge(target=helper_ent, target_kind="local_function", edge_kind="direct_call", is_virtual_dispatch=False),),
+            ),
+            ResolvedCallSite(
+                range=mk_range(3, 25, 3, 32),
+                expression="isfield",
+                edges=(CallEdge(target=ext_isfield, target_kind="builtin", edge_kind="direct_call", is_virtual_dispatch=False),),
+            ),
+            ResolvedCallSite(
+                range=mk_range(4, 10, 4, 21),
+                expression="@localHelper",
+                edges=(CallEdge(target=helper_ent, target_kind="local_function", edge_kind="function_handle", is_virtual_dispatch=False),),
+            ),
+            ResolvedCallSite(
+                range=mk_range(6, 13, 6, 24),
+                expression="localHelper",
+                edges=(CallEdge(target=helper_ent, target_kind="local_function", edge_kind="direct_call", is_virtual_dispatch=False),),
+            ),
         ),
-        workspace_callees=[
-            OutgoingWorkspaceCallee(
-                uri="file:///repo/normalizeSpec.m",
-                relative_path="matlab/src/+aa/+scenario/normalizeSpec.m",
-                name="normalizeSpec",
-                qualified_name="aa.scenario.normalizeSpec",
-                kind="function",
-                range=r_caller,
-                selection_range=r_sel,
-                edge_kinds=["direct_call"],
-                is_virtual_dispatch=False,
-                from_ranges=[r_from_1, r_from_2],
-                expressions=["aa.scenario.normalizeSpec"],
-            )
-        ],
-        external_callees=[
-            OutgoingExternalCallee(
-                qualified_name="isfield",
-                kind="builtin",
-                edge_kinds=["direct_call"],
-                is_virtual_dispatch=False,
-                from_ranges=[r_from_1],
-                expressions=["isfield"],
-            )
-        ],
-        unresolved_calls=[],
     )
 
-    # 2. Hiding external callees (include_external=False) does NOT downgrade status or emit WARNING
+    # 2. Hiding external callees counts distinct externals without downgrading status and renders paired per-site objects
     assert LspApi._format_outgoing_calls_completeness_warning(complete_res) is None
     renderer = LspOutgoingCallsRenderer(mock_agent, max_answer_chars=-1)
     rendered_no_ext = LspOutgoingCalls(complete_res, renderer, include_external=False, completeness_warning=None).represent()
@@ -1390,57 +1423,145 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
     assert parsed_no_ext["status"] == "complete"
     assert parsed_no_ext["external_callees_count"] == 1
     assert "external_callees" not in parsed_no_ext
-    assert len(parsed_no_ext["workspace_callees"][0]["from_ranges"]) == 2
-    assert parsed_no_ext["workspace_callees"][0]["from_lines"] == [3, 7]
+    assert len(parsed_no_ext["workspace_callees"]) == 1
+    helper_group = parsed_no_ext["workspace_callees"][0]
+    assert "from_ranges" not in helper_group and "edge_kinds" not in helper_group
+    assert [(s["range"]["start"]["line"], s["edge_kind"], s["is_virtual_dispatch"]) for s in helper_group["sites"]] == [
+        (3, "direct_call", False),
+        (4, "function_handle", False),
+        (6, "direct_call", False),
+    ]
 
-    # include_external=True includes external_callees
     rendered_with_ext = LspOutgoingCalls(complete_res, renderer, include_external=True, completeness_warning=None).represent()
     parsed_with_ext = json.loads(rendered_with_ext)
     assert len(parsed_with_ext["external_callees"]) == 1
     assert parsed_with_ext["external_callees"][0]["qualified_name"] == "isfield"
+    assert parsed_with_ext["external_callees"][0]["sites"][0]["range"]["start"] == {"line": 3, "character": 25}
 
-    # 3. Partial status renders WARNING and preserves unresolved_calls even when include_external=False & tiny budget
-    partial_res = OutgoingCallsResult(
+    # 3. Partial status with unresolved call + filtered target preserves warning, unresolved_sites & counts under small budget
+    partial_res = AuthoritativeOutgoingResult(
         status="partial",
-        reason="Outgoing calls are partial due to 1 unresolved call site(s) (1 untyped_receiver).",
-        caller=complete_res.caller,
-        workspace_callees=complete_res.workspace_callees,
-        external_callees=complete_res.external_callees,
-        unresolved_calls=[
-            OutgoingUnresolvedCall(
-                range=r_from_2,
+        reason="Omitted 1 outgoing call target(s) by project access policy (ignored_path=1).",
+        caller=caller_ent,
+        caller_kind="function",
+        sites=(
+            *complete_res.sites,
+            UnresolvedCallSite(
+                range=mk_range(7, 4, 7, 13),
                 expression="u.compute",
-                kind="untyped_receiver",
+                issue="untyped_receiver",
                 reason='Receiver "u" has no statically known class type.',
-            )
-        ],
+            ),
+            UnresolvedCallSite(
+                range=mk_range(8, 4, 8, 10),
+                expression="secret",
+                issue="filtered_target",
+                reason="Call target was omitted by project access policy.",
+            ),
+        ),
+        dropped_locations=(NavigationDroppedLocation(uri="", path=None, reason="ignored_path"),),
     )
     warning = LspApi._format_outgoing_calls_completeness_warning(partial_res)
     assert warning is not None and warning.startswith("WARNING: Outgoing-calls results are partial")
     rendered_partial = LspOutgoingCalls(partial_res, renderer, include_external=False, completeness_warning=warning).represent()
     assert rendered_partial.startswith(warning + "\n")
     parsed_partial = json.loads(rendered_partial.split("\n", 1)[1])
-    assert len(parsed_partial["unresolved_calls"]) == 1
-    assert parsed_partial["unresolved_calls"][0]["kind"] == "untyped_receiver"
+    assert [u["issue"] for u in parsed_partial["unresolved_sites"]] == ["untyped_receiver", "filtered_target"]
 
     tiny_renderer = LspOutgoingCallsRenderer(mock_agent, max_answer_chars=60)
     rendered_tiny = LspOutgoingCalls(partial_res, tiny_renderer, include_external=False, completeness_warning=warning).represent()
     assert warning in rendered_tiny
+    assert "untyped_receiver" in rendered_tiny and "filtered_target" in rendered_tiny
 
-    # 4. LspApi.find_outgoing_calls syncs FS and passes name_path / "<file>" cleanly
+    # 4. Both public entry points (LspApi + FindOutgoingCallsTool) enforce explicit caller_kind and reject legacy/invalid calls
     mock_project = MagicMock()
     mock_agent.get_active_project_or_raise.return_value = mock_project
     mock_agent.get_language_backend.return_value.is_lsp.return_value = True
     retriever = MagicMock()
     retriever.find_outgoing_calls.return_value = complete_res
     api = LspApi(mock_agent)
-    with patch.object(api, "_create_symbol_retriever", return_value=retriever):
-        out_obj = api.find_outgoing_calls("<file>", "matlab/startup.m", include_external=True)
-    mock_project.validate_relative_path.assert_called_once_with("matlab/startup.m")
-    mock_project.ls_sync_file_system_changes.assert_called_once()
-    retriever.find_outgoing_calls.assert_called_once_with(name_path="<file>", relative_file_path="matlab/startup.m")
-    assert out_obj.result is complete_res
-    assert out_obj.include_external is True
+    tool = FindOutgoingCallsTool(mock_agent)
+
+    with patch.object(api, "_create_symbol_retriever", return_value=retriever), patch.object(tool, "_api", return_value=api):
+        out_script = api.find_outgoing_calls(relative_path="caller.m", caller_kind="script")
+        assert out_script.result is complete_res
+        retriever.find_outgoing_calls.assert_called_with(relative_file_path="caller.m", caller_kind="script", name_path=None)
+
+        out_name_json = tool.apply(relative_path="mainFn.m", caller_kind="name", name_path="/mainFn", include_external=True)
+        assert json.loads(out_name_json)["status"] == "complete"
+        retriever.find_outgoing_calls.assert_called_with(relative_file_path="mainFn.m", caller_kind="name", name_path="/mainFn")
+
+        # Reject missing/blank name_path for name, supplied name_path for script, <file> sentinel, and invalid caller_kind
+        for bad_call in (
+            lambda: api.find_outgoing_calls(relative_path="mainFn.m", caller_kind="name"),
+            lambda: api.find_outgoing_calls(relative_path="mainFn.m", caller_kind="name", name_path="   "),
+            lambda: api.find_outgoing_calls(relative_path="mainFn.m", caller_kind="name", name_path="<file>"),
+            lambda: api.find_outgoing_calls(relative_path="caller.m", caller_kind="script", name_path="/mainFn"),
+            lambda: api.find_outgoing_calls(relative_path="caller.m", caller_kind="script", name_path="<file>"),
+            lambda: tool.apply(relative_path="mainFn.m", caller_kind="name", name_path=None),
+            lambda: tool.apply(relative_path="caller.m", caller_kind="script", name_path="foo"),
+            lambda: api.find_outgoing_calls("<file>", cast(Any, "caller.m")),
+        ):
+            with pytest.raises(ValueError):
+                bad_call()
+
+    # 5. LanguageServerSymbolRetriever.find_outgoing_calls dispatches via AuthoritativeNavigation without find_unique or opening files
+    from serena.symbol import LanguageServerSymbolRetriever
+    from solidlsp.navigation import (
+        AuthoritativeNavigation,
+        NamedReferenceTarget,
+        NavigationNamePathSelector,
+        NavigationPathSegment,
+        ScriptTarget,
+    )
+
+    ls_manager = MagicMock()
+    retriever_project = MagicMock()
+    retriever_project.get_language_server_manager_or_raise.return_value = ls_manager
+    auth_ls = MagicMock()
+    auth_ls.language_id = "matlab"
+    nav = MagicMock(spec=AuthoritativeNavigation)
+    selector = NavigationNamePathSelector(
+        match_mode="exact",
+        segments=(NavigationPathSegment(name="mainFn"),),
+    )
+    nav.parse_named_selector.return_value = selector
+    nav.capture_source_view.return_value = (snap_main, MagicMock())
+    nav.resolve_outgoing_calls.return_value = complete_res
+    auth_ls.get_authoritative_navigation.return_value = nav
+    ls_manager.get_language_server.return_value = auth_ls
+
+    retriever_inst = LanguageServerSymbolRetriever(retriever_project)
+    with patch.object(retriever_inst, "find_unique", side_effect=AssertionError("must not call find_unique")):
+        named_res = retriever_inst.find_outgoing_calls(
+            relative_file_path="mainFn.m",
+            caller_kind="name",
+            name_path="/mainFn",
+        )
+        assert named_res is complete_res
+        nav.parse_named_selector.assert_called_once_with("/mainFn")
+        nav.resolve_outgoing_calls.assert_called_once_with(NamedReferenceTarget(relative_path="mainFn.m", selector=selector))
+
+        nav.resolve_outgoing_calls.reset_mock()
+        script_res = retriever_inst.find_outgoing_calls(
+            relative_file_path="mainFn.m",
+            caller_kind="script",
+        )
+        assert script_res is complete_res
+        nav.capture_source_view.assert_called_once_with("mainFn.m")
+        nav.resolve_outgoing_calls.assert_called_once_with(ScriptTarget(source=snap_main))
+        auth_ls.open_file.assert_not_called()
+
+    # Non-authoritative server returns a typed unsupported result without calling find_unique or opening files
+    plain_ls = MagicMock()
+    plain_ls.language_id = "python"
+    plain_ls.get_authoritative_navigation.return_value = None
+    ls_manager.get_language_server.return_value = plain_ls
+    with patch.object(retriever_inst, "find_unique", side_effect=AssertionError("must not call find_unique")):
+        unsup_res = retriever_inst.find_outgoing_calls(relative_file_path="mod.py", caller_kind="script")
+        assert unsup_res.status == "unsupported"
+        assert unsup_res.reason and "python" in unsup_res.reason
+        plain_ls.open_file.assert_not_called()
 
 
 class TestAuthoritativeSymbolQueryAndCompleteness:
@@ -1571,8 +1692,6 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
             segments=(SymbolQueryPathSegment(name="Widget"),),
             match_mode="suffix",
         )
-
-        from typing import Any
 
         captured_queries: list[Any] = []
 

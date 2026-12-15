@@ -4,7 +4,7 @@ MATLAB language server integration using the maintained MATLAB Language Server f
 Architecture:
     This module launches a Node.js-based MATLAB Language Server configured via
     ``ls_specific_settings.matlab.server_script`` and validates exact agreement on
-    ``experimental.matlabAnalysisProtocol`` v7 during LSP initialization. The server
+    ``experimental.matlabAnalysisProtocol`` v8 during LSP initialization. The server
     spawns a local MATLAB session to perform semantic analysis, diagnostics, and
     cross-file refactoring.
 
@@ -53,12 +53,6 @@ from solidlsp.ls import (
     LSPFileBuffer,
     MutationPlanToken,
     MutationSyncResult,
-    OutgoingCallerInfo,
-    OutgoingCallsCompletenessStatus,
-    OutgoingCallsResult,
-    OutgoingExternalCallee,
-    OutgoingUnresolvedCall,
-    OutgoingWorkspaceCallee,
     ReferenceCompletenessStatus,
     ReferenceLocationsResult,
     SafeDeletePlanResult,
@@ -117,7 +111,7 @@ MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
 class MatlabLanguageServer(SolidLanguageServer):
     """
     MATLAB-specific instantiation of :class:`SolidLanguageServer` targeting the maintained
-    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v7).
+    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v8).
 
     Requirements:
         - MATLAB R2021b or later installed on the system
@@ -138,7 +132,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Validated maintained MATLAB analysis protocol session."""
 
         PROTOCOL_KEY: ClassVar[str] = "matlabAnalysisProtocol"
-        PROTOCOL_VERSION: ClassVar[int] = 7
+        PROTOCOL_VERSION: ClassVar[int] = 8
 
         version: int
         index_workspace: bool
@@ -179,7 +173,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not valid_sync:
                 raise SolidLSPException(f"MATLAB language server does not advertise valid Full or Incremental textDocumentSync: {sync!r}.")
 
-            # validate exact experimental.matlabAnalysisProtocol v7 agreement
+            # validate exact experimental.matlabAnalysisProtocol v8 agreement
             raw_experimental = capabilities.get("experimental")
             if not isinstance(raw_experimental, dict) or cls.PROTOCOL_KEY not in raw_experimental:
                 raise SolidLSPException(
@@ -477,7 +471,6 @@ class MatlabLanguageServer(SolidLanguageServer):
                     "staleRequestSupport": {
                         "cancel": False,
                         "retryOnContentModified": [
-                            "matlab/outgoingCallsWithStatus",
                             "matlab/renameWithStatus",
                             "matlab/safeDelete",
                             "matlab/validatePlanFreshness",
@@ -1857,359 +1850,6 @@ class MatlabLanguageServer(SolidLanguageServer):
             return StructShapeResult.unsupported(
                 "Query location was filtered out (outside repository, ignored, symlinked, or nonexistent path).",
                 max_depth=max_depth,
-                dropped_locations=dropped,
-            )
-        assert request.parsed_result is not None
-        return request.parsed_result
-
-    class _MatlabOutgoingCallsRequest(SolidLanguageServer.SymbolLocationRequest):
-        _RPC_NAME = "matlab/outgoingCallsWithStatus"
-        _VALID_STATUSES = frozenset({"complete", "partial", "unsupported"})
-        _VALID_ANALYSIS_SCOPE = "targeted_depth_one"
-        _VALID_CALLER_KINDS = frozenset(
-            {"function", "local_function", "nested_function", "method", "static_method", "constructor", "script"}
-        )
-        _VALID_TARGET_KINDS = frozenset(
-            {
-                "function",
-                "local_function",
-                "nested_function",
-                "private_function",
-                "method",
-                "static_method",
-                "constructor",
-                "class",
-                "script",
-                "builtin",
-                "unknown",
-            }
-        )
-        _VALID_EDGE_KINDS = frozenset(
-            {
-                "direct_call",
-                "constructor",
-                "superclass_call",
-                "function_handle",
-                "arguments_validator",
-                "dynamic_literal_call",
-            }
-        )
-        _VALID_UNRESOLVED_KINDS = frozenset(
-            {
-                "untyped_receiver",
-                "indirect_handle_call",
-                "dynamic_dispatch",
-                "eval_taint",
-                "ambiguous",
-                "release_ambiguous",
-                "unsupported",
-                "not_found",
-            }
-        )
-
-        def __init__(self, language_server: "MatlabLanguageServer", relative_file_path: str, line: int, column: int) -> None:
-            super().__init__(language_server, relative_file_path, line, column, request_name=self._RPC_NAME)
-            self.enforce_workspace_containment = True
-            self.parsed_result: OutgoingCallsResult | None = None
-            self.caller_dropped: bool = False
-
-        def send_request(self) -> object | None:
-            return self.language_server.server.send_request(
-                self._RPC_NAME,
-                {
-                    "textDocument": {"uri": self.language_server._resolve_file_uri(self.relative_file_path)},
-                    "position": {"line": self.line, "character": self.column},
-                },
-            )
-
-        @classmethod
-        def _validate_range(cls, value: object, context: str) -> ls_types.Range:
-            return MatlabLanguageServer._MatlabWireValidators._validate_lsp_range(value, context, rpc_name=cls._RPC_NAME)
-
-        @classmethod
-        def _parse_string_list(cls, value: object, field_name: str, *, allow_none: bool = False) -> list[str]:
-            return MatlabLanguageServer._MatlabWireValidators._parse_string_list(
-                value, field_name, allow_none=allow_none, rpc_name=cls._RPC_NAME
-            )
-
-        @classmethod
-        def _parse_range_list(cls, value: object, field_name: str) -> list[ls_types.Range]:
-            if not isinstance(value, list) or not value:
-                raise SolidLSPException(f"Invalid {cls._RPC_NAME} response: '{field_name}' must be a non-empty list of LSP ranges")
-            return [cls._validate_range(r, field_name) for r in value]
-
-        def _parse_caller(self, raw_caller: object) -> tuple[OutgoingCallerInfo | None, ls_types.Location | None]:
-            if not isinstance(raw_caller, dict):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'caller' must be an object")
-            item = cast(dict[str, Any], raw_caller)
-            uri = item.get("uri")
-            name = item.get("name")
-            qualified_name = item.get("qualifiedName")
-            kind = item.get("kind")
-            if (
-                not isinstance(uri, str)
-                or not uri
-                or not isinstance(name, str)
-                or not name
-                or not isinstance(qualified_name, str)
-                or not qualified_name
-                or not isinstance(kind, str)
-                or kind not in self._VALID_CALLER_KINDS
-            ):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed caller object: {item!r}")
-            valid_range = self._validate_range(item.get("range"), "caller.range")
-            valid_sel_range = self._validate_range(item.get("selectionRange"), "caller.selectionRange")
-            loc = self.convert_location_item({"uri": uri, "range": valid_sel_range})
-            if loc is None:
-                self.caller_dropped = True
-                return None, None
-            return (
-                OutgoingCallerInfo(
-                    uri=uri,
-                    relative_path=loc.get("relativePath"),
-                    name=name,
-                    qualified_name=qualified_name,
-                    kind=kind,
-                    range=valid_range,
-                    selection_range=valid_sel_range,
-                ),
-                loc,
-            )
-
-        def _parse_workspace_callees(self, raw_callees: object) -> tuple[list[OutgoingWorkspaceCallee], list[ls_types.Location], int]:
-            if not isinstance(raw_callees, list):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'workspaceCallees' must be a list")
-            parsed: list[OutgoingWorkspaceCallee] = []
-            locs: list[ls_types.Location] = []
-            dropped_count = 0
-            for raw_item in raw_callees:
-                if not isinstance(raw_item, dict):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed item in workspaceCallees")
-                item = cast(dict[str, Any], raw_item)
-                uri = item.get("uri")
-                name = item.get("name")
-                qualified_name = item.get("qualifiedName")
-                kind = item.get("kind")
-                is_virtual = item.get("isVirtualDispatch")
-                if (
-                    not isinstance(uri, str)
-                    or not uri
-                    or not isinstance(name, str)
-                    or not name
-                    or not isinstance(qualified_name, str)
-                    or not qualified_name
-                    or not isinstance(kind, str)
-                    or kind not in self._VALID_TARGET_KINDS
-                    or type(is_virtual) is not bool
-                ):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed workspaceCallee: {item!r}")
-                edge_kinds = self._parse_string_list(item.get("edgeKinds"), "workspaceCallees[].edgeKinds")
-                if not edge_kinds or any(ek not in self._VALID_EDGE_KINDS for ek in edge_kinds):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: invalid edgeKinds {edge_kinds!r}")
-                valid_range = self._validate_range(item.get("range"), "workspaceCallees[].range")
-                valid_sel = self._validate_range(item.get("selectionRange"), "workspaceCallees[].selectionRange")
-                from_ranges = self._parse_range_list(item.get("fromRanges"), "workspaceCallees[].fromRanges")
-                expressions = self._parse_string_list(item.get("expressions"), "workspaceCallees[].expressions")
-                loc = self.convert_location_item({"uri": uri, "range": valid_sel})
-                if loc is None:
-                    dropped_count += 1
-                    continue
-                locs.append(loc)
-                parsed.append(
-                    OutgoingWorkspaceCallee(
-                        uri=uri,
-                        relative_path=loc.get("relativePath"),
-                        name=name,
-                        qualified_name=qualified_name,
-                        kind=kind,
-                        range=valid_range,
-                        selection_range=valid_sel,
-                        edge_kinds=edge_kinds,
-                        is_virtual_dispatch=is_virtual,
-                        from_ranges=from_ranges,
-                        expressions=expressions,
-                    )
-                )
-            return parsed, locs, dropped_count
-
-        def _parse_external_callees(self, raw_externals: object) -> list[OutgoingExternalCallee]:
-            if not isinstance(raw_externals, list):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'externalCallees' must be a list")
-            parsed: list[OutgoingExternalCallee] = []
-            for raw_item in raw_externals:
-                if not isinstance(raw_item, dict):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed item in externalCallees")
-                item = cast(dict[str, Any], raw_item)
-                qualified_name = item.get("qualifiedName")
-                kind = item.get("kind")
-                is_virtual = item.get("isVirtualDispatch")
-                if (
-                    not isinstance(qualified_name, str)
-                    or not qualified_name
-                    or not isinstance(kind, str)
-                    or kind not in self._VALID_TARGET_KINDS
-                    or type(is_virtual) is not bool
-                ):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed externalCallee: {item!r}")
-                uri = item.get("uri")
-                if uri is not None and not isinstance(uri, str):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: externalCallees[].uri must be a string")
-                fs_path = item.get("fsPath")
-                if fs_path is not None and not isinstance(fs_path, str):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: externalCallees[].fsPath must be a string")
-                edge_kinds = self._parse_string_list(item.get("edgeKinds"), "externalCallees[].edgeKinds")
-                if not edge_kinds or any(ek not in self._VALID_EDGE_KINDS for ek in edge_kinds):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: invalid external edgeKinds {edge_kinds!r}")
-                from_ranges = self._parse_range_list(item.get("fromRanges"), "externalCallees[].fromRanges")
-                expressions = self._parse_string_list(item.get("expressions"), "externalCallees[].expressions")
-                parsed.append(
-                    OutgoingExternalCallee(
-                        qualified_name=qualified_name,
-                        kind=kind,
-                        uri=uri,
-                        fs_path=fs_path,
-                        edge_kinds=edge_kinds,
-                        is_virtual_dispatch=is_virtual,
-                        from_ranges=from_ranges,
-                        expressions=expressions,
-                    )
-                )
-            return parsed
-
-        def _parse_unresolved_calls(self, raw_unresolved: object) -> list[OutgoingUnresolvedCall]:
-            if not isinstance(raw_unresolved, list):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'unresolvedCalls' must be a list")
-            parsed: list[OutgoingUnresolvedCall] = []
-            for raw_item in raw_unresolved:
-                if not isinstance(raw_item, dict):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed item in unresolvedCalls")
-                item = cast(dict[str, Any], raw_item)
-                expression = item.get("expression")
-                kind = item.get("kind")
-                reason = item.get("reason")
-                if (
-                    not isinstance(expression, str)
-                    or not expression
-                    or not isinstance(kind, str)
-                    or kind not in self._VALID_UNRESOLVED_KINDS
-                    or not isinstance(reason, str)
-                    or not reason
-                ):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed unresolvedCall: {item!r}")
-                valid_range = self._validate_range(item.get("range"), "unresolvedCalls[].range")
-                candidates: list[DefinitionCandidate] = []
-                raw_cands = item.get("candidates")
-                if raw_cands is not None:
-                    if not isinstance(raw_cands, list):
-                        raise SolidLSPException(f"Invalid {self._RPC_NAME} response: unresolvedCalls[].candidates must be a list")
-                    for raw_cand in raw_cands:
-                        if not isinstance(raw_cand, dict) or not isinstance(raw_cand.get("label"), str):
-                            raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed unresolvedCall candidate")
-                        cand_uri = raw_cand.get("uri")
-                        cand_range = (
-                            self._validate_range(raw_cand["range"], "unresolvedCalls[].candidates[].range")
-                            if raw_cand.get("range") is not None
-                            else None
-                        )
-                        candidates.append(
-                            DefinitionCandidate(
-                                label=raw_cand["label"],
-                                uri=cand_uri if isinstance(cand_uri, str) else None,
-                                range=cand_range,
-                            )
-                        )
-                parsed.append(
-                    OutgoingUnresolvedCall(
-                        range=valid_range,
-                        expression=expression,
-                        kind=kind,
-                        reason=reason,
-                        candidates=candidates,
-                    )
-                )
-            return parsed
-
-        def normalize_response(self, response: object | None) -> list[ls_types.Location]:
-            if not isinstance(response, dict):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: expected object, got {type(response).__name__}")
-            payload = cast(dict[str, Any], response)
-            raw_status = payload.get("status")
-            if not isinstance(raw_status, str) or raw_status not in self._VALID_STATUSES:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: unsupported status {raw_status!r}")
-            status = cast(OutgoingCallsCompletenessStatus, raw_status)
-
-            raw_reason = payload.get("reason")
-            reason: str | None = None
-            if raw_reason is not None:
-                if not isinstance(raw_reason, str) or not raw_reason:
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'reason' must be a non-empty string")
-                reason = raw_reason
-
-            raw_scope = payload.get("analysisScope")
-            if raw_scope != self._VALID_ANALYSIS_SCOPE:
-                raise SolidLSPException(
-                    f"Invalid {self._RPC_NAME} response: 'analysisScope' must be {self._VALID_ANALYSIS_SCOPE!r}, got {raw_scope!r}"
-                )
-
-            if status == "unsupported" and reason is None:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'unsupported' status requires a non-empty reason.")
-            if status == "complete" and reason is not None:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'complete' status cannot carry a reason.")
-            if status == "partial" and reason is None:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'partial' status requires a non-empty reason.")
-
-            all_locations: list[ls_types.Location] = []
-            caller_info: OutgoingCallerInfo | None = None
-            if "caller" in payload and payload["caller"] is not None:
-                caller_info, caller_loc = self._parse_caller(payload["caller"])
-                if caller_loc is not None:
-                    all_locations.append(caller_loc)
-            elif status != "unsupported":
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: status={status!r} requires 'caller'.")
-
-            workspace_callees, callee_locs, dropped_callees = self._parse_workspace_callees(payload.get("workspaceCallees"))
-            external_callees = self._parse_external_callees(payload.get("externalCallees"))
-            unresolved_calls = self._parse_unresolved_calls(payload.get("unresolvedCalls"))
-            all_locations.extend(callee_locs)
-
-            if status == "unsupported" and (workspace_callees or dropped_callees > 0 or external_callees or unresolved_calls):
-                raise SolidLSPException(
-                    f"Invalid {self._RPC_NAME} response: 'unsupported' status cannot carry callees or unresolved calls."
-                )
-            if status == "complete" and unresolved_calls:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'complete' status cannot carry unresolvedCalls.")
-            if status == "partial" and not unresolved_calls:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'partial' status requires non-empty unresolvedCalls.")
-
-            if dropped_callees > 0 and status in ("complete", "partial"):
-                if status == "complete":
-                    status = "partial"
-                drop_msg = (
-                    f"Filtered out {dropped_callees} workspace callee location(s) (outside repository, ignored, or nonexistent path)."
-                )
-                reason = f"{reason}; {drop_msg}" if reason else drop_msg
-
-            self.parsed_result = OutgoingCallsResult(
-                status=status,
-                reason=reason,
-                analysis_scope=self._VALID_ANALYSIS_SCOPE,
-                caller=caller_info,
-                workspace_callees=workspace_callees,
-                external_callees=external_callees,
-                unresolved_calls=unresolved_calls,
-                dropped_locations=list(self.dropped_locations),
-            )
-            return all_locations
-
-    def request_outgoing_calls_with_status(self, relative_file_path: str, line: int, column: int) -> OutgoingCallsResult:
-        self._require_protocol_session()
-
-        request = self._MatlabOutgoingCallsRequest(self, relative_file_path, line, column)
-        request.execute()
-        dropped = list(request.dropped_locations)
-        if request.caller_dropped:
-            return OutgoingCallsResult.unsupported(
-                "Caller location was filtered out (outside repository, ignored, or nonexistent path).",
                 dropped_locations=dropped,
             )
         assert request.parsed_result is not None

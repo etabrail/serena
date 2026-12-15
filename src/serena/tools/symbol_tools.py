@@ -3,7 +3,7 @@ Language server-related tools
 """
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from serena.symbol import SymbolDictGrouper
 from serena.tools import (
@@ -333,26 +333,28 @@ class FindFieldPathUsagesTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
 
 class FindOutgoingCallsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
     """
-    Finds depth-1 outgoing calls made by a function, method, constructor, or script.
+    Finds depth-1 outgoing calls made by a named function, method, constructor, or an explicit script file.
     """
 
     def apply(
         self,
-        name_path: str,
         relative_path: str,
+        caller_kind: Literal["name", "script"],
+        name_path: str | None = None,
         include_external: bool = False,
         max_answer_chars: int = -1,
     ) -> str:
         """
-        Finds depth-1 outgoing calls made by the symbol at `name_path` in `relative_path`
-        (pass `name_path="<file>"` for top-level scripts), grouped by callee with call-site
-        ranges, edge kinds, virtual-dispatch flags, and tri-state completeness (`complete`,
-        `partial`, or `unsupported`).
+        Finds depth-1 outgoing calls made by an explicit named callable (`caller_kind="name"` with a non-blank
+        `name_path`) or script file (`caller_kind="script"` with `name_path=None`) in `relative_path`, grouped by
+        callee for display with paired per-site ranges, expressions, edge kinds, virtual-dispatch flags, and
+        tri-state completeness (`complete`, `partial`, or `unsupported`).
 
-        :param name_path: name path of the caller function/method/constructor, or `<file>` for a script.
         :param relative_path: the relative path to the file containing the caller.
+        :param caller_kind: explicit caller kind, either `"name"` or `"script"`.
+        :param name_path: required non-blank symbol name path when `caller_kind="name"`; forbidden when `caller_kind="script"`.
         :param include_external: whether to include external/toolbox/builtin callees in the output.
-            Default False (external count is still reported; hiding external callees does not downgrade status).
+            Default False (distinct external callee count is still reported; hiding externals does not downgrade status).
         :param max_answer_chars: max result length; -1 for default.
         :return: compact JSON of workspace callees, optional external callees, and unresolved call sites.
         """
@@ -360,8 +362,9 @@ class FindOutgoingCallsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         return (
             self._api()
             .find_outgoing_calls(
-                name_path,
-                relative_path,
+                relative_path=relative_path,
+                caller_kind=caller_kind,
+                name_path=name_path,
                 include_external=include_external,
                 max_answer_chars=max_answer_chars,
             )
