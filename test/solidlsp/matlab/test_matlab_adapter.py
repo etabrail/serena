@@ -9,6 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from solidlsp import ls_types
 from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 from solidlsp.ls import (
     HierarchyCycleInfo,
@@ -22,6 +23,7 @@ from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
+from solidlsp.navigation import BoundNameTarget, BoundPositionTarget, NavigationPosition
 from solidlsp.settings import SolidLSPSettings
 
 
@@ -31,7 +33,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 9}},
+        "experimental": {"matlabAnalysisProtocol": {"version": 10}},
     }
     caps.update(overrides)
     return caps
@@ -334,13 +336,11 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 9}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 10}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
             "retryOnContentModified": [
-                "matlab/renameWithStatus",
-                "matlab/safeDelete",
                 "matlab/validatePlanFreshness",
                 "matlab/syncAfterWorkspaceMutation",
             ],
@@ -404,7 +404,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v9_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_v10_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -463,54 +463,58 @@ def test_matlab_protocol_handshake_accepts_v9_and_serves_workspace_configuration
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 1}})},
-            "expected exact version 9",
+            "expected exact version 10",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 2}})},
-            "expected exact version 9",
+            "expected exact version 10",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 3}})},
-            "expected exact version 9",
+            "expected exact version 10",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 4}})},
-            "expected exact version 9",
+            "expected exact version 10",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 5}})},
-            "expected exact version 9",
+            "expected exact version 10",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 6}})},
-            "expected exact version 9",
+            "expected exact version 10",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 7}})},
-            "expected exact version 9",
+            "expected exact version 10",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 8}})},
-            "expected exact version 9",
+            "expected exact version 10",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 10}})},
-            "expected exact version 9",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 9}})},
+            "expected exact version 10",
+        ),
+        (
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 11}})},
+            "expected exact version 10",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": True}})},
-            "expected exact version 9",
+            "expected exact version 10",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "9"}})},
-            "expected exact version 9",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "10"}})},
+            "expected exact version 10",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 9.5}})},
-            "expected exact version 9",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 10.5}})},
+            "expected exact version 10",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 9, "extra": True}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 10, "extra": True}})},
             "malformed",
         ),
         (
@@ -645,9 +649,8 @@ def test_matlab_stop_clears_protocol_session_and_blocks_custom_requests(tmp_path
             )
         ),
         lambda: ls.request_symbol_query(ws_query),
-        lambda: ls.request_safe_delete_plan("foo.m", 0, 0),
-        lambda: ls.request_rename_symbol_plan("foo.m", 0, 0, "bar"),
-        lambda: ls.validate_plan_freshness(token_plan, []),
+        lambda: ls.get_authoritative_mutations(),
+        lambda: ls.validate_plan_freshness(token_plan),
         lambda: ls.sync_after_workspace_mutation([]),
     ):
         with pytest.raises(SolidLSPException, match="Language Server not started"):
@@ -1957,7 +1960,7 @@ def test_angular_request_implementation_with_status_reports_unsupported_for_non_
     assert res.reason
 
 
-def _setup_rename_with_status_server(
+def _setup_mutation_server(
     tmp_path: pathlib.Path,
     *,
     index_workspace: bool = True,
@@ -1979,20 +1982,94 @@ def _setup_rename_with_status_server(
         version=MatlabLanguageServer._MatlabAnalysisProtocolSession.PROTOCOL_VERSION,
         index_workspace=index_workspace,
     )
+    ls.config = LanguageServerConfig(ls_id=LanguageServerId.MATLAB, ignored_paths=[])
+    cast(Any, ls).is_ignored_path = Mock(return_value=False)
     ls._ensure_reservation_state()
     return ls, server, root
 
 
+def _mutation_position(ls: MatlabLanguageServer, path: str) -> BoundPositionTarget:
+    source, _view = ls.get_authoritative_navigation().capture_source_view(path)
+    return BoundPositionTarget(source=source, position=NavigationPosition(line=0, character=10))
+
+
+@pytest.mark.parametrize("operation", ["rename", "safeDelete"])
+def test_matlab_mutation_preserves_original_selection(tmp_path: pathlib.Path, operation: str) -> None:
+    """A replacement declaration at identical coordinates must not change the request identity."""
+    import hashlib
+
+    ls, server, root = _setup_mutation_server(tmp_path)
+    path = root / "demo.m"
+    path.write_bytes(b"function demo()\nend\nfunction f0()\nend\n")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    nav = ls.get_authoritative_navigation()
+    source, _ = nav.capture_source_view(path.name)
+    target = BoundNameTarget(source=source, selector=nav.parse_named_selector("f0"))
+    path.write_bytes(path.read_bytes().replace(b"f0", b"f2"))
+
+    server.send_request.side_effect = SolidLSPException("stale target")
+    expected: dict[str, Any] = {
+        "operation": operation,
+        "target": {
+            "kind": "name",
+            "source": {"uri": path.as_uri(), "lifecycleState": "closed", "rawByteSha256": digest},
+            "selector": {"kind": "namePath", "segments": [{"name": "f0"}], "matchMode": "suffix"},
+        },
+    }
+    with pytest.raises(SolidLSPException, match="stale target"):
+        if operation == "rename":
+            expected["newName"] = "freshName"
+            ls.get_authoritative_mutations().plan_rename(target, "freshName")
+        else:
+            ls.get_authoritative_mutations().plan_safe_delete(target)
+    server.send_request.assert_called_once_with("matlab/planMutation", expected)
+
+
+def test_matlab_mutation_rejects_inconsistent_source_identity(tmp_path: pathlib.Path) -> None:
+    """An admitted path cannot authorize a different URI or absolute file."""
+    from dataclasses import replace
+
+    ls, server, root = _setup_mutation_server(tmp_path)
+    (root / "demo.m").write_text("function demo()\nend\n", encoding="utf-8")
+    target = _mutation_position(ls, "demo.m")
+    other = root / "other.m"
+    for source in (
+        replace(target.source, uri=other.as_uri()),
+        replace(target.source, absolute_path=str(other)),
+    ):
+        with pytest.raises(ValueError, match="source"):
+            ls.get_authoritative_mutations().plan_safe_delete(replace(target, source=source))
+    server.send_request.assert_not_called()
+
+
+@pytest.mark.parametrize("status", ["complete", "unsupported"])
+def test_matlab_safe_delete_requires_consistent_refusal(tmp_path: pathlib.Path, status: str) -> None:
+    """A safe-delete refusal must have an incomplete status and an explicit reason."""
+    ls, server, root = _setup_mutation_server(tmp_path)
+    path = root / "demo.m"
+    path.write_bytes(b"function demo()\nend\n")
+    payload: dict[str, Any] = {"canDelete": False, "status": status}
+    if status == "complete":
+        payload["reason"] = "Constructor deletion is forbidden."
+    else:
+        payload["blockingReferences"] = [
+            {"uri": path.as_uri(), "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}}}
+        ]
+    server.send_request.return_value = payload
+    with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation"):
+        ls.get_authoritative_mutations().plan_safe_delete(_mutation_position(ls, path.name))
+
+
 def test_matlab_mutations_fail_closed_when_index_workspace_disabled(tmp_path: pathlib.Path) -> None:
-    ls, server, root = _setup_rename_with_status_server(tmp_path, index_workspace=False)
+    ls, server, root = _setup_mutation_server(tmp_path, index_workspace=False)
     (root / "foo.m").write_text("function foo()\nend\n", encoding="utf-8")
 
     with pytest.raises(SolidLSPException, match="index_workspace"):
-        ls.request_rename_symbol_plan("foo.m", 0, 10, "bar")
-    with pytest.raises(SolidLSPException, match="request_rename_symbol_plan"):
+        ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, "foo.m"), "bar")
+    with pytest.raises(SolidLSPException, match="plan_rename"):
         ls.request_rename_symbol_edit("foo.m", 0, 10, "bar")
 
-    delete_res = ls.request_safe_delete_plan("foo.m", 0, 10)
+    delete_res = ls.get_authoritative_mutations().plan_safe_delete(_mutation_position(ls, "foo.m"))
     assert delete_res.can_delete is False
     assert delete_res.status == "unsupported"
     assert "index_workspace" in (delete_res.reason or "")
@@ -2003,7 +2080,7 @@ def test_matlab_mutations_fail_closed_when_index_workspace_disabled(tmp_path: pa
 
 def test_matlab_request_rename_symbol_edit_refuses_even_when_supported(tmp_path: pathlib.Path) -> None:
     """Legacy tokenless request_rename_symbol_edit must refuse on MATLAB so freshness checks cannot be bypassed."""
-    ls, server, root = _setup_rename_with_status_server(tmp_path, index_workspace=True)
+    ls, server, root = _setup_mutation_server(tmp_path, index_workspace=True)
     (root / "foo.m").write_text("function foo()\nend\n", encoding="utf-8")
 
     with pytest.raises(SolidLSPException, match="freshness-sealed WorkspaceEditPlan"):
@@ -2013,53 +2090,80 @@ def test_matlab_request_rename_symbol_edit_refuses_even_when_supported(tmp_path:
     server.send.rename.assert_not_called()
 
 
-def test_matlab_rename_with_status_valid_plan_and_freshness(tmp_path: pathlib.Path) -> None:
-    ls, server, root = _setup_rename_with_status_server(tmp_path)
+def _workspace_edit_digest(edit: object) -> str:
+    import hashlib
+    import json
+
+    encoded = json.dumps(edit, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def test_matlab_plan_rename_valid_plan_and_freshness(tmp_path: pathlib.Path) -> None:
+    import hashlib
+
+    ls, server, root = _setup_mutation_server(tmp_path)
     old_file = root / "oldFn.m"
     new_file = root / "newFn.m"
     old_file.write_text("function oldFn()\nend\n", encoding="utf-8")
-    digest = "a" * 64
-    file_sha = "b" * 64
+    file_sha = hashlib.sha256(old_file.read_bytes()).hexdigest()
 
+    edit: ls_types.WorkspaceEdit = {
+        "documentChanges": [
+            {
+                "textDocument": {"uri": old_file.as_uri(), "version": None},
+                "edits": [
+                    {
+                        "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 14}},
+                        "newText": "newFn",
+                    }
+                ],
+            },
+            {
+                "kind": "rename",
+                "oldUri": old_file.as_uri(),
+                "newUri": new_file.as_uri(),
+                "options": {"overwrite": False, "ignoreIfExists": False},
+            },
+        ]
+    }
+    digest = _workspace_edit_digest(edit)
     server.send_request.return_value = {
         "status": "complete",
-        "workspaceEdit": {
-            "documentChanges": [
-                {
-                    "textDocument": {"uri": old_file.as_uri(), "version": None},
-                    "edits": [
-                        {
-                            "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 14}},
-                            "newText": "newFn",
-                        }
-                    ],
-                },
-                {
-                    "kind": "rename",
-                    "oldUri": old_file.as_uri(),
-                    "newUri": new_file.as_uri(),
-                    "options": {"overwrite": False, "ignoreIfExists": False},
-                },
-            ]
-        },
+        "workspaceEdit": edit,
         "planToken": {
             "planId": "rename-plan-1",
             "editDigest": digest,
             "touchedFileHashes": {old_file.as_uri(): file_sha},
-            "openedForPlanningUris": [old_file.as_uri()],
         },
         "summary": "Rename oldFn to newFn",
     }
 
-    plan = ls.request_rename_symbol_plan("oldFn.m", 0, 10, "newFn")
+    plan = ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, "oldFn.m"), "newFn")
     assert plan.plan_token is not None
     assert plan.plan_token.plan_id == "rename-plan-1"
     assert plan.summary == "Rename oldFn to newFn"
-    assert plan.opened_for_planning_uris == (old_file.as_uri(),)
+
+    server.send_request.assert_called_once_with(
+        "matlab/planMutation",
+        {
+            "operation": "rename",
+            "newName": "newFn",
+            "target": {
+                "kind": "position",
+                "source": {
+                    "uri": old_file.as_uri(),
+                    "lifecycleState": "closed",
+                    "rawByteSha256": file_sha,
+                },
+                "position": {"line": 0, "character": 10},
+            },
+        },
+    )
 
     # Freshness and mutation barrier work under the validated protocol session
     server.send_request.return_value = {"fresh": True, "sealedPlanId": "rename-plan-1"}
-    fresh = ls.validate_plan_freshness(plan, [old_file.as_uri()])
+    fresh = ls.validate_plan_freshness(plan)
+    server.send_request.assert_called_with("matlab/validatePlanFreshness", {"planId": "rename-plan-1", "editDigest": digest})
     assert fresh.fresh is True
     assert fresh.sealed_plan_id == "rename-plan-1"
 
@@ -2068,8 +2172,112 @@ def test_matlab_rename_with_status_valid_plan_and_freshness(tmp_path: pathlib.Pa
     assert sync.synced is True
 
 
-def test_matlab_rename_with_status_surfaces_collisions_and_rejects_malformed_payloads(tmp_path: pathlib.Path) -> None:
-    ls, server, root = _setup_rename_with_status_server(tmp_path)
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"fresh": True, "sealedPlanId": "p1", "closedPlanningUris": []},
+        {"fresh": True, "sealedPlanId": "p1", "staleUris": []},
+        {"fresh": False, "reason": "changed", "staleUris": None},
+    ],
+)
+def test_matlab_freshness_requires_exact_result(tmp_path: pathlib.Path, response: dict[str, Any]) -> None:
+    ls, server, root = _setup_mutation_server(tmp_path)
+    edit: ls_types.WorkspaceEdit = {"documentChanges": [{"kind": "delete", "uri": (root / "demo.m").as_uri()}]}
+    plan = WorkspaceEditPlan(
+        workspace_edit=edit,
+        plan_token=MutationPlanToken(plan_id="p1", edit_digest=_workspace_edit_digest(edit)),
+    )
+    server.send_request.return_value = response
+    with pytest.raises(SolidLSPException, match="Invalid matlab/validatePlanFreshness"):
+        ls.validate_plan_freshness(plan)
+
+
+def test_matlab_seals_canonical_unicode_edit(tmp_path: pathlib.Path) -> None:
+    """A digest from the TypeScript server covers UTF-8 text, options and ordered changes."""
+    ls, server, _ = _setup_mutation_server(tmp_path)
+    plan = WorkspaceEditPlan(
+        workspace_edit={
+            "documentChanges": [
+                {
+                    "textDocument": {"version": None, "uri": "file:///fixture.m"},
+                    "edits": [
+                        {
+                            "range": {"start": {"line": 2, "character": 7}, "end": {"line": 2, "character": 10}},
+                            "newText": "f\u00e9\U0001f600\n",
+                        }
+                    ],
+                },
+                {
+                    "kind": "rename",
+                    "oldUri": "file:///fixture.m",
+                    "newUri": "file:///renamed.m",
+                    "options": {"overwrite": False, "ignoreIfExists": False},
+                },
+            ]
+        },
+        plan_token=MutationPlanToken(plan_id="p1", edit_digest="883fad8163247a3f9ba5ee5e77e4319fd69103a48667ff3f2f702bb0dbf5414d"),
+    )
+    server.send_request.return_value = {"fresh": True, "sealedPlanId": "p1"}
+    assert ls.validate_plan_freshness(plan).fresh
+
+
+@pytest.mark.parametrize("extra_at", ["range", "start", "end"])
+def test_matlab_plan_rejects_unknown_edit_coordinates(tmp_path: pathlib.Path, extra_at: str) -> None:
+    """An edit range and both positions have closed wire shapes."""
+    import hashlib
+
+    ls, server, root = _setup_mutation_server(tmp_path)
+    path = root / "demo.m"
+    path.write_bytes(b"function demo()\nend\n")
+    span: dict[str, Any] = {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}}
+    record = span if extra_at == "range" else span[extra_at]
+    record["extra"] = True
+    change = {"textDocument": {"uri": path.as_uri(), "version": None}, "edits": [{"range": span, "newText": "renamed"}]}
+    edit = {"documentChanges": [change]}
+    server.send_request.return_value = {
+        "status": "complete",
+        "workspaceEdit": edit,
+        "planToken": {
+            "planId": "p1",
+            "editDigest": _workspace_edit_digest(edit),
+            "touchedFileHashes": {path.as_uri(): hashlib.sha256(path.read_bytes()).hexdigest()},
+        },
+    }
+    with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation response"):
+        ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, path.name), "renamed")
+
+
+@pytest.mark.parametrize("field", ["blockingReferences", "collisions", "unresolvedCandidates"])
+@pytest.mark.parametrize("extra_at", ["record", "position"])
+def test_matlab_plan_rejects_unknown_diagnostic_fields(tmp_path: pathlib.Path, field: str, extra_at: str) -> None:
+    """A refusal with unexpected fields must surface a protocol error."""
+    ls, server, root = _setup_mutation_server(tmp_path)
+    path = root / "demo.m"
+    path.write_bytes(b"function demo()\nend\n")
+    record: dict[str, Any] = {
+        "uri": path.as_uri(),
+        "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}},
+    }
+    if field == "collisions":
+        record.update(kind="builtin_shadowing", message="Name already in use")
+    elif field == "unresolvedCandidates":
+        record.update(expression="demo", reason="Unknown binding")
+    nested = record if extra_at == "record" else record["range"]["start"]
+    nested["extra"] = True
+    payload: dict[str, Any] = {"status": "partial", "reason": "Cannot verify target", field: [record]}
+    if field != "collisions":
+        payload["canDelete"] = False
+    server.send_request.return_value = payload
+    target = _mutation_position(ls, path.name)
+    with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation response"):
+        if field == "collisions":
+            ls.get_authoritative_mutations().plan_rename(target, "disp")
+        else:
+            ls.get_authoritative_mutations().plan_safe_delete(target)
+
+
+def test_matlab_plan_rename_surfaces_collisions_and_rejects_malformed_payloads(tmp_path: pathlib.Path) -> None:
+    ls, server, root = _setup_mutation_server(tmp_path)
     old_file = root / "oldFn.m"
     old_file.write_text("function oldFn()\nend\n", encoding="utf-8")
 
@@ -2087,7 +2295,7 @@ def test_matlab_rename_with_status_surfaces_collisions_and_rejects_malformed_pay
         ],
     }
     with pytest.raises(SolidLSPException, match=r"rejected.*builtin_shadowing.*oldFn\.m:1"):
-        ls.request_rename_symbol_plan("oldFn.m", 0, 10, "disp")
+        ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, "oldFn.m"), "disp")
 
     # 2. Strict schema validation rejects contradictory / malformed payloads
     valid_token = {"planId": "p1", "editDigest": "a" * 64, "touchedFileHashes": {}}
@@ -2107,6 +2315,8 @@ def test_matlab_rename_with_status_surfaces_collisions_and_rejects_malformed_pay
     bad_payloads: list[object] = [
         None,
         {"status": "bogus"},
+        {"status": "complete", "workspaceEdit": valid_edit, "planToken": {**valid_token, "openedForPlanningUris": []}},
+        {"status": "complete", "workspaceEdit": valid_edit, "planToken": valid_token, "canDelete": True},
         # complete with forbidden diagnostic fields
         {"status": "complete", "reason": "nope", "workspaceEdit": valid_edit, "planToken": valid_token},
         {
@@ -2188,7 +2398,7 @@ def test_matlab_rename_with_status_surfaces_collisions_and_rejects_malformed_pay
         {"status": "rejected", "reason": "bad", "summary": None},
         {"status": "rejected", "reason": "bad", "summary": "unexpected"},
         {"status": "rejected"},
-        # Low #4: null/malformed diagnostics MUST raise with exact `matlab/renameWithStatus` RPC name
+        # Low #4: null/malformed diagnostics MUST raise with exact `matlab/planMutation` RPC name
         {"status": "partial", "reason": "x", "failedFiles": None},
         {"status": "partial", "reason": "x", "skippedFiles": None},
         {"status": "partial", "reason": "x", "unresolvedCandidates": None},
@@ -2197,8 +2407,8 @@ def test_matlab_rename_with_status_surfaces_collisions_and_rejects_malformed_pay
     ]
     for bad_payload in bad_payloads:
         server.send_request.return_value = bad_payload
-        with pytest.raises(SolidLSPException, match="Invalid matlab/renameWithStatus response"):
-            ls.request_rename_symbol_plan("oldFn.m", 0, 10, "newFn")
+        with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation response"):
+            ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, "oldFn.m"), "newFn")
 
 
 def _setup_definition_with_status_server(
@@ -2372,7 +2582,7 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
         {"status": "bogus", "entities": [], "sources": []},
         {"status": "resolved", "declarationIds": [], "entities": [], "sources": []},
         {"status": "external", "reason": "missing externalTarget", "entities": [], "sources": []},
-        # Deliberately untagged v8 externalTarget MUST fail closed under v9
+        # Deliberately untagged v8 externalTarget MUST fail closed under v10
         {
             "status": "external",
             "reason": "untagged v8 target",
@@ -5446,7 +5656,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
     }
 
-    # 1. Maintained client sending Serena's real capabilities negotiates protocol v8 and routes custom RPCs
+    # 1. Maintained client sending Serena's real capabilities negotiates protocol v10 and routes custom RPCs
     serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
     srv_ok = spawn_bundle()
     try:
@@ -5457,8 +5667,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 9
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 9}}
+        assert session.version == 10
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 10}}
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
@@ -5554,11 +5764,22 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             )
         assert isinstance(out_v8_exc.value.cause, LSPError)
         assert out_v8_exc.value.cause.code == LSPErrorCodes.RequestFailed
+
+        unbound = {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}}
+        with pytest.raises(SolidLSPException) as unbound_error:
+            srv_ok.send_request("matlab/planMutation", {"operation": "safeDelete", **unbound})
+        assert isinstance(unbound_error.value.cause, LSPError)
+        assert unbound_error.value.cause.code == ErrorCodes.InvalidParams
+        for method in ("matlab/safeDelete", "matlab/renameWithStatus"):
+            with pytest.raises(SolidLSPException) as removed:
+                srv_ok.send_request(method, unbound)
+            assert isinstance(removed.value.cause, LSPError)
+            assert removed.value.cause.code == ErrorCodes.MethodNotFound
     finally:
         srv_ok.stop()
 
-    # 2. Wrong protocol versions (v1..v8 and v10) are rejected with InvalidParams
-    for rejected_version in (1, 2, 3, 4, 5, 6, 7, 8, 10):
+    # 2. Wrong protocol versions (v1..v9 and v11) are rejected with InvalidParams
+    for rejected_version in (1, 2, 3, 4, 5, 6, 7, 8, 9, 11):
         srv_bad = spawn_bundle()
         try:
             with pytest.raises(SolidLSPException) as exc_info:
@@ -5611,7 +5832,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
 
         with pytest.raises(SolidLSPException) as del_exc:
             srv_editor.send_request(
-                "matlab/safeDelete",
+                "matlab/planMutation",
                 {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}},
             )
         assert isinstance(del_exc.value.cause, LSPError)
@@ -6242,12 +6463,12 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         assert "out = obj.Prop + 10;" in helper_file.read_text(encoding="utf-8")
         assert widget_file.read_bytes() == widget_bytes
 
-        # 9. Shared v9 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
-        v9_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v9.json"
-        assert v9_fixture_path.is_file(), f"Shared v9 fixture missing at {v9_fixture_path}"
-        v9_fixture = json.loads(v9_fixture_path.read_text(encoding="utf-8"))
-        assert v9_fixture["protocolVersion"] == 9
-        vectors = v9_fixture["vectors"]
+        # 9. Shared v10 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
+        v10_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v10.json"
+        assert v10_fixture_path.is_file(), f"Shared v10 fixture missing at {v10_fixture_path}"
+        v10_fixture = json.loads(v10_fixture_path.read_text(encoding="utf-8"))
+        assert v10_fixture["protocolVersion"] == 10
+        vectors = v10_fixture["vectors"]
 
         bom_crlf_vec = vectors["bom_crlf"]
         bom_crlf_file = repo_root / "src" / "bomCrlfVec.m"
@@ -6595,8 +6816,8 @@ def test_runtime_matlab_query_symbols_attempt_budget(tmp_path: pathlib.Path) -> 
         assert not ls.server.is_running()
 
 
-def test_v9_external_target_contract(tmp_path: pathlib.Path) -> None:
-    """Validate strict v9 externalTarget wire decoding, callability, and workspace admission."""
+def test_v10_external_target_contract(tmp_path: pathlib.Path) -> None:
+    """Validate strict v10 externalTarget wire decoding, callability, and workspace admission."""
     import hashlib
 
     import pathspec
@@ -7111,7 +7332,7 @@ def test_v9_external_target_contract(tmp_path: pathlib.Path) -> None:
         ls._match_workspace_folder = orig_match  # type: ignore[method-assign]
 
 
-def test_v9_partial_implementation_target(tmp_path: pathlib.Path) -> None:
+def test_v10_partial_implementation_target(tmp_path: pathlib.Path) -> None:
     """Permit omitted target on partial implementations only with unresolved superclass evidence."""
     from solidlsp.navigation import BoundPositionTarget, MetadataExternalTarget, NavigationPosition
 

@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from serena.code_editor import LanguageServerCodeEditor
 from serena.ls_manager import LanguageServerFileChangeNotifier
 from serena.repl.api.lsp_api import LspApi, LspReferenceCollection, LspReferenceCollectionRenderer
 from serena.repl.facade import SUCCESS_RESULT
@@ -521,16 +522,43 @@ def test_safe_delete_symbol_refuses_when_reference_status_is_incomplete_or_unsup
     retriever = MagicMock()
     retriever.find_unique.return_value = symbol
     retriever.get_language_server.return_value = lang_server
-    code_editor = MagicMock()
-
-    monkeypatch.setattr(api, "_create_symbol_retriever", lambda: retriever)
-    monkeypatch.setattr(api, "_create_ls_code_editor", lambda _sr=None: code_editor)
+    lang_server.get_authoritative_mutations.return_value = None
+    code_editor = LanguageServerCodeEditor(retriever)
+    delete = MagicMock()
+    monkeypatch.setattr(code_editor, "delete_symbol", delete)
+    monkeypatch.setattr(api, "_create_ls_code_editor", lambda: code_editor)
 
     result = api.safe_delete_symbol("Calculator/add", relative_path="Calculator.m")
 
     assert "Cannot safely delete" in result
     assert status in result
-    code_editor.delete_symbol.assert_not_called()
+    delete.assert_not_called()
+
+
+def test_safe_delete_preserves_unicode_reference_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    api = LspApi(MagicMock())
+    monkeypatch.setattr(api, "_get_project", MagicMock())
+    retriever = MagicMock()
+    symbol = retriever.find_unique.return_value
+    symbol.relative_path = "main.py"
+    symbol.get_name_path.return_value = "helper"
+    server = retriever.get_language_server.return_value
+    server.get_authoritative_mutations.return_value = None
+    server.request_references_with_status.return_value = ReferenceLocationsResult(
+        locations=[
+            {
+                "uri": "file:///tests/\u03b4.py",
+                "absolutePath": "/tests/\u03b4.py",
+                "relativePath": "tests/\u03b4.py",
+                "range": {"start": {"line": 3, "character": 0}, "end": {"line": 3, "character": 6}},
+            }
+        ],
+        status="complete",
+    )
+    monkeypatch.setattr(api, "_create_symbol_retriever", lambda: retriever)
+
+    result = api.safe_delete_symbol("helper", relative_path="main.py")
+    assert "tests/\u03b4.py" in result
 
 
 def test_safe_delete_symbol_succeeds_when_complete_and_unreferenced(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -555,15 +583,16 @@ def test_safe_delete_symbol_succeeds_when_complete_and_unreferenced(monkeypatch:
     retriever = MagicMock()
     retriever.find_unique.return_value = symbol
     retriever.get_language_server.return_value = lang_server
-    code_editor = MagicMock()
-
-    monkeypatch.setattr(api, "_create_symbol_retriever", lambda: retriever)
-    monkeypatch.setattr(api, "_create_ls_code_editor", lambda _sr=None: code_editor)
+    lang_server.get_authoritative_mutations.return_value = None
+    code_editor = LanguageServerCodeEditor(retriever)
+    delete = MagicMock()
+    monkeypatch.setattr(code_editor, "delete_symbol", delete)
+    monkeypatch.setattr(api, "_create_ls_code_editor", lambda: code_editor)
 
     result = api.safe_delete_symbol("unusedHelper", relative_path="src/unusedHelper.m")
 
     assert result == SUCCESS_RESULT
-    code_editor.delete_symbol.assert_called_once_with("unusedHelper", relative_file_path="src/unusedHelper.m")
+    delete.assert_called_once_with("unusedHelper", relative_file_path="src/unusedHelper.m")
 
 
 def test_file_change_notifier_detects_reverted_mtime_and_same_mtime_size_change(tmp_path: Path) -> None:

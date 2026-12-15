@@ -1970,6 +1970,7 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
         retriever = MagicMock()
         retriever.project = MagicMock(project_root=str(tmp_path))
         retriever.find_unique.return_value = other_sym
+        retriever.get_language_server.return_value.get_authoritative_mutations.return_value = None
 
         editor = LanguageServerCodeEditor(retriever)
         with pytest.raises(ValueError, match="belongs to"):

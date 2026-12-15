@@ -113,8 +113,8 @@ def test_runtime_matlab_declaration_contract(tmp_path: pathlib.Path) -> None:
     - Former unbound textDocument/position request shape is strictly rejected with InvalidParams
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v9.json").read_text(encoding="utf-8"))
-    fixtures = v8_fixture["fixtures"]
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v10.json").read_text(encoding="utf-8"))
+    fixtures = navigation_fixture["fixtures"]
 
     scenario_dir = tmp_path / "declaration_contract"
     repo_root = scenario_dir / "repo"
@@ -318,8 +318,8 @@ def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> 
     - Former unbound textDocument/position/context request shape is rejected with InvalidParams
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v9.json").read_text(encoding="utf-8"))
-    fixtures = v8_fixture["fixtures"]
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v10.json").read_text(encoding="utf-8"))
+    fixtures = navigation_fixture["fixtures"]
 
     scenario_dir = tmp_path / "references_contract"
     repo_root = scenario_dir / "repo"
@@ -624,8 +624,8 @@ def test_runtime_matlab_navigation_input_revision(tmp_path: pathlib.Path) -> Non
     - Stale post-response disk mutation causes SymbolSourceVerifier to fail closed with StaleSymbolSourceError
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v9.json").read_text(encoding="utf-8"))
-    stale_fix = v8_fixture["fixtures"]["stale_replacement"]
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v10.json").read_text(encoding="utf-8"))
+    stale_fix = navigation_fixture["fixtures"]["stale_replacement"]
 
     scenario_dir = tmp_path / "input_revision"
     repo_root = scenario_dir / "repo"
@@ -966,8 +966,8 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
     - REPL LspApi and MCP FindImplementationsTool output/warning parity
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v9.json").read_text(encoding="utf-8"))
-    hier = v8_fixture["fixtures"]["implementations_hierarchy"]
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v10.json").read_text(encoding="utf-8"))
+    hier = navigation_fixture["fixtures"]["implementations_hierarchy"]
 
     # ------------------------------------------------------------------
     # Scenario A: Complete OOP hierarchy, external targets, admission, REPL/MCP parity
@@ -1453,8 +1453,8 @@ def test_runtime_matlab_implementations_consistency_and_attempt_budget(tmp_path:
       body verification fails StaleSymbolSourceError, optional hover is omitted with 0 hover/didOpen RPCs, while fresh files still hover
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v9.json").read_text(encoding="utf-8"))
-    race = v8_fixture["fixtures"]["implementations_replacement_race"]
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v10.json").read_text(encoding="utf-8"))
+    race = navigation_fixture["fixtures"]["implementations_replacement_race"]
 
     base_before_src = race["baseBefore"]["source"]
     base_after_src = race["baseAfter"]["source"]
@@ -1885,7 +1885,7 @@ def _make_non_bmp_caller_code_info() -> dict[str, Any]:
 
 def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
     """
-    Paired outgoing-calls v9 contract over real framed stdio using shared matlab-navigation-v9.json vectors:
+    Paired outgoing-calls v10 contract over real framed stdio using shared matlab-navigation-v10.json vectors:
     - All six script caller/target combinations (bare, relative, subfolder, missing absolute; first-col, space, comment)
     - Named selection, repeated sites, mixed direct/handle/anonymous edges, nested body exclusion
     - Open version 0 script evidence, closed BOM+CRLF UTF-16 ranges, non-BMP UTF-16 offsets
@@ -1894,10 +1894,10 @@ def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
     - On-demand lazy resolution with index_workspace=False
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v9.json").read_text(encoding="utf-8"))
-    assert v8_fixture["protocolVersion"] == 9
-    outgoing_scripts = v8_fixture["fixtures"]["outgoing_scripts"]
-    outgoing_sites = v8_fixture["fixtures"]["outgoing_sites"]
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v10.json").read_text(encoding="utf-8"))
+    assert navigation_fixture["protocolVersion"] == 10
+    outgoing_scripts = navigation_fixture["fixtures"]["outgoing_scripts"]
+    outgoing_sites = navigation_fixture["fixtures"]["outgoing_sites"]
 
     # 1. All 6 script caller/target baseline cases (each in a fresh harness + directory)
     script_cases = [
@@ -2269,9 +2269,9 @@ def test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget(tmp_path: 
     - Resolver error during attempt: 1 RPC, 1 attempt, original error/cause preserved
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v8_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v9.json").read_text(encoding="utf-8"))
-    races = v8_fixture["fixtures"]["outgoing_races"]
-    sites_fx = v8_fixture["fixtures"]["outgoing_sites"]
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v10.json").read_text(encoding="utf-8"))
+    races = navigation_fixture["fixtures"]["outgoing_races"]
+    sites_fx = navigation_fixture["fixtures"]["outgoing_sites"]
 
     caller_before = races["callerBefore"]
     caller_after = races["callerAfter"]

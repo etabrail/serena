@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 from abc import ABC, abstractmethod
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from sensai.util.string import ToStringMixin
 
@@ -17,6 +17,9 @@ from solidlsp import ls_types
 from solidlsp.ls_exceptions import InvalidTextLocationError
 from solidlsp.ls_types import SymbolKind
 from solidlsp.symbol_source import SymbolSourceSnapshot, VerifiedSourceView
+
+if TYPE_CHECKING:
+    from solidlsp.ls import SafeDeletePlanResult, WorkspaceEditPlan
 
 
 class SymbolBody(ToStringMixin):
@@ -260,6 +263,29 @@ class BoundPositionTarget:
 
     source: SymbolSourceSnapshot
     position: NavigationPosition
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class BoundNameTarget:
+    """A file-scoped selector bound to the exact source revision to edit."""
+
+    source: SymbolSourceSnapshot
+    selector: NamedNavigationSelector
+
+
+MutationTarget = BoundNameTarget | BoundPositionTarget
+
+
+class AuthoritativeMutations(ABC):
+    """Plan complete workspace edits against an explicit source revision."""
+
+    @abstractmethod
+    def plan_rename(self, target: MutationTarget, new_name: str) -> WorkspaceEditPlan:
+        """Plan a rename or raise an error if a safe edit cannot be established."""
+
+    @abstractmethod
+    def plan_safe_delete(self, target: MutationTarget) -> SafeDeletePlanResult:
+        """Plan a deletion or return the reason for refusing the request."""
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

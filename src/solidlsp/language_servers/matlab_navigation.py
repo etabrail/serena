@@ -1,7 +1,7 @@
 """
-MATLAB protocol v7 implementation of :class:`AuthoritativeNavigation`.
+MATLAB implementation of :class:`AuthoritativeNavigation`.
 
-Owns exact v7 wire encoding, strict closed-key response validation and closure verification,
+Owns wire encoding, strict closed-key response validation and closure verification,
 project admission policy enforcement, source-verified body materialization, and structured
 target-selection error mapping for ``matlab/definitionWithStatus``,
 ``matlab/referencesWithStatus``, and ``matlab/resolveImplementations``.
@@ -39,6 +39,7 @@ from solidlsp.navigation import (
     AuthoritativeOutgoingResult,
     AuthoritativeReferenceOccurrence,
     AuthoritativeReferencesResult,
+    BoundNameTarget,
     BoundPositionTarget,
     BuiltinExternalTarget,
     CallEdge,
@@ -51,6 +52,7 @@ from solidlsp.navigation import (
     LabelOnlyDefinitionCandidate,
     LocalDefinitionCandidate,
     MetadataExternalTarget,
+    MutationTarget,
     NamedNavigationSelector,
     NamedReferenceTarget,
     NavigationDeclarationRole,
@@ -156,7 +158,7 @@ _CLOSED_SOURCE_KEYS = frozenset({"uri", "lifecycleState", "rawByteSha256"})
 
 class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     """
-    MATLAB v8 navigation provider executing bound declaration, named/bound reference,
+    MATLAB navigation provider executing bound declaration, named/bound reference,
     named/bound implementation, and named/script outgoing-call requests through one wire RPC
     with strict closed-schema validation and admission checks.
     """
@@ -262,7 +264,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         try:
             raw_response = self._ls.server.send_request(self.METHOD_REFERENCES, payload)
         except SolidLSPException as exc:
-            self._raise_if_target_selection_error(exc, method=self.METHOD_REFERENCES)
+            self.raise_if_target_selection_error(exc, method=self.METHOD_REFERENCES)
             raise
 
         return self._decode_and_admit_references_response(raw_response, include_body=include_body)
@@ -298,7 +300,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         try:
             raw_response = self._ls.server.send_request(self.METHOD_IMPLEMENTATIONS, payload)
         except SolidLSPException as exc:
-            self._raise_if_target_selection_error(exc, method=self.METHOD_IMPLEMENTATIONS)
+            self.raise_if_target_selection_error(exc, method=self.METHOD_IMPLEMENTATIONS)
             raise
 
         return self._decode_and_admit_implementations_response(raw_response, include_body=include_body)
@@ -334,7 +336,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         try:
             raw_response = self._ls.server.send_request(self.METHOD_OUTGOING_CALLS, payload)
         except SolidLSPException as exc:
-            self._raise_if_target_selection_error(exc, method=self.METHOD_OUTGOING_CALLS)
+            self.raise_if_target_selection_error(exc, method=self.METHOD_OUTGOING_CALLS)
             raise
 
         return self._decode_and_admit_outgoing_response(
@@ -346,6 +348,25 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     # ------------------------------------------------------------------
     # Wire encoding
     # ------------------------------------------------------------------
+
+    def encode_mutation_target(self, target: MutationTarget) -> dict[str, Any]:
+        """Bind the original selection to one admitted physical file without re-reading its source."""
+        if not isinstance(target, BoundNameTarget | BoundPositionTarget):
+            raise TypeError("Expected a source-bound MATLAB mutation target.")
+        source = target.source
+        path, _, admitted_uri = self._admit_local_input_path(source.relative_path)
+        uri = urlparse(source.uri)
+        if (
+            uri.scheme != "file"
+            or uri.query
+            or uri.fragment
+            or self._canonical_file_uri_key(source.uri) != self._canonical_file_uri_key(admitted_uri)
+            or self._ls._norm_platform_path(source.absolute_path) != self._ls._norm_platform_path(path)
+        ):
+            raise ValueError(f"Mutation source does not identify the admitted file {source.relative_path!r}.")
+        if isinstance(target, BoundPositionTarget):
+            return self._encode_bound_position_target(target)
+        return {"kind": "name", "source": self._encode_source_record(source), "selector": self._encode_named_selector(target.selector)}
 
     @classmethod
     def _encode_source_record(cls, source: SymbolSourceSnapshot) -> dict[str, Any]:
@@ -401,7 +422,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _raise_if_target_selection_error(exc: SolidLSPException, *, method: str) -> None:
+    def raise_if_target_selection_error(exc: SolidLSPException, *, method: str) -> None:
         cause = exc.cause
         if not isinstance(cause, LSPError) or cause.code != LSPErrorCodes.RequestFailed:
             return
@@ -1817,7 +1838,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         )
 
     # ------------------------------------------------------------------
-    # Outgoing calls v9 response decoding, verification & admission
+    # Outgoing calls response decoding, verification & admission
     # ------------------------------------------------------------------
 
     @staticmethod

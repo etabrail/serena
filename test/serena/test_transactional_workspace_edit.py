@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import hashlib
+import json
 import os
 import pathlib
 import subprocess
@@ -33,6 +34,7 @@ from solidlsp.ls import (
 from solidlsp.ls_exceptions import InvalidTextLocationError, SolidLSPException
 from solidlsp.ls_utils import FileUtils, TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType
+from solidlsp.navigation import BoundPositionTarget, NavigationPosition
 
 
 class _DummyLS(SolidLanguageServer):
@@ -336,7 +338,6 @@ def test_transactional_applier_refuses_active_open_buffer_stale_plan_and_prewrit
         plan_id="plan-1",
         edit_digest="a" * 64,
         touched_file_hashes={target.as_uri(): target_sha},
-        opened_for_planning_uris=(target.as_uri(),),
     )
     plan = WorkspaceEditPlan(
         workspace_edit={"documentChanges": [{"kind": "delete", "uri": target.as_uri()}]},
@@ -457,13 +458,15 @@ def _make_started_matlab_ls(
             "documentSymbolProvider": True,
             "hoverProvider": True,
             "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
-            "experimental": {"matlabAnalysisProtocol": {"version": 9}},
+            "experimental": {"matlabAnalysisProtocol": {"version": 10}},
         }
     }
 
     ls = object.__new__(MatlabLanguageServer)
     ls.repository_root_path = str(tmp_path)
     ls._abs_workspace_folders_all = [str(tmp_path.resolve())]
+    ls.config = MagicMock(is_project_trusted=False)
+    cast(Any, ls).is_ignored_path = MagicMock(return_value=False)
     ls._matlab_path = "matlab"
     ls._custom_settings = SolidLSPSettings.CustomLSSettings({"index_workspace": index_workspace})
     ls.server_started = True
@@ -479,13 +482,93 @@ def _make_started_matlab_ls(
     return ls, server
 
 
+def _matlab_plan(edit: ls_types.WorkspaceEdit, hashes: dict[str, str] | None = None) -> WorkspaceEditPlan:
+    wire = json.dumps(edit, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    token = MutationPlanToken(plan_id="pid", edit_digest=hashlib.sha256(wire).hexdigest(), touched_file_hashes=hashes or {})
+    return WorkspaceEditPlan(workspace_edit=edit, plan_token=token)
+
+
+@pytest.mark.parametrize("when", ["before_seal", "during_seal"])
+def test_matlab_applies_only_the_edit_bound_to_the_plan(tmp_path: Path, when: str) -> None:
+    target = tmp_path / "caller.m"
+    original = b"oldFn()\n"
+    target.write_bytes(original)
+    ls, server = _make_started_matlab_ls(tmp_path)
+    cast(Any, ls).invalidate_caches_for_paths = MagicMock()
+    editor, _ = _make_code_editor(tmp_path, ls)
+    text_edit: ls_types.TextEdit = {
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}},
+        "newText": "newFn",
+    }
+    edit: ls_types.WorkspaceEdit = {"documentChanges": [{"textDocument": {"uri": target.as_uri(), "version": None}, "edits": [text_edit]}]}
+    plan = _matlab_plan(edit, {target.as_uri(): hashlib.sha256(original).hexdigest()})
+
+    def respond(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "matlab/validatePlanFreshness":
+            text_edit["newText"] = "wrong"
+            return {"fresh": True, "sealedPlanId": "pid"}
+        assert method == "matlab/syncAfterWorkspaceMutation"
+        return {"synced": True}
+
+    server.send_request.side_effect = respond
+    if when == "before_seal":
+        text_edit["newText"] = "wrong"
+        with pytest.raises(SolidLSPException, match="editDigest"):
+            editor._apply_workspace_edit_plan(ls, plan)
+        assert target.read_bytes() == original
+    else:
+        editor._apply_workspace_edit_plan(ls, plan)
+        assert target.read_bytes() == b"newFn()\n"
+
+
+@pytest.mark.parametrize("operation", ["rename", "safeDelete"])
+def test_matlab_named_mutation_binds_original_source_and_selector(tmp_path: Path, operation: str) -> None:
+    path = tmp_path / "main.m"
+    original = b"function main()\r\nend\r\nfunction f0()\r\nend\r\n"
+    replacement = original.replace(b"f0", b"f2")
+    path.write_bytes(original)
+    ls, server = _make_started_matlab_ls(tmp_path)
+    editor, _ = _make_code_editor(tmp_path, ls)
+
+    def receive(method: str, params: dict[str, Any]) -> None:
+        # change the identifier after capture and before the server can resolve it
+        path.write_bytes(replacement)
+        raise SolidLSPException("ContentModified")
+
+    server.send_request.side_effect = receive
+    with pytest.raises(SolidLSPException, match="ContentModified"):
+        if operation == "rename":
+            editor.rename_symbol("/f0", path.name, "freshName")
+        else:
+            editor.safe_delete_symbol("/f0", path.name)
+
+    expected: dict[str, Any] = {
+        "operation": operation,
+        "target": {
+            "kind": "name",
+            "source": {"uri": path.as_uri(), "lifecycleState": "closed", "rawByteSha256": hashlib.sha256(original).hexdigest()},
+            "selector": {"kind": "namePath", "matchMode": "exact", "segments": [{"name": "f0"}]},
+        },
+    }
+    if operation == "rename":
+        expected["newName"] = "freshName"
+    server.send_request.assert_called_once_with("matlab/planMutation", expected)
+    assert path.read_bytes() == replacement
+
+
+def _safe_delete_at_declaration(ls: MatlabLanguageServer, relative_path: str) -> SafeDeletePlanResult:
+    snapshot, _ = ls.get_authoritative_navigation().capture_source_view(relative_path)
+    target = BoundPositionTarget(source=snapshot, position=NavigationPosition(line=0, character=9))
+    return ls.get_authoritative_mutations().plan_safe_delete(target)
+
+
 def test_matlab_safe_delete_capability_gate_and_strict_schema_validation(tmp_path: pathlib.Path) -> None:
     target = tmp_path / "unused.m"
     target.write_text("function unused()\nend\n", encoding="utf-8")
 
     # 1. index_workspace=False -> returns SafeDeletePlanResult(can_delete=False), NEVER None!
     ls, server = _make_started_matlab_ls(tmp_path, index_workspace=False)
-    disabled_res = ls.request_safe_delete_plan("unused.m", 0, 9)
+    disabled_res = _safe_delete_at_declaration(ls, "unused.m")
     assert isinstance(disabled_res, SafeDeletePlanResult)
     assert disabled_res.can_delete is False
     assert disabled_res.status == "unsupported"
@@ -543,25 +626,27 @@ def test_matlab_safe_delete_capability_gate_and_strict_schema_validation(tmp_pat
     for bad in bad_payloads:
         server.send_request.return_value = bad
         with pytest.raises(SolidLSPException):
-            ls.request_safe_delete_plan("unused.m", 0, 9)
+            _safe_delete_at_declaration(ls, "unused.m")
 
-    # Med #8: contract-valid canDelete=False refusals (e.g. status="complete" contract guard or blocking refs without reason) succeed!
-    server.send_request.return_value = {"canDelete": False, "status": "complete", "reason": "Constructor deletion is forbidden"}
-    contract_refusal = ls.request_safe_delete_plan("unused.m", 0, 9)
+    # preserve contract refusals and reference locations
+    server.send_request.return_value = {"canDelete": False, "status": "unsupported", "reason": "Constructor deletion is forbidden"}
+    contract_refusal = _safe_delete_at_declaration(ls, "unused.m")
     assert contract_refusal.can_delete is False
-    assert contract_refusal.status == "complete"
+    assert contract_refusal.status == "unsupported"
     assert contract_refusal.reason == "Constructor deletion is forbidden"
 
     server.send_request.return_value = {
         "canDelete": False,
         "status": "unsupported",
+        "reason": "The symbol has references",
         "blockingReferences": [
             {"uri": target.as_uri(), "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}
         ],
     }
-    refs_without_reason = ls.request_safe_delete_plan("unused.m", 0, 9)
-    assert refs_without_reason.can_delete is False
-    assert len(refs_without_reason.blocking_references) == 1
+    refused_with_references = _safe_delete_at_declaration(ls, "unused.m")
+    assert refused_with_references.can_delete is False
+    assert refused_with_references.reason == "The symbol has references"
+    assert len(refused_with_references.blocking_references) == 1
 
     # 4. InitializeParams advertises workspace.workspaceEdit documentChanges + delete + retryOnContentModified
     init_params = ls._create_base_initialize_params()
@@ -569,7 +654,7 @@ def test_matlab_safe_delete_capability_gate_and_strict_schema_validation(tmp_pat
     assert ws_edit_cap["documentChanges"] is True
     assert "delete" in ws_edit_cap["resourceOperations"]
     retries = init_params["capabilities"]["general"]["staleRequestSupport"]["retryOnContentModified"]
-    assert "matlab/safeDelete" in retries
+    assert "matlab/planMutation" not in retries
     assert "matlab/validatePlanFreshness" in retries
     assert "matlab/syncAfterWorkspaceMutation" in retries
 
@@ -810,21 +895,18 @@ def test_review_r1_matlab_freshness_and_sync_strict_validation_and_ignore_owner_
         assert ls.is_path_reserved(f, ignore_owner=True) is True  # polling sees it as reserved!
 
     # High #11 & Low #1: contradictory freshness / sync payloads rejected!
-    plan = WorkspaceEditPlan(
-        workspace_edit={"documentChanges": [{"kind": "delete", "uri": f.as_uri()}]},
-        plan_token=MutationPlanToken(plan_id="pid", edit_digest="c" * 64),
-    )
+    plan = _matlab_plan({"documentChanges": [{"kind": "delete", "uri": f.as_uri()}]})
     server.send_request.return_value = {"fresh": True, "sealedPlanId": "pid", "staleUris": [f.as_uri()]}
     with pytest.raises(SolidLSPException):
-        ls.validate_plan_freshness(plan, [])
+        ls.validate_plan_freshness(plan)
 
     server.send_request.return_value = {"fresh": False, "sealedPlanId": "pid", "reason": "stale"}
     with pytest.raises(SolidLSPException):
-        ls.validate_plan_freshness(plan, [])
+        ls.validate_plan_freshness(plan)
 
     server.send_request.return_value = {"fresh": False}
     with pytest.raises(SolidLSPException):
-        ls.validate_plan_freshness(plan, [])
+        ls.validate_plan_freshness(plan)
 
     server.send_request.return_value = {"synced": False}
     with pytest.raises(SolidLSPException):
@@ -837,8 +919,8 @@ def test_review_r1_matlab_freshness_and_sync_strict_validation_and_ignore_owner_
         "workspaceEdit": {"documentChanges": [{"textDocument": {"uri": f.as_uri(), "version": None}, "edits": []}]},
         "planToken": {"planId": "pid", "editDigest": "d" * 64, "touchedFileHashes": {}},
     }
-    with pytest.raises(SolidLSPException, match="non-empty edits"):
-        ls.request_safe_delete_plan("own.m", 0, 9)
+    with pytest.raises(SolidLSPException, match="edits must be a non-empty list"):
+        _safe_delete_at_declaration(ls, "own.m")
 
 
 # =============================================================================
@@ -1053,10 +1135,7 @@ def test_review_r2_freshness_null_sealed_id_and_missing_reason_rejected(tmp_path
 
     f = tmp_path / "a.m"
     f.write_text("function a()\nend\n", encoding="utf-8")
-    plan = WorkspaceEditPlan(
-        workspace_edit={"documentChanges": [{"kind": "delete", "uri": f.as_uri()}]},
-        plan_token=MutationPlanToken(plan_id="pid", edit_digest="c" * 64),
-    )
+    plan = _matlab_plan({"documentChanges": [{"kind": "delete", "uri": f.as_uri()}]})
 
     # Low #1: fresh=False with present `sealedPlanId: None` rejected; missing `reason` rejected!
     for bad_fresh in [
@@ -1065,7 +1144,7 @@ def test_review_r2_freshness_null_sealed_id_and_missing_reason_rejected(tmp_path
     ]:
         server.send_request.return_value = bad_fresh
         with pytest.raises(SolidLSPException):
-            ls.validate_plan_freshness(plan, [])
+            ls.validate_plan_freshness(plan)
 
     server.send_request.return_value = {"synced": False, "failedUris": [f.as_uri()]}
     with pytest.raises(SolidLSPException):
@@ -1142,7 +1221,7 @@ def test_review_r3_bom_coordinates_generic_vs_matlab_and_safedelete_op_whitelist
     assert f_gen.read_bytes() == b"\xef\xbb\xbfXbc\n"
 
     # High #1: MATLAB LS strips UTF-8 BOM in document positions (so col 0..1 replaces 'a' -> BOM+"Xbc")
-    ls_matlab, _ = _make_started_matlab_ls(tmp_path, index_workspace=True)
+    ls_matlab, matlab_server = _make_started_matlab_ls(tmp_path, index_workspace=True)
     ls_matlab._raw_document_symbols_cache = {}
     ls_matlab._document_symbols_cache = {}
     ls_matlab._published_diagnostics = {}
@@ -1164,7 +1243,8 @@ def test_review_r3_bom_coordinates_generic_vs_matlab_and_safedelete_op_whitelist
     editor._apply_workspace_edit_plan(ls_matlab, WorkspaceEditPlan(workspace_edit=mat_edit))
     assert f_mat.read_bytes() == b"\xef\xbb\xbfXbc\n"
 
-    # Med #2: matlab/safeDelete response parsing MUST reject CreateFile and RenameFile operations!
+    # reject create and rename operations in a delete plan
+    (tmp_path / "unused.m").write_text("function unused()\nend\n", encoding="utf8")
     for bad_op in [
         {"kind": "create", "uri": (tmp_path / "new.m").as_uri()},
         {"kind": "rename", "oldUri": f_mat.as_uri(), "newUri": (tmp_path / "moved.m").as_uri()},
@@ -1175,8 +1255,9 @@ def test_review_r3_bom_coordinates_generic_vs_matlab_and_safedelete_op_whitelist
             "workspaceEdit": {"documentChanges": [bad_op]},
             "planToken": {"planId": "p1", "editDigest": "a" * 64, "touchedFileHashes": {}},
         }
-        with pytest.raises(SolidLSPException, match="only TextDocumentEdit and DeleteFile"):
-            ls_matlab._parse_safe_delete_response(bad_payload, opened_for_planning_uris=())
+        matlab_server.send_request.return_value = bad_payload
+        with pytest.raises(SolidLSPException, match=f"unexpected resource operation '{bad_op['kind']}'"):
+            _safe_delete_at_declaration(ls_matlab, "unused.m")
 
 
 def test_review_r3_hash_reverify_walk_errors_commit_events_preflight_and_state_aware_restore(

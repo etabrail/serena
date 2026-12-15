@@ -39,13 +39,12 @@ from serena.tools import (
     RestartLanguageServerTool,
     SafeDeleteSymbol,
 )
-from serena.util.file_system import is_symlink_or_junction, normalize_platform_path
+from serena.util.file_system import is_symlink_or_junction
 from serena.util.text_utils import LineType, MatchedConsecutiveLines, TextLine, TextOutputUtils, find_text_coordinates
 from solidlsp.ls import (
     FieldPathCategoryResult,
     FieldPathOccurrence,
     FieldPathUsagesResult,
-    SafeDeletePlanResult,
     StructShapeFieldNode,
     StructShapeResult,
     StructShapeSite,
@@ -2642,43 +2641,4 @@ class LspApi(FacadeApi):
         self._get_project().validate_relative_path(relative_path)
         self._get_project().ls_sync_file_system_changes()
 
-        symbol_retriever = self._create_symbol_retriever()
-        symbol = symbol_retriever.find_unique(name_path_pattern, substring_matching=False, within_relative_path=relative_path)
-        symbol_rel_path = symbol.relative_path
-        if symbol_rel_path is None or normalize_platform_path(symbol_rel_path) != normalize_platform_path(relative_path):
-            raise ValueError(f"Resolved symbol '{name_path_pattern}' belongs to '{symbol_rel_path}', expected '{relative_path}'.")
-        symbol_name_path = symbol.get_name_path()
-
-        # check for references
-        symbol_line = symbol.line
-        symbol_col = symbol.column
-        assert symbol_line is not None and symbol_col is not None, (
-            f"Symbol {name_path_pattern} has no identifier position, this is likely a bug."
-        )
-        lang_server = symbol_retriever.get_language_server(symbol_rel_path)
-
-        # Prefer server-backed safe-delete planning when implemented (e.g., MATLAB), never
-        # falling back to text-only delete_symbol() when a server returns a SafeDeletePlanResult.
-        safe_delete_plan = lang_server.request_safe_delete_plan(symbol_rel_path, symbol_line, symbol_col)
-        if isinstance(safe_delete_plan, SafeDeletePlanResult):
-            return self._create_ls_code_editor(symbol_retriever).apply_safe_delete_plan(
-                lang_server=lang_server,
-                symbol_name_path=symbol_name_path,
-                plan_result=safe_delete_plan,
-            )
-
-        references_result = lang_server.request_references_with_status(symbol_rel_path, symbol_line, symbol_col)
-        file_to_lines: dict[str, list[int]] = defaultdict(list)
-        for ref_loc in references_result.locations or []:
-            ref_relative_path = ref_loc.get("relativePath")
-            if ref_relative_path is None:
-                continue
-            file_to_lines[ref_relative_path].append(ref_loc["range"]["start"]["line"])
-        if file_to_lines:
-            return f"Cannot delete, the symbol {symbol_name_path} is referenced in: {TextOutputUtils.to_json(file_to_lines)}"
-        if references_result.status != "complete":
-            reason_suffix = f": {references_result.reason}" if references_result.reason else ""
-            return f"Cannot safely delete {symbol_name_path}: reference lookup was {references_result.status}{reason_suffix}"
-
-        self._create_ls_code_editor(symbol_retriever).delete_symbol(symbol_name_path, relative_file_path=symbol_rel_path)
-        return SUCCESS_RESULT
+        return self._create_ls_code_editor().safe_delete_symbol(name_path_pattern, relative_path)

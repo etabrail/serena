@@ -14,6 +14,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Reversible
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
@@ -32,6 +33,7 @@ from solidlsp.ls import (
 from solidlsp.ls_exceptions import StaleSymbolSourceError
 from solidlsp.ls_utils import PathUtils, TextStepper, TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType, FileEvent
+from solidlsp.navigation import BoundNameTarget
 from solidlsp.symbol_source import (
     OpenSourceEvidence,
     SymbolSourceVerifier,
@@ -925,12 +927,15 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         """
         Applies a typed :class:`WorkspaceEditPlan` transactionally under
         ``transaction_lock -> _poll_lock -> buffer_reservation_lock``, implementing the
-        close-and-settle freshness sealing protocol, full pre-write touched-file SHA-256
+        server-side freshness check, full pre-write touched-file SHA-256
         verification (with rename identity propagation), BaseException-safe mutation primitives
         and case-only renames, exact initial-vs-final rollback event derivation, persistent
         exclusion of surviving staging backups, and distinct :class:`CommittedSyncFailedError`
         reporting.
         """
+        # isolate mutable edits and hashes so the transaction executes exactly what it validates
+        if plan.plan_token is not None:
+            plan = deepcopy(plan)
         allowed_roots = self._get_allowed_roots(lang_server)
         ops = self._parse_workspace_edit_ops(plan.workspace_edit, allowed_roots)
         if not ops:
@@ -965,11 +970,10 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
 
         # Strict lock acquisition order: transaction_lock -> _poll_lock -> buffer_reservation_lock
         with tx_lock, poll_lock_ctx, lang_server.reserve_paths(exact_paths, dir_prefixes, require_no_open_buffers=True) as tx_token:
-            # 1. Server-side close-and-settle freshness sealing (`validate_plan_freshness`)
+            # 1. Server-side freshness check (`validate_plan_freshness`)
             expected_hashes_by_norm: dict[str, str] | None = None
             if plan.plan_token is not None:
-                closed_planning_uris = list(dict.fromkeys([*plan.opened_for_planning_uris, *plan.plan_token.opened_for_planning_uris]))
-                freshness = lang_server.validate_plan_freshness(plan, closed_planning_uris)
+                freshness = lang_server.validate_plan_freshness(plan)
                 if not freshness.fresh:
                     stale_suffix = f" (stale: {', '.join(freshness.stale_uris)})" if freshness.stale_uris else ""
                     raise ValueError(
@@ -1883,12 +1887,25 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         ops_summary = ", ".join(apply_res.executed_operations)
         return f"OK ({len(apply_res.executed_operations)} operation(s) applied: {ops_summary})"
 
+    @staticmethod
+    def _bind_mutation_target(lang_server: SolidLanguageServer, relative_path: str, name_path: str) -> BoundNameTarget:
+        """Bind the requested selector to a single admitted file revision."""
+        navigation = lang_server.get_authoritative_navigation()
+        if navigation is None:
+            raise ValueError("Source-bound mutation planning requires an authoritative navigation provider.")
+        selector = navigation.parse_named_selector(name_path)
+        snapshot, _ = navigation.capture_source_view(relative_path)
+        return BoundNameTarget(source=snapshot, selector=selector)
+
     def safe_delete_symbol(self, name_path_pattern: str, relative_path: str) -> str:
-        """
-        Safely deletes a symbol using server-backed safe-delete planning when available
-        (via :meth:`SolidLanguageServer.request_safe_delete_plan`), or falls back to
-        generic reference verification + :meth:`delete_symbol` when the server returns ``None``.
-        """
+        """Delete a symbol only if the server can establish that deletion is safe."""
+        lang_server = self._get_language_server(relative_path)
+        mutations = lang_server.get_authoritative_mutations()
+        if mutations is not None:
+            target = self._bind_mutation_target(lang_server, relative_path, name_path_pattern)
+            return self.apply_safe_delete_plan(lang_server, name_path_pattern, mutations.plan_safe_delete(target))
+
+        # resolve and check references for standard LSP servers
         symbol = self._symbol_retriever.find_unique(name_path_pattern, substring_matching=False, within_relative_path=relative_path)
         symbol_rel_path = symbol.relative_path
         if symbol_rel_path is None or normalize_platform_path(symbol_rel_path) != normalize_platform_path(relative_path):
@@ -1898,11 +1915,6 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         symbol_col = symbol.column
         assert symbol_line is not None and symbol_col is not None, f"Symbol {name_path_pattern} has no identifier position."
 
-        lang_server = self._get_language_server(symbol_rel_path)
-        plan_result = lang_server.request_safe_delete_plan(symbol_rel_path, symbol_line, symbol_col)
-        if isinstance(plan_result, SafeDeletePlanResult):
-            return self.apply_safe_delete_plan(lang_server, symbol_name_path, plan_result)
-
         references_result = lang_server.request_references_with_status(symbol_rel_path, symbol_line, symbol_col)
         file_to_lines: dict[str, list[int]] = defaultdict(list)
         for ref_loc in references_result.locations or []:
@@ -1911,7 +1923,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 continue
             file_to_lines[ref_relative_path].append(ref_loc["range"]["start"]["line"])
         if file_to_lines:
-            return f"Cannot delete, the symbol {symbol_name_path} is referenced in: {json.dumps(dict(file_to_lines))}"
+            return f"Cannot delete, the symbol {symbol_name_path} is referenced in: {json.dumps(dict(file_to_lines), ensure_ascii=False)}"
         if references_result.status != "complete":
             reason_suffix = f": {references_result.reason}" if references_result.reason else ""
             return f"Cannot safely delete {symbol_name_path}: reference lookup was {references_result.status}{reason_suffix}"
@@ -1928,24 +1940,27 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         :param new_name: the new name
         :return: a status message
         """
-        symbol = self._find_unique_symbol(name_path, relative_path)
-        if not symbol.location.has_position_in_file():
-            raise ValueError(f"Symbol '{name_path}' does not have a valid position in file for renaming")
-
-        # After has_position_in_file check, line and column are guaranteed to be non-None
-        assert symbol.location.line is not None
-        assert symbol.location.column is not None
-
-        symbol_rel_path = symbol.location.relative_path or relative_path
-        lang_server = self._get_language_server(symbol_rel_path)
-        plan = lang_server.request_rename_symbol_plan(
-            relative_file_path=symbol_rel_path, line=symbol.location.line, column=symbol.location.column, new_name=new_name
-        )
-        if plan is None:
-            raise ValueError(
-                f"Language server for {lang_server.language_id} returned no rename edits for symbol '{name_path}'. "
-                f"The symbol might not support renaming."
+        lang_server = self._get_language_server(relative_path)
+        mutations = lang_server.get_authoritative_mutations()
+        if mutations is not None:
+            target = self._bind_mutation_target(lang_server, relative_path, name_path)
+            plan = mutations.plan_rename(target, new_name)
+        else:
+            # use the editor's standard LSP rename for servers without a mutation planner
+            symbol = self._find_unique_symbol(name_path, relative_path)
+            line, column = symbol.line, symbol.column
+            if line is None or column is None:
+                raise ValueError(f"Symbol '{name_path}' does not have a valid position in file for renaming")
+            edit = lang_server.request_rename_symbol_edit(
+                relative_file_path=symbol.relative_path or relative_path, line=line, column=column, new_name=new_name
             )
+            if edit is None:
+                raise ValueError(
+                    f"Language server for {lang_server.language_id} returned no rename edits for symbol '{name_path}'. "
+                    f"The symbol might not support renaming."
+                )
+            plan = WorkspaceEditPlan(workspace_edit=edit)
+
         apply_res = self._apply_workspace_edit_plan(lang_server, plan)
         num_changes = len(apply_res.executed_operations)
 

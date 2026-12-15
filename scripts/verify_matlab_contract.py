@@ -1,9 +1,9 @@
 """
-Cross-repository release gate verifying paired Serena <-> MATLAB-language-server protocol v9 contract.
+Cross-repository release gate verifying paired Serena <-> MATLAB-language-server protocol v10 contract.
 
-Requires clean committed source trees in both repositories, validates both shared v9 fixture files
+Requires clean committed source trees in both repositories, validates both shared fixture files
 and their protocolVersion, builds the selected server bundle (`npm run package`), hashes the built
-`out/index.js` artifact and lockfiles, executes all 23 required paired tests without skips, verifies
+`out/index.js` artifact and lockfiles, executes all required paired tests without skips, verifies
 source trees and built artifact remained unchanged throughout test execution, and optionally writes
 a truthful JSON verification receipt.
 """
@@ -24,7 +24,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from typing import Any
 
-PROTOCOL_VERSION = 9
+PROTOCOL_VERSION = 10
 
 REQUIRED_TESTS: tuple[str, ...] = (
     "test/solidlsp/matlab/test_matlab_adapter.py::test_runtime_matlab_server_bundle_protocol_handshake_and_teardown",
@@ -45,6 +45,11 @@ REQUIRED_TESTS += tuple(
     f"test/solidlsp/matlab/test_matlab_external_targets.py::test_runtime_matlab_external_target[{case}-{mode}]"
     for case in ("metadata", "workspace_mex", "builtin", "external_mex", "missing")
     for mode in ("on", "off")
+)
+
+REQUIRED_TESTS += tuple(
+    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_mutation_planning[{operation}]"
+    for operation in ("rename", "safeDelete")
 )
 
 REQUIRED_TEST_NAMES: frozenset[str] = frozenset(test_id.split("::")[-1] for test_id in REQUIRED_TESTS)

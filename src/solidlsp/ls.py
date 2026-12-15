@@ -64,6 +64,7 @@ from solidlsp.lsp_protocol_handler.server import (
 from solidlsp.navigation import (
     AuthoritativeDefinitionResult,
     AuthoritativeImplementationsResult,
+    AuthoritativeMutations,
     AuthoritativeNavigation,
     AuthoritativeReferencesResult,
     BoundPositionTarget,
@@ -629,12 +630,11 @@ class CommittedSyncFailedError(SolidLSPException):
 
 @dataclass(frozen=True)
 class MutationPlanToken:
-    """Opaque server-issued mutation plan binding for close-and-settle freshness sealing."""
+    """Opaque server-issued mutation plan binding for freshness sealing."""
 
     plan_id: str
     edit_digest: str
     touched_file_hashes: dict[str, str] = dataclasses.field(default_factory=dict)
-    opened_for_planning_uris: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -643,7 +643,6 @@ class WorkspaceEditPlan:
 
     workspace_edit: ls_types.WorkspaceEdit
     plan_token: MutationPlanToken | None = None
-    opened_for_planning_uris: tuple[str, ...] = ()
     summary: str | None = None
 
 
@@ -663,7 +662,7 @@ class SafeDeletePlanResult:
 
 @dataclass(frozen=True)
 class FreshnessResult:
-    """Result of server-side close-and-settle plan freshness validation."""
+    """Result of server-side plan freshness validation."""
 
     fresh: bool
     sealed_plan_id: str | None = None
@@ -5476,52 +5475,12 @@ class SolidLanguageServer(ABC):
             self._wait_for_cross_file_references_if_needed()
             return self.server.send.rename(params)
 
-    def request_rename_symbol_plan(
-        self,
-        relative_file_path: str,
-        line: int,
-        column: int,
-        new_name: str,
-    ) -> WorkspaceEditPlan | None:
-        """
-        Retrieves a typed :class:`WorkspaceEditPlan` for renaming a symbol.
-        Default implementation wraps :meth:`request_rename_symbol_edit` with ``plan_token=None``.
-        """
-        edit = self.request_rename_symbol_edit(
-            relative_file_path=relative_file_path,
-            line=line,
-            column=column,
-            new_name=new_name,
-        )
-        if edit is None:
-            return None
-        return WorkspaceEditPlan(workspace_edit=edit, plan_token=None)
-
-    def request_safe_delete_plan(
-        self,
-        relative_file_path: str,
-        line: int,
-        column: int,
-    ) -> SafeDeletePlanResult | None:
-        """
-        Optional server-backed safe-delete planner.
-
-        Returns ``None`` by default so servers without a custom safe-delete RPC use Serena's
-        generic reference-check + text deletion path. Subclasses that implement sound server-side
-        safe-delete planning (e.g. MATLAB) override this method and MUST NOT return ``None``
-        when refusing a delete.
-        """
+    def get_authoritative_mutations(self) -> AuthoritativeMutations | None:
+        """Return a source-bound mutation planner for servers that support it."""
         return None
 
-    def validate_plan_freshness(
-        self,
-        plan: WorkspaceEditPlan,
-        closed_planning_uris: list[str],
-    ) -> FreshnessResult:
-        """
-        Validates and seals a server-backed :class:`WorkspaceEditPlan` after planning buffers
-        have closed. Returns ``FreshnessResult(fresh=True)`` for tokenless plans.
-        """
+    def validate_plan_freshness(self, plan: WorkspaceEditPlan) -> FreshnessResult:
+        """Check the server's workspace evidence before applying a planned edit."""
         if plan.plan_token is None:
             return FreshnessResult(fresh=True)
         return FreshnessResult(

@@ -25,6 +25,7 @@ from solidlsp import SolidLanguageServer
 from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
+from solidlsp.navigation import BoundPositionTarget, NavigationPosition
 from test.conftest import create_default_serena_config, language_server_tests_enabled, start_ls_context
 from test.solidlsp.conftest import format_symbol_for_assert, has_malformed_name, request_all_symbols
 from test.solidlsp.util.diagnostics import assert_file_diagnostics
@@ -946,7 +947,10 @@ class TestMatlabLanguageServerSafeDelete:
             assert "set.Secret" not in prop_after
 
             # C. Unobserved external caller created AFTER planning (watcher suppressed) -> caught by validatePlanFreshness!
-            plan_res = ls.request_safe_delete_plan("toctouFn.m", 0, 10)
+            planner = ls.get_authoritative_mutations()
+            snapshot, _ = ls.get_authoritative_navigation().capture_source_view("toctouFn.m")
+            target = BoundPositionTarget(source=snapshot, position=NavigationPosition(line=0, character=10))
+            plan_res = planner.plan_safe_delete(target)
             assert plan_res.can_delete is True and plan_res.plan is not None
             sneaky_caller = repo_root / "sneakyCaller.m"
             sneaky_caller.write_text("function sneakyCaller()\n    toctouFn();\nend\n", encoding="utf-8")
@@ -958,7 +962,7 @@ class TestMatlabLanguageServerSafeDelete:
             project.ls_sync_file_system_changes()
 
             # D. Active concurrent buffer (ref_count > 0) refuses cleanly before writing any byte
-            plan_res_2 = ls.request_safe_delete_plan("toctouFn.m", 0, 10)
+            plan_res_2 = planner.plan_safe_delete(target)
             assert plan_res_2.can_delete is True and plan_res_2.plan is not None
             with ls.open_file("toctouFn.m"):
                 with pytest.raises(ValueError, match="still open"):
@@ -1219,14 +1223,22 @@ class TestMatlabLanguageServerRename:
             assert "Secret" not in prop_after
 
             # G. Persistent variable rename (`persistent store` -> `persistent cachedVal`)
-            p_plan = ls.request_rename_symbol_plan("persistCache.m", 1, 16, "cachedVal")
+            planner = ls.get_authoritative_mutations()
+            nav = ls.get_authoritative_navigation()
+            snapshot, _ = nav.capture_source_view("persistCache.m")
+            p_plan = planner.plan_rename(
+                BoundPositionTarget(source=snapshot, position=NavigationPosition(line=1, character=16)), "cachedVal"
+            )
             editor._apply_workspace_edit_plan(ls, p_plan)
             p_after = persist_file.read_text(encoding="utf-8")
             assert "persistent cachedVal" in p_after
             assert "store" not in p_after
 
             # H. Unobserved external file TOCTOU caught by validatePlanFreshness
-            t_plan = ls.request_rename_symbol_plan("toctouRename.m", 0, 14, "toctouRenameV2")
+            snapshot, _ = nav.capture_source_view("toctouRename.m")
+            t_plan = planner.plan_rename(
+                BoundPositionTarget(source=snapshot, position=NavigationPosition(line=0, character=14)), "toctouRenameV2"
+            )
             sneaky = repo_root / "sneakyRenameCaller.m"
             sneaky.write_text("function sneakyRenameCaller()\n    toctouRename(1);\nend\n", encoding="utf-8")
             with pytest.raises(ValueError, match="Mutation plan is stale"):
