@@ -674,7 +674,7 @@ def test_matlab_navigation_rejects_selection_range_outside_entity_range(tmp_path
 
 
 def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dropped(tmp_path: pathlib.Path) -> None:
-    """Dropping an outside-repo occurrence must not erase unresolved-owner reasons from partial reason."""
+    """Keep the admitted owner explanation when a different reference is outside the project."""
     root = tmp_path / "repo"
     root.mkdir()
     target_f = root / "target.m"
@@ -694,7 +694,7 @@ def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dr
         "status": "partial",
         "targetEntityId": "e0",
         "symbolScope": "workspace",
-        "reason": "Conflicting enclosing script section ranges for occurrence.",
+        "coverageCauses": ["unresolved_owners"],
         "entities": [
             {
                 "id": "e0",
@@ -745,8 +745,10 @@ def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dr
     res = nav.resolve_references(nav.bind_name_target("target.m", "/target"))
     assert res.status == "partial"
     assert len(res.dropped_locations) == 1
-    assert res.reason is not None
-    assert "Conflicting enclosing script section ranges" in res.reason
+    assert res.coverage_causes == ("unresolved_owners",)
+    assert [(occ.relative_path, occ.unresolved_owner_reason) for occ in res.occurrences] == [
+        ("caller.m", "Conflicting enclosing script section ranges")
+    ]
 
 
 def test_implementation_symbol_snapshots_survive_filtering_pickling_and_verify_bodies(tmp_path: pathlib.Path) -> None:

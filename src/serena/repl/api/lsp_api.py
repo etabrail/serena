@@ -23,6 +23,7 @@ from serena.symbol import (
     ReferenceInLanguageServerSymbol,
     ReferencingLanguageServerSymbolsResult,
     SymbolDictGrouper,
+    format_navigation_coverage,
 )
 from serena.tools import (
     FindDeclarationTool,
@@ -458,6 +459,7 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
         self,
         res: ReferencingLanguageServerSymbolsResult,
         *,
+        unresolved_counts: dict[str, int],
         max_candidates: int,
         max_failed_files: int,
         max_skipped_files: int,
@@ -473,24 +475,24 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
         if shown_candidates:
             payload["range_coordinates"] = self.RANGE_CONVENTION
 
-        if res.unresolved_candidates:
-            total_cands = len(res.unresolved_candidates)
-            omitted_cands = total_cands - len(shown_candidates)
-            payload["unresolved_candidates_total"] = total_cands
-            if omitted_cands > 0:
-                payload["unresolved_candidates_omitted"] = omitted_cands
-            if shown_candidates:
-                serialized: list[dict[str, Any]] = []
-                for cand in shown_candidates:
-                    c_dict: dict[str, Any] = {
-                        "relative_path": self._format_candidate_path(cand),
-                        "range": self._serialize_range(cand.range),
-                    }
-                    if include_expression:
-                        c_dict["expression"] = self._truncate_text(cand.expression, self.MAX_EXPRESSION_CHARS)
-                    c_dict["reason"] = self._truncate_text(cand.reason, self.MAX_REASON_CHARS)
-                    serialized.append(c_dict)
-                payload["unresolved_candidates"] = serialized
+        # share the display limit while keeping separate totals and omissions
+        shown: dict[str, list[dict[str, Any]]] = {"unresolved_candidates": [], "unresolved_owners": []}
+        for cand in shown_candidates:
+            item = {
+                "relative_path": self._format_candidate_path(cand),
+                "range": self._serialize_range(cand.range),
+            }
+            if include_expression and cand.kind == "candidate":
+                item["expression"] = self._truncate_text(cand.expression, self.MAX_EXPRESSION_CHARS)
+            item["reason"] = self._truncate_text(cand.reason, self.MAX_REASON_CHARS)
+            shown["unresolved_owners" if cand.kind == "owner" else "unresolved_candidates"].append(item)
+        for key, total in unresolved_counts.items():
+            if total:
+                payload[f"{key}_total"] = total
+                if total > len(shown[key]):
+                    payload[f"{key}_omitted"] = total - len(shown[key])
+                if shown[key]:
+                    payload[key] = shown[key]
 
         if res.failed_files:
             total_failed = len(res.failed_files)
@@ -533,6 +535,7 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
         res: ReferencingLanguageServerSymbolsResult,
         budget: int,
         *,
+        unresolved_counts: dict[str, int],
         allow_counts_only: bool = True,
     ) -> str | None:
         if budget <= 0:
@@ -542,6 +545,7 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
             return self._format_evidence_section(
                 self._build_evidence_payload(
                     res,
+                    unresolved_counts=unresolved_counts,
                     max_candidates=n_cands,
                     max_failed_files=n_failed,
                     max_skipped_files=n_skipped,
@@ -695,9 +699,11 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
             return rendered
 
         res = obj.result
+        unresolved_counts = res.unresolved_counts
         full_evidence = self._format_evidence_section(
             self._build_evidence_payload(
                 res,
+                unresolved_counts=unresolved_counts,
                 max_candidates=self.DEFAULT_MAX_UNRESOLVED_CANDIDATES,
                 max_failed_files=self.DEFAULT_MAX_FAILED_FILES,
                 max_skipped_files=self.DEFAULT_MAX_SKIPPED_FILES,
@@ -716,7 +722,7 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
                 candidate = f"{too_long_msg}\n{prefix}{full_evidence}"
                 return candidate if len(candidate) <= budget else None
             remaining = budget - fixed_overhead - len(prefix)
-            fitted = self._fit_evidence_section(res, remaining, allow_counts_only=allow_counts_only)
+            fitted = self._fit_evidence_section(res, remaining, unresolved_counts=unresolved_counts, allow_counts_only=allow_counts_only)
             if fitted is None:
                 return None
             candidate = f"{too_long_msg}\n{prefix}{fitted}"
@@ -747,9 +753,7 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
         # retain the counts in the warning when the evidence section cannot fit
         if warning:
             return f"{warning_prefix}{too_long_msg}\nDetailed evidence omitted."
-        omitted_parts: list[str] = []
-        if res.unresolved_candidates:
-            omitted_parts.append(f"unresolved_candidates={len(res.unresolved_candidates)}")
+        omitted_parts = [f"{key}={count}" for key, count in unresolved_counts.items() if count]
         if res.failed_files:
             omitted_parts.append(f"failed_files={len(res.failed_files)}")
         if res.skipped_files:
@@ -1867,39 +1871,8 @@ class LspApi(FacadeApi):
         if result.status == "complete":
             return None
 
-        # count only evidence that passed project admission
-        counts = {"failed_files": len(result.failed_files), "skipped_files": len(result.skipped_files)}
-        details: list[str] = []
-        if isinstance(result, ReferencingLanguageServerSymbolsResult):
-            label = "Reference"
-            details.append(f"scope: {result.symbol_scope}")
-            counts["unresolved_candidates"] = len(result.unresolved_candidates)
-        else:
-            label = "Implementation"
-            counts["unresolved_superclasses"] = len(result.unresolved_superclasses)
-            counts["cycles"] = len(result.cycles)
-            counts["dropped_symbols"] = len(result.dropped_symbol_locations)
-        counts["dropped_locations"] = len(result.dropped_locations)
-        counts["dropped_diagnostics"] = len(result.dropped_diagnostics)
-        details.extend(f"{kind}={count}" for kind, count in counts.items() if count)
-
-        # report independent limits even when all associated locations were filtered
-        explanations: list[str] = []
-        if "workspace_discovery" in result.coverage_causes:
-            explanations.append("Workspace discovery was incomplete.")
-        if "release_unavailable" in result.coverage_causes:
-            explanations.append("MATLAB release information was unavailable. Import precedence could not be verified.")
-        if "unverified_implementation" in result.coverage_causes:
-            explanations.append("Some implementations could not be verified.")
-        if result.reason:
-            reason = " ".join(result.reason.split())
-            if isinstance(result, ReferencingLanguageServerSymbolsResult) and len(reason) > 240:
-                reason = f"{reason[:237]}..."
-            explanations.append(reason)
-
-        detail_str = f" ({', '.join(details)})" if details else ""
-        explanation = f": {' '.join(explanations)}" if explanations else ""
-        return f"WARNING: {label} results are {result.status}{detail_str}{explanation}"
+        label = "Reference" if isinstance(result, ReferencingLanguageServerSymbolsResult) else "Implementation"
+        return f"WARNING: {label} results are {result.status}{format_navigation_coverage(result)}"
 
     @facade_method(uses_project_server=True, corresponding_tool=FindReferencingSymbolsTool)
     def find_referencing_symbols(
@@ -1915,8 +1888,10 @@ class LspApi(FacadeApi):
 
         The result contains metadata about the confirmed referencing symbols, a short code snippet around each
         reference, and typed completeness metadata on `.result` (status, symbol_scope, unresolved_candidates,
-        failed_files, skipped_files, coverage_causes, dropped_locations, dropped_diagnostics). When results are incomplete, rendered output also
-        includes a bounded evidence section with repository-relative paths and 0-based line/character ranges.
+        failed_files, skipped_files, coverage_causes, dropped_locations, dropped_diagnostics). Each unresolved
+        record identifies an uncertain match (kind "candidate") or a confirmed reference with an unknown
+        owner (kind "owner"). The bounded evidence section reports separate counts for each kind, with
+        repository-relative paths and 0-based line/character ranges.
         Note: `include_kinds` and `exclude_kinds` filter only confirmed `references`, never `unresolved_candidates`
         or completeness status.
 

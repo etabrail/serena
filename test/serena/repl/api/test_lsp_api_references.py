@@ -7,6 +7,7 @@ import os
 import pickle
 import threading
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -227,6 +228,34 @@ def test_find_referencing_symbols_partial_zero_confirmed_exposes_typed_result_an
     assert evidence["skipped_files"] == ["matlab/src/huge.m"]
     assert evidence["dropped_locations_count"] == 1
     assert evidence["dropped_location_reasons"] == {"ignored_path": 1}
+
+
+def test_reference_evidence_separates_unresolved_owners_from_possible_matches() -> None:
+    """Count each kind of evidence independently, including items beyond the shared display limit."""
+    candidate = _make_candidate("conditional.m", 1)
+    owner = replace(_make_candidate("script.m", 2), kind="owner", expression="", reason="Ambiguous enclosing section")
+    result = ReferencingLanguageServerSymbolsResult(
+        references=[],
+        status="partial",
+        coverage_causes=("unresolved_candidates", "unresolved_owners"),
+        unresolved_candidates=[candidate, owner],
+    )
+    warning = LspApi._format_navigation_completeness_warning(result)
+    assert warning is not None and "unresolved_candidates=1" in warning and "unresolved_owners=1" in warning
+    rendered = LspReferenceCollection([], [], _make_renderer(10_000), completeness_warning=warning, result=result).represent()
+    evidence = _extract_evidence_json(rendered)
+    assert evidence["unresolved_candidates_total"] == evidence["unresolved_owners_total"] == 1
+    assert [item["relative_path"] for item in evidence["unresolved_candidates"]] == ["conditional.m"]
+    assert evidence["unresolved_owners"] == [{"relative_path": "script.m", "range": owner.range, "reason": owner.reason}]
+
+    # keep separate omitted counts when only the possible matches fit
+    many = replace(result, unresolved_candidates=[_make_candidate("conditional.m", i) for i in range(30)] + [owner])
+    shortened = LspReferenceCollection([], [], _make_renderer(50_000), result=many).represent()
+    omitted = _extract_evidence_json(shortened)
+    assert omitted["unresolved_candidates_omitted"] == 5
+    assert omitted["unresolved_owners_omitted"] == 1
+    tiny = LspReferenceCollection([], [], _make_renderer(40), result=many).represent()
+    assert "unresolved_candidates=30" in tiny and "unresolved_owners=1" in tiny
 
 
 def test_empty_outcomes_remain_distinct_across_complete_unsupported_and_partial() -> None:

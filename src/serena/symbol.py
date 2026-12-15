@@ -48,6 +48,7 @@ from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import (
     AuthoritativeNavigation,
     AuthoritativeOutgoingResult,
+    AuthoritativeReferencesResult,
     BoundPositionTarget,
     DroppedNavigationDiagnostic,
     NavigationCoverageCause,
@@ -662,6 +663,12 @@ class ReferencingLanguageServerSymbolsResult:
     coverage_causes: tuple[NavigationCoverageCause, ...] = ()
     dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
 
+    @property
+    def unresolved_counts(self) -> dict[str, int]:
+        """Count uncertain matches and confirmed references with unknown owners separately."""
+        owners = sum(item.kind == "owner" for item in self.unresolved_candidates)
+        return {"unresolved_candidates": len(self.unresolved_candidates) - owners, "unresolved_owners": owners}
+
 
 @dataclass(kw_only=True)
 class ImplementingLanguageServerSymbolsResult:
@@ -678,6 +685,48 @@ class ImplementingLanguageServerSymbolsResult:
     coverage_causes: tuple[NavigationCoverageCause, ...] = ()
     dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
     dropped_symbol_locations: list[str] = field(default_factory=list)
+
+
+def format_navigation_coverage(
+    result: AuthoritativeReferencesResult | ReferencingLanguageServerSymbolsResult | ImplementingLanguageServerSymbolsResult,
+) -> str:
+    """Format a coverage suffix for a search warning or a diagnostic refusal."""
+    # count only evidence that passed project admission
+    counts = {"failed_files": len(result.failed_files), "skipped_files": len(result.skipped_files)}
+    details: list[str] = []
+    if isinstance(result, ImplementingLanguageServerSymbolsResult):
+        counts["unresolved_superclasses"] = len(result.unresolved_superclasses)
+        counts["cycles"] = len(result.cycles)
+        counts["dropped_symbols"] = len(result.dropped_symbol_locations)
+    else:
+        if result.symbol_scope is not None:
+            details.append(f"scope: {result.symbol_scope}")
+        if isinstance(result, AuthoritativeReferencesResult):
+            counts["unresolved_candidates"] = len(result.unresolved_candidates)
+            counts["unresolved_owners"] = sum(occ.owner is None for occ in result.occurrences)
+        else:
+            counts.update(result.unresolved_counts)
+    counts["dropped_locations"] = len(result.dropped_locations)
+    counts["dropped_diagnostics"] = len(result.dropped_diagnostics)
+    details.extend(f"{kind}={count}" for kind, count in counts.items() if count)
+
+    # report independent limits even when all associated locations were filtered
+    explanations: list[str] = []
+    if "workspace_discovery" in result.coverage_causes:
+        explanations.append("Workspace discovery was incomplete.")
+    if "release_unavailable" in result.coverage_causes:
+        explanations.append("MATLAB release information was unavailable. Import precedence could not be verified.")
+    if "unverified_implementation" in result.coverage_causes:
+        explanations.append("Some implementations could not be verified.")
+    if result.reason:
+        reason = " ".join(result.reason.split())
+        if not isinstance(result, ImplementingLanguageServerSymbolsResult) and len(reason) > 240:
+            reason = f"{reason[:237]}..."
+        explanations.append(reason)
+
+    detail_str = f" ({', '.join(details)})" if details else ""
+    explanation = f": {' '.join(explanations)}" if explanations else ""
+    return detail_str + explanation
 
 
 @dataclass(kw_only=True)
@@ -1857,6 +1906,14 @@ class LanguageServerSymbolRetriever:
         self._verify_symbol_source_if_present(symbol)
         return diagnostics
 
+    @staticmethod
+    def _reference_diagnostics_error(result: AuthoritativeReferencesResult | ReferencingLanguageServerSymbolsResult) -> ValueError:
+        """Explain why the reference search cannot support a complete diagnostic check."""
+        return ValueError(
+            f"Cannot verify symbol references for check_symbol_references=True: "
+            f"reference lookup returned status '{result.status}'{format_navigation_coverage(result)}"
+        )
+
     def _collect_symbol_diagnostics(
         self,
         symbol: LanguageServerSymbol,
@@ -1921,11 +1978,7 @@ class LanguageServerSymbolRetriever:
                     )
 
             if reference_result.status != "complete":
-                reason_suffix = f": {reference_result.reason}" if reference_result.reason else ""
-                raise ValueError(
-                    f"Cannot verify symbol references for check_symbol_references=True: "
-                    f"reference lookup returned status '{reference_result.status}'{reason_suffix}"
-                )
+                raise self._reference_diagnostics_error(reference_result)
 
             for reference in reference_result.references:
                 if authoritative_owners:
@@ -1983,11 +2036,7 @@ class LanguageServerSymbolRetriever:
                     include_body=False,
                 )
                 if auth_refs.target is None or auth_refs.status != "complete":
-                    reason_suffix = f": {auth_refs.reason}" if auth_refs.reason else ""
-                    raise ValueError(
-                        f"Cannot verify symbol references for check_symbol_references=True: "
-                        f"reference lookup returned status '{auth_refs.status}'{reason_suffix}"
-                    )
+                    raise self._reference_diagnostics_error(auth_refs)
                 return self._collect_symbol_diagnostics(
                     LanguageServerSymbol(auth_refs.target.to_unified_symbol()),
                     check_symbol_references=True,
@@ -2045,11 +2094,7 @@ class LanguageServerSymbolRetriever:
                 include_body=False,
             )
             if auth_refs.target is None or auth_refs.status != "complete":
-                reason_suffix = f": {auth_refs.reason}" if auth_refs.reason else ""
-                raise ValueError(
-                    f"Cannot verify symbol references for check_symbol_references=True: "
-                    f"reference lookup returned status '{auth_refs.status}'{reason_suffix}"
-                )
+                raise self._reference_diagnostics_error(auth_refs)
             return self._collect_symbol_diagnostics(
                 LanguageServerSymbol(auth_refs.target.to_unified_symbol()),
                 check_symbol_references=True,

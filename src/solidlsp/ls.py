@@ -139,13 +139,14 @@ class DroppedReferenceLocation:
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class UnresolvedReferenceCandidate:
-    """A candidate reference site that the language server could not conclusively resolve."""
+    """A possible reference or a confirmed reference whose enclosing symbol is unresolved."""
 
     uri: str
     range: ls_types.Range
     expression: str
     reason: str
     relative_path: str | None = None
+    kind: Literal["candidate", "owner"] = "candidate"
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -3365,13 +3366,7 @@ class SolidLanguageServer(ABC):
                 new_drops.append(DroppedNavigationDiagnostic(kind="unresolved_candidates", reason=drop_reason or "invalid_item"))
                 continue
             retained_candidates.append(
-                UnresolvedReferenceCandidate(
-                    uri=cand.uri,
-                    relative_path=rel_path,
-                    range=cand.range,
-                    expression=cand.expression,
-                    reason=self._sanitize_reference_reason_text(cand.reason),
-                )
+                dataclasses.replace(cand, relative_path=rel_path, reason=self._sanitize_reference_reason_text(cand.reason))
             )
 
         retained_failed: list[str] = []
@@ -4366,6 +4361,7 @@ class SolidLanguageServer(ABC):
                         range=occ.range.to_lsp_range(),
                         expression="",
                         reason=occ.unresolved_owner_reason or "Physical owner symbol could not be determined.",
+                        kind="owner",
                         relative_path=occ.relative_path,
                     )
                 )

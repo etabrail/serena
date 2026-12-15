@@ -14,7 +14,7 @@ from unittest.mock import Mock
 import pytest
 
 from serena.repl.api.lsp_api import LspApi
-from serena.symbol import LanguageServerSymbolRetriever
+from serena.symbol import LanguageServerSymbolLocation, LanguageServerSymbolRetriever
 from serena.tools.symbol_tools import FindImplementationsTool
 from serena.util.text_utils import MatchedConsecutiveLines
 from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
@@ -394,6 +394,23 @@ def test_runtime_matlab_navigation_coverage(tmp_path: pathlib.Path, operation: s
         else:
             assert warning.count("dropped_diagnostics=1") == 1
             assert "dropped_locations" not in warning and "skipped_files=1" not in warning
+
+        # require the same coverage details when diagnostics need a complete reference search
+        if operation == "references":
+            with pytest.raises(ValueError, match="status 'partial'") as by_name:
+                api.get_diagnostics_for_symbol(target.stem, reference_file=target.name, check_symbol_references=True)
+            with pytest.raises(ValueError, match="status 'partial'") as by_position:
+                _make_retriever_for_ls(ls).get_symbol_diagnostics_by_location(
+                    LanguageServerSymbolLocation(target.name, 0, 13), check_symbol_references=True
+                )
+            for failure in (by_name, by_position):
+                message = str(failure.value)
+                assert message.count("MATLAB release information") == 1
+                assert "hiddenLarge" not in message and "hiddenCaller" not in message
+                if case == "ignored-match":
+                    assert message.count("skipped_files=1") == 1 and message.count("dropped_locations=1") == 1
+                else:
+                    assert message.count("dropped_diagnostics=1") == 1 and "dropped_locations" not in message
     finally:
         ls.stop()
 
@@ -701,9 +718,11 @@ def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> 
             assert ref.symbol.symbol_root.get("body") is not None
 
         # 2. Kind filtering removing ALL visible references MUST still preserve partial status and diagnostics
-        filtered_res = retriever.find_referencing_symbols_with_status(
-            "callee", "callee.m", include_body=False, include_kinds=[SymbolKind.Class]
-        )
+        filtered = _make_navigation_api(ls).find_referencing_symbols("callee", "callee.m", include_kinds=[SymbolKind.Class])
+        filtered_res = filtered.result
+        assert filtered.completeness_warning is not None
+        assert "unresolved_owners=1" in filtered.completeness_warning
+        assert "unresolved_candidates=" not in filtered.completeness_warning
         assert filtered_res.references == []
         assert filtered_res.status == "partial"
         assert "unresolved_owners" in filtered_res.coverage_causes
