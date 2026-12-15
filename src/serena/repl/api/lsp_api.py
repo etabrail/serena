@@ -1208,10 +1208,14 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
             for body in shortened_bodies:
                 if len(body) <= budget:
                     return body
-            if len(too_long_msg) <= budget:
-                return too_long_msg
-            minimal = shortened_bodies[-1] if shortened_bodies else too_long_msg
-            return f"{minimal[: budget - 3]}..." if budget >= 4 else minimal[:budget]
+
+            # keep coverage when the full status or target label exceeds the budget
+            label = f"Struct shape{target_part} ({res.status})"
+            coverage = self.coverage_summary(res)
+            for summary in (f"{label} {coverage}.", f"{res.status} {coverage}", label):
+                if len(summary) <= budget:
+                    return summary
+            return res.status[:budget]
 
         # Budget-aware WARNING banner reservation: always keep WARNING: and stay <= budget
         full_initial = f"{warning}\n{initial_body}"

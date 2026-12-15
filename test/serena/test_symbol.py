@@ -2796,6 +2796,7 @@ class TestMatlabSourceRevisionEdits:
 
 def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Path) -> None:
     import json
+    from dataclasses import replace
     from unittest.mock import MagicMock, patch
 
     from serena.config.context_mode import SerenaAgentMode
@@ -3055,29 +3056,21 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
                 completeness_warning=warning,
             ).represent()
 
-    # L2: minimal summary tier preserves truncated_by_depth=true
-    trunc_complete = StructShapeResult(
-        truncated_by_field_limit=False,
-        unresolved_candidate_count=0,
-        unresolved_candidates_received=0,
-        status="complete",
-        workspace_scope="closed_world_indexed_workspace",
-        query=partial_res.query,
-        produced_status="complete",
-        consumed_status="complete",
+    # retain coverage when the target and the full status description cannot both fit
+    assert complete_res.query is not None
+    trunc_complete = replace(
+        complete_res,
+        query=replace(complete_res.query, root_variable="flightControllerAccelerationAndThrottleCalibrationConfig"),
         max_depth=1,
         truncated_by_depth=True,
-        field_count=2,
-        fields={"channel": container_node},
+        field_count=1,
+        fields={"channel": replace(container_node, children={}, truncated_by_depth=True)},
     )
-    minimal_rendered = LspStructShape(
-        trunc_complete,
-        LspStructShapeRenderer(mock_agent, 160),
-        include_sites=True,
-        completeness_warning=None,
-    ).represent()
-    assert "truncated_by_depth=true" in minimal_rendered
-    assert len(minimal_rendered) <= 160
+    for budget in (80, 150, 160, 200):
+        summary = LspStructShape(trunc_complete, LspStructShapeRenderer(mock_agent, budget)).represent()
+        assert len(summary) <= budget
+        assert "complete" in summary and "fields=1" in summary
+        assert "truncated_by_depth=true" in summary and "unresolved=0" in summary
 
     # M9: rendered dropped_locations omits raw outside/symlinked filesystem paths
     from solidlsp.ls import DroppedReferenceLocation
@@ -3112,8 +3105,6 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     assert dropped_json["unresolved_candidates_filtered"] == 0
 
     # preserve the total before sampling and distinguish filtered examples from dropped field sites
-    from dataclasses import replace
-
     sampled = replace(
         partial_res,
         unresolved_candidate_count=41,
