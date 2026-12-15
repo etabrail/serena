@@ -20,7 +20,7 @@ from serena.symbol import (
     ReferenceInLanguageServerSymbol,
     ReferencingLanguageServerSymbolsResult,
 )
-from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabLanguageServer
 from solidlsp.ls import LSPFileBuffer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
@@ -67,7 +67,7 @@ def test_find_declaration_rejects_stale_source_when_replacement_identifier_occup
     ls.config = LanguageServerConfig(ls_id=LanguageServerId.MATLAB, ignored_paths=[])
     ls._custom_settings = SolidLSPSettings.CustomLSSettings({})
     ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(
-        version=MatlabLanguageServer._MatlabAnalysisProtocolSession.PROTOCOL_VERSION,
+        version=MATLAB_ANALYSIS_PROTOCOL_VERSION,
         index_workspace=True,
     )
     ls.server_started = True
@@ -172,7 +172,7 @@ def _make_stub_matlab_ls(root: pathlib.Path) -> MatlabLanguageServer:
     ls.config = LanguageServerConfig(ls_id=LanguageServerId.MATLAB, ignored_paths=[])
     ls._custom_settings = SolidLSPSettings.CustomLSSettings({})
     ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(
-        version=MatlabLanguageServer._MatlabAnalysisProtocolSession.PROTOCOL_VERSION,
+        version=MATLAB_ANALYSIS_PROTOCOL_VERSION,
         index_workspace=True,
     )
     ls.server_started = True

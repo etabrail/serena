@@ -3056,22 +3056,22 @@ class SolidLanguageServer(ABC):
         """Hookable symlink/junction check so language-server subclasses can share containment logic."""
         return is_symlink_or_junction(path)
 
-    def _has_symlink_or_junction_below_root(self, root_abs: str, target_abs: str) -> bool:
-        """Checks whether any path segment strictly below ``root_abs`` up to ``target_abs`` is a symlink or junction."""
+    def _has_symlink_or_junction_on_path(self, root_abs: str, target_abs: str, *, include_root: bool) -> bool:
+        """Reject paths outside the root and check the selected components for links."""
         try:
-            rel = os.path.relpath(target_abs, root_abs)
+            relative = os.path.relpath(target_abs, root_abs)
         except ValueError:
             return True
-        if rel.startswith(".."):
+        if PathUtils.has_parent_segment(relative):
             return True
-        if rel == ".":
-            return False
-        cur = root_abs
-        for part in Path(rel).parts:
-            if part in ("", "."):
-                continue
-            cur = os.path.join(cur, part)
-            if self._is_symlink_or_junction(cur):
+
+        # inspect each component without following links
+        current = root_abs
+        if include_root and self._is_symlink_or_junction(current):
+            return True
+        for part in PurePath(relative).parts:
+            current = os.path.join(current, part)
+            if self._is_symlink_or_junction(current):
                 return True
         return False
 
@@ -3164,7 +3164,7 @@ class SolidLanguageServer(ABC):
         config = getattr(self, "config", None)
         is_trusted = bool(getattr(config, "is_project_trusted", False)) if config is not None else False
         if not is_trusted:
-            if self._has_symlink_or_junction_below_root(matched_folder, matched_abs):
+            if self._has_symlink_or_junction_on_path(matched_folder, matched_abs, include_root=False):
                 return None, None, "outside_repository"
             try:
                 resolved_abs = str(Path(matched_abs).resolve())

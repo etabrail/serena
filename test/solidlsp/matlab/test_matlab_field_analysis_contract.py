@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
-from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabLanguageServer
 from solidlsp.ls import FieldPathUsagesResult, StructShapeResult, StructShapeSiteMode
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
@@ -76,7 +76,7 @@ def _make_scripted_adapter(
     ls.server_started = True
     ls._has_waited_for_cross_file_references = True
     ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(
-        version=MatlabLanguageServer._MatlabAnalysisProtocolSession.PROTOCOL_VERSION,
+        version=MATLAB_ANALYSIS_PROTOCOL_VERSION,
         index_workspace=True,
     )
     ls.open_file_buffers = {}
@@ -424,6 +424,7 @@ class _ShapeCounts:
     local: int
     helper: int
     mode: Literal["excluded", "first", "admitted", "stale"] = "excluded"
+    dot_folder: bool = False
 
     @property
     def exclude_helper(self) -> bool:
@@ -529,6 +530,7 @@ class _ShapeCounts:
         assert rendered.get("dropped_locations_count", 0) == dropped
         assert ("site_contexts" in rendered) == (result.site_mode == "sampled")
         if excluded:
+            assert all(drop.reason == "ignored_path" for drop in result.dropped_locations)
             assert all("makeConfig.m" not in ctx["relative_path"] for ctx in rendered.get("site_contexts", []))
 
 
@@ -663,6 +665,9 @@ def _run_paired_field_scenarios(
 
         consumer_file = src_dir / "consumer.m"
         helper_dir = src_dir / "a" if counts is not None and counts.mode == "first" else src_dir
+        dot_folder = counts is not None and counts.dot_folder
+        if dot_folder:
+            helper_dir = repo_root / "..data"
         helper_dir.mkdir(exist_ok=True)
         helper_file = helper_dir / "makeConfig.m"
         consumer_file.write_bytes(consumer_src.encode("utf-8"))
@@ -712,6 +717,7 @@ def _run_paired_field_scenarios(
             LanguageServerConfig(
                 ls_id=LanguageServerId.MATLAB,
                 ignored_paths=[helper_file.relative_to(repo_root).as_posix()] if exclude_helper else [],
+                is_project_trusted=not dot_folder,
             ),
             str(repo_root),
             SolidLSPSettings(
@@ -926,6 +932,8 @@ def test_runtime_matlab_struct_shape_sites(tmp_path: pathlib.Path, site_mode: St
         pytest.param(_ShapeCounts("producer", 0, 4), id="producer"),
         pytest.param(_ShapeCounts("nested", 3, 1), id="nested"),
         pytest.param(_ShapeCounts("read", 3, 1, "stale"), id="stale"),
+        pytest.param(_ShapeCounts("read", 1, 1, "admitted", dot_folder=True), id="dot-admitted"),
+        pytest.param(_ShapeCounts("read", 1, 1, dot_folder=True), id="dot-ignored"),
     ],
 )
 @pytest.mark.parametrize("site_mode", ["sampled", "counts"])

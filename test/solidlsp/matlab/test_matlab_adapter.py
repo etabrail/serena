@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from solidlsp import ls_types
-from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabLanguageServer
 from solidlsp.ls import (
     FieldCoverageCause,
     HierarchyCycleInfo,
@@ -26,6 +26,7 @@ from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import BoundNameTarget, BoundPositionTarget, NavigationPosition
 from solidlsp.settings import SolidLSPSettings
+from test.solidlsp.matlab.contract_fixtures import MatlabContractFixture
 
 
 def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
@@ -34,7 +35,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 24}},
+        "experimental": {"matlabAnalysisProtocol": {"version": MATLAB_ANALYSIS_PROTOCOL_VERSION}},
     }
     caps.update(overrides)
     return caps
@@ -337,7 +338,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 24}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": MATLAB_ANALYSIS_PROTOCOL_VERSION}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -405,7 +406,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v24_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_current_version_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -465,12 +466,22 @@ def test_matlab_protocol_handshake_accepts_v24_and_serves_workspace_configuratio
         *[
             (
                 {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": version}})},
-                "expected exact version 24",
+                f"expected exact version {MATLAB_ANALYSIS_PROTOCOL_VERSION}",
             )
-            for version in (*range(1, 24), 25, True, "24", 24.5)
+            for version in (
+                *range(1, MATLAB_ANALYSIS_PROTOCOL_VERSION),
+                MATLAB_ANALYSIS_PROTOCOL_VERSION + 1,
+                True,
+                str(MATLAB_ANALYSIS_PROTOCOL_VERSION),
+                MATLAB_ANALYSIS_PROTOCOL_VERSION + 0.5,
+            )
         ],
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 24, "extra": True}})},
+            {
+                "capabilities": _valid_protocol_capabilities(
+                    experimental={"matlabAnalysisProtocol": {"version": MATLAB_ANALYSIS_PROTOCOL_VERSION, "extra": True}}
+                )
+            },
             "malformed",
         ),
         (
@@ -1968,7 +1979,7 @@ def _setup_mutation_server(
     ls._encoding = "utf-8"
     ls.language_id = "matlab"
     ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(
-        version=MatlabLanguageServer._MatlabAnalysisProtocolSession.PROTOCOL_VERSION,
+        version=MATLAB_ANALYSIS_PROTOCOL_VERSION,
         index_workspace=index_workspace,
     )
     ls.config = LanguageServerConfig(ls_id=LanguageServerId.MATLAB, ignored_paths=[])
@@ -4337,7 +4348,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     with pytest.raises(SolidLSPException, match="protocol session is not ready"):
         ls.request_symbol_query(ws_query)
 
-    proto_ver = MatlabLanguageServer._MatlabAnalysisProtocolSession.PROTOCOL_VERSION
+    proto_ver = MATLAB_ANALYSIS_PROTOCOL_VERSION
     ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(version=proto_ver, index_workspace=False)
     assert ls.supports_authoritative_symbol_query() is True
     assert ls.request_symbol_query(ws_query).status == "unsupported"
@@ -5084,7 +5095,7 @@ def test_symbol_query_rejects_incomplete_source_revision(
     ls._abs_workspace_folders_all = [str(src_dir)]
     ls.is_ignored_path = lambda _rel, **_kwargs: False
     ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(
-        version=MatlabLanguageServer._MatlabAnalysisProtocolSession.PROTOCOL_VERSION,
+        version=MATLAB_ANALYSIS_PROTOCOL_VERSION,
         index_workspace=True,
     )
     mock_server = MagicMock()
@@ -5281,7 +5292,7 @@ def test_symbol_query_enforces_exact_source_shapes_and_version_bounds(tmp_path: 
     ls._abs_workspace_folders_all = [str(src_dir)]
     ls.is_ignored_path = lambda _rel, **_kwargs: False
     ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(
-        version=MatlabLanguageServer._MatlabAnalysisProtocolSession.PROTOCOL_VERSION,
+        version=MATLAB_ANALYSIS_PROTOCOL_VERSION,
         index_workspace=True,
     )
     mock_server = MagicMock()
@@ -5457,7 +5468,7 @@ def test_outgoing_content_modified_is_terminal(
     ls._open_file_buffers_lock = threading.Lock()
     ls._has_waited_for_cross_file_references = True
     ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(
-        version=MatlabLanguageServer._MatlabAnalysisProtocolSession.PROTOCOL_VERSION,
+        version=MATLAB_ANALYSIS_PROTOCOL_VERSION,
         index_workspace=index_workspace,
     )
     cast(Any, ls).is_ignored_path = Mock(return_value=False)
@@ -6415,7 +6426,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
     }
 
-    # 1. Maintained client sending Serena's real capabilities negotiates protocol v24 and routes custom RPCs
+    # 1. Maintained client sending Serena's real capabilities negotiates the current protocol and routes custom RPCs
     serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
     srv_ok = spawn_bundle()
     try:
@@ -6426,8 +6437,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 24
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 24}}
+        assert session.version == MATLAB_ANALYSIS_PROTOCOL_VERSION
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": MATLAB_ANALYSIS_PROTOCOL_VERSION}}
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
@@ -6473,7 +6484,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         srv_ok.stop()
 
     # 2. Other protocol versions are rejected with InvalidParams
-    for rejected_version in (*range(1, 24), 25):
+    for rejected_version in (*range(1, MATLAB_ANALYSIS_PROTOCOL_VERSION), MATLAB_ANALYSIS_PROTOCOL_VERSION + 1):
         srv_bad = spawn_bundle()
         try:
             with pytest.raises(SolidLSPException) as exc_info:
@@ -6543,7 +6554,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
 def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: pathlib.Path) -> None:
     """Bidirectional cross-repository contract test routing Serena's actual serialized
     ``matlab/querySymbols`` requests into the real TypeScript ``WorkspaceSymbolProvider`` and
-    ``MatlabSymbolCatalog`` via the server-owned harness, consuming real non-empty v7 JSON
+    ``MatlabSymbolCatalog`` via the server-owned harness, consuming real non-empty JSON
     responses through Serena's adapter, materializer, and public code editor.
     """
     import base64
@@ -6651,7 +6662,8 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
     utf16_line2 = "    % \U0001f680 end"
     utf16_end_utf16_col = len(utf16_line2.encode("utf-16-le")) // 2
     utf16_raw_bytes = b"\xef\xbb\xbf" + f"{utf16_line0}\r\n{utf16_line1}\r\n{utf16_line2}\r\n".encode()
-    utf16_file = repo_root / "src" / "rocket.m"
+    utf16_file = repo_root / "..data" / "rocket.m"
+    utf16_file.parent.mkdir()
     utf16_file.write_bytes(utf16_raw_bytes)
 
     open_src = "function liveBuf()\n    v = 42;\nend\n"
@@ -6879,7 +6891,7 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         ls._abs_workspace_folders_additional = []
         ls._abs_workspace_folders_all = [str(repo_root)]
         ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(
-            version=MatlabLanguageServer._MatlabAnalysisProtocolSession.PROTOCOL_VERSION,
+            version=MATLAB_ANALYSIS_PROTOCOL_VERSION,
             index_workspace=True,
         )
         ls.is_ignored_path = lambda rel, **kwargs: "ignored" in rel.replace("\\", "/").split("/")
@@ -7034,11 +7046,22 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         assert all(s.name != "skip" for s in ws_all_res.symbols)
         assert any(s.name == "Widget" for s in ws_all_res.symbols)
 
+        # preserve a literal two-dot prefix in both trusted and untrusted workspace queries
+        from dataclasses import replace
+
+        rocket_query = SymbolQuery(scope_kind="workspace", selector=ls.parse_symbol_query_selector("/rocket"), view="physical", depth=0)
+        for trusted in (True, False):
+            ls.config = replace(ls.config, is_project_trusted=trusted)
+            rockets = ls.request_symbol_query(rocket_query)
+            assert rockets.status == "complete"
+            assert [symbol.name for symbol in rockets.symbols] == ["rocket"]
+            assert [source.absolute_path for source in rockets.sources] == [str(utf16_file)]
+
         # 7. BOM + CRLF + same-line non-BMP UTF-16 body hydration and closed/open staleness checks
         utf16_res = ls.request_symbol_query(
             SymbolQuery(
                 scope_kind="file",
-                scope_relative_path="src/rocket.m",
+                scope_relative_path="..data/rocket.m",
                 selector=ls.parse_symbol_query_selector("/rocket"),
                 view="physical",
                 depth=0,
@@ -7106,11 +7129,8 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         assert "out = obj.Prop + 10;" in helper_file.read_text(encoding="utf-8")
         assert widget_file.read_bytes() == widget_bytes
 
-        # 9. Shared v24 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
-        source_revision_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v24.json"
-        assert source_revision_path.is_file(), f"Shared v24 fixture missing at {source_revision_path}"
-        revision_fixture = json.loads(source_revision_path.read_text(encoding="utf-8"))
-        assert revision_fixture["protocolVersion"] == 24
+        # verify source revisions against the shared vectors
+        revision_fixture = MatlabContractFixture.SOURCE_REVISION.load(server_repo)
         vectors = revision_fixture["vectors"]
 
         bom_crlf_vec = vectors["bom_crlf"]

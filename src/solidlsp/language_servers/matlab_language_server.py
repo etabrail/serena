@@ -4,7 +4,7 @@ MATLAB language server integration using the maintained MATLAB Language Server f
 Architecture:
     This module launches a Node.js-based MATLAB Language Server configured via
     ``ls_specific_settings.matlab.server_script`` and validates exact agreement on
-    ``experimental.matlabAnalysisProtocol`` v24 during LSP initialization. The server
+    ``experimental.matlabAnalysisProtocol`` during LSP initialization. The server
     spawns a local MATLAB session to perform semantic analysis, diagnostics, and
     cross-file refactoring.
 
@@ -29,7 +29,7 @@ import shutil
 import threading
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, Final, cast
 
 from serena.util.file_system import is_symlink_or_junction
 from solidlsp import ls_types
@@ -89,12 +89,13 @@ log = logging.getLogger(__name__)
 
 # Environment variable for MATLAB installation path
 MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
+MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 25
 
 
 class MatlabLanguageServer(SolidLanguageServer):
     """
     MATLAB-specific instantiation of :class:`SolidLanguageServer` targeting the maintained
-    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v24).
+    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol``).
 
     Requirements:
         - MATLAB R2021b or later installed on the system
@@ -115,14 +116,13 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Validated maintained MATLAB analysis protocol session."""
 
         PROTOCOL_KEY: ClassVar[str] = "matlabAnalysisProtocol"
-        PROTOCOL_VERSION: ClassVar[int] = 24
 
         version: int
         index_workspace: bool
 
         @classmethod
         def client_experimental_capabilities(cls) -> dict[str, dict[str, int]]:
-            return {cls.PROTOCOL_KEY: {"version": cls.PROTOCOL_VERSION}}
+            return {cls.PROTOCOL_KEY: {"version": MATLAB_ANALYSIS_PROTOCOL_VERSION}}
 
         @classmethod
         def from_initialize_response(
@@ -156,48 +156,48 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not valid_sync:
                 raise SolidLSPException(f"MATLAB language server does not advertise valid Full or Incremental textDocumentSync: {sync!r}.")
 
-            # validate exact experimental.matlabAnalysisProtocol v24 agreement
+            # validate exact experimental.matlabAnalysisProtocol agreement
             raw_experimental = capabilities.get("experimental")
             if not isinstance(raw_experimental, dict) or cls.PROTOCOL_KEY not in raw_experimental:
                 raise SolidLSPException(
                     f"Connected MATLAB language server does not support required experimental.{cls.PROTOCOL_KEY} "
-                    f"v{cls.PROTOCOL_VERSION}. Point ls_specific_settings.matlab.server_script to a built maintained server."
+                    f"v{MATLAB_ANALYSIS_PROTOCOL_VERSION}. Point ls_specific_settings.matlab.server_script to a built maintained server."
                 )
             experimental = cast(dict[str, Any], raw_experimental)
             raw_protocol_cap = experimental[cls.PROTOCOL_KEY]
             if not isinstance(raw_protocol_cap, dict) or set(raw_protocol_cap.keys()) != {"version"}:
                 raise SolidLSPException(
                     f"Connected MATLAB language server returned malformed experimental.{cls.PROTOCOL_KEY}: {raw_protocol_cap!r}; "
-                    f"expected {{'version': {cls.PROTOCOL_VERSION}}}."
+                    f"expected {{'version': {MATLAB_ANALYSIS_PROTOCOL_VERSION}}}."
                 )
             protocol_cap = cast(dict[str, Any], raw_protocol_cap)
             version = protocol_cap.get("version")
-            if type(version) is not int or version != cls.PROTOCOL_VERSION:
+            if type(version) is not int or version != MATLAB_ANALYSIS_PROTOCOL_VERSION:
                 raise SolidLSPException(
                     f"Connected MATLAB language server returned unsupported experimental.{cls.PROTOCOL_KEY} "
-                    f"version {version!r}; expected exact version {cls.PROTOCOL_VERSION}."
+                    f"version {version!r}; expected exact version {MATLAB_ANALYSIS_PROTOCOL_VERSION}."
                 )
 
             # validate required standard LSP capabilities of the maintained contract
             if not isinstance(capabilities.get("diagnosticProvider"), dict):
                 raise SolidLSPException(
-                    f"Connected MATLAB language server accepted experimental.{cls.PROTOCOL_KEY} v{cls.PROTOCOL_VERSION} "
+                    f"Connected MATLAB language server accepted experimental.{cls.PROTOCOL_KEY} v{MATLAB_ANALYSIS_PROTOCOL_VERSION} "
                     "but did not advertise diagnosticProvider options."
                 )
             hover_cap = capabilities.get("hoverProvider")
             if hover_cap is not True and not isinstance(hover_cap, dict):
                 raise SolidLSPException(
-                    f"Connected MATLAB language server accepted experimental.{cls.PROTOCOL_KEY} v{cls.PROTOCOL_VERSION} "
+                    f"Connected MATLAB language server accepted experimental.{cls.PROTOCOL_KEY} v{MATLAB_ANALYSIS_PROTOCOL_VERSION} "
                     "but did not advertise hoverProvider."
                 )
             doc_sym_cap = capabilities.get("documentSymbolProvider")
             if doc_sym_cap is not True and not isinstance(doc_sym_cap, dict):
                 raise SolidLSPException(
-                    f"Connected MATLAB language server accepted experimental.{cls.PROTOCOL_KEY} v{cls.PROTOCOL_VERSION} "
+                    f"Connected MATLAB language server accepted experimental.{cls.PROTOCOL_KEY} v{MATLAB_ANALYSIS_PROTOCOL_VERSION} "
                     "but did not advertise documentSymbolProvider."
                 )
 
-            return cls(version=cls.PROTOCOL_VERSION, index_workspace=index_workspace)
+            return cls(version=MATLAB_ANALYSIS_PROTOCOL_VERSION, index_workspace=index_workspace)
 
     @staticmethod
     def _parse_index_workspace_setting(custom_settings: SolidLSPSettings.CustomLSSettings | None) -> bool:
@@ -810,27 +810,6 @@ class MatlabLanguageServer(SolidLanguageServer):
     def _is_symlink_or_junction(self, path: str | pathlib.Path) -> bool:
         return is_symlink_or_junction(path)
 
-    @classmethod
-    def _has_symlink_or_junction_on_path(cls, root_abs: str, target_abs: str) -> bool:
-        try:
-            rel = os.path.relpath(target_abs, root_abs)
-        except ValueError:
-            return True
-        if rel.startswith(".."):
-            return True
-        cur = root_abs
-        if is_symlink_or_junction(cur):
-            return True
-        if rel == ".":
-            return False
-        for part in pathlib.Path(rel).parts:
-            if part in ("", "."):
-                continue
-            cur = os.path.join(cur, part)
-            if is_symlink_or_junction(cur):
-                return True
-        return False
-
     _SYMBOL_SEGMENT_OVERLOAD_RE: ClassVar[re.Pattern[str]] = re.compile(r"^(.*)\[(\d+)\]$")
 
     def request_workspace_symbol(self, query: str) -> list[ls_types.UnifiedSymbolInformation] | None:
@@ -966,7 +945,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         elif "://" in raw_entry or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", raw_entry):
             return "<unresolved_path>"
         else:
-            if ".." in pathlib.PurePath(raw_entry.replace("\\", "/")).parts:
+            if PathUtils.has_parent_segment(raw_entry.replace("\\", "/")):
                 return "<unresolved_path>"
             return raw_entry
 
@@ -974,7 +953,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         if matched_folder is None:
             return "<unresolved_path>"
         if not is_trusted:
-            if self._has_symlink_or_junction_on_path(matched_folder, abs_path):
+            if self._has_symlink_or_junction_on_path(matched_folder, abs_path, include_root=True):
                 return "<unresolved_path>"
             try:
                 resolved_abs = str(pathlib.Path(abs_path).resolve())
@@ -987,7 +966,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             rel_path = os.path.relpath(abs_path, self.repository_root_path)
         except ValueError:
             return "<unresolved_path>"
-        if rel_path.startswith(".."):
+        if PathUtils.has_parent_segment(rel_path):
             return "<unresolved_path>"
         return rel_path
 
@@ -1020,7 +999,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         if matched_folder is None:
             matched_folder, scope_abs_path = self._match_workspace_folder(scope_abs_path)
         if not is_trusted:
-            if matched_folder is None or self._has_symlink_or_junction_on_path(matched_folder, scope_abs_path):
+            if matched_folder is None or self._has_symlink_or_junction_on_path(matched_folder, scope_abs_path, include_root=True):
                 raise ValueError(f"Path {scope_abs_path} is outside of configured workspaces or traverses a symlink/junction.")
             self.PathWorkspaceStatus.from_abs_resolved_path(pathlib.Path(scope_abs_path).resolve(), self).check_within_workspace_or_raise()
         else:
@@ -1046,7 +1025,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                     ws_rel = os.path.relpath(scope_abs_path, matched_folder)
                 except ValueError:
                     ws_rel = ""
-                if ws_rel and ws_rel != "." and not ws_rel.startswith(".."):
+                if ws_rel and ws_rel != "." and not PathUtils.has_parent_segment(ws_rel):
                     if self.is_ignored_path(ws_rel, check_path_for_ignored_dirnames=True, root_path=matched_folder):
                         raise ValueError(f"Path is ignored: {query.scope_relative_path}")
 
@@ -1366,7 +1345,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                     continue
 
             if not is_trusted:
-                if self._has_symlink_or_junction_on_path(matched_folder, abs_path):
+                if self._has_symlink_or_junction_on_path(matched_folder, abs_path, include_root=True):
                     dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
                     has_unexpected_drops = True
                     continue
@@ -1389,12 +1368,13 @@ class MatlabLanguageServer(SolidLanguageServer):
                 has_unexpected_drops = True
                 continue
 
-            if query.scope_kind == "workspace" and rel_path.startswith(".."):
+            outside_repository = PathUtils.has_parent_segment(rel_path)
+            if query.scope_kind == "workspace" and outside_repository:
                 dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
                 has_unexpected_drops = True
                 continue
 
-            if not rel_path.startswith(".."):
+            if not outside_repository:
                 if self.is_ignored_path(rel_path, check_path_for_ignored_dirnames=True):
                     dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=rel_path, reason="ignored_path"))
                     has_unexpected_drops = True
@@ -1404,7 +1384,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                     ws_rel_path = os.path.relpath(abs_path, matched_folder)
                 except ValueError:
                     ws_rel_path = ""
-                if ws_rel_path and not ws_rel_path.startswith(".."):
+                if ws_rel_path and not PathUtils.has_parent_segment(ws_rel_path):
                     if self.is_ignored_path(ws_rel_path, check_path_for_ignored_dirnames=True, root_path=matched_folder):
                         dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=ws_rel_path, reason="ignored_path"))
                         has_unexpected_drops = True

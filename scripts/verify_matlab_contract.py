@@ -1,5 +1,5 @@
 """
-Cross-repository release gate verifying paired Serena <-> MATLAB-language-server protocol v24 contract.
+Cross-repository release gate verifying paired Serena <-> MATLAB-language-server protocol contract.
 
 Requires clean committed source trees in both repositories, validates both shared fixture files
 and their protocolVersion, builds the selected server bundle (`npm run package`), hashes the built
@@ -24,7 +24,13 @@ import tempfile
 import xml.etree.ElementTree as ET
 from typing import Any
 
-PROTOCOL_VERSION = 24
+# load the client and test data from this checkout when invoked as a script
+if __name__ == "__main__":
+    _ROOT = pathlib.Path(__file__).resolve().parents[1]
+    sys.path[:0] = [str(_ROOT), str(_ROOT / "src")]
+
+from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION as PROTOCOL_VERSION
+from test.solidlsp.matlab.contract_fixtures import MatlabContractFixture
 
 _SHAPE_MODES = ("sampled", "counts")
 
@@ -105,6 +111,11 @@ REQUIRED_TESTS += (
         for operation in ("field_path", *_SHAPE_MODES)
         for read in ("dynamic", "literal")
         for cause in ("workspace_discovery", "release_unavailable")
+    ),
+    *(
+        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_counts[{mode}-{case}]"
+        for mode in _SHAPE_MODES
+        for case in ("dot-admitted", "dot-ignored")
     ),
 )
 
@@ -200,33 +211,19 @@ def _validate_prerequisites(serena_root: pathlib.Path, server_repo: pathlib.Path
 
     npm_path = _resolve_npm_executable()
 
-    source_rev_fixture = server_repo / "tests" / "fixtures" / f"matlab-source-revision-v{PROTOCOL_VERSION}.json"
-    navigation_fixture = server_repo / "tests" / "fixtures" / f"matlab-navigation-v{PROTOCOL_VERSION}.json"
     required_server_files = (
         ("TypeScript producer harness", server_repo / "tests" / "helpers" / "querySymbolsHarness.ts"),
         ("TypeScript symbol-query stdio harness", server_repo / "tests" / "helpers" / "querySymbolsStdioHarness.ts"),
         ("TypeScript field-analysis stdio harness", server_repo / "tests" / "helpers" / "fieldAnalysisStdioHarness.ts"),
         ("TypeScript navigation stdio harness", server_repo / "tests" / "helpers" / "navigationStdioHarness.ts"),
-        (f"shared v{PROTOCOL_VERSION} source-revision fixture file", source_rev_fixture),
-        (f"shared v{PROTOCOL_VERSION} navigation fixture file", navigation_fixture),
         ("tsx CLI", server_repo / "node_modules" / "tsx" / "dist" / "cli.mjs"),
     )
     for label, path in required_server_files:
         if not path.is_file():
             raise RuntimeError(f"Required {label} missing at {path}.")
 
-    for fixture_path in (source_rev_fixture, navigation_fixture):
-        try:
-            fixture_data = json.loads(fixture_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            raise RuntimeError(f"Failed to parse shared fixture JSON at {fixture_path}: {exc}") from exc
-        if not isinstance(fixture_data, dict):
-            raise RuntimeError(f"Shared fixture at {fixture_path} must be a JSON object.")
-        fixture_version = fixture_data.get("protocolVersion")
-        if type(fixture_version) is not int or fixture_version != PROTOCOL_VERSION:
-            raise RuntimeError(
-                f"Shared fixture {fixture_path} has invalid protocolVersion {fixture_version!r}; expected integer {PROTOCOL_VERSION}."
-            )
+    for fixture in MatlabContractFixture:
+        fixture.load(server_repo)
 
     # Resolve each required test module path directly from its node ID.
     seen_test_files: set[pathlib.Path] = set()
@@ -411,7 +408,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Built bundle:                    {bundle_path} (sha256={bundle_sha_before})")
 
         # 4. Execute all required paired tests against the built bundle.
+        # prefer the checkout recorded in the receipt over any other editable installation
         env = os.environ.copy()
+        client_src = str(serena_root / "src")
+        inherited_path = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = os.pathsep.join((client_src, inherited_path)) if inherited_path else client_src
         env["SERENA_TEST_MATLAB_SERVER_SCRIPT"] = str(bundle_path)
 
         with tempfile.TemporaryDirectory(prefix=f"serena-matlab-v{PROTOCOL_VERSION}-gate-") as tmp_dir:

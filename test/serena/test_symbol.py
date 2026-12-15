@@ -2159,7 +2159,7 @@ class TestMatlabSourceRevisionEdits:
 
         from serena.code_editor import LanguageServerCodeEditor
         from serena.config.serena_config import LineEnding
-        from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+        from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabLanguageServer
         from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 
         ls = MatlabLanguageServer.__new__(MatlabLanguageServer)
@@ -2179,7 +2179,7 @@ class TestMatlabSourceRevisionEdits:
         ls._abs_workspace_folders_additional = []
         ls._abs_workspace_folders_all = [str(tmp_path)]
         ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(
-            version=MatlabLanguageServer._MatlabAnalysisProtocolSession.PROTOCOL_VERSION,
+            version=MATLAB_ANALYSIS_PROTOCOL_VERSION,
             index_workspace=True,
         )
         ls.is_ignored_path = lambda _rel, **_kwargs: False
@@ -3221,23 +3221,6 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
             retriever.get_struct_shape.assert_called_once_with(target, max_depth=3, site_mode=expected.site_mode)
     mock_project.validate_relative_path.assert_called_with("run.m", require_not_ignored=True)
 
-    # H4: LspApi.get_struct_shape rejects '..' traversal, absolute paths, and ignored/untrusted symlinked paths BEFORE read_file!
-    import os
-
-    retriever.get_struct_shape.reset_mock()
-    for bad_rel in ("../outside.m", "sub/../run.m", os.path.abspath("run.m")):
-        with pytest.raises(ValueError):
-            api.get_struct_shape(relative_path=bad_rel, regex=r"(cfg)", site_mode="counts")
-    assert retriever.get_struct_shape.call_count == 0
-
-    mock_project.validate_relative_path.side_effect = ValueError("Path ignored/secret.m is ignored")
-    with (
-        patch.object(api, "_create_symbol_retriever", return_value=retriever),
-        pytest.raises(ValueError, match="ignored"),
-    ):
-        api.get_struct_shape(relative_path="ignored/secret.m", regex=r"(cfg)", site_mode="counts")
-    assert retriever.get_struct_shape.call_count == 0
-
 
 @pytest.mark.parametrize(
     ("prefix", "body", "suffix", "line", "column"),
@@ -3347,14 +3330,94 @@ def test_field_queries_reject_replaced_scope(tmp_path: Path, method: str) -> Non
         getattr(api, method)(path.name, r"cfg\.(value)", containing_symbol_name_path="run", **options)
 
 
-def test_lsp_api_get_struct_shape_rejects_untrusted_symlink_before_read(tmp_path) -> None:
-    """H4: Real filesystem untrusted internal symlink/junction is rejected by LspApi.get_struct_shape before reading/opening."""
+def _untrusted_struct_api(root: Path):
+    """Create a real project, MATLAB navigation and struct decoder with a simulated transport."""
+    from serena.config.serena_config import ProjectConfig, SerenaConfig
+    from serena.repl.api.lsp_api import LspApi
+    from solidlsp.ls_config import LanguageServerId
+
+    project = Project(
+        project_root=str(root),
+        project_config=ProjectConfig(
+            project_name="structs",
+            language_servers=[LanguageServerId.MATLAB],
+            ignored_paths=["ignored/"],
+            ignore_all_files_in_gitignore=False,
+        ),
+        serena_config=SerenaConfig(trusted_project_path_patterns=[]).with_headless_mode_overrides(),
+    )
+    ls, transport, _, _ = TestMatlabSourceRevisionEdits._build_matlab_edit_harness(root)
+    manager = MagicMock()
+    manager.get_language_server.return_value = ls
+    project.language_server_manager = manager
+    agent = MagicMock()
+    agent.get_active_project_or_raise.return_value = project
+    return LspApi(agent), transport
+
+
+def test_struct_shape_in_dot_prefixed_directory(tmp_path: Path) -> None:
+    """A directory named ..data is an ordinary source directory in an untrusted project."""
+    import hashlib
+
+    path = tmp_path / "..data" / "run.m"
+    path.parent.mkdir()
+    source = b"function s = run()\ns = struct();\nend\n"
+    path.write_bytes(source)
+    api, transport = _untrusted_struct_api(tmp_path)
+    transport.send_request.return_value = {
+        "outcome": "analyzed",
+        "workspaceScope": "closed_world_indexed_workspace",
+        "sources": [{"uri": path.as_uri(), "lifecycleState": "closed", "rawByteSha256": hashlib.sha256(source).hexdigest()}],
+        "query": {
+            "sourceId": 0,
+            "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 1}},
+            "rootVariable": "s",
+            "segments": [],
+            "enclosingScope": "run",
+            "origins": [],
+        },
+        "maxDepth": 4,
+        "truncatedByDepth": False,
+        "unresolvedCandidateCount": 0,
+        "coverageCauses": [],
+        "fields": {},
+        "unresolvedCandidates": [],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    result = api.get_struct_shape("..data/run.m", r"(s) = struct", site_mode="counts").result
+    assert result.status == "complete"
+    assert result.query is not None and Path(result.query.relative_path) == Path("..data/run.m")
+    transport.send_request.assert_called_once()
+
+
+def test_struct_shape_rejects_disallowed_paths_before_read(tmp_path: Path) -> None:
+    """Check real path admission before reading a source or asking for a symbol."""
+    from unittest.mock import patch
+
+    root = tmp_path / "repo"
+    (root / "ignored").mkdir(parents=True)
+    (root / "sub").mkdir()
+    source = b"function s = run()\ns = struct();\nend\n"
+    for directory in (tmp_path, root, root / "ignored"):
+        (directory / "run.m").write_bytes(source)
+    api, transport = _untrusted_struct_api(root)
+    with patch("builtins.open", side_effect=AssertionError("Read a rejected source")):
+        for path in ("../run.m", "sub/../run.m", str(root / "run.m")):
+            with pytest.raises(ValueError):
+                api.get_struct_shape(path, r"(s) = struct", site_mode="counts")
+        with pytest.raises(ValueError, match="ignored"):
+            api.get_struct_shape("ignored/run.m", r"(s) = struct", site_mode="counts")
+    transport.send_request.assert_not_called()
+
+
+@pytest.mark.parametrize("scope", [None, "ok"])
+def test_lsp_api_get_struct_shape_rejects_untrusted_symlink_before_read(tmp_path: Path, scope: str | None) -> None:
+    """Reject an untrusted link before reading the source or selecting a scope."""
     import os
     import subprocess
     import sys
     from unittest.mock import patch
-
-    from serena.repl.api.lsp_api import LspApi
 
     repo_root = tmp_path / "repo"
     real_dir = repo_root / "real_dir"
@@ -3381,28 +3444,13 @@ def test_lsp_api_get_struct_shape_rejects_untrusted_symlink_before_read(tmp_path
     if not created_link:
         pytest.skip("Unable to create directory symlink or junction on this host")
 
-    mock_project = MagicMock()
-    mock_project.project_root = str(repo_root)
-    mock_project.is_trusted.return_value = False
-    mock_project.validate_relative_path.return_value = None
-
-    mock_agent = MagicMock()
-    mock_agent.get_active_project_or_raise.return_value = mock_project
-    mock_agent.get_language_backend.return_value.is_lsp.return_value = True
-
-    fake_editor = MagicMock()
-    fake_retriever = MagicMock()
-    api = LspApi(mock_agent)
-
+    api, transport = _untrusted_struct_api(repo_root)
     with (
-        patch.object(api, "_create_symbol_retriever", return_value=fake_retriever),
-        patch.object(api, "_create_ls_code_editor", return_value=fake_editor),
+        patch("builtins.open", side_effect=AssertionError("Read a linked source")),
         pytest.raises(ValueError, match="symlink/junction"),
     ):
-        api.get_struct_shape(relative_path="linked_dir/ok.m", regex=r"(s)", site_mode="counts")
-
-    assert fake_editor.read_file.call_count == 0
-    assert fake_retriever.get_struct_shape.call_count == 0
+        api.get_struct_shape("linked_dir/ok.m", r"(s) = struct", containing_symbol_name_path=scope, site_mode="counts")
+    transport.send_request.assert_not_called()
 
 
 def test_find_referencing_symbols_with_status_preserves_uncertainty_when_kind_filter_empties_references() -> None:

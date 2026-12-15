@@ -19,7 +19,7 @@ from serena.config.serena_config import LineEnding
 from serena.ls_manager import LanguageServerFileChangeNotifier
 from serena.repl.api.lsp_api import LspApi
 from solidlsp import SolidLanguageServer, ls_types
-from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabLanguageServer
 from solidlsp.ls import (
     CommittedSyncFailedError,
     FreshnessResult,
@@ -458,7 +458,7 @@ def _make_started_matlab_ls(
             "documentSymbolProvider": True,
             "hoverProvider": True,
             "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
-            "experimental": {"matlabAnalysisProtocol": {"version": 24}},
+            "experimental": {"matlabAnalysisProtocol": {"version": MATLAB_ANALYSIS_PROTOCOL_VERSION}},
         }
     }
 

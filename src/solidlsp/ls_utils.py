@@ -658,6 +658,16 @@ class PathUtils:
         return str(Path(path).absolute().as_uri())
 
     @staticmethod
+    def has_parent_segment(path: str) -> bool:
+        """Check for a parent directory component before resolving the path."""
+        return os.pardir in PurePath(path).parts
+
+    @staticmethod
+    def is_clean_relative_path(path: str) -> bool:
+        """Require a nonempty relative path without parent components in either separator style."""
+        return bool(path) and not os.path.isabs(path) and not PathUtils.has_parent_segment(path.replace("\\", "/"))
+
+    @staticmethod
     def is_glob_pattern(pattern: str) -> bool:
         """Check if a pattern contains glob-specific characters."""
         return any(c in pattern for c in "*?[]!")

@@ -429,8 +429,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     # ------------------------------------------------------------------
 
     def _admit_local_input_path(self, relative_file_path: str) -> tuple[str, str, str]:
-        raw_posix = relative_file_path.replace("\\", "/")
-        if not relative_file_path or os.path.isabs(relative_file_path) or ".." in pathlib.PurePosixPath(raw_posix).parts:
+        if not PathUtils.is_clean_relative_path(relative_file_path):
             raise ValueError(f"relative_file_path must be a clean repository-relative path without '..': {relative_file_path!r}")
 
         repo_root = self._ls.repository_root_path
@@ -450,7 +449,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 raise ValueError(f"Path {relative_file_path!r} is outside the configured workspaces.")
 
             # a trusted link can redirect a selection to a different physical folder
-            if not is_trusted and self._ls._has_symlink_or_junction_on_path(repo_root, abs_path):
+            if not is_trusted and self._ls._has_symlink_or_junction_on_path(repo_root, abs_path, include_root=True):
                 raise ValueError(f"Path {relative_file_path!r} traverses a symlink/junction in an untrusted project.")
             resolved_abs = str(pathlib.Path(abs_path).resolve())
             if not self._ls._is_path_within_folder(resolved_abs, resolved_root):

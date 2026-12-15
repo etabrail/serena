@@ -9,7 +9,6 @@ import os
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
-from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
 
 from serena.code_editor import LanguageServerCodeEditor
@@ -40,7 +39,6 @@ from serena.tools import (
     RestartLanguageServerTool,
     SafeDeleteSymbol,
 )
-from serena.util.file_system import is_symlink_or_junction
 from serena.util.text_utils import LineType, MatchedConsecutiveLines, TextLine, TextOutputUtils, find_text_coordinates
 from solidlsp.ls import (
     FieldPathCompletenessStatus,
@@ -2201,38 +2199,9 @@ class LspApi(FacadeApi):
         """
         StructShapeResult.validate_options(max_depth, site_mode)
         project = self._get_project()
-        raw_posix = relative_path.replace("\\", "/")
-        if os.path.isabs(relative_path) or ".." in PurePosixPath(raw_posix).parts:
+        if not PathUtils.is_clean_relative_path(relative_path):
             raise ValueError(f"{relative_path=} must be a clean repository-relative path without '..' segments")
         project.validate_relative_path(relative_path, require_not_ignored=True)
-        project_root = getattr(project, "project_root", None)
-        if isinstance(project_root, str) and not project.is_trusted():
-            abs_target = os.path.normpath(os.path.join(project_root, relative_path))
-            if is_symlink_or_junction(project_root):
-                raise ValueError(f"Project root {project_root!r} traverses a symlink/junction in an untrusted project")
-            try:
-                rel_clean = os.path.relpath(abs_target, project_root)
-            except ValueError as exc:
-                raise ValueError(f"{relative_path=} points outside the project root ({project_root})") from exc
-            if rel_clean.startswith(".."):
-                raise ValueError(f"{relative_path=} points outside the project root ({project_root})")
-            cur = project_root
-            if rel_clean != ".":
-                for part in Path(rel_clean).parts:
-                    if part in ("", "."):
-                        continue
-                    cur = os.path.join(cur, part)
-                    if is_symlink_or_junction(cur):
-                        raise ValueError(f"Path {relative_path!r} traverses a symlink/junction in an untrusted project")
-            try:
-                resolved_target = os.path.realpath(abs_target)
-                resolved_root = os.path.realpath(project_root)
-                if os.path.commonpath([os.path.normcase(resolved_root), os.path.normcase(resolved_target)]) != os.path.normcase(
-                    resolved_root
-                ):
-                    raise ValueError(f"Path {relative_path!r} resolves outside the project root in an untrusted project")
-            except OSError as exc:
-                raise ValueError(f"Path {relative_path!r} cannot be resolved safely: {exc}") from exc
         project.ls_sync_file_system_changes()
         symbol_retriever = self._create_symbol_retriever()
 
