@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, cast, get_args
 
 from solidlsp import ls_types
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
-from solidlsp.language_servers.matlab_struct_shape import MatlabStructShapeDecoder, ShapeSample
+from solidlsp.language_servers.matlab_struct_shape import MatlabStructShapeDecoder
 from solidlsp.ls import (
     DroppedReferenceLocation,
     FieldAnalysisCoverage,
@@ -72,10 +72,10 @@ class _FieldFile:
 
 @dataclass(frozen=True, kw_only=True)
 class _BoundContext:
-    """Retain the source index even when project policy excludes the context."""
+    """An admitted site context and its file for range verification."""
 
-    source_id: int
-    value: FieldSiteContext | DroppedReferenceLocation
+    source: _FieldFile
+    context: FieldSiteContext
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -172,8 +172,7 @@ class MatlabFieldAnalysisDecoder:
         self._ls = language_server
         self._target = target
         self._dropped_locations: list[DroppedReferenceLocation] = []
-        self._admitted: list[_FieldFile | DroppedReferenceLocation] = []
-        self._files: dict[str, _FieldFile] = {}
+        self._source_cache: dict[int, _FieldFile | DroppedReferenceLocation] = {}
         self._next_context_id = 0
 
     def _begin(self, response: object, method: str) -> dict[str, Any] | _UnsupportedFieldAnalysis:
@@ -214,19 +213,17 @@ class MatlabFieldAnalysisDecoder:
         return self._ls._MatlabWireValidators._parse_string_list(value, field_name, allow_none=False, rpc_name=self._method)
 
     def _source(self, source_id: object) -> _FieldFile | DroppedReferenceLocation:
-        """Admit each referenced source once in order of first use."""
-        if type(source_id) is not int or not 0 <= source_id < len(self._uris) or source_id > len(self._admitted):
+        """Cache one admission decision per referenced source ID."""
+        if type(source_id) is not int or not 0 <= source_id < len(self._uris):
             raise SolidLSPException(f"Invalid {self._method} response: invalid sourceId.")
-        if source_id == len(self._admitted):
+        if source_id not in self._source_cache:
             uri = self._uris[source_id]
             absolute, relative, reason = self._ls._normalize_workspace_file_uri(uri, require_exists=False)
             if reason is not None or absolute is None or relative is None:
-                self._admitted.append(DroppedReferenceLocation(uri="", reason=reason or "invalid_item"))
+                self._source_cache[source_id] = DroppedReferenceLocation(uri="", reason=reason or "invalid_item")
             else:
-                admitted = _FieldFile(snapshot=self._sources.admit(uri, absolute, relative))
-                self._files[uri] = admitted
-                self._admitted.append(admitted)
-        return self._admitted[source_id]
+                self._source_cache[source_id] = _FieldFile(snapshot=self._sources.admit(uri, absolute, relative))
+        return self._source_cache[source_id]
 
     def _location(self, source_id: object, location: ls_types.Range) -> SymbolSourceSnapshot | None:
         source = self._source(source_id)
@@ -238,7 +235,7 @@ class MatlabFieldAnalysisDecoder:
 
     def _check_source_coverage(self) -> None:
         """Check all references, including locations excluded by project policy."""
-        if len(self._admitted) != len(self._uris) or self._next_context_id != len(self._contexts):
+        if len(self._source_cache) != len(self._uris) or self._next_context_id != len(self._contexts):
             raise SolidLSPException(f"Invalid {self._method} response: unreferenced source or site context.")
 
     def _parse_query(self, raw: object, *, allow_root: bool) -> FieldSelection | None:
@@ -255,6 +252,8 @@ class MatlabFieldAnalysisDecoder:
         if (not allow_root and not segments) or not all(segments):
             raise SolidLSPException(f"Invalid {self._method} response: invalid query.segments.")
 
+        if item["sourceId"] != 0:
+            raise SolidLSPException(f"Invalid {self._method} response: query must reference sourceId 0.")
         source = self._location(item["sourceId"], location)
         if source is None:
             return None
@@ -270,7 +269,7 @@ class MatlabFieldAnalysisDecoder:
             origins=tuple(origins),
         )
 
-    def _parse_site_contexts(self, raw: object) -> list[_BoundContext]:
+    def _parse_site_contexts(self, raw: object) -> list[_BoundContext | DroppedReferenceLocation]:
         """Bind each distinct context to its source without counting it as an occurrence."""
         if not isinstance(raw, list):
             raise SolidLSPException(f"Invalid {self._method} response: siteContexts must be a list.")
@@ -278,7 +277,7 @@ class MatlabFieldAnalysisDecoder:
         # validate the complete context identity even for files excluded by project policy
         required = {"sourceId", "expression", "enclosingScope", "syntaxKind", "conditional"}
         seen: set[tuple[int, str, str, str, bool, str | None]] = set()
-        contexts: list[_BoundContext] = []
+        contexts: list[_BoundContext | DroppedReferenceLocation] = []
         for index, raw_item in enumerate(raw):
             if not isinstance(raw_item, dict) or raw_item.keys() not in (required, required | {"viaHelper"}):
                 raise SolidLSPException(f"Invalid {self._method} response: unexpected keys in siteContexts[{index}].")
@@ -306,7 +305,7 @@ class MatlabFieldAnalysisDecoder:
 
             # keep excluded contexts free of source text
             if isinstance(source, DroppedReferenceLocation):
-                contexts.append(_BoundContext(source_id=source_id, value=source))
+                contexts.append(source)
                 continue
             context = FieldSiteContext(
                 uri=source.snapshot.uri,
@@ -317,7 +316,7 @@ class MatlabFieldAnalysisDecoder:
                 conditional=conditional,
                 via_helper=helper,
             )
-            contexts.append(_BoundContext(source_id=source_id, value=context))
+            contexts.append(_BoundContext(source=source, context=context))
         return contexts
 
     def _resolve_site(self, item: dict[str, Any], label: str) -> FieldSite | None:
@@ -327,25 +326,23 @@ class MatlabFieldAnalysisDecoder:
         if context_id == self._next_context_id:
             self._next_context_id += 1
 
-        context = self._contexts[context_id].value
+        bound = self._contexts[context_id]
         location = self._validate_range(item["range"], label)
-        if isinstance(context, DroppedReferenceLocation):
-            self._dropped_locations.append(context)
+        if isinstance(bound, DroppedReferenceLocation):
+            self._dropped_locations.append(bound)
             return None
-        self._files[context.uri].ranges.append(location)
-        return FieldSite(context=context, range=location)
+        bound.source.ranges.append(location)
+        return FieldSite(context=bound.context, range=location)
 
     def admit_shape_source(self, source_id: int) -> bool:
         """Register a contributing revision even when it has no sampled sites."""
         return isinstance(self._source(source_id), _FieldFile)
 
-    def read_shape_site(self, raw: object, label: str) -> ShapeSample:
+    def read_shape_site(self, raw: object, label: str) -> FieldSite | None:
         """Resolve one sampled shape site or account for its exclusion."""
         if not isinstance(raw, dict) or raw.keys() != {"contextId", "range"}:
             raise SolidLSPException(f"Invalid {self._method} response: malformed site in {label}.")
-        item = cast(dict[str, Any], raw)
-        site = self._resolve_site(item, label)
-        return ShapeSample(source_id=self._contexts[item["contextId"]].source_id, site=site)
+        return self._resolve_site(cast(dict[str, Any], raw), label)
 
     def _parse_occurrences(self, raw_items: object, label: str) -> tuple[list[FieldUsageSite], int]:
         if not isinstance(raw_items, list):
@@ -434,12 +431,14 @@ class MatlabFieldAnalysisDecoder:
     def _verify_sources(self, *, include_snippets: bool = False) -> dict[str, dict[int, str]]:
         """Verify each admitted source once and retain only requested lines."""
         snippets: dict[str, dict[int, str]] = {}
-        for uri, admitted in self._files.items():
+        for admitted in self._source_cache.values():
+            if isinstance(admitted, DroppedReferenceLocation):
+                continue
             buffer = self._ls.find_open_buffer_for_path(admitted.snapshot.absolute_path)
             view = SymbolSourceVerifier.read_verified_source(admitted.snapshot, buffer)
             lines = admitted.verify(view, self._method, include_snippets=include_snippets)
             if lines:
-                snippets[uri] = lines
+                snippets[admitted.snapshot.uri] = lines
         return snippets
 
     def _parse_unresolved_candidates(self, raw_candidates: list[Any]) -> list[FieldPathUnresolvedCandidate]:

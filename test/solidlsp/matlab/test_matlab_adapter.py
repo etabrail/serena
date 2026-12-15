@@ -34,7 +34,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 22}},
+        "experimental": {"matlabAnalysisProtocol": {"version": 23}},
     }
     caps.update(overrides)
     return caps
@@ -337,7 +337,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 22}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 23}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -405,7 +405,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v22_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_v23_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -465,12 +465,12 @@ def test_matlab_protocol_handshake_accepts_v22_and_serves_workspace_configuratio
         *[
             (
                 {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": version}})},
-                "expected exact version 22",
+                "expected exact version 23",
             )
-            for version in (*range(1, 22), 23, True, "22", 22.5)
+            for version in (*range(1, 23), 24, True, "23", 23.5)
         ],
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 22, "extra": True}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 23, "extra": True}})},
             "malformed",
         ),
         (
@@ -2908,7 +2908,7 @@ def _field_producer_response(tmp_path: pathlib.Path) -> tuple[MatlabLanguageServ
         "invalid_escape",
         "raw_tab",
         "encoded_backslash",
-        "unordered_sources",
+        "nonzero_query_source",
         "wrong_target",
         "mixed_record",
         "bad_digest",
@@ -2939,7 +2939,7 @@ def test_field_path_requires_verified_locations(tmp_path: pathlib.Path, case: st
         sources.append(sources[1].copy())
     elif case == "duplicate_alias":
         sources.append({**sources[1], "uri": producer.as_uri().replace("/make.m", "/%6Dake.m")})
-    elif case == "unordered_sources":
+    elif case == "nonzero_query_source":
         sources.reverse()
         response["query"]["sourceId"] = 1
         response["siteContexts"][0]["sourceId"] = 0
@@ -5542,8 +5542,9 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     ignored_dir.mkdir(exist_ok=True)
     ignored_file = ignored_dir / "hidden.m"
     outside_file = tmp_path / "outside.m"
-    for f in (cfg_file, use_file, linked_read, ignored_file, outside_file):
+    for f in (cfg_file, linked_read, ignored_file, outside_file):
         f.write_text("cfg.channel.cfoMax = 1;\n", encoding="utf-8")
+    use_file.write_text("out = cfg.channel.cfoMax;\n" * 3 + "ok = isfield(cfg.channel, 'cfoMax');\n", encoding="utf-8")
     linked_prod.write_text("cfg.channel.cfoMax = 1;\ncfg.channel.cfoMax = 2;\n", encoding="utf-8")
     candidate_file = repo_root / "dynamic.m"
     candidate_file.write_text("".join(f"s.(k{i});\n" for i in range(40)), encoding="utf-8")
@@ -5589,7 +5590,6 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
                 "consumed": "required",
                 "hasExistenceCheck": False,
                 "status": "complete",
-                "countsBySource": [],
                 "producers": [],
                 "readers": [],
                 "existenceChecks": [],
@@ -5599,10 +5599,6 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
                         "consumed": "required",
                         "hasExistenceCheck": True,
                         "status": "complete",
-                        "countsBySource": [
-                            {"sourceId": 0, "producers": 1, "readers": 0, "existenceChecks": 0},
-                            {"sourceId": 1, "producers": 0, "readers": 1, "existenceChecks": 1},
-                        ],
                         "producers": [{"contextId": 0, "range": r0}],
                         "readers": [{"contextId": 1, "range": r0}],
                         "existenceChecks": [{"contextId": 2, "range": r0}],
@@ -5633,6 +5629,27 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     assert child.producers[0].context.relative_path == "cfg.m"
     assert child.readers[0].context.syntax_kind == "dotted_read"
     assert child.existence_checks[0].context.syntax_kind == "isfield_literal"
+    assert (child.producer_count, child.reader_count, child.existence_check_count) == (1, 1, 1)
+
+    # a source with only omitted reads can precede a sampled source in the revision table
+    with_omissions = copy.deepcopy(base_payload)
+    helper = repo_root / "helper.m"
+    helper.write_text("out = cfg.channel.cfoMax;\n", encoding="utf-8")
+    with_omissions["sources"].insert(1, _make_closed_source_record(helper))
+    for context in with_omissions["siteContexts"][1:]:
+        context["sourceId"] = 2
+    value = with_omissions["fields"]["channel"]["children"]["cfoMax"]
+    value["readers"] = [
+        {"contextId": 1, "range": {"start": {"line": i, "character": 6}, "end": {"line": i, "character": 24}}} for i in range(3)
+    ]
+    omission = {"sourceId": 1, "producers": 0, "readers": 1, "existenceChecks": 0}
+    value["omittedBySource"] = [omission]
+    mock_server.send_request.return_value = with_omissions
+    counted = ls.request_struct_shape_with_status(target)
+    assert counted.status == "complete"
+    counted_value = counted.fields["channel"].children["cfoMax"]
+    assert counted_value.reader_count == 4
+    assert [site.context.relative_path for site in counted_value.readers] == ["use.m"] * 3
 
     # keep paths relative to the selected struct
     subtree = copy.deepcopy(base_payload)
@@ -5747,15 +5764,8 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(produced="never")),
         mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(consumed="never")),
         mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(hasExistenceCheck=False)),
-        # check occurrence counts and requested depth
-        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].pop("countsBySource")),
-        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"]["countsBySource"][0].update(producers=True)),
-        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"]["countsBySource"][0].update(producers=0)),
-        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"]["countsBySource"][1].update(sourceId=0)),
-        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"]["countsBySource"][1].update(readers=-1)),
-        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"]["countsBySource"][1].update(sourceId=9)),
-        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"]["countsBySource"][0].update(sourceId=False)),
-        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"]["countsBySource"][1].update(readers=0)),
+        # omitting a read requires a full sample of three
+        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(omittedBySource=[omission])),
         mut(lambda d: d.update(maxDepth=1)),
         mut(lambda d: d.update(maxDepth=True)),
         # reject redundant wire values even when they agree with the tree
@@ -5770,11 +5780,21 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         payload["fields"]["channel"]["children"]["cfoMax"]["producers"][0]["contextId"] = invalid_id
         bad_payloads.append(payload)
 
-    # a sampled site must have a matching occurrence in its own source
-    misplaced = copy.deepcopy(base_payload)
-    rows = misplaced["fields"]["channel"]["children"]["cfoMax"]["countsBySource"]
-    rows[0]["readers"], rows[1]["readers"] = 1, 0
-    bad_payloads.append(misplaced)
+    # validate omission rows against the complete sample before project filtering
+    for invalid_rows in (
+        None,
+        [],
+        [omission, omission],
+        [{**omission, "sourceId": False}],
+        [{**omission, "sourceId": 3}],
+        [{**omission, "readers": True}],
+        [{**omission, "readers": 0}],
+        [{**omission, "readers": -1}],
+        [{**omission, "extra": 1}],
+    ):
+        invalid = copy.deepcopy(with_omissions)
+        invalid["fields"]["channel"]["children"]["cfoMax"]["omittedBySource"] = invalid_rows
+        bad_payloads.append(invalid)
 
     # all contexts are referenced, but first use must follow table order
     unordered = copy.deepcopy(base_payload)
@@ -5807,8 +5827,6 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     for context in prod_symlink_payload["siteContexts"]:
         context["sourceId"] += 1
     producer_field = prod_symlink_payload["fields"]["channel"]["children"]["cfoMax"]
-    producer_field["countsBySource"][0].update(sourceId=1, producers=2)
-    producer_field["countsBySource"][1]["sourceId"] = 2
     producer_field["producers"].append({"contextId": 0, "range": r1})
     mock_server.send_request.return_value = prod_symlink_payload
     res_pdrop = ls.request_struct_shape_with_status(target)
@@ -5825,9 +5843,6 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     # 4b. Untrusted project: symlinked reader site inside child -> downgrades child, parent, consumed_status, overall status ONLY (produced stays complete)
     read_symlink_payload = mut(lambda d: d["siteContexts"][2].update(sourceId=2))
     read_symlink_payload["sources"].insert(1, _make_closed_source_record(linked_read))
-    read_counts = read_symlink_payload["fields"]["channel"]["children"]["cfoMax"]["countsBySource"]
-    read_counts[1]["existenceChecks"] = 0
-    read_counts.append({"sourceId": 2, "producers": 0, "readers": 0, "existenceChecks": 1})
     mock_server.send_request.return_value = read_symlink_payload
     res_rdrop = ls.request_struct_shape_with_status(target)
     assert res_rdrop.status == "partial"
@@ -5902,8 +5917,6 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     query_drop_payload["sources"].insert(0, _make_closed_source_record(linked_prod))
     for context in query_drop_payload["siteContexts"]:
         context["sourceId"] += 1
-    for row in query_drop_payload["fields"]["channel"]["children"]["cfoMax"]["countsBySource"]:
-        row["sourceId"] += 1
     mock_server.send_request.return_value = query_drop_payload
     res_qdrop = ls.request_struct_shape_with_status(target)
     assert res_qdrop.status == "unsupported"
@@ -5980,7 +5993,6 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
             "hasExistenceCheck": True,
             "status": "complete",
             "truncatedByDepth": True,
-            "countsBySource": [{"sourceId": 0, "producers": 1, "readers": 0, "existenceChecks": 0}],
             "producers": [{"contextId": 0, "range": r0}],
             "readers": [],
             "existenceChecks": [],
@@ -6050,7 +6062,6 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
             "consumed": "never",
             "hasExistenceCheck": False,
             "status": "complete",
-            "countsBySource": [],
             "producers": [],
             "readers": [],
             "existenceChecks": [],
@@ -6328,7 +6339,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
     }
 
-    # 1. Maintained client sending Serena's real capabilities negotiates protocol v22 and routes custom RPCs
+    # 1. Maintained client sending Serena's real capabilities negotiates protocol v23 and routes custom RPCs
     serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
     srv_ok = spawn_bundle()
     try:
@@ -6339,8 +6350,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 22
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 22}}
+        assert session.version == 23
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 23}}
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
@@ -6386,7 +6397,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         srv_ok.stop()
 
     # 2. Other protocol versions are rejected with InvalidParams
-    for rejected_version in (*range(1, 22), 23):
+    for rejected_version in (*range(1, 23), 24):
         srv_bad = spawn_bundle()
         try:
             with pytest.raises(SolidLSPException) as exc_info:
@@ -7019,11 +7030,11 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         assert "out = obj.Prop + 10;" in helper_file.read_text(encoding="utf-8")
         assert widget_file.read_bytes() == widget_bytes
 
-        # 9. Shared v22 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
-        source_revision_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v22.json"
-        assert source_revision_path.is_file(), f"Shared v22 fixture missing at {source_revision_path}"
+        # 9. Shared v23 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
+        source_revision_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v23.json"
+        assert source_revision_path.is_file(), f"Shared v23 fixture missing at {source_revision_path}"
         revision_fixture = json.loads(source_revision_path.read_text(encoding="utf-8"))
-        assert revision_fixture["protocolVersion"] == 22
+        assert revision_fixture["protocolVersion"] == 23
         vectors = revision_fixture["vectors"]
 
         bom_crlf_vec = vectors["bom_crlf"]
