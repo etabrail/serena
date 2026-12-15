@@ -5633,7 +5633,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
 
     # a source with only omitted reads can precede a sampled source in the revision table
     with_omissions = copy.deepcopy(base_payload)
-    helper = repo_root / "helper.m"
+    helper = repo_root / "worker.m"
     helper.write_text("out = cfg.channel.cfoMax;\n", encoding="utf-8")
     with_omissions["sources"].insert(1, _make_closed_source_record(helper))
     for context in with_omissions["siteContexts"][1:]:
@@ -5792,8 +5792,9 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         [{**omission, "readers": -1}],
         [{**omission, "extra": 1}],
     ):
-        invalid = copy.deepcopy(with_omissions)
-        invalid["fields"]["channel"]["children"]["cfoMax"]["omittedBySource"] = invalid_rows
+        # keep every source referenced by a site independently of the omission rows
+        invalid = copy.deepcopy(base_payload)
+        invalid["fields"]["channel"]["children"]["cfoMax"].update(readers=value["readers"], omittedBySource=invalid_rows)
         bad_payloads.append(invalid)
 
     # all contexts are referenced, but first use must follow table order
