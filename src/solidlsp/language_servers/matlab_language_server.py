@@ -78,7 +78,7 @@ from solidlsp.ls import (
 )
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import InvalidTextLocationError, SolidLSPException, StaleSymbolSourceError
-from solidlsp.ls_utils import PathUtils, TextUtils
+from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, LSPErrorCodes, SymbolInformation
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import (
@@ -794,16 +794,25 @@ class MatlabLanguageServer(SolidLanguageServer):
         def verify(self, view: VerifiedSourceView, method: str, *, include_snippets: bool) -> dict[int, str]:
             """Check exact UTF-16 endpoints and retain only requested source lines."""
             snippets: dict[int, str] = {}
+            cached_line = -1
+            text = ""
+            encoded = b""
             for location in self.ranges:
                 for pos in (location["start"], location["end"]):
                     line, col = pos["line"], pos["character"]
                     try:
-                        _, lines = view.extract_line_window(line, context_lines_before=0, context_lines_after=0)
-                        text = lines[0]
-                        # prevent the standard LSP conversion from clamping an excessive column
-                        if col > len(text.encode("utf-16-le")) // 2:
+                        # A single struct constructor can have hundreds of sites on one line.
+                        if line != cached_line:
+                            _, lines = view.extract_line_window(line, context_lines_before=0, context_lines_after=0)
+                            text = lines[0]
+                            encoded = text.encode("utf-16-le")
+                            cached_line = line
+                        offset = 2 * col
+                        if offset > len(encoded):
                             raise InvalidTextLocationError("column past the end of the line")
-                        TextUtils.utf16_col_to_codepoint_col(text, col)
+                        # A character boundary cannot start on a low surrogate.
+                        if offset < len(encoded) and 0xDC00 <= int.from_bytes(encoded[offset : offset + 2], "little") <= 0xDFFF:
+                            raise InvalidTextLocationError("column splits a UTF-16 surrogate pair")
                     except (StaleSymbolSourceError, InvalidTextLocationError) as exc:
                         raise SolidLSPException(f"Invalid {method} response: invalid UTF-16 position ({line}, {col}): {exc}") from exc
                     if include_snippets and pos is location["start"]:

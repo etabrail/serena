@@ -73,7 +73,7 @@ REQUIRED_TESTS += (
     ),
     *(
         f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_sites[{case}]"
-        for case in ("flat500", "flat501", "assignments", "excluded_helper")
+        for case in ("flat500", "flat501", "assignments420", "assignments", "excluded_helper")
     ),
 )
 

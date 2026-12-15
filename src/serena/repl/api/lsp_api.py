@@ -3,6 +3,7 @@
 The implementation of language server (LSP)-backed operations.
 """
 
+import json
 import logging
 import os
 from collections import Counter, defaultdict
@@ -1006,6 +1007,10 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
 
     def __init__(self, agent: "SerenaAgent", max_answer_chars: int):
         super().__init__(agent, max_answer_chars)
+
+    def _to_json(self, x: Any) -> str:
+        """Omit JSON padding to retain more site details within the answer budget."""
+        return json.dumps(x, ensure_ascii=False, separators=(",", ":"))
 
     class _SiteContexts:
         """Index the admitted contexts of one detailed answer in first-use order."""

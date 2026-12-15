@@ -38,7 +38,10 @@ _REVISION_TEST_NAMES = (
     "test_runtime_matlab_verified_field_snippets",
     "test_runtime_matlab_reference_files",
     *(f"test_runtime_matlab_struct_shape_coverage[{size}]" for size in (39, 40, 41, 80, 500, 501)),
-    *(f"test_runtime_matlab_struct_shape_sites[{case}]" for case in ("flat500", "flat501", "assignments", "excluded_helper")),
+    *(
+        f"test_runtime_matlab_struct_shape_sites[{case}]"
+        for case in ("flat500", "flat501", "assignments420", "assignments", "excluded_helper")
+    ),
 )
 
 _REQUIRED_NAMES = [

@@ -206,16 +206,20 @@ def _check_struct_shape_coverage(result: StructShapeResult, size: int) -> None:
             assert "field_limit=true" in answer
 
 
-_SiteCase = Literal["flat500", "flat501", "assignments", "excluded_helper"]
+_SiteCase = Literal["flat500", "flat501", "assignments420", "assignments", "excluded_helper"]
 
 
 def _site_source(case: _SiteCase) -> str:
     """Construct a wide shape with either shared or distinct producer contexts."""
-    if case == "assignments":
-        body = "cfg = struct();\n" + "\n".join(f"cfg.field{i} = {i};" for i in range(500))
+    if case in ("assignments420", "assignments"):
+        count = 420 if case == "assignments420" else 500
+        body = "cfg = struct();\n" + "\n".join(f"cfg.field{i} = {i};" for i in range(count))
     else:
         count = 501 if case == "flat501" else 500
         args = ", ".join(f"'field{i}', {i}" for i in range(count))
+        # exercise UTF-16 offsets following a non-BMP value in the same constructor
+        if case == "flat501":
+            args = args.replace("'field0', 0", "'field0', '\U0001f680'")
         body = f"cfg = struct({args});"
     return f"function cfg = consumer()\n{body}\nend\n"
 
@@ -224,12 +228,14 @@ def _check_site_contexts(result: StructShapeResult, case: _SiteCase, source: str
     """Check exact locations and resolve displayed references after local filtering."""
     from serena.repl.api.lsp_api import LspApi, LspStructShape, LspStructShapeRenderer
 
-    # use the normal answer budget for the wide constructor
+    # 420 distinct assignments must retain all sites at the default answer limit
     budget = 250_000 if case == "assignments" else 150_000
     warning = LspApi._format_struct_shape_completeness_warning(result)
     answer = LspStructShape(result, LspStructShapeRenderer(MagicMock(), budget), completeness_warning=warning).represent()
     assert len(answer) <= budget
-    rendered = json.loads(answer.split("\n", 1)[1] if warning else answer)
+    body = answer.split("\n", 1)[1] if warning else answer
+    assert body.startswith("{"), answer[:200]
+    rendered = json.loads(body)
     contexts = rendered["site_contexts"]
 
     # only the retained reader contributes to the displayed table
@@ -241,24 +247,27 @@ def _check_site_contexts(result: StructShapeResult, case: _SiteCase, source: str
         assert rendered["dropped_locations_count"] == 2
         return
 
-    assert result.field_count == len(rendered["fields"]) == 500
+    field_count = 420 if case == "assignments420" else 500
+    assert result.field_count == len(rendered["fields"]) == field_count
     assert result.truncated_by_field_limit is (case == "flat501")
     assert result.status == ("partial" if case == "flat501" else "complete")
     if case == "flat501":
         assert "field_limit=true" in answer.split("\n", 1)[0]
-    assert len(contexts) == (500 if case == "assignments" else 1)
+    separate_writes = case in ("assignments420", "assignments")
+    assert len(contexts) == (field_count if separate_writes else 1)
     lines = source.splitlines()
     for name, field in result.fields.items():
         (site,) = field.producers
         (ref,) = rendered["fields"][name]["producers"]
         context = contexts[ref["context_id"]]
         assert context["expression"] == site.context.expression
-        if case == "assignments":
+        if separate_writes:
             line = int(name.removeprefix("field")) + 2
             assert ref["line"] == site.range["start"]["line"] == line
             assert context["expression"] == lines[line].rstrip(";")
         else:
-            column = lines[1].index(f"'{name}'") + 1
+            start = lines[1].index(f"'{name}'") + 1
+            column = len(lines[1][:start].encode("utf-16-le")) // 2
             assert ref == {"context_id": 0, "line": 1}
             assert context["expression"] == lines[1][6:-1]
             assert site.range == {"start": {"line": 1, "character": column}, "end": {"line": 1, "character": column + len(name)}}
@@ -544,7 +553,7 @@ def test_runtime_matlab_struct_shape_coverage(tmp_path: pathlib.Path, size: int)
     _run_paired_field_scenarios("struct_shape", tmp_path, coverage_size=size)
 
 
-@pytest.mark.parametrize("case", ["flat500", "flat501", "assignments", "excluded_helper"])
+@pytest.mark.parametrize("case", ["flat500", "flat501", "assignments420", "assignments", "excluded_helper"])
 def test_runtime_matlab_struct_shape_sites(tmp_path: pathlib.Path, case: _SiteCase) -> None:
     """Preserve distinct field locations and publish only admitted contexts over stdio."""
     _run_paired_field_scenarios("struct_shape", tmp_path, site_case=case)
