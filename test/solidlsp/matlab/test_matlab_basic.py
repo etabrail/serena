@@ -1939,10 +1939,17 @@ class TestMatlabLanguageServerWave9a:
                 for p, e in check_entries
             )
 
+            # select the same field through the literal key of a helper
+            helper = api.find_field_path_usages("+proc/estimateCfo.m", r"getField\(c\.channel, '(cfoMax)', 50\)").result
+            assert helper.query is not None
+            assert helper.query.root_variable == "c"
+            assert helper.query.segments == ("channel", "cfoMax")
+            assert {site.context.relative_path.replace("\\", "/") for site in helper.producers} == prod_files
+
             # 2. Querying `c2.channel.cfoMax` after `validateCfg(c)` sees both defaultConfig AND validateCfg producers
             c2_res = api.find_field_path_usages("+proc/runPipeline.m", r"y2 = c2\.channel\.(cfoMax);").result
             assert c2_res.status == "complete"
-            c2_prod_files = {(o.relative_path or "").replace("\\", "/") for o in c2_res.producers}
+            c2_prod_files = {o.context.relative_path.replace("\\", "/") for o in c2_res.producers}
             assert "+cfg/defaultConfig.m" in c2_prod_files
             assert "+proc/validateCfg.m" in c2_prod_files
 

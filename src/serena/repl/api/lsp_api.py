@@ -44,12 +44,12 @@ from serena.util.file_system import is_symlink_or_junction
 from serena.util.text_utils import LineType, MatchedConsecutiveLines, TextLine, TextOutputUtils, find_text_coordinates
 from solidlsp.ls import (
     FieldPathCompletenessStatus,
-    FieldPathOccurrence,
     FieldPathUsagesResult,
+    FieldSite,
+    FieldSiteContext,
+    FieldUsageSite,
     StructShapeFieldNode,
     StructShapeResult,
-    StructShapeSite,
-    StructShapeSiteContext,
     UnresolvedReferenceCandidate,
 )
 from solidlsp.ls_utils import PathUtils, TextUtils
@@ -789,8 +789,8 @@ class _FieldAnswer:
         """Omit JSON padding so more field data fits within the answer limit."""
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
-    def coverage(self) -> dict[str, Any]:
-        """Return the same coverage for detailed and summary JSON."""
+    def header(self, *, summary: bool = False) -> dict[str, Any]:
+        """Include coverage and either the full selection or its compact target label."""
         res = self.result
         data: dict[str, Any] = {
             "status": res.status,
@@ -809,6 +809,24 @@ class _FieldAnswer:
                 truncated_by_depth=res.truncated_by_depth,
                 truncated_by_field_limit=res.truncated_by_field_limit,
             )
+
+        query = res.query
+        if summary:
+            data["target"] = None
+            if query is not None:
+                data["target"] = f"{query.root_variable}.{query.display_path}" if query.segments else query.root_variable
+            return data
+
+        data["workspace_scope"] = res.workspace_scope
+        if query is not None:
+            data["query"] = {
+                "relative_path": query.relative_path,
+                "line": query.range["start"]["line"],
+                "root_variable": query.root_variable,
+                "segments": query.segments,
+                "enclosing_scope": query.enclosing_scope,
+                "origins": query.origins,
+            }
         return data
 
     def details(self, *, include_expression: bool) -> dict[str, Any]:
@@ -952,32 +970,32 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
 
     @staticmethod
     def _serialize_occurrence(
-        occ: FieldPathOccurrence,
+        occ: FieldUsageSite,
         *,
         include_expression: bool,
         include_snippets: bool,
     ) -> dict[str, Any]:
-        line = occ.range["start"]["line"]
+        context = occ.context
         entry: dict[str, Any] = {
-            "line": line,
-            "scope": occ.enclosing_scope,
-            "syntax_kind": occ.syntax_kind,
+            "line": occ.range["start"]["line"],
+            "scope": context.enclosing_scope,
+            "syntax_kind": context.syntax_kind,
             "match_role": occ.match_role,
-            "conditional": occ.conditional,
+            "conditional": context.conditional,
         }
         if include_expression:
-            entry["expression"] = occ.expression
-        if occ.origin_label:
+            entry["expression"] = context.expression
+        if occ.origin_label is not None:
             entry["origin_label"] = occ.origin_label
-        if occ.via_helper:
-            entry["via_helper"] = occ.via_helper
+        if context.via_helper is not None:
+            entry["via_helper"] = context.via_helper
         if include_snippets and occ.snippet is not None:
             entry["snippet"] = occ.snippet
         return entry
 
     def _serialize_category(
         self,
-        occurrences: list[FieldPathOccurrence],
+        occurrences: list[FieldUsageSite],
         status: FieldPathCompletenessStatus,
         *,
         include_expression: bool,
@@ -985,8 +1003,7 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
     ) -> dict[str, Any]:
         by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for occ in occurrences:
-            file_key = occ.relative_path or occ.uri
-            by_file[file_key].append(
+            by_file[occ.context.relative_path].append(
                 self._serialize_occurrence(
                     occ,
                     include_expression=include_expression,
@@ -1007,20 +1024,8 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
         include_snippets: bool,
     ) -> dict[str, Any]:
         res = obj.result
-        payload: dict[str, Any] = {
-            **_FieldAnswer(res).coverage(),
-            "workspace_scope": res.workspace_scope,
-        }
-        if res.query is not None:
-            payload["query"] = {
-                "relative_path": res.query.relative_path or res.query.uri,
-                "line": res.query.range["start"]["line"],
-                "root_variable": res.query.root_variable,
-                "field_path": list(res.query.field_path),
-                "canonical_path": res.query.canonical_path,
-                "enclosing_scope": res.query.enclosing_scope,
-                "origins": list(res.query.origins),
-            }
+        answer = _FieldAnswer(res)
+        payload = answer.header()
         payload["producers"] = self._serialize_category(
             res.producers,
             res.producer_status,
@@ -1039,7 +1044,7 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
             include_expression=include_expression,
             include_snippets=include_snippets,
         )
-        payload.update(_FieldAnswer(res).details(include_expression=include_expression))
+        payload.update(answer.details(include_expression=include_expression))
         return payload
 
     def _bodies(self, obj: LspFieldPathUsages) -> Iterator[str]:
@@ -1049,16 +1054,15 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
         compact = self._build_payload(obj, include_expression=False, include_snippets=False)
         yield f"Compact field-path usages:\n{_FieldAnswer.to_json(compact)}"
 
-        def counts(occurrences: list[FieldPathOccurrence], status: FieldPathCompletenessStatus) -> dict[str, Any]:
+        def counts(occurrences: list[FieldUsageSite], status: FieldPathCompletenessStatus) -> dict[str, Any]:
             return {
                 "status": status,
                 "count": len(occurrences),
-                "per_file": dict(Counter(occ.relative_path or occ.uri for occ in occurrences)),
+                "per_file": dict(Counter(occ.context.relative_path for occ in occurrences)),
             }
 
         summary = {
-            **_FieldAnswer(res).coverage(),
-            "canonical_path": res.query.canonical_path if res.query is not None else None,
+            **_FieldAnswer(res).header(summary=True),
             "producers": counts(res.producers, res.producer_status),
             "readers": counts(res.readers, res.reader_status),
             "existence_checks": counts(res.existence_checks, res.existence_check_status),
@@ -1099,9 +1103,9 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
         """Index the admitted contexts of one detailed answer in first-use order."""
 
         def __init__(self) -> None:
-            self._ids: dict[StructShapeSiteContext, int] = {}
+            self._ids: dict[FieldSiteContext, int] = {}
 
-        def reference(self, site: StructShapeSite) -> dict[str, int]:
+        def reference(self, site: FieldSite) -> dict[str, int]:
             context_id = self._ids.setdefault(site.context, len(self._ids))
             return {"context_id": context_id, "line": site.range["start"]["line"]}
 
@@ -1145,23 +1149,13 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
 
     def _build_payload(self, obj: LspStructShape, *, include_sites: bool) -> dict[str, Any]:
         res = obj.result
+        answer = _FieldAnswer(res)
         payload: dict[str, Any] = {
-            **_FieldAnswer(res).coverage(),
+            **answer.header(),
             "produced_status": res.produced_status,
             "consumed_status": res.consumed_status,
-            "workspace_scope": res.workspace_scope,
             "max_depth": res.max_depth,
         }
-        if res.query is not None:
-            payload["query"] = {
-                "relative_path": res.query.relative_path or res.query.uri,
-                "line": res.query.range["start"]["line"],
-                "root_variable": res.query.root_variable,
-                "prefix_path": list(res.query.prefix_path),
-                "canonical_prefix": res.query.canonical_prefix,
-                "enclosing_scope": res.query.enclosing_scope,
-                "origins": list(res.query.origins),
-            }
 
         # index only the sites retained in this rendering
         contexts = self._SiteContexts() if include_sites else None
@@ -1169,7 +1163,7 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
         if contexts is not None:
             payload["site_contexts"] = contexts.serialize()
 
-        payload.update(_FieldAnswer(res).details(include_expression=True))
+        payload.update(answer.details(include_expression=True))
         return payload
 
     @classmethod
@@ -1186,14 +1180,6 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
             if node.children:
                 cls._flatten_fields(node.children, out)
 
-    @staticmethod
-    def _query_target_label(res: StructShapeResult) -> str:
-        if res.query is None:
-            return ""
-        if res.query.canonical_prefix:
-            return f"{res.query.root_variable}.{res.query.canonical_prefix}"
-        return res.query.root_variable
-
     def _bodies(self, obj: LspStructShape) -> Iterator[str]:
         """Prefer the requested tree, then omit sites and flatten field paths."""
         res = obj.result
@@ -1205,10 +1191,9 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
         flat_fields: dict[str, str] = {}
         self._flatten_fields(res.fields, flat_fields)
         flat = {
-            **_FieldAnswer(res).coverage(),
+            **_FieldAnswer(res).header(summary=True),
             "produced_status": res.produced_status,
             "consumed_status": res.consumed_status,
-            "target": self._query_target_label(res) or None,
             "fields": flat_fields,
         }
         yield f"Flat struct shape map:\n{_FieldAnswer.to_json(flat)}"
@@ -2152,6 +2137,8 @@ class LspApi(FacadeApi):
         r"""
         Finds cross-file struct field-path producers, readers, and existence checks for the field access matched by `regex`.
 
+        The selection in ``query.segments`` is relative to ``query.root_variable``.
+        Each occurrence holds its range, match role and shared source context.
         The server returns up to 40 unresolved examples. The total includes omitted and filtered candidates.
         Coverage causes identify affected categories separately from filtered occurrences.
 
@@ -2199,6 +2186,7 @@ class LspApi(FacadeApi):
         Returns the cross-file produced and consumed struct field shape (nested field tree) for the
         struct variable or struct prefix expression matched by `regex`.
 
+        An empty ``query.segments`` selects the root variable. Field paths are relative to the selection.
         The server returns up to 40 unresolved examples. The total includes omitted and filtered candidates.
         Field count describes the returned tree. Field and depth limits are reported separately.
         Coverage causes identify production or consumption limits separately from filtered sites.

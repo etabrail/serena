@@ -1159,10 +1159,11 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
     from solidlsp.ls import (
         FieldAnalysisCoverage,
         FieldCoverageCause,
-        FieldPathOccurrence,
-        FieldPathQueryInfo,
         FieldPathUnresolvedCandidate,
         FieldPathUsagesResult,
+        FieldSelection,
+        FieldSiteContext,
+        FieldUsageSite,
         SolidLanguageServer,
     )
     from solidlsp.navigation import BoundPositionTarget, NavigationPosition
@@ -1199,40 +1200,42 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
         coverage=FieldAnalysisCoverage(causes=(FieldCoverageCause(kind="unresolved_candidates", affects=("reader",)),)),
         unresolved_candidate_count=1,
         unresolved_candidates_received=1,
-        query=FieldPathQueryInfo(
+        query=FieldSelection(
             uri="file:///repo/run.m",
             relative_path="run.m",
             range={"start": {"line": 4, "character": 10}, "end": {"line": 4, "character": 16}},
             root_variable="cfg",
-            field_path=["channel", "cfoMax"],
-            canonical_path="cfg.channel.cfoMax",
+            segments=("channel", "cfoMax"),
             enclosing_scope="run",
-            origins=["defaultConfig:cfg"],
+            origins=("defaultConfig:cfg",),
         ),
         producers=[
-            FieldPathOccurrence(
-                uri="file:///repo/defaultConfig.m",
-                relative_path="defaultConfig.m",
+            FieldUsageSite(
+                context=FieldSiteContext(
+                    uri="file:///repo/defaultConfig.m",
+                    relative_path="defaultConfig.m",
+                    expression="cfg.channel.cfoMax = 100",
+                    enclosing_scope="defaultConfig",
+                    syntax_kind="dotted_write",
+                ),
                 range={"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 22}},
-                expression="cfg.channel.cfoMax = 100",
                 snippet="cfg.channel.cfoMax = 100;",
-                enclosing_scope="defaultConfig",
-                syntax_kind="dotted_write",
                 match_role="exact",
-                conditional=False,
+                origin_label="defaultConfig:cfg",
             )
         ],
         readers=[
-            FieldPathOccurrence(
-                uri="file:///repo/run.m",
-                relative_path="run.m",
+            FieldUsageSite(
+                context=FieldSiteContext(
+                    uri="file:///repo/run.m",
+                    relative_path="run.m",
+                    expression="cfg.channel.cfoMax",
+                    enclosing_scope="run",
+                    syntax_kind="dotted_read",
+                    via_helper="getField",
+                ),
                 range={"start": {"line": 4, "character": 4}, "end": {"line": 4, "character": 22}},
-                expression="cfg.channel.cfoMax",
-                enclosing_scope="run",
-                syntax_kind="dotted_read",
                 match_role="exact",
-                conditional=False,
-                via_helper="getField",
             )
         ],
         unresolved_candidates=[
@@ -1256,7 +1259,9 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
 
     parsed = json.loads(rendered_full.split("\n", 1)[1])
     assert parsed["query"]["line"] == 4
-    assert parsed["query"]["canonical_path"] == "cfg.channel.cfoMax"
+    assert parsed["query"]["segments"] == ["channel", "cfoMax"]
+    assert parsed["query"]["root_variable"] == "cfg"
+    assert parsed["producers"]["by_file"]["defaultConfig.m"][0]["origin_label"] == "defaultConfig:cfg"
     assert parsed["producers"]["by_file"]["defaultConfig.m"][0]["line"] == 2
     assert parsed["producers"]["by_file"]["defaultConfig.m"][0]["snippet"] == "cfg.channel.cfoMax = 100;"
     assert parsed["readers"]["by_file"]["run.m"][0]["via_helper"] == "getField"
@@ -1269,7 +1274,7 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
     counts_answer = LspFieldPathUsages(partial_res, LspFieldPathUsagesRenderer(mock_agent, 650)).represent()
     assert len(counts_answer) <= 650 and counts_answer.startswith("WARNING:")
     counts = json.loads(counts_answer.split("\n")[-1])
-    assert counts["canonical_path"] == "cfg.channel.cfoMax"
+    assert counts["target"] == "cfg.channel.cfoMax"
     assert counts["readers"]["per_file"] == {"run.m": 1}
     assert counts["coverage_causes"] == parsed["coverage_causes"]
     assert counts["unresolved_candidate_count"] == 1
@@ -2840,12 +2845,12 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         FieldCoverageCause,
         FieldExclusionCount,
         FieldPathUnresolvedCandidate,
+        FieldSelection,
+        FieldSite,
+        FieldSiteContext,
         SolidLanguageServer,
         StructShapeFieldNode,
-        StructShapeQueryInfo,
         StructShapeResult,
-        StructShapeSite,
-        StructShapeSiteContext,
     )
     from solidlsp.navigation import BoundPositionTarget, NavigationPosition
     from solidlsp.symbol_source import SymbolSourceVerifier
@@ -2892,7 +2897,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     r_r = {"start": {"line": 12, "character": 8}, "end": {"line": 12, "character": 30}}
     r_c = {"start": {"line": 11, "character": 7}, "end": {"line": 11, "character": 31}}
 
-    writer = StructShapeSiteContext(
+    writer = FieldSiteContext(
         uri="file:///repo/config.m",
         relative_path="config.m",
         expression="cfg.channel.cfoMax = 100",
@@ -2900,7 +2905,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         syntax_kind="dotted_write",
         conditional=False,
     )
-    reader = StructShapeSiteContext(
+    reader = FieldSiteContext(
         uri="file:///repo/run.m",
         relative_path="run.m",
         expression="cfg.channel.cfoMax",
@@ -2909,7 +2914,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         conditional=True,
         via_helper="getField",
     )
-    check = StructShapeSiteContext(
+    check = FieldSiteContext(
         uri="file:///repo/run.m",
         relative_path="run.m",
         expression="isfield(cfg.channel, 'cfoMax')",
@@ -2928,11 +2933,11 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         reader_count=1,
         existence_check_count=1,
         producers=[
-            StructShapeSite(context=writer, range=r_p),
-            StructShapeSite(context=writer, range={"start": {"line": 7, "character": 4}, "end": {"line": 7, "character": 32}}),
+            FieldSite(context=writer, range=r_p),
+            FieldSite(context=writer, range={"start": {"line": 7, "character": 4}, "end": {"line": 7, "character": 32}}),
         ],
-        readers=[StructShapeSite(context=reader, range=r_r)],
-        existence_checks=[StructShapeSite(context=check, range=r_c)],
+        readers=[FieldSite(context=reader, range=r_r)],
+        existence_checks=[FieldSite(context=check, range=r_c)],
     )
     container_node = StructShapeFieldNode(
         name="channel",
@@ -2950,15 +2955,14 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         coverage=FieldAnalysisCoverage(causes=(FieldCoverageCause(kind="unresolved_candidates", affects=("consumed",)),)),
         unresolved_candidate_count=1,
         unresolved_candidates_received=1,
-        query=StructShapeQueryInfo(
+        query=FieldSelection(
             uri="file:///repo/config.m",
             relative_path="config.m",
             range=r_q,
             root_variable="cfg",
-            prefix_path=[],
-            canonical_prefix="",
+            segments=(),
             enclosing_scope="config",
-            origins=["config:cfg"],
+            origins=("config:cfg",),
         ),
         max_depth=4,
         truncated_by_depth=False,
@@ -2995,6 +2999,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     assert not complete_rendered.startswith("WARNING:")
     complete_data = json.loads(complete_rendered)
     assert complete_data["status"] == "complete"
+    assert complete_data["query"]["segments"] == []
     assert complete_data["truncated_by_field_limit"] is False
     assert complete_data["unresolved_candidate_count"] == 0
 

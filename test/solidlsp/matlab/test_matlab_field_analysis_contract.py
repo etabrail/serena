@@ -170,8 +170,12 @@ def _check_field_path_coverage(result: FieldPathUsagesResult, size: int) -> None
     assert result.reader_status == result.existence_check_status == "partial"
     assert {cause.kind: set(cause.affects) for cause in result.coverage.causes} == {"unresolved_candidates": {"reader", "existence_check"}}
     assert [item.range["start"]["line"] for item in result.producers] == [2]
-    assert [item.range["start"]["line"] for item in result.readers] == [3]
-    assert [item.range["start"]["line"] for item in result.existence_checks] == [4]
+    # repeated reads share one context and keep all their ranges even above the candidate limit
+    assert [item.range["start"]["line"] for item in result.readers] == list(range(3, 44))
+    assert result.readers[0].context.expression == "cfg.value"
+    assert all(item.context is result.readers[0].context for item in result.readers)
+    assert {item.match_role for item in result.readers} == {"exact"}
+    assert [item.range["start"]["line"] for item in result.existence_checks] == [44]
 
     retained = min(size, 40)
     assert result.unresolved_candidate_count == size
@@ -179,7 +183,7 @@ def _check_field_path_coverage(result: FieldPathUsagesResult, size: int) -> None
     assert result.unresolved_candidates_omitted == size - retained
     assert result.unresolved_candidates_filtered == result.coverage.filtered_occurrence_count == 0
     # a sample of forty readers still leaves the existence check partial
-    expected = [("reader", "src/consumer.m", 5 + i) for i in range(size - 1)]
+    expected = [("reader", "src/consumer.m", 45 + i) for i in range(size - 1)]
     expected.append(("existence_check", "src/makeConfig.m", 1))
     assert [
         (item.category, pathlib.Path(item.relative_path or "").as_posix(), item.range["start"]["line"])
@@ -282,8 +286,9 @@ def _check_site_contexts(result: StructShapeResult, case: _SiteCase, source: str
     # paths start at the selected substructure and include each nested field once
     if case == "nested_prefix":
         assert result.query is not None
-        assert result.query.prefix_path == ["radio"]
-        assert result.query.canonical_prefix == rendered["query"]["canonical_prefix"] == "radio"
+        assert result.query.segments == ("radio",)
+        assert rendered["query"]["segments"] == ["radio"]
+        assert result.query.display_path == "radio"
         assert result.field_count == rendered["field_count"] == 2
         channel = result.fields["channel"]
         gain = channel.children["gain"]
@@ -477,7 +482,7 @@ def _run_paired_field_scenarios(
                 "function out = consumer(key)",
                 "cfg = struct();",
                 "cfg.value = 3;",
-                "out = cfg.value;",
+                *(["out = cfg.value;"] * 41),
                 "known = isfield(cfg, 'value');",
             ]
             lines.extend(f"v{i} = cfg.(key);" for i in range(coverage_size - 1))
@@ -659,26 +664,25 @@ def _run_paired_field_scenarios(
             if operation == "field_path":
                 assert isinstance(result, FieldPathUsagesResult)
                 assert result.query is not None
-                assert result.query.canonical_path == "value"
+                assert result.query.segments == ("value",)
+                assert result.query.display_path == "value"
                 assert any(
-                    item.relative_path is not None
-                    and item.relative_path.replace("\\", "/") == "src/makeConfig.m"
+                    item.context.relative_path.replace("\\", "/") == "src/makeConfig.m"
                     and item.range["start"]["line"] == scenario["expected_producer_line"]
                     for item in result.producers
                 ), (
                     f"Scenario {scenario['name']!r}: missing expected producer line {scenario['expected_producer_line']}; items={result.producers!r}"
                 )
                 assert any(
-                    item.relative_path is not None
-                    and item.relative_path.replace("\\", "/") == "src/consumer.m"
-                    and item.range["start"]["line"] == 2
+                    item.context.relative_path.replace("\\", "/") == "src/consumer.m" and item.range["start"]["line"] == 2
                     for item in result.readers
                 ), f"Scenario {scenario['name']!r}: missing consumer reader; items={result.readers!r}"
             else:
                 assert isinstance(result, StructShapeResult)
                 assert result.query is not None
                 assert result.query.root_variable == "cfg"
-                assert result.query.canonical_prefix == ""
+                assert result.query.segments == ()
+                assert result.query.display_path == ""
                 assert result.field_count == len(result.fields)
                 assert result.max_depth == requested_depth
                 assert scenario["expected_field"] in result.fields, (

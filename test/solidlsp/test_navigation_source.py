@@ -205,19 +205,11 @@ def test_local_buffer_uses_disk_evidence_for_field_analysis_until_did_open(tmp_p
     transport = Mock()
     ls.server = transport
     nav = ls.get_authoritative_navigation()
-    reason = "No tracked field."
-    category = {"status": "unsupported", "reasons": [reason], "items": []}
     transport.send_request.return_value = {
-        "status": "unsupported",
-        "reason": reason,
-        "workspaceScope": "closed_world_indexed_workspace",
-        "producers": category,
-        "readers": category,
-        "existenceChecks": category,
-        "sources": [],
+        "outcome": "unsupported",
+        "reason": "No tracked field.",
         "failedFiles": [],
         "skippedFiles": [],
-        "unresolvedCandidates": [],
     }
 
     with ls.open_file(path.name, open_in_ls=False) as buffer:

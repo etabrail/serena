@@ -5,16 +5,13 @@
 from dataclasses import dataclass
 from typing import Any, Protocol, cast
 
-from solidlsp import ls_types
 from solidlsp.ls import (
-    DroppedReferenceLocation,
     FieldCoverageCause,
     FieldPathCompletenessStatus,
+    FieldSite,
     StructFieldConsumption,
     StructFieldPresence,
     StructShapeFieldNode,
-    StructShapeSite,
-    StructShapeSiteContext,
 )
 from solidlsp.ls_exceptions import SolidLSPException
 
@@ -22,7 +19,7 @@ from solidlsp.ls_exceptions import SolidLSPException
 class StructShapeSources(Protocol):
     """Register a site for verification against its admitted source."""
 
-    def read_site_range(self, context: StructShapeSiteContext | DroppedReferenceLocation, raw: object, label: str) -> ls_types.Range: ...
+    def read_shape_site(self, raw: object, label: str) -> FieldSite | None: ...
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -40,7 +37,7 @@ class _SiteGroup:
     """Total occurrences before sampling and the sites retained after filtering."""
 
     count: int
-    sites: list[StructShapeSite]
+    sites: list[FieldSite]
 
 
 class MatlabStructShapeDecoder:
@@ -71,13 +68,10 @@ class MatlabStructShapeDecoder:
     def __init__(
         self,
         sources: StructShapeSources,
-        contexts: list[StructShapeSiteContext | DroppedReferenceLocation],
         max_depth: int,
     ) -> None:
         self._sources = sources
-        self._site_contexts = contexts
         self._max_depth = max_depth
-        self._next_context_id = 0
         self._field_count = 0
         self._dropped_producers = 0
         self._dropped_consumers = 0
@@ -86,8 +80,6 @@ class MatlabStructShapeDecoder:
     def decode(self, raw_fields: object, causes: tuple[FieldCoverageCause, ...]) -> DecodedStructShape:
         """Check all nodes and context references in one response."""
         fields = self._parse_fields(raw_fields, ())
-        if self._next_context_id != len(self._site_contexts):
-            raise SolidLSPException(f"Invalid {self.RPC_NAME} response: siteContexts contains an unreferenced context.")
         if not causes and self._has_partial_node:
             raise SolidLSPException(f"Invalid {self.RPC_NAME} response: complete results cannot contain partial field nodes.")
         if any(c.kind == "field_limit" for c in causes) and self._field_count != self._MAX_NODE_CAP:
@@ -108,26 +100,15 @@ class MatlabStructShapeDecoder:
         if not allowed and count:
             raise SolidLSPException(f"Invalid {self.RPC_NAME} response: field metadata forbids occurrences in {label}.")
 
-        sites: list[StructShapeSite] = []
+        sites: list[FieldSite] = []
         for raw_item in raw_sites:
-            if not isinstance(raw_item, dict) or raw_item.keys() != {"contextId", "range"}:
-                raise SolidLSPException(f"Invalid {self.RPC_NAME} response: malformed site in {label}.")
-            item = cast(dict[str, Any], raw_item)
-            context_id = item["contextId"]
-            if type(context_id) is not int or not 0 <= context_id < len(self._site_contexts) or context_id > self._next_context_id:
-                raise SolidLSPException(f"Invalid {self.RPC_NAME} response: invalid contextId in {label}.")
-            if context_id == self._next_context_id:
-                self._next_context_id += 1
-
-            context = self._site_contexts[context_id]
-            location = self._sources.read_site_range(context, item["range"], label)
-            if isinstance(context, DroppedReferenceLocation):
-                if producer:
-                    self._dropped_producers += 1
-                else:
-                    self._dropped_consumers += 1
+            site = self._sources.read_shape_site(raw_item, label)
+            if site is not None:
+                sites.append(site)
+            elif producer:
+                self._dropped_producers += 1
             else:
-                sites.append(StructShapeSite(context=context, range=location))
+                self._dropped_consumers += 1
         return _SiteGroup(count=count, sites=sites)
 
     def _parse_fields(self, raw_fields: object, prefix: tuple[str, ...]) -> dict[str, StructShapeFieldNode]:

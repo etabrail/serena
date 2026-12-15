@@ -267,19 +267,50 @@ class DefiningSymbolResult:
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class FieldPathOccurrence:
-    """A single producer, reader, or existence-check site for a struct field path."""
+class FieldSelection:
+    """A field path relative to its root variable. An empty path selects the entire struct."""
 
     uri: str
-    relative_path: str | None
+    relative_path: str
     range: ls_types.Range
+    root_variable: str
+    segments: tuple[str, ...]
+    enclosing_scope: str
+    origins: tuple[str, ...] = ()
+
+    @property
+    def display_path(self) -> str:
+        """Return the dotted path relative to the root variable."""
+        return ".".join(self.segments)
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class FieldSiteContext:
+    """Source and expression shared by admitted field occurrences."""
+
+    uri: str
+    relative_path: str
     expression: str
     enclosing_scope: str
     syntax_kind: str
-    match_role: str = "exact"
     conditional: bool = False
-    origin_label: str | None = None
     via_helper: str | None = None
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class FieldSite:
+    """One producer, reader or existence check at its exact UTF-16 range."""
+
+    context: FieldSiteContext
+    range: ls_types.Range
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class FieldUsageSite(FieldSite):
+    """A field occurrence with its relationship to the selected path."""
+
+    match_role: str
+    origin_label: str | None = None
     snippet: str | None = None
 
 
@@ -367,6 +398,7 @@ class FieldAnalysisResult:
     """
 
     coverage: FieldAnalysisCoverage
+    query: FieldSelection | None = None
     workspace_scope: str = "closed_world_indexed_workspace"
     unresolved_candidate_count: int
     unresolved_candidates_received: int
@@ -390,28 +422,13 @@ class FieldAnalysisResult:
         return self.unresolved_candidates_received - len(self.unresolved_candidates)
 
 
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class FieldPathQueryInfo:
-    """Resolved query metadata for a struct field-path usage request."""
-
-    uri: str
-    relative_path: str | None
-    range: ls_types.Range
-    root_variable: str
-    field_path: list[str]
-    canonical_path: str
-    enclosing_scope: str
-    origins: list[str] = dataclasses.field(default_factory=list)
-
-
 @dataclasses.dataclass(kw_only=True)
 class FieldPathUsagesResult(FieldAnalysisResult):
     """Cross-file struct field-path producers, readers and existence checks."""
 
-    query: FieldPathQueryInfo | None = None
-    producers: list[FieldPathOccurrence] = dataclasses.field(default_factory=list)
-    readers: list[FieldPathOccurrence] = dataclasses.field(default_factory=list)
-    existence_checks: list[FieldPathOccurrence] = dataclasses.field(default_factory=list)
+    producers: list[FieldUsageSite] = dataclasses.field(default_factory=list)
+    readers: list[FieldUsageSite] = dataclasses.field(default_factory=list)
+    existence_checks: list[FieldUsageSite] = dataclasses.field(default_factory=list)
 
     @property
     def producer_status(self) -> FieldPathCompletenessStatus:
@@ -448,27 +465,6 @@ StructFieldPresence = Literal["always", "conditional", "never"]
 StructFieldConsumption = Literal["required", "optional", "never"]
 
 
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class StructShapeSiteContext:
-    """Source and expression shared by occurrences in an admitted struct shape."""
-
-    uri: str
-    relative_path: str
-    expression: str
-    enclosing_scope: str
-    syntax_kind: str
-    conditional: bool = False
-    via_helper: str | None = None
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class StructShapeSite:
-    """One producer, reader or existence check at its exact UTF-16 range."""
-
-    context: StructShapeSiteContext
-    range: ls_types.Range
-
-
 @dataclasses.dataclass(kw_only=True)
 class StructShapeFieldNode:
     """A single node in the unified produced/consumed nested struct field tree."""
@@ -483,31 +479,16 @@ class StructShapeFieldNode:
     producer_count: int = 0
     reader_count: int = 0
     existence_check_count: int = 0
-    producers: list[StructShapeSite] = dataclasses.field(default_factory=list)
-    readers: list[StructShapeSite] = dataclasses.field(default_factory=list)
-    existence_checks: list[StructShapeSite] = dataclasses.field(default_factory=list)
+    producers: list[FieldSite] = dataclasses.field(default_factory=list)
+    readers: list[FieldSite] = dataclasses.field(default_factory=list)
+    existence_checks: list[FieldSite] = dataclasses.field(default_factory=list)
     children: dict[str, "StructShapeFieldNode"] = dataclasses.field(default_factory=dict)
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class StructShapeQueryInfo:
-    """Resolved query metadata for a cross-file struct shape request."""
-
-    uri: str
-    relative_path: str | None
-    range: ls_types.Range
-    root_variable: str
-    prefix_path: list[str]
-    canonical_prefix: str
-    enclosing_scope: str
-    origins: list[str] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass(kw_only=True)
 class StructShapeResult(FieldAnalysisResult):
     """Produced and consumed fields with independent field and depth limits."""
 
-    query: StructShapeQueryInfo | None = None
     max_depth: int = 4
     truncated_by_depth: bool = False
     field_count: int = 0

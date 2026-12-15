@@ -4,7 +4,7 @@ MATLAB language server integration using the maintained MATLAB Language Server f
 Architecture:
     This module launches a Node.js-based MATLAB Language Server configured via
     ``ls_specific_settings.matlab.server_script`` and validates exact agreement on
-    ``experimental.matlabAnalysisProtocol`` v20 during LSP initialization. The server
+    ``experimental.matlabAnalysisProtocol`` v21 during LSP initialization. The server
     spawns a local MATLAB session to perform semantic analysis, diagnostics, and
     cross-file refactoring.
 
@@ -28,30 +28,21 @@ import re
 import shutil
 import threading
 from collections import deque
-from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
-from typing import Any, ClassVar, cast, get_args
+from dataclasses import dataclass
+from typing import Any, ClassVar, cast
 
 from serena.util.file_system import is_symlink_or_junction
 from solidlsp import ls_types
+from solidlsp.language_servers.matlab_field_analysis import MatlabFieldAnalysisDecoder
 from solidlsp.language_servers.matlab_mutation import MatlabAuthoritativeMutations
 from solidlsp.language_servers.matlab_navigation import MatlabAuthoritativeNavigation
 from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
-from solidlsp.language_servers.matlab_struct_shape import MatlabStructShapeDecoder
 from solidlsp.ls import (
     CatalogSymbolRecord,
     DefinitionLocationsResult,
     DroppedLocationReason,
     DroppedReferenceLocation,
-    FieldAnalysisCoverage,
-    FieldCoverageCause,
-    FieldCoverageCauseKind,
-    FieldCoverageDimension,
-    FieldExclusionCount,
-    FieldPathOccurrence,
-    FieldPathQueryInfo,
-    FieldPathUnresolvedCandidate,
     FieldPathUsagesResult,
     FreshnessResult,
     HierarchyCycleInfo,
@@ -61,9 +52,7 @@ from solidlsp.ls import (
     MutationSyncResult,
     ReferenceLocationsResult,
     SolidLanguageServer,
-    StructShapeQueryInfo,
     StructShapeResult,
-    StructShapeSiteContext,
     SymbolBody,
     SymbolMatchMode,
     SymbolQuery,
@@ -78,7 +67,7 @@ from solidlsp.ls import (
     WorkspaceEditPlan,
 )
 from solidlsp.ls_config import LanguageServerConfig
-from solidlsp.ls_exceptions import InvalidTextLocationError, SolidLSPException, StaleSymbolSourceError
+from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, LSPErrorCodes, SymbolInformation
 from solidlsp.lsp_protocol_handler.server import LSPError
@@ -104,7 +93,7 @@ MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
 class MatlabLanguageServer(SolidLanguageServer):
     """
     MATLAB-specific instantiation of :class:`SolidLanguageServer` targeting the maintained
-    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v20).
+    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v21).
 
     Requirements:
         - MATLAB R2021b or later installed on the system
@@ -125,7 +114,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Validated maintained MATLAB analysis protocol session."""
 
         PROTOCOL_KEY: ClassVar[str] = "matlabAnalysisProtocol"
-        PROTOCOL_VERSION: ClassVar[int] = 20
+        PROTOCOL_VERSION: ClassVar[int] = 21
 
         version: int
         index_workspace: bool
@@ -166,7 +155,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not valid_sync:
                 raise SolidLSPException(f"MATLAB language server does not advertise valid Full or Incremental textDocumentSync: {sync!r}.")
 
-            # validate exact experimental.matlabAnalysisProtocol v20 agreement
+            # validate exact experimental.matlabAnalysisProtocol v21 agreement
             raw_experimental = capabilities.get("experimental")
             if not isinstance(raw_experimental, dict) or cls.PROTOCOL_KEY not in raw_experimental:
                 raise SolidLSPException(
@@ -785,461 +774,13 @@ class MatlabLanguageServer(SolidLanguageServer):
             dropped_locations=dropped_locations,
         )
 
-    @dataclass(kw_only=True)
-    class _FieldFile:
-        """Locations from one admitted file in a field analysis response."""
-
-        snapshot: SymbolSourceSnapshot
-        ranges: list[ls_types.Range] = field(default_factory=list)
-
-        def verify(self, view: VerifiedSourceView, method: str, *, include_snippets: bool) -> dict[int, str]:
-            """Check exact UTF-16 endpoints and retain only requested source lines."""
-            snippets: dict[int, str] = {}
-            cached_line = -1
-            text = ""
-            encoded = b""
-            for location in self.ranges:
-                for pos in (location["start"], location["end"]):
-                    line, col = pos["line"], pos["character"]
-                    try:
-                        # A single struct constructor can have hundreds of sites on one line.
-                        if line != cached_line:
-                            _, lines = view.extract_line_window(line, context_lines_before=0, context_lines_after=0)
-                            text = lines[0]
-                            encoded = text.encode("utf-16-le")
-                            cached_line = line
-                        offset = 2 * col
-                        if offset > len(encoded):
-                            raise InvalidTextLocationError("column past the end of the line")
-                        # A character boundary cannot start on a low surrogate.
-                        if offset < len(encoded) and 0xDC00 <= int.from_bytes(encoded[offset : offset + 2], "little") <= 0xDFFF:
-                            raise InvalidTextLocationError("column splits a UTF-16 surrogate pair")
-                    except (StaleSymbolSourceError, InvalidTextLocationError) as exc:
-                        raise SolidLSPException(f"Invalid {method} response: invalid UTF-16 position ({line}, {col}): {exc}") from exc
-                    if include_snippets and pos is location["start"]:
-                        snippets[line] = text
-            return snippets
-
-    @dataclass(frozen=True, kw_only=True)
-    class _UnsupportedFieldAnalysis:
-        reason: str
-        failed_files: list[str]
-        skipped_files: list[str]
-
-    @dataclass(frozen=True, kw_only=True)
-    class _FieldFindings:
-        """Analysis evidence with only the examples admitted by project policy."""
-
-        causes: tuple[FieldCoverageCause, ...]
-        candidate_count: int
-        received: int
-        candidates: list[FieldPathUnresolvedCandidate]
-        failed_files: list[str]
-        skipped_files: list[str]
-
-        def coverage(self, filtered: Mapping[FieldCoverageDimension, int]) -> FieldAnalysisCoverage:
-            """Retain the server causes and the counts for categories with excluded occurrences."""
-            return FieldAnalysisCoverage(
-                causes=self.causes,
-                filtered=tuple(FieldExclusionCount(dimension=key, count=count) for key, count in filtered.items() if count),
-            )
-
-    class _MatlabFieldRequest:
-        """One field analysis over the exact source used to select its position."""
-
-        _RPC_NAME: ClassVar[str]
-        _RESULT_KEYS: ClassVar[frozenset[str]]
-        _DIMENSIONS: ClassVar[frozenset[FieldCoverageDimension]]
-        _COMMON_KEYS = frozenset(
-            {
-                "outcome",
-                "workspaceScope",
-                "query",
-                "sources",
-                "coverageCauses",
-                "unresolvedCandidateCount",
-                "unresolvedCandidates",
-                "failedFiles",
-                "skippedFiles",
-            }
-        )
-        _VALID_WORKSPACE_SCOPE = "closed_world_indexed_workspace"
-        _MAX_CANDIDATE_EXAMPLES = 40
-        _VALID_CANDIDATE_CATEGORIES = frozenset({"producer", "reader", "existence_check", "all"})
-        _VALID_SYNTAX_KINDS = frozenset(
-            {
-                "dotted_write",
-                "struct_literal",
-                "setfield_literal",
-                "dotted_read",
-                "getfield_literal",
-                "isfield_literal",
-                "helper_read",
-                "helper_existence_check",
-                "helper_write",
-            }
-        )
-        _VALID_UNRESOLVED_KINDS = frozenset(
-            {
-                "dynamic_field_access",
-                "fieldnames_introspection",
-                "dynamic_rmfield",
-                "dynamic_setfield_getfield",
-                "non_scalar_indexing",
-                "unresolved_call_edge",
-                "unknown_origin_access",
-                "eval_or_assignin_taint",
-                "nested_shared_mutation",
-                "recursive_cycle",
-                "fixed_point_not_converged",
-                "mutated_persistent_storage",
-                "loop_carried_taint",
-                "try_catch_ambiguous",
-                "unsupported_syntax",
-                "unbound_param",
-            }
-        )
-
-        def __init__(self, language_server: "MatlabLanguageServer", target: BoundPositionTarget) -> None:
-            if not isinstance(target, BoundPositionTarget):
-                raise TypeError("MATLAB field analysis requires a bound position.")
-            self.language_server = language_server
-            self.target = target
-            self.dropped_locations: list[DroppedReferenceLocation] = []
-            self._sources: MatlabSourceTable
-            self._referenced_uris: set[str] = set()
-            self._files: dict[str, MatlabLanguageServer._FieldFile] = {}
-
-        def _send(self, *, max_depth: int | None = None) -> "dict[str, Any] | MatlabLanguageServer._UnsupportedFieldAnalysis":
-            nav = self.language_server._get_matlab_navigation()
-            params: dict[str, Any] = {"target": nav.encode_bound_target(self.target)}
-            if max_depth is not None:
-                params["maxDepth"] = max_depth
-            response = self.language_server.server.send_request(self._RPC_NAME, params)
-            if not isinstance(response, dict):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response (expected object, got {type(response).__name__})")
-            payload = cast(dict[str, Any], response)
-            # an unsupported selection has no query or source evidence
-            prefix = f"Invalid {self._RPC_NAME} response: "
-            if payload.get("outcome") == "unsupported":
-                reason = payload.get("reason")
-                if (
-                    payload.keys() != {"outcome", "reason", "failedFiles", "skippedFiles"}
-                    or not isinstance(reason, str)
-                    or not reason.strip()
-                ):
-                    raise SolidLSPException(prefix + "invalid unsupported outcome or reason.")
-                return MatlabLanguageServer._UnsupportedFieldAnalysis(
-                    reason=reason,
-                    failed_files=self._parse_string_list(payload["failedFiles"], "failedFiles"),
-                    skipped_files=self._parse_string_list(payload["skippedFiles"], "skippedFiles"),
-                )
-
-            # bind every analyzed location to the selected source revision
-            if payload.get("outcome") != "analyzed" or payload.keys() != self._COMMON_KEYS | self._RESULT_KEYS:
-                raise SolidLSPException(prefix + "invalid outcome or analysis fields.")
-            if payload["workspaceScope"] != self._VALID_WORKSPACE_SCOPE:
-                raise SolidLSPException(prefix + "invalid workspaceScope.")
-            self._sources = MatlabSourceTable(payload["sources"], self._RPC_NAME, self.target.source)
-            return payload
-
-        @classmethod
-        def _validate_range(cls, value: object, context: str) -> ls_types.Range:
-            return MatlabLanguageServer._MatlabWireValidators._validate_lsp_range(value, context, rpc_name=cls._RPC_NAME, exact_keys=True)
-
-        @classmethod
-        def _parse_string_list(cls, value: object, field_name: str, *, allow_none: bool = False) -> list[str]:
-            return MatlabLanguageServer._MatlabWireValidators._parse_string_list(
-                value, field_name, allow_none=allow_none, rpc_name=cls._RPC_NAME
-            )
-
-        def _admit_source(self, uri: str) -> "MatlabLanguageServer._FieldFile | DroppedReferenceLocation":
-            # count all returned locations, including those excluded by project policy
-            if uri not in self._sources.uris:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: location has no matching source record.")
-            self._referenced_uris.add(uri)
-            ls = self.language_server
-            admitted = self._files.get(uri)
-            if admitted is None:
-                # apply path policy here and check availability against the recorded lifecycle during verification
-                abs_path, rel_path, drop_reason = ls._normalize_workspace_file_uri(uri, require_exists=False)
-                if drop_reason is not None or abs_path is None or rel_path is None:
-                    return DroppedReferenceLocation(uri="", reason=drop_reason or "invalid_item")
-                admitted = MatlabLanguageServer._FieldFile(snapshot=self._sources.admit(uri, abs_path, rel_path))
-                self._files[uri] = admitted
-            return admitted
-
-        def _admit_file(self, uri: str, location: ls_types.Range, *, is_query: bool = False) -> str | None:
-            admitted = self._admit_source(uri)
-            if isinstance(admitted, DroppedReferenceLocation):
-                self.dropped_locations.append(admitted)
-                return None
-            if is_query:
-                ls = self.language_server
-                if ls._norm_platform_path(admitted.snapshot.absolute_path) != ls._norm_platform_path(self.target.source.absolute_path):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query URI does not match requested file.")
-            admitted.ranges.append(location)
-            return admitted.snapshot.relative_path
-
-        def _check_source_coverage(self) -> None:
-            """Check all reported locations, including those that project policy excluded."""
-            if self._sources.uris != self._referenced_uris:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: sources must match the returned locations exactly.")
-
-        _GLOBAL_CAUSES = frozenset({"workspace_discovery", "release_unavailable", "failed_files", "skipped_files", "field_limit"})
-
-        _SHAPE_CAUSES = frozenset({"field_limit", "analysis_limit", "analysis_incomplete"})
-
-        def _decode_findings(self, payload: dict[str, Any]) -> "MatlabLanguageServer._FieldFindings":
-            """Check coverage against independent evidence before filtering the candidate sample."""
-            prefix = f"Invalid {self._RPC_NAME} response: "
-            # account for every candidate before project filtering
-            total = payload.get("unresolvedCandidateCount")
-            raw_candidates = payload.get("unresolvedCandidates")
-            if type(total) is not int or total < 0:
-                raise SolidLSPException(prefix + "invalid unresolvedCandidateCount.")
-            expected = min(total, self._MAX_CANDIDATE_EXAMPLES)
-            if not isinstance(raw_candidates, list) or len(raw_candidates) != expected:
-                raise SolidLSPException(prefix + "unresolvedCandidates does not match unresolvedCandidateCount and the sample limit.")
-            failed = self._parse_string_list(payload.get("failedFiles"), "failedFiles")
-            skipped = self._parse_string_list(payload.get("skippedFiles"), "skippedFiles")
-
-            # an impact can extend beyond the category of an individual example
-            raw_causes = payload.get("coverageCauses")
-            if not isinstance(raw_causes, list):
-                raise SolidLSPException(prefix + "coverageCauses must be a list.")
-            causes: list[FieldCoverageCause] = []
-            seen: set[str] = set()
-            for raw in raw_causes:
-                if not isinstance(raw, dict) or raw.keys() != {"kind", "affects"}:
-                    raise SolidLSPException(prefix + "invalid coverageCauses entry.")
-                kind = raw["kind"]
-                if not isinstance(kind, str) or kind not in get_args(FieldCoverageCauseKind) or kind in seen:
-                    raise SolidLSPException(prefix + "invalid or duplicate coverage cause kind.")
-                dimensions = self._parse_string_list(raw["affects"], "coverageCauses.affects")
-                impacts = set(dimensions)
-                if not impacts or len(impacts) != len(dimensions) or not impacts.issubset(self._DIMENSIONS):
-                    raise SolidLSPException(prefix + "coverageCauses.affects requires distinct categories for this method.")
-                if kind in self._GLOBAL_CAUSES and impacts != self._DIMENSIONS:
-                    raise SolidLSPException(prefix + f"{kind} must affect all categories.")
-                if kind in self._SHAPE_CAUSES and "consumed" not in self._DIMENSIONS:
-                    raise SolidLSPException(prefix + f"{kind} requires a struct shape.")
-                if kind == "analysis_incomplete" and impacts != {"consumed"}:
-                    raise SolidLSPException(prefix + "analysis_incomplete must affect consumption only.")
-                seen.add(kind)
-                causes.append(
-                    FieldCoverageCause(
-                        kind=cast(FieldCoverageCauseKind, kind),
-                        affects=cast(tuple[FieldCoverageDimension, ...], tuple(dimensions)),
-                    )
-                )
-
-            # check independent evidence even when several causes affect the same categories
-            for kind, present in (
-                ("unresolved_candidates", total > 0),
-                ("failed_files", bool(failed)),
-                ("skipped_files", bool(skipped)),
-            ):
-                if (kind in seen) != present:
-                    raise SolidLSPException(prefix + f"coverageCauses disagrees with {kind}.")
-
-            return MatlabLanguageServer._FieldFindings(
-                causes=tuple(causes),
-                candidate_count=total,
-                received=len(raw_candidates),
-                candidates=self._parse_unresolved_candidates(raw_candidates),
-                failed_files=failed,
-                skipped_files=skipped,
-            )
-
-        def _verify_sources(self, *, include_snippets: bool = False) -> dict[str, dict[int, str]]:
-            """Verify each admitted source once and retain only requested lines."""
-            snippets: dict[str, dict[int, str]] = {}
-            for uri, admitted in self._files.items():
-                buffer = self.language_server.find_open_buffer_for_path(admitted.snapshot.absolute_path)
-                view = SymbolSourceVerifier.read_verified_source(admitted.snapshot, buffer)
-                lines = admitted.verify(view, self._RPC_NAME, include_snippets=include_snippets)
-                if lines:
-                    snippets[uri] = lines
-            return snippets
-
-        def _parse_unresolved_candidates(self, raw_candidates: list[Any]) -> list[FieldPathUnresolvedCandidate]:
-            parsed: list[FieldPathUnresolvedCandidate] = []
-            for raw_item in raw_candidates:
-                if not isinstance(raw_item, dict):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: unresolved candidate must be an object")
-                item = cast(dict[str, Any], raw_item)
-                uri = item.get("uri")
-                expression = item.get("expression")
-                category = item.get("category")
-                kind = item.get("kind")
-                reason = item.get("reason")
-                if (
-                    not isinstance(uri, str)
-                    or not uri
-                    or not isinstance(expression, str)
-                    or not isinstance(category, str)
-                    or category not in self._VALID_CANDIDATE_CATEGORIES
-                    or not isinstance(kind, str)
-                    or kind not in self._VALID_UNRESOLVED_KINDS
-                    or not isinstance(reason, str)
-                    or not reason
-                ):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed unresolved candidate {item!r}")
-                valid_range = self._validate_range(item.get("range"), "unresolvedCandidates")
-                relative_path = self._admit_file(uri, valid_range)
-                if relative_path is None:
-                    continue
-                parsed.append(
-                    FieldPathUnresolvedCandidate(
-                        uri=uri,
-                        relative_path=relative_path,
-                        range=valid_range,
-                        expression=expression,
-                        category=category,
-                        kind=kind,
-                        reason=reason,
-                    )
-                )
-            return parsed
-
-    class _MatlabFieldPathUsagesRequest(_MatlabFieldRequest):
-        _RPC_NAME = "matlab/fieldPathUsagesWithStatus"
-        _RESULT_KEYS = frozenset({"producers", "readers", "existenceChecks"})
-        _DIMENSIONS: ClassVar[frozenset[FieldCoverageDimension]] = frozenset({"producer", "reader", "existence_check"})
-        _VALID_MATCH_ROLES = frozenset({"exact", "ancestor_write", "descendant_write", "ancestor_access", "descendant_access"})
-
-        def _parse_query(self, raw_query: object) -> FieldPathQueryInfo | None:
-            if not isinstance(raw_query, dict):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'query' must be an object")
-            item = cast(dict[str, Any], raw_query)
-            uri = item.get("uri")
-            if not isinstance(uri, str) or not uri:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query.uri must be a non-empty string")
-            valid_range = self._validate_range(item.get("range"), "query")
-            root_variable = item.get("rootVariable")
-            if not isinstance(root_variable, str) or not root_variable:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query.rootVariable must be a non-empty string")
-            field_path = self._parse_string_list(item.get("fieldPath"), "query.fieldPath")
-            if not field_path or any(not seg for seg in field_path):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query.fieldPath must be a non-empty list of non-empty strings")
-            canonical_path = item.get("canonicalPath")
-            if not isinstance(canonical_path, str) or not canonical_path:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query.canonicalPath must be a non-empty string")
-            enclosing_scope = item.get("enclosingScope")
-            if not isinstance(enclosing_scope, str):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query.enclosingScope must be a string")
-            origins = self._parse_string_list(item.get("origins"), "query.origins")
-
-            relative_path = self._admit_file(uri, valid_range, is_query=True)
-            if relative_path is None:
-                return None
-            return FieldPathQueryInfo(
-                uri=uri,
-                relative_path=relative_path,
-                range=valid_range,
-                root_variable=root_variable,
-                field_path=field_path,
-                canonical_path=canonical_path,
-                enclosing_scope=enclosing_scope,
-                origins=origins,
-            )
-
-        def _parse_occurrences(self, raw_items: object, field_name: str) -> tuple[list[FieldPathOccurrence], int]:
-            if not isinstance(raw_items, list):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: '{field_name}' must be a list")
-
-            items: list[FieldPathOccurrence] = []
-            dropped_count = 0
-            for raw_item in raw_items:
-                if not isinstance(raw_item, dict):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed item in {field_name}")
-                occ = cast(dict[str, Any], raw_item)
-                uri = occ.get("uri")
-                expression = occ.get("expression")
-                enclosing_scope = occ.get("enclosingScope")
-                syntax_kind = occ.get("syntaxKind")
-                match_role = occ.get("matchRole")
-                conditional = occ.get("conditional")
-                if (
-                    not isinstance(uri, str)
-                    or not uri
-                    or not isinstance(expression, str)
-                    or not isinstance(enclosing_scope, str)
-                    or not isinstance(syntax_kind, str)
-                    or syntax_kind not in self._VALID_SYNTAX_KINDS
-                    or not isinstance(match_role, str)
-                    or match_role not in self._VALID_MATCH_ROLES
-                    or type(conditional) is not bool
-                ):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed occurrence in {field_name}: {occ!r}")
-                origin_label = occ.get("originLabel")
-                if origin_label is not None and not isinstance(origin_label, str):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: {field_name}[].originLabel must be a string")
-                via_helper = occ.get("viaHelper")
-                if via_helper is not None and not isinstance(via_helper, str):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: {field_name}[].viaHelper must be a string")
-                valid_range = self._validate_range(occ.get("range"), f"{field_name}")
-                relative_path = self._admit_file(uri, valid_range)
-                if relative_path is None:
-                    dropped_count += 1
-                    continue
-                items.append(
-                    FieldPathOccurrence(
-                        uri=uri,
-                        relative_path=relative_path,
-                        range=valid_range,
-                        expression=expression,
-                        enclosing_scope=enclosing_scope,
-                        syntax_kind=syntax_kind,
-                        match_role=match_role,
-                        conditional=conditional,
-                        origin_label=origin_label,
-                        via_helper=via_helper,
-                    )
-                )
-
-            return items, dropped_count
-
-        def execute(self, *, include_snippets: bool) -> FieldPathUsagesResult:
-            payload = self._send()
-            if isinstance(payload, MatlabLanguageServer._UnsupportedFieldAnalysis):
-                return FieldPathUsagesResult.unsupported(
-                    payload.reason, failed_files=payload.failed_files, skipped_files=payload.skipped_files
-                )
-
-            # account for every returned location before verifying admitted files
-            query_info = self._parse_query(payload["query"])
-            producers, prod_drops = self._parse_occurrences(payload["producers"], "producers")
-            readers, read_drops = self._parse_occurrences(payload["readers"], "readers")
-            checks, check_drops = self._parse_occurrences(payload["existenceChecks"], "existenceChecks")
-            findings = self._decode_findings(payload)
-            self._check_source_coverage()
-            if query_info is None:
-                return FieldPathUsagesResult.unsupported(
-                    "Query location was filtered out by project policy.", dropped_locations=self.dropped_locations
-                )
-
-            # extract requested snippets from the same verified source text
-            snippets = self._verify_sources(include_snippets=include_snippets)
-            if include_snippets:
-                for occurrences in (producers, readers, checks):
-                    for index, occ in enumerate(occurrences):
-                        occurrences[index] = replace(occ, snippet=snippets[occ.uri][occ.range["start"]["line"]])
-
-            return FieldPathUsagesResult(
-                coverage=findings.coverage({"producer": prod_drops, "reader": read_drops, "existence_check": check_drops}),
-                query=query_info,
-                producers=producers,
-                readers=readers,
-                existence_checks=checks,
-                unresolved_candidate_count=findings.candidate_count,
-                unresolved_candidates_received=findings.received,
-                unresolved_candidates=findings.candidates,
-                failed_files=findings.failed_files,
-                skipped_files=findings.skipped_files,
-                dropped_locations=list(self.dropped_locations),
-            )
+    def _request_field_analysis(self, method: str, target: BoundPositionTarget, *, max_depth: int | None = None) -> object:
+        if not isinstance(target, BoundPositionTarget):
+            raise TypeError("MATLAB field analysis requires a bound position.")
+        params: dict[str, Any] = {"target": self._get_matlab_navigation().encode_bound_target(target)}
+        if max_depth is not None:
+            params["maxDepth"] = max_depth
+        return self.server.send_request(method, params)
 
     def request_field_path_usages_with_status(
         self, target: BoundPositionTarget, *, include_snippets: bool = False
@@ -1249,167 +790,20 @@ class MatlabLanguageServer(SolidLanguageServer):
             return FieldPathUsagesResult.unsupported(
                 "MATLAB workspace indexing (index_workspace) is disabled; find_field_path_usages is unavailable."
             )
-        return self._MatlabFieldPathUsagesRequest(self, target).execute(include_snippets=include_snippets)
-
-    class _MatlabStructShapeRequest(_MatlabFieldRequest):
-        _RPC_NAME = MatlabStructShapeDecoder.RPC_NAME
-        _RESULT_KEYS = frozenset({"maxDepth", "truncatedByDepth", "fields", "siteContexts"})
-        _QUERY_KEYS = frozenset({"uri", "range", "rootVariable", "prefixPath", "enclosingScope", "origins"})
-        _DIMENSIONS: ClassVar[frozenset[FieldCoverageDimension]] = frozenset({"produced", "consumed"})
-        _MAX_DEPTH_CAP = 8
-
-        def _parse_query(self, raw_query: object) -> StructShapeQueryInfo | None:
-            if not isinstance(raw_query, dict) or raw_query.keys() != self._QUERY_KEYS:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: unexpected query fields.")
-            item = cast(dict[str, Any], raw_query)
-            uri = item.get("uri")
-            if not isinstance(uri, str) or not uri:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query.uri must be a non-empty string")
-            valid_range = self._validate_range(item.get("range"), "query")
-            root_variable = item.get("rootVariable")
-            if not isinstance(root_variable, str) or not root_variable:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query.rootVariable must be a non-empty string")
-            prefix_path = self._parse_string_list(item.get("prefixPath"), "query.prefixPath")
-            if any(not seg for seg in prefix_path):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query.prefixPath cannot contain empty segments")
-            enclosing_scope = item.get("enclosingScope")
-            if not isinstance(enclosing_scope, str):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query.enclosingScope must be a string")
-            origins = self._parse_string_list(item.get("origins"), "query.origins")
-
-            relative_path = self._admit_file(uri, valid_range, is_query=True)
-            if relative_path is None:
-                return None
-            return StructShapeQueryInfo(
-                uri=uri,
-                relative_path=relative_path,
-                range=valid_range,
-                root_variable=root_variable,
-                prefix_path=prefix_path,
-                canonical_prefix=".".join(prefix_path),
-                enclosing_scope=enclosing_scope,
-                origins=origins,
-            )
-
-        def _parse_site_contexts(self, raw: object) -> list[StructShapeSiteContext | DroppedReferenceLocation]:
-            """Bind each distinct context to its source without counting it as an occurrence."""
-            if not isinstance(raw, list):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: siteContexts must be a list.")
-
-            # validate the complete context identity even for files excluded by project policy
-            required = {"uri", "expression", "enclosingScope", "syntaxKind", "conditional"}
-            seen: set[tuple[str, str, str, str, bool, str | None]] = set()
-            contexts: list[StructShapeSiteContext | DroppedReferenceLocation] = []
-            for index, raw_item in enumerate(raw):
-                if not isinstance(raw_item, dict) or raw_item.keys() not in (required, required | {"viaHelper"}):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: unexpected keys in siteContexts[{index}].")
-                item = cast(dict[str, Any], raw_item)
-                uri = item["uri"]
-                expression = item["expression"]
-                scope = item["enclosingScope"]
-                syntax = item["syntaxKind"]
-                conditional = item["conditional"]
-                helper = item.get("viaHelper")
-                if (
-                    not isinstance(uri, str)
-                    or not uri
-                    or not isinstance(expression, str)
-                    or not isinstance(scope, str)
-                    or not isinstance(syntax, str)
-                    or syntax not in self._VALID_SYNTAX_KINDS
-                    or type(conditional) is not bool
-                    or ("viaHelper" in item and not isinstance(helper, str))
-                ):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed siteContexts[{index}].")
-                key = (uri, expression, scope, syntax, conditional, helper)
-                if key in seen:
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: duplicate context at siteContexts[{index}].")
-                seen.add(key)
-
-                # retain only a refusal reason for an excluded source
-                source = self._admit_source(uri)
-                if isinstance(source, DroppedReferenceLocation):
-                    contexts.append(source)
-                    continue
-                contexts.append(
-                    StructShapeSiteContext(
-                        uri=uri,
-                        relative_path=source.snapshot.relative_path,
-                        expression=expression,
-                        enclosing_scope=scope,
-                        syntax_kind=syntax,
-                        conditional=conditional,
-                        via_helper=helper,
-                    )
-                )
-            return contexts
-
-        def read_site_range(self, context: StructShapeSiteContext | DroppedReferenceLocation, raw: object, label: str) -> ls_types.Range:
-            """Register each range for source verification or record its exclusion."""
-            location = self._validate_range(raw, label)
-            if isinstance(context, DroppedReferenceLocation):
-                self.dropped_locations.append(context)
-            else:
-                self._files[context.uri].ranges.append(location)
-            return location
-
-        def execute(self, max_depth: int) -> StructShapeResult:
-            payload = self._send(max_depth=max_depth)
-            if isinstance(payload, MatlabLanguageServer._UnsupportedFieldAnalysis):
-                return StructShapeResult.unsupported(
-                    payload.reason, max_depth=max_depth, failed_files=payload.failed_files, skipped_files=payload.skipped_files
-                )
-
-            raw_max_depth = payload.get("maxDepth")
-            if type(raw_max_depth) is not int or not (1 <= raw_max_depth <= self._MAX_DEPTH_CAP):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'maxDepth' must be an int in 1..{self._MAX_DEPTH_CAP}")
-            if raw_max_depth != max_depth:
-                raise SolidLSPException(
-                    f"Invalid {self._RPC_NAME} response: returned maxDepth={raw_max_depth} does not match requested maxDepth={max_depth}"
-                )
-            raw_truncated_by_depth = payload.get("truncatedByDepth")
-            if type(raw_truncated_by_depth) is not bool:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'truncatedByDepth' must be a boolean")
-
-            # derive the tree from all reported fields before verifying admitted sources
-            findings = self._decode_findings(payload)
-            query_info = self._parse_query(payload["query"])
-            contexts = self._parse_site_contexts(payload["siteContexts"])
-            tree = MatlabStructShapeDecoder(self, contexts, raw_max_depth).decode(payload["fields"], findings.causes)
-            coverage = findings.coverage({"produced": tree.dropped_producers, "consumed": tree.dropped_consumers})
-
-            self._check_source_coverage()
-            if query_info is None:
-                return StructShapeResult.unsupported(
-                    "Query location was filtered out by project policy.", max_depth=max_depth, dropped_locations=self.dropped_locations
-                )
-            self._verify_sources()
-
-            return StructShapeResult(
-                coverage=coverage,
-                query=query_info,
-                max_depth=raw_max_depth,
-                truncated_by_depth=raw_truncated_by_depth,
-                field_count=tree.field_count,
-                unresolved_candidate_count=findings.candidate_count,
-                unresolved_candidates_received=findings.received,
-                unresolved_candidates=findings.candidates,
-                fields=tree.fields,
-                failed_files=findings.failed_files,
-                skipped_files=findings.skipped_files,
-                dropped_locations=list(self.dropped_locations),
-            )
+        response = self._request_field_analysis(MatlabFieldAnalysisDecoder.USAGES_METHOD, target)
+        return MatlabFieldAnalysisDecoder(self, target).decode_usages(response, include_snippets=include_snippets)
 
     def request_struct_shape_with_status(self, target: BoundPositionTarget, max_depth: int = 4) -> StructShapeResult:
         session = self._require_protocol_session()
 
-        if type(max_depth) is not int or not (1 <= max_depth <= self._MatlabStructShapeRequest._MAX_DEPTH_CAP):
+        if type(max_depth) is not int or not (1 <= max_depth <= MatlabFieldAnalysisDecoder.MAX_DEPTH):
             raise ValueError(f"max_depth must be an integer between 1 and 8; got {max_depth!r}")
 
         if not session.index_workspace:
             return StructShapeResult.unsupported(self.get_unsupported_struct_shape_reason(), max_depth=max_depth)
 
-        return self._MatlabStructShapeRequest(self, target).execute(max_depth)
+        response = self._request_field_analysis(MatlabFieldAnalysisDecoder.SHAPE_METHOD, target, max_depth=max_depth)
+        return MatlabFieldAnalysisDecoder(self, target).decode_shape(response, max_depth)
 
     @staticmethod
     def _norm_platform_path(path: str) -> str:
