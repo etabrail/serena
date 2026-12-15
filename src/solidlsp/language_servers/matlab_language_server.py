@@ -89,7 +89,7 @@ log = logging.getLogger(__name__)
 
 # Environment variable for MATLAB installation path
 MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
-MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 25
+MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 26
 
 
 class MatlabLanguageServer(SolidLanguageServer):
@@ -711,6 +711,8 @@ class MatlabLanguageServer(SolidLanguageServer):
         return ReferenceLocationsResult(
             locations=locations,
             status=auth_result.status,
+            coverage_causes=auth_result.coverage_causes,
+            dropped_diagnostics=auth_result.dropped_diagnostics,
             reason=auth_result.reason,
             failed_files=list(auth_result.failed_files),
             skipped_files=list(auth_result.skipped_files),
@@ -767,6 +769,8 @@ class MatlabLanguageServer(SolidLanguageServer):
         return ImplementationLocationsResult(
             locations=locations,
             status=auth_result.status,
+            coverage_causes=auth_result.coverage_causes,
+            dropped_diagnostics=auth_result.dropped_diagnostics,
             reason=auth_result.reason,
             failed_files=list(auth_result.failed_files),
             skipped_files=list(auth_result.skipped_files),

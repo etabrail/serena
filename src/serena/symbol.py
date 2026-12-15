@@ -49,6 +49,8 @@ from solidlsp.navigation import (
     AuthoritativeNavigation,
     AuthoritativeOutgoingResult,
     BoundPositionTarget,
+    DroppedNavigationDiagnostic,
+    NavigationCoverageCause,
     NavigationPosition,
     ScriptTarget,
 )
@@ -657,6 +659,8 @@ class ReferencingLanguageServerSymbolsResult:
     unresolved_candidates: list[UnresolvedReferenceCandidate] = field(default_factory=list)
     symbol_scope: ReferenceSymbolScope = "workspace"
     dropped_locations: list[DroppedReferenceLocation] = field(default_factory=list)
+    coverage_causes: tuple[NavigationCoverageCause, ...] = ()
+    dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
 
 
 @dataclass(kw_only=True)
@@ -671,6 +675,8 @@ class ImplementingLanguageServerSymbolsResult:
     unresolved_superclasses: list[UnresolvedSuperclassInfo] = field(default_factory=list)
     cycles: list[HierarchyCycleInfo] = field(default_factory=list)
     dropped_locations: list[DroppedReferenceLocation] = field(default_factory=list)
+    coverage_causes: tuple[NavigationCoverageCause, ...] = ()
+    dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
     dropped_symbol_locations: list[str] = field(default_factory=list)
 
 
@@ -1333,6 +1339,8 @@ class LanguageServerSymbolRetriever:
         return ReferencingLanguageServerSymbolsResult(
             references=[ReferenceInLanguageServerSymbol.from_lsp_reference(r) for r in references],
             status=lsp_result.status,
+            coverage_causes=lsp_result.coverage_causes,
+            dropped_diagnostics=lsp_result.dropped_diagnostics,
             reason=lsp_result.reason,
             failed_files=list(lsp_result.failed_files),
             skipped_files=list(lsp_result.skipped_files),
@@ -1480,6 +1488,8 @@ class LanguageServerSymbolRetriever:
         return ImplementingLanguageServerSymbolsResult(
             symbols=[LanguageServerSymbol(s) for s in implementing_symbols],
             status=impl_result.status,
+            coverage_causes=impl_result.coverage_causes,
+            dropped_diagnostics=impl_result.dropped_diagnostics,
             reason=impl_result.reason,
             failed_files=list(impl_result.failed_files),
             skipped_files=list(impl_result.skipped_files),

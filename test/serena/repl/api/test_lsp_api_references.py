@@ -245,7 +245,7 @@ def test_empty_outcomes_remain_distinct_across_complete_unsupported_and_partial(
         reason="Untyped instance member reference resolution is unsupported.",
         symbol_scope="class",
     )
-    unsupported_warn = LspApi._format_reference_completeness_warning(unsupported_res)
+    unsupported_warn = LspApi._format_navigation_completeness_warning(unsupported_res)
     assert unsupported_warn is not None
     unsupported_coll = LspReferenceCollection([], [], renderer, completeness_warning=unsupported_warn, result=unsupported_res)
     unsupported_rendered = unsupported_coll.represent()
@@ -259,7 +259,7 @@ def test_empty_outcomes_remain_distinct_across_complete_unsupported_and_partial(
         reason="Workspace indexing timed out.",
         symbol_scope="workspace",
     )
-    partial_warn = LspApi._format_reference_completeness_warning(partial_reason_only)
+    partial_warn = LspApi._format_navigation_completeness_warning(partial_reason_only)
     assert partial_warn is not None
     partial_reason_coll = LspReferenceCollection([], [], renderer, completeness_warning=partial_warn, result=partial_reason_only)
     assert partial_reason_coll.represent() == f"{partial_warn}\n{{}}"
@@ -272,7 +272,7 @@ def test_empty_outcomes_remain_distinct_across_complete_unsupported_and_partial(
         symbol_scope="file",
         dropped_locations=[DroppedReferenceLocation(uri="file:///secret/outside.m", path="/secret/outside.m", reason="outside_repository")],
     )
-    ud_warn = LspApi._format_reference_completeness_warning(unsupported_dropped)
+    ud_warn = LspApi._format_navigation_completeness_warning(unsupported_dropped)
     ud_rendered = LspReferenceCollection([], [], renderer, completeness_warning=ud_warn, result=unsupported_dropped).represent()
     assert "/secret/outside.m" not in ud_rendered
     assert "0-based line/character;" not in ud_rendered
@@ -295,7 +295,7 @@ def test_reference_renderer_redacts_unnormalized_uris_and_bounds_warning_reason(
         dropped_locations=[DroppedReferenceLocation(uri="file:///secret/drop.m", path="/secret/drop.m", reason="outside_repository")],
         symbol_scope="workspace",
     )
-    warning = LspApi._format_reference_completeness_warning(res)
+    warning = LspApi._format_navigation_completeness_warning(res)
     assert warning is not None
     assert "\n" not in warning
     assert warning.endswith("...")
@@ -340,7 +340,7 @@ def test_reference_renderer_caps_and_budget_fits_evidence_without_dropping_or_st
         unresolved_candidates=many_cands,
         symbol_scope="workspace",
     )
-    warn = LspApi._format_reference_completeness_warning(many_res)
+    warn = LspApi._format_navigation_completeness_warning(many_res)
     coll_many = LspReferenceCollection([], [], _make_renderer(50_000), completeness_warning=warn, result=many_res)
     assert len(coll_many.result.unresolved_candidates) == 30
     ev_full = _extract_evidence_json(coll_many.represent())
@@ -367,7 +367,7 @@ def test_reference_renderer_caps_and_budget_fits_evidence_without_dropping_or_st
         unresolved_candidates=few_cands,
         symbol_scope="workspace",
     )
-    huge_warn = LspApi._format_reference_completeness_warning(huge_res)
+    huge_warn = LspApi._format_navigation_completeness_warning(huge_res)
     # Budget large enough for "Found 20 references." + all 3 candidates (~1050 chars), too small for no-context refs + candidates
     tight_huge = LspReferenceCollection(refs, contents, _make_renderer(1_250), completeness_warning=huge_warn, result=huge_res).represent()
     assert len(tight_huge) <= 1_250
@@ -386,7 +386,7 @@ def test_reference_renderer_caps_and_budget_fits_evidence_without_dropping_or_st
         skipped_files=["src/huge_a.m", "src/huge_b.m"],
         symbol_scope="workspace",
     )
-    mixed_warn = LspApi._format_reference_completeness_warning(mixed_res)
+    mixed_warn = LspApi._format_navigation_completeness_warning(mixed_res)
     mixed_rendered = LspReferenceCollection([], [], _make_renderer(1_200), completeness_warning=mixed_warn, result=mixed_res).represent()
     assert len(mixed_rendered) <= 1_200
     ev_mixed = _extract_evidence_json(mixed_rendered)
@@ -405,10 +405,11 @@ def test_reference_renderer_caps_and_budget_fits_evidence_without_dropping_or_st
         ],
         symbol_scope="workspace",
     )
-    drop_warn = LspApi._format_reference_completeness_warning(dropped_only)
+    drop_warn = LspApi._format_navigation_completeness_warning(dropped_only)
     tiny_drop = LspReferenceCollection([], [], _make_renderer(40), completeness_warning=drop_warn, result=dropped_only).represent()
     assert drop_warn is not None and tiny_drop.startswith(f"{drop_warn}\n")
-    assert "Omitted evidence: dropped_locations=2." in tiny_drop
+    assert tiny_drop.count("dropped_locations=2") == 1
+    assert "Detailed evidence omitted." in tiny_drop
 
     tiny_no_warn = LspReferenceCollection([], [], _make_renderer(40), completeness_warning=None, result=many_res).represent()
     assert "Omitted evidence: unresolved_candidates=30." in tiny_no_warn
@@ -471,7 +472,7 @@ def test_reference_collection_invariants_and_pickle_roundtrip() -> None:
     with pytest.raises(ValueError, match="contents_around_references"):
         LspReferenceCollection([ref], [], renderer, completeness_warning=None, result=res)
 
-    warn = LspApi._format_reference_completeness_warning(res)
+    warn = LspApi._format_navigation_completeness_warning(res)
     coll = LspReferenceCollection([ref], ["  2: sharedFn();"], renderer, completeness_warning=warn, result=res)
     assert len(coll.result.references) == 1
     assert coll.result.references[0] == ref

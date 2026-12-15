@@ -508,6 +508,22 @@ class NavigationUnresolvedCandidate:
     relative_path: str | None = None
 
 
+NavigationDiagnosticKind = Literal[
+    "failed_files", "skipped_files", "unresolved_candidates", "unresolved_superclasses", "inheritance_cycles"
+]
+NavigationCoverageCause = Literal[
+    NavigationDiagnosticKind, "unresolved_owners", "workspace_discovery", "release_unavailable", "unverified_implementation"
+]
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class DroppedNavigationDiagnostic:
+    """Record the category and admission decision without retaining rejected details."""
+
+    kind: NavigationDiagnosticKind
+    reason: str
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class NavigationDroppedLocation:
     """
@@ -534,6 +550,8 @@ class AuthoritativeReferencesResult:
     skipped_files: tuple[str, ...] = ()
     unresolved_candidates: tuple[NavigationUnresolvedCandidate, ...] = ()
     dropped_locations: tuple[NavigationDroppedLocation, ...] = ()
+    coverage_causes: tuple[NavigationCoverageCause, ...] = ()
+    dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -577,6 +595,8 @@ class AuthoritativeImplementationsResult:
     unresolved_superclasses: tuple[NavigationUnresolvedSuperclass, ...] = ()
     cycles: tuple[NavigationHierarchyCycle, ...] = ()
     dropped_locations: tuple[NavigationDroppedLocation, ...] = ()
+    coverage_causes: tuple[NavigationCoverageCause, ...] = ()
+    dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
 
 
 OutgoingCallTarget = NavigationEntity | ExternalNavigationTarget

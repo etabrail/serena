@@ -23,11 +23,9 @@ from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls import (
     DroppedLocationReason,
-    DroppedReferenceLocation,
     SymbolBody,
     SymbolQueryNamePathSelector,
     SymbolQueryQualifiedNameSelector,
-    UnresolvedReferenceCandidate,
 )
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
 from solidlsp.ls_types import SymbolKind
@@ -47,6 +45,7 @@ from solidlsp.navigation import (
     BoundSymbolTarget,
     BuiltinExternalTarget,
     CallEdge,
+    DroppedNavigationDiagnostic,
     ExternalDefinitionCandidate,
     ExternalFileTargetKind,
     ExternalMetadataTargetKind,
@@ -57,8 +56,10 @@ from solidlsp.navigation import (
     LocalDefinitionCandidate,
     MetadataExternalTarget,
     NamedNavigationSelector,
+    NavigationCoverageCause,
     NavigationDeclarationRole,
     NavigationDefinitionCandidate,
+    NavigationDiagnosticKind,
     NavigationDroppedLocation,
     NavigationEntity,
     NavigationEntityKind,
@@ -858,31 +859,41 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                     return False, "outside_repository"
         return True, None
 
-    @staticmethod
-    def _reconstruct_partial_implementation_reason(
-        *,
-        retained_failed_files: list[str],
-        retained_skipped_files: list[str],
-        retained_unresolved_superclasses: list[NavigationUnresolvedSuperclass],
-        retained_cycles: list[NavigationHierarchyCycle],
-        dropped_locations: list[NavigationDroppedLocation],
-    ) -> str:
-        counts_by_reason: dict[str, int] = defaultdict(int)
-        for dropped in dropped_locations:
-            counts_by_reason[dropped.reason] += 1
-        breakdown = ", ".join(f"{drop_reason}={count}" for drop_reason, count in sorted(counts_by_reason.items()))
-        parts: list[str] = []
-        if dropped_locations:
-            parts.append(f"Dropped {len(dropped_locations)} implementation location(s) during SolidLSP normalization ({breakdown}).")
-        if retained_failed_files:
-            parts.append(f"{len(retained_failed_files)} file(s) failed to index.")
-        if retained_skipped_files:
-            parts.append(f"{len(retained_skipped_files)} file(s) skipped due to size limits.")
-        if retained_unresolved_superclasses:
-            parts.append(f"{len(retained_unresolved_superclasses)} unresolved superclass(es) encountered.")
-        if retained_cycles:
-            parts.append(f"{len(retained_cycles)} inheritance cycle(s) detected.")
-        return " ".join(parts) if parts else "Implementation search is partial."
+    @classmethod
+    def _parse_coverage_causes(
+        cls,
+        raw: object,
+        method: str,
+        evidence: dict[NavigationCoverageCause, bool],
+    ) -> tuple[NavigationCoverageCause, ...]:
+        """Check the reported causes against all diagnostics and sites before project filtering."""
+        causes = cls._parse_string_list(raw, method, "coverageCauses")
+        reported = set(causes)
+        if not reported or len(reported) != len(causes):
+            raise cls._proto_err(method, "coverageCauses requires a non-empty list of distinct causes.")
+
+        independent = {"workspace_discovery", "release_unavailable"}
+        if method == cls.METHOD_IMPLEMENTATIONS:
+            independent.add("unverified_implementation")
+        if reported - independent != {kind for kind, present in evidence.items() if present}:
+            raise cls._proto_err(method, "coverageCauses must match the method and its diagnostic evidence.")
+        return cast(tuple[NavigationCoverageCause, ...], tuple(causes))
+
+    def _admit_diagnostic_files(
+        self,
+        uris: list[str],
+        kind: NavigationDiagnosticKind,
+        dropped: list[DroppedNavigationDiagnostic],
+    ) -> tuple[str, ...]:
+        """Count rejected file diagnostics separately from search matches."""
+        admitted: dict[str, str] = {}
+        for uri in uris:
+            _, path, reason = self._ls._normalize_workspace_file_uri(uri, require_exists=False)
+            if reason is not None or path is None:
+                dropped.append(DroppedNavigationDiagnostic(kind=kind, reason=reason or "invalid_item"))
+            else:
+                admitted.setdefault(os.path.normcase(path), path)
+        return tuple(admitted.values())
 
     # ------------------------------------------------------------------
     # Materialization with source verification
@@ -1214,7 +1225,9 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             expected_keys.add("targetEntityId")
             if "symbolScope" in keys:
                 expected_keys.add("symbolScope")
-        if status != "complete":
+        if status == "partial":
+            expected_keys.add("coverageCauses")
+        elif status == "unsupported":
             expected_keys.add("reason")
         if keys != expected_keys:
             raise self._proto_err(method, f"{status} keys {sorted(keys)} != {sorted(expected_keys)}.")
@@ -1228,8 +1241,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if status == "complete":
             if failed_files or skipped_files or unresolved_candidates:
                 raise self._proto_err(method, "complete status forbids non-empty failedFiles/skippedFiles/unresolvedCandidates.")
-        elif not isinstance(reason, str) or not reason.strip():
-            raise self._proto_err(method, f"{status} status requires a non-empty reason.")
+        elif status == "unsupported" and (not isinstance(reason, str) or not reason.strip()):
+            raise self._proto_err(method, "unsupported status requires a non-empty reason.")
 
         # bind the response to the selected source before applying project rules
         symbol_scope: ReferenceSymbolScope | None = payload.get("symbolScope")
@@ -1241,6 +1254,19 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         source_table, sites_by_uri = self._parse_reference_files(
             payload["files"], submitted_target, status, entities_by_id, target_entity_id
         )
+
+        coverage_causes = ()
+        if status == "partial":
+            coverage_causes = self._parse_coverage_causes(
+                payload["coverageCauses"],
+                method,
+                {
+                    "failed_files": bool(failed_files),
+                    "skipped_files": bool(skipped_files),
+                    "unresolved_candidates": bool(unresolved_candidates),
+                    "unresolved_owners": any(isinstance(site.owner, _UnresolvedOwner) for sites in sites_by_uri.values() for site in sites),
+                },
+            )
 
         # refuse a rejected target and count other dropped references individually
         admission = self._admit_sources(source_table)
@@ -1257,36 +1283,16 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         occurrences_out: list[AuthoritativeReferenceOccurrence] = []
         dropped_locations: list[NavigationDroppedLocation] = []
 
-        # normalize failedFiles, skippedFiles, and unresolvedCandidates through project admission
-        normalized_failed: list[str] = []
-        seen_failed: set[str] = set()
-        for raw_entry in failed_files:
-            _abs, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(raw_entry, require_exists=False)
-            if drop_reason is not None or rel_path is None:
-                dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "invalid_item"))
-                continue
-            key = os.path.normcase(rel_path)
-            if key not in seen_failed:
-                seen_failed.add(key)
-                normalized_failed.append(rel_path)
-
-        normalized_skipped: list[str] = []
-        seen_skipped: set[str] = set()
-        for raw_entry in skipped_files:
-            _abs, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(raw_entry, require_exists=False)
-            if drop_reason is not None or rel_path is None:
-                dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "invalid_item"))
-                continue
-            key = os.path.normcase(rel_path)
-            if key not in seen_skipped:
-                seen_skipped.add(key)
-                normalized_skipped.append(rel_path)
+        # admit diagnostic metadata separately from confirmed matches
+        dropped_diagnostics: list[DroppedNavigationDiagnostic] = []
+        normalized_failed = self._admit_diagnostic_files(failed_files, "failed_files", dropped_diagnostics)
+        normalized_skipped = self._admit_diagnostic_files(skipped_files, "skipped_files", dropped_diagnostics)
 
         normalized_candidates: list[NavigationUnresolvedCandidate] = []
         for cand in unresolved_candidates:
             _abs, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(cand.uri, require_exists=True)
             if drop_reason is not None or rel_path is None:
-                dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "invalid_item"))
+                dropped_diagnostics.append(DroppedNavigationDiagnostic(kind="unresolved_candidates", reason=drop_reason or "invalid_item"))
                 continue
             normalized_candidates.append(
                 NavigationUnresolvedCandidate(
@@ -1334,68 +1340,20 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                     )
                 )
 
-        final_status: ReferenceCompletenessStatus = cast(ReferenceCompletenessStatus, status)
-        if dropped_locations:
-            if final_status == "unsupported":
-                final_reason = self._ls._sanitize_reference_reason_text(reason) if reason is not None else None
-            else:
-                final_status = "partial"
-                retained_cands_for_reason = [
-                    UnresolvedReferenceCandidate(
-                        uri=c.uri,
-                        relative_path=c.relative_path,
-                        range=c.range.to_lsp_range(),
-                        expression=c.expression,
-                        reason=c.reason,
-                    )
-                    for c in normalized_candidates
-                ]
-                for occ in occurrences_out:
-                    if occ.owner is None:
-                        retained_cands_for_reason.append(
-                            UnresolvedReferenceCandidate(
-                                uri=occ.uri,
-                                relative_path=occ.relative_path,
-                                range=occ.range.to_lsp_range(),
-                                expression="",
-                                reason=occ.unresolved_owner_reason or "Physical owner symbol could not be determined.",
-                            )
-                        )
-                reconstructed = self._ls._reconstruct_partial_reference_reason(
-                    retained_candidates=retained_cands_for_reason,
-                    retained_failed_files=normalized_failed,
-                    retained_skipped_files=normalized_skipped,
-                    dropped_locations=[
-                        DroppedReferenceLocation(
-                            uri=d.uri,
-                            reason=cast(DroppedLocationReason, d.reason),
-                            path=d.path,
-                        )
-                        for d in dropped_locations
-                    ],
-                )
-                extra_owner_reasons = [
-                    occ.unresolved_owner_reason for occ in occurrences_out if occ.owner is None and occ.unresolved_owner_reason
-                ]
-                if extra_owner_reasons:
-                    unique_owner_reasons = list(dict.fromkeys(extra_owner_reasons))
-                    final_reason = f"{reconstructed} Unresolved owners: {'; '.join(unique_owner_reasons)}"
-                elif reason is not None and not failed_files and not skipped_files and not unresolved_candidates:
-                    sanitized_server_reason = self._ls._sanitize_reference_reason_text(reason)
-                    final_reason = f"{reconstructed} {sanitized_server_reason}" if sanitized_server_reason else reconstructed
-                else:
-                    final_reason = reconstructed
-        else:
-            final_reason = self._ls._sanitize_reference_reason_text(reason) if reason is not None else None
+        final_status = cast(ReferenceCompletenessStatus, status)
+        if final_status == "complete" and dropped_locations:
+            final_status = "partial"
 
         return AuthoritativeReferencesResult(
             status=final_status,
             target=target_entity,
             symbol_scope=symbol_scope,
             occurrences=tuple(occurrences_out),
-            reason=final_reason,
-            failed_files=tuple(normalized_failed),
-            skipped_files=tuple(normalized_skipped),
+            reason=self._ls._sanitize_reference_reason_text(reason) if reason is not None else None,
+            coverage_causes=coverage_causes,
+            dropped_diagnostics=tuple(dropped_diagnostics),
+            failed_files=normalized_failed,
+            skipped_files=normalized_skipped,
             unresolved_candidates=tuple(normalized_candidates),
             dropped_locations=tuple(dropped_locations),
         )
@@ -1447,6 +1405,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         target_entity_id: str | None = None
         target_external: ExternalNavigationTarget | None = None
         reason: str | None = None
+        coverage_causes = ()
 
         if status == "complete":
             expected_keys = {
@@ -1476,7 +1435,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         elif status == "partial":
             base_partial = {
                 "status",
-                "reason",
+                "coverageCauses",
                 "implementationIds",
                 "entities",
                 "sources",
@@ -1485,10 +1444,16 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 "unresolvedSuperclasses",
                 "cycles",
             }
-            r = payload.get("reason")
-            if not isinstance(r, str) or not r.strip():
-                raise self._proto_err(method, "partial status requires a non-empty reason.")
-            reason = r
+            coverage_causes = self._parse_coverage_causes(
+                payload.get("coverageCauses"),
+                method,
+                {
+                    "failed_files": bool(failed_files),
+                    "skipped_files": bool(skipped_files),
+                    "unresolved_superclasses": bool(unresolved_superclasses),
+                    "inheritance_cycles": bool(cycles),
+                },
+            )
             if "target" in keys:
                 expected_keys = base_partial | {"target"}
                 if keys != expected_keys:
@@ -1591,40 +1556,18 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 )
             )
 
-        # normalize diagnostic metadata through project admission
-        diagnostic_dropped = False
-        normalized_failed: list[str] = []
-        seen_failed: set[str] = set()
-        for raw_entry in failed_files:
-            _abs, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(raw_entry, require_exists=False)
-            if drop_reason is not None or rel_path is None:
-                diagnostic_dropped = True
-                dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "invalid_item"))
-                continue
-            key = os.path.normcase(rel_path)
-            if key not in seen_failed:
-                seen_failed.add(key)
-                normalized_failed.append(rel_path)
-
-        normalized_skipped: list[str] = []
-        seen_skipped: set[str] = set()
-        for raw_entry in skipped_files:
-            _abs, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(raw_entry, require_exists=False)
-            if drop_reason is not None or rel_path is None:
-                diagnostic_dropped = True
-                dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "invalid_item"))
-                continue
-            key = os.path.normcase(rel_path)
-            if key not in seen_skipped:
-                seen_skipped.add(key)
-                normalized_skipped.append(rel_path)
+        # admit diagnostic metadata separately from confirmed matches
+        dropped_diagnostics: list[DroppedNavigationDiagnostic] = []
+        normalized_failed = self._admit_diagnostic_files(failed_files, "failed_files", dropped_diagnostics)
+        normalized_skipped = self._admit_diagnostic_files(skipped_files, "skipped_files", dropped_diagnostics)
 
         normalized_unresolved: list[NavigationUnresolvedSuperclass] = []
         for unresolved in unresolved_superclasses:
             _abs, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(unresolved.subclass_uri, require_exists=True)
             if drop_reason is not None or rel_path is None:
-                diagnostic_dropped = True
-                dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "invalid_item"))
+                dropped_diagnostics.append(
+                    DroppedNavigationDiagnostic(kind="unresolved_superclasses", reason=drop_reason or "invalid_item")
+                )
                 continue
             normalized_unresolved.append(
                 NavigationUnresolvedSuperclass(
@@ -1643,43 +1586,29 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             for cycle_uri in cycle.uris:
                 _abs, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(cycle_uri, require_exists=True)
                 if drop_reason is not None or rel_path is None:
-                    diagnostic_dropped = True
-                    dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "invalid_item"))
-                    continue
+                    # cycle classes can identify the rejected member even without its URI
+                    dropped_diagnostics.append(DroppedNavigationDiagnostic(kind="inheritance_cycles", reason=drop_reason or "invalid_item"))
+                    break
                 norm_key = os.path.normcase(rel_path)
                 if norm_key not in seen_cycle_uris:
                     seen_cycle_uris.add(norm_key)
                     admitted_cycle_uris.append(cycle_uri)
-            normalized_cycles.append(NavigationHierarchyCycle(classes=cycle.classes, uris=tuple(admitted_cycle_uris)))
-
-        final_status: ImplementationCompletenessStatus = cast(ImplementationCompletenessStatus, status)
-        if dropped_locations:
-            if final_status == "unsupported":
-                final_reason = self._ls._sanitize_reference_reason_text(reason) if reason is not None else None
             else:
-                final_status = "partial"
-                reconstructed = self._reconstruct_partial_implementation_reason(
-                    retained_failed_files=normalized_failed,
-                    retained_skipped_files=normalized_skipped,
-                    retained_unresolved_superclasses=normalized_unresolved,
-                    retained_cycles=normalized_cycles,
-                    dropped_locations=dropped_locations,
-                )
-                if reason is not None and not diagnostic_dropped:
-                    sanitized_server_reason = self._ls._sanitize_reference_reason_text(reason)
-                    final_reason = f"{reconstructed} {sanitized_server_reason}" if sanitized_server_reason else reconstructed
-                else:
-                    final_reason = reconstructed
-        else:
-            final_reason = self._ls._sanitize_reference_reason_text(reason) if reason is not None else None
+                normalized_cycles.append(NavigationHierarchyCycle(classes=cycle.classes, uris=tuple(admitted_cycle_uris)))
+
+        final_status = cast(ImplementationCompletenessStatus, status)
+        if final_status == "complete" and dropped_locations:
+            final_status = "partial"
 
         return AuthoritativeImplementationsResult(
             status=final_status,
             target=resolved_target,
             implementations=tuple(implementations_out),
-            reason=final_reason,
-            failed_files=tuple(normalized_failed),
-            skipped_files=tuple(normalized_skipped),
+            reason=self._ls._sanitize_reference_reason_text(reason) if reason is not None else None,
+            coverage_causes=coverage_causes,
+            dropped_diagnostics=tuple(dropped_diagnostics),
+            failed_files=normalized_failed,
+            skipped_files=normalized_skipped,
             unresolved_superclasses=tuple(normalized_unresolved),
             cycles=tuple(normalized_cycles),
             dropped_locations=tuple(dropped_locations),

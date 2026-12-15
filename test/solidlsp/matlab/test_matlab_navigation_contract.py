@@ -89,7 +89,13 @@ def _launch_paired_navigation_server(
     launcher_path.write_text(launcher_source, encoding="utf-8")
 
     ls = MatlabLanguageServer(
-        LanguageServerConfig(ls_id=LanguageServerId.MATLAB, ignored_paths=ignored_paths or []),
+        LanguageServerConfig(
+            ls_id=LanguageServerId.MATLAB,
+            ignored_paths=ignored_paths or [],
+            additional_workspace_folders=[
+                PathUtils.uri_to_path(uri) for uri in fixture_payload.get("workspaceFolderUris", []) if uri != repo_root.as_uri()
+            ],
+        ),
         str(repo_root),
         SolidLSPSettings(
             ls_specific_settings={
@@ -306,6 +312,92 @@ def _make_retriever_for_ls(ls: MatlabLanguageServer) -> LanguageServerSymbolRetr
     return LanguageServerSymbolRetriever(project)
 
 
+def _make_navigation_api(ls: MatlabLanguageServer) -> LspApi:
+    agent = Mock()
+    project = agent.get_active_project_or_raise.return_value
+    project.project_root = ls.repository_root_path
+    project.get_language_server_manager_or_raise.return_value.get_language_server.return_value = ls
+    agent.serena_config.default_max_tool_answer_chars = 100_000
+    return LspApi(agent)
+
+
+@pytest.mark.parametrize("case", ["ignored-match", "ignored-diagnostic"])
+@pytest.mark.parametrize("operation", ["references", "implementations"])
+def test_runtime_matlab_navigation_coverage(tmp_path: pathlib.Path, operation: str, case: str) -> None:
+    """Retain the release warning when project rules exclude a match or a diagnostic."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    root = tmp_path / "repo"
+    extra = tmp_path / "extra"
+    ignored = extra / "ignored"
+    root.mkdir()
+    ignored.mkdir(parents=True)
+
+    # select one visible match and one item subject to admission in the second workspace
+    if operation == "references":
+        target = root / "callee.m"
+        sources = {
+            target: "function y = callee(x)\n    y = x + 1;\nend\n",
+            root / "caller.m": "function y = caller(x)\n    y = callee(x);\nend\n",
+        }
+        if case == "ignored-match":
+            sources[ignored / "hiddenCaller.m"] = "function y = hiddenCaller(x)\n    y = callee(x);\nend\n"
+    else:
+        target = root / "Base.m"
+        sources = {target: "classdef Base\nend\n", root / "Child.m": "classdef Child < Base\nend\n"}
+        if case == "ignored-match":
+            sources[ignored / "HiddenChild.m"] = "classdef HiddenChild < Base\nend\n"
+    skipped = ignored / "hiddenLarge.m" if case == "ignored-diagnostic" else root / "large.m"
+    sources[skipped] = "x = 1;\n" * 100
+    files = []
+    for path, text in sources.items():
+        path.write_bytes(text.encode("utf-8"))
+        spec = {"uri": path.as_uri(), "source": text, "lifecycleState": "closed"}
+        if path == skipped:
+            spec["markSkipped"] = "File exceeds maxFileSizeForAnalysis."
+        files.append(spec)
+
+    ls, _ = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload={
+            "workspaceRootUri": root.as_uri(),
+            "workspaceFolderUris": [root.as_uri(), extra.as_uri()],
+            "indexWorkspace": True,
+            "files": files,
+            "pathMap": {target.stem: target.as_uri()},
+            "envInfo": None,
+        },
+        stdio_harness=harness,
+        server_package_json=package,
+        ignored_paths=["ignored/**"],
+    )
+    try:
+        ls.start()
+        api = _make_navigation_api(ls)
+        if operation == "references":
+            result = api.find_referencing_symbols(target.stem, target.name)
+            assert [ref.get_relative_path() for ref in result.references] == ["caller.m"]
+        else:
+            result = api.find_implementations(target.stem, target.name)
+            assert [symbol.relative_path for symbol in result.symbols] == ["Child.m"]
+
+        # distinguish dropped matches from rejected diagnostics without exposing their paths
+        warning = result.completeness_warning
+        assert warning is not None and "partial" in warning
+        assert warning.count("MATLAB release information") == 1
+        rendered = result.represent()
+        assert all(name not in rendered for name in ("hiddenLarge", "hiddenCaller", "HiddenChild"))
+        if case == "ignored-match":
+            assert warning.count("dropped_locations=1") == 1
+            assert "skipped_files=1" in warning and warning.lower().count("skipped") == 1
+            assert "dropped_diagnostics" not in warning
+        else:
+            assert warning.count("dropped_diagnostics=1") == 1
+            assert "dropped_locations" not in warning and "skipped_files=1" not in warning
+    finally:
+        ls.stop()
+
+
 def test_runtime_matlab_reference_files(tmp_path: pathlib.Path) -> None:
     """Keep reference sites in source order and render each site under its physical owner."""
     _, harness, package = _resolve_server_repo_and_harness()
@@ -362,12 +454,7 @@ def test_runtime_matlab_reference_files(tmp_path: pathlib.Path) -> None:
         ]
 
         # verify order and snippet alignment after projection into the user-facing collection
-        agent = Mock()
-        project = agent.get_active_project_or_raise.return_value
-        project.project_root = str(root)
-        project.get_language_server_manager_or_raise.return_value.get_language_server.return_value = ls
-        agent.serena_config.default_max_tool_answer_chars = 100_000
-        api = LspApi(agent)
+        api = _make_navigation_api(ls)
         all_refs = api.find_referencing_symbols("callee", "callee.m")
         assert all_refs.result.status == "complete"
         expected = [
@@ -619,7 +706,7 @@ def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> 
         )
         assert filtered_res.references == []
         assert filtered_res.status == "partial"
-        assert filtered_res.reason is not None
+        assert "unresolved_owners" in filtered_res.coverage_causes
         assert any(c.relative_path == "straddle_owner.m" for c in filtered_res.unresolved_candidates)
 
         # 3. Structured exact/suffix tiebreak: suffix "tiebreak" matches outer + nested, exact tiebreak picks outer uniquely
@@ -1047,7 +1134,7 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
     - Diamond inheritance, Abstract properties, Access = {?FriendChild}, Sealed class/method, Constructor, @Class prototype -> impl
     - External superclass (CustomTestBase), unresolved external base (FlakyExt preserving subclass URI/name), direct outside-workspace
       open file (CustomExtBase.m), and ignored workspace base (refused with ValueError)
-    - Inheritance cycles, ignored implementation dropped with sanitized partial reason, cross-drive additional workspace folder
+    - Inheritance cycles, excluded implementations and a cross-drive additional workspace folder
     - index_workspace=False returns unsupported with 0 wire RPCs
     - Structured target_not_found / target_ambiguous / target_incomplete errors, InvalidParams on bare request, MethodNotFound on legacy
     - REPL LspApi and MCP FindImplementationsTool output/warning parity
@@ -1316,13 +1403,12 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
                 include_body=False,
             )
 
-        # 9. Ignored implementing subclass dropped with sanitized partial reason while retaining admitted SimpleChild
+        # 9. retain SimpleChild when project rules exclude another implementation
         simple_res = retriever_a.find_implementing_symbols_with_status("SimpleBase/act", "SimpleBase.m")
         assert simple_res.status == "partial"
         assert [s.relative_path for s in simple_res.symbols] == ["SimpleChild.m"]
         assert len(simple_res.dropped_locations) == 1
         assert simple_res.dropped_locations[0].reason == "ignored_path"
-        assert "Dropped 1 implementation location(s)" in (simple_res.reason or "")
 
         # 10. Structured target_not_found, target_ambiguous, target_incomplete -> ValueError
         with pytest.raises(ValueError, match="No matching symbol"):
@@ -1377,6 +1463,7 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
         mcp_partial = tool.apply("SimpleBase/act", "SimpleBase.m")
         assert repl_partial.completeness_warning is not None
         assert "WARNING: Implementation results are partial" in repl_partial.completeness_warning
+        assert "dropped_locations=1" in repl_partial.completeness_warning
         assert repl_partial.represent() == mcp_partial
     finally:
         ls_a.stop()
@@ -1455,7 +1542,6 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
 
     try:
         ls_b.start()
-        ls_b._abs_workspace_folders_all = [str(repo_b.resolve()), str(extra_root.resolve())]
         orig_rel = PathUtils.get_relative_path
 
         def _fake_cross_drive_rel(path: str, base_path: str) -> str | None:
@@ -1472,7 +1558,8 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
         flaky_res = nav_b.resolve_implementations(
             BoundPositionTarget(source=flaky_snap, position=NavigationPosition(line=0, character=22)),
         )
-        assert flaky_res.status == "partial" and flaky_res.reason
+        assert flaky_res.status == "partial"
+        assert "unresolved_superclasses" in flaky_res.coverage_causes
         assert flaky_res.target is None
         assert flaky_res.implementations == ()
         assert len(flaky_res.unresolved_superclasses) == 1

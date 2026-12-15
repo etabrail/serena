@@ -117,6 +117,11 @@ REQUIRED_TESTS += (
         for mode in _SHAPE_MODES
         for case in ("dot-admitted", "dot-ignored")
     ),
+    *(
+        f"test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_navigation_coverage[{operation}-{case}]"
+        for operation in ("references", "implementations")
+        for case in ("ignored-match", "ignored-diagnostic")
+    ),
 )
 
 REQUIRED_TEST_NAMES: frozenset[str] = frozenset(test_id.split("::")[-1] for test_id in REQUIRED_TESTS)

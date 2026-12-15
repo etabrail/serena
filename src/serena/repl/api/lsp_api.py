@@ -451,7 +451,7 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
     @staticmethod
     def _has_incomplete_evidence(res: ReferencingLanguageServerSymbolsResult) -> bool:
         return res.status != "complete" and bool(
-            res.unresolved_candidates or res.failed_files or res.skipped_files or res.dropped_locations
+            res.unresolved_candidates or res.failed_files or res.skipped_files or res.dropped_locations or res.dropped_diagnostics
         )
 
     def _build_evidence_payload(
@@ -516,6 +516,8 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
             # Never disclose raw outside/symlinked/ignored paths or URIs in rendered output
             payload["dropped_locations_count"] = len(res.dropped_locations)
             payload["dropped_location_reasons"] = dict(sorted(Counter(d.reason for d in res.dropped_locations).items()))
+        if res.dropped_diagnostics:
+            payload["dropped_diagnostic_reasons"] = dict(sorted(Counter(d.reason for d in res.dropped_diagnostics).items()))
 
         return payload
 
@@ -742,7 +744,9 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
             if (rendered_tier := _try_tier(empty_prefix, allow_fit=True, allow_counts_only=True)) is not None:
                 return rendered_tier
 
-        # Tiny-budget fallback: preserve warning (if present) and explicit non-zero omitted-evidence counts.
+        # retain the counts in the warning when the evidence section cannot fit
+        if warning:
+            return f"{warning_prefix}{too_long_msg}\nDetailed evidence omitted."
         omitted_parts: list[str] = []
         if res.unresolved_candidates:
             omitted_parts.append(f"unresolved_candidates={len(res.unresolved_candidates)}")
@@ -752,6 +756,8 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
             omitted_parts.append(f"skipped_files={len(res.skipped_files)}")
         if res.dropped_locations:
             omitted_parts.append(f"dropped_locations={len(res.dropped_locations)}")
+        if res.dropped_diagnostics:
+            omitted_parts.append(f"dropped_diagnostics={len(res.dropped_diagnostics)}")
         omitted_note = f"\nOmitted evidence: {', '.join(omitted_parts)}." if omitted_parts else ""
         return f"{warning_prefix}{too_long_msg}{omitted_note}"
 
@@ -1854,28 +1860,46 @@ class LspApi(FacadeApi):
         )
 
     @staticmethod
-    def _format_reference_completeness_warning(ref_result: ReferencingLanguageServerSymbolsResult) -> str | None:
-        if ref_result.status == "complete":
+    def _format_navigation_completeness_warning(
+        result: ReferencingLanguageServerSymbolsResult | ImplementingLanguageServerSymbolsResult,
+    ) -> str | None:
+        """Describe retained evidence and independent analysis limits once per search."""
+        if result.status == "complete":
             return None
 
-        details: list[str] = [f"scope: {ref_result.symbol_scope}"]
-        if ref_result.failed_files:
-            details.append(f"failed_files={len(ref_result.failed_files)}")
-        if ref_result.skipped_files:
-            details.append(f"skipped_files={len(ref_result.skipped_files)}")
-        if ref_result.unresolved_candidates:
-            details.append(f"unresolved_candidates={len(ref_result.unresolved_candidates)}")
-        if ref_result.dropped_locations:
-            details.append(f"dropped_locations={len(ref_result.dropped_locations)}")
+        # count only evidence that passed project admission
+        counts = {"failed_files": len(result.failed_files), "skipped_files": len(result.skipped_files)}
+        details: list[str] = []
+        if isinstance(result, ReferencingLanguageServerSymbolsResult):
+            label = "Reference"
+            details.append(f"scope: {result.symbol_scope}")
+            counts["unresolved_candidates"] = len(result.unresolved_candidates)
+        else:
+            label = "Implementation"
+            counts["unresolved_superclasses"] = len(result.unresolved_superclasses)
+            counts["cycles"] = len(result.cycles)
+            counts["dropped_symbols"] = len(result.dropped_symbol_locations)
+        counts["dropped_locations"] = len(result.dropped_locations)
+        counts["dropped_diagnostics"] = len(result.dropped_diagnostics)
+        details.extend(f"{kind}={count}" for kind, count in counts.items() if count)
 
-        detail_str = f" ({', '.join(details)})"
-        reason_str = ""
-        if ref_result.reason:
-            compact_reason = " ".join(ref_result.reason.split())
-            if len(compact_reason) > 240:
-                compact_reason = f"{compact_reason[:237]}..."
-            reason_str = f": {compact_reason}"
-        return f"WARNING: Reference results are {ref_result.status}{detail_str}{reason_str}"
+        # report independent limits even when all associated locations were filtered
+        explanations: list[str] = []
+        if "workspace_discovery" in result.coverage_causes:
+            explanations.append("Workspace discovery was incomplete.")
+        if "release_unavailable" in result.coverage_causes:
+            explanations.append("MATLAB release information was unavailable. Import precedence could not be verified.")
+        if "unverified_implementation" in result.coverage_causes:
+            explanations.append("Some implementations could not be verified.")
+        if result.reason:
+            reason = " ".join(result.reason.split())
+            if isinstance(result, ReferencingLanguageServerSymbolsResult) and len(reason) > 240:
+                reason = f"{reason[:237]}..."
+            explanations.append(reason)
+
+        detail_str = f" ({', '.join(details)})" if details else ""
+        explanation = f": {' '.join(explanations)}" if explanations else ""
+        return f"WARNING: {label} results are {result.status}{detail_str}{explanation}"
 
     @facade_method(uses_project_server=True, corresponding_tool=FindReferencingSymbolsTool)
     def find_referencing_symbols(
@@ -1891,7 +1915,7 @@ class LspApi(FacadeApi):
 
         The result contains metadata about the confirmed referencing symbols, a short code snippet around each
         reference, and typed completeness metadata on `.result` (status, symbol_scope, unresolved_candidates,
-        failed_files, skipped_files, dropped_locations). When results are incomplete, rendered output also
+        failed_files, skipped_files, coverage_causes, dropped_locations, dropped_diagnostics). When results are incomplete, rendered output also
         includes a bounded evidence section with repository-relative paths and 0-based line/character ranges.
         Note: `include_kinds` and `exclude_kinds` filter only confirmed `references`, never `unresolved_candidates`
         or completeness status.
@@ -1917,7 +1941,12 @@ class LspApi(FacadeApi):
         )
         # Defense-in-depth: never treat non-empty unresolved/file/drop evidence as complete
         if ref_result.status == "complete" and (
-            ref_result.unresolved_candidates or ref_result.failed_files or ref_result.skipped_files or ref_result.dropped_locations
+            ref_result.unresolved_candidates
+            or ref_result.failed_files
+            or ref_result.skipped_files
+            or ref_result.dropped_locations
+            or ref_result.dropped_diagnostics
+            or ref_result.coverage_causes
         ):
             ref_result = replace(
                 ref_result,
@@ -1927,7 +1956,7 @@ class LspApi(FacadeApi):
         references = ref_result.references
         contents_around_references = self._retrieve_reference_contexts(references)
         renderer = LspReferenceCollectionRenderer(self._agent, max_answer_chars, self.references_grouper_)
-        completeness_warning = self._format_reference_completeness_warning(ref_result)
+        completeness_warning = self._format_navigation_completeness_warning(ref_result)
         return LspReferenceCollection(
             references,
             contents_around_references,
@@ -1935,29 +1964,6 @@ class LspApi(FacadeApi):
             completeness_warning=completeness_warning,
             result=ref_result,
         )
-
-    @staticmethod
-    def _format_implementation_completeness_warning(impl_result: ImplementingLanguageServerSymbolsResult) -> str | None:
-        if impl_result.status == "complete":
-            return None
-
-        details: list[str] = []
-        if impl_result.failed_files:
-            details.append(f"failed_files={len(impl_result.failed_files)}")
-        if impl_result.skipped_files:
-            details.append(f"skipped_files={len(impl_result.skipped_files)}")
-        if impl_result.unresolved_superclasses:
-            details.append(f"unresolved_superclasses={len(impl_result.unresolved_superclasses)}")
-        if impl_result.cycles:
-            details.append(f"cycles={len(impl_result.cycles)}")
-        if impl_result.dropped_locations:
-            details.append(f"dropped_locations={len(impl_result.dropped_locations)}")
-        if impl_result.dropped_symbol_locations:
-            details.append(f"dropped_symbols={len(impl_result.dropped_symbol_locations)}")
-
-        detail_str = f" ({', '.join(details)})" if details else ""
-        reason_str = f": {impl_result.reason}" if impl_result.reason else ""
-        return f"WARNING: Implementation results are {impl_result.status}{detail_str}{reason_str}"
 
     @facade_method(uses_project_server=True, corresponding_tool=FindImplementationsTool)
     def find_implementations(
@@ -1995,7 +2001,7 @@ class LspApi(FacadeApi):
         symbols = impl_result.symbols
         output_params = SymbolOutputParams(kind=True, relative_path=True, body_location=True, include_info=include_info)
         renderer = LspSymbolCollectionRenderer(self._agent, max_answer_chars, output_params)
-        completeness_warning = self._format_implementation_completeness_warning(impl_result)
+        completeness_warning = self._format_navigation_completeness_warning(impl_result)
         return LspSymbolCollection(
             symbols,
             renderer,

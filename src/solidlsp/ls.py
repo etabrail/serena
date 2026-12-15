@@ -68,12 +68,14 @@ from solidlsp.navigation import (
     AuthoritativeNavigation,
     AuthoritativeReferencesResult,
     BoundPositionTarget,
+    DroppedNavigationDiagnostic,
     ExternalDefinitionCandidate,
     ExternalNavigationTarget,
     ExternalTargetOrigin,
     FileExternalTarget,
     LabelOnlyDefinitionCandidate,
     LocalDefinitionCandidate,
+    NavigationCoverageCause,
     NavigationDefinitionCandidate,
     NavigationPosition,
     SymbolBody,
@@ -158,6 +160,8 @@ class ReferenceLocationsResult:
     unresolved_candidates: list[UnresolvedReferenceCandidate] = dataclasses.field(default_factory=list)
     symbol_scope: ReferenceSymbolScope = "workspace"
     dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
+    coverage_causes: tuple[NavigationCoverageCause, ...] = ()
+    dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -172,6 +176,8 @@ class ReferencingSymbolsResult:
     unresolved_candidates: list[UnresolvedReferenceCandidate] = dataclasses.field(default_factory=list)
     symbol_scope: ReferenceSymbolScope = "workspace"
     dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
+    coverage_causes: tuple[NavigationCoverageCause, ...] = ()
+    dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -204,6 +210,8 @@ class ImplementationLocationsResult:
     unresolved_superclasses: list[UnresolvedSuperclassInfo] = dataclasses.field(default_factory=list)
     cycles: list[HierarchyCycleInfo] = dataclasses.field(default_factory=list)
     dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
+    coverage_causes: tuple[NavigationCoverageCause, ...] = ()
+    dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -218,6 +226,8 @@ class ImplementingSymbolsResult:
     unresolved_superclasses: list[UnresolvedSuperclassInfo] = dataclasses.field(default_factory=list)
     cycles: list[HierarchyCycleInfo] = dataclasses.field(default_factory=list)
     dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
+    coverage_causes: tuple[NavigationCoverageCause, ...] = ()
+    dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
     dropped_symbol_locations: list[str] = dataclasses.field(default_factory=list)
 
 
@@ -3340,7 +3350,7 @@ class SolidLanguageServer(ABC):
                     return dataclasses.replace(ref_result, reason=sanitized_reason)
             return ref_result
 
-        new_drops: list[DroppedReferenceLocation] = []
+        new_drops: list[DroppedNavigationDiagnostic] = []
         retained_candidates: list[UnresolvedReferenceCandidate] = []
         for cand in ref_result.unresolved_candidates:
             if cand.relative_path is not None:
@@ -3352,7 +3362,7 @@ class SolidLanguageServer(ABC):
             else:
                 _abs, rel_path, drop_reason = self._normalize_workspace_file_uri(cand.uri, require_exists=True)
             if drop_reason is not None or rel_path is None:
-                new_drops.append(DroppedReferenceLocation(uri="", reason=drop_reason or "invalid_item"))
+                new_drops.append(DroppedNavigationDiagnostic(kind="unresolved_candidates", reason=drop_reason or "invalid_item"))
                 continue
             retained_candidates.append(
                 UnresolvedReferenceCandidate(
@@ -3369,7 +3379,7 @@ class SolidLanguageServer(ABC):
         for entry in ref_result.failed_files:
             rel_path, drop_reason = self._normalize_diagnostic_file_entry(entry)
             if drop_reason is not None or rel_path is None:
-                new_drops.append(DroppedReferenceLocation(uri="", reason=drop_reason or "invalid_item"))
+                new_drops.append(DroppedNavigationDiagnostic(kind="failed_files", reason=drop_reason or "invalid_item"))
                 continue
             key = os.path.normcase(rel_path)
             if key not in seen_failed:
@@ -3381,14 +3391,27 @@ class SolidLanguageServer(ABC):
         for entry in ref_result.skipped_files:
             rel_path, drop_reason = self._normalize_diagnostic_file_entry(entry)
             if drop_reason is not None or rel_path is None:
-                new_drops.append(DroppedReferenceLocation(uri="", reason=drop_reason or "invalid_item"))
+                new_drops.append(DroppedNavigationDiagnostic(kind="skipped_files", reason=drop_reason or "invalid_item"))
                 continue
             key = os.path.normcase(rel_path)
             if key not in seen_skipped:
                 seen_skipped.add(key)
                 retained_skipped.append(rel_path)
 
-        all_drops = [*ref_result.dropped_locations, *new_drops]
+        # preserve the independent analysis causes when normalizing an admitted result
+        if ref_result.coverage_causes:
+            return dataclasses.replace(
+                ref_result,
+                failed_files=retained_failed,
+                skipped_files=retained_skipped,
+                unresolved_candidates=retained_candidates,
+                dropped_diagnostics=(*ref_result.dropped_diagnostics, *new_drops),
+            )
+
+        all_drops = [
+            *ref_result.dropped_locations,
+            *(DroppedReferenceLocation(uri="", reason=cast(DroppedLocationReason, d.reason)) for d in new_drops),
+        ]
         status = ref_result.status
         if status == "complete" and (retained_candidates or retained_failed or retained_skipped or all_drops):
             status = "partial"
@@ -3412,8 +3435,8 @@ class SolidLanguageServer(ABC):
         else:
             reason = None
 
-        return ReferenceLocationsResult(
-            locations=list(ref_result.locations),
+        return dataclasses.replace(
+            ref_result,
             status=status,
             reason=reason,
             failed_files=retained_failed,
@@ -3530,6 +3553,8 @@ class SolidLanguageServer(ABC):
 
         return ReferenceLocationsResult(
             locations=merged_locations,
+            coverage_causes=tuple(dict.fromkeys(cause for result in results for cause in result.coverage_causes)),
+            dropped_diagnostics=tuple(d for result in results for d in result.dropped_diagnostics),
             status=worst_status,
             reason=merged_reason,
             failed_files=failed_files,
@@ -4366,6 +4391,8 @@ class SolidLanguageServer(ABC):
         return ReferencingSymbolsResult(
             references=references,
             status=auth_result.status,
+            coverage_causes=auth_result.coverage_causes,
+            dropped_diagnostics=auth_result.dropped_diagnostics,
             reason=auth_result.reason,
             failed_files=list(auth_result.failed_files),
             skipped_files=list(auth_result.skipped_files),
@@ -5175,6 +5202,8 @@ class SolidLanguageServer(ABC):
         return ImplementingSymbolsResult(
             symbols=[ent.to_unified_symbol() for ent in auth_result.implementations],
             status=auth_result.status,
+            coverage_causes=auth_result.coverage_causes,
+            dropped_diagnostics=auth_result.dropped_diagnostics,
             reason=auth_result.reason,
             failed_files=list(auth_result.failed_files),
             skipped_files=list(auth_result.skipped_files),

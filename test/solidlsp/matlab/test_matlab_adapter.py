@@ -746,7 +746,7 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
         "status": "partial",
         "targetEntityId": "e0",
         "symbolScope": "workspace",
-        "reason": "1 workspace file failed to parse",
+        "coverageCauses": ["failed_files", "skipped_files", "unresolved_candidates"],
         "entities": [_v6_symbol_entity("e0", target, "foo")],
         "files": [{"revision": target_src_rec, "sites": []}],
         "failedFiles": [broken.as_uri()],
@@ -762,7 +762,7 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
     }
     partial_res = language_server.request_references_with_status("foo.m", 0, 9)
     assert partial_res.status == "partial"
-    assert partial_res.reason == "1 workspace file failed to parse"
+    assert partial_res.coverage_causes == ("failed_files", "skipped_files", "unresolved_candidates")
     assert partial_res.failed_files == ["broken.m"]
     assert partial_res.skipped_files == ["huge.m"]
     assert partial_res.unresolved_candidates == [
@@ -886,7 +886,7 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
         "outside_repository",
         "nonexistent_path",
     }
-    assert "Dropped 4 reference location(s)" in (res.reason or "")
+    assert len(res.dropped_locations) == 4
 
 
 @pytest.mark.parametrize(
@@ -919,7 +919,7 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
             "status": "partial",
             "targetEntityId": "e0",
             "symbolScope": "workspace",
-            "reason": "x",
+            "coverageCauses": ["failed_files"],
             "entities": [],
             "files": [],
             "failedFiles": [123],
@@ -930,7 +930,7 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
             "status": "partial",
             "targetEntityId": "e0",
             "symbolScope": "workspace",
-            "reason": "x",
+            "coverageCauses": ["unresolved_candidates"],
             "entities": [],
             "files": [],
             "failedFiles": [],
@@ -941,7 +941,7 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
             "status": "partial",
             "targetEntityId": "e0",
             "symbolScope": "workspace",
-            "reason": "x",
+            "coverageCauses": ["unresolved_candidates"],
             "entities": [],
             "files": [],
             "failedFiles": [],
@@ -991,6 +991,7 @@ def test_matlab_references_with_status_malformed_payload_raises(tmp_path: pathli
     "incomplete_field",
     [
         {"reason": "unexpected complete reason"},
+        {"coverageCauses": ["release_unavailable"]},
         {"failedFiles": ["file:///repo/broken.m"]},
         {"skippedFiles": ["file:///repo/huge.m"]},
         {
@@ -1093,7 +1094,7 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
         "status": "partial",
         "targetEntityId": "e0",
         "symbolScope": "workspace",
-        "reason": f"Reference search is partial: secret in {outside.as_uri()}",
+        "coverageCauses": ["failed_files", "skipped_files", "unresolved_candidates"],
         "entities": [_v6_symbol_entity("e0", target, "foo")],
         "files": [{"revision": _v6_closed_source(target), "sites": []}],
         "failedFiles": [
@@ -1160,32 +1161,23 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
     assert str(outside) not in retained.reason
     assert "<redacted_path>" in retained.reason
 
-    # Disallowed items dropped without disclosing raw outside/ignored/symlink paths or URIs
-    assert len(res.dropped_locations) == 11
-    assert all(d.uri == "" and d.path is None for d in res.dropped_locations)
-    drop_reasons = {d.reason for d in res.dropped_locations}
-    assert {"ignored_path", "outside_repository", "invalid_item"} <= drop_reasons
-    # Reconstructed reason contains no dropped paths and matches retained counts
-    assert res.reason is not None
-    assert str(outside) not in res.reason
-    assert outside.as_uri() not in res.reason
-    assert "1 file(s) failed to index." in res.reason
-    assert "1 file(s) skipped due to size limits." in res.reason
-    assert "1 candidate reference(s) unresolved or ambiguous." in res.reason
+    # report rejected diagnostics separately from reference occurrences
+    assert res.coverage_causes == ("failed_files", "skipped_files", "unresolved_candidates")
+    assert res.dropped_locations == []
+    assert len(res.dropped_diagnostics) == 11
+    assert {d.kind for d in res.dropped_diagnostics} == {"failed_files", "skipped_files", "unresolved_candidates"}
+    assert {"ignored_path", "outside_repository", "invalid_item"} <= {d.reason for d in res.dropped_diagnostics}
 
     # 2. Central SolidLSP metadata normalization is idempotent on already-normalized relative/sibling paths
     res_idempotent = language_server._normalize_reference_locations_result_metadata(res)
-    assert res_idempotent.failed_files == res.failed_files
-    assert res_idempotent.skipped_files == res.skipped_files
-    assert res_idempotent.unresolved_candidates == res.unresolved_candidates
-    assert res_idempotent.dropped_locations == res.dropped_locations
+    assert res_idempotent == res
 
-    # 3. All candidates and failed files dropped -> empty retained lists, partial status, clean reconstructed reason
+    # preserve independent causes when every diagnostic is filtered out
     server.send_request.return_value = {
         "status": "partial",
         "targetEntityId": "e0",
         "symbolScope": "workspace",
-        "reason": "Reference search is partial: 1 file(s) failed to index; 1 candidate reference(s) unresolved or ambiguous.",
+        "coverageCauses": ["failed_files", "unresolved_candidates", "workspace_discovery"],
         "entities": [_v6_symbol_entity("e0", target, "foo")],
         "files": [{"revision": _v6_closed_source(target), "sites": []}],
         "failedFiles": [outside.as_uri()],
@@ -1203,12 +1195,12 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
     assert res_all_dropped.status == "partial"
     assert res_all_dropped.unresolved_candidates == []
     assert res_all_dropped.failed_files == []
-    assert len(res_all_dropped.dropped_locations) == 2
-    assert res_all_dropped.reason is not None
-    assert "Dropped 2 reference location(s)" in res_all_dropped.reason
-    assert "1 file(s) failed" not in res_all_dropped.reason
-    assert "1 candidate reference(s)" not in res_all_dropped.reason
-    assert "hiddenExpr" not in res_all_dropped.reason
+    assert res_all_dropped.coverage_causes == ("failed_files", "unresolved_candidates", "workspace_discovery")
+    assert res_all_dropped.dropped_locations == []
+    assert {(d.kind, d.reason) for d in res_all_dropped.dropped_diagnostics} == {
+        ("failed_files", "outside_repository"),
+        ("unresolved_candidates", "ignored_path"),
+    }
 
 
 def test_matlab_request_references_delegates_to_references_with_status(tmp_path: pathlib.Path) -> None:
@@ -1334,6 +1326,104 @@ def _make_closed_source_record(file_path: pathlib.Path) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("operation", ["references", "implementations"])
+def test_matlab_navigation_validates_coverage_before_filtering(tmp_path: pathlib.Path, operation: str) -> None:
+    """Validate the causes against the full diagnostic set before applying project rules."""
+    ls, server, root = _setup_refs_with_status_server(tmp_path)
+    base = root / "Base.m"
+    base.write_bytes(b"classdef Base\nend\n")
+    ignored = root / "ignored" / "large.m"
+    ignored.parent.mkdir()
+    ignored.write_bytes(b"function large()\nend\n")
+    nav = ls.get_authoritative_navigation()
+    target = nav.bind_name_target("Base.m", "Base")
+    response: dict[str, Any] = {
+        "status": "partial",
+        "entities": [_make_v7_class_entity("base", base, "Base")],
+        "failedFiles": [],
+        "skippedFiles": [ignored.as_uri()],
+        "coverageCauses": ["skipped_files", "release_unavailable"],
+    }
+    if operation == "references":
+        resolve = nav.resolve_references
+        response.update(
+            targetEntityId="base",
+            symbolScope="workspace",
+            files=[{"revision": _make_closed_source_record(base), "sites": []}],
+            unresolvedCandidates=[],
+        )
+        other_method_cause = "unverified_implementation"
+    else:
+        resolve = nav.resolve_implementations
+        response.update(
+            target={"kind": "entity", "entityId": "base"},
+            implementationIds=[],
+            sources=[_make_closed_source_record(base)],
+            unresolvedSuperclasses=[],
+            cycles=[],
+        )
+        other_method_cause = "unresolved_owners"
+
+    # preserve the global warning even when the skipped file is hidden
+    server.send_request.return_value = response
+    result = resolve(target)
+    assert result.status == "partial"
+    assert result.coverage_causes == ("skipped_files", "release_unavailable")
+    assert result.skipped_files == ()
+    assert result.dropped_locations == ()
+    assert [(d.kind, d.reason) for d in result.dropped_diagnostics] == [("skipped_files", "ignored_path")]
+
+    # require distinct, method-specific codes and an exact match with diagnostic evidence
+    for changes in (
+        {"coverageCauses": []},
+        {"coverageCauses": "skipped_files"},
+        {"coverageCauses": ["skipped_files", "skipped_files"]},
+        {"coverageCauses": ["skipped_files", "unknown"]},
+        {"coverageCauses": ["skipped_files", other_method_cause]},
+        {"coverageCauses": ["release_unavailable"]},
+        {"coverageCauses": ["skipped_files", "failed_files"]},
+        {"reason": "Rejected file"},
+    ):
+        server.send_request.return_value = {**response, **changes}
+        with pytest.raises(SolidLSPException, match="Invalid matlab/"):
+            resolve(target)
+
+
+def test_matlab_reference_owner_coverage_matches_sites(tmp_path: pathlib.Path) -> None:
+    """Distinguish a confirmed occurrence with no resolved owner from an unresolved candidate."""
+    ls, server, root = _setup_refs_with_status_server(tmp_path)
+    target = root / "foo.m"
+    target.write_bytes(b"function foo()\nend\n")
+    caller = root / "caller.m"
+    caller.write_bytes(b"foo();\n")
+    site = {
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
+        "source": "identifier",
+        "isDeclaration": False,
+        "owner": {"kind": "unresolved", "reason": "No unique enclosing symbol."},
+    }
+    response = {
+        "status": "partial",
+        "targetEntityId": "e0",
+        "symbolScope": "workspace",
+        "entities": [_v6_symbol_entity("e0", target, "foo")],
+        "files": [{"revision": _v6_closed_source(caller), "sites": [site]}, {"revision": _v6_closed_source(target), "sites": []}],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+        "coverageCauses": ["unresolved_owners"],
+    }
+    server.send_request.return_value = response
+    result = ls.request_references_with_status("foo.m", 0, 9)
+    assert result.coverage_causes == ("unresolved_owners",)
+    assert [location["relativePath"] for location in result.locations] == ["caller.m"]
+    assert result.unresolved_candidates == []
+
+    server.send_request.return_value = {**response, "coverageCauses": ["workspace_discovery"]}
+    with pytest.raises(SolidLSPException, match="Invalid matlab/referencesWithStatus response"):
+        ls.request_references_with_status("foo.m", 0, 9)
+
+
+@pytest.mark.parametrize("operation", ["references", "implementations"])
 def test_matlab_named_local_target_matches_requested_file(tmp_path: pathlib.Path, operation: str) -> None:
     language_server, server, root = _setup_refs_with_status_server(tmp_path)
     requested = root / "Base.m"
@@ -1427,7 +1517,7 @@ def test_matlab_implementations_with_status_complete_partial_unsupported_and_dro
     server.send_request.return_value = {
         "status": "partial",
         "target": {"kind": "entity", "entityId": "ent_base"},
-        "reason": "1 inheritance cycle detected",
+        "coverageCauses": ["failed_files", "skipped_files", "unresolved_superclasses", "inheritance_cycles"],
         "implementationIds": [],
         "entities": [base_ent],
         "sources": [base_src],
@@ -1445,6 +1535,7 @@ def test_matlab_implementations_with_status_complete_partial_unsupported_and_dro
     }
     partial_res = language_server.request_implementation_with_status("Base.m", 0, 9)
     assert partial_res.status == "partial"
+    assert partial_res.coverage_causes == ("failed_files", "skipped_files", "unresolved_superclasses", "inheritance_cycles")
     assert partial_res.failed_files == ["broken.m"]
     assert partial_res.skipped_files == ["huge.m"]
     assert partial_res.unresolved_superclasses == [
@@ -1457,7 +1548,7 @@ def test_matlab_implementations_with_status_complete_partial_unsupported_and_dro
     ]
     assert partial_res.cycles == [HierarchyCycleInfo(classes=("A", "ExtCycle", "A"), uris=(base_file.as_uri(),))]
 
-    # 3. Dropped ignored implementation downgrades complete -> partial with sanitized reason
+    # an ignored implementation makes the result partial
     server.send_request.return_value = {
         "status": "complete",
         "target": {"kind": "entity", "entityId": "ent_base"},
@@ -1475,7 +1566,7 @@ def test_matlab_implementations_with_status_complete_partial_unsupported_and_dro
     assert dropped_res.locations[0]["relativePath"] == "Sub.m"
     assert len(dropped_res.dropped_locations) == 1
     assert dropped_res.dropped_locations[0].reason == "ignored_path"
-    assert "Dropped 1 implementation location(s)" in (dropped_res.reason or "")
+    assert dropped_res.dropped_diagnostics == ()
 
     # 4. Rejected local target (ignored or outside repo) raises ValueError without disclosing outside path
     outside_file = tmp_path / "secret_outside.m"
@@ -1558,6 +1649,7 @@ def test_matlab_implementations_with_status_malformed_payload_raises(tmp_path: p
         {**valid_complete, "status": "bogus"},
         {**valid_complete, "extra": True},
         {**valid_complete, "reason": "complete forbids reason"},
+        {**valid_complete, "coverageCauses": ["release_unavailable"]},
         {**valid_complete, "failedFiles": None},
         {**valid_complete, "failedFiles": [sub_file.as_uri()]},
         {**valid_complete, "skippedFiles": [sub_file.as_uri()]},
@@ -1612,7 +1704,7 @@ def test_matlab_implementations_with_status_malformed_payload_raises(tmp_path: p
         {
             "status": "partial",
             "target": {"kind": "entity", "entityId": "ent_base"},
-            "reason": "partial",
+            "coverageCauses": ["unresolved_superclasses"],
             "implementationIds": [],
             "entities": [base_ent],
             "sources": [base_src],
@@ -1624,7 +1716,7 @@ def test_matlab_implementations_with_status_malformed_payload_raises(tmp_path: p
         {
             "status": "partial",
             "target": {"kind": "entity", "entityId": "ent_base"},
-            "reason": "partial",
+            "coverageCauses": ["inheritance_cycles"],
             "implementationIds": [],
             "entities": [base_ent],
             "sources": [base_src],
@@ -1653,16 +1745,8 @@ def test_matlab_implementations_with_status_fails_closed_when_index_workspace_di
     server.send.implementation.assert_not_called()
 
 
-def test_matlab_implementations_v7_external_target_workspace_containment_and_partial_reason_preservation(tmp_path: pathlib.Path) -> None:
-    """
-    Defense-in-depth admission and partial-reason preservation for matlab/resolveImplementations:
-    - An 'external' target URI pointing to an ignored workspace file is refused with ValueError
-    - An 'external' target URI pointing to an admitted workspace file fails closed as a protocol error
-    - A genuinely outside-repository 'external' target URI is admitted cleanly
-    - When implementing entities are dropped while diagnostic lists are all admitted, extra server
-      partial reasons (e.g. missing release info) are preserved; when a diagnostic entry itself is
-      dropped, the raw server reason is withheld so dropped diagnostic details are not disclosed
-    """
+def test_matlab_implementations_external_target_admission_and_coverage(tmp_path: pathlib.Path) -> None:
+    """Check workspace target admission and preserve coverage when filtering results or diagnostics."""
     import pathspec
 
     language_server, server, root = _setup_impl_with_status_server(tmp_path)
@@ -1753,12 +1837,11 @@ def test_matlab_implementations_v7_external_target_workspace_containment_and_par
     assert ext_ok.status == "complete"
     assert len(ext_ok.locations) == 1
 
-    # 4. Implementing entity dropped + admitted failedFiles + extra server reason (e.g. missing release info):
-    #    extra server partial reason MUST be preserved alongside drop summary!
+    # a rejected implementation leaves independent coverage evidence intact
     server.send_request.return_value = {
         "status": "partial",
         "target": {"kind": "entity", "entityId": "ent_base"},
-        "reason": "1 workspace file(s) failed to index. Could not determine MATLAB release information from MVM.",
+        "coverageCauses": ["failed_files", "release_unavailable"],
         "implementationIds": ["ent_sub", "ent_ign_sub"],
         "entities": [base_ent, sub_ent, ignored_sub_ent],
         "sources": [base_src, sub_src, ignored_sub_src],
@@ -1769,17 +1852,16 @@ def test_matlab_implementations_v7_external_target_workspace_containment_and_par
     }
     res_preserved = language_server.request_implementation_with_status("Base.m", 0, 9)
     assert res_preserved.status == "partial"
-    assert res_preserved.reason is not None
-    assert "Dropped 1 implementation location(s)" in res_preserved.reason
-    assert "Could not determine MATLAB release information from MVM" in res_preserved.reason
+    assert res_preserved.coverage_causes == ("failed_files", "release_unavailable")
+    assert [d.reason for d in res_preserved.dropped_locations] == ["ignored_path"]
+    assert res_preserved.dropped_diagnostics == ()
     assert res_preserved.failed_files == ["Broken.m"]
 
-    # 5. Ignored unresolvedSuperclasses entry dropped (diagnostic_dropped=True):
-    #    raw server reason mentioning the dropped secret superclass MUST NOT be disclosed!
+    # a rejected diagnostic conveys only its kind and the reason for exclusion
     server.send_request.return_value = {
         "status": "partial",
         "target": {"kind": "entity", "entityId": "ent_base"},
-        "reason": "Implementation search is partial: 1 unresolved superclass(es) (TopSecretInternalBase).",
+        "coverageCauses": ["unresolved_superclasses", "release_unavailable"],
         "implementationIds": ["ent_sub"],
         "entities": [base_ent, sub_ent],
         "sources": [base_src, sub_src],
@@ -1797,10 +1879,38 @@ def test_matlab_implementations_v7_external_target_workspace_containment_and_par
     }
     res_redacted = language_server.request_implementation_with_status("Base.m", 0, 9)
     assert res_redacted.status == "partial"
-    assert res_redacted.reason is not None
-    assert "Dropped 1 implementation location(s)" in res_redacted.reason
-    assert "TopSecretInternalBase" not in res_redacted.reason
+    assert res_redacted.coverage_causes == ("unresolved_superclasses", "release_unavailable")
+    assert res_redacted.dropped_locations == []
+    assert [(d.kind, d.reason) for d in res_redacted.dropped_diagnostics] == [("unresolved_superclasses", "ignored_path")]
     assert res_redacted.unresolved_superclasses == []
+
+
+def test_matlab_implementation_cycle_with_an_ignored_member_is_one_hidden_diagnostic(tmp_path: pathlib.Path) -> None:
+    """Exclude the entire cycle when its class names identify a rejected file."""
+    ls, server, root = _setup_impl_with_status_server(tmp_path)
+    base = root / "Base.m"
+    base.write_bytes(b"classdef Base < Hidden\nend\n")
+    hidden = root / "ignored" / "Hidden.m"
+    hidden.parent.mkdir()
+    hidden.write_bytes(b"classdef Hidden < Base\nend\n")
+    server.send_request.return_value = {
+        "status": "partial",
+        "target": {"kind": "entity", "entityId": "base"},
+        "coverageCauses": ["inheritance_cycles"],
+        "implementationIds": [],
+        "entities": [_make_v7_class_entity("base", base, "Base")],
+        "sources": [_make_closed_source_record(base)],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedSuperclasses": [],
+        "cycles": [{"classes": ["Base", "Hidden", "Base"], "uris": [base.as_uri(), hidden.as_uri()]}],
+    }
+    result = ls.request_implementation_with_status("Base.m", 0, 9)
+    assert result.status == "partial"
+    assert result.coverage_causes == ("inheritance_cycles",)
+    assert result.cycles == []
+    assert result.dropped_locations == []
+    assert [(d.kind, d.reason) for d in result.dropped_diagnostics] == [("inheritance_cycles", "ignored_path")]
 
 
 def test_request_implementing_symbols_downgrades_on_dropped_symbol_but_not_on_dedup(tmp_path: pathlib.Path) -> None:
@@ -8019,7 +8129,7 @@ def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
     # 1. Valid targetless partial with unresolved superclass evidence
     server.send_request.return_value = {
         "status": "partial",
-        "reason": "MATLAB metadata lookup failed for FlakyExt.",
+        "coverageCauses": ["unresolved_superclasses"],
         "implementationIds": [],
         "entities": [],
         "sources": [],
@@ -8029,7 +8139,8 @@ def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
         "cycles": [],
     }
     res_targetless = nav.resolve_implementations(bound)
-    assert res_targetless.status == "partial" and res_targetless.reason
+    assert res_targetless.status == "partial"
+    assert res_targetless.coverage_causes == ("unresolved_superclasses",)
     assert res_targetless.target is None
     assert res_targetless.implementations == ()
     assert len(res_targetless.unresolved_superclasses) == 1
@@ -8042,7 +8153,7 @@ def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
     server.send_request.return_value = {
         "status": "partial",
         "target": {"kind": "external", "externalTarget": {"origin": "metadata", "qualifiedName": "VerifiedExt", "kind": "class"}},
-        "reason": "Dependency superclass lookup failed.",
+        "coverageCauses": ["unresolved_superclasses"],
         "implementationIds": ["ent_sub"],
         "entities": [sub_ent],
         "sources": [sub_src],
@@ -8092,7 +8203,7 @@ def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
         {
             "status": "partial",
             "target": None,
-            "reason": "Failed lookup.",
+            "coverageCauses": ["unresolved_superclasses"],
             "implementationIds": [],
             "entities": [],
             "sources": [],
@@ -8115,7 +8226,7 @@ def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
         # Targetless partial with implementationIds
         {
             "status": "partial",
-            "reason": "Failed lookup.",
+            "coverageCauses": ["unresolved_superclasses"],
             "implementationIds": ["ent_sub"],
             "entities": [sub_ent],
             "sources": [sub_src],
@@ -8127,7 +8238,7 @@ def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
         # Targetless partial without unresolvedSuperclasses diagnostic evidence
         {
             "status": "partial",
-            "reason": "Failed lookup.",
+            "coverageCauses": ["workspace_discovery"],
             "implementationIds": [],
             "entities": [],
             "sources": [],

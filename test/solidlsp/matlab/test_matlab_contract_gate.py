@@ -64,6 +64,11 @@ _REVISION_TEST_NAMES = (
         for cause in ("workspace_discovery", "release_unavailable")
     ),
     *(f"test_runtime_matlab_struct_shape_counts[{mode}-{case}]" for mode in _SHAPE_MODES for case in ("dot-admitted", "dot-ignored")),
+    *(
+        f"test_runtime_matlab_navigation_coverage[{operation}-{case}]"
+        for operation in ("references", "implementations")
+        for case in ("ignored-match", "ignored-diagnostic")
+    ),
 )
 
 _REQUIRED_NAMES = [
