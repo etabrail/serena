@@ -29,6 +29,7 @@ from solidlsp.navigation import (
     AuthoritativeImplementationsResult,
     AuthoritativeReferenceOccurrence,
     AuthoritativeReferencesResult,
+    BoundPositionTarget,
     NavigationEntity,
     NavigationPosition,
     NavigationRange,
@@ -192,6 +193,67 @@ def _disk_snapshot(root: pathlib.Path, rel_path: str) -> SymbolSourceSnapshot:
         relative_path=rel_path,
         evidence=DiskSourceEvidence(raw_byte_sha256=digest),
     )
+
+
+def test_local_buffer_uses_disk_evidence_for_field_analysis_until_did_open(tmp_path: pathlib.Path) -> None:
+    """Only a document open in the language server can supply an open source record."""
+    path = tmp_path / "cfg.m"
+    raw = b"cfg.a = 1;\r\n"
+    path.write_bytes(raw)
+    ls = _make_stub_matlab_ls(tmp_path)
+    transport = Mock()
+    ls.server = transport
+    nav = ls.get_authoritative_navigation()
+    reason = "No tracked field."
+    category = {"status": "unsupported", "reasons": [reason], "items": []}
+    transport.send_request.return_value = {
+        "status": "unsupported",
+        "reason": reason,
+        "workspaceScope": "closed_world_indexed_workspace",
+        "producers": category,
+        "readers": category,
+        "existenceChecks": category,
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+    }
+
+    with ls.open_file(path.name, open_in_ls=False) as buffer:
+        snapshot, _ = nav.capture_source_view(path.name)
+        target = BoundPositionTarget(source=snapshot, position=NavigationPosition(line=0, character=4))
+        ls.request_field_path_usages_with_status(target)
+        transport.send_request.assert_called_once_with(
+            "matlab/fieldPathUsagesWithStatus",
+            {
+                "target": {
+                    "kind": "position",
+                    "source": {"uri": path.as_uri(), "lifecycleState": "closed", "rawByteSha256": hashlib.sha256(raw).hexdigest()},
+                    "position": {"line": 0, "character": 4},
+                }
+            },
+        )
+        transport.notify.did_open_text_document.assert_not_called()
+        assert ls.find_open_buffer_for_path(str(path)) is buffer
+        assert SymbolSourceVerifier.verify_edit_buffer(snapshot, buffer).analysis_text == "cfg.a = 1;\n"
+
+        buffer.ensure_open_in_ls()
+        active_snapshot, _ = nav.capture_source_view(path.name)
+        assert isinstance(active_snapshot.evidence, OpenSourceEvidence)
+        assert active_snapshot.evidence.open_version == 0
+        assert active_snapshot.evidence.text_utf8_sha256 == hashlib.sha256(b"cfg.a = 1;\n").hexdigest()
+        transport.notify.did_open_text_document.assert_called_once()
+
+
+def test_local_only_buffer_cannot_verify_a_previous_open_source(tmp_path: pathlib.Path) -> None:
+    """A local read after didClose cannot restore a previously open document."""
+    path = tmp_path / "cfg.m"
+    path.write_bytes(b"cfg.a = 1;\n")
+    ls = _make_stub_matlab_ls(tmp_path)
+    ls.server = Mock()
+    with ls.open_file(path.name):
+        snapshot, _ = ls.get_authoritative_navigation().capture_source_view(path.name)
+    with ls.open_file(path.name, open_in_ls=False) as local_buffer, pytest.raises(StaleSymbolSourceError):
+        SymbolSourceVerifier.read_verified_source(snapshot, open_buffer=local_buffer)
 
 
 def test_n06_stale_containing_symbol_bounds_rejected_before_regex_matching(tmp_path: pathlib.Path) -> None:
@@ -553,8 +615,10 @@ def test_matlab_navigation_rejects_unc_smb_without_probing_and_redacts_outside_r
             }
         ],
     }
+    ls.server = Mock(send_request=Mock(return_value=raw_def))
+    target = BoundPositionTarget(source=_disk_snapshot(root, "local.m"), position=NavigationPosition(line=0, character=13))
     with pytest.raises(ValueError) as exc_info:
-        nav._decode_and_admit_definition_response(raw_def, include_body=False)  # type: ignore[attr-defined]
+        nav.resolve_definition(target)
     assert "outside_repository" in str(exc_info.value)
     assert "attacker.example" not in str(exc_info.value)
 
@@ -594,8 +658,10 @@ def test_matlab_navigation_rejects_selection_range_outside_entity_range(tmp_path
             }
         ],
     }
+    ls.server = Mock(send_request=Mock(return_value=bad_def))
+    target = BoundPositionTarget(source=snap, position=NavigationPosition(line=0, character=13))
     with pytest.raises(SolidLSPException, match="selectionRange must lie within range"):
-        nav._decode_and_admit_definition_response(bad_def, include_body=False)  # type: ignore[attr-defined]
+        nav.resolve_definition(target)
 
 
 def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dropped(tmp_path: pathlib.Path) -> None:
@@ -671,7 +737,8 @@ def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dr
         "unresolvedCandidates": [],
     }
 
-    res = nav._decode_and_admit_references_response(raw_refs, include_body=False)  # type: ignore[attr-defined]
+    ls.server = Mock(send_request=Mock(return_value=raw_refs))
+    res = nav.resolve_references(nav.bind_name_target("target.m", "/target"))
     assert res.status == "partial"
     assert len(res.dropped_locations) == 1
     assert res.reason is not None

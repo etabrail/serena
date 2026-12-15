@@ -11,7 +11,7 @@ from solidlsp import ls_types
 from solidlsp.ls import MutationPlanToken, ReferenceCompletenessStatus, SafeDeletePlanResult, WorkspaceEditPlan
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import PathUtils
-from solidlsp.navigation import AuthoritativeMutations, MutationTarget
+from solidlsp.navigation import AuthoritativeMutations, BoundSymbolTarget
 
 if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
@@ -28,7 +28,7 @@ class MatlabAuthoritativeMutations(AuthoritativeMutations):
         self._ls = language_server
         self._navigation = navigation
 
-    def plan_rename(self, target: MutationTarget, new_name: str) -> WorkspaceEditPlan:
+    def plan_rename(self, target: BoundSymbolTarget, new_name: str) -> WorkspaceEditPlan:
         if not self._ls._require_protocol_session().index_workspace:
             raise SolidLSPException("MATLAB workspace indexing (index_workspace) is disabled. Rename is unavailable.")
         if not isinstance(new_name, str) or not new_name.strip():
@@ -39,7 +39,7 @@ class MatlabAuthoritativeMutations(AuthoritativeMutations):
             return self._parse_plan(payload, "rename")
         self._raise_rename_refusal(payload)
 
-    def plan_safe_delete(self, target: MutationTarget) -> SafeDeletePlanResult:
+    def plan_safe_delete(self, target: BoundSymbolTarget) -> SafeDeletePlanResult:
         if not self._ls._require_protocol_session().index_workspace:
             return SafeDeletePlanResult(
                 can_delete=False,
@@ -76,9 +76,11 @@ class MatlabAuthoritativeMutations(AuthoritativeMutations):
         )
 
     def _request(
-        self, target: MutationTarget, operation: Literal["rename", "safeDelete"], *, new_name: str | None = None
+        self, target: BoundSymbolTarget, operation: Literal["rename", "safeDelete"], *, new_name: str | None = None
     ) -> dict[str, Any]:
-        params: dict[str, Any] = {"operation": operation, "target": self._navigation.encode_mutation_target(target)}
+        if not isinstance(target, BoundSymbolTarget):
+            raise TypeError("Expected a source-bound MATLAB symbol target.")
+        params: dict[str, Any] = {"operation": operation, "target": self._navigation.encode_bound_target(target)}
         if operation == "rename":
             params["newName"] = new_name
 

@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import pathlib
 import shutil
-from contextlib import nullcontext
 from typing import Any, Literal, cast
 from unittest.mock import Mock
 
 import pytest
 
-from solidlsp import ls_process
 from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 from solidlsp.ls import FieldPathUsagesResult, StructShapeResult
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
@@ -21,6 +20,7 @@ from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_process import LanguageServerInterface, Request
 from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes, LSPErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
+from solidlsp.navigation import BoundPositionTarget, NavigationPosition
 from solidlsp.settings import SolidLSPSettings
 
 
@@ -31,6 +31,7 @@ class _ScriptedMatlabTransport(LanguageServerInterface):
         super().__init__(LanguageServerId.MATLAB, lambda _line: logging.INFO)
         self._results = list(results)
         self.sent_methods: list[str] = []
+        self.sent_params: list[dict[str, Any]] = []
 
     def is_running(self) -> bool:
         return True
@@ -43,6 +44,7 @@ class _ScriptedMatlabTransport(LanguageServerInterface):
 
     def _send_payload(self, payload: dict[str, Any]) -> None:
         self.sent_methods.append(payload["method"])
+        self.sent_params.append(payload["params"])
         req = self._pending_requests[payload["id"]]
         res = self._results.pop(0)
         if res.is_error():
@@ -73,7 +75,7 @@ def _make_scripted_adapter(
         version=MatlabLanguageServer._MatlabAnalysisProtocolSession.PROTOCOL_VERSION,
         index_workspace=True,
     )
-    cast(Any, ls).open_file = Mock(return_value=nullcontext())
+    ls.open_file_buffers = {}
     cast(Any, ls).is_ignored_path = Mock(return_value=False)
 
     # Wire retryOnContentModified through the exact SolidLanguageServer initialize-params path.
@@ -81,197 +83,47 @@ def _make_scripted_adapter(
     return ls, transport, src_file
 
 
-def _make_recognizable_field_path_success(src_file: pathlib.Path) -> Request.Result:
-    r_write = {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 21}}
-    r_read = {"start": {"line": 2, "character": 8}, "end": {"line": 2, "character": 25}}
-    return Request.Result(
-        payload={
-            "status": "complete",
-            "workspaceScope": "closed_world_indexed_workspace",
-            "query": {
-                "uri": src_file.as_uri(),
-                "range": r_read,
-                "rootVariable": "cfg",
-                "fieldPath": ["sentinelField"],
-                "canonicalPath": "cfg.sentinelField",
-                "enclosingScope": "demo",
-                "origins": ["demo:cfg"],
-            },
-            "producers": {
-                "status": "complete",
-                "reasons": [],
-                "items": [
-                    {
-                        "uri": src_file.as_uri(),
-                        "range": r_write,
-                        "category": "producer",
-                        "expression": "cfg.sentinelField = 1",
-                        "enclosingScope": "demo",
-                        "syntaxKind": "dotted_write",
-                        "matchRole": "exact",
-                        "conditional": False,
-                    }
-                ],
-            },
-            "readers": {
-                "status": "complete",
-                "reasons": [],
-                "items": [
-                    {
-                        "uri": src_file.as_uri(),
-                        "range": r_read,
-                        "category": "reader",
-                        "expression": "cfg.sentinelField",
-                        "enclosingScope": "demo",
-                        "syntaxKind": "dotted_read",
-                        "matchRole": "exact",
-                        "conditional": False,
-                    }
-                ],
-            },
-            "existenceChecks": {"status": "complete", "reasons": [], "items": []},
-            "unresolvedCandidates": [],
-            "failedFiles": [],
-            "skippedFiles": [],
-        }
-    )
-
-
-def _make_recognizable_struct_shape_success(src_file: pathlib.Path, *, max_depth: int) -> Request.Result:
-    r_sel = {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 12}}
-    r_write = {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 21}}
-    return Request.Result(
-        payload={
-            "status": "complete",
-            "workspaceScope": "closed_world_indexed_workspace",
-            "query": {
-                "uri": src_file.as_uri(),
-                "range": r_sel,
-                "rootVariable": "cfg",
-                "prefixPath": [],
-                "canonicalPrefix": "",
-                "enclosingScope": "demo",
-                "origins": ["demo:cfg"],
-            },
-            "producedStatus": "complete",
-            "consumedStatus": "complete",
-            "maxDepth": max_depth,
-            "truncatedByDepth": False,
-            "fieldCount": 1,
-            "fields": {
-                "sentinelField": {
-                    "name": "sentinelField",
-                    "path": "sentinelField",
-                    "produced": "always",
-                    "consumed": "never",
-                    "hasExistenceCheck": False,
-                    "status": "complete",
-                    "truncatedByDepth": False,
-                    "producerCount": 1,
-                    "readerCount": 0,
-                    "existenceCheckCount": 0,
-                    "producers": [
-                        {
-                            "uri": src_file.as_uri(),
-                            "range": r_write,
-                            "expression": "cfg.sentinelField = 1",
-                            "enclosingScope": "demo",
-                            "syntaxKind": "dotted_write",
-                            "conditional": False,
-                        }
-                    ],
-                    "readers": [],
-                    "existenceChecks": [],
-                    "children": {},
-                }
-            },
-            "unresolvedCandidates": [],
-            "failedFiles": [],
-            "skippedFiles": [],
-        }
-    )
-
-
-def _assert_coherent_empty_field_path_partial(result: FieldPathUsagesResult) -> None:
-    assert isinstance(result, FieldPathUsagesResult)
-    assert result.status == "partial"
-    assert result.reason is not None and len(result.reason) > 0
-    assert "matlab/fieldPathUsagesWithStatus" in result.reason
-    assert "ContentModified" in result.reason
-    assert "Error processing request" not in result.reason
-    assert "with params" not in result.reason
-    assert result.workspace_scope == "closed_world_indexed_workspace"
-    assert result.query is None
-    assert result.producers.status == "partial"
-    assert result.readers.status == "partial"
-    assert result.existence_checks.status == "partial"
-    assert result.producers.items == []
-    assert result.readers.items == []
-    assert result.existence_checks.items == []
-    assert result.producers.reasons == [result.reason]
-    assert result.readers.reasons == [result.reason]
-    assert result.existence_checks.reasons == [result.reason]
-    # Categories and their mutable lists must not be aliased.
-    assert result.producers is not result.readers
-    assert result.producers is not result.existence_checks
-    assert result.readers is not result.existence_checks
-    assert result.producers.items is not result.readers.items
-    assert result.producers.reasons is not result.readers.reasons
-    assert result.unresolved_candidates == []
-    assert result.failed_files == []
-    assert result.skipped_files == []
-    assert result.dropped_locations == []
-
-
-def _assert_coherent_empty_struct_shape_partial(result: StructShapeResult, *, expected_max_depth: int) -> None:
-    assert isinstance(result, StructShapeResult)
-    assert result.status == "partial"
-    assert result.reason is not None and len(result.reason) > 0
-    assert "matlab/structShapeWithStatus" in result.reason
-    assert "ContentModified" in result.reason
-    assert "Error processing request" not in result.reason
-    assert "with params" not in result.reason
-    assert result.workspace_scope == "closed_world_indexed_workspace"
-    assert result.query is None
-    assert result.produced_status == "partial"
-    assert result.consumed_status == "partial"
-    assert result.max_depth == expected_max_depth
-    assert result.truncated_by_depth is False
-    assert result.field_count == 0
-    assert result.fields == {}
-    assert result.unresolved_candidates == []
-    assert result.failed_files == []
-    assert result.skipped_files == []
-    assert result.dropped_locations == []
+def _capture_target(ls: MatlabLanguageServer, path: str, line: int, character: int) -> BoundPositionTarget:
+    source, _ = ls.get_authoritative_navigation().capture_source_view(path)
+    return BoundPositionTarget(source=source, position=NavigationPosition(line=line, character=character))
 
 
 @pytest.mark.parametrize("operation", ["field_path", "struct_shape"])
-def test_matlab_field_analysis_content_modified_returns_partial_once(
+def test_matlab_field_analysis_reports_source_invalidation(
     operation: Literal["field_path", "struct_shape"],
     tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify both field-analysis methods send at most one RPC and return coherent empty partial on ContentModified."""
-    monkeypatch.setattr(ls_process.time, "sleep", lambda _seconds: None)
-    requested_depth = 6
-    repo_file = tmp_path / "repo" / "demo.m"
+    """Report a stale target without retrying the selection or returning an empty answer."""
+    error = LSPError(LSPErrorCodes.ContentModified, "Selected source changed")
+    ls, transport, src = _make_scripted_adapter(tmp_path, [Request.Result(error=error)])
+    before = src.read_bytes()
+    line, character = (2, 12) if operation == "field_path" else (0, 9)
+    target = _capture_target(ls, "demo.m", line, character)
+    src.write_bytes(before.replace(b"sentinelField", b"replacedField"))
 
-    cm_err = Request.Result(error=LSPError(LSPErrorCodes.ContentModified, "workspace changed during analysis"))
-    unused_success = (
-        _make_recognizable_field_path_success(repo_file)
-        if operation == "field_path"
-        else _make_recognizable_struct_shape_success(repo_file, max_depth=requested_depth)
-    )
-    ls, transport, _ = _make_scripted_adapter(tmp_path, [cm_err, unused_success])
+    with pytest.raises(SolidLSPException) as exc_info:
+        if operation == "field_path":
+            ls.request_field_path_usages_with_status(target)
+        else:
+            ls.request_struct_shape_with_status(target, max_depth=6)
 
-    if operation == "field_path":
-        result = ls.request_field_path_usages_with_status("demo.m", 2, 12)
-        assert transport.sent_methods == ["matlab/fieldPathUsagesWithStatus"]
-        _assert_coherent_empty_field_path_partial(result)
-    else:
-        shape_result = ls.request_struct_shape_with_status("demo.m", 0, 9, max_depth=requested_depth)
-        assert transport.sent_methods == ["matlab/structShapeWithStatus"]
-        _assert_coherent_empty_struct_shape_partial(shape_result, expected_max_depth=requested_depth)
+    method = "matlab/fieldPathUsagesWithStatus" if operation == "field_path" else "matlab/structShapeWithStatus"
+    assert transport.sent_methods == [method]
+    expected: dict[str, Any] = {
+        "target": {
+            "kind": "position",
+            "source": {
+                "uri": src.as_uri(),
+                "lifecycleState": "closed",
+                "rawByteSha256": hashlib.sha256(before).hexdigest(),
+            },
+            "position": {"line": line, "character": character},
+        },
+    }
+    if operation == "struct_shape":
+        expected["maxDepth"] = 6
+    assert transport.sent_params == [expected]
+    assert exc_info.value.cause is error
 
 
 @pytest.mark.parametrize("operation", ["field_path", "struct_shape"])
@@ -297,9 +149,9 @@ def test_matlab_field_analysis_preserves_non_content_modified_errors(
 
     with pytest.raises(SolidLSPException) as exc_info:
         if operation == "field_path":
-            ls.request_field_path_usages_with_status("demo.m", 2, 12)
+            ls.request_field_path_usages_with_status(_capture_target(ls, "demo.m", 2, 12))
         else:
-            ls.request_struct_shape_with_status("demo.m", 0, 9, max_depth=6)
+            ls.request_struct_shape_with_status(_capture_target(ls, "demo.m", 0, 9), max_depth=6)
 
     expected_method = "matlab/fieldPathUsagesWithStatus" if operation == "field_path" else "matlab/structShapeWithStatus"
     assert transport.sent_methods == [expected_method], f"Unexpected resend for {case_name}"
@@ -310,6 +162,8 @@ def test_matlab_field_analysis_preserves_non_content_modified_errors(
 def _run_paired_field_analysis_budget_scenarios(
     operation: Literal["field_path", "struct_shape"],
     tmp_path: pathlib.Path,
+    *,
+    replace_target: bool = False,
 ) -> None:
     script_env = os.environ.get("SERENA_TEST_MATLAB_SERVER_SCRIPT")
     if script_env is None:
@@ -364,16 +218,27 @@ def _run_paired_field_analysis_budget_scenarios(
             ],
             "continuous_invalidation": False,
             "expected_passes": 2,
-            "expected_status": "partial",
+            "expected_status": "invalidated",
         },
         {
             "name": "continuously_changed",
             "revisions_on_resolve": [],
             "continuous_invalidation": True,
             "expected_passes": 2,
-            "expected_status": "partial",
+            "expected_status": "invalidated",
         },
     ]
+
+    if replace_target:
+        scenarios = [
+            {
+                "name": "target_replaced",
+                "revisions_on_resolve": [],
+                "continuous_invalidation": False,
+                "expected_passes": 1,
+                "expected_status": "invalidated",
+            }
+        ]
 
     for scenario in scenarios:
         scenario_dir = tmp_path / f"{operation}_{scenario['name']}"
@@ -385,8 +250,8 @@ def _run_paired_field_analysis_budget_scenarios(
 
         consumer_file = src_dir / "consumer.m"
         helper_file = src_dir / "makeConfig.m"
-        consumer_file.write_text(consumer_src, encoding="utf-8")
-        helper_file.write_text(helper_v0, encoding="utf-8")
+        consumer_file.write_bytes(consumer_src.encode("utf-8"))
+        helper_file.write_bytes(helper_v0.encode("utf-8"))
 
         fixture_path = scenario_dir / "fixture.json"
         stats_path = scenario_dir / "stats.json"
@@ -396,6 +261,7 @@ def _run_paired_field_analysis_budget_scenarios(
             "consumer": {
                 "uri": consumer_file.as_uri(),
                 "source": consumer_src,
+                **({"replacementOnResolve": consumer_src.replace("cfg.value", "cfg.other")} if replace_target else {}),
             },
             "helper": {
                 "symbolName": "makeConfig",
@@ -441,9 +307,9 @@ def _run_paired_field_analysis_budget_scenarios(
             ls.start()
             try:
                 if operation == "field_path":
-                    result = ls.request_field_path_usages_with_status("src/consumer.m", 2, 10)
+                    result = ls.request_field_path_usages_with_status(_capture_target(ls, "src/consumer.m", 2, 10))
                 else:
-                    result = ls.request_struct_shape_with_status("src/consumer.m", 1, 0, max_depth=requested_depth)
+                    result = ls.request_struct_shape_with_status(_capture_target(ls, "src/consumer.m", 1, 0), max_depth=requested_depth)
             except Exception as exc:
                 caught_exc = exc
         finally:
@@ -457,21 +323,20 @@ def _run_paired_field_analysis_budget_scenarios(
         stats = json.loads(stats_path.read_text(encoding="utf-8"))
         stats_summary = json.dumps(stats, sort_keys=True)
 
-        # Assert wire request count first, then no escaped error, then preparation passes and semantic/partial result.
+        assert stats["didOpenUris"] == []
         assert stats["rpcCounts"][method_name] == 1, (
             f"Scenario {scenario['name']!r}: expected 1 {method_name} RPC, got {stats['rpcCounts'][method_name]}; stats={stats_summary}"
         )
         assert stats["totalCustomRpcCount"] == 1, (
             f"Scenario {scenario['name']!r}: expected 1 total custom RPC, got {stats['totalCustomRpcCount']}; stats={stats_summary}"
         )
-        assert caught_exc is None, f"Scenario {scenario['name']!r}: unexpected exception {caught_exc!r}; stats={stats_summary}"
         assert stats["preparationPasses"] == scenario["expected_passes"], (
             f"Scenario {scenario['name']!r}: expected {scenario['expected_passes']} preparation passes, "
             f"got {stats['preparationPasses']}; stats={stats_summary}"
         )
-        assert result is not None
-
         if scenario["expected_status"] == "complete":
+            assert caught_exc is None, f"Unexpected exception {caught_exc!r}; stats={stats_summary}"
+            assert result is not None
             assert result.status == "complete", f"Scenario {scenario['name']!r}: expected complete, got {result!r}"
             if operation == "field_path":
                 assert isinstance(result, FieldPathUsagesResult)
@@ -507,23 +372,14 @@ def _run_paired_field_analysis_budget_scenarios(
                     site.range["start"]["line"] == scenario["expected_producer_line"] for site in result.fields["value"].producers
                 ), f"Scenario {scenario['name']!r}: missing fresh producer line for 'value': {result.fields['value'].producers!r}"
         else:
-            assert len(stats["committedSourceChanges"]) == 2, (
-                f"Scenario {scenario['name']!r}: expected 2 committed source changes, got {stats['committedSourceChanges']!r}"
-            )
-            assert stats["outcomes"] == [
-                {
-                    "method": method_name,
-                    "kind": "error",
-                    "errorCode": int(LSPErrorCodes.ContentModified),
-                    "message": stats["outcomes"][0]["message"],
-                }
-            ]
-            if operation == "field_path":
-                assert isinstance(result, FieldPathUsagesResult)
-                _assert_coherent_empty_field_path_partial(result)
+            assert isinstance(caught_exc, SolidLSPException), stats_summary
+            assert isinstance(caught_exc.cause, LSPError)
+            assert caught_exc.cause.code == LSPErrorCodes.ContentModified
+            assert stats["outcomes"][0]["errorCode"] == int(LSPErrorCodes.ContentModified)
+            if replace_target:
+                assert [change["revisionTag"] for change in stats["committedSourceChanges"]] == ["target"]
             else:
-                assert isinstance(result, StructShapeResult)
-                _assert_coherent_empty_struct_shape_partial(result, expected_max_depth=requested_depth)
+                assert len(stats["committedSourceChanges"]) == 2, stats_summary
 
 
 def test_runtime_matlab_field_path_attempt_budget(tmp_path: pathlib.Path) -> None:
@@ -534,3 +390,13 @@ def test_runtime_matlab_field_path_attempt_budget(tmp_path: pathlib.Path) -> Non
 def test_runtime_matlab_struct_shape_attempt_budget(tmp_path: pathlib.Path) -> None:
     """Exercise the real Python adapter, JSON-RPC transport, and TypeScript FieldPathProvider for struct shape."""
     _run_paired_field_analysis_budget_scenarios("struct_shape", tmp_path)
+
+
+def test_runtime_matlab_field_path_target_revision(tmp_path: pathlib.Path) -> None:
+    """A field selection cannot move to a replacement source during analysis."""
+    _run_paired_field_analysis_budget_scenarios("field_path", tmp_path, replace_target=True)
+
+
+def test_runtime_matlab_struct_shape_target_revision(tmp_path: pathlib.Path) -> None:
+    """A struct selection cannot move to a replacement source during analysis."""
+    _run_paired_field_analysis_budget_scenarios("struct_shape", tmp_path, replace_target=True)

@@ -1893,9 +1893,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         navigation = lang_server.get_authoritative_navigation()
         if navigation is None:
             raise ValueError("Source-bound mutation planning requires an authoritative navigation provider.")
-        selector = navigation.parse_named_selector(name_path)
-        snapshot, _ = navigation.capture_source_view(relative_path)
-        return BoundNameTarget(source=snapshot, selector=selector)
+        return navigation.bind_name_target(relative_path, name_path)
 
     def safe_delete_symbol(self, name_path_pattern: str, relative_path: str) -> str:
         """Delete a symbol only if the server can establish that deletion is safe."""

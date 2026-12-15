@@ -244,10 +244,10 @@ class SymbolSourceVerifier:
         :param uri: canonical ``file://`` URI of the source file
         :param abs_path: normalized absolute filesystem path
         :param relative_path: repository-relative path
-        :param open_buffer: active open buffer if open, or ``None`` if closed
+        :param open_buffer: local buffer, if available. Only a document open in the server supplies open evidence.
         :return: tuple ``(snapshot, verified_view)`` guaranteed to describe the same source revision
         """
-        if open_buffer is not None:
+        if open_buffer is not None and open_buffer.is_open_in_ls:
             # capture version and buffer text together without triggering a disk refresh
             state_before = open_buffer.capture_state()
             buffer_text = state_before.contents if state_before.contents is not None else open_buffer.contents
@@ -258,7 +258,11 @@ class SymbolSourceVerifier:
 
             text_sha = hashlib.sha256(encoded_text).hexdigest()
             state_after = open_buffer.capture_state()
-            if state_after.version != state_before.version or (state_after.contents is not None and state_after.contents != buffer_text):
+            if (
+                not open_buffer.is_open_in_ls
+                or state_after.version != state_before.version
+                or (state_after.contents is not None and state_after.contents != buffer_text)
+            ):
                 raise StaleSymbolSourceError(f"Open buffer for '{relative_path}' changed concurrently during source capture.")
 
             evidence: SymbolSourceEvidence = OpenSourceEvidence(open_version=state_before.version, text_utf8_sha256=text_sha)
@@ -313,7 +317,7 @@ class SymbolSourceVerifier:
         :return: immutable verified view carrying normalized analysis text
         """
         if isinstance(snapshot.evidence, OpenSourceEvidence):
-            if open_buffer is None:
+            if open_buffer is None or not open_buffer.is_open_in_ls:
                 raise StaleSymbolSourceError(
                     f"Analyzed open buffer is no longer open for '{snapshot.relative_path}'; re-query before reading body."
                 )

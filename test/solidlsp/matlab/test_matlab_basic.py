@@ -127,12 +127,15 @@ class TestMatlabLanguageServerReferences:
     @pytest.mark.parametrize("language_server", [LanguageServerId.MATLAB], indirect=True)
     def test_matlab_find_references_within_file(self, language_server: SolidLanguageServer) -> None:
         """Test finding references within a single MATLAB file."""
-        # Find references to 'result' variable in Calculator.m
-        # This is a basic test to verify references work
-        references = language_server.request_references("Calculator.m", 25, 12)  # 'result' in add method
-
-        # Should find at least the definition
-        assert references is not None
+        # select the assignment and check the read in the same method
+        lines = (Path(language_server.repository_root_path) / "Calculator.m").read_text(encoding="utf-8").splitlines()
+        assignment = next(i for i, line in enumerate(lines) if line.strip() == "result = a + b;")
+        read = next(i for i, line in enumerate(lines) if line.strip() == "obj.updateState(result, 'add');")
+        references = language_server.request_references("Calculator.m", assignment, lines[assignment].index("result"))
+        assert any(
+            loc["relativePath"] == "Calculator.m" and loc["range"]["start"] == {"line": read, "character": lines[read].index("result")}
+            for loc in references
+        )
 
     @pytest.mark.parametrize("language_server", [LanguageServerId.MATLAB], indirect=True)
     def test_matlab_find_references_cross_file(self, language_server: SolidLanguageServer) -> None:

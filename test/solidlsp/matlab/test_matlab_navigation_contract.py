@@ -1,4 +1,4 @@
-"""Paired cross-repository MATLAB navigation v8 contract tests over real framed JSON-RPC stdio."""
+"""Paired cross-repository MATLAB navigation contract tests over real framed JSON-RPC stdio."""
 
 from __future__ import annotations
 
@@ -25,7 +25,6 @@ from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import (
     BoundPositionTarget,
     ExternalNavigationTarget,
-    NamedReferenceTarget,
     NavigationEntity,
     NavigationPosition,
     ResolvedCallSite,
@@ -105,7 +104,7 @@ def _launch_paired_navigation_server(
 
 def test_runtime_matlab_declaration_contract(tmp_path: pathlib.Path) -> None:
     """
-    Paired declaration v6 contract over real framed stdio:
+    Paired declaration contract over real framed stdio:
     - Real TS producer -> Python materializer with physical entity identity and open/closed evidence
     - Multiple valid struct-field writes survive wire contract and raw-location projection
     - Script file entity with full verified range and body
@@ -113,7 +112,7 @@ def test_runtime_matlab_declaration_contract(tmp_path: pathlib.Path) -> None:
     - Former unbound textDocument/position request shape is strictly rejected with InvalidParams
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v10.json").read_text(encoding="utf-8"))
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v11.json").read_text(encoding="utf-8"))
     fixtures = navigation_fixture["fixtures"]
 
     scenario_dir = tmp_path / "declaration_contract"
@@ -308,7 +307,7 @@ def _make_retriever_for_ls(ls: MatlabLanguageServer) -> LanguageServerSymbolRetr
 
 def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> None:
     """
-    Paired referencing-symbols v6 contract over real framed stdio:
+    Paired referencing-symbols contract over real framed stdio:
     - Named selection executes inside the single matlab/referencesWithStatus RPC (zero querySymbols/documentSymbol preflights)
     - Structured exact/suffix tiebreak, target_not_found, target_ambiguous, and target_incomplete outcomes
     - Selected-target admission refusal raises ValueError (never target_not_found or targetless partial)
@@ -318,7 +317,7 @@ def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> 
     - Former unbound textDocument/position/context request shape is rejected with InvalidParams
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v10.json").read_text(encoding="utf-8"))
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v11.json").read_text(encoding="utf-8"))
     fixtures = navigation_fixture["fixtures"]
 
     scenario_dir = tmp_path / "references_contract"
@@ -568,7 +567,7 @@ def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> 
         #    include_declaration=False keeps recursive call (with body even when owner == target)
         #    include_imports=False excludes import-only occurrence, include_imports=True includes it with source_kind="import"
         rec_no_imp = nav.resolve_references(
-            NamedReferenceTarget(relative_path="+pkg/target.m", selector=nav.parse_named_selector("target")),
+            nav.bind_name_target("+pkg/target.m", "target"),
             include_declaration=False,
             include_imports=False,
             include_body=True,
@@ -585,7 +584,7 @@ def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> 
         assert not any(occ.source_kind == "import" for occ in rec_no_imp.occurrences)
 
         rec_with_imp = nav.resolve_references(
-            NamedReferenceTarget(relative_path="+pkg/target.m", selector=nav.parse_named_selector("target")),
+            nav.bind_name_target("+pkg/target.m", "target"),
             include_declaration=False,
             include_imports=True,
             include_body=False,
@@ -617,14 +616,14 @@ def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> 
 
 def test_runtime_matlab_navigation_input_revision(tmp_path: pathlib.Path) -> None:
     """
-    Paired input-revision v6 contract over real framed stdio:
+    Paired input-revision contract over real framed stdio:
     - Disk byte mutation replacing `alpha` with `beta_` at the exact same coordinate fails with ContentModified (never returns beta_)
     - Open version mismatch, same-version text digest mismatch, and open-vs-closed lifecycle mismatch fail with ContentModified
     - In-flight bound-input disk change during resolution fails terminally with ContentModified (0 retries, 1 wire RPC)
     - Stale post-response disk mutation causes SymbolSourceVerifier to fail closed with StaleSymbolSourceError
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v10.json").read_text(encoding="utf-8"))
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v11.json").read_text(encoding="utf-8"))
     stale_fix = navigation_fixture["fixtures"]["stale_replacement"]
 
     scenario_dir = tmp_path / "input_revision"
@@ -791,7 +790,7 @@ def test_runtime_matlab_navigation_input_revision(tmp_path: pathlib.Path) -> Non
 
 def test_runtime_matlab_navigation_attempt_budget(tmp_path: pathlib.Path) -> None:
     """
-    Paired attempt-budget v6 contract over real framed stdio:
+    Paired attempt-budget contract over real framed stdio:
     - 1 wire RPC per migrated operation (zero hidden client replay on ContentModified)
     - 1 dependency change during attempt 1 -> discarded and attempt 2 returns fresh range and digest
     - 2 consecutive dependency changes then stability -> terminal ContentModified after 2 server attempts (1 wire RPC)
@@ -954,7 +953,7 @@ def test_runtime_matlab_navigation_attempt_budget(tmp_path: pathlib.Path) -> Non
 
 def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    Paired implementation lookup v7 contract over real framed stdio:
+    Paired implementation lookup contract over real framed stdio:
     - Single matlab/resolveImplementations RPC for 1-subclass and multi-subclass hierarchies (0 querySymbols / 0 documentSymbol)
     - Closed files remain closed (zero didOpen)
     - Diamond inheritance, Abstract properties, Access = {?FriendChild}, Sealed class/method, Constructor, @Class prototype -> impl
@@ -966,7 +965,7 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
     - REPL LspApi and MCP FindImplementationsTool output/warning parity
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v10.json").read_text(encoding="utf-8"))
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v11.json").read_text(encoding="utf-8"))
     hier = navigation_fixture["fixtures"]["implementations_hierarchy"]
 
     # ------------------------------------------------------------------
@@ -1173,7 +1172,7 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
 
         # 5. @ProtoBase prototype -> physical @ProtoBase/compute.m with declaration_role == "implementation"
         proto_auth = nav_a.resolve_implementations(
-            NamedReferenceTarget(relative_path="@ProtoBase/ProtoBase.m", selector=nav_a.parse_named_selector("ProtoBase/compute")),
+            nav_a.bind_name_target("@ProtoBase/ProtoBase.m", "ProtoBase/compute"),
             include_body=True,
         )
         assert proto_auth.status == "complete"
@@ -1242,8 +1241,12 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
             retriever_a.find_implementing_symbols_with_status("Base/noSuchMethod", "Base.m")
         with pytest.raises(ValueError, match="Multiple symbols"):
             retriever_a.find_implementing_symbols_with_status("Dup", "Ambig.m")
-        with pytest.raises(ValueError, match="Cannot establish unique target"):
+        with pytest.raises(ValueError) as incomplete:
             retriever_a.find_implementing_symbols_with_status("Broken", "Broken.m")
+        assert isinstance(incomplete.value.__cause__, SolidLSPException)
+        assert isinstance(incomplete.value.__cause__.cause, LSPError)
+        assert incomplete.value.__cause__.cause.code == LSPErrorCodes.RequestFailed
+        assert incomplete.value.__cause__.cause.data["reason"] == "target_incomplete"
 
         # 11. Bare textDocument/position rejected with InvalidParams; legacy matlab/implementationsWithStatus rejected with MethodNotFound
         with pytest.raises(SolidLSPException) as bare_exc:
@@ -1392,7 +1395,7 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
 
         # 2. Inheritance cycle reported cleanly
         cycle_res = nav_b.resolve_implementations(
-            NamedReferenceTarget(relative_path="CycleA.m", selector=nav_b.parse_named_selector("CycleA")),
+            nav_b.bind_name_target("CycleA.m", "CycleA"),
         )
         assert cycle_res.status == "partial"
         assert len(cycle_res.cycles) == 1
@@ -1400,7 +1403,7 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
 
         # 3. Cross-drive additional workspace root: ExtraChild preserved, generated/IgnoredExtra dropped as ignored_path
         cross_res = nav_b.resolve_implementations(
-            NamedReferenceTarget(relative_path="BaseB.m", selector=nav_b.parse_named_selector("BaseB")),
+            nav_b.bind_name_target("BaseB.m", "BaseB"),
         )
         assert cross_res.status == "partial"
         assert [pathlib.Path(e.absolute_path).resolve() for e in cross_res.implementations] == [extra_child.resolve()]
@@ -1447,13 +1450,13 @@ def test_runtime_matlab_implementations_consistency_and_attempt_budget(tmp_path:
     """
     Paired implementation lookup consistency, race prevention, and attempt-budget contract over real stdio:
     - Race 1A: Bound position Base.run -> Base.log mid-request fails terminally on attempt 1 with ContentModified (0 retries, never returns Child.log)
-    - Race 1B: Named Base/run -> Base.log mid-request retries once and re-runs selector -> ValueError (target_not_found), never returns Child.log
+    - Race 1B: An open named target that changes during analysis fails with ContentModified on the first attempt.
     - Race 2: Single dependency mutation -> 1 RPC, 2 server attempts, complete; double mutation -> 1 RPC, 2 server attempts, terminal ContentModified
     - Race 3: Client result-replacement (Child.run replaced on disk with Child.log at same coordinates) -> returned symbol stays Child/run,
       body verification fails StaleSymbolSourceError, optional hover is omitted with 0 hover/didOpen RPCs, while fresh files still hover
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v10.json").read_text(encoding="utf-8"))
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v11.json").read_text(encoding="utf-8"))
     race = navigation_fixture["fixtures"]["implementations_replacement_race"]
 
     base_before_src = race["baseBefore"]["source"]
@@ -1523,7 +1526,7 @@ def test_runtime_matlab_implementations_consistency_and_attempt_budget(tmp_path:
     assert stats_1a["implementationAttempts"] == 1, "Bound input replacement must reject on attempt 1 with 0 retries"
 
     # ------------------------------------------------------------------
-    # Race 1B: Named Base/run -> Base.log retries once and re-runs selector -> target_not_found
+    # Race 1B: Replace the selected open method during analysis.
     # ------------------------------------------------------------------
     sc_1b = tmp_path / "race_1b_named_target"
     repo_1b = sc_1b / "repo"
@@ -1562,13 +1565,15 @@ def test_runtime_matlab_implementations_consistency_and_attempt_budget(tmp_path:
         ls_1b.start()
         retriever_1b = _make_retriever_for_ls(ls_1b)
         with ls_1b.open_file("Base.m"):
-            with pytest.raises(ValueError, match="No matching symbol"):
+            with pytest.raises(SolidLSPException) as exc_1b:
                 retriever_1b.find_implementing_symbols_with_status("Base/run", "Base.m")
+            assert isinstance(exc_1b.value.cause, LSPError)
+            assert exc_1b.value.cause.code == LSPErrorCodes.ContentModified
     finally:
         ls_1b.stop()
     stats_1b = json.loads(stats_1b_path.read_text(encoding="utf-8"))
     assert stats_1b["rpcCounts"]["matlab/resolveImplementations"] == 1
-    assert stats_1b["implementationAttempts"] == 2, "Named target mutation must retry once and re-run selector"
+    assert stats_1b["implementationAttempts"] == 1
 
     # ------------------------------------------------------------------
     # Race 2A: Single benign dependency mutation -> 1 RPC, 2 attempts, complete
@@ -1885,7 +1890,7 @@ def _make_non_bmp_caller_code_info() -> dict[str, Any]:
 
 def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
     """
-    Paired outgoing-calls v10 contract over real framed stdio using shared matlab-navigation-v10.json vectors:
+    Paired outgoing-calls v11 contract over real framed stdio using shared matlab-navigation-v11.json vectors:
     - All six script caller/target combinations (bare, relative, subfolder, missing absolute; first-col, space, comment)
     - Named selection, repeated sites, mixed direct/handle/anonymous edges, nested body exclusion
     - Open version 0 script evidence, closed BOM+CRLF UTF-16 ranges, non-BMP UTF-16 offsets
@@ -1894,8 +1899,8 @@ def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
     - On-demand lazy resolution with index_workspace=False
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v10.json").read_text(encoding="utf-8"))
-    assert navigation_fixture["protocolVersion"] == 10
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v11.json").read_text(encoding="utf-8"))
+    assert navigation_fixture["protocolVersion"] == 11
     outgoing_scripts = navigation_fixture["fixtures"]["outgoing_scripts"]
     outgoing_sites = navigation_fixture["fixtures"]["outgoing_sites"]
 
@@ -2257,11 +2262,11 @@ def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
 
 def test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget(tmp_path: pathlib.Path) -> None:
     """
-    Paired outgoing-calls v8 consistency and attempt-budget matrix over real framed stdio:
+    Paired outgoing-calls consistency and attempt-budget matrix over real framed stdio:
     - Locally rejected path: 0 RPCs, 0 attempts, local ValueError
     - Ordinary lookup & first lazy dependency load: 1 RPC, 1 attempt, correct result
     - Stale script digest, open-version change, lifecycle change: 1 RPC, 1 attempt, terminal ContentModified
-    - Named caller replaced at same coordinates (original name gone): 1 RPC, 2 attempts, target_not_found
+    - Replacing a named caller on disk fails with ContentModified on the first attempt.
     - Dependency changes once across all 6 axes (file rev, class membership, path epoch, resolver cache,
       session rev, working directory): 1 RPC, 2 attempts, only fresh evidence survives
     - Dependency changes on both attempts across all 6 axes: 1 RPC (0 client replay), 2 attempts, terminal ContentModified
@@ -2269,7 +2274,7 @@ def test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget(tmp_path: 
     - Resolver error during attempt: 1 RPC, 1 attempt, original error/cause preserved
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v10.json").read_text(encoding="utf-8"))
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v11.json").read_text(encoding="utf-8"))
     races = navigation_fixture["fixtures"]["outgoing_races"]
     sites_fx = navigation_fixture["fixtures"]["outgoing_sites"]
 
@@ -2303,9 +2308,7 @@ def test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget(tmp_path: 
         ls_ign.start()
         nav_ign = ls_ign.get_authoritative_navigation()
         with pytest.raises(ValueError):
-            nav_ign.resolve_outgoing_calls(
-                NamedReferenceTarget(relative_path="ignored/secret.m", selector=nav_ign.parse_named_selector("/secret"))
-            )
+            nav_ign.resolve_outgoing_calls(nav_ign.bind_name_target("ignored/secret.m", "/secret"))
     finally:
         ls_ign.stop()
     stats_ign = json.loads(stats_ign_path.read_text(encoding="utf-8"))
@@ -2434,7 +2437,7 @@ def test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget(tmp_path: 
         if bound_case != "open_version":
             assert stats_b["didOpenUris"] == []
 
-    # 4. Named caller replaced at same coordinates (original name gone) -> 1 RPC, 2 attempts, target_not_found
+    # 4. Replace the selected closed caller during analysis.
     sc_rep = tmp_path / "row4_named_replaced"
     repo_rep = sc_rep / "repo"
     repo_rep.mkdir(parents=True)
@@ -2468,17 +2471,19 @@ def test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget(tmp_path: 
     )
     try:
         ls_rep.start()
-        with pytest.raises(ValueError, match="No matching symbol"):
+        with pytest.raises(SolidLSPException) as exc_rep:
             _make_retriever_for_ls(ls_rep).find_outgoing_calls(
                 relative_file_path=caller_before["relativePath"],
                 caller_kind="name",
                 name_path=caller_before["selectorName"],
             )
+        assert isinstance(exc_rep.value.cause, LSPError)
+        assert exc_rep.value.cause.code == LSPErrorCodes.ContentModified
     finally:
         ls_rep.stop()
     stats_rep = json.loads(stats_rep_path.read_text(encoding="utf-8"))
     assert stats_rep["rpcCounts"]["matlab/resolveOutgoingCalls"] == 1
-    assert stats_rep["outgoingAttempts"] == 2
+    assert stats_rep["outgoingAttempts"] == 1
     assert stats_rep["mutationsApplied"] == ["resolvePath#1:disk_file"]
     assert stats_rep["didOpenUris"] == []
 

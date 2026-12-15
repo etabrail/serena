@@ -33,7 +33,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 10}},
+        "experimental": {"matlabAnalysisProtocol": {"version": 11}},
     }
     caps.update(overrides)
     return caps
@@ -336,7 +336,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 10}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 11}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -404,7 +404,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v10_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_v11_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -463,58 +463,62 @@ def test_matlab_protocol_handshake_accepts_v10_and_serves_workspace_configuratio
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 1}})},
-            "expected exact version 10",
+            "expected exact version 11",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 2}})},
-            "expected exact version 10",
+            "expected exact version 11",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 3}})},
-            "expected exact version 10",
+            "expected exact version 11",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 4}})},
-            "expected exact version 10",
+            "expected exact version 11",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 5}})},
-            "expected exact version 10",
+            "expected exact version 11",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 6}})},
-            "expected exact version 10",
+            "expected exact version 11",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 7}})},
-            "expected exact version 10",
+            "expected exact version 11",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 8}})},
-            "expected exact version 10",
+            "expected exact version 11",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 9}})},
-            "expected exact version 10",
+            "expected exact version 11",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 11}})},
-            "expected exact version 10",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 10}})},
+            "expected exact version 11",
+        ),
+        (
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 12}})},
+            "expected exact version 11",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": True}})},
-            "expected exact version 10",
+            "expected exact version 11",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "10"}})},
-            "expected exact version 10",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "11"}})},
+            "expected exact version 11",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 10.5}})},
-            "expected exact version 10",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 11.5}})},
+            "expected exact version 11",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 10, "extra": True}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 11, "extra": True}})},
             "malformed",
         ),
         (
@@ -610,12 +614,15 @@ def test_matlab_stop_clears_protocol_session_and_blocks_custom_requests(tmp_path
     ls.open_file_buffers = {}
 
     from solidlsp.ls import SymbolQuery, SymbolQueryAllSelector
-    from solidlsp.navigation import NamedReferenceTarget, NavigationNamePathSelector, NavigationPathSegment
 
     # Direct standard workspace/symbol bypass fails closed even while running
     with pytest.raises(SolidLSPException, match="request_symbol_query"):
         ls.request_workspace_symbol("foo")
 
+    (pathlib.Path(ls.repository_root_path) / "foo.m").write_bytes(b"function foo()\nend\n")
+    cast(Any, ls).is_ignored_path = Mock(return_value=False)
+    named_target = ls.get_authoritative_navigation().bind_name_target("foo.m", "/foo")
+    field_target = BoundPositionTarget(source=named_target.source, position=NavigationPosition(line=0, character=0))
     ls.stop()
 
     assert ls.server_started is False
@@ -637,17 +644,9 @@ def test_matlab_stop_clears_protocol_session_and_blocks_custom_requests(tmp_path
         lambda: ls.request_references("foo.m", 0, 0),
         lambda: ls.request_references_with_status("foo.m", 0, 0),
         lambda: ls.request_implementation_with_status("foo.m", 0, 0),
-        lambda: ls.request_field_path_usages_with_status("foo.m", 0, 0),
-        lambda: ls.request_struct_shape_with_status("foo.m", 0, 0),
-        lambda: ls.get_authoritative_navigation().resolve_outgoing_calls(
-            NamedReferenceTarget(
-                relative_path="foo.m",
-                selector=NavigationNamePathSelector(
-                    segments=(NavigationPathSegment(name="foo"),),
-                    match_mode="exact",
-                ),
-            )
-        ),
+        lambda: ls.request_field_path_usages_with_status(field_target),
+        lambda: ls.request_struct_shape_with_status(field_target),
+        lambda: ls.get_authoritative_navigation().resolve_outgoing_calls(named_target),
         lambda: ls.request_symbol_query(ws_query),
         lambda: ls.get_authoritative_mutations(),
         lambda: ls.validate_plan_freshness(token_plan),
@@ -1371,6 +1370,38 @@ def _make_closed_source_record(file_path: pathlib.Path) -> dict[str, Any]:
         "lifecycleState": "closed",
         "rawByteSha256": hashlib.sha256(file_path.read_bytes()).hexdigest(),
     }
+
+
+@pytest.mark.parametrize("operation", ["references", "implementations"])
+def test_matlab_named_local_target_matches_requested_file(tmp_path: pathlib.Path, operation: str) -> None:
+    language_server, server, root = _setup_refs_with_status_server(tmp_path)
+    requested = root / "Base.m"
+    other = root / "other" / "Base.m"
+    other.parent.mkdir()
+    requested.write_bytes(b"classdef Base\nend\n")
+    other.write_bytes(b"classdef Base\nend\n% other class\n")
+    nav = language_server.get_authoritative_navigation()
+    named = nav.bind_name_target("Base.m", "Base")
+
+    payload: dict[str, Any] = {"status": "complete", "failedFiles": [], "skippedFiles": []}
+    if operation == "references":
+        resolve = nav.resolve_references
+        payload.update(targetEntityId="base", symbolScope="workspace", occurrences=[], unresolvedCandidates=[])
+    else:
+        resolve = nav.resolve_implementations
+        payload.update(target={"kind": "entity", "entityId": "base"}, implementationIds=[], unresolvedSuperclasses=[], cycles=[])
+
+    # a named selection identifies a physical declaration in the requested file
+    server.send_request.return_value = payload
+    payload.update(entities=[_make_v7_class_entity("base", requested, "Base")], sources=[_make_closed_source_record(requested)])
+    assert resolve(named).status == "complete"
+
+    # a position can refer to a declaration in another file
+    payload.update(entities=[_make_v7_class_entity("base", other, "Base")], sources=[_make_closed_source_record(other)])
+    position = BoundPositionTarget(source=named.source, position=NavigationPosition(line=0, character=9))
+    assert resolve(position).status == "complete"
+    with pytest.raises(SolidLSPException, match="named target"):
+        resolve(named)
 
 
 def test_matlab_implementations_with_status_complete_partial_unsupported_and_dropped(tmp_path: pathlib.Path) -> None:
@@ -2582,7 +2613,7 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
         {"status": "bogus", "entities": [], "sources": []},
         {"status": "resolved", "declarationIds": [], "entities": [], "sources": []},
         {"status": "external", "reason": "missing externalTarget", "entities": [], "sources": []},
-        # Deliberately untagged v8 externalTarget MUST fail closed under v10
+        # Deliberately untagged v8 externalTarget MUST fail closed under v11
         {
             "status": "external",
             "reason": "untagged v8 target",
@@ -2832,6 +2863,11 @@ def test_lsp_api_find_declaration_converts_non_bmp_column_to_utf16() -> None:
     assert captured == {"line": 0, "column": 10}
 
 
+def _field_position(ls: MatlabLanguageServer, path: str, line: int = 0, character: int = 0) -> BoundPositionTarget:
+    source, _ = ls.get_authoritative_navigation().capture_source_view(path)
+    return BoundPositionTarget(source=source, position=NavigationPosition(line=line, character=character))
+
+
 def test_field_path_index_workspace_and_started_guards(tmp_path: pathlib.Path) -> None:
     ls_no_idx, mock_no_idx, _ = _start_mock_matlab_server(
         tmp_path,
@@ -2839,7 +2875,10 @@ def test_field_path_index_workspace_and_started_guards(tmp_path: pathlib.Path) -
         custom_settings={"index_workspace": False},
     )
     assert ls_no_idx._is_index_workspace_enabled() is False
-    res_no_idx = ls_no_idx.request_field_path_usages_with_status("foo.m", 0, 0)
+    (pathlib.Path(ls_no_idx.repository_root_path) / "foo.m").write_bytes(b"cfg.a = 1;")
+    cast(Any, ls_no_idx).is_ignored_path = Mock(return_value=False)
+    target = _field_position(ls_no_idx, "foo.m")
+    res_no_idx = ls_no_idx.request_field_path_usages_with_status(target)
     assert res_no_idx.status == "unsupported"
     assert res_no_idx.producers.status == "unsupported"
     assert res_no_idx.readers.status == "unsupported"
@@ -2850,7 +2889,7 @@ def test_field_path_index_workspace_and_started_guards(tmp_path: pathlib.Path) -
     # Pre-start server_started=False must raise SolidLSPException before index_workspace short-circuits
     ls_no_idx.server_started = False
     with pytest.raises(SolidLSPException, match="Language Server not started"):
-        ls_no_idx.request_field_path_usages_with_status("foo.m", 0, 0)
+        ls_no_idx.request_field_path_usages_with_status(target)
 
 
 def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) -> None:
@@ -2873,12 +2912,9 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
     ignored_uri = ignored_file.resolve().as_uri()
     outside_uri = outside_file.resolve().as_uri()
 
-    # Stub open_file so _MatlabFieldPathUsagesRequest.execute() runs without spawning a real server
-    from contextlib import nullcontext
-
     ls_any = cast(Any, ls)
-    ls_any.open_file = Mock(return_value=nullcontext())
     ls_any.is_ignored_path = Mock(side_effect=lambda rel_path, **_kwargs: str(rel_path).replace("\\", "/").startswith("ignored/"))
+    target = _field_position(ls, "cfg.m", 1, 2)
 
     valid_range = {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 3}}
     base_payload = {
@@ -2917,7 +2953,7 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
 
     # 1. Valid complete payload converts URIs to relative paths
     mock_server.send_request.return_value = base_payload
-    res = ls.request_field_path_usages_with_status("cfg.m", 1, 2)
+    res = ls.request_field_path_usages_with_status(target)
     assert res.status == "complete"
     assert res.query is not None
     assert res.query.relative_path == "cfg.m"
@@ -2956,7 +2992,7 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
         },
     }
     mock_server.send_request.return_value = payload_with_drops
-    res_dropped = ls.request_field_path_usages_with_status("cfg.m", 1, 2)
+    res_dropped = ls.request_field_path_usages_with_status(target)
     assert res_dropped.status == "partial"
     assert res_dropped.producers.status == "complete"
     assert res_dropped.existence_checks.status == "complete"
@@ -2970,7 +3006,7 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
         "query": {**base_payload["query"], "uri": outside_uri},
     }
     mock_server.send_request.return_value = payload_outside_query
-    res_q_drop = ls.request_field_path_usages_with_status("cfg.m", 1, 2)
+    res_q_drop = ls.request_field_path_usages_with_status(target)
     assert res_q_drop.status == "unsupported"
     assert len(res_q_drop.dropped_locations) == 1
     assert res_q_drop.dropped_locations[0].reason == "outside_repository"
@@ -2993,7 +3029,7 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
         ],
     }
     mock_server.send_request.return_value = payload_partial_cand_drop
-    res_p_drop = ls.request_field_path_usages_with_status("cfg.m", 1, 2)
+    res_p_drop = ls.request_field_path_usages_with_status(target)
     assert res_p_drop.status == "partial"
     assert res_p_drop.producers.status == "complete"
     assert res_p_drop.existence_checks.status == "complete"
@@ -3130,7 +3166,7 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
     for bad in bad_payloads:
         mock_server.send_request.return_value = bad
         with pytest.raises(SolidLSPException, match="Invalid matlab/fieldPathUsagesWithStatus response"):
-            ls.request_field_path_usages_with_status("cfg.m", 1, 2)
+            ls.request_field_path_usages_with_status(target)
 
 
 @pytest.mark.parametrize("index_workspace", [False, True])
@@ -3140,12 +3176,7 @@ def test_outgoing_calls_single_rpc_and_local_rejection(tmp_path: pathlib.Path, i
     import pathspec
 
     from solidlsp.ls_types import SymbolKind
-    from solidlsp.navigation import (
-        NamedReferenceTarget,
-        NavigationNamePathSelector,
-        NavigationPathSegment,
-        ScriptTarget,
-    )
+    from solidlsp.navigation import ScriptTarget
 
     ls, server, _ = _start_mock_matlab_server(
         tmp_path,
@@ -3194,10 +3225,7 @@ def test_outgoing_calls_single_rpc_and_local_rejection(tmp_path: pathlib.Path, i
         ],
         "sources": [{"uri": fn_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": fn_sha}],
     }
-    named_target = NamedReferenceTarget(
-        relative_path="foo.m",
-        selector=NavigationNamePathSelector(segments=(NavigationPathSegment(name="foo"),), match_mode="exact"),
-    )
+    named_target = nav.bind_name_target("foo.m", "/foo")
     res_named = nav.resolve_outgoing_calls(named_target)
     assert res_named.status == "complete"
     assert res_named.caller is not None and res_named.caller.name == "foo"
@@ -3205,7 +3233,7 @@ def test_outgoing_calls_single_rpc_and_local_rejection(tmp_path: pathlib.Path, i
     assert server.send_request.call_args.args[1] == {
         "target": {
             "kind": "name",
-            "uri": fn_file.as_uri(),
+            "source": {"uri": fn_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": fn_sha},
             "selector": {"kind": "namePath", "segments": [{"name": "foo"}], "matchMode": "exact"},
         }
     }
@@ -3247,12 +3275,8 @@ def test_outgoing_calls_single_rpc_and_local_rejection(tmp_path: pathlib.Path, i
 
     # 3. Ignored local path is rejected before transport with zero RPCs
     server.send_request.reset_mock()
-    ignored_target = NamedReferenceTarget(
-        relative_path="ignored/secret.m",
-        selector=NavigationNamePathSelector(segments=(NavigationPathSegment(name="secret"),), match_mode="exact"),
-    )
     with pytest.raises(ValueError, match="ignored"):
-        nav.resolve_outgoing_calls(ignored_target)
+        nav.bind_name_target("ignored/secret.m", "/secret")
     server.send_request.assert_not_called()
 
     # 4. ScriptTarget whose uri disagrees with admitted relative_path is rejected before transport with zero RPCs
@@ -3276,12 +3300,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
 
     from solidlsp.ls_exceptions import StaleSymbolSourceError
     from solidlsp.ls_types import SymbolKind
-    from solidlsp.navigation import (
-        NamedReferenceTarget,
-        NavigationNamePathSelector,
-        NavigationPathSegment,
-        ScriptTarget,
-    )
+    from solidlsp.navigation import ScriptTarget
 
     ls, server, _ = _start_mock_matlab_server(tmp_path, _valid_protocol_capabilities(textDocumentSync=1))
     ls.ls_id = LanguageServerId.MATLAB
@@ -3305,10 +3324,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
     other_sha = hashlib.sha256(other_file.read_bytes()).hexdigest()
 
     nav = ls.get_authoritative_navigation()
-    named_target = NamedReferenceTarget(
-        relative_path="caller.m",
-        selector=NavigationNamePathSelector(segments=(NavigationPathSegment(name="caller"),), match_mode="exact"),
-    )
+    named_target = nav.bind_name_target("caller.m", "/caller")
 
     caller_ent = {
         "id": "e_caller",
@@ -3640,6 +3656,22 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
             f"{case_name} must raise SolidLSPException, not StaleSymbolSourceError"
         )
 
+    # a replacement can match the current disk bytes and still differ from the submitted source
+    caller_bytes = caller_file.read_bytes()
+    replacement = caller_bytes + b"% changed\n"
+    caller_file.write_bytes(replacement)
+    server.send_request.return_value = {
+        "status": "complete",
+        "callerId": "e_caller",
+        "callerKind": "function",
+        "sites": [],
+        "entities": [caller_ent],
+        "sources": [{"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": hashlib.sha256(replacement).hexdigest()}],
+    }
+    with pytest.raises(SolidLSPException, match="source evidence does not match the submitted revision"):
+        nav.resolve_outgoing_calls(named_target)
+    caller_file.write_bytes(caller_bytes)
+
     # Incorrect source evidence for a bound ScriptTarget (server returned wrong digest) -> SolidLSPException
     script_file = repo_root / "s.m"
     script_file.write_text("x = 1;\n", encoding="utf-8")
@@ -3682,9 +3714,6 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
 
     from solidlsp.ls_types import SymbolKind
     from solidlsp.navigation import (
-        NamedReferenceTarget,
-        NavigationNamePathSelector,
-        NavigationPathSegment,
         ResolvedCallSite,
         UnresolvedCallSite,
     )
@@ -3717,10 +3746,7 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
     ignored_sha = hashlib.sha256(ignored_file.read_bytes()).hexdigest()
 
     nav = ls.get_authoritative_navigation()
-    named_target = NamedReferenceTarget(
-        relative_path="caller.m",
-        selector=NavigationNamePathSelector(segments=(NavigationPathSegment(name="caller"),), match_mode="exact"),
-    )
+    named_target = nav.bind_name_target("caller.m", "/caller")
 
     caller_ent = {
         "id": "e_caller",
@@ -4125,7 +4151,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         language_server=ls,
         open_in_ls=False,
     )
-    fb._contents = open_text
+    fb.contents = open_text
+    fb.ensure_open_in_ls()
     ls.open_file_buffers = {"arbitrary_key": fb}
     mock_server.send_request.return_value = {
         "status": "complete",
@@ -4927,12 +4954,7 @@ def test_outgoing_content_modified_is_terminal(
     from solidlsp.ls_types import SymbolKind
     from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
     from solidlsp.lsp_protocol_handler.server import LSPError
-    from solidlsp.navigation import (
-        NamedReferenceTarget,
-        NavigationNamePathSelector,
-        NavigationPathSegment,
-        ScriptTarget,
-    )
+    from solidlsp.navigation import ScriptTarget
 
     monkeypatch.setattr(ls_process.time, "sleep", lambda _seconds: None)
 
@@ -5015,10 +5037,7 @@ def test_outgoing_content_modified_is_terminal(
     nav = ls.get_authoritative_navigation()
 
     if target_kind == "name":
-        req_target: Any = NamedReferenceTarget(
-            relative_path="demo.m",
-            selector=NavigationNamePathSelector(segments=(NavigationPathSegment(name="demo"),), match_mode="exact"),
-        )
+        req_target: Any = nav.bind_name_target("demo.m", "/demo")
     else:
         snap, _view = nav.capture_source_view("script_demo.m")
         req_target = ScriptTarget(source=snap)
@@ -5041,11 +5060,15 @@ def test_struct_shape_index_workspace_max_depth_and_started_guards(tmp_path: pat
     assert ls_ok.supports_struct_shape_for_server() is True
     assert ls_ok._get_wait_time_for_cross_file_referencing() == 0.0
 
+    (pathlib.Path(ls_ok.repository_root_path) / "foo.m").write_bytes(b"cfg.a = 1;")
+    cast(Any, ls_ok).is_ignored_path = Mock(return_value=False)
+    target = _field_position(ls_ok, "foo.m")
+
     # Strict max_depth validation
     bad_depths: tuple[Any, ...] = (1.5, True, False, 0, -1, 9, "4")
     for bad_depth in bad_depths:
         with pytest.raises(ValueError, match="max_depth"):
-            ls_ok.request_struct_shape_with_status("foo.m", 0, 0, max_depth=bad_depth)
+            ls_ok.request_struct_shape_with_status(target, max_depth=bad_depth)
 
     # index_workspace=False disables struct shape cleanly (after server_started and max_depth checks)
     ls_no_idx, mock_no_idx, _ = _start_mock_matlab_server(
@@ -5055,15 +5078,15 @@ def test_struct_shape_index_workspace_max_depth_and_started_guards(tmp_path: pat
     )
     assert ls_no_idx.supports_struct_shape_for_server() is False
     with pytest.raises(ValueError, match="max_depth"):
-        ls_no_idx.request_struct_shape_with_status("foo.m", 0, 0, max_depth=0)
-    no_idx_res = ls_no_idx.request_struct_shape_with_status("foo.m", 0, 0)
+        ls_no_idx.request_struct_shape_with_status(target, max_depth=0)
+    no_idx_res = ls_no_idx.request_struct_shape_with_status(target)
     assert no_idx_res.status == "unsupported"
     assert "index_workspace" in (no_idx_res.reason or "")
     mock_no_idx.send_request.assert_not_called()
 
     ls_no_idx.server_started = False
     with pytest.raises(SolidLSPException, match="Language Server not started"):
-        ls_no_idx.request_struct_shape_with_status("foo.m", 0, 0, max_depth=0)
+        ls_no_idx.request_struct_shape_with_status(target, max_depth=0)
 
 
 def test_struct_shape_response_validation_and_trust_aware_drops(
@@ -5074,7 +5097,6 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     unbound_param kind, and trust-aware recursive symlink/containment category-scoped drops.
     """
     import copy
-    from contextlib import nullcontext
 
     import solidlsp.language_servers.matlab_language_server as mls_mod
 
@@ -5096,8 +5118,8 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         f.write_text("function f()\nend\n", encoding="utf-8")
 
     ls_any = cast(Any, ls)
-    ls_any.open_file = Mock(return_value=nullcontext())
     ls_any.is_ignored_path = Mock(side_effect=lambda rel_path, **_kwargs: str(rel_path).replace("\\", "/").startswith("ignored/"))
+    target = _field_position(ls, "cfg.m", 0, 0)
 
     r0 = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 10}}
 
@@ -5169,7 +5191,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
 
     # 1. Valid complete response with intermediate container node passes
     mock_server.send_request.return_value = copy.deepcopy(base_payload)
-    res_ok = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    res_ok = ls.request_struct_shape_with_status(target)
     assert res_ok.status == "complete"
     assert res_ok.produced_status == "complete"
     assert res_ok.consumed_status == "complete"
@@ -5193,7 +5215,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         }
     ]
     mock_server.send_request.return_value = unbound_payload
-    res_unbound = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    res_unbound = ls.request_struct_shape_with_status(target)
     assert res_unbound.status == "partial"
     assert res_unbound.produced_status == "partial"
     assert res_unbound.consumed_status == "complete"
@@ -5257,7 +5279,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     for bad in bad_payloads:
         mock_server.send_request.return_value = bad
         with pytest.raises(SolidLSPException, match="Invalid matlab/structShapeWithStatus response"):
-            ls.request_struct_shape_with_status("cfg.m", 0, 0)
+            ls.request_struct_shape_with_status(target)
 
     # 4. Trust-aware symlink/junction & containment drops with category-scoped downgrades
     monkeypatch.setattr(
@@ -5274,7 +5296,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(producers=[make_site(linked_prod, "dotted_write")])
     )
     mock_server.send_request.return_value = prod_symlink_payload
-    res_pdrop = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    res_pdrop = ls.request_struct_shape_with_status(target)
     assert res_pdrop.status == "partial"
     assert res_pdrop.produced_status == "partial"
     assert res_pdrop.consumed_status == "complete"
@@ -5289,7 +5311,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(readers=[make_site(linked_read, "dotted_read")])
     )
     mock_server.send_request.return_value = read_symlink_payload
-    res_rdrop = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    res_rdrop = ls.request_struct_shape_with_status(target)
     assert res_rdrop.status == "partial"
     assert res_rdrop.produced_status == "complete"
     assert res_rdrop.consumed_status == "partial"
@@ -5300,7 +5322,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     # 4c. Trusted project: internal symlinked producer site is ACCEPTED without drops
     ls.config = dataclasses.replace(ls.config, is_project_trusted=True)
     mock_server.send_request.return_value = prod_symlink_payload
-    res_trusted = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    res_trusted = ls.request_struct_shape_with_status(target)
     assert res_trusted.status == "complete"
     assert res_trusted.produced_status == "complete"
     assert res_trusted.consumed_status == "complete"
@@ -5312,7 +5334,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(producers=[make_site(outside_file, "dotted_write")])
     )
     mock_server.send_request.return_value = outside_payload
-    res_outside = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    res_outside = ls.request_struct_shape_with_status(target)
     assert res_outside.status == "partial"
     assert res_outside.produced_status == "partial"
     assert res_outside.consumed_status == "complete"
@@ -5338,7 +5360,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         )
     )
     mock_server.send_request.return_value = cand_drop_payload
-    res_cdrop = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    res_cdrop = ls.request_struct_shape_with_status(target)
     assert res_cdrop.status == "partial"
     assert res_cdrop.produced_status == "complete"
     assert res_cdrop.consumed_status == "partial"
@@ -5348,7 +5370,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     # 4f. Dropped query returns unsupported
     query_drop_payload = mut(lambda d: d["query"].update(uri=linked_prod.as_uri()))
     mock_server.send_request.return_value = query_drop_payload
-    res_qdrop = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    res_qdrop = ls.request_struct_shape_with_status(target)
     assert res_qdrop.status == "unsupported"
     assert "Query location was filtered out" in (res_qdrop.reason or "")
     assert len(res_qdrop.dropped_locations) == 1
@@ -5374,7 +5396,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         )
     )
     mock_server.send_request.return_value = leak_payload
-    res_sanitized = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    res_sanitized = ls.request_struct_shape_with_status(target)
     assert res_sanitized.status == "partial"
     assert res_sanitized.unresolved_candidates == []
     assert "secretIgnoredExpr" not in (res_sanitized.reason or "")
@@ -5398,20 +5420,20 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     }
     mock_server.send_request.return_value = empty_wrong_depth
     with pytest.raises(SolidLSPException, match="maxDepth"):
-        ls.request_struct_shape_with_status("cfg.m", 0, 0, max_depth=4)
+        ls.request_struct_shape_with_status(target, max_depth=4)
 
     # 6b. Permitted different workspace file in query.uri (use.m when querying cfg.m) is rejected
     wrong_query_uri = mut(lambda d: d["query"].update(uri=use_file.as_uri()))
     mock_server.send_request.return_value = wrong_query_uri
     with pytest.raises(SolidLSPException, match="does not match requested file"):
-        ls.request_struct_shape_with_status("cfg.m", 0, 0)
+        ls.request_struct_shape_with_status(target)
 
     # 7. MLS-to-Serena contract compatibility matrix: empty struct, depth rollup, 40 capped candidates, 500/501 fields, Object.prototype keys
     # 7a. Complete empty struct {}
     empty_ok = copy.deepcopy(empty_wrong_depth)
     empty_ok["maxDepth"] = 4
     mock_server.send_request.return_value = empty_ok
-    res_empty = ls.request_struct_shape_with_status("cfg.m", 0, 0, max_depth=4)
+    res_empty = ls.request_struct_shape_with_status(target, max_depth=4)
     assert res_empty.status == "complete"
     assert res_empty.field_count == 0
     assert res_empty.fields == {}
@@ -5440,7 +5462,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         }
     }
     mock_server.send_request.return_value = rollup_ok
-    res_rollup = ls.request_struct_shape_with_status("cfg.m", 0, 0, max_depth=1)
+    res_rollup = ls.request_struct_shape_with_status(target, max_depth=1)
     assert res_rollup.status == "complete"
     assert res_rollup.truncated_by_depth is True
     assert res_rollup.fields["constructor"].consumed == "required"
@@ -5464,7 +5486,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         for i in range(40)
     ]
     mock_server.send_request.return_value = capped_40
-    res_40 = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    res_40 = ls.request_struct_shape_with_status(target)
     assert res_40.status == "partial"
     assert len(res_40.unresolved_candidates) == 40
 
@@ -5495,20 +5517,51 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     payload_500["fieldCount"] = 500
     payload_500["fields"] = fields_500
     mock_server.send_request.return_value = payload_500
-    res_500 = ls.request_struct_shape_with_status("cfg.m", 0, 0)
+    res_500 = ls.request_struct_shape_with_status(target)
     assert res_500.status == "partial"
     assert res_500.field_count == 500
 
 
-def test_struct_shape_pre_open_trust_and_ignore_boundary_never_opens_or_sends_rpc(
+def test_matlab_bound_inputs_follow_workspace_folders(tmp_path: pathlib.Path) -> None:
+    """Select targets only inside configured folders, both at capture and at dispatch."""
+    ls, server, root = _setup_definition_with_status_server(tmp_path)
+    navigation = ls.get_authoritative_navigation()
+    main = root / "main.m"
+    main.write_bytes(b"cfg.x = 1;\n")
+    for folder in ("src", "shared"):
+        (root / folder).mkdir()
+        (root / folder / "ok.m").write_bytes(b"cfg.x = 1;\n")
+
+    # the default workspace includes files directly under the repository root
+    target = _field_position(ls, "main.m")
+    assert target.source.uri == main.as_uri()
+
+    # narrowing the workspace also invalidates a previous selection
+    ls._abs_workspace_folders_all = [str((root / name).resolve()) for name in ("src", "shared")]
+    for folder in ("src", "shared"):
+        snapshot, _ = navigation.capture_source_view(f"{folder}/ok.m")
+        assert snapshot.uri == (root / folder / "ok.m").as_uri()
+    with pytest.raises(ValueError, match="outside.*workspace"):
+        ls.request_struct_shape_with_status(target)
+    server.send_request.assert_not_called()
+
+    # an excluded file must be rejected before decoding its bytes
+    main.write_bytes(b"\xff")
+    with pytest.raises(ValueError, match="outside.*workspace"):
+        navigation.bind_name_target("main.m", "main")
+
+
+def test_field_analysis_respects_project_policy_before_sending(
     tmp_path: pathlib.Path,
 ) -> None:
-    """H4: Real pre-open trust/symlink/junction/ignored/traversal checks MUST reject before open_file (didOpen) or send_request."""
+    """Admit only source revisions allowed by the project policy."""
     import dataclasses
     import subprocess
     import sys
 
     import pathspec
+
+    from solidlsp.ls_exceptions import StaleSymbolSourceError
 
     ls, mock_server, _ = _start_mock_matlab_server(
         tmp_path,
@@ -5524,7 +5577,6 @@ def test_struct_shape_pre_open_trust_and_ignore_boundary_never_opens_or_sends_rp
     ls._abs_workspace_folders_additional = []
     repo_root = pathlib.Path(ls.repository_root_path)
 
-    # Real files on disk; do NOT mock ls.open_file!
     real_dir = repo_root / "real_dir"
     real_dir.mkdir(exist_ok=True)
     real_file = real_dir / "ok.m"
@@ -5541,7 +5593,9 @@ def test_struct_shape_pre_open_trust_and_ignore_boundary_never_opens_or_sends_rp
     outside_file.write_text("function s = ext()\ns = struct('ext', 1);\nend\n", encoding="utf-8")
 
     # Create a real internal symlink or Windows directory junction pointing inside the repo
-    link_dir = repo_root / "linked_dir"
+    src_dir = repo_root / "src"
+    src_dir.mkdir()
+    link_dir = src_dir / "linked_dir"
     created_link = False
     try:
         if sys.platform == "win32":
@@ -5566,25 +5620,23 @@ def test_struct_shape_pre_open_trust_and_ignore_boundary_never_opens_or_sends_rp
         "nonexistent.m",
     ]
     if created_link:
-        rejected_inputs.append("linked_dir/ok.m")
+        rejected_inputs.append("src/linked_dir/ok.m")
 
     mock_server.notify.did_open_text_document.reset_mock()
     mock_server.send_request.reset_mock()
 
     for rel in rejected_inputs:
-        res = ls.request_struct_shape_with_status(rel, 0, 0)
-        assert res.status == "unsupported", f"Expected rejected pre-open for {rel!r}, got {res}"
-        assert len(res.dropped_locations) == 1
-        assert mock_server.notify.did_open_text_document.call_count == 0, f"didOpen sent for rejected path {rel!r}!"
-        assert mock_server.send_request.call_count == 0, f"RPC sent for rejected path {rel!r}!"
+        with pytest.raises(StaleSymbolSourceError if rel == "nonexistent.m" else ValueError):
+            _field_position(ls, rel)
+    mock_server.notify.did_open_text_document.assert_not_called()
+    mock_server.send_request.assert_not_called()
 
-    # Trusted project: internal link is allowed (opens and calls RPC), while ignored & '..' traversal remain rejected pre-open!
     ls.config = dataclasses.replace(ls.config, is_project_trusted=True)
     for still_rejected in ("ignored/secret.m", "../outside_dir/ext.m", "real_dir/../real_dir/ok.m"):
-        res_t = ls.request_struct_shape_with_status(still_rejected, 0, 0)
-        assert res_t.status == "unsupported", f"Expected rejected even when trusted for {still_rejected!r}"
-        assert mock_server.notify.did_open_text_document.call_count == 0
-        assert mock_server.send_request.call_count == 0
+        with pytest.raises(ValueError):
+            _field_position(ls, still_rejected)
+    mock_server.notify.did_open_text_document.assert_not_called()
+    mock_server.send_request.assert_not_called()
 
     if created_link:
         r0 = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}}
@@ -5610,9 +5662,15 @@ def test_struct_shape_pre_open_trust_and_ignore_boundary_never_opens_or_sends_rp
             "failedFiles": [],
             "skippedFiles": [],
         }
-        res_allowed = ls.request_struct_shape_with_status("linked_dir/ok.m", 0, 0)
+        res_allowed = ls.request_struct_shape_with_status(_field_position(ls, "src/linked_dir/ok.m"))
         assert res_allowed.status == "complete"
+        mock_server.notify.did_open_text_document.assert_not_called()
         assert mock_server.send_request.call_count == 1
+
+        # a trusted link can stay inside the repository but leave the selected workspace
+        ls._abs_workspace_folders_all = [str(src_dir.resolve())]
+        with pytest.raises(ValueError, match="outside.*workspace"):
+            _field_position(ls, "src/linked_dir/ok.m")
 
 
 def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
@@ -5620,6 +5678,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Drive the actual built MATLAB language server bundle over stdio without booting MATLAB."""
+    import hashlib
+
     from solidlsp.ls_process import StdioLanguageServer
     from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
     from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
@@ -5637,6 +5697,40 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     repo_root.mkdir()
     sample_file = repo_root / "demo.m"
     sample_file.write_text("function demo()\nend\n", encoding="utf-8")
+
+    source = {
+        "uri": sample_file.as_uri(),
+        "lifecycleState": "closed",
+        "rawByteSha256": hashlib.sha256(sample_file.read_bytes()).hexdigest(),
+    }
+    position = {"line": 0, "character": 9}
+    selector = {"kind": "namePath", "segments": [{"name": "demo"}], "matchMode": "exact"}
+    bound_position = {"kind": "position", "source": source, "position": position}
+    bound_name = {"kind": "name", "source": source, "selector": selector}
+    unbound_name = {"kind": "name", "uri": sample_file.as_uri(), "selector": selector}
+    unbound: dict[str, Any] = {"textDocument": {"uri": sample_file.as_uri()}, "position": position}
+    reference_options = {"includeDeclaration": False, "includeImports": False}
+    accepted: dict[str, dict[str, Any]] = {
+        "matlab/definitionWithStatus": {"target": bound_position},
+        "matlab/fieldPathUsagesWithStatus": {"target": bound_position},
+        "matlab/structShapeWithStatus": {"target": bound_position, "maxDepth": 4},
+        "matlab/resolveImplementations": {"target": bound_name},
+        "matlab/resolveOutgoingCalls": {"target": bound_name},
+        "matlab/referencesWithStatus": {"target": bound_name, **reference_options},
+    }
+    invalid: tuple[tuple[str, dict[str, Any]], ...] = (
+        ("matlab/definitionWithStatus", unbound),
+        ("matlab/fieldPathUsagesWithStatus", unbound),
+        ("matlab/structShapeWithStatus", {**unbound, "maxDepth": 4}),
+        ("matlab/structShapeWithStatus", {"target": bound_position}),
+        ("matlab/resolveImplementations", unbound),
+        ("matlab/resolveImplementations", {"target": unbound_name}),
+        ("matlab/resolveOutgoingCalls", unbound),
+        ("matlab/resolveOutgoingCalls", {"target": unbound_name}),
+        ("matlab/referencesWithStatus", {"target": unbound_name, **reference_options}),
+        ("matlab/planMutation", {"operation": "safeDelete", **unbound}),
+        ("matlab/planMutation", {"operation": "safeDelete", "target": unbound_name}),
+    )
 
     def spawn_bundle() -> StdioLanguageServer:
         srv = StdioLanguageServer(
@@ -5656,7 +5750,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
     }
 
-    # 1. Maintained client sending Serena's real capabilities negotiates protocol v10 and routes custom RPCs
+    # 1. Maintained client sending Serena's real capabilities negotiates protocol v11 and routes custom RPCs
     serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
     srv_ok = spawn_bundle()
     try:
@@ -5667,8 +5761,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 10
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 10}}
+        assert session.version == 11
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 11}}
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
@@ -5686,91 +5780,26 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         assert query_res["symbols"] == []
         assert query_res["sources"] == []
 
-        # Under accepted v8 with --matlabConnectionTiming never, field-analysis methods,
-        # matlab/resolveImplementations, and matlab/resolveOutgoingCalls route cleanly, legacy/bare
-        # params fail InvalidParams, and deleted legacy methods fail with MethodNotFound (-32601).
-        with pytest.raises(SolidLSPException) as fp_exc:
-            srv_ok.send_request(
-                "matlab/fieldPathUsagesWithStatus",
-                {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}},
-            )
-        assert isinstance(fp_exc.value.cause, LSPError)
-        assert fp_exc.value.cause.code == LSPErrorCodes.RequestFailed
+        # reject invalid inputs before MATLAB acquisition
+        for method, payload in invalid:
+            with pytest.raises(SolidLSPException) as rejected:
+                srv_ok.send_request(method, payload)
+            assert isinstance(rejected.value.cause, LSPError)
+            assert rejected.value.cause.code == ErrorCodes.InvalidParams, method
 
-        with pytest.raises(SolidLSPException) as shape_exc:
-            srv_ok.send_request(
-                "matlab/structShapeWithStatus",
-                {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}, "maxDepth": 4},
-            )
-        assert isinstance(shape_exc.value.cause, LSPError)
-        assert shape_exc.value.cause.code == LSPErrorCodes.RequestFailed
+        # valid inputs reach the MATLAB connection check
+        for method, payload in accepted.items():
+            with pytest.raises(SolidLSPException) as unavailable:
+                srv_ok.send_request(method, payload)
+            assert isinstance(unavailable.value.cause, LSPError)
+            assert unavailable.value.cause.code == LSPErrorCodes.RequestFailed, method
 
-        with pytest.raises(SolidLSPException) as impl_bare_exc:
-            srv_ok.send_request(
-                "matlab/resolveImplementations",
-                {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}},
-            )
-        assert isinstance(impl_bare_exc.value.cause, LSPError)
-        assert impl_bare_exc.value.cause.code == ErrorCodes.InvalidParams
-
-        with pytest.raises(SolidLSPException) as impl_v8_exc:
-            srv_ok.send_request(
-                "matlab/resolveImplementations",
-                {
-                    "target": {
-                        "kind": "name",
-                        "uri": sample_file.as_uri(),
-                        "selector": {"kind": "namePath", "segments": [{"name": "sample"}], "matchMode": "exact"},
-                    }
-                },
-            )
-        assert isinstance(impl_v8_exc.value.cause, LSPError)
-        assert impl_v8_exc.value.cause.code == LSPErrorCodes.RequestFailed
-
-        with pytest.raises(SolidLSPException) as legacy_impl_exc:
-            srv_ok.send_request(
-                "matlab/implementationsWithStatus",
-                {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}},
-            )
-        assert isinstance(legacy_impl_exc.value.cause, LSPError)
-        assert legacy_impl_exc.value.cause.code == ErrorCodes.MethodNotFound
-
-        with pytest.raises(SolidLSPException) as legacy_out_exc:
-            srv_ok.send_request(
-                "matlab/outgoingCallsWithStatus",
-                {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}},
-            )
-        assert isinstance(legacy_out_exc.value.cause, LSPError)
-        assert legacy_out_exc.value.cause.code == ErrorCodes.MethodNotFound
-
-        with pytest.raises(SolidLSPException) as out_bare_exc:
-            srv_ok.send_request(
-                "matlab/resolveOutgoingCalls",
-                {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}},
-            )
-        assert isinstance(out_bare_exc.value.cause, LSPError)
-        assert out_bare_exc.value.cause.code == ErrorCodes.InvalidParams
-
-        with pytest.raises(SolidLSPException) as out_v8_exc:
-            srv_ok.send_request(
-                "matlab/resolveOutgoingCalls",
-                {
-                    "target": {
-                        "kind": "name",
-                        "uri": sample_file.as_uri(),
-                        "selector": {"kind": "namePath", "segments": [{"name": "demo"}], "matchMode": "exact"},
-                    }
-                },
-            )
-        assert isinstance(out_v8_exc.value.cause, LSPError)
-        assert out_v8_exc.value.cause.code == LSPErrorCodes.RequestFailed
-
-        unbound = {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}}
-        with pytest.raises(SolidLSPException) as unbound_error:
-            srv_ok.send_request("matlab/planMutation", {"operation": "safeDelete", **unbound})
-        assert isinstance(unbound_error.value.cause, LSPError)
-        assert unbound_error.value.cause.code == ErrorCodes.InvalidParams
-        for method in ("matlab/safeDelete", "matlab/renameWithStatus"):
+        for method in (
+            "matlab/implementationsWithStatus",
+            "matlab/outgoingCallsWithStatus",
+            "matlab/safeDelete",
+            "matlab/renameWithStatus",
+        ):
             with pytest.raises(SolidLSPException) as removed:
                 srv_ok.send_request(method, unbound)
             assert isinstance(removed.value.cause, LSPError)
@@ -5778,8 +5807,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     finally:
         srv_ok.stop()
 
-    # 2. Wrong protocol versions (v1..v9 and v11) are rejected with InvalidParams
-    for rejected_version in (1, 2, 3, 4, 5, 6, 7, 8, 9, 11):
+    # 2. Wrong protocol versions (v1..v10 and v12) are rejected with InvalidParams
+    for rejected_version in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12):
         srv_bad = spawn_bundle()
         try:
             with pytest.raises(SolidLSPException) as exc_info:
@@ -5808,65 +5837,12 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         assert isinstance(q_exc.value.cause, LSPError)
         assert q_exc.value.cause.code == ErrorCodes.InvalidRequest
 
-        with pytest.raises(SolidLSPException) as def_exc:
-            srv_editor.send_request(
-                "matlab/definitionWithStatus",
-                {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}},
-            )
-        assert isinstance(def_exc.value.cause, LSPError)
-        assert def_exc.value.cause.code == ErrorCodes.InvalidRequest
-
-        with pytest.raises(SolidLSPException) as impl_editor_exc:
-            srv_editor.send_request(
-                "matlab/resolveImplementations",
-                {
-                    "target": {
-                        "kind": "name",
-                        "uri": sample_file.as_uri(),
-                        "selector": {"kind": "namePath", "segments": [{"name": "sample"}], "matchMode": "exact"},
-                    }
-                },
-            )
-        assert isinstance(impl_editor_exc.value.cause, LSPError)
-        assert impl_editor_exc.value.cause.code == ErrorCodes.InvalidRequest
-
-        with pytest.raises(SolidLSPException) as del_exc:
-            srv_editor.send_request(
-                "matlab/planMutation",
-                {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}},
-            )
-        assert isinstance(del_exc.value.cause, LSPError)
-        assert del_exc.value.cause.code == ErrorCodes.InvalidRequest
-
-        with pytest.raises(SolidLSPException) as fp_editor_exc:
-            srv_editor.send_request(
-                "matlab/fieldPathUsagesWithStatus",
-                {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}},
-            )
-        assert isinstance(fp_editor_exc.value.cause, LSPError)
-        assert fp_editor_exc.value.cause.code == ErrorCodes.InvalidRequest
-
-        with pytest.raises(SolidLSPException) as shape_editor_exc:
-            srv_editor.send_request(
-                "matlab/structShapeWithStatus",
-                {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}, "maxDepth": 4},
-            )
-        assert isinstance(shape_editor_exc.value.cause, LSPError)
-        assert shape_editor_exc.value.cause.code == ErrorCodes.InvalidRequest
-
-        with pytest.raises(SolidLSPException) as out_editor_exc:
-            srv_editor.send_request(
-                "matlab/resolveOutgoingCalls",
-                {
-                    "target": {
-                        "kind": "name",
-                        "uri": sample_file.as_uri(),
-                        "selector": {"kind": "namePath", "segments": [{"name": "demo"}], "matchMode": "exact"},
-                    }
-                },
-            )
-        assert isinstance(out_editor_exc.value.cause, LSPError)
-        assert out_editor_exc.value.cause.code == ErrorCodes.InvalidRequest
+        editor_requests: dict[str, dict[str, Any]] = {**accepted, "matlab/planMutation": {"operation": "safeDelete", "target": bound_name}}
+        for method, payload in editor_requests.items():
+            with pytest.raises(SolidLSPException) as denied:
+                srv_editor.send_request(method, payload)
+            assert isinstance(denied.value.cause, LSPError)
+            assert denied.value.cause.code == ErrorCodes.InvalidRequest, method
     finally:
         srv_editor.stop()
 
@@ -6253,7 +6229,7 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
             language_server=ls,
             open_in_ls=False,
         )
-        live_fb._contents = open_src
+        live_fb.contents = open_src
         ls.open_file_buffers[open_file.as_uri()] = live_fb
 
         bridge_server = MagicMock()
@@ -6264,6 +6240,8 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
 
         bridge_server.send_request.side_effect = forward_request
         ls.server = bridge_server
+        # Match the open version and buffer text supplied to the TypeScript catalog.
+        live_fb.ensure_open_in_ls()
 
         # 1. Physical prototype (Widget.m) vs logical implementation (helper.m)
         phys_helper_res = ls.request_symbol_query(
@@ -6463,12 +6441,12 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         assert "out = obj.Prop + 10;" in helper_file.read_text(encoding="utf-8")
         assert widget_file.read_bytes() == widget_bytes
 
-        # 9. Shared v10 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
-        v10_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v10.json"
-        assert v10_fixture_path.is_file(), f"Shared v10 fixture missing at {v10_fixture_path}"
-        v10_fixture = json.loads(v10_fixture_path.read_text(encoding="utf-8"))
-        assert v10_fixture["protocolVersion"] == 10
-        vectors = v10_fixture["vectors"]
+        # 9. Shared v11 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
+        v11_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v11.json"
+        assert v11_fixture_path.is_file(), f"Shared v11 fixture missing at {v11_fixture_path}"
+        v11_fixture = json.loads(v11_fixture_path.read_text(encoding="utf-8"))
+        assert v11_fixture["protocolVersion"] == 11
+        vectors = v11_fixture["vectors"]
 
         bom_crlf_vec = vectors["bom_crlf"]
         bom_crlf_file = repo_root / "src" / "bomCrlfVec.m"
@@ -6545,6 +6523,7 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
             open_in_ls=False,
         )
         open_vec_fb.contents = open_vec["text"]
+        open_vec_fb.ensure_open_in_ls()
         ls.open_file_buffers[open_vec_file.as_uri()] = open_vec_fb
         open_vec_res = ls.request_symbol_query(
             SymbolQuery(
@@ -6816,8 +6795,8 @@ def test_runtime_matlab_query_symbols_attempt_budget(tmp_path: pathlib.Path) -> 
         assert not ls.server.is_running()
 
 
-def test_v10_external_target_contract(tmp_path: pathlib.Path) -> None:
-    """Validate strict v10 externalTarget wire decoding, callability, and workspace admission."""
+def test_v11_external_target_contract(tmp_path: pathlib.Path) -> None:
+    """Validate strict v11 externalTarget wire decoding, callability, and workspace admission."""
     import hashlib
 
     import pathspec
@@ -6831,9 +6810,6 @@ def test_v10_external_target_contract(tmp_path: pathlib.Path) -> None:
         FileExternalTarget,
         LabelOnlyDefinitionCandidate,
         MetadataExternalTarget,
-        NamedReferenceTarget,
-        NavigationNamePathSelector,
-        NavigationPathSegment,
         NavigationPosition,
         ResolvedCallSite,
         UnresolvedCallSite,
@@ -6901,10 +6877,7 @@ def test_v10_external_target_contract(tmp_path: pathlib.Path) -> None:
 
     snap, _ = nav.capture_source_view("caller.m")
     bound_pos = BoundPositionTarget(source=snap, position=NavigationPosition(line=2, character=4))
-    named_caller = NamedReferenceTarget(
-        relative_path="caller.m",
-        selector=NavigationNamePathSelector(segments=(NavigationPathSegment(name="caller"),), match_mode="exact"),
-    )
+    named_caller = BoundNameTarget(source=snap, selector=nav.parse_named_selector("/caller"))
 
     # 1. Valid variants through definition, implementation, outgoing, and both candidate lists
     valid_variants: list[tuple[dict[str, Any], ExternalNavigationTarget]] = [
@@ -7332,7 +7305,7 @@ def test_v10_external_target_contract(tmp_path: pathlib.Path) -> None:
         ls._match_workspace_folder = orig_match  # type: ignore[method-assign]
 
 
-def test_v10_partial_implementation_target(tmp_path: pathlib.Path) -> None:
+def test_v11_partial_implementation_target(tmp_path: pathlib.Path) -> None:
     """Permit omitted target on partial implementations only with unresolved superclass evidence."""
     from solidlsp.navigation import BoundPositionTarget, MetadataExternalTarget, NavigationPosition
 

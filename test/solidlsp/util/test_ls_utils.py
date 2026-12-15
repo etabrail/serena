@@ -1,13 +1,35 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.ls_utils import FileUtils, PlatformId, PlatformUtils
+from solidlsp.ls_utils import FileUtils, PathUtils, PlatformId, PlatformUtils
+
+
+@pytest.mark.parametrize("folder", ["m%20folder", "m folder", "literal%2Fname", "literal%23name", "# + @"])
+def test_file_uri_round_trip_preserves_literal_escapes(tmp_path: Path, folder: str) -> None:
+    """Keep literal percent sequences distinct from URI-encoded characters."""
+    path = tmp_path / folder / "f.m"
+    assert Path(PathUtils.uri_to_path(PathUtils.path_to_uri(str(path)))) == path
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive and UNC paths")
+@pytest.mark.parametrize(
+    ("uri", "expected"),
+    [
+        ("file:///c%3A/work/m%2520folder/%2Bpkg/%40Class/f.m", r"C:\work\m%20folder\+pkg\@Class\f.m"),
+        ("file:///c%3a/work/m%20folder/f.m", r"C:\work\m folder\f.m"),
+        ("file://server/share/m%2520folder/f.m", r"\\server\share\m%20folder\f.m"),
+    ],
+)
+def test_windows_file_uri_preserves_path_identity(uri: str, expected: str) -> None:
+    """Accept encoded drive letters and preserve the UNC authority."""
+    assert Path(PathUtils.uri_to_path(uri)) == Path(expected)
 
 
 class _FakeResponse:

@@ -9,6 +9,7 @@ import hashlib
 import logging
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tarfile
@@ -20,7 +21,8 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path, PurePath
 from typing import Literal, cast
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 
 import charset_normalizer
 import requests
@@ -638,13 +640,15 @@ class PathUtils:
 
         This method was obtained from https://stackoverflow.com/a/61922504
         """
-        from urllib.parse import unquote, urlparse
-        from urllib.request import url2pathname
-
         parsed = urlparse(uri)
         host = f"{os.path.sep}{os.path.sep}{parsed.netloc}{os.path.sep}"
-        path = os.path.abspath(os.path.join(host, url2pathname(unquote(parsed.path))))
-        return path
+        path = parsed.path
+        if parsed.scheme != "file":
+            path = unquote(path)
+        elif os.name == "nt":
+            # url2pathname identifies the drive before it decodes the path
+            path = re.sub(r"^/([a-zA-Z])%3[aA](?=/|$)", r"/\1:", path)
+        return os.path.abspath(os.path.join(host, url2pathname(path)))
 
     @staticmethod
     def path_to_uri(path: str) -> str:

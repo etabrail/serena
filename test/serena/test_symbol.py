@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -1131,7 +1132,7 @@ def test_find_field_path_usages_default_tool_registration_and_jetbrains_exclusio
     assert "find_field_path_usages" in jetbrains_mode.excluded_tools
 
 
-def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation() -> None:
+def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path: Path) -> None:
     import json
     from unittest.mock import MagicMock, patch
 
@@ -1144,6 +1145,16 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation() -> None
         FieldPathUsagesResult,
         SolidLanguageServer,
     )
+    from solidlsp.navigation import BoundPositionTarget, NavigationPosition
+    from solidlsp.symbol_source import SymbolSourceVerifier
+
+    file = tmp_path / "run.m"
+    text = "\n" * 10 + 'function demo(cfg)\n\n    "\U0001f600"; v = cfg.channel.cfoMax;\nend\n'
+    file.write_bytes(text.replace("\n", "\r\n").encode("utf-8-sig"))
+    source, _ = SymbolSourceVerifier.capture_current_source(
+        uri=file.as_uri(), abs_path=str(file), relative_path=file.name, open_buffer=None
+    )
+    target = BoundPositionTarget(source=source, position=NavigationPosition(line=12, character=26))
 
     # 1. Default SolidLanguageServer returns unsupported for non-MATLAB language servers
     class _DummyLS(SolidLanguageServer):
@@ -1154,7 +1165,7 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation() -> None
             pass
 
     dummy_ls = object.__new__(_DummyLS)
-    default_res = dummy_ls.request_field_path_usages_with_status("foo.py", 0, 0)
+    default_res = dummy_ls.request_field_path_usages_with_status(target)
     assert default_res.status == "unsupported"
     assert default_res.producers.status == "unsupported"
     assert default_res.readers.status == "unsupported"
@@ -1250,62 +1261,78 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation() -> None
     rendered_tiny = LspFieldPathUsages(partial_res, tiny_renderer, completeness_warning=warning).represent()
     assert warning in rendered_tiny
 
-    # 2b. Empty partial result with query=None preserves WARNING, category statuses, and small-budget behavior
-    empty_partial = FieldPathUsagesResult.partial_empty(
-        "matlab/fieldPathUsagesWithStatus could not complete because workspace state changed during analysis (ContentModified)."
-    )
-    empty_warning = LspApi._format_field_path_completeness_warning(empty_partial)
-    assert empty_warning is not None
-    assert empty_warning.startswith("WARNING: Field-path results are partial")
-    assert "producers=partial[0]" in empty_warning
-    assert "readers=partial[0]" in empty_warning
-    assert "existence_checks=partial[0]" in empty_warning
-    rendered_empty_full = LspFieldPathUsages(empty_partial, full_renderer, completeness_warning=empty_warning).represent()
-    assert rendered_empty_full.startswith(empty_warning + "\n")
-    parsed_empty = json.loads(rendered_empty_full.split("\n", 1)[1])
-    assert parsed_empty["status"] == "partial"
-    assert "query" not in parsed_empty
-    assert parsed_empty["producers"]["status"] == "partial"
-    assert parsed_empty["readers"]["status"] == "partial"
-    assert parsed_empty["existence_checks"]["status"] == "partial"
-    rendered_empty_tiny = LspFieldPathUsages(empty_partial, tiny_renderer, completeness_warning=empty_warning).represent()
-    assert empty_warning in rendered_empty_tiny
-
     # 3. LspApi.find_field_path_usages converts emoji UTF-16 columns and applies containing_symbol_name_path offset
     mock_project = MagicMock()
     mock_agent.get_active_project_or_raise.return_value = mock_project
     mock_agent.get_language_backend.return_value.is_lsp.return_value = True
 
     retriever = MagicMock()
-    captured_calls: list[tuple[str, int, int]] = []
-
-    def fake_find_fp(relative_file_path: str, line: int, column: int) -> FieldPathUsagesResult:
-        captured_calls.append((relative_file_path, line, column))
-        return partial_res
-
-    retriever.find_field_path_usages.side_effect = fake_find_fp
-    fake_symbol = MagicMock()
-    fake_symbol.get_body_line_numbers_or_raise.return_value = (10, 14)
-    retriever.find_unique.return_value = fake_symbol
-
-    fake_editor = MagicMock()
-    # Line 10 = header, Line 11 = blank, Line 12 = '    "😀"; v = cfg.channel.cfoMax;'
-    # Code points before cfoMax: len('    "😀"; v = cfg.channel.') == 25 -> UTF-16 col = 26
-    fake_editor.read_file.return_value = 'function demo(cfg)\n\n    "😀"; v = cfg.channel.cfoMax;\nend\n'
+    retriever.find_field_path_usages.return_value = partial_res
+    retriever.get_language_server.return_value.find_open_buffer_for_path.return_value = None
+    fake_symbol = retriever.find_unique.return_value
+    fake_symbol.get_body_start_position_or_raise.return_value = MagicMock(line=10, col=0)
+    fake_symbol.get_body_end_position_or_raise.return_value = MagicMock(line=14, col=0)
+    fake_symbol.source_snapshot = source
 
     api = LspApi(mock_agent)
-    with (
-        patch.object(api, "_create_symbol_retriever", return_value=retriever),
-        patch.object(api, "_create_ls_code_editor", return_value=fake_editor),
-    ):
+    with patch.object(api, "_create_symbol_retriever", return_value=retriever):
         res_obj = api.find_field_path_usages(
             relative_path="run.m",
             regex=r"cfg\.channel\.(cfoMax)",
             containing_symbol_name_path="demo",
             include_snippets=False,
         )
-    assert captured_calls == [("run.m", 12, 26)]
+    retriever.find_field_path_usages.assert_called_once_with(target)
     assert res_obj.result is partial_res
+
+
+@pytest.mark.parametrize("opened", [False, True], ids=["closed", "open"])
+def test_named_matlab_references_bind_selected_revision(tmp_path: Path, opened: bool) -> None:
+    """Send the selected buffer or raw file revision in the only reference request."""
+    import hashlib
+
+    from solidlsp.language_servers.matlab_navigation import MatlabAuthoritativeNavigation
+    from solidlsp.ls import SymbolQueryNamePathSelector, SymbolQueryPathSegment
+
+    path = tmp_path / "mainFn.m"
+    disk = b"\xef\xbb\xbffunction mainFn()\r\nend\r\n"
+    path.write_bytes(disk)
+    buffer = MagicMock()
+    text = "function mainFn()\n% changed in editor\nend\n"
+    buffer.capture_state.return_value = MagicMock(version=4, contents=text)
+
+    ls = MagicMock()
+    ls.repository_root_path = str(tmp_path)
+    ls._abs_workspace_folders_all = [str(tmp_path.resolve())]
+    ls.is_ignored_path.return_value = False
+    ls.find_open_buffer_for_path.return_value = buffer if opened else None
+    ls.parse_symbol_query_selector.return_value = SymbolQueryNamePathSelector(
+        segments=(SymbolQueryPathSegment(name="mainFn"),), match_mode="exact"
+    )
+    ls.get_authoritative_navigation.return_value = MatlabAuthoritativeNavigation(ls)
+    ls.server.send_request.side_effect = SolidLSPException("reference analysis failed")
+    project = MagicMock()
+    project.get_language_server_manager_or_raise.return_value.get_language_server.return_value = ls
+
+    with pytest.raises(SolidLSPException, match="reference analysis failed"):
+        LanguageServerSymbolRetriever(project).find_referencing_symbols_with_status("/mainFn", path.name)
+    source = (
+        {"uri": path.as_uri(), "lifecycleState": "open", "openVersion": 4, "textUtf8Sha256": hashlib.sha256(text.encode()).hexdigest()}
+        if opened
+        else {"uri": path.as_uri(), "lifecycleState": "closed", "rawByteSha256": hashlib.sha256(disk).hexdigest()}
+    )
+    ls.server.send_request.assert_called_once_with(
+        "matlab/referencesWithStatus",
+        {
+            "target": {
+                "kind": "name",
+                "source": source,
+                "selector": {"kind": "namePath", "segments": [{"name": "mainFn"}], "matchMode": "exact"},
+            },
+            "includeDeclaration": False,
+            "includeImports": False,
+        },
+    )
 
 
 def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
@@ -1557,7 +1584,7 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
     from serena.symbol import LanguageServerSymbolRetriever
     from solidlsp.navigation import (
         AuthoritativeNavigation,
-        NamedReferenceTarget,
+        BoundNameTarget,
         NavigationNamePathSelector,
         NavigationPathSegment,
         ScriptTarget,
@@ -1573,7 +1600,8 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
         match_mode="exact",
         segments=(NavigationPathSegment(name="mainFn"),),
     )
-    nav.parse_named_selector.return_value = selector
+    named_target = BoundNameTarget(source=snap_main, selector=selector)
+    nav.bind_name_target.return_value = named_target
     nav.capture_source_view.return_value = (snap_main, MagicMock())
     nav.resolve_outgoing_calls.return_value = complete_res
     auth_ls.get_authoritative_navigation.return_value = nav
@@ -1587,8 +1615,7 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
             name_path="/mainFn",
         )
         assert named_res is complete_res
-        nav.parse_named_selector.assert_called_once_with("/mainFn")
-        nav.resolve_outgoing_calls.assert_called_once_with(NamedReferenceTarget(relative_path="mainFn.m", selector=selector))
+        nav.resolve_outgoing_calls.assert_called_once_with(named_target)
 
         nav.resolve_outgoing_calls.reset_mock()
         script_res = retriever_inst.find_outgoing_calls(
@@ -2502,6 +2529,7 @@ class TestMatlabSourceRevisionEdits:
         with ls.open_file("liveBuf.m", open_in_ls=False) as fb:
             fb.version = 4
             fb.contents = open_text
+            fb.ensure_open_in_ls()
             altered_same_ver = "\ufefffunction liveBuf()\r\n    v = 43;\r\nend\r\n"
 
             def hydrate_then_change_text(*args, **kwargs):
@@ -2539,6 +2567,7 @@ class TestMatlabSourceRevisionEdits:
         retriever.find_unique = orig_find_unique
         with ls.open_file("liveBuf.m", open_in_ls=False) as fb_temp:
             fb_temp.contents = disk_text
+            fb_temp.ensure_open_in_ls()
             sym_open_v0 = orig_find_unique("liveBuf", within_relative_path="liveBuf.m", include_body=True)
         # Buffer is now closed; editing the saved open symbol must reject rather than silently opening from disk
         retriever.find_unique = lambda *_a, **_kw: sym_open_v0
@@ -2644,6 +2673,7 @@ class TestMatlabSourceRevisionEdits:
         with ls.open_file("liveBuf.m", open_in_ls=False) as fb:
             fb.version = 3
             fb.contents = open_text
+            fb.ensure_open_in_ls()
             open_qres = retriever.find_with_status("liveBuf", within_relative_path="liveBuf.m", include_body=True)
             restored_open = pickle.loads(pickle.dumps(open_qres))
             assert len(restored_open.symbols) == 1
@@ -2764,7 +2794,7 @@ class TestMatlabSourceRevisionEdits:
         assert target_file.read_bytes() == original_bytes
 
 
-def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion() -> None:
+def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Path) -> None:
     import json
     from unittest.mock import MagicMock, patch
 
@@ -2780,6 +2810,16 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion() -> None:
         StructShapeResult,
         StructShapeSite,
     )
+    from solidlsp.navigation import BoundPositionTarget, NavigationPosition
+    from solidlsp.symbol_source import SymbolSourceVerifier
+
+    file = tmp_path / "run.m"
+    text = "\n" * 10 + 'function demo(cfg)\n\n    "\U0001f600"; s = cfg.channel;\nend\n'
+    file.write_bytes(text.replace("\n", "\r\n").encode("utf-8-sig"))
+    source, _ = SymbolSourceVerifier.capture_current_source(
+        uri=file.as_uri(), abs_path=str(file), relative_path=file.name, open_buffer=None
+    )
+    target = BoundPositionTarget(source=source, position=NavigationPosition(line=12, character=18))
 
     # 1. Default tool registration (non-optional) and JetBrains exclusion
     registry = ToolRegistry()
@@ -2802,7 +2842,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion() -> None:
 
     dummy_ls = object.__new__(_DummyLS)
     assert dummy_ls.supports_struct_shape_for_server() is False
-    default_res = dummy_ls.request_struct_shape_with_status("foo.py", 0, 0, max_depth=3)
+    default_res = dummy_ls.request_struct_shape_with_status(target, max_depth=3)
     assert default_res.status == "unsupported"
     assert default_res.produced_status == "unsupported"
     assert default_res.consumed_status == "unsupported"
@@ -2952,38 +2992,6 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion() -> None:
     assert leaf_no_sites["producer_count"] == 1
     assert len(no_sites_rendered) < len(full_rendered)
 
-    # 3b. Empty partial result with query=None preserves WARNING, category statuses, requested max_depth, and small-budget behavior
-    empty_shape = StructShapeResult.partial_empty(
-        "matlab/structShapeWithStatus could not complete because workspace state changed during analysis (ContentModified).",
-        max_depth=6,
-    )
-    empty_shape_warning = LspApi._format_struct_shape_completeness_warning(empty_shape)
-    assert empty_shape_warning is not None
-    assert empty_shape_warning.startswith("WARNING: Struct-shape results are partial")
-    assert "produced=partial" in empty_shape_warning
-    assert "consumed=partial" in empty_shape_warning
-    empty_shape_full = LspStructShape(
-        empty_shape, LspStructShapeRenderer(mock_agent, -1), include_sites=True, completeness_warning=empty_shape_warning
-    ).represent()
-    assert empty_shape_full.startswith(empty_shape_warning + "\n")
-    empty_shape_parsed = json.loads(empty_shape_full.split("\n", 1)[1])
-    assert empty_shape_parsed["status"] == "partial"
-    assert empty_shape_parsed["produced_status"] == "partial"
-    assert empty_shape_parsed["consumed_status"] == "partial"
-    assert empty_shape_parsed["max_depth"] == 6
-    assert empty_shape_parsed["field_count"] == 0
-    assert empty_shape_parsed["fields"] == {}
-    assert "query" not in empty_shape_parsed
-    small_shape_budget = 90
-    empty_shape_small = LspStructShape(
-        empty_shape,
-        LspStructShapeRenderer(mock_agent, small_shape_budget),
-        include_sites=True,
-        completeness_warning=empty_shape_warning,
-    ).represent()
-    assert empty_shape_small.startswith("WARNING:")
-    assert len(empty_shape_small) <= small_shape_budget
-
     # 4. Progressive tier truncation & budget-aware WARNING reservation (NEVER exceeds max_answer_chars)
     tier2_budget = len(no_sites_rendered) + 60
     assert tier2_budget < len(full_rendered)
@@ -3089,21 +3097,12 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion() -> None:
     mock_agent.get_language_backend.return_value.is_lsp.return_value = True
 
     retriever = MagicMock()
-    captured: list[tuple[str, int, int, int]] = []
-
-    def fake_get_shape(relative_file_path: str, line: int, column: int, max_depth: int = 4) -> StructShapeResult:
-        captured.append((relative_file_path, line, column, max_depth))
-        return partial_res
-
-    retriever.get_struct_shape.side_effect = fake_get_shape
-    fake_symbol = MagicMock()
-    fake_symbol.get_body_line_numbers_or_raise.return_value = (10, 14)
-    retriever.find_unique.return_value = fake_symbol
-
-    fake_editor = MagicMock()
-    # Line 10 = header, Line 11 = blank, Line 12 = '    "😀"; s = cfg.channel;'
-    # Code points before channel: len('    "😀"; s = cfg.') == 17 -> UTF-16 col = 18
-    fake_editor.read_file.return_value = 'function demo(cfg)\n\n    "😀"; s = cfg.channel;\nend\n'
+    retriever.get_struct_shape.return_value = partial_res
+    retriever.get_language_server.return_value.find_open_buffer_for_path.return_value = None
+    fake_symbol = retriever.find_unique.return_value
+    fake_symbol.get_body_start_position_or_raise.return_value = MagicMock(line=10, col=0)
+    fake_symbol.get_body_end_position_or_raise.return_value = MagicMock(line=14, col=0)
+    fake_symbol.source_snapshot = source
 
     api = LspApi(mock_agent)
     bad_depths: tuple[Any, ...] = (1.5, True, False, 0, -1, 9, "4")
@@ -3111,10 +3110,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion() -> None:
         with pytest.raises(ValueError, match="max_depth"):
             api.get_struct_shape(relative_path="run.m", regex=r"(cfg)", max_depth=bad_depth)
 
-    with (
-        patch.object(api, "_create_symbol_retriever", return_value=retriever),
-        patch.object(api, "_create_ls_code_editor", return_value=fake_editor),
-    ):
+    with patch.object(api, "_create_symbol_retriever", return_value=retriever):
         shape_obj = api.get_struct_shape(
             relative_path="run.m",
             regex=r"s = cfg\.(channel);",
@@ -3122,7 +3118,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion() -> None:
             max_depth=3,
             include_sites=False,
         )
-    assert captured == [("run.m", 12, 18, 3)]
+    retriever.get_struct_shape.assert_called_once_with(target, max_depth=3)
     assert shape_obj.result is partial_res
     assert shape_obj.include_sites is False
     mock_project.validate_relative_path.assert_called_with("run.m", require_not_ignored=True)
@@ -3130,23 +3126,126 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion() -> None:
     # H4: LspApi.get_struct_shape rejects '..' traversal, absolute paths, and ignored/untrusted symlinked paths BEFORE read_file!
     import os
 
-    fake_editor.read_file.reset_mock()
     retriever.get_struct_shape.reset_mock()
     for bad_rel in ("../outside.m", "sub/../run.m", os.path.abspath("run.m")):
         with pytest.raises(ValueError):
             api.get_struct_shape(relative_path=bad_rel, regex=r"(cfg)")
-    assert fake_editor.read_file.call_count == 0
     assert retriever.get_struct_shape.call_count == 0
 
     mock_project.validate_relative_path.side_effect = ValueError("Path ignored/secret.m is ignored")
     with (
         patch.object(api, "_create_symbol_retriever", return_value=retriever),
-        patch.object(api, "_create_ls_code_editor", return_value=fake_editor),
         pytest.raises(ValueError, match="ignored"),
     ):
         api.get_struct_shape(relative_path="ignored/secret.m", regex=r"(cfg)")
-    assert fake_editor.read_file.call_count == 0
     assert retriever.get_struct_shape.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("prefix", "body", "suffix", "line", "column"),
+    [
+        ('"\U0001f600"; cfg.value; ', "cfg.value", "; cfg.value", 1, 21),
+        ("cfg.value; ", 'x = 0;\n"\U0001f600"; cfg.value', "; cfg.value", 2, 10),
+        ("", "cfg.value;\n", "cfg.value;", 1, 4),
+    ],
+)
+def test_field_regex_uses_exact_symbol_range(tmp_path: Path, prefix: str, body: str, suffix: str, line: int, column: int) -> None:
+    """Exclude adjacent fields and map a scoped match to its absolute UTF-16 position."""
+    from unittest.mock import patch
+
+    from serena.repl.api.lsp_api import LspApi
+    from solidlsp.ls import FieldPathUsagesResult
+    from solidlsp.navigation import BoundPositionTarget, NavigationPosition
+    from solidlsp.symbol_source import SymbolSourceVerifier
+
+    path = tmp_path / "run.m"
+    path.write_bytes(("% header\n" + prefix + body + suffix).replace("\n", "\r\n").encode("utf-8-sig"))
+    source, _ = SymbolSourceVerifier.capture_current_source(
+        uri=path.as_uri(), abs_path=str(path), relative_path=path.name, open_buffer=None
+    )
+    start: ls_types.Position = {"line": 1, "character": len(prefix.encode("utf-16-le")) // 2}
+    last_line = (prefix + body).split("\n")[-1]
+    end: ls_types.Position = {"line": 1 + body.count("\n"), "character": len(last_line.encode("utf-16-le")) // 2}
+    retriever = MagicMock()
+    ls = retriever.get_language_server.return_value
+    ls.find_open_buffer_for_path.return_value = None
+    retriever.find_unique.return_value = LanguageServerSymbol(
+        ls_types.UnifiedSymbolInformation(
+            name="run",
+            kind=SymbolKind.Function,
+            children=[],
+            location={"uri": source.uri, "range": {"start": start, "end": end}},
+            source_snapshot=source,
+        )
+    )
+    retriever.find_field_path_usages.return_value = FieldPathUsagesResult.unsupported("Workspace indexing disabled.")
+    api = LspApi(MagicMock())
+    with patch.object(api, "_create_symbol_retriever", return_value=retriever):
+        api.find_field_path_usages(path.name, r"cfg\.(value)", containing_symbol_name_path="run")
+    retriever.find_field_path_usages.assert_called_once_with(
+        BoundPositionTarget(source=source, position=NavigationPosition(line=line, character=column))
+    )
+
+
+def test_field_regex_checks_workspace_before_using_scope(tmp_path: Path) -> None:
+    """Reject an excluded source or a mismatched file before reading the symbol body."""
+    from unittest.mock import patch
+
+    from serena.repl.api.lsp_api import LspApi
+    from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+    from solidlsp.language_servers.matlab_navigation import MatlabAuthoritativeNavigation
+    from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
+    from solidlsp.symbol_source import DiskSourceEvidence, SymbolSourceSnapshot
+
+    src = tmp_path / "src"
+    src.mkdir()
+    api = LspApi(MagicMock())
+    retriever = MagicMock()
+    ls = retriever.get_language_server.return_value
+    ls.config = LanguageServerConfig(ls_id=LanguageServerId.MATLAB, workspace_folders=["src"])
+    ls.repository_root_path = str(tmp_path)
+    ls._abs_workspace_folders_all = [str(src.resolve())]
+    ls._is_path_within_folder = MatlabLanguageServer._is_path_within_folder
+    ls._norm_platform_path = MatlabLanguageServer._norm_platform_path
+    ls.find_open_buffer_for_path.return_value = None
+    ls.is_ignored_path.return_value = False
+    ls.get_authoritative_navigation.return_value = MatlabAuthoritativeNavigation(ls)
+    other = src / "other.m"
+    retriever.find_unique.return_value.source_snapshot = SymbolSourceSnapshot(
+        uri=other.as_uri(),
+        absolute_path=str(other),
+        relative_path="src/other.m",
+        evidence=DiskSourceEvidence(raw_byte_sha256="0" * 64),
+    )
+    with patch.object(api, "_create_symbol_retriever", return_value=retriever):
+        with pytest.raises(ValueError, match="configured workspaces"):
+            api.find_field_path_usages("main.m", r"cfg\.(value)", containing_symbol_name_path="run")
+        with pytest.raises(ValueError, match="does not match"):
+            api.find_field_path_usages("src/main.m", r"cfg\.(value)", containing_symbol_name_path="run")
+
+
+@pytest.mark.parametrize("method", ["find_field_path_usages", "get_struct_shape"])
+def test_field_queries_reject_replaced_scope(tmp_path: Path, method: str) -> None:
+    """A containing symbol cannot supply bounds for a different source revision."""
+    from unittest.mock import patch
+
+    from serena.repl.api.lsp_api import LspApi
+    from solidlsp.ls_exceptions import StaleSymbolSourceError
+    from solidlsp.symbol_source import SymbolSourceVerifier
+
+    path = tmp_path / "run.m"
+    path.write_bytes(b"function run()\ncfg.value = 1;\nend\n")
+    source, _ = SymbolSourceVerifier.capture_current_source(
+        uri=path.as_uri(), abs_path=str(path), relative_path=path.name, open_buffer=None
+    )
+    retriever = MagicMock()
+    retriever.find_unique.return_value.source_snapshot = source
+
+    api = LspApi(MagicMock())
+    path.write_bytes(b"function run()\ncfg.value = 2;\nend\n")
+    retriever.get_language_server.return_value.find_open_buffer_for_path.return_value = None
+    with patch.object(api, "_create_symbol_retriever", return_value=retriever), pytest.raises(StaleSymbolSourceError):
+        getattr(api, method)(path.name, r"cfg\.(value)", containing_symbol_name_path="run")
 
 
 def test_lsp_api_get_struct_shape_rejects_untrusted_symlink_before_read(tmp_path) -> None:

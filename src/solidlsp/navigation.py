@@ -267,41 +267,25 @@ class BoundPositionTarget:
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class BoundNameTarget:
-    """A file-scoped selector bound to the exact source revision to edit."""
+    """A file-scoped selector bound to the exact source revision used for selection."""
 
     source: SymbolSourceSnapshot
     selector: NamedNavigationSelector
 
 
-MutationTarget = BoundNameTarget | BoundPositionTarget
+BoundSymbolTarget = BoundNameTarget | BoundPositionTarget
 
 
 class AuthoritativeMutations(ABC):
     """Plan complete workspace edits against an explicit source revision."""
 
     @abstractmethod
-    def plan_rename(self, target: MutationTarget, new_name: str) -> WorkspaceEditPlan:
+    def plan_rename(self, target: BoundSymbolTarget, new_name: str) -> WorkspaceEditPlan:
         """Plan a rename or raise an error if a safe edit cannot be established."""
 
     @abstractmethod
-    def plan_safe_delete(self, target: MutationTarget) -> SafeDeletePlanResult:
+    def plan_safe_delete(self, target: BoundSymbolTarget) -> SafeDeletePlanResult:
         """Plan a deletion or return the reason for refusing the request."""
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class NamedReferenceTarget:
-    """
-    Immutable file-scoped named reference target resolved inside each server analysis attempt.
-    """
-
-    relative_path: str
-    selector: NamedNavigationSelector
-
-    def __post_init__(self) -> None:
-        _require_non_empty_str(self.relative_path, "relative_path")
-
-
-NavigationReferenceTarget = BoundPositionTarget | NamedReferenceTarget
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -313,7 +297,7 @@ class ScriptTarget:
     source: SymbolSourceSnapshot
 
 
-OutgoingTarget = NamedReferenceTarget | ScriptTarget
+OutgoingTarget = BoundNameTarget | ScriptTarget
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -693,6 +677,10 @@ class AuthoritativeNavigation(ABC):
     """
 
     @abstractmethod
+    def validate_source_path(self, relative_file_path: str, source: SymbolSourceSnapshot | None = None) -> None:
+        """Check path admission and the identity of an optional snapshot before reading its source."""
+
+    @abstractmethod
     def capture_source_view(self, relative_file_path: str) -> tuple[SymbolSourceSnapshot, VerifiedSourceView]:
         """
         Captures an exact source snapshot and matching verified analysis view for ``relative_file_path``
@@ -727,19 +715,25 @@ class AuthoritativeNavigation(ABC):
         :return: structured immutable selector
         """
 
+    def bind_name_target(self, relative_file_path: str, name_path: str) -> BoundNameTarget:
+        """Bind a named selector to the current buffer or disk revision of one file."""
+        selector = self.parse_named_selector(name_path)
+        source, _ = self.capture_source_view(relative_file_path)
+        return BoundNameTarget(source=source, selector=selector)
+
     @abstractmethod
     def resolve_references(
         self,
-        target: NavigationReferenceTarget,
+        target: BoundSymbolTarget,
         *,
         include_declaration: bool = False,
         include_imports: bool = False,
         include_body: bool = False,
     ) -> AuthoritativeReferencesResult:
         """
-        Resolves references and physical owners for a bound position or file-scoped named selector.
+        Resolves references and physical owners for a source-bound position or named selector.
 
-        :param target: bound position or file-scoped named target
+        :param target: source-bound position or named target
         :param include_declaration: whether declaration occurrences are retained
         :param include_imports: whether import occurrences are retained
         :param include_body: whether to attach verified :class:`SymbolBody` objects to owner/target entities
@@ -749,14 +743,14 @@ class AuthoritativeNavigation(ABC):
     @abstractmethod
     def resolve_implementations(
         self,
-        target: NavigationReferenceTarget,
+        target: BoundSymbolTarget,
         *,
         include_body: bool = False,
     ) -> AuthoritativeImplementationsResult:
         """
-        Resolves concrete implementing symbols for a bound position or file-scoped named selector.
+        Resolves concrete implementing symbols for a source-bound position or named selector.
 
-        :param target: bound position or file-scoped named target
+        :param target: source-bound position or named target
         :param include_body: whether to attach verified :class:`SymbolBody` objects to implementing entities
         :return: authoritative implementations result
         """
@@ -764,8 +758,8 @@ class AuthoritativeNavigation(ABC):
     @abstractmethod
     def resolve_outgoing_calls(self, target: OutgoingTarget) -> AuthoritativeOutgoingResult:
         """
-        Resolves verified depth-1 outgoing call sites for a file-scoped named callable or bound script target.
+        Resolves verified depth-1 outgoing call sites for a source-bound callable or script.
 
-        :param target: file-scoped named target or source-bound script target
+        :param target: source-bound named target or script
         :return: authoritative outgoing calls result
         """

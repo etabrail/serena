@@ -48,7 +48,6 @@ from solidlsp.navigation import (
     AuthoritativeNavigation,
     AuthoritativeOutgoingResult,
     BoundPositionTarget,
-    NamedReferenceTarget,
     NavigationPosition,
     ScriptTarget,
 )
@@ -1383,9 +1382,8 @@ class LanguageServerSymbolRetriever:
         lang_server = self.get_language_server(relative_file_path)
         nav = lang_server.get_authoritative_navigation()
         if isinstance(nav, AuthoritativeNavigation):
-            selector = nav.parse_named_selector(name_path)
             auth_result = nav.resolve_references(
-                NamedReferenceTarget(relative_path=relative_file_path, selector=selector),
+                nav.bind_name_target(relative_file_path, name_path),
                 include_declaration=False,
                 include_imports=False,
                 include_body=include_body,
@@ -1511,9 +1509,8 @@ class LanguageServerSymbolRetriever:
             )
         nav = lang_server.get_authoritative_navigation()
         if isinstance(nav, AuthoritativeNavigation):
-            selector = nav.parse_named_selector(name_path)
             auth_result = nav.resolve_implementations(
-                NamedReferenceTarget(relative_path=relative_file_path, selector=selector),
+                nav.bind_name_target(relative_file_path, name_path),
                 include_body=include_body,
             )
             lsp_result = lang_server._project_authoritative_implementations_result(auth_result)
@@ -1701,51 +1698,13 @@ class LanguageServerSymbolRetriever:
             include_body=include_body,
         ).symbol
 
-    def find_field_path_usages(
-        self,
-        relative_file_path: str,
-        line: int,
-        column: int,
-    ) -> FieldPathUsagesResult:
-        """
-        Find cross-file struct field-path producers, readers, and existence checks at the given position.
+    def find_field_path_usages(self, target: BoundPositionTarget) -> FieldPathUsagesResult:
+        """Find producers, readers and existence checks for the selected field."""
+        return self.get_language_server(target.source.relative_path).request_field_path_usages_with_status(target)
 
-        :param relative_file_path: the relative path to the file containing the struct field expression.
-        :param line: the 0-based line number of the target field segment or literal key.
-        :param column: the 0-based UTF-16 column number of the target field segment or literal key.
-        :return: structured per-category usage results and tri-state completeness metadata.
-        """
-        lang_server = self.get_language_server(relative_file_path)
-        return lang_server.request_field_path_usages_with_status(
-            relative_file_path=relative_file_path,
-            line=line,
-            column=column,
-        )
-
-    def get_struct_shape(
-        self,
-        relative_file_path: str,
-        line: int,
-        column: int,
-        max_depth: int = 4,
-    ) -> StructShapeResult:
-        """
-        Inspect the cross-file produced and consumed struct field shape for the struct variable
-        or struct prefix expression at (line, column) in `relative_file_path`.
-
-        :param relative_file_path: the relative path to the file containing the struct reference.
-        :param line: 0-based line number of the target identifier or field segment.
-        :param column: 0-based UTF-16 character column of the target identifier or field segment.
-        :param max_depth: maximum nested field depth to expand (1..8, default 4).
-        :return: unified produced/consumed struct contract tree with tri-state completeness metadata.
-        """
-        lang_server = self.get_language_server(relative_file_path)
-        return lang_server.request_struct_shape_with_status(
-            relative_file_path=relative_file_path,
-            line=line,
-            column=column,
-            max_depth=max_depth,
-        )
+    def get_struct_shape(self, target: BoundPositionTarget, max_depth: int = 4) -> StructShapeResult:
+        """Inspect the produced and consumed struct fields at the selected position."""
+        return self.get_language_server(target.source.relative_path).request_struct_shape_with_status(target, max_depth=max_depth)
 
     def find_outgoing_calls(
         self,
@@ -1788,8 +1747,7 @@ class LanguageServerSymbolRetriever:
             return nav.resolve_outgoing_calls(ScriptTarget(source=snapshot))
 
         assert name_path is not None
-        selector = nav.parse_named_selector(name_path)
-        return nav.resolve_outgoing_calls(NamedReferenceTarget(relative_path=relative_file_path, selector=selector))
+        return nav.resolve_outgoing_calls(nav.bind_name_target(relative_file_path, name_path))
 
     def get_file_diagnostics(
         self,
@@ -2003,9 +1961,8 @@ class LanguageServerSymbolRetriever:
                         f"Language server '{lang_server.language_id}' does not support complete cross-file references "
                         "required for check_symbol_references=True."
                     )
-                selector = nav.parse_named_selector(name_path)
                 auth_refs = nav.resolve_references(
-                    NamedReferenceTarget(relative_path=reference_file, selector=selector),
+                    nav.bind_name_target(reference_file, name_path),
                     include_declaration=False,
                     include_imports=False,
                     include_body=False,

@@ -2100,43 +2100,44 @@ class LspApi(FacadeApi):
         Resolves a single-group regex match in ``relative_path`` to a :class:`BoundPositionTarget`
         carrying the exact source snapshot used to select the position.
         """
-        if not containing_symbol_name_path:
-            snapshot, verified_view = nav.capture_source_view(relative_path)
-            coords = find_text_coordinates(verified_view.analysis_text, regex, require_unique=True)
-            assert coords is not None
-            line_text = verified_view.analysis_lines[coords.line]
-            lsp_col = TextUtils.codepoint_col_to_utf16_col(line_text, coords.col)
-            return BoundPositionTarget(
-                source=snapshot,
-                position=NavigationPosition(line=coords.line, character=lsp_col),
-            )
-
-        # retain and verify the containing symbol's original snapshot before applying its bounds
-        symbol = symbol_retriever.find_unique(name_path_pattern=containing_symbol_name_path, within_relative_path=relative_path)
-        body_line_numbers = symbol.get_body_line_numbers_or_raise()
-        snapshot = symbol.source_snapshot
-        if isinstance(snapshot, SymbolSourceSnapshot):
+        # restrict scoped searches to the exact revision selected by the symbol query
+        if containing_symbol_name_path:
+            nav.validate_source_path(relative_path)
+            symbol = symbol_retriever.find_unique(name_path_pattern=containing_symbol_name_path, within_relative_path=relative_path)
+            snapshot = symbol.source_snapshot
+            if not isinstance(snapshot, SymbolSourceSnapshot):
+                raise StaleSymbolSourceError(f"Missing verified source snapshot for containing symbol in '{relative_path}'.")
+            nav.validate_source_path(relative_path, snapshot)
             lang_server = symbol_retriever.get_language_server(relative_path)
             open_buf = lang_server.find_open_buffer_for_path(snapshot.absolute_path)
-            verified_view = SymbolSourceVerifier.read_verified_source(snapshot, open_buf)
-        else:
-            snapshot, verified_view = nav.capture_source_view(relative_path)
+            view = SymbolSourceVerifier.read_verified_source(snapshot, open_buf)
+            lines = view.analysis_lines
 
-        start_line, end_line = body_line_numbers
-        analysis_lines = verified_view.analysis_lines
-        if start_line < 0 or end_line >= len(analysis_lines) or start_line > end_line:
-            raise StaleSymbolSourceError(
-                f"Containing symbol bounds ({start_line}..{end_line}) are out of range for verified source '{relative_path}'."
-            )
-        scoped_text = "\n".join(analysis_lines[start_line : end_line + 1])
-        coords = find_text_coordinates(scoped_text, regex, require_unique=True)
+            # clip the end first so a single-line range retains its original start offset
+            start = symbol.get_body_start_position_or_raise()
+            end = symbol.get_body_end_position_or_raise()
+            start_line, start_col, end_line, end_col = view.resolve_analysis_range(start.line, start.col, end.line, end.col)
+            if (start_line, start_col) >= (end_line, end_col):
+                raise StaleSymbolSourceError(f"Invalid containing symbol range in '{relative_path}'.")
+            scoped_lines = lines[start_line : end_line + 1]
+            if end_line < len(lines):
+                scoped_lines[-1] = scoped_lines[-1][:end_col]
+            scoped_lines[0] = scoped_lines[0][start_col:]
+            text = "\n".join(scoped_lines)
+        else:
+            snapshot, view = nav.capture_source_view(relative_path)
+            lines = view.analysis_lines
+            text = view.analysis_text
+            start_line = start_col = 0
+
+        # convert the group position back to absolute UTF-16 coordinates
+        coords = find_text_coordinates(text, regex, require_unique=True)
         assert coords is not None
-        abs_line = start_line + coords.line
-        line_text = analysis_lines[abs_line]
-        lsp_col = TextUtils.codepoint_col_to_utf16_col(line_text, coords.col)
+        line = start_line + coords.line
+        column = coords.col + (start_col if coords.line == 0 else 0)
         return BoundPositionTarget(
             source=snapshot,
-            position=NavigationPosition(line=abs_line, character=lsp_col),
+            position=NavigationPosition(line=line, character=TextUtils.codepoint_col_to_utf16_col(lines[line], column)),
         )
 
     def _resolve_regex_to_lsp_position(
@@ -2218,21 +2219,23 @@ class LspApi(FacadeApi):
         :param max_answer_chars: max result length; -1 for default.
         :return: structured field-path usages grouped by category and file with completeness metadata
         """
-        self._get_project().validate_relative_path(relative_path)
+        self._get_project().validate_relative_path(relative_path, require_not_ignored=True)
         self._get_project().ls_sync_file_system_changes()
         symbol_retriever = self._create_symbol_retriever()
 
-        line, lsp_col = self._resolve_regex_to_lsp_position(
-            symbol_retriever,
-            relative_path,
-            regex,
-            containing_symbol_name_path=containing_symbol_name_path,
-        )
-        result = symbol_retriever.find_field_path_usages(
-            relative_file_path=relative_path,
-            line=line,
-            column=lsp_col,
-        )
+        lang_server = symbol_retriever.get_language_server(relative_path)
+        nav = lang_server.get_authoritative_navigation()
+        if nav is None:
+            result = FieldPathUsagesResult.unsupported("Field analysis requires source-bound MATLAB navigation.")
+        else:
+            target = self._resolve_regex_to_bound_target(
+                symbol_retriever,
+                nav,
+                relative_path,
+                regex,
+                containing_symbol_name_path=containing_symbol_name_path,
+            )
+            result = symbol_retriever.find_field_path_usages(target)
 
         snippets_by_location: dict[tuple[str, int], str] = {}
         if include_snippets:
@@ -2358,18 +2361,19 @@ class LspApi(FacadeApi):
         project.ls_sync_file_system_changes()
         symbol_retriever = self._create_symbol_retriever()
 
-        line, lsp_col = self._resolve_regex_to_lsp_position(
-            symbol_retriever,
-            relative_path,
-            regex,
-            containing_symbol_name_path=containing_symbol_name_path,
-        )
-        result = symbol_retriever.get_struct_shape(
-            relative_file_path=relative_path,
-            line=line,
-            column=lsp_col,
-            max_depth=max_depth,
-        )
+        lang_server = symbol_retriever.get_language_server(relative_path)
+        nav = lang_server.get_authoritative_navigation()
+        if nav is None:
+            result = StructShapeResult.unsupported("Field analysis requires source-bound MATLAB navigation.", max_depth=max_depth)
+        else:
+            target = self._resolve_regex_to_bound_target(
+                symbol_retriever,
+                nav,
+                relative_path,
+                regex,
+                containing_symbol_name_path=containing_symbol_name_path,
+            )
+            result = symbol_retriever.get_struct_shape(target, max_depth=max_depth)
         renderer = LspStructShapeRenderer(self._agent, max_answer_chars)
         completeness_warning = self._format_struct_shape_completeness_warning(result)
         return LspStructShape(
