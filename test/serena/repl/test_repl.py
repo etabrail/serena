@@ -200,6 +200,35 @@ class TestReplExecution:
         assert "keys:" in repl.execute('s.info("Diagnostic")') and "severity" in repl.execute('s.info("Diagnostic")')
         assert "represent()" not in repl.execute('s.info("LspSymbolCollection")')  # the representation mechanism is not exposed
 
+    def test_result_help_describes_instance_data(self, repl: SerenaRepl) -> None:
+        """Distinguish the chosen options from class-level limits and validators."""
+        from dataclasses import dataclass
+        from typing import ClassVar
+
+        from serena.repl.facade import ReferencedType
+
+        @dataclass
+        class Shape:
+            """A requested shape."""
+
+            MAX_DEPTH: ClassVar[int] = 8
+            max_depth: int
+
+            @classmethod
+            def valid_depth(cls, depth: int) -> bool:
+                return 1 <= depth <= cls.MAX_DEPTH
+
+            @property
+            def valid(self) -> bool:
+                return self.valid_depth(self.max_depth)
+
+        # document stored and computed values together
+        attributes = ReferencedType(Shape).describe().split("attributes:\n", 1)[1]
+        assert set(attributes.splitlines()) == {"  max_depth: int", "  valid: bool"}
+        shape_info = repl.execute('s.info("lsp.StructShapeResult")')
+        assert "site_mode: Literal['counts', 'sampled']" in shape_info
+        assert "fields: dict[str, StructShapeFieldNode]" in shape_info
+
     def test_contained_types_are_documented_once_per_session(self, repl: SerenaRepl) -> None:
         session = SerenaSession("test")
 

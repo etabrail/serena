@@ -123,11 +123,20 @@ class ReferencedType:
     def _get_member_names(self) -> list[str]:
         if self.members is not None:
             return list(self.members)
-        names = set(typing.get_type_hints(self.cls))
-        names.update(n for n in dir(self.cls) if not n.startswith("_"))
+        hints = typing.get_type_hints(self.cls)
+        names = set(hints).union(dir(self.cls))
         # exclude the representation mechanism, which is not meant to be used from REPL code
         names.difference_update(dir(RepresentableViaRenderer))
-        return sorted(n for n in names if not n.startswith("_") and not n.endswith("_"))
+
+        # describe instance members only when the facade provides no explicit selection
+        return sorted(
+            name
+            for name in names
+            if not name.startswith("_")
+            and not name.endswith("_")
+            and typing.get_origin(hints.get(name)) is not typing.ClassVar
+            and not isinstance(inspect.getattr_static(self.cls, name, None), classmethod | staticmethod)
+        )
 
     def get_referenced_classes(self) -> list[type]:
         """
