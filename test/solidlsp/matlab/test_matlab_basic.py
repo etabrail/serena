@@ -1942,7 +1942,7 @@ class TestMatlabLanguageServerWave9a:
             # 2. Querying `c2.channel.cfoMax` after `validateCfg(c)` sees both defaultConfig AND validateCfg producers
             c2_res = api.find_field_path_usages("+proc/runPipeline.m", r"y2 = c2\.channel\.(cfoMax);").result
             assert c2_res.status == "complete"
-            c2_prod_files = {(o.relative_path or "").replace("\\", "/") for o in c2_res.producers.items}
+            c2_prod_files = {(o.relative_path or "").replace("\\", "/") for o in c2_res.producers}
             assert "+cfg/defaultConfig.m" in c2_prod_files
             assert "+proc/validateCfg.m" in c2_prod_files
 

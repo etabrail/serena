@@ -317,29 +317,67 @@ class FieldCoverageCause:
     affects: tuple[FieldCoverageDimension, ...]
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class FieldExclusionCount:
+    """Confirmed occurrences excluded by project policy in one category."""
+
+    dimension: FieldCoverageDimension
+    count: int
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class FieldAnalysisCoverage:
+    """Server findings and effective coverage after project filtering."""
+
+    causes: tuple[FieldCoverageCause, ...] = ()
+    unsupported_reason: str | None = None
+    filtered: tuple[FieldExclusionCount, ...] = ()
+
+    @property
+    def filtered_occurrence_count(self) -> int:
+        """Total number of excluded confirmed occurrences."""
+        return sum(item.count for item in self.filtered)
+
+    def status_for(self, dimension: FieldCoverageDimension | None = None) -> FieldPathCompletenessStatus:
+        """Return coverage for one category or the entire result."""
+        if self.unsupported_reason is not None:
+            return "unsupported"
+
+        # combine server effects with excluded confirmed occurrences
+        if dimension is None:
+            return "partial" if self.causes or self.filtered_occurrence_count else "complete"
+        affected = any(dimension in cause.affects for cause in self.causes)
+        excluded = any(item.dimension == dimension and item.count > 0 for item in self.filtered)
+        return "partial" if affected or excluded else "complete"
+
+    @property
+    def truncated_by_field_limit(self) -> bool:
+        """Whether the server omitted a field at the tree limit."""
+        return any(cause.kind == "field_limit" for cause in self.causes)
+
+
 @dataclasses.dataclass(kw_only=True)
 class FieldAnalysisResult:
     """
-    Coverage of a field analysis after project filtering.
+    A field analysis with admitted examples and the original candidate counts.
 
-    :ivar coverage_causes: Server findings before local exclusions.
     :ivar unresolved_candidate_count: Total distinct candidates before server sampling.
     :ivar unresolved_candidates_received: Number of candidates before project filtering.
     :ivar unresolved_candidates: Examples admitted by project policy.
-    :ivar filtered_occurrence_count: Known producer, reader and existence-check sites excluded by the project.
     """
 
-    status: FieldPathCompletenessStatus = "unsupported"
-    unsupported_reason: str | None = None
+    coverage: FieldAnalysisCoverage
     workspace_scope: str = "closed_world_indexed_workspace"
-    coverage_causes: tuple[FieldCoverageCause, ...] = ()
     unresolved_candidate_count: int
     unresolved_candidates_received: int
     unresolved_candidates: list[FieldPathUnresolvedCandidate] = dataclasses.field(default_factory=list)
-    filtered_occurrence_count: int = 0
     failed_files: list[str] = dataclasses.field(default_factory=list)
     skipped_files: list[str] = dataclasses.field(default_factory=list)
     dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
+
+    @property
+    def status(self) -> FieldPathCompletenessStatus:
+        return self.coverage.status_for()
 
     @property
     def unresolved_candidates_omitted(self) -> int:
@@ -350,14 +388,6 @@ class FieldAnalysisResult:
     def unresolved_candidates_filtered(self) -> int:
         """Number of received examples excluded by project policy."""
         return self.unresolved_candidates_received - len(self.unresolved_candidates)
-
-
-@dataclasses.dataclass(kw_only=True)
-class FieldPathCategoryResult:
-    """Completeness and admitted occurrences for one field-path category."""
-
-    status: FieldPathCompletenessStatus = "unsupported"
-    items: list[FieldPathOccurrence] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -379,9 +409,21 @@ class FieldPathUsagesResult(FieldAnalysisResult):
     """Cross-file struct field-path producers, readers and existence checks."""
 
     query: FieldPathQueryInfo | None = None
-    producers: FieldPathCategoryResult = dataclasses.field(default_factory=FieldPathCategoryResult)
-    readers: FieldPathCategoryResult = dataclasses.field(default_factory=FieldPathCategoryResult)
-    existence_checks: FieldPathCategoryResult = dataclasses.field(default_factory=FieldPathCategoryResult)
+    producers: list[FieldPathOccurrence] = dataclasses.field(default_factory=list)
+    readers: list[FieldPathOccurrence] = dataclasses.field(default_factory=list)
+    existence_checks: list[FieldPathOccurrence] = dataclasses.field(default_factory=list)
+
+    @property
+    def producer_status(self) -> FieldPathCompletenessStatus:
+        return self.coverage.status_for("producer")
+
+    @property
+    def reader_status(self) -> FieldPathCompletenessStatus:
+        return self.coverage.status_for("reader")
+
+    @property
+    def existence_check_status(self) -> FieldPathCompletenessStatus:
+        return self.coverage.status_for("existence_check")
 
     @classmethod
     def unsupported(
@@ -393,7 +435,7 @@ class FieldPathUsagesResult(FieldAnalysisResult):
         dropped_locations: list[DroppedReferenceLocation] | None = None,
     ) -> "FieldPathUsagesResult":
         return cls(
-            unsupported_reason=reason,
+            coverage=FieldAnalysisCoverage(unsupported_reason=reason),
             unresolved_candidate_count=0,
             unresolved_candidates_received=0,
             failed_files=list(failed_files or ()),
@@ -466,13 +508,22 @@ class StructShapeResult(FieldAnalysisResult):
     """Produced and consumed fields with independent field and depth limits."""
 
     query: StructShapeQueryInfo | None = None
-    produced_status: FieldPathCompletenessStatus = "unsupported"
-    consumed_status: FieldPathCompletenessStatus = "unsupported"
     max_depth: int = 4
     truncated_by_depth: bool = False
-    truncated_by_field_limit: bool
     field_count: int = 0
     fields: dict[str, StructShapeFieldNode] = dataclasses.field(default_factory=dict)
+
+    @property
+    def produced_status(self) -> FieldPathCompletenessStatus:
+        return self.coverage.status_for("produced")
+
+    @property
+    def consumed_status(self) -> FieldPathCompletenessStatus:
+        return self.coverage.status_for("consumed")
+
+    @property
+    def truncated_by_field_limit(self) -> bool:
+        return self.coverage.truncated_by_field_limit
 
     @classmethod
     def unsupported(
@@ -485,17 +536,10 @@ class StructShapeResult(FieldAnalysisResult):
         dropped_locations: list[DroppedReferenceLocation] | None = None,
     ) -> "StructShapeResult":
         return cls(
-            status="unsupported",
-            unsupported_reason=reason,
-            produced_status="unsupported",
-            consumed_status="unsupported",
+            coverage=FieldAnalysisCoverage(unsupported_reason=reason),
             max_depth=max_depth,
-            truncated_by_depth=False,
-            truncated_by_field_limit=False,
-            field_count=0,
             unresolved_candidate_count=0,
             unresolved_candidates_received=0,
-            fields={},
             failed_files=list(failed_files or ()),
             skipped_files=list(skipped_files or ()),
             dropped_locations=list(dropped_locations or ()),

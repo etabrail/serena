@@ -43,7 +43,7 @@ from serena.tools import (
 from serena.util.file_system import is_symlink_or_junction
 from serena.util.text_utils import LineType, MatchedConsecutiveLines, TextLine, TextOutputUtils, find_text_coordinates
 from solidlsp.ls import (
-    FieldPathCategoryResult,
+    FieldPathCompletenessStatus,
     FieldPathOccurrence,
     FieldPathUsagesResult,
     StructShapeFieldNode,
@@ -794,15 +794,15 @@ class _FieldAnswer:
         res = self.result
         data: dict[str, Any] = {
             "status": res.status,
-            "coverage_causes": [{"kind": cause.kind, "affects": list(cause.affects)} for cause in res.coverage_causes],
+            "coverage_causes": [{"kind": cause.kind, "affects": list(cause.affects)} for cause in res.coverage.causes],
             "unresolved_candidate_count": res.unresolved_candidate_count,
             "unresolved_candidates_omitted": res.unresolved_candidates_omitted,
             "unresolved_candidates_filtered": res.unresolved_candidates_filtered,
             "unresolved_candidates_retained": len(res.unresolved_candidates),
-            "filtered_occurrence_count": res.filtered_occurrence_count,
+            "filtered_occurrence_count": res.coverage.filtered_occurrence_count,
         }
-        if res.unsupported_reason:
-            data["unsupported_reason"] = res.unsupported_reason
+        if res.coverage.unsupported_reason:
+            data["unsupported_reason"] = res.coverage.unsupported_reason
         if isinstance(res, StructShapeResult):
             data.update(
                 field_count=res.field_count,
@@ -846,8 +846,8 @@ class _FieldAnswer:
             yield f"omitted={res.unresolved_candidates_omitted}"
         if res.unresolved_candidates_filtered:
             yield f"filtered={res.unresolved_candidates_filtered}"
-        if res.filtered_occurrence_count:
-            yield f"filtered_sites={res.filtered_occurrence_count}"
+        if res.coverage.filtered_occurrence_count:
+            yield f"filtered_sites={res.coverage.filtered_occurrence_count}"
         if isinstance(res, StructShapeResult):
             if res.truncated_by_field_limit:
                 yield "field_limit=true"
@@ -857,7 +857,7 @@ class _FieldAnswer:
             yield f"failed_files={len(res.failed_files)}"
         if res.skipped_files:
             yield f"skipped_files={len(res.skipped_files)}"
-        for cause in res.coverage_causes:
+        for cause in res.coverage.causes:
             if cause.kind not in {"unresolved_candidates", "field_limit", "failed_files", "skipped_files"}:
                 yield cause.kind
 
@@ -867,14 +867,14 @@ class _FieldAnswer:
         if res.status == "complete":
             return None
         if res.status == "unsupported":
-            reason = " ".join((res.unsupported_reason or "").split())
+            reason = " ".join((res.coverage.unsupported_reason or "").split())
             return f"WARNING: unsupported {reason}".rstrip()
         if isinstance(res, FieldPathUsagesResult):
             label = "Field-path"
             categories = [
-                f"producers={res.producers.status}[{len(res.producers.items)}]",
-                f"readers={res.readers.status}[{len(res.readers.items)}]",
-                f"existence_checks={res.existence_checks.status}[{len(res.existence_checks.items)}]",
+                f"producers={res.producer_status}[{len(res.producers)}]",
+                f"readers={res.reader_status}[{len(res.readers)}]",
+                f"existence_checks={res.existence_check_status}[{len(res.existence_checks)}]",
             ]
         else:
             label = "Struct-shape"
@@ -912,9 +912,9 @@ class _FieldAnswer:
         if isinstance(res, FieldPathUsagesResult):
             parts.extend(
                 [
-                    f"producers={len(res.producers.items)}",
-                    f"readers={len(res.readers.items)}",
-                    f"existence_checks={len(res.existence_checks.items)}",
+                    f"producers={len(res.producers)}",
+                    f"readers={len(res.readers)}",
+                    f"existence_checks={len(res.existence_checks)}",
                 ]
             )
         separator = " "
@@ -977,13 +977,14 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
 
     def _serialize_category(
         self,
-        category: FieldPathCategoryResult,
+        occurrences: list[FieldPathOccurrence],
+        status: FieldPathCompletenessStatus,
         *,
         include_expression: bool,
         include_snippets: bool,
     ) -> dict[str, Any]:
         by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for occ in category.items:
+        for occ in occurrences:
             file_key = occ.relative_path or occ.uri
             by_file[file_key].append(
                 self._serialize_occurrence(
@@ -993,8 +994,8 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
                 )
             )
         return {
-            "status": category.status,
-            "count": len(category.items),
+            "status": status,
+            "count": len(occurrences),
             "by_file": dict(by_file),
         }
 
@@ -1022,16 +1023,19 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
             }
         payload["producers"] = self._serialize_category(
             res.producers,
+            res.producer_status,
             include_expression=include_expression,
             include_snippets=include_snippets,
         )
         payload["readers"] = self._serialize_category(
             res.readers,
+            res.reader_status,
             include_expression=include_expression,
             include_snippets=include_snippets,
         )
         payload["existence_checks"] = self._serialize_category(
             res.existence_checks,
+            res.existence_check_status,
             include_expression=include_expression,
             include_snippets=include_snippets,
         )
@@ -1045,19 +1049,19 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
         compact = self._build_payload(obj, include_expression=False, include_snippets=False)
         yield f"Compact field-path usages:\n{_FieldAnswer.to_json(compact)}"
 
-        def counts(category: FieldPathCategoryResult) -> dict[str, Any]:
+        def counts(occurrences: list[FieldPathOccurrence], status: FieldPathCompletenessStatus) -> dict[str, Any]:
             return {
-                "status": category.status,
-                "count": len(category.items),
-                "per_file": dict(Counter(occ.relative_path or occ.uri for occ in category.items)),
+                "status": status,
+                "count": len(occurrences),
+                "per_file": dict(Counter(occ.relative_path or occ.uri for occ in occurrences)),
             }
 
         summary = {
             **_FieldAnswer(res).coverage(),
             "canonical_path": res.query.canonical_path if res.query is not None else None,
-            "producers": counts(res.producers),
-            "readers": counts(res.readers),
-            "existence_checks": counts(res.existence_checks),
+            "producers": counts(res.producers, res.producer_status),
+            "readers": counts(res.readers, res.reader_status),
+            "existence_checks": counts(res.existence_checks, res.existence_check_status),
         }
         yield f"Field-path usage counts per file:\n{_FieldAnswer.to_json(summary)}"
 

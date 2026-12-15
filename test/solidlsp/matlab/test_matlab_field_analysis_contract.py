@@ -166,18 +166,18 @@ def _check_field_path_coverage(result: FieldPathUsagesResult, size: int) -> None
     from serena.repl.api.lsp_api import LspFieldPathUsages, LspFieldPathUsagesRenderer
 
     assert result.status == "partial"
-    assert result.producers.status == "complete"
-    assert result.readers.status == result.existence_checks.status == "partial"
-    assert {cause.kind: set(cause.affects) for cause in result.coverage_causes} == {"unresolved_candidates": {"reader", "existence_check"}}
-    assert [item.range["start"]["line"] for item in result.producers.items] == [2]
-    assert [item.range["start"]["line"] for item in result.readers.items] == [3]
-    assert [item.range["start"]["line"] for item in result.existence_checks.items] == [4]
+    assert result.producer_status == "complete"
+    assert result.reader_status == result.existence_check_status == "partial"
+    assert {cause.kind: set(cause.affects) for cause in result.coverage.causes} == {"unresolved_candidates": {"reader", "existence_check"}}
+    assert [item.range["start"]["line"] for item in result.producers] == [2]
+    assert [item.range["start"]["line"] for item in result.readers] == [3]
+    assert [item.range["start"]["line"] for item in result.existence_checks] == [4]
 
     retained = min(size, 40)
     assert result.unresolved_candidate_count == size
     assert result.unresolved_candidates_received == len(result.unresolved_candidates) == retained
     assert result.unresolved_candidates_omitted == size - retained
-    assert result.unresolved_candidates_filtered == result.filtered_occurrence_count == 0
+    assert result.unresolved_candidates_filtered == result.coverage.filtered_occurrence_count == 0
     # a sample of forty readers still leaves the existence check partial
     expected = [("reader", "src/consumer.m", 5 + i) for i in range(size - 1)]
     expected.append(("existence_check", "src/makeConfig.m", 1))
@@ -328,7 +328,7 @@ class _FieldCoverageCase:
         assert result.unresolved_candidates_filtered == unresolved
         assert result.unresolved_candidates_omitted == 0
         assert result.unresolved_candidates == []
-        assert result.filtered_occurrence_count == 1 - unresolved
+        assert result.coverage.filtered_occurrence_count == 1 - unresolved
         assert len(result.dropped_locations) == 1
 
         # a filtered helper affects only reads unless workspace coverage is also incomplete
@@ -336,8 +336,8 @@ class _FieldCoverageCase:
         if isinstance(result, FieldPathUsagesResult):
             workspace_dimensions = {"producer", "reader", "existence_check"}
             read_dimension = "reader"
-            assert result.readers.status == "partial"
-            assert result.producers.status == result.existence_checks.status == other_status
+            assert result.reader_status == "partial"
+            assert result.producer_status == result.existence_check_status == other_status
         else:
             workspace_dimensions = {"produced", "consumed"}
             read_dimension = "consumed"
@@ -348,7 +348,7 @@ class _FieldCoverageCase:
             expected_causes[self.cause] = workspace_dimensions
         if unresolved:
             expected_causes["unresolved_candidates"] = {read_dimension}
-        assert {cause.kind: set(cause.affects) for cause in result.coverage_causes} == expected_causes
+        assert {cause.kind: set(cause.affects) for cause in result.coverage.causes} == expected_causes
 
         # an extra unresolved-candidate cause makes the per-file summary longer
         summary_budget = 700 if unresolved else 600
@@ -642,16 +642,16 @@ def _run_paired_field_scenarios(
                     item.relative_path is not None
                     and item.relative_path.replace("\\", "/") == "src/makeConfig.m"
                     and item.range["start"]["line"] == scenario["expected_producer_line"]
-                    for item in result.producers.items
+                    for item in result.producers
                 ), (
-                    f"Scenario {scenario['name']!r}: missing expected producer line {scenario['expected_producer_line']}; items={result.producers.items!r}"
+                    f"Scenario {scenario['name']!r}: missing expected producer line {scenario['expected_producer_line']}; items={result.producers!r}"
                 )
                 assert any(
                     item.relative_path is not None
                     and item.relative_path.replace("\\", "/") == "src/consumer.m"
                     and item.range["start"]["line"] == 2
-                    for item in result.readers.items
-                ), f"Scenario {scenario['name']!r}: missing consumer reader; items={result.readers.items!r}"
+                    for item in result.readers
+                ), f"Scenario {scenario['name']!r}: missing consumer reader; items={result.readers!r}"
             else:
                 assert isinstance(result, StructShapeResult)
                 assert result.query is not None

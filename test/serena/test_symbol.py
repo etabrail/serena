@@ -1157,8 +1157,8 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
 
     from serena.repl.api.lsp_api import LspApi, LspFieldPathUsages, LspFieldPathUsagesRenderer
     from solidlsp.ls import (
+        FieldAnalysisCoverage,
         FieldCoverageCause,
-        FieldPathCategoryResult,
         FieldPathOccurrence,
         FieldPathQueryInfo,
         FieldPathUnresolvedCandidate,
@@ -1187,17 +1187,16 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
     dummy_ls = object.__new__(_DummyLS)
     default_res = dummy_ls.request_field_path_usages_with_status(target)
     assert default_res.status == "unsupported"
-    assert default_res.producers.status == "unsupported"
-    assert default_res.readers.status == "unsupported"
-    assert default_res.existence_checks.status == "unsupported"
+    assert default_res.producer_status == "unsupported"
+    assert default_res.reader_status == "unsupported"
+    assert default_res.existence_check_status == "unsupported"
 
     # 2. LspFieldPathUsagesRenderer groups occurrences by file (0-based line) and preserves WARNING even under tiny budget
     mock_agent = MagicMock()
     mock_agent.serena_config.default_max_tool_answer_chars = 10000
 
     partial_res = FieldPathUsagesResult(
-        status="partial",
-        coverage_causes=(FieldCoverageCause(kind="unresolved_candidates", affects=("reader",)),),
+        coverage=FieldAnalysisCoverage(causes=(FieldCoverageCause(kind="unresolved_candidates", affects=("reader",)),)),
         unresolved_candidate_count=1,
         unresolved_candidates_received=1,
         query=FieldPathQueryInfo(
@@ -1210,39 +1209,32 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
             enclosing_scope="run",
             origins=["defaultConfig:cfg"],
         ),
-        producers=FieldPathCategoryResult(
-            status="complete",
-            items=[
-                FieldPathOccurrence(
-                    uri="file:///repo/defaultConfig.m",
-                    relative_path="defaultConfig.m",
-                    range={"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 22}},
-                    expression="cfg.channel.cfoMax = 100",
-                    snippet="cfg.channel.cfoMax = 100;",
-                    enclosing_scope="defaultConfig",
-                    syntax_kind="dotted_write",
-                    match_role="exact",
-                    conditional=False,
-                )
-            ],
-        ),
-        readers=FieldPathCategoryResult(
-            status="partial",
-            items=[
-                FieldPathOccurrence(
-                    uri="file:///repo/run.m",
-                    relative_path="run.m",
-                    range={"start": {"line": 4, "character": 4}, "end": {"line": 4, "character": 22}},
-                    expression="cfg.channel.cfoMax",
-                    enclosing_scope="run",
-                    syntax_kind="dotted_read",
-                    match_role="exact",
-                    conditional=False,
-                    via_helper="getField",
-                )
-            ],
-        ),
-        existence_checks=FieldPathCategoryResult(status="complete", items=[]),
+        producers=[
+            FieldPathOccurrence(
+                uri="file:///repo/defaultConfig.m",
+                relative_path="defaultConfig.m",
+                range={"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 22}},
+                expression="cfg.channel.cfoMax = 100",
+                snippet="cfg.channel.cfoMax = 100;",
+                enclosing_scope="defaultConfig",
+                syntax_kind="dotted_write",
+                match_role="exact",
+                conditional=False,
+            )
+        ],
+        readers=[
+            FieldPathOccurrence(
+                uri="file:///repo/run.m",
+                relative_path="run.m",
+                range={"start": {"line": 4, "character": 4}, "end": {"line": 4, "character": 22}},
+                expression="cfg.channel.cfoMax",
+                enclosing_scope="run",
+                syntax_kind="dotted_read",
+                match_role="exact",
+                conditional=False,
+                via_helper="getField",
+            )
+        ],
         unresolved_candidates=[
             FieldPathUnresolvedCandidate(
                 uri="file:///repo/inspect.m",
@@ -1299,7 +1291,7 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
         ).represent()
         assert len(unavailable) <= budget
         assert unavailable.startswith("WARNING:") and "unsupported" in unavailable
-    assert json.loads(unavailable.split("\n", 1)[1])["unsupported_reason"] == default_res.unsupported_reason
+    assert json.loads(unavailable.split("\n", 1)[1])["unsupported_reason"] == default_res.coverage.unsupported_reason
 
     # 3. LspApi.find_field_path_usages converts emoji UTF-16 columns and applies containing_symbol_name_path offset
     mock_project = MagicMock()
@@ -2844,7 +2836,9 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     from serena.tools import GetStructShapeTool, ToolRegistry
     from serena.tools.tools_base import ToolMarkerOptional
     from solidlsp.ls import (
+        FieldAnalysisCoverage,
         FieldCoverageCause,
+        FieldExclusionCount,
         FieldPathUnresolvedCandidate,
         SolidLanguageServer,
         StructShapeFieldNode,
@@ -2953,11 +2947,9 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         children={"cfoMax": leaf_node},
     )
     partial_res = StructShapeResult(
-        truncated_by_field_limit=False,
+        coverage=FieldAnalysisCoverage(causes=(FieldCoverageCause(kind="unresolved_candidates", affects=("consumed",)),)),
         unresolved_candidate_count=1,
         unresolved_candidates_received=1,
-        status="partial",
-        coverage_causes=(FieldCoverageCause(kind="unresolved_candidates", affects=("consumed",)),),
         query=StructShapeQueryInfo(
             uri="file:///repo/config.m",
             relative_path="config.m",
@@ -2968,8 +2960,6 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
             enclosing_scope="config",
             origins=["config:cfg"],
         ),
-        produced_status="complete",
-        consumed_status="partial",
         max_depth=4,
         truncated_by_depth=False,
         field_count=2,
@@ -2992,13 +2982,10 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
 
     # Complete status emits no WARNING
     complete_res = StructShapeResult(
-        truncated_by_field_limit=False,
+        coverage=FieldAnalysisCoverage(),
         unresolved_candidate_count=0,
         unresolved_candidates_received=0,
-        status="complete",
         query=partial_res.query,
-        produced_status="complete",
-        consumed_status="complete",
         max_depth=4,
         truncated_by_depth=False,
         field_count=2,
@@ -3130,15 +3117,11 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     from solidlsp.ls import DroppedReferenceLocation
 
     dropped_res = StructShapeResult(
-        truncated_by_field_limit=False,
+        coverage=FieldAnalysisCoverage(filtered=(FieldExclusionCount(dimension="produced", count=1),)),
         unresolved_candidate_count=0,
         unresolved_candidates_received=0,
-        status="partial",
-        filtered_occurrence_count=1,
         workspace_scope="closed_world_indexed_workspace",
         query=partial_res.query,
-        produced_status="partial",
-        consumed_status="complete",
         max_depth=4,
         truncated_by_depth=False,
         field_count=0,

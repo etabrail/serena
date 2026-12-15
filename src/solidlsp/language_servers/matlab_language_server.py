@@ -4,7 +4,7 @@ MATLAB language server integration using the maintained MATLAB Language Server f
 Architecture:
     This module launches a Node.js-based MATLAB Language Server configured via
     ``ls_specific_settings.matlab.server_script`` and validates exact agreement on
-    ``experimental.matlabAnalysisProtocol`` v18 during LSP initialization. The server
+    ``experimental.matlabAnalysisProtocol`` v19 during LSP initialization. The server
     spawns a local MATLAB session to perform semantic analysis, diagnostics, and
     cross-file refactoring.
 
@@ -28,6 +28,7 @@ import re
 import shutil
 import threading
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, cast, get_args
 
@@ -42,10 +43,11 @@ from solidlsp.ls import (
     DefinitionLocationsResult,
     DroppedLocationReason,
     DroppedReferenceLocation,
+    FieldAnalysisCoverage,
     FieldCoverageCause,
     FieldCoverageCauseKind,
     FieldCoverageDimension,
-    FieldPathCategoryResult,
+    FieldExclusionCount,
     FieldPathCompletenessStatus,
     FieldPathOccurrence,
     FieldPathQueryInfo,
@@ -106,7 +108,7 @@ MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
 class MatlabLanguageServer(SolidLanguageServer):
     """
     MATLAB-specific instantiation of :class:`SolidLanguageServer` targeting the maintained
-    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v18).
+    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v19).
 
     Requirements:
         - MATLAB R2021b or later installed on the system
@@ -127,7 +129,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Validated maintained MATLAB analysis protocol session."""
 
         PROTOCOL_KEY: ClassVar[str] = "matlabAnalysisProtocol"
-        PROTOCOL_VERSION: ClassVar[int] = 18
+        PROTOCOL_VERSION: ClassVar[int] = 19
 
         version: int
         index_workspace: bool
@@ -168,7 +170,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not valid_sync:
                 raise SolidLSPException(f"MATLAB language server does not advertise valid Full or Incremental textDocumentSync: {sync!r}.")
 
-            # validate exact experimental.matlabAnalysisProtocol v18 agreement
+            # validate exact experimental.matlabAnalysisProtocol v19 agreement
             raw_experimental = capabilities.get("experimental")
             if not isinstance(raw_experimental, dict) or cls.PROTOCOL_KEY not in raw_experimental:
                 raise SolidLSPException(
@@ -823,11 +825,15 @@ class MatlabLanguageServer(SolidLanguageServer):
             return snippets
 
     @dataclass(frozen=True, kw_only=True)
-    class _FieldCoverage:
-        """Server coverage and admitted examples before any local status changes."""
+    class _UnsupportedFieldAnalysis:
+        reason: str
+        failed_files: list[str]
+        skipped_files: list[str]
 
-        status: FieldPathCompletenessStatus
-        unsupported_reason: str | None
+    @dataclass(frozen=True, kw_only=True)
+    class _FieldFindings:
+        """Analysis evidence with only the examples admitted by project policy."""
+
         causes: tuple[FieldCoverageCause, ...]
         candidate_count: int
         received: int
@@ -835,11 +841,32 @@ class MatlabLanguageServer(SolidLanguageServer):
         failed_files: list[str]
         skipped_files: list[str]
 
+        def coverage(self, filtered: Mapping[FieldCoverageDimension, int]) -> FieldAnalysisCoverage:
+            """Retain the server causes and the counts for categories with excluded occurrences."""
+            return FieldAnalysisCoverage(
+                causes=self.causes,
+                filtered=tuple(FieldExclusionCount(dimension=key, count=count) for key, count in filtered.items() if count),
+            )
+
     class _MatlabFieldRequest:
         """One field analysis over the exact source used to select its position."""
 
         _RPC_NAME: ClassVar[str]
-        _VALID_STATUSES = frozenset({"complete", "partial", "unsupported"})
+        _RESULT_KEYS: ClassVar[frozenset[str]]
+        _DIMENSIONS: ClassVar[frozenset[FieldCoverageDimension]]
+        _COMMON_KEYS = frozenset(
+            {
+                "outcome",
+                "workspaceScope",
+                "query",
+                "sources",
+                "coverageCauses",
+                "unresolvedCandidateCount",
+                "unresolvedCandidates",
+                "failedFiles",
+                "skippedFiles",
+            }
+        )
         _VALID_WORKSPACE_SCOPE = "closed_world_indexed_workspace"
         _MAX_CANDIDATE_EXAMPLES = 40
         _VALID_CANDIDATE_CATEGORIES = frozenset({"producer", "reader", "existence_check", "all"})
@@ -887,7 +914,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             self._referenced_uris: set[str] = set()
             self._files: dict[str, MatlabLanguageServer._FieldFile] = {}
 
-        def _send(self, *, max_depth: int | None = None) -> dict[str, Any]:
+        def _send(self, *, max_depth: int | None = None) -> "dict[str, Any] | MatlabLanguageServer._UnsupportedFieldAnalysis":
             nav = self.language_server._get_matlab_navigation()
             params: dict[str, Any] = {"target": nav.encode_bound_target(self.target)}
             if max_depth is not None:
@@ -896,7 +923,28 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not isinstance(response, dict):
                 raise SolidLSPException(f"Invalid {self._RPC_NAME} response (expected object, got {type(response).__name__})")
             payload = cast(dict[str, Any], response)
-            self._sources = MatlabSourceTable(payload.get("sources"), self._RPC_NAME, self.target.source)
+            # an unsupported selection has no query or source evidence
+            prefix = f"Invalid {self._RPC_NAME} response: "
+            if payload.get("outcome") == "unsupported":
+                reason = payload.get("reason")
+                if (
+                    payload.keys() != {"outcome", "reason", "failedFiles", "skippedFiles"}
+                    or not isinstance(reason, str)
+                    or not reason.strip()
+                ):
+                    raise SolidLSPException(prefix + "invalid unsupported outcome or reason.")
+                return MatlabLanguageServer._UnsupportedFieldAnalysis(
+                    reason=reason,
+                    failed_files=self._parse_string_list(payload["failedFiles"], "failedFiles"),
+                    skipped_files=self._parse_string_list(payload["skippedFiles"], "skippedFiles"),
+                )
+
+            # bind every analyzed location to the selected source revision
+            if payload.get("outcome") != "analyzed" or payload.keys() != self._COMMON_KEYS | self._RESULT_KEYS:
+                raise SolidLSPException(prefix + "invalid outcome or analysis fields.")
+            if payload["workspaceScope"] != self._VALID_WORKSPACE_SCOPE:
+                raise SolidLSPException(prefix + "invalid workspaceScope.")
+            self._sources = MatlabSourceTable(payload["sources"], self._RPC_NAME, self.target.source)
             return payload
 
         @classmethod
@@ -944,34 +992,16 @@ class MatlabLanguageServer(SolidLanguageServer):
 
         _GLOBAL_CAUSES = frozenset({"workspace_discovery", "release_unavailable", "failed_files", "skipped_files", "field_limit"})
 
-        def _decode_coverage(
-            self,
-            payload: dict[str, Any],
-            categories: dict[FieldCoverageDimension, FieldPathCompletenessStatus],
-            *,
-            truncated_by_field_limit: bool = False,
-        ) -> "MatlabLanguageServer._FieldCoverage":
-            """Check server findings against the original category statuses and sample, then admit examples."""
-            prefix = f"Invalid {self._RPC_NAME} response: "
-            status = payload.get("status")
-            if not isinstance(status, str) or status not in self._VALID_STATUSES:
-                raise SolidLSPException(prefix + "invalid status.")
-            if payload.get("workspaceScope") != self._VALID_WORKSPACE_SCOPE:
-                raise SolidLSPException(prefix + "invalid workspaceScope.")
-            if "reason" in payload:
-                raise SolidLSPException(prefix + "unexpected aggregate reason.")
-            unsupported_reason = payload.get("unsupportedReason")
-            if status == "unsupported":
-                if not isinstance(unsupported_reason, str) or not unsupported_reason:
-                    raise SolidLSPException(prefix + "unsupported results require unsupportedReason.")
-            elif "unsupportedReason" in payload or payload.get("query") is None:
-                raise SolidLSPException(prefix + "analyzed results require a query and forbid unsupportedReason.")
+        _SHAPE_CAUSES = frozenset({"field_limit", "analysis_limit", "analysis_incomplete"})
 
+        def _decode_findings(self, payload: dict[str, Any]) -> "MatlabLanguageServer._FieldFindings":
+            """Check coverage against independent evidence before filtering the candidate sample."""
+            prefix = f"Invalid {self._RPC_NAME} response: "
             # account for every candidate before project filtering
             total = payload.get("unresolvedCandidateCount")
             raw_candidates = payload.get("unresolvedCandidates")
-            if type(total) is not int or total < 0 or (status != "partial" and total):
-                raise SolidLSPException(prefix + "invalid unresolvedCandidateCount for this status.")
+            if type(total) is not int or total < 0:
+                raise SolidLSPException(prefix + "invalid unresolvedCandidateCount.")
             expected = min(total, self._MAX_CANDIDATE_EXAMPLES)
             if not isinstance(raw_candidates, list) or len(raw_candidates) != expected:
                 raise SolidLSPException(prefix + "unresolvedCandidates does not match unresolvedCandidateCount and the sample limit.")
@@ -980,11 +1010,10 @@ class MatlabLanguageServer(SolidLanguageServer):
 
             # an impact can extend beyond the category of an individual example
             raw_causes = payload.get("coverageCauses")
-            if not isinstance(raw_causes, list) or bool(raw_causes) != (status == "partial"):
-                raise SolidLSPException(prefix + "only partial results require nonempty coverageCauses.")
+            if not isinstance(raw_causes, list):
+                raise SolidLSPException(prefix + "coverageCauses must be a list.")
             causes: list[FieldCoverageCause] = []
             seen: set[str] = set()
-            affected: set[str] = set()
             for raw in raw_causes:
                 if not isinstance(raw, dict) or raw.keys() != {"kind", "affects"}:
                     raise SolidLSPException(prefix + "invalid coverageCauses entry.")
@@ -993,12 +1022,15 @@ class MatlabLanguageServer(SolidLanguageServer):
                     raise SolidLSPException(prefix + "invalid or duplicate coverage cause kind.")
                 dimensions = self._parse_string_list(raw["affects"], "coverageCauses.affects")
                 impacts = set(dimensions)
-                if not impacts or len(impacts) != len(dimensions) or not impacts.issubset(categories):
+                if not impacts or len(impacts) != len(dimensions) or not impacts.issubset(self._DIMENSIONS):
                     raise SolidLSPException(prefix + "coverageCauses.affects requires distinct categories for this method.")
-                if kind in self._GLOBAL_CAUSES and impacts != categories.keys():
+                if kind in self._GLOBAL_CAUSES and impacts != self._DIMENSIONS:
                     raise SolidLSPException(prefix + f"{kind} must affect all categories.")
+                if kind in self._SHAPE_CAUSES and "consumed" not in self._DIMENSIONS:
+                    raise SolidLSPException(prefix + f"{kind} requires a struct shape.")
+                if kind == "analysis_incomplete" and impacts != {"consumed"}:
+                    raise SolidLSPException(prefix + "analysis_incomplete must affect consumption only.")
                 seen.add(kind)
-                affected.update(impacts)
                 causes.append(
                     FieldCoverageCause(
                         kind=cast(FieldCoverageCauseKind, kind),
@@ -1009,20 +1041,13 @@ class MatlabLanguageServer(SolidLanguageServer):
             # check independent evidence even when several causes affect the same categories
             for kind, present in (
                 ("unresolved_candidates", total > 0),
-                ("field_limit", truncated_by_field_limit),
-                ("failed_files", bool(failed) and status != "unsupported"),
-                ("skipped_files", bool(skipped) and status != "unsupported"),
+                ("failed_files", bool(failed)),
+                ("skipped_files", bool(skipped)),
             ):
                 if (kind in seen) != present:
                     raise SolidLSPException(prefix + f"coverageCauses disagrees with {kind}.")
-            for key, category_status in categories.items():
-                expected_status = "unsupported" if status == "unsupported" else "partial" if key in affected else "complete"
-                if category_status != expected_status:
-                    raise SolidLSPException(prefix + f"coverageCauses disagrees with {key} status.")
 
-            return MatlabLanguageServer._FieldCoverage(
-                status=cast(FieldPathCompletenessStatus, status),
-                unsupported_reason=unsupported_reason,
+            return MatlabLanguageServer._FieldFindings(
                 causes=tuple(causes),
                 candidate_count=total,
                 received=len(raw_candidates),
@@ -1084,6 +1109,8 @@ class MatlabLanguageServer(SolidLanguageServer):
 
     class _MatlabFieldPathUsagesRequest(_MatlabFieldRequest):
         _RPC_NAME = "matlab/fieldPathUsagesWithStatus"
+        _RESULT_KEYS = frozenset({"producers", "readers", "existenceChecks"})
+        _DIMENSIONS: ClassVar[frozenset[FieldCoverageDimension]] = frozenset({"producer", "reader", "existence_check"})
         _VALID_MATCH_ROLES = frozenset({"exact", "ancestor_write", "descendant_write", "ancestor_access", "descendant_access"})
 
         def _parse_query(self, raw_query: object) -> FieldPathQueryInfo | None:
@@ -1122,26 +1149,15 @@ class MatlabLanguageServer(SolidLanguageServer):
                 origins=origins,
             )
 
-        def _parse_category(self, raw_category: object, field_name: str) -> tuple[FieldPathCategoryResult, int]:
-            if not isinstance(raw_category, dict) or raw_category.keys() != {"status", "items"}:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: '{field_name}' must be an object")
-            cat = cast(dict[str, Any], raw_category)
-            raw_status = cat.get("status")
-            if not isinstance(raw_status, str) or raw_status not in self._VALID_STATUSES:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: '{field_name}.status' has unsupported value {raw_status!r}")
-            status = cast(FieldPathCompletenessStatus, raw_status)
-            raw_items = cat.get("items")
+        def _parse_occurrences(self, raw_items: object, field_name: str) -> tuple[list[FieldPathOccurrence], int]:
             if not isinstance(raw_items, list):
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: '{field_name}.items' must be a list")
-
-            if status == "unsupported" and raw_items:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: '{field_name}' with status='unsupported' cannot carry items.")
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: '{field_name}' must be a list")
 
             items: list[FieldPathOccurrence] = []
             dropped_count = 0
             for raw_item in raw_items:
                 if not isinstance(raw_item, dict):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed item in {field_name}.items")
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed item in {field_name}")
                 occ = cast(dict[str, Any], raw_item)
                 uri = occ.get("uri")
                 expression = occ.get("expression")
@@ -1160,14 +1176,14 @@ class MatlabLanguageServer(SolidLanguageServer):
                     or match_role not in self._VALID_MATCH_ROLES
                     or type(conditional) is not bool
                 ):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed occurrence in {field_name}.items: {occ!r}")
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed occurrence in {field_name}: {occ!r}")
                 origin_label = occ.get("originLabel")
                 if origin_label is not None and not isinstance(origin_label, str):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: {field_name}.items[].originLabel must be a string")
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: {field_name}[].originLabel must be a string")
                 via_helper = occ.get("viaHelper")
                 if via_helper is not None and not isinstance(via_helper, str):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: {field_name}.items[].viaHelper must be a string")
-                valid_range = self._validate_range(occ.get("range"), f"{field_name}.items")
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: {field_name}[].viaHelper must be a string")
+                valid_range = self._validate_range(occ.get("range"), f"{field_name}")
                 relative_path = self._admit_file(uri, valid_range)
                 if relative_path is None:
                     dropped_count += 1
@@ -1187,47 +1203,45 @@ class MatlabLanguageServer(SolidLanguageServer):
                     )
                 )
 
-            return FieldPathCategoryResult(status=status, items=items), dropped_count
+            return items, dropped_count
 
         def execute(self, *, include_snippets: bool) -> FieldPathUsagesResult:
             payload = self._send()
-            query_info = self._parse_query(payload["query"]) if payload.get("query") is not None else None
-            producers, prod_drops = self._parse_category(payload.get("producers"), "producers")
-            readers, read_drops = self._parse_category(payload.get("readers"), "readers")
-            checks, check_drops = self._parse_category(payload.get("existenceChecks"), "existenceChecks")
-            coverage = self._decode_coverage(
-                payload, {"producer": producers.status, "reader": readers.status, "existence_check": checks.status}
-            )
+            if isinstance(payload, MatlabLanguageServer._UnsupportedFieldAnalysis):
+                return FieldPathUsagesResult.unsupported(
+                    payload.reason, failed_files=payload.failed_files, skipped_files=payload.skipped_files
+                )
 
+            # account for every returned location before verifying admitted files
+            query_info = self._parse_query(payload["query"])
+            producers, prod_drops = self._parse_occurrences(payload["producers"], "producers")
+            readers, read_drops = self._parse_occurrences(payload["readers"], "readers")
+            checks, check_drops = self._parse_occurrences(payload["existenceChecks"], "existenceChecks")
+            findings = self._decode_findings(payload)
             self._check_source_coverage()
-            if query_info is None and payload.get("query") is not None:
+            if query_info is None:
                 return FieldPathUsagesResult.unsupported(
                     "Query location was filtered out by project policy.", dropped_locations=self.dropped_locations
                 )
 
-            # only known sites add local category downgrades. The server already accounts for unresolved candidates.
+            # extract requested snippets from the same verified source text
             snippets = self._verify_sources(include_snippets=include_snippets)
-            for category, dropped in ((producers, prod_drops), (readers, read_drops), (checks, check_drops)):
-                if dropped:
-                    category.status = "partial"
-                if include_snippets:
-                    category.items = [replace(occ, snippet=snippets[occ.uri][occ.range["start"]["line"]]) for occ in category.items]
+            if include_snippets:
+                for occurrences in (producers, readers, checks):
+                    for index, occ in enumerate(occurrences):
+                        occurrences[index] = replace(occ, snippet=snippets[occ.uri][occ.range["start"]["line"]])
 
-            site_drops = prod_drops + read_drops + check_drops
             return FieldPathUsagesResult(
-                status="partial" if site_drops else coverage.status,
-                unsupported_reason=coverage.unsupported_reason,
-                coverage_causes=coverage.causes,
+                coverage=findings.coverage({"producer": prod_drops, "reader": read_drops, "existence_check": check_drops}),
                 query=query_info,
                 producers=producers,
                 readers=readers,
                 existence_checks=checks,
-                unresolved_candidate_count=coverage.candidate_count,
-                unresolved_candidates_received=coverage.received,
-                unresolved_candidates=coverage.candidates,
-                filtered_occurrence_count=site_drops,
-                failed_files=coverage.failed_files,
-                skipped_files=coverage.skipped_files,
+                unresolved_candidate_count=findings.candidate_count,
+                unresolved_candidates_received=findings.received,
+                unresolved_candidates=findings.candidates,
+                failed_files=findings.failed_files,
+                skipped_files=findings.skipped_files,
                 dropped_locations=list(self.dropped_locations),
             )
 
@@ -1243,6 +1257,8 @@ class MatlabLanguageServer(SolidLanguageServer):
 
     class _MatlabStructShapeRequest(_MatlabFieldRequest):
         _RPC_NAME = "matlab/structShapeWithStatus"
+        _RESULT_KEYS = frozenset({"maxDepth", "truncatedByDepth", "fieldCount", "fields", "siteContexts"})
+        _DIMENSIONS: ClassVar[frozenset[FieldCoverageDimension]] = frozenset({"produced", "consumed"})
         _VALID_NODE_STATUSES = frozenset({"complete", "partial"})
         _VALID_PRESENCE = frozenset({"always", "conditional", "never"})
         _VALID_CONSUMPTION = frozenset({"required", "optional", "never"})
@@ -1521,14 +1537,10 @@ class MatlabLanguageServer(SolidLanguageServer):
 
         def execute(self, max_depth: int) -> StructShapeResult:
             payload = self._send(max_depth=max_depth)
-            raw_produced_status = payload.get("producedStatus")
-            raw_consumed_status = payload.get("consumedStatus")
-            if not isinstance(raw_produced_status, str) or raw_produced_status not in self._VALID_STATUSES:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: invalid producedStatus {raw_produced_status!r}")
-            if not isinstance(raw_consumed_status, str) or raw_consumed_status not in self._VALID_STATUSES:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: invalid consumedStatus {raw_consumed_status!r}")
-            produced_status = cast(FieldPathCompletenessStatus, raw_produced_status)
-            consumed_status = cast(FieldPathCompletenessStatus, raw_consumed_status)
+            if isinstance(payload, MatlabLanguageServer._UnsupportedFieldAnalysis):
+                return StructShapeResult.unsupported(
+                    payload.reason, max_depth=max_depth, failed_files=payload.failed_files, skipped_files=payload.skipped_files
+                )
 
             raw_max_depth = payload.get("maxDepth")
             if type(raw_max_depth) is not int or not (1 <= raw_max_depth <= self._MAX_DEPTH_CAP):
@@ -1544,26 +1556,9 @@ class MatlabLanguageServer(SolidLanguageServer):
             if type(raw_field_count) is not int or not (0 <= raw_field_count <= self._MAX_NODE_CAP):
                 raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'fieldCount' must be an int in 0..{self._MAX_NODE_CAP}")
 
-            # distinguish field truncation from returning exactly the maximum number of nodes
-            truncated_by_field_limit = payload.get("truncatedByFieldLimit")
-            if type(truncated_by_field_limit) is not bool:
-                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'truncatedByFieldLimit' must be a boolean")
-            if truncated_by_field_limit and (payload.get("status") != "partial" or raw_field_count != self._MAX_NODE_CAP):
-                raise SolidLSPException(
-                    f"Invalid {self._RPC_NAME} response: truncatedByFieldLimit requires partial status and {self._MAX_NODE_CAP} fields."
-                )
-
-            # preserve category effects from the entire analysis, including unsampled candidates
-            coverage = self._decode_coverage(
-                payload,
-                {"produced": produced_status, "consumed": consumed_status},
-                truncated_by_field_limit=truncated_by_field_limit,
-            )
-            if coverage.status == "unsupported" and (raw_field_count or raw_truncated_by_depth):
-                raise SolidLSPException(
-                    f"Invalid {self._RPC_NAME} response: unsupported results cannot contain a field tree or depth truncation."
-                )
-            query_info = self._parse_query(payload["query"]) if payload.get("query") is not None else None
+            # check coverage of the full tree before applying project exclusions
+            findings = self._decode_findings(payload)
+            query_info = self._parse_query(payload["query"])
             self._site_contexts = self._parse_site_contexts(payload.get("siteContexts"))
             self._next_context_id = 0
             node_counter = [0]
@@ -1582,35 +1577,32 @@ class MatlabLanguageServer(SolidLanguageServer):
                     f"Invalid {self._RPC_NAME} response: fieldCount={raw_field_count} does not match actual recursive node count {node_counter[0]}."
                 )
 
-            if coverage.status == "complete" and raw_any_node_partial:
+            if not findings.causes and raw_any_node_partial:
                 raise SolidLSPException(f"Invalid {self._RPC_NAME} response: complete results cannot contain partial field nodes.")
 
+            coverage = findings.coverage({"produced": dropped_prod_sites, "consumed": dropped_cons_sites})
+            if coverage.truncated_by_field_limit and raw_field_count != self._MAX_NODE_CAP:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: field_limit requires {self._MAX_NODE_CAP} fields.")
+
             self._check_source_coverage()
-            if query_info is None and payload.get("query") is not None:
+            if query_info is None:
                 return StructShapeResult.unsupported(
                     "Query location was filtered out by project policy.", max_depth=max_depth, dropped_locations=self.dropped_locations
                 )
             self._verify_sources()
 
-            site_drops = dropped_prod_sites + dropped_cons_sites
             return StructShapeResult(
-                status="partial" if site_drops else coverage.status,
-                unsupported_reason=coverage.unsupported_reason,
-                coverage_causes=coverage.causes,
+                coverage=coverage,
                 query=query_info,
-                produced_status="partial" if dropped_prod_sites else produced_status,
-                consumed_status="partial" if dropped_cons_sites else consumed_status,
                 max_depth=raw_max_depth,
                 truncated_by_depth=raw_truncated_by_depth,
-                truncated_by_field_limit=truncated_by_field_limit,
                 field_count=raw_field_count,
-                unresolved_candidate_count=coverage.candidate_count,
-                unresolved_candidates_received=coverage.received,
-                unresolved_candidates=coverage.candidates,
-                filtered_occurrence_count=site_drops,
+                unresolved_candidate_count=findings.candidate_count,
+                unresolved_candidates_received=findings.received,
+                unresolved_candidates=findings.candidates,
                 fields=fields,
-                failed_files=coverage.failed_files,
-                skipped_files=coverage.skipped_files,
+                failed_files=findings.failed_files,
+                skipped_files=findings.skipped_files,
                 dropped_locations=list(self.dropped_locations),
             )
 
