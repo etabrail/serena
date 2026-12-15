@@ -19,7 +19,7 @@ from copy import copy
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 from time import monotonic, perf_counter, sleep
-from typing import Any, Literal, Self, Union, cast
+from typing import Any, ClassVar, Literal, Self, Union, cast, get_args
 from urllib.parse import urlparse
 
 import pathspec
@@ -461,6 +461,7 @@ class FieldPathUsagesResult(FieldAnalysisResult):
         )
 
 
+StructShapeSiteMode = Literal["counts", "sampled"]
 StructFieldPresence = Literal["always", "conditional", "never"]
 StructFieldConsumption = Literal["required", "optional", "never"]
 
@@ -487,12 +488,28 @@ class StructShapeFieldNode:
 
 @dataclasses.dataclass(kw_only=True)
 class StructShapeResult(FieldAnalysisResult):
-    """Produced and consumed fields with independent field and depth limits."""
+    """
+    Produced and consumed fields with independent field and depth limits.
 
+    :ivar site_mode: Whether the result includes representative sites. In counts mode
+        the site lists are empty and the counts still cover all confirmed occurrences.
+    """
+
+    MAX_DEPTH: ClassVar[int] = 8
+
+    site_mode: StructShapeSiteMode
     max_depth: int = 4
     truncated_by_depth: bool = False
     field_count: int = 0
     fields: dict[str, StructShapeFieldNode] = dataclasses.field(default_factory=dict)
+
+    @classmethod
+    def validate_options(cls, max_depth: int, site_mode: StructShapeSiteMode) -> None:
+        """Check the requested depth and site selection before resolving the target."""
+        if type(max_depth) is not int or not 1 <= max_depth <= cls.MAX_DEPTH:
+            raise ValueError(f"max_depth must be an integer between 1 and {cls.MAX_DEPTH}; got {max_depth!r}")
+        if site_mode not in get_args(StructShapeSiteMode):
+            raise ValueError(f"site_mode must be 'counts' or 'sampled', got {site_mode!r}")
 
     @property
     def produced_status(self) -> FieldPathCompletenessStatus:
@@ -511,6 +528,7 @@ class StructShapeResult(FieldAnalysisResult):
         cls,
         reason: str,
         *,
+        site_mode: StructShapeSiteMode,
         max_depth: int = 4,
         failed_files: list[str] | None = None,
         skipped_files: list[str] | None = None,
@@ -518,6 +536,7 @@ class StructShapeResult(FieldAnalysisResult):
     ) -> "StructShapeResult":
         return cls(
             coverage=FieldAnalysisCoverage(unsupported_reason=reason),
+            site_mode=site_mode,
             max_depth=max_depth,
             unresolved_candidate_count=0,
             unresolved_candidates_received=0,
@@ -5057,12 +5076,14 @@ class SolidLanguageServer(ABC):
         self,
         target: BoundPositionTarget,
         max_depth: int = 4,
+        *,
+        site_mode: StructShapeSiteMode,
     ) -> StructShapeResult:
         """
         Requests the cross-file produced & consumed struct contract tree at the given position.
         Unsupported by default unless overridden.
         """
-        return StructShapeResult.unsupported(self.get_unsupported_struct_shape_reason(), max_depth=max_depth)
+        return StructShapeResult.unsupported(self.get_unsupported_struct_shape_reason(), max_depth=max_depth, site_mode=site_mode)
 
     def supports_authoritative_symbol_query(self) -> bool:
         """Whether this language server owns authoritative symbol queries via :meth:`request_symbol_query`."""

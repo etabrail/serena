@@ -14,6 +14,7 @@ from serena.tools import (
 )
 from serena.tools.file_tools import EditApiMixin
 from serena.tools.tools_base import ToolMarkerOptional
+from solidlsp.ls import StructShapeSiteMode
 
 if TYPE_CHECKING:
     from serena.repl.api.lsp_api import LspApi
@@ -387,7 +388,8 @@ class GetStructShapeTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         regex: str,
         containing_symbol_name_path: str | None = None,
         max_depth: int = 4,
-        include_sites: bool = True,
+        *,
+        site_mode: StructShapeSiteMode,
         max_answer_chars: int = -1,
     ) -> str:
         r"""
@@ -404,9 +406,9 @@ class GetStructShapeTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         :param containing_symbol_name_path: optional name path of a containing symbol whose body shall be searched
             instead of the full file.
         :param max_depth: maximum nesting depth to expand (integer 1..8, default 4).
-        :param include_sites: whether to include representative producers, readers and existence checks.
-            Each site gives a zero-based ``line`` and a zero-based ``context_id`` that indexes ``site_contexts``.
-            Each context gives the project-relative path, expression, scope and syntax information. Default True.
+        :param site_mode: ``counts`` returns totals only for confirmed occurrences.
+            ``sampled`` also retrieves up to three producers, three readers and two existence checks per field.
+            Each displayed site gives a zero-based ``line`` and a ``context_id`` that indexes ``site_contexts``.
         :param max_answer_chars: maximum answer length including warnings. Use -1 for the default.
             Incomplete results need at least 8 characters for a warning.
         :return: field tree, coverage causes and up to 40 unresolved examples. The total includes omitted and filtered
@@ -421,7 +423,7 @@ class GetStructShapeTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
                 regex,
                 containing_symbol_name_path=containing_symbol_name_path,
                 max_depth=max_depth,
-                include_sites=include_sites,
+                site_mode=site_mode,
                 max_answer_chars=max_answer_chars,
             )
             .represent()

@@ -1145,7 +1145,7 @@ def test_field_analysis_reports_why_workspace_indexing_is_required(method: str) 
         usages = FieldPathUsagesResult.unsupported(reason)
         answer = LspFieldPathUsages(usages, LspFieldPathUsagesRenderer(MagicMock(), budget)).represent()
     else:
-        shape = StructShapeResult.unsupported(reason)
+        shape = StructShapeResult.unsupported(reason, site_mode="counts")
         answer = LspStructShape(shape, LspStructShapeRenderer(MagicMock(), budget)).represent()
     assert len(answer) <= budget
     assert answer.startswith("WARNING:") and "unsupported" in answer and reason in answer
@@ -2870,6 +2870,9 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     assert GetStructShapeTool not in registry.get_tool_classes_optional()
     assert GetStructShapeTool in registry.get_tool_classes_default_enabled()
     assert GetStructShapeTool.get_name_from_cls() == "get_struct_shape"
+    schema = GetStructShapeTool.get_apply_fn_metadata_from_cls().arg_model.model_json_schema()
+    assert "site_mode" in schema["required"]
+    assert set(schema["properties"]["site_mode"]["enum"]) == {"counts", "sampled"}
 
     jb_mode = SerenaAgentMode.from_name_internal("jetbrains")
     assert "get_struct_shape" in jb_mode.excluded_tools
@@ -2884,7 +2887,8 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
 
     dummy_ls = object.__new__(_DummyLS)
     assert dummy_ls.supports_struct_shape_for_server() is False
-    default_res = dummy_ls.request_struct_shape_with_status(target, max_depth=3)
+    default_res = dummy_ls.request_struct_shape_with_status(target, max_depth=3, site_mode="sampled")
+    assert default_res.site_mode == "sampled"
     assert default_res.status == "unsupported"
     assert default_res.produced_status == "unsupported"
     assert default_res.consumed_status == "unsupported"
@@ -2952,6 +2956,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         children={"cfoMax": leaf_node},
     )
     partial_res = StructShapeResult(
+        site_mode="sampled",
         coverage=FieldAnalysisCoverage(causes=(FieldCoverageCause(kind="unresolved_candidates", affects=("consumed",)),)),
         unresolved_candidate_count=1,
         unresolved_candidates_received=1,
@@ -2986,6 +2991,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
 
     # Complete status emits no WARNING
     complete_res = StructShapeResult(
+        site_mode="sampled",
         coverage=FieldAnalysisCoverage(),
         unresolved_candidate_count=0,
         unresolved_candidates_received=0,
@@ -2995,7 +3001,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         field_count=2,
         fields={"channel": container_node},
     )
-    complete_rendered = LspStructShape(complete_res, LspStructShapeRenderer(mock_agent, -1), include_sites=True).represent()
+    complete_rendered = LspStructShape(complete_res, LspStructShapeRenderer(mock_agent, -1)).represent()
     assert not complete_rendered.startswith("WARNING:")
     complete_data = json.loads(complete_rendered)
     assert complete_data["status"] == "complete"
@@ -3003,8 +3009,8 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     assert complete_data["truncated_by_field_limit"] is False
     assert complete_data["unresolved_candidate_count"] == 0
 
-    # Partial status: full render with sites vs include_sites=False (starts at tier 2 without sites)
-    full_rendered = LspStructShape(partial_res, LspStructShapeRenderer(mock_agent, -1), include_sites=True).represent()
+    # show representative sites for partial sampled results
+    full_rendered = LspStructShape(partial_res, LspStructShapeRenderer(mock_agent, -1)).represent()
     warning = full_rendered.split("\n", 1)[0]
     assert warning.startswith("WARNING: Struct-shape results are partial")
     assert "produced=complete" in warning and "consumed=partial" in warning
@@ -3026,28 +3032,35 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     assert reader_context["conditional"] is True
     assert check_context["syntax_kind"] == "isfield_literal"
 
-    no_sites_rendered = LspStructShape(partial_res, LspStructShapeRenderer(mock_agent, -1), include_sites=False).represent()
+    # counts retain totals and coverage without a sample
+    counts_leaf = replace(leaf_node, producers=[], readers=[], existence_checks=[])
+    counts_res = replace(
+        partial_res,
+        site_mode="counts",
+        fields={"channel": replace(container_node, children={"cfoMax": counts_leaf})},
+    )
+    no_sites_rendered = LspStructShape(counts_res, LspStructShapeRenderer(mock_agent, -1)).represent()
     assert no_sites_rendered.startswith(warning + "\n")
     no_sites_parsed = json.loads(no_sites_rendered.split("\n", 1)[1])
     leaf_no_sites = no_sites_parsed["fields"]["channel"]["children"]["cfoMax"]
     assert "producers" not in leaf_no_sites
     assert "readers" not in leaf_no_sites
     assert "existence_checks" not in leaf_no_sites
-    assert leaf_no_sites["producer_count"] == 2
+    assert (leaf_no_sites["producer_count"], leaf_no_sites["reader_count"], leaf_no_sites["existence_check_count"]) == (2, 1, 1)
     assert "site_contexts" not in no_sites_parsed
     assert len(no_sites_rendered) < len(full_rendered)
 
     # 4. Progressive tier truncation & budget-aware WARNING reservation (NEVER exceeds max_answer_chars)
     tier2_budget = len(no_sites_rendered) + 60
     assert tier2_budget < len(full_rendered)
-    rendered_t2 = LspStructShape(partial_res, LspStructShapeRenderer(mock_agent, tier2_budget), include_sites=True).represent()
+    rendered_t2 = LspStructShape(partial_res, LspStructShapeRenderer(mock_agent, tier2_budget)).represent()
     assert rendered_t2.startswith("WARNING:")
     assert "Compact struct shape (sites omitted):" in rendered_t2
     assert len(rendered_t2) <= tier2_budget
 
     # Flat path map tier
     flat_budget = len(no_sites_rendered) - 10
-    rendered_t3 = LspStructShape(partial_res, LspStructShapeRenderer(mock_agent, flat_budget), include_sites=True).represent()
+    rendered_t3 = LspStructShape(partial_res, LspStructShapeRenderer(mock_agent, flat_budget)).represent()
     assert rendered_t3.startswith("WARNING:")
     assert "Flat struct shape map:" in rendered_t3
     assert "channel.cfoMax" in rendered_t3
@@ -3069,7 +3082,6 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         rendered_small = LspStructShape(
             partial_res,
             LspStructShapeRenderer(mock_agent, small_budget),
-            include_sites=True,
         ).represent()
         assert rendered_small.startswith("WARNING:"), f"budget={small_budget}: {rendered_small!r}"
         assert len(rendered_small) <= small_budget, f"budget={small_budget}, len={len(rendered_small)}: {rendered_small!r}"
@@ -3077,7 +3089,6 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         LspStructShape(
             partial_res,
             LspStructShapeRenderer(mock_agent, 8),
-            include_sites=True,
         ).represent()
         == "WARNING:"
     )
@@ -3088,7 +3099,6 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
             LspStructShape(
                 partial_res,
                 LspStructShapeRenderer(mock_agent, invalid_budget),
-                include_sites=True,
             ).represent()
 
     # retain coverage when the target and the full status description cannot both fit
@@ -3122,6 +3132,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     from solidlsp.ls import DroppedReferenceLocation
 
     dropped_res = StructShapeResult(
+        site_mode="sampled",
         coverage=FieldAnalysisCoverage(filtered=(FieldExclusionCount(dimension="produced", count=1),)),
         unresolved_candidate_count=0,
         unresolved_candidates_received=0,
@@ -3136,7 +3147,6 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     dropped_rendered = LspStructShape(
         dropped_res,
         LspStructShapeRenderer(mock_agent, -1),
-        include_sites=True,
     ).represent()
     assert "/secret/outside.m" not in dropped_rendered
     dropped_json = json.loads(dropped_rendered.split("\n", 1)[1])
@@ -3169,7 +3179,6 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     mock_agent.get_language_backend.return_value.is_lsp.return_value = True
 
     retriever = MagicMock()
-    retriever.get_struct_shape.return_value = partial_res
     retriever.get_language_server.return_value.find_open_buffer_for_path.return_value = None
     fake_symbol = retriever.find_unique.return_value
     fake_symbol.get_body_start_position_or_raise.return_value = MagicMock(line=10, col=0)
@@ -3180,19 +3189,36 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     bad_depths: tuple[Any, ...] = (1.5, True, False, 0, -1, 9, "4")
     for bad_depth in bad_depths:
         with pytest.raises(ValueError, match="max_depth"):
-            api.get_struct_shape(relative_path="run.m", regex=r"(cfg)", max_depth=bad_depth)
+            api.get_struct_shape(relative_path="run.m", regex=r"(cfg)", max_depth=bad_depth, site_mode="counts")
 
+    bad_modes: tuple[Any, ...] = (True, False, None, "all")
+    for mode in bad_modes:
+        with pytest.raises(ValueError, match="site_mode"):
+            api.get_struct_shape(relative_path="run.m", regex=r"(cfg)", site_mode=mode)
+
+    # a small display budget keeps the requested data available to Python
     with patch.object(api, "_create_symbol_retriever", return_value=retriever):
-        shape_obj = api.get_struct_shape(
-            relative_path="run.m",
-            regex=r"s = cfg\.(channel);",
-            containing_symbol_name_path="demo",
-            max_depth=3,
-            include_sites=False,
-        )
-    retriever.get_struct_shape.assert_called_once_with(target, max_depth=3)
-    assert shape_obj.result is partial_res
-    assert shape_obj.include_sites is False
+        for expected in (counts_res, partial_res):
+            retriever.get_struct_shape.reset_mock()
+            retriever.get_struct_shape.return_value = expected
+            shape_obj = api.get_struct_shape(
+                relative_path="run.m",
+                regex=r"s = cfg\.(channel);",
+                containing_symbol_name_path="demo",
+                max_depth=3,
+                site_mode=expected.site_mode,
+                max_answer_chars=80,
+            )
+            answer = shape_obj.represent()
+            assert answer.startswith("WARNING:") and len(answer) <= 80
+            assert shape_obj.result.site_mode == expected.site_mode
+            result_leaf = shape_obj.result.fields["channel"].children["cfoMax"]
+            assert result_leaf.producer_count == 2
+            if expected.site_mode == "sampled":
+                assert [site.range["start"]["line"] for site in result_leaf.producers] == [5, 7]
+            else:
+                assert result_leaf.producers == result_leaf.readers == result_leaf.existence_checks == []
+            retriever.get_struct_shape.assert_called_once_with(target, max_depth=3, site_mode=expected.site_mode)
     mock_project.validate_relative_path.assert_called_with("run.m", require_not_ignored=True)
 
     # H4: LspApi.get_struct_shape rejects '..' traversal, absolute paths, and ignored/untrusted symlinked paths BEFORE read_file!
@@ -3201,7 +3227,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     retriever.get_struct_shape.reset_mock()
     for bad_rel in ("../outside.m", "sub/../run.m", os.path.abspath("run.m")):
         with pytest.raises(ValueError):
-            api.get_struct_shape(relative_path=bad_rel, regex=r"(cfg)")
+            api.get_struct_shape(relative_path=bad_rel, regex=r"(cfg)", site_mode="counts")
     assert retriever.get_struct_shape.call_count == 0
 
     mock_project.validate_relative_path.side_effect = ValueError("Path ignored/secret.m is ignored")
@@ -3209,7 +3235,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         patch.object(api, "_create_symbol_retriever", return_value=retriever),
         pytest.raises(ValueError, match="ignored"),
     ):
-        api.get_struct_shape(relative_path="ignored/secret.m", regex=r"(cfg)")
+        api.get_struct_shape(relative_path="ignored/secret.m", regex=r"(cfg)", site_mode="counts")
     assert retriever.get_struct_shape.call_count == 0
 
 
@@ -3317,7 +3343,8 @@ def test_field_queries_reject_replaced_scope(tmp_path: Path, method: str) -> Non
     path.write_bytes(b"function run()\ncfg.value = 2;\nend\n")
     retriever.get_language_server.return_value.find_open_buffer_for_path.return_value = None
     with patch.object(api, "_create_symbol_retriever", return_value=retriever), pytest.raises(StaleSymbolSourceError):
-        getattr(api, method)(path.name, r"cfg\.(value)", containing_symbol_name_path="run")
+        options = {"site_mode": "counts"} if method == "get_struct_shape" else {}
+        getattr(api, method)(path.name, r"cfg\.(value)", containing_symbol_name_path="run", **options)
 
 
 def test_lsp_api_get_struct_shape_rejects_untrusted_symlink_before_read(tmp_path) -> None:
@@ -3372,7 +3399,7 @@ def test_lsp_api_get_struct_shape_rejects_untrusted_symlink_before_read(tmp_path
         patch.object(api, "_create_ls_code_editor", return_value=fake_editor),
         pytest.raises(ValueError, match="symlink/junction"),
     ):
-        api.get_struct_shape(relative_path="linked_dir/ok.m", regex=r"(s)")
+        api.get_struct_shape(relative_path="linked_dir/ok.m", regex=r"(s)", site_mode="counts")
 
     assert fake_editor.read_file.call_count == 0
     assert fake_retriever.get_struct_shape.call_count == 0

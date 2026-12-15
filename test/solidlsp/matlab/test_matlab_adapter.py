@@ -34,7 +34,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 23}},
+        "experimental": {"matlabAnalysisProtocol": {"version": 24}},
     }
     caps.update(overrides)
     return caps
@@ -337,7 +337,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 23}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 24}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -405,7 +405,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v23_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_v24_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -465,12 +465,12 @@ def test_matlab_protocol_handshake_accepts_v23_and_serves_workspace_configuratio
         *[
             (
                 {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": version}})},
-                "expected exact version 23",
+                "expected exact version 24",
             )
-            for version in (*range(1, 23), 24, True, "23", 23.5)
+            for version in (*range(1, 24), 25, True, "24", 24.5)
         ],
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 23, "extra": True}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 24, "extra": True}})},
             "malformed",
         ),
         (
@@ -597,7 +597,7 @@ def test_matlab_stop_clears_protocol_session_and_blocks_custom_requests(tmp_path
         lambda: ls.request_references_with_status("foo.m", 0, 0),
         lambda: ls.request_implementation_with_status("foo.m", 0, 0),
         lambda: ls.request_field_path_usages_with_status(field_target),
-        lambda: ls.request_struct_shape_with_status(field_target),
+        lambda: ls.request_struct_shape_with_status(field_target, site_mode="sampled"),
         lambda: ls.get_authoritative_navigation().resolve_outgoing_calls(named_target),
         lambda: ls.request_symbol_query(ws_query),
         lambda: ls.get_authoritative_mutations(),
@@ -5482,7 +5482,7 @@ def test_outgoing_content_modified_is_terminal(
 
 def test_struct_shape_index_workspace_max_depth_and_started_guards(tmp_path: pathlib.Path) -> None:
     """Verify server_started pre-check, max_depth validation, and index_workspace gating."""
-    ls_ok, _mock_ok, _ = _start_mock_matlab_server(
+    ls_ok, mock_ok, _ = _start_mock_matlab_server(
         tmp_path,
         _valid_protocol_capabilities(textDocumentSync=1),
     )
@@ -5498,7 +5498,14 @@ def test_struct_shape_index_workspace_max_depth_and_started_guards(tmp_path: pat
     bad_depths: tuple[Any, ...] = (1.5, True, False, 0, -1, 9, "4")
     for bad_depth in bad_depths:
         with pytest.raises(ValueError, match="max_depth"):
-            ls_ok.request_struct_shape_with_status(target, max_depth=bad_depth)
+            ls_ok.request_struct_shape_with_status(target, max_depth=bad_depth, site_mode="sampled")
+
+    # reject an invalid site selection before sending a request
+    bad_modes: tuple[Any, ...] = (None, False, True, "all")
+    for mode in bad_modes:
+        with pytest.raises(ValueError, match="site_mode"):
+            ls_ok.request_struct_shape_with_status(target, site_mode=mode)
+    mock_ok.send_request.assert_not_called()
 
     # index_workspace=False disables struct shape cleanly (after server_started and max_depth checks)
     ls_no_idx, mock_no_idx, _ = _start_mock_matlab_server(
@@ -5508,15 +5515,78 @@ def test_struct_shape_index_workspace_max_depth_and_started_guards(tmp_path: pat
     )
     assert ls_no_idx.supports_struct_shape_for_server() is False
     with pytest.raises(ValueError, match="max_depth"):
-        ls_no_idx.request_struct_shape_with_status(target, max_depth=0)
-    no_idx_res = ls_no_idx.request_struct_shape_with_status(target)
+        ls_no_idx.request_struct_shape_with_status(target, max_depth=0, site_mode="sampled")
+    no_idx_res = ls_no_idx.request_struct_shape_with_status(target, site_mode="counts")
+    assert no_idx_res.site_mode == "counts"
     assert no_idx_res.status == "unsupported"
     assert "index_workspace" in (no_idx_res.coverage.unsupported_reason or "")
     mock_no_idx.send_request.assert_not_called()
 
     ls_no_idx.server_started = False
     with pytest.raises(SolidLSPException, match="Language Server not started"):
-        ls_no_idx.request_struct_shape_with_status(target, max_depth=0)
+        ls_no_idx.request_struct_shape_with_status(target, max_depth=0, site_mode="sampled")
+
+
+def test_struct_shape_counts_and_sampled_response_contracts(tmp_path: pathlib.Path) -> None:
+    """Bind the reply format to the requested mode, including fields with only one occurrence."""
+    ls, server, _ = _start_mock_matlab_server(tmp_path)
+    cast(Any, ls).is_ignored_path = Mock(return_value=False)
+    file = pathlib.Path(ls.repository_root_path) / "cfg.m"
+    file.write_bytes(b"cfg.value = 1;\n")
+    source = _make_closed_source_record(file)
+    target = _field_position(ls, file.name)
+    position = {"line": 0, "character": 0}
+    field = {
+        "produced": "always",
+        "consumed": "never",
+        "hasExistenceCheck": False,
+        "status": "complete",
+        "children": {},
+        "omittedBySource": [{"sourceId": 0, "producers": 1, "readers": 0, "existenceChecks": 0}],
+    }
+    counts = {
+        "outcome": "analyzed",
+        "workspaceScope": "closed_world_indexed_workspace",
+        "query": {
+            "sourceId": 0,
+            "range": {"start": position, "end": {"line": 0, "character": 3}},
+            "rootVariable": "cfg",
+            "segments": [],
+            "enclosingScope": "cfg",
+            "origins": ["cfg:cfg"],
+        },
+        "maxDepth": 4,
+        "truncatedByDepth": False,
+        "sources": [source],
+        "fields": {"value": field},
+        "coverageCauses": [],
+        "unresolvedCandidateCount": 0,
+        "unresolvedCandidates": [],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    server.send_request.return_value = counts
+    result = ls.request_struct_shape_with_status(target, site_mode="counts")
+    server.send_request.assert_called_once_with(
+        "matlab/structShapeWithStatus",
+        {"target": {"kind": "position", "source": source, "position": position}, "maxDepth": 4, "siteMode": "counts"},
+    )
+    value = result.fields["value"]
+    assert result.site_mode == "counts" and result.status == "complete"
+    assert (value.producer_count, value.reader_count, value.existence_check_count) == (1, 0, 0)
+    assert value.producers == value.readers == value.existence_checks == []
+
+    # reject a reply for the other mode and any mixture of the two formats
+    with pytest.raises(SolidLSPException, match="Invalid matlab/structShapeWithStatus response"):
+        ls.request_struct_shape_with_status(target, site_mode="sampled")
+    for extra in ({"siteContexts": []}, {"siteMode": "counts"}):
+        server.send_request.return_value = {**counts, **extra}
+        with pytest.raises(SolidLSPException, match="Invalid matlab/structShapeWithStatus response"):
+            ls.request_struct_shape_with_status(target, site_mode="counts")
+    for invalid in ({"producers": []}, {"readers": []}, {"existenceChecks": []}, {"produced": "never"}):
+        server.send_request.return_value = {**counts, "fields": {"value": {**field, **invalid}}}
+        with pytest.raises(SolidLSPException, match="Invalid matlab/structShapeWithStatus response"):
+            ls.request_struct_shape_with_status(target, site_mode="counts")
 
 
 def test_struct_shape_response_validation_and_trust_aware_drops(
@@ -5614,7 +5684,8 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
 
     # 1. Valid complete response with intermediate container node passes
     mock_server.send_request.return_value = copy.deepcopy(base_payload)
-    res_ok = ls.request_struct_shape_with_status(target)
+    res_ok = ls.request_struct_shape_with_status(target, site_mode="sampled")
+    assert res_ok.site_mode == "sampled"
     assert res_ok.status == "complete"
     assert res_ok.produced_status == "complete"
     assert res_ok.consumed_status == "complete"
@@ -5645,7 +5716,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     omission = {"sourceId": 1, "producers": 0, "readers": 1, "existenceChecks": 0}
     value["omittedBySource"] = [omission]
     mock_server.send_request.return_value = with_omissions
-    counted = ls.request_struct_shape_with_status(target)
+    counted = ls.request_struct_shape_with_status(target, site_mode="sampled")
     assert counted.status == "complete"
     counted_value = counted.fields["channel"].children["cfoMax"]
     assert counted_value.reader_count == 4
@@ -5656,7 +5727,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     subtree["query"]["segments"] = ["channel"]
     subtree["fields"] = subtree["fields"]["channel"]["children"]
     mock_server.send_request.return_value = subtree
-    projected = ls.request_struct_shape_with_status(_field_position(ls, "cfg.m", 0, 4))
+    projected = ls.request_struct_shape_with_status(_field_position(ls, "cfg.m", 0, 4), site_mode="sampled")
     assert projected.query is not None and projected.query.segments == ("channel",)
     assert projected.field_count == 1
     assert projected.fields["cfoMax"].path == "cfoMax"
@@ -5676,7 +5747,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         }
     ]
     mock_server.send_request.return_value = unbound_payload
-    res_unbound = ls.request_struct_shape_with_status(target)
+    res_unbound = ls.request_struct_shape_with_status(target, site_mode="sampled")
     assert res_unbound.status == "partial"
     assert res_unbound.produced_status == "partial"
     assert res_unbound.consumed_status == "complete"
@@ -5687,7 +5758,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         **base_payload,
         "coverageCauses": [{"kind": "analysis_incomplete", "affects": ["consumed"]}],
     }
-    result = ls.request_struct_shape_with_status(target)
+    result = ls.request_struct_shape_with_status(target, site_mode="sampled")
     assert result.status == result.consumed_status == "partial"
     assert result.produced_status == "complete"
     assert result.fields["channel"].status == "complete"
@@ -5701,7 +5772,8 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         "skippedFiles": [use_file.as_uri()],
     }
     mock_server.send_request.return_value = unsupported
-    refused = ls.request_struct_shape_with_status(target, max_depth=6)
+    refused = ls.request_struct_shape_with_status(target, max_depth=6, site_mode="counts")
+    assert refused.site_mode == "counts"
     assert refused.status == refused.produced_status == refused.consumed_status == "unsupported"
     assert refused.coverage.unsupported_reason == "No struct at the selection."
     assert refused.skipped_files == [use_file.as_uri()]
@@ -5807,7 +5879,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     for bad in bad_payloads:
         mock_server.send_request.return_value = bad
         with pytest.raises(SolidLSPException, match="Invalid matlab/structShapeWithStatus response"):
-            ls.request_struct_shape_with_status(target)
+            ls.request_struct_shape_with_status(target, site_mode="sampled")
 
     # 4. Trust-aware symlink/junction & containment drops with category-scoped downgrades
     monkeypatch.setattr(
@@ -5830,7 +5902,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     producer_field = prod_symlink_payload["fields"]["channel"]["children"]["cfoMax"]
     producer_field["producers"].append({"contextId": 0, "range": r1})
     mock_server.send_request.return_value = prod_symlink_payload
-    res_pdrop = ls.request_struct_shape_with_status(target)
+    res_pdrop = ls.request_struct_shape_with_status(target, site_mode="sampled")
     assert res_pdrop.status == "partial"
     assert res_pdrop.produced_status == "partial"
     assert res_pdrop.consumed_status == "complete"
@@ -5845,7 +5917,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     read_symlink_payload = mut(lambda d: d["siteContexts"][2].update(sourceId=2))
     read_symlink_payload["sources"].insert(1, _make_closed_source_record(linked_read))
     mock_server.send_request.return_value = read_symlink_payload
-    res_rdrop = ls.request_struct_shape_with_status(target)
+    res_rdrop = ls.request_struct_shape_with_status(target, site_mode="sampled")
     assert res_rdrop.status == "partial"
     assert res_rdrop.produced_status == "complete"
     assert res_rdrop.consumed_status == "partial"
@@ -5856,7 +5928,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     # 4c. Trusted project: internal symlinked producer site is ACCEPTED without drops
     ls.config = dataclasses.replace(ls.config, is_project_trusted=True)
     mock_server.send_request.return_value = prod_symlink_payload
-    res_trusted = ls.request_struct_shape_with_status(target)
+    res_trusted = ls.request_struct_shape_with_status(target, site_mode="sampled")
     assert res_trusted.status == "complete"
     assert res_trusted.produced_status == "complete"
     assert res_trusted.consumed_status == "complete"
@@ -5872,13 +5944,13 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     second["range"]["end"]["character"] = 999
     mock_server.send_request.return_value = invalid_second_site
     with pytest.raises(SolidLSPException, match="invalid UTF-16 position"):
-        ls.request_struct_shape_with_status(target)
+        ls.request_struct_shape_with_status(target, site_mode="sampled")
 
     # 4d. Trusted project STILL drops outside-repository locations
     outside_payload = copy.deepcopy(prod_symlink_payload)
     outside_payload["sources"][1] = _make_closed_source_record(outside_file)
     mock_server.send_request.return_value = outside_payload
-    res_outside = ls.request_struct_shape_with_status(target)
+    res_outside = ls.request_struct_shape_with_status(target, site_mode="sampled")
     assert res_outside.status == "partial"
     assert res_outside.produced_status == "partial"
     assert res_outside.consumed_status == "complete"
@@ -5903,7 +5975,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     )
     cand_drop_payload["sources"].append(_make_closed_source_record(ignored_file))
     mock_server.send_request.return_value = cand_drop_payload
-    res_cdrop = ls.request_struct_shape_with_status(target)
+    res_cdrop = ls.request_struct_shape_with_status(target, site_mode="sampled")
     assert res_cdrop.status == "partial"
     assert res_cdrop.produced_status == "complete"
     assert res_cdrop.consumed_status == "partial"
@@ -5919,7 +5991,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     for context in query_drop_payload["siteContexts"]:
         context["sourceId"] += 1
     mock_server.send_request.return_value = query_drop_payload
-    res_qdrop = ls.request_struct_shape_with_status(target)
+    res_qdrop = ls.request_struct_shape_with_status(target, site_mode="sampled")
     assert res_qdrop.status == "unsupported"
     assert res_qdrop.unresolved_candidate_count == 0
     assert res_qdrop.truncated_by_field_limit is False
@@ -5935,7 +6007,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
                 {"kind": kind, "affects": ["produced", "consumed"]},
             ],
         }
-        mixed_shape = ls.request_struct_shape_with_status(target)
+        mixed_shape = ls.request_struct_shape_with_status(target, site_mode="sampled")
         assert mixed_shape.status == "partial"
         assert mixed_shape.unresolved_candidates == []
         assert mixed_shape.unresolved_candidates_filtered == 1
@@ -5965,19 +6037,19 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     }
     mock_server.send_request.return_value = empty_wrong_depth
     with pytest.raises(SolidLSPException, match="maxDepth"):
-        ls.request_struct_shape_with_status(target, max_depth=4)
+        ls.request_struct_shape_with_status(target, max_depth=4, site_mode="sampled")
 
     # a different workspace file cannot replace the query source
     mock_server.send_request.return_value = {**base_payload, "sources": [use_record, cfg_record]}
     with pytest.raises(SolidLSPException, match="does not match requested file"):
-        ls.request_struct_shape_with_status(target)
+        ls.request_struct_shape_with_status(target, site_mode="sampled")
 
     # 7. MLS-to-Serena contract compatibility matrix: empty struct, depth rollup, 40 capped candidates, 500/501 fields, Object.prototype keys
     # 7a. Complete empty struct {}
     empty_ok = copy.deepcopy(empty_wrong_depth)
     empty_ok["maxDepth"] = 4
     mock_server.send_request.return_value = empty_ok
-    res_empty = ls.request_struct_shape_with_status(target, max_depth=4)
+    res_empty = ls.request_struct_shape_with_status(target, max_depth=4, site_mode="sampled")
     assert res_empty.status == "complete"
     assert res_empty.field_count == 0
     assert res_empty.fields == {}
@@ -6001,7 +6073,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         }
     }
     mock_server.send_request.return_value = rollup_ok
-    res_rollup = ls.request_struct_shape_with_status(target, max_depth=1)
+    res_rollup = ls.request_struct_shape_with_status(target, max_depth=1, site_mode="sampled")
     assert res_rollup.status == "complete"
     assert res_rollup.truncated_by_depth is True
     assert res_rollup.truncated_by_field_limit is False
@@ -6027,7 +6099,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     ]
     capped_40["unresolvedCandidates"] = examples
     mock_server.send_request.return_value = capped_40
-    res_40 = ls.request_struct_shape_with_status(target)
+    res_40 = ls.request_struct_shape_with_status(target, site_mode="sampled")
     assert res_40.status == "partial"
     assert len(res_40.unresolved_candidates) == 40
     assert res_40.unresolved_candidate_count == 41
@@ -6041,7 +6113,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         "sources": [cfg_record, _make_closed_source_record(candidate_file), _make_closed_source_record(ignored_file)],
     }
     mock_server.send_request.return_value = mixed
-    filtered = ls.request_struct_shape_with_status(target)
+    filtered = ls.request_struct_shape_with_status(target, site_mode="sampled")
     assert filtered.unresolved_candidate_count == 41
     assert filtered.unresolved_candidates_omitted == 1
     assert filtered.unresolved_candidates_filtered == 1
@@ -6049,12 +6121,12 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
 
     mock_server.send_request.return_value = {**mixed, "unresolvedCandidateCount": 39}
     with pytest.raises(SolidLSPException, match="unresolvedCandidateCount"):
-        ls.request_struct_shape_with_status(target)
+        ls.request_struct_shape_with_status(target, site_mode="sampled")
 
     # require revision evidence even for files that occur only in unresolved candidates
     mock_server.send_request.return_value = {**capped_40, "sources": [cfg_record]}
     with pytest.raises(SolidLSPException, match="Invalid matlab/structShapeWithStatus response"):
-        ls.request_struct_shape_with_status(target)
+        ls.request_struct_shape_with_status(target, site_mode="sampled")
 
     # 7d. field-limit truncation requires a partial tree of 500 nodes
     fields_500 = {
@@ -6074,7 +6146,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     payload_500["coverageCauses"] = [{"kind": "field_limit", "affects": ["produced", "consumed"]}]
     payload_500["fields"] = fields_500
     mock_server.send_request.return_value = payload_500
-    res_500 = ls.request_struct_shape_with_status(target)
+    res_500 = ls.request_struct_shape_with_status(target, site_mode="sampled")
     assert res_500.status == "partial"
     assert res_500.field_count == 500
     assert res_500.truncated_by_field_limit is True
@@ -6082,7 +6154,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
 
     # an exact fit is complete, even when the tree contains the maximum number of fields
     mock_server.send_request.return_value = {**empty_ok, "fields": fields_500}
-    exact_fit = ls.request_struct_shape_with_status(target)
+    exact_fit = ls.request_struct_shape_with_status(target, site_mode="sampled")
     assert exact_fit.status == exact_fit.produced_status == exact_fit.consumed_status == "complete"
     assert exact_fit.field_count == 500
     assert exact_fit.truncated_by_field_limit is False
@@ -6092,7 +6164,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     overflow["f0"]["children"] = {"nested": fields_500["f1"]}
     mock_server.send_request.return_value = {**empty_ok, "fields": overflow}
     with pytest.raises(SolidLSPException, match="Invalid matlab/structShapeWithStatus response"):
-        ls.request_struct_shape_with_status(target)
+        ls.request_struct_shape_with_status(target, site_mode="sampled")
 
     # a nested reader in a changed file makes the whole shape stale
     from solidlsp.ls_exceptions import StaleSymbolSourceError
@@ -6100,7 +6172,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     use_file.write_bytes(b"x = cfg.other;\n")
     mock_server.send_request.return_value = base_payload
     with pytest.raises(StaleSymbolSourceError):
-        ls.request_struct_shape_with_status(target)
+        ls.request_struct_shape_with_status(target, site_mode="sampled")
 
 
 def test_matlab_bound_inputs_follow_workspace_folders(tmp_path: pathlib.Path) -> None:
@@ -6123,7 +6195,7 @@ def test_matlab_bound_inputs_follow_workspace_folders(tmp_path: pathlib.Path) ->
         snapshot, _ = navigation.capture_source_view(f"{folder}/ok.m")
         assert snapshot.uri == (root / folder / "ok.m").as_uri()
     with pytest.raises(ValueError, match="outside.*workspace"):
-        ls.request_struct_shape_with_status(target)
+        ls.request_struct_shape_with_status(target, site_mode="sampled")
     server.send_request.assert_not_called()
 
     # an excluded file must be rejected before decoding its bytes
@@ -6243,7 +6315,7 @@ def test_field_analysis_respects_project_policy_before_sending(
             "failedFiles": [],
             "skippedFiles": [],
         }
-        res_allowed = ls.request_struct_shape_with_status(_field_position(ls, "src/linked_dir/ok.m"))
+        res_allowed = ls.request_struct_shape_with_status(_field_position(ls, "src/linked_dir/ok.m"), site_mode="sampled")
         assert res_allowed.status == "complete"
         mock_server.notify.did_open_text_document.assert_not_called()
         assert mock_server.send_request.call_count == 1
@@ -6294,7 +6366,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     accepted: dict[str, dict[str, Any]] = {
         "matlab/definitionWithStatus": {"target": bound_position},
         "matlab/fieldPathUsagesWithStatus": {"target": bound_position},
-        "matlab/structShapeWithStatus": {"target": bound_position, "maxDepth": 4},
+        "matlab/structShapeWithStatus": {"target": bound_position, "maxDepth": 4, "siteMode": "counts"},
         "matlab/resolveImplementations": {"target": bound_name},
         "matlab/resolveOutgoingCalls": {"target": bound_name},
         "matlab/referencesWithStatus": {"target": bound_name, **reference_options},
@@ -6311,8 +6383,11 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         ),
         ("matlab/definitionWithStatus", unbound),
         ("matlab/fieldPathUsagesWithStatus", unbound),
-        ("matlab/structShapeWithStatus", {**unbound, "maxDepth": 4}),
-        ("matlab/structShapeWithStatus", {"target": bound_position}),
+        ("matlab/structShapeWithStatus", {**unbound, "maxDepth": 4, "siteMode": "sampled"}),
+        ("matlab/structShapeWithStatus", {"target": bound_position, "siteMode": "sampled"}),
+        ("matlab/structShapeWithStatus", {"target": bound_position, "maxDepth": 4}),
+        ("matlab/structShapeWithStatus", {"target": bound_position, "maxDepth": 4, "siteMode": True}),
+        ("matlab/structShapeWithStatus", {"target": bound_position, "maxDepth": 4, "siteMode": "all"}),
         ("matlab/resolveImplementations", unbound),
         ("matlab/resolveImplementations", {"target": unbound_name}),
         ("matlab/resolveOutgoingCalls", unbound),
@@ -6340,7 +6415,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
     }
 
-    # 1. Maintained client sending Serena's real capabilities negotiates protocol v23 and routes custom RPCs
+    # 1. Maintained client sending Serena's real capabilities negotiates protocol v24 and routes custom RPCs
     serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
     srv_ok = spawn_bundle()
     try:
@@ -6351,8 +6426,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 23
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 23}}
+        assert session.version == 24
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 24}}
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
@@ -6398,7 +6473,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         srv_ok.stop()
 
     # 2. Other protocol versions are rejected with InvalidParams
-    for rejected_version in (*range(1, 23), 24):
+    for rejected_version in (*range(1, 24), 25):
         srv_bad = spawn_bundle()
         try:
             with pytest.raises(SolidLSPException) as exc_info:
@@ -7031,11 +7106,11 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         assert "out = obj.Prop + 10;" in helper_file.read_text(encoding="utf-8")
         assert widget_file.read_bytes() == widget_bytes
 
-        # 9. Shared v23 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
-        source_revision_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v23.json"
-        assert source_revision_path.is_file(), f"Shared v23 fixture missing at {source_revision_path}"
+        # 9. Shared v24 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
+        source_revision_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v24.json"
+        assert source_revision_path.is_file(), f"Shared v24 fixture missing at {source_revision_path}"
         revision_fixture = json.loads(source_revision_path.read_text(encoding="utf-8"))
-        assert revision_fixture["protocolVersion"] == 23
+        assert revision_fixture["protocolVersion"] == 24
         vectors = revision_fixture["vectors"]
 
         bom_crlf_vec = vectors["bom_crlf"]

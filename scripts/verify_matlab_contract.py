@@ -1,5 +1,5 @@
 """
-Cross-repository release gate verifying paired Serena <-> MATLAB-language-server protocol v23 contract.
+Cross-repository release gate verifying paired Serena <-> MATLAB-language-server protocol v24 contract.
 
 Requires clean committed source trees in both repositories, validates both shared fixture files
 and their protocolVersion, builds the selected server bundle (`npm run package`), hashes the built
@@ -24,14 +24,19 @@ import tempfile
 import xml.etree.ElementTree as ET
 from typing import Any
 
-PROTOCOL_VERSION = 23
+PROTOCOL_VERSION = 24
+
+_SHAPE_MODES = ("sampled", "counts")
 
 REQUIRED_TESTS: tuple[str, ...] = (
     "test/solidlsp/matlab/test_matlab_adapter.py::test_runtime_matlab_server_bundle_protocol_handshake_and_teardown",
     "test/solidlsp/matlab/test_matlab_adapter.py::test_runtime_matlab_real_catalog_producer_through_python_adapter",
     "test/solidlsp/matlab/test_matlab_adapter.py::test_runtime_matlab_query_symbols_attempt_budget",
     "test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_field_path_attempt_budget",
-    "test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_attempt_budget",
+    *(
+        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_attempt_budget[{mode}]"
+        for mode in _SHAPE_MODES
+    ),
     "test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_declaration_contract",
     "test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_referencing_symbols_contract",
     "test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_navigation_input_revision",
@@ -56,14 +61,17 @@ REQUIRED_TESTS += (
     "test/solidlsp/matlab/test_matlab_adapter.py::test_symbol_query_rejects_duplicate_file_identities",
     "test/solidlsp/matlab/test_matlab_adapter.py::test_symbol_body_requires_exact_admitted_revision",
     "test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_field_path_target_revision",
-    "test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_target_revision",
+    *(
+        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_target_revision[{mode}]"
+        for mode in _SHAPE_MODES
+    ),
     *(
         f"test/solidlsp/matlab/test_matlab_target_revision_contract.py::test_runtime_matlab_target_lifecycle[{method}]"
         for method in ("definition", "references", "implementations", "outgoing")
     ),
     *(
         f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_field_result_revision[{operation}]"
-        for operation in ("field_path", "struct_shape")
+        for operation in ("field_path", *_SHAPE_MODES)
     ),
     "test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_verified_field_snippets",
     "test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_reference_files",
@@ -72,25 +80,29 @@ REQUIRED_TESTS += (
         for size in (39, 40, 41, 80)
     ),
     *(
-        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_coverage[{size}]"
+        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_coverage[{mode}-{size}]"
+        for mode in _SHAPE_MODES
         for size in (39, 40, 41, 80, 500, 501)
     ),
     *(
-        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_sites[{case}]"
+        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_sites[{mode}-{case}]"
+        for mode in _SHAPE_MODES
         for case in ("flat500", "flat501", "assignments420", "assignments", "excluded_helper", "nested_prefix")
     ),
     *(
-        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_counts[{kind}-{case}]"
+        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_counts[{mode}-{kind}-{case}]"
+        for mode in _SHAPE_MODES
         for kind in ("read", "check")
         for case in ("beyond", "admitted", "first", "within", "only", "many", "mixed")
     ),
     *(
-        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_counts[{case}]"
+        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_counts[{mode}-{case}]"
+        for mode in _SHAPE_MODES
         for case in ("producer", "nested", "stale")
     ),
     *(
         f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_field_coverage[{operation}-{read}-{cause}]"
-        for operation in ("field_path", "struct_shape")
+        for operation in ("field_path", *_SHAPE_MODES)
         for read in ("dynamic", "literal")
         for cause in ("workspace_discovery", "release_unavailable")
     ),

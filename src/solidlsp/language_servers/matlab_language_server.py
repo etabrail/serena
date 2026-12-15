@@ -4,7 +4,7 @@ MATLAB language server integration using the maintained MATLAB Language Server f
 Architecture:
     This module launches a Node.js-based MATLAB Language Server configured via
     ``ls_specific_settings.matlab.server_script`` and validates exact agreement on
-    ``experimental.matlabAnalysisProtocol`` v23 during LSP initialization. The server
+    ``experimental.matlabAnalysisProtocol`` v24 during LSP initialization. The server
     spawns a local MATLAB session to perform semantic analysis, diagnostics, and
     cross-file refactoring.
 
@@ -53,6 +53,7 @@ from solidlsp.ls import (
     ReferenceLocationsResult,
     SolidLanguageServer,
     StructShapeResult,
+    StructShapeSiteMode,
     SymbolBody,
     SymbolMatchMode,
     SymbolQuery,
@@ -93,7 +94,7 @@ MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
 class MatlabLanguageServer(SolidLanguageServer):
     """
     MATLAB-specific instantiation of :class:`SolidLanguageServer` targeting the maintained
-    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v23).
+    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v24).
 
     Requirements:
         - MATLAB R2021b or later installed on the system
@@ -114,7 +115,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Validated maintained MATLAB analysis protocol session."""
 
         PROTOCOL_KEY: ClassVar[str] = "matlabAnalysisProtocol"
-        PROTOCOL_VERSION: ClassVar[int] = 23
+        PROTOCOL_VERSION: ClassVar[int] = 24
 
         version: int
         index_workspace: bool
@@ -155,7 +156,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not valid_sync:
                 raise SolidLSPException(f"MATLAB language server does not advertise valid Full or Incremental textDocumentSync: {sync!r}.")
 
-            # validate exact experimental.matlabAnalysisProtocol v23 agreement
+            # validate exact experimental.matlabAnalysisProtocol v24 agreement
             raw_experimental = capabilities.get("experimental")
             if not isinstance(raw_experimental, dict) or cls.PROTOCOL_KEY not in raw_experimental:
                 raise SolidLSPException(
@@ -774,13 +775,10 @@ class MatlabLanguageServer(SolidLanguageServer):
             dropped_locations=dropped_locations,
         )
 
-    def _request_field_analysis(self, method: str, target: BoundPositionTarget, *, max_depth: int | None = None) -> object:
+    def _encode_field_target(self, target: BoundPositionTarget) -> dict[str, Any]:
         if not isinstance(target, BoundPositionTarget):
             raise TypeError("MATLAB field analysis requires a bound position.")
-        params: dict[str, Any] = {"target": self._get_matlab_navigation().encode_bound_target(target)}
-        if max_depth is not None:
-            params["maxDepth"] = max_depth
-        return self.server.send_request(method, params)
+        return self._get_matlab_navigation().encode_bound_target(target)
 
     def request_field_path_usages_with_status(
         self, target: BoundPositionTarget, *, include_snippets: bool = False
@@ -790,20 +788,20 @@ class MatlabLanguageServer(SolidLanguageServer):
             return FieldPathUsagesResult.unsupported(
                 "MATLAB workspace indexing (index_workspace) is disabled; find_field_path_usages is unavailable."
             )
-        response = self._request_field_analysis(MatlabFieldAnalysisDecoder.USAGES_METHOD, target)
+        response = self.server.send_request(MatlabFieldAnalysisDecoder.USAGES_METHOD, {"target": self._encode_field_target(target)})
         return MatlabFieldAnalysisDecoder(self, target).decode_usages(response, include_snippets=include_snippets)
 
-    def request_struct_shape_with_status(self, target: BoundPositionTarget, max_depth: int = 4) -> StructShapeResult:
+    def request_struct_shape_with_status(
+        self, target: BoundPositionTarget, max_depth: int = 4, *, site_mode: StructShapeSiteMode
+    ) -> StructShapeResult:
         session = self._require_protocol_session()
-
-        if type(max_depth) is not int or not (1 <= max_depth <= MatlabFieldAnalysisDecoder.MAX_DEPTH):
-            raise ValueError(f"max_depth must be an integer between 1 and 8; got {max_depth!r}")
-
+        StructShapeResult.validate_options(max_depth, site_mode)
         if not session.index_workspace:
-            return StructShapeResult.unsupported(self.get_unsupported_struct_shape_reason(), max_depth=max_depth)
+            return StructShapeResult.unsupported(self.get_unsupported_struct_shape_reason(), max_depth=max_depth, site_mode=site_mode)
 
-        response = self._request_field_analysis(MatlabFieldAnalysisDecoder.SHAPE_METHOD, target, max_depth=max_depth)
-        return MatlabFieldAnalysisDecoder(self, target).decode_shape(response, max_depth)
+        params = {"target": self._encode_field_target(target), "maxDepth": max_depth, "siteMode": site_mode}
+        response = self.server.send_request(MatlabFieldAnalysisDecoder.SHAPE_METHOD, params)
+        return MatlabFieldAnalysisDecoder(self, target).decode_shape(response, max_depth, site_mode=site_mode)
 
     @staticmethod
     def _norm_platform_path(path: str) -> str:

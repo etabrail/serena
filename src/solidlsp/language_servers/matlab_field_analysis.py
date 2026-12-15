@@ -25,6 +25,7 @@ from solidlsp.ls import (
     FieldSiteContext,
     FieldUsageSite,
     StructShapeResult,
+    StructShapeSiteMode,
 )
 from solidlsp.ls_exceptions import InvalidTextLocationError, SolidLSPException, StaleSymbolSourceError
 from solidlsp.navigation import BoundPositionTarget
@@ -109,7 +110,6 @@ class MatlabFieldAnalysisDecoder:
 
     USAGES_METHOD = "matlab/fieldPathUsagesWithStatus"
     SHAPE_METHOD = MatlabStructShapeDecoder.RPC_NAME
-    MAX_DEPTH = 8
     _USAGE_KEYS = frozenset({"producers", "readers", "existenceChecks"})
     _SHAPE_KEYS = frozenset({"maxDepth", "truncatedByDepth", "fields"})
     _USAGE_DIMENSIONS: frozenset[FieldCoverageDimension] = frozenset({"producer", "reader", "existence_check"})
@@ -122,7 +122,6 @@ class MatlabFieldAnalysisDecoder:
             "outcome",
             "workspaceScope",
             "query",
-            "siteContexts",
             "sources",
             "coverageCauses",
             "unresolvedCandidateCount",
@@ -175,11 +174,13 @@ class MatlabFieldAnalysisDecoder:
         self._source_cache: dict[int, _FieldFile | DroppedReferenceLocation] = {}
         self._next_context_id = 0
 
-    def _begin(self, response: object, method: str) -> dict[str, Any] | _UnsupportedFieldAnalysis:
-        self._method = method
-        shape = method == self.SHAPE_METHOD
+    def _begin(self, response: object, *, shape_mode: StructShapeSiteMode | None) -> dict[str, Any] | _UnsupportedFieldAnalysis:
+        shape = shape_mode is not None
+        self._method = self.SHAPE_METHOD if shape else self.USAGES_METHOD
         self._dimensions = self._SHAPE_DIMENSIONS if shape else self._USAGE_DIMENSIONS
         result_keys = self._SHAPE_KEYS if shape else self._USAGE_KEYS
+        if shape_mode != "counts":
+            result_keys = result_keys | {"siteContexts"}
         if not isinstance(response, dict):
             raise SolidLSPException(f"Invalid {self._method} response (expected object, got {type(response).__name__})")
         payload = cast(dict[str, Any], response)
@@ -203,7 +204,7 @@ class MatlabFieldAnalysisDecoder:
         self._sources = MatlabSourceTable(payload["sources"], self._method, self._target.source)
         self._uris = tuple(self._sources.uris)
         self._query = self._parse_query(payload["query"], allow_root=shape)
-        self._contexts = self._parse_site_contexts(payload["siteContexts"])
+        self._contexts = [] if shape_mode == "counts" else self._parse_site_contexts(payload["siteContexts"])
         return payload
 
     def _validate_range(self, value: object, context: str) -> ls_types.Range:
@@ -480,7 +481,7 @@ class MatlabFieldAnalysisDecoder:
 
     def decode_usages(self, response: object, *, include_snippets: bool) -> FieldPathUsagesResult:
         """Resolve every confirmed occurrence and extract snippets from verified text."""
-        payload = self._begin(response, self.USAGES_METHOD)
+        payload = self._begin(response, shape_mode=None)
         if isinstance(payload, _UnsupportedFieldAnalysis):
             return FieldPathUsagesResult.unsupported(payload.reason, failed_files=payload.failed_files, skipped_files=payload.skipped_files)
 
@@ -516,17 +517,21 @@ class MatlabFieldAnalysisDecoder:
             dropped_locations=list(self._dropped_locations),
         )
 
-    def decode_shape(self, response: object, max_depth: int) -> StructShapeResult:
-        """Bind the sampled sites and derive a tree relative to the selection."""
-        payload = self._begin(response, self.SHAPE_METHOD)
+    def decode_shape(self, response: object, max_depth: int, *, site_mode: StructShapeSiteMode) -> StructShapeResult:
+        """Verify all contributing sources and build the tree for the requested site mode."""
+        payload = self._begin(response, shape_mode=site_mode)
         if isinstance(payload, _UnsupportedFieldAnalysis):
             return StructShapeResult.unsupported(
-                payload.reason, max_depth=max_depth, failed_files=payload.failed_files, skipped_files=payload.skipped_files
+                payload.reason,
+                site_mode=site_mode,
+                max_depth=max_depth,
+                failed_files=payload.failed_files,
+                skipped_files=payload.skipped_files,
             )
 
         raw_max_depth = payload.get("maxDepth")
-        if type(raw_max_depth) is not int or not (1 <= raw_max_depth <= self.MAX_DEPTH):
-            raise SolidLSPException(f"Invalid {self._method} response: 'maxDepth' must be an int in 1..{self.MAX_DEPTH}")
+        if type(raw_max_depth) is not int or not (1 <= raw_max_depth <= StructShapeResult.MAX_DEPTH):
+            raise SolidLSPException(f"Invalid {self._method} response: 'maxDepth' must be an int in 1..{StructShapeResult.MAX_DEPTH}")
         if raw_max_depth != max_depth:
             raise SolidLSPException(
                 f"Invalid {self._method} response: returned maxDepth={raw_max_depth} does not match requested maxDepth={max_depth}"
@@ -537,19 +542,23 @@ class MatlabFieldAnalysisDecoder:
 
         # derive the tree from all reported fields before verifying admitted sources
         findings = self._decode_findings(payload)
-        tree = MatlabStructShapeDecoder(self, raw_max_depth).decode(payload["fields"], findings.causes)
+        tree = MatlabStructShapeDecoder(self, raw_max_depth, site_mode=site_mode).decode(payload["fields"], findings.causes)
         coverage = findings.coverage({"produced": tree.dropped_producers, "consumed": tree.dropped_consumers})
 
         self._check_source_coverage()
         if self._query is None:
             return StructShapeResult.unsupported(
-                "Query location was filtered out by project policy.", max_depth=max_depth, dropped_locations=self._dropped_locations
+                "Query location was filtered out by project policy.",
+                site_mode=site_mode,
+                max_depth=max_depth,
+                dropped_locations=self._dropped_locations,
             )
         self._verify_sources()
 
         return StructShapeResult(
             coverage=coverage,
             query=self._query,
+            site_mode=site_mode,
             max_depth=raw_max_depth,
             truncated_by_depth=raw_truncated_by_depth,
             field_count=tree.field_count,

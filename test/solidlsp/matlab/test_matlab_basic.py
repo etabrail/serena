@@ -2503,7 +2503,7 @@ class TestMatlabLanguageServerWave9b:
             tool = agent.get_tool(GetStructShapeTool)
 
             # 1. Clean complete shape on `c` in makeConfig.m (isolated from `dyn`)
-            cfg_out = tool.apply(relative_path="+cfg/makeConfig.m", regex=r"function (c) = makeConfig")
+            cfg_out = tool.apply(relative_path="+cfg/makeConfig.m", regex=r"function (c) = makeConfig", site_mode="sampled")
             assert not cfg_out.startswith("WARNING:"), cfg_out
             cfg_json = json.loads(cfg_out)
             assert cfg_json["status"] == "complete", cfg_json
@@ -2530,13 +2530,13 @@ class TestMatlabLanguageServerWave9b:
             assert tone_children["jitter"]["has_existence_check"] is True
 
             # 2. Inner callee param `wf` in shapePulse.m sees `rrcBeta` as `required`
-            wf_res = api.get_struct_shape("+proc/shapePulse.m", r"function y = shapePulse\((wf)\)").result
+            wf_res = api.get_struct_shape("+proc/shapePulse.m", r"function y = shapePulse\((wf)\)", site_mode="counts").result
             assert wf_res.status == "complete"
             assert wf_res.fields["rrcBeta"].consumed == "required"
 
             # 3. validateSpec `spec` tests alwaysThrows enforcement (required), && guard (optional),
             #    row-string-array loop unrolling (snr/snrDb optional+checked), and early return (optional)
-            spec_res = api.get_struct_shape("+proc/validateSpec.m", r"function out = validateSpec\((spec)\)").result
+            spec_res = api.get_struct_shape("+proc/validateSpec.m", r"function out = validateSpec\((spec)\)", site_mode="counts").result
             assert spec_res.status == "complete", spec_res
             assert spec_res.fields["mustExist"].consumed == "required"
             assert spec_res.fields["mustExist"].has_existence_check is True
@@ -2549,7 +2549,7 @@ class TestMatlabLanguageServerWave9b:
             assert spec_res.fields["afterEarly"].consumed == "optional"
 
             # 4. Dynamic read on `dyn` keeps produced_status='complete' while downgrading consumed_status='partial'
-            dyn_out = tool.apply("+proc/runPipeline.m", r"(dyn) = struct\('gain', 2\);")
+            dyn_out = tool.apply("+proc/runPipeline.m", r"(dyn) = struct\('gain', 2\);", site_mode="counts")
             assert dyn_out.startswith("WARNING: Struct-shape results are partial"), dyn_out
             dyn_json = json.loads(dyn_out.split("\n", 1)[1])
             assert dyn_json["produced_status"] == "complete"
@@ -2557,9 +2557,9 @@ class TestMatlabLanguageServerWave9b:
             assert dyn_json["fields"]["gain"]["produced"] == "always"
 
             # 5. Class instance (`obj` in SensorNode.m) and projected scalar leaf (`c.channel.cfoMax`) return unsupported
-            cls_res = api.get_struct_shape("SensorNode.m", r"function v = readMax\((obj)\)").result
+            cls_res = api.get_struct_shape("SensorNode.m", r"function v = readMax\((obj)\)", site_mode="counts").result
             assert cls_res.status == "unsupported"
-            leaf_res = api.get_struct_shape("+proc/runPipeline.m", r"x = c\.channel\.(cfoMax);").result
+            leaf_res = api.get_struct_shape("+proc/runPipeline.m", r"x = c\.channel\.(cfoMax);", site_mode="counts").result
             assert leaf_res.status == "unsupported"
         finally:
             agent.on_shutdown()

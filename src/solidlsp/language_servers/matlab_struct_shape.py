@@ -12,6 +12,7 @@ from solidlsp.ls import (
     StructFieldConsumption,
     StructFieldPresence,
     StructShapeFieldNode,
+    StructShapeSiteMode,
 )
 from solidlsp.ls_exceptions import SolidLSPException
 
@@ -26,7 +27,7 @@ class StructShapeSources(Protocol):
 
 @dataclass(kw_only=True)
 class _OmittedCounts:
-    """Confirmed occurrences outside the three samples of a field."""
+    """Confirmed occurrences without a sampled location for this field."""
 
     producers: int = 0
     readers: int = 0
@@ -63,13 +64,10 @@ class MatlabStructShapeDecoder:
             "consumed",
             "hasExistenceCheck",
             "status",
-            "producers",
-            "readers",
-            "existenceChecks",
             "children",
         }
     )
-    _ALLOWED_KEYS = _NODE_KEYS | {"truncatedByDepth", "omittedBySource"}
+    _SITE_KEYS = frozenset({"producers", "readers", "existenceChecks"})
     _VALID_NODE_STATUSES = frozenset({"complete", "partial"})
     _VALID_PRESENCE = frozenset({"always", "conditional", "never"})
     _VALID_CONSUMPTION = frozenset({"required", "optional", "never"})
@@ -78,7 +76,12 @@ class MatlabStructShapeDecoder:
         self,
         sources: StructShapeSources,
         max_depth: int,
+        *,
+        site_mode: StructShapeSiteMode,
     ) -> None:
+        self._sampled = site_mode == "sampled"
+        self._required_keys = self._NODE_KEYS | self._SITE_KEYS if self._sampled else self._NODE_KEYS
+        self._allowed_keys = self._required_keys | {"truncatedByDepth", "omittedBySource"}
         self._sources = sources
         self._max_depth = max_depth
         self._field_count = 0
@@ -133,9 +136,11 @@ class MatlabStructShapeDecoder:
                 self._dropped_consumers += readers + checks
         return counts
 
-    def _parse_sites(self, raw_sites: object, omitted: int, label: str, *, allowed: bool, limit: int) -> _SiteGroup:
-        """Require a full sample before adding any omitted occurrences."""
-        if not isinstance(raw_sites, list) or len(raw_sites) > limit or (omitted and len(raw_sites) < limit):
+    def _parse_sites(self, node: dict[str, Any], role: str, omitted: int, path: str, *, allowed: bool, limit: int) -> _SiteGroup:
+        """Account for every occurrence before filtering the requested samples."""
+        label = f"{path}.{role}"
+        raw_sites = node[role] if self._sampled else []
+        if self._sampled and (not isinstance(raw_sites, list) or len(raw_sites) > limit or (omitted and len(raw_sites) < limit)):
             raise SolidLSPException(f"Invalid {self.RPC_NAME} response: invalid site sample for {label}.")
         count = len(raw_sites) + omitted
         if not allowed and count:
@@ -168,7 +173,7 @@ class MatlabStructShapeDecoder:
 
     def _parse_node(self, raw: object, path: tuple[str, ...]) -> StructShapeFieldNode:
         relative_path = ".".join(path)
-        if not isinstance(raw, dict) or not self._NODE_KEYS <= raw.keys() <= self._ALLOWED_KEYS:
+        if not isinstance(raw, dict) or not self._required_keys <= raw.keys() <= self._allowed_keys:
             raise SolidLSPException(f"Invalid {self.RPC_NAME} response: unexpected field node keys at {relative_path!r}")
         node = cast(dict[str, Any], raw)
         raw_produced = node["produced"]
@@ -193,13 +198,9 @@ class MatlabStructShapeDecoder:
         # a filtered descendant also makes each of its ancestors partial
         before = self._dropped_producers + self._dropped_consumers
         omitted = self._parse_omissions(node, relative_path)
-        producers = self._parse_sites(
-            node["producers"], omitted.producers, f"{relative_path}.producers", allowed=raw_produced != "never", limit=3
-        )
-        readers = self._parse_sites(node["readers"], omitted.readers, f"{relative_path}.readers", allowed=raw_consumed != "never", limit=3)
-        checks = self._parse_sites(
-            node["existenceChecks"], omitted.checks, f"{relative_path}.existenceChecks", allowed=has_existence_check, limit=2
-        )
+        producers = self._parse_sites(node, "producers", omitted.producers, relative_path, allowed=raw_produced != "never", limit=3)
+        readers = self._parse_sites(node, "readers", omitted.readers, relative_path, allowed=raw_consumed != "never", limit=3)
+        checks = self._parse_sites(node, "existenceChecks", omitted.checks, relative_path, allowed=has_existence_check, limit=2)
         self._dropped_producers += producers.filtered_samples
         self._dropped_consumers += readers.filtered_samples + checks.filtered_samples
         children = self._parse_fields(node["children"], path)

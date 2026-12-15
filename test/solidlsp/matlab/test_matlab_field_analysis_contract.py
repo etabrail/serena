@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 
 from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
-from solidlsp.ls import FieldPathUsagesResult, StructShapeResult
+from solidlsp.ls import FieldPathUsagesResult, StructShapeResult, StructShapeSiteMode
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
 from solidlsp.ls_process import LanguageServerInterface, Request
@@ -24,6 +24,8 @@ from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes, LSPErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import BoundPositionTarget, NavigationPosition
 from solidlsp.settings import SolidLSPSettings
+
+_FieldRequest = Literal["field_path"] | StructShapeSiteMode
 
 
 class _ScriptedMatlabTransport(LanguageServerInterface):
@@ -90,9 +92,9 @@ def _capture_target(ls: MatlabLanguageServer, path: str, line: int, character: i
     return BoundPositionTarget(source=source, position=NavigationPosition(line=line, character=character))
 
 
-@pytest.mark.parametrize("operation", ["field_path", "struct_shape"])
+@pytest.mark.parametrize("operation", ["field_path", "sampled", "counts"])
 def test_matlab_field_analysis_reports_source_invalidation(
-    operation: Literal["field_path", "struct_shape"],
+    operation: _FieldRequest,
     tmp_path: pathlib.Path,
 ) -> None:
     """Report a stale target without retrying the selection or returning an empty answer."""
@@ -107,7 +109,7 @@ def test_matlab_field_analysis_reports_source_invalidation(
         if operation == "field_path":
             ls.request_field_path_usages_with_status(target)
         else:
-            ls.request_struct_shape_with_status(target, max_depth=6)
+            ls.request_struct_shape_with_status(target, max_depth=6, site_mode=operation)
 
     method = "matlab/fieldPathUsagesWithStatus" if operation == "field_path" else "matlab/structShapeWithStatus"
     assert transport.sent_methods == [method]
@@ -122,13 +124,14 @@ def test_matlab_field_analysis_reports_source_invalidation(
             "position": {"line": line, "character": character},
         },
     }
-    if operation == "struct_shape":
+    if operation != "field_path":
         expected["maxDepth"] = 6
+        expected["siteMode"] = operation
     assert transport.sent_params == [expected]
     assert exc_info.value.cause is error
 
 
-@pytest.mark.parametrize("operation", ["field_path", "struct_shape"])
+@pytest.mark.parametrize("operation", ["field_path", "sampled", "counts"])
 @pytest.mark.parametrize(
     ("case_name", "transport_error"),
     [
@@ -141,7 +144,7 @@ def test_matlab_field_analysis_reports_source_invalidation(
     ],
 )
 def test_matlab_field_analysis_preserves_non_content_modified_errors(
-    operation: Literal["field_path", "struct_shape"],
+    operation: _FieldRequest,
     case_name: str,
     transport_error: Exception,
     tmp_path: pathlib.Path,
@@ -153,7 +156,7 @@ def test_matlab_field_analysis_preserves_non_content_modified_errors(
         if operation == "field_path":
             ls.request_field_path_usages_with_status(_capture_target(ls, "demo.m", 2, 12))
         else:
-            ls.request_struct_shape_with_status(_capture_target(ls, "demo.m", 0, 9), max_depth=6)
+            ls.request_struct_shape_with_status(_capture_target(ls, "demo.m", 0, 9), max_depth=6, site_mode=operation)
 
     expected_method = "matlab/fieldPathUsagesWithStatus" if operation == "field_path" else "matlab/structShapeWithStatus"
     assert transport.sent_methods == [expected_method], f"Unexpected resend for {case_name}"
@@ -281,7 +284,9 @@ def _check_site_contexts(result: StructShapeResult, case: _SiteCase, source: str
     body = answer.split("\n", 1)[1] if result.status == "partial" else answer
     assert body.startswith("{"), answer[:200]
     rendered = json.loads(body)
-    contexts = rendered["site_contexts"]
+    sampled = result.site_mode == "sampled"
+    assert ("site_contexts" in rendered) == sampled
+    contexts = rendered.get("site_contexts", [])
 
     # paths start at the selected substructure and include each nested field once
     if case == "nested_prefix":
@@ -300,10 +305,13 @@ def _check_site_contexts(result: StructShapeResult, case: _SiteCase, source: str
     # only the retained reader contributes to the displayed table
     if case == "excluded_helper":
         assert (result.status, result.produced_status, result.consumed_status) == ("partial", "partial", "complete")
-        assert len(contexts) == 1
-        assert contexts[0]["relative_path"].replace("\\", "/") == "src/consumer.m"
-        assert rendered["fields"]["value"]["readers"] == [{"context_id": 0, "line": 2}]
-        assert rendered["dropped_locations_count"] == 2
+        assert rendered["filtered_occurrence_count"] == 2
+        assert rendered["fields"]["value"]["reader_count"] == 1
+        assert rendered.get("dropped_locations_count", 0) == (2 if sampled else 0)
+        if sampled:
+            assert len(contexts) == 1
+            assert contexts[0]["relative_path"].replace("\\", "/") == "src/consumer.m"
+            assert rendered["fields"]["value"]["readers"] == [{"context_id": 0, "line": 2}]
         return
 
     field_count = 420 if case == "assignments420" else 500
@@ -313,10 +321,16 @@ def _check_site_contexts(result: StructShapeResult, case: _SiteCase, source: str
     if case == "flat501":
         assert "field_limit=true" in answer.split("\n", 1)[0]
     separate_writes = case in ("assignments420", "assignments")
-    assert len(contexts) == (field_count if separate_writes else 1)
+    if sampled:
+        assert len(contexts) == (field_count if separate_writes else 1)
     lines = source.splitlines()
     for name, field in result.fields.items():
         assert field.name == field.path == name
+        assert rendered["fields"][name]["producer_count"] == field.producer_count == 1
+        if not sampled:
+            assert field.producers == []
+            assert "producers" not in rendered["fields"][name]
+            continue
         (site,) = field.producers
         (ref,) = rendered["fields"][name]["producers"]
         context = contexts[ref["context_id"]]
@@ -356,7 +370,9 @@ class _FieldCoverageCase:
         assert result.unresolved_candidates_omitted == 0
         assert result.unresolved_candidates == []
         assert result.coverage.filtered_occurrence_count == 1 - unresolved
-        assert len(result.dropped_locations) == 1
+        # a filtered unresolved example still has a location in either mode
+        counts_only = isinstance(result, StructShapeResult) and result.site_mode == "counts"
+        assert len(result.dropped_locations) == (unresolved if counts_only else 1)
 
         # a filtered helper affects only reads unless workspace coverage is also incomplete
         other_status = "complete" if self.cause is None else "partial"
@@ -433,24 +449,48 @@ class _ShapeCounts:
             "function out = makeConfig(cfg, key)\n" + statement * self.helper + "end\n",
         )
 
-    def request(self, ls: MatlabLanguageServer, helper_file: pathlib.Path) -> StructShapeResult:
-        target = _capture_target(ls, "src/consumer.m", 1, 0)
-        if self.mode != "stale":
-            return ls.request_struct_shape_with_status(target)
+    def _check_wire(self, data: dict[str, Any], site_mode: StructShapeSiteMode) -> None:
+        """Check the partition for the selected field before Serena applies project policy."""
+        sampled = site_mode == "sampled"
+        assert ("siteContexts" in data) == sampled
+        fields = data["fields"]
+        if self.kind == "nested":
+            fields = fields["inner"]["children"]
+        node = fields["value"]
+        for key in ("producers", "readers", "existenceChecks"):
+            assert (key in node) == sampled
+        if sampled:
+            if self.mode == "stale":
+                assert all(context["sourceId"] == 0 for context in data["siteContexts"])
+            return
 
-        # change a source that contributes a count and no sampled site
+        # each source contributes all occurrences of the requested role
+        role = {"producer": "producers", "check": "existenceChecks"}.get(self.kind, "readers")
+        rows = node["omittedBySource"]
+        uris = [data["sources"][row["sourceId"]]["uri"] for row in rows]
+        assert uris == sorted(uris)
+        observed = {pathlib.Path(PathUtils.uri_to_path(uri)).name: row[role] for uri, row in zip(uris, rows, strict=True) if row[role]}
+        expected = {"makeConfig.m": self.helper}
+        if self.local:
+            expected["consumer.m"] = self.local
+        assert observed == expected
+
+    def request(self, ls: MatlabLanguageServer, helper_file: pathlib.Path, site_mode: StructShapeSiteMode) -> StructShapeResult:
+        target = _capture_target(ls, "src/consumer.m", 1, 0)
         send = ls.server.send_request
 
         def deliver(method: str, params: dict[str, Any] | None = None) -> object:
             payload = send(method, params)
             if method == "matlab/structShapeWithStatus":
-                data = cast(dict[str, Any], payload)
-                assert all(context["sourceId"] == 0 for context in data["siteContexts"])
-                helper_file.write_bytes(helper_file.read_bytes().replace(b"cfg.value", b"cfg.other"))
+                assert params is not None and params["siteMode"] == site_mode
+                self._check_wire(cast(dict[str, Any], payload), site_mode)
+                if self.mode == "stale":
+                    # change a source that contributes a count and no sampled site
+                    helper_file.write_bytes(helper_file.read_bytes().replace(b"cfg.value", b"cfg.other"))
             return payload
 
         with patch.object(ls.server, "send_request", deliver):
-            return ls.request_struct_shape_with_status(target)
+            return ls.request_struct_shape_with_status(target, site_mode=site_mode)
 
     def check(self, result: StructShapeResult) -> None:
         from serena.repl.api.lsp_api import LspStructShape, LspStructShapeRenderer
@@ -475,23 +515,25 @@ class _ShapeCounts:
         else:
             total, sites, limit = node.reader_count, node.readers, 3
         assert total == self.local + self.helper
+        if result.site_mode == "counts":
+            limit = 0
         dropped = min(excluded, limit if self.mode == "first" else max(0, limit - self.local))
         assert len(result.dropped_locations) == dropped
         assert len(sites) == min(limit, total) - dropped
 
-        # the display option does not change coverage or publish excluded sites
-        for include_sites in (False, True):
-            answer = LspStructShape(result, LspStructShapeRenderer(MagicMock(), 10_000), include_sites=include_sites).represent()
-            assert answer.startswith("WARNING:") == bool(excluded)
-            rendered = json.loads(answer.rsplit("\n", 1)[-1])
-            assert rendered["filtered_occurrence_count"] == excluded
-            assert ("site_contexts" in rendered) == include_sites
-            if excluded:
-                assert all("makeConfig.m" not in ctx["relative_path"] for ctx in rendered.get("site_contexts", []))
+        # distinguish all excluded occurrences from rejected examples in the answer
+        answer = LspStructShape(result, LspStructShapeRenderer(MagicMock(), 10_000)).represent()
+        assert answer.startswith("WARNING:") == bool(excluded)
+        rendered = json.loads(answer.rsplit("\n", 1)[-1])
+        assert rendered["filtered_occurrence_count"] == excluded
+        assert rendered.get("dropped_locations_count", 0) == dropped
+        assert ("site_contexts" in rendered) == (result.site_mode == "sampled")
+        if excluded:
+            assert all("makeConfig.m" not in ctx["relative_path"] for ctx in rendered.get("site_contexts", []))
 
 
 def _run_paired_field_scenarios(
-    operation: Literal["field_path", "struct_shape"],
+    operation: _FieldRequest,
     tmp_path: pathlib.Path,
     *,
     coverage_size: int | None = None,
@@ -689,21 +731,24 @@ def _run_paired_field_scenarios(
             ls.start()
             try:
                 if counts is not None:
-                    result = counts.request(ls, helper_file)
+                    assert operation != "field_path"
+                    result = counts.request(ls, helper_file, operation)
                 elif coverage_case is not None:
                     if operation == "field_path":
                         result = ls.request_field_path_usages_with_status(_capture_target(ls, "src/consumer.m", 3, 10))
                     else:
-                        result = ls.request_struct_shape_with_status(_capture_target(ls, "src/consumer.m", 3, 6))
+                        result = ls.request_struct_shape_with_status(_capture_target(ls, "src/consumer.m", 3, 6), site_mode=operation)
                 elif site_case is not None:
                     line, column = {"excluded_helper": (1, 0), "nested_prefix": (3, 8)}.get(site_case, (0, 9))
                     target = _capture_target(ls, "src/consumer.m", line, column)
-                    result = ls.request_struct_shape_with_status(target, max_depth=4)
+                    assert operation != "field_path"
+                    result = ls.request_struct_shape_with_status(target, max_depth=4, site_mode=operation)
                 elif coverage_size is not None and operation == "field_path":
                     result = ls.request_field_path_usages_with_status(_capture_target(ls, "src/consumer.m", 3, 10))
                 elif selected_line is not None:
                     target = _capture_target(ls, "src/consumer.m", selected_line, 6)
-                    result = ls.request_struct_shape_with_status(target, max_depth=4)
+                    assert operation != "field_path"
+                    result = ls.request_struct_shape_with_status(target, max_depth=4, site_mode=operation)
                 elif scenario_group == "before_render":
                     result = _check_verified_snippets(ls, repo_root, helper_file)
                 else:
@@ -740,6 +785,8 @@ def _run_paired_field_scenarios(
             f"Scenario {scenario['name']!r}: expected {scenario['expected_passes']} preparation passes, "
             f"got {stats['preparationPasses']}; stats={stats_summary}"
         )
+        if isinstance(result, StructShapeResult):
+            assert result.site_mode == operation
         if counts is not None:
             if counts.mode == "stale":
                 assert isinstance(caught_exc, StaleSymbolSourceError), caught_exc
@@ -800,9 +847,12 @@ def _run_paired_field_scenarios(
                     f"Scenario {scenario['name']!r}: stale field {scenario['forbidden_field']!r} leaked into {list(result.fields)!r}"
                 )
                 assert "value" in result.fields
-                assert any(
-                    site.range["start"]["line"] == scenario["expected_producer_line"] for site in result.fields["value"].producers
-                ), f"Scenario {scenario['name']!r}: missing fresh producer line for 'value': {result.fields['value'].producers!r}"
+                value = result.fields["value"]
+                assert value.producer_count == value.reader_count == 1
+                if result.site_mode == "sampled":
+                    assert [site.range["start"]["line"] for site in value.producers] == [scenario["expected_producer_line"]]
+                else:
+                    assert value.producers == value.readers == []
         else:
             assert isinstance(caught_exc, SolidLSPException), stats_summary
             assert isinstance(caught_exc.cause, LSPError)
@@ -819,17 +869,16 @@ def test_runtime_matlab_field_path_attempt_budget(tmp_path: pathlib.Path) -> Non
     _run_paired_field_scenarios("field_path", tmp_path)
 
 
-def test_runtime_matlab_struct_shape_attempt_budget(tmp_path: pathlib.Path) -> None:
+@pytest.mark.parametrize("site_mode", ["sampled", "counts"])
+def test_runtime_matlab_struct_shape_attempt_budget(tmp_path: pathlib.Path, site_mode: StructShapeSiteMode) -> None:
     """Exercise the real Python adapter, JSON-RPC transport, and TypeScript FieldPathProvider for struct shape."""
-    _run_paired_field_scenarios("struct_shape", tmp_path)
+    _run_paired_field_scenarios(site_mode, tmp_path)
 
 
 @pytest.mark.parametrize("cause", ["workspace_discovery", "release_unavailable"])
 @pytest.mark.parametrize("read", ["dynamic", "literal"])
-@pytest.mark.parametrize("operation", ["field_path", "struct_shape"])
-def test_runtime_matlab_field_coverage(
-    tmp_path: pathlib.Path, operation: Literal["field_path", "struct_shape"], read: _HelperRead, cause: _WorkspaceCause
-) -> None:
+@pytest.mark.parametrize("operation", ["field_path", "sampled", "counts"])
+def test_runtime_matlab_field_coverage(tmp_path: pathlib.Path, operation: _FieldRequest, read: _HelperRead, cause: _WorkspaceCause) -> None:
     """Keep workspace coverage and evidence counts distinct after excluding a helper on the client."""
     # compare complete and partial discovery for the same source and exclusion
     if cause == "workspace_discovery":
@@ -844,15 +893,17 @@ def test_runtime_matlab_field_path_coverage(tmp_path: pathlib.Path, size: int) -
 
 
 @pytest.mark.parametrize("size", [39, 40, 41, 80, 500, 501], ids=str)
-def test_runtime_matlab_struct_shape_coverage(tmp_path: pathlib.Path, size: int) -> None:
+@pytest.mark.parametrize("site_mode", ["sampled", "counts"])
+def test_runtime_matlab_struct_shape_coverage(tmp_path: pathlib.Path, site_mode: StructShapeSiteMode, size: int) -> None:
     """Preserve coverage counts across the MATLAB server, Python adapter and renderer."""
-    _run_paired_field_scenarios("struct_shape", tmp_path, coverage_size=size)
+    _run_paired_field_scenarios(site_mode, tmp_path, coverage_size=size)
 
 
 @pytest.mark.parametrize("case", ["flat500", "flat501", "assignments420", "assignments", "excluded_helper", "nested_prefix"])
-def test_runtime_matlab_struct_shape_sites(tmp_path: pathlib.Path, case: _SiteCase) -> None:
+@pytest.mark.parametrize("site_mode", ["sampled", "counts"])
+def test_runtime_matlab_struct_shape_sites(tmp_path: pathlib.Path, site_mode: StructShapeSiteMode, case: _SiteCase) -> None:
     """Preserve distinct field locations and publish only admitted contexts over stdio."""
-    _run_paired_field_scenarios("struct_shape", tmp_path, site_case=case)
+    _run_paired_field_scenarios(site_mode, tmp_path, site_case=case)
 
 
 @pytest.mark.parametrize(
@@ -877,9 +928,10 @@ def test_runtime_matlab_struct_shape_sites(tmp_path: pathlib.Path, case: _SiteCa
         pytest.param(_ShapeCounts("read", 3, 1, "stale"), id="stale"),
     ],
 )
-def test_runtime_matlab_struct_shape_counts(tmp_path: pathlib.Path, case: _ShapeCounts) -> None:
+@pytest.mark.parametrize("site_mode", ["sampled", "counts"])
+def test_runtime_matlab_struct_shape_counts(tmp_path: pathlib.Path, site_mode: StructShapeSiteMode, case: _ShapeCounts) -> None:
     """Count all excluded occurrences and verify revisions beyond the sample."""
-    _run_paired_field_scenarios("struct_shape", tmp_path, counts=case)
+    _run_paired_field_scenarios(site_mode, tmp_path, counts=case)
 
 
 def test_runtime_matlab_field_path_target_revision(tmp_path: pathlib.Path) -> None:
@@ -887,9 +939,10 @@ def test_runtime_matlab_field_path_target_revision(tmp_path: pathlib.Path) -> No
     _run_paired_field_scenarios("field_path", tmp_path, scenario_group="replace_target")
 
 
-def test_runtime_matlab_struct_shape_target_revision(tmp_path: pathlib.Path) -> None:
+@pytest.mark.parametrize("site_mode", ["sampled", "counts"])
+def test_runtime_matlab_struct_shape_target_revision(tmp_path: pathlib.Path, site_mode: StructShapeSiteMode) -> None:
     """A struct selection cannot move to a replacement source during analysis."""
-    _run_paired_field_scenarios("struct_shape", tmp_path, scenario_group="replace_target")
+    _run_paired_field_scenarios(site_mode, tmp_path, scenario_group="replace_target")
 
 
 def _move_producer(helper_file: pathlib.Path) -> None:
@@ -902,7 +955,7 @@ def _move_producer(helper_file: pathlib.Path) -> None:
 
 def _request_analysis(
     ls: MatlabLanguageServer,
-    operation: Literal["field_path", "struct_shape"],
+    operation: _FieldRequest,
     method_name: str,
     requested_depth: int,
     consumer_file: pathlib.Path,
@@ -930,7 +983,9 @@ def _request_analysis(
     with patch.object(ls.server, "send_request", deliver):
         if operation == "field_path":
             return ls.request_field_path_usages_with_status(_capture_target(ls, "src/consumer.m", 2, 10))
-        return ls.request_struct_shape_with_status(_capture_target(ls, "src/consumer.m", 1, 0), max_depth=requested_depth)
+        return ls.request_struct_shape_with_status(
+            _capture_target(ls, "src/consumer.m", 1, 0), max_depth=requested_depth, site_mode=operation
+        )
 
 
 def _check_verified_snippets(ls: MatlabLanguageServer, root: pathlib.Path, helper_file: pathlib.Path) -> FieldPathUsagesResult:
@@ -964,8 +1019,8 @@ def _check_verified_snippets(ls: MatlabLanguageServer, root: pathlib.Path, helpe
     return answer.result
 
 
-@pytest.mark.parametrize("operation", ["field_path", "struct_shape"])
-def test_runtime_matlab_field_result_revision(operation: Literal["field_path", "struct_shape"], tmp_path: pathlib.Path) -> None:
+@pytest.mark.parametrize("operation", ["field_path", "sampled", "counts"])
+def test_runtime_matlab_field_result_revision(operation: _FieldRequest, tmp_path: pathlib.Path) -> None:
     """Reject a producer changed after analysis and before local verification."""
     _run_paired_field_scenarios(operation, tmp_path, scenario_group="before_verification")
 

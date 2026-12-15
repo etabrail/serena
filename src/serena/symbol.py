@@ -31,6 +31,7 @@ from solidlsp.ls import (
     ReferenceSymbolScope,
     ReferencingSymbolsResult,
     StructShapeResult,
+    StructShapeSiteMode,
     SymbolQuery,
     SymbolQueryAllSelector,
     SymbolQueryCompletenessStatus,
@@ -1704,9 +1705,11 @@ class LanguageServerSymbolRetriever:
             target, include_snippets=include_snippets
         )
 
-    def get_struct_shape(self, target: BoundPositionTarget, max_depth: int = 4) -> StructShapeResult:
+    def get_struct_shape(self, target: BoundPositionTarget, max_depth: int = 4, *, site_mode: StructShapeSiteMode) -> StructShapeResult:
         """Inspect the produced and consumed struct fields at the selected position."""
-        return self.get_language_server(target.source.relative_path).request_struct_shape_with_status(target, max_depth=max_depth)
+        return self.get_language_server(target.source.relative_path).request_struct_shape_with_status(
+            target, max_depth=max_depth, site_mode=site_mode
+        )
 
     def find_outgoing_calls(
         self,

@@ -50,6 +50,7 @@ from solidlsp.ls import (
     FieldUsageSite,
     StructShapeFieldNode,
     StructShapeResult,
+    StructShapeSiteMode,
     UnresolvedReferenceCandidate,
 )
 from solidlsp.ls_utils import PathUtils, TextUtils
@@ -1077,18 +1078,10 @@ class LspStructShape(RepresentableViaRenderer):
     """Structured cross-file struct contract (produced & consumed field tree) with completeness metadata."""
 
     result: StructShapeResult
-    include_sites: bool
 
-    def __init__(
-        self,
-        result: StructShapeResult,
-        renderer: "LspStructShapeRenderer",
-        *,
-        include_sites: bool = True,
-    ):
+    def __init__(self, result: StructShapeResult, renderer: "LspStructShapeRenderer"):
         super().__init__(renderer)
         self.result = result
-        self.include_sites = include_sites
 
 
 class LspStructShapeRenderer(Renderer[LspStructShape]):
@@ -1147,7 +1140,7 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
             entry["children"] = {k: self._serialize_field_node(child, contexts) for k, child in node.children.items()}
         return entry
 
-    def _build_payload(self, obj: LspStructShape, *, include_sites: bool) -> dict[str, Any]:
+    def _build_payload(self, obj: LspStructShape, *, contexts: _SiteContexts | None) -> dict[str, Any]:
         res = obj.result
         answer = _FieldAnswer(res)
         payload: dict[str, Any] = {
@@ -1158,7 +1151,6 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
         }
 
         # index only the sites retained in this rendering
-        contexts = self._SiteContexts() if include_sites else None
         payload["fields"] = {k: self._serialize_field_node(v, contexts) for k, v in res.fields.items()}
         if contexts is not None:
             payload["site_contexts"] = contexts.serialize()
@@ -1183,10 +1175,12 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
     def _bodies(self, obj: LspStructShape) -> Iterator[str]:
         """Prefer the requested tree, then omit sites and flatten field paths."""
         res = obj.result
-        yield _FieldAnswer.to_json(self._build_payload(obj, include_sites=obj.include_sites))
-        if obj.include_sites:
-            compact = _FieldAnswer.to_json(self._build_payload(obj, include_sites=False))
+        if res.site_mode == "sampled":
+            yield _FieldAnswer.to_json(self._build_payload(obj, contexts=self._SiteContexts()))
+            compact = _FieldAnswer.to_json(self._build_payload(obj, contexts=None))
             yield f"Compact struct shape (sites omitted):\n{compact}"
+        else:
+            yield _FieldAnswer.to_json(self._build_payload(obj, contexts=None))
 
         flat_fields: dict[str, str] = {}
         self._flatten_fields(res.fields, flat_fields)
@@ -2179,7 +2173,8 @@ class LspApi(FacadeApi):
         regex: str,
         containing_symbol_name_path: str | None = None,
         max_depth: int = 4,
-        include_sites: bool = True,
+        *,
+        site_mode: StructShapeSiteMode,
         max_answer_chars: int = -1,
     ) -> LspStructShape:
         r"""
@@ -2197,14 +2192,14 @@ class LspApi(FacadeApi):
         :param containing_symbol_name_path: optional name path of a containing symbol whose body shall
             be searched instead of the full file.
         :param max_depth: maximum nested field depth to expand (1..8, default 4).
-        :param include_sites: whether to render representative producers, readers and existence checks.
-            Each site gives a zero-based ``line`` and a zero-based ``context_id`` that indexes ``site_contexts``.
-            The result object holds the full range and shared context on each site. Default True.
+        :param site_mode: ``counts`` returns totals only for confirmed occurrences.
+            ``sampled`` also retrieves up to three producers, three readers and two existence checks per field.
+            Each displayed site gives a zero-based ``line`` and a ``context_id`` that indexes ``site_contexts``.
+            The sampled result keeps the full ranges even when the answer limit hides them.
         :param max_answer_chars: max result length; -1 for default.
         :return: structured produced/consumed struct field tree with tri-state completeness metadata.
         """
-        if type(max_depth) is not int or not (1 <= max_depth <= 8):
-            raise ValueError(f"max_depth must be an integer between 1 and 8; got {max_depth!r}")
+        StructShapeResult.validate_options(max_depth, site_mode)
         project = self._get_project()
         raw_posix = relative_path.replace("\\", "/")
         if os.path.isabs(relative_path) or ".." in PurePosixPath(raw_posix).parts:
@@ -2244,7 +2239,9 @@ class LspApi(FacadeApi):
         lang_server = symbol_retriever.get_language_server(relative_path)
         nav = lang_server.get_authoritative_navigation()
         if nav is None:
-            result = StructShapeResult.unsupported("Field analysis requires source-bound MATLAB navigation.", max_depth=max_depth)
+            result = StructShapeResult.unsupported(
+                "Field analysis requires source-bound MATLAB navigation.", max_depth=max_depth, site_mode=site_mode
+            )
         else:
             target = self._resolve_regex_to_bound_target(
                 symbol_retriever,
@@ -2253,9 +2250,9 @@ class LspApi(FacadeApi):
                 regex,
                 containing_symbol_name_path=containing_symbol_name_path,
             )
-            result = symbol_retriever.get_struct_shape(target, max_depth=max_depth)
+            result = symbol_retriever.get_struct_shape(target, max_depth=max_depth, site_mode=site_mode)
         renderer = LspStructShapeRenderer(self._agent, max_answer_chars)
-        return LspStructShape(result, renderer, include_sites=include_sites)
+        return LspStructShape(result, renderer)
 
     @staticmethod
     def _format_outgoing_calls_completeness_warning(result: AuthoritativeOutgoingResult) -> str | None:
