@@ -122,6 +122,15 @@ REQUIRED_TESTS += (
         for operation in ("references", "implementations")
         for case in ("ignored-match", "ignored-diagnostic")
     ),
+    *(
+        f"test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_outgoing_coverage[{calls}-{helper}]"
+        for calls in ("resolved", "missing")
+        for helper in ("admitted", "ignored")
+    ),
+    *(
+        f"test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_outgoing_ambiguity[{case}]"
+        for case in ("admitted", "ignored")
+    ),
 )
 
 REQUIRED_TEST_NAMES: frozenset[str] = frozenset(test_id.split("::")[-1] for test_id in REQUIRED_TESTS)

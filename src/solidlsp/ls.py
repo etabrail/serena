@@ -406,6 +406,7 @@ class FieldAnalysisResult:
     :ivar unresolved_candidate_count: Total distinct candidates before server sampling.
     :ivar unresolved_candidates_received: Number of candidates before project filtering.
     :ivar unresolved_candidates: Examples admitted by project policy.
+    :ivar dropped_diagnostics: Rejected file diagnostics with the category and rejection reason only.
     """
 
     coverage: FieldAnalysisCoverage
@@ -417,6 +418,7 @@ class FieldAnalysisResult:
     failed_files: list[str] = dataclasses.field(default_factory=list)
     skipped_files: list[str] = dataclasses.field(default_factory=list)
     dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
+    dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
 
     @property
     def status(self) -> FieldPathCompletenessStatus:
@@ -458,16 +460,18 @@ class FieldPathUsagesResult(FieldAnalysisResult):
         cls,
         reason: str,
         *,
-        failed_files: list[str] | None = None,
-        skipped_files: list[str] | None = None,
+        failed_files: Sequence[str] = (),
+        skipped_files: Sequence[str] = (),
+        dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = (),
         dropped_locations: list[DroppedReferenceLocation] | None = None,
     ) -> "FieldPathUsagesResult":
         return cls(
             coverage=FieldAnalysisCoverage(unsupported_reason=reason),
             unresolved_candidate_count=0,
             unresolved_candidates_received=0,
-            failed_files=list(failed_files or ()),
-            skipped_files=list(skipped_files or ()),
+            failed_files=list(failed_files),
+            skipped_files=list(skipped_files),
+            dropped_diagnostics=dropped_diagnostics,
             dropped_locations=list(dropped_locations or ()),
         )
 
@@ -541,8 +545,9 @@ class StructShapeResult(FieldAnalysisResult):
         *,
         site_mode: StructShapeSiteMode,
         max_depth: int = 4,
-        failed_files: list[str] | None = None,
-        skipped_files: list[str] | None = None,
+        failed_files: Sequence[str] = (),
+        skipped_files: Sequence[str] = (),
+        dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = (),
         dropped_locations: list[DroppedReferenceLocation] | None = None,
     ) -> "StructShapeResult":
         return cls(
@@ -551,8 +556,9 @@ class StructShapeResult(FieldAnalysisResult):
             max_depth=max_depth,
             unresolved_candidate_count=0,
             unresolved_candidates_received=0,
-            failed_files=list(failed_files or ()),
-            skipped_files=list(skipped_files or ()),
+            failed_files=list(failed_files),
+            skipped_files=list(skipped_files),
+            dropped_diagnostics=dropped_diagnostics,
             dropped_locations=list(dropped_locations or ()),
         )
 

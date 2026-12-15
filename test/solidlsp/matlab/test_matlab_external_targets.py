@@ -92,6 +92,7 @@ def test_runtime_matlab_external_target(tmp_path: Path, case: str, indexed: bool
     assert stats["rpcCounts"]["matlab/resolveOutgoingCalls"] == 1
     assert stats["totalCustomRpcCount"] == 1
     assert stats["outgoingAttempts"] == 1
+    assert stats["outcomes"] == [{"method": "matlab/resolveOutgoingCalls", "kind": "result", "outcome": "analyzed"}]
     assert stats["didOpenUris"] == []
 
     # retain the independently verified local edge in every case
@@ -108,16 +109,14 @@ def test_runtime_matlab_external_target(tmp_path: Path, case: str, indexed: bool
 
     # distinguish missing or unverified calls from verified external calls
     if case in {"workspace_mex", "missing"}:
-        assert result.status == "partial" and result.reason
+        assert result.status == "partial"
         assert isinstance(other, UnresolvedCallSite)
         expected_issue = "unverified_target" if case == "workspace_mex" else "not_found"
-        assert other.issue == expected_issue, (stats["outcomes"], other.issue, result.reason)
+        assert other.issue == expected_issue
         assert other.reason.strip()
-        assert stats["outcomes"] == [{"method": "matlab/resolveOutgoingCalls", "kind": "result", "status": "partial"}]
         return
 
     assert result.status == "complete"
-    assert stats["outcomes"] == [{"method": "matlab/resolveOutgoingCalls", "kind": "result", "status": "complete"}]
     assert isinstance(other, ResolvedCallSite)
     (edge,) = other.edges
     assert isinstance(edge.target, ExternalNavigationTarget)

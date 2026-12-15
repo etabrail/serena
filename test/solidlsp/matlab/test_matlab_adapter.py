@@ -3474,7 +3474,7 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
     unsupported_result = ls.request_field_path_usages_with_status(target)
     assert unsupported_result.status == "unsupported"
     assert unsupported_result.coverage.unsupported_reason == "Not a field."
-    assert unsupported_result.failed_files == [src_uri]
+    assert unsupported_result.failed_files == ["cfg.m"]
     assert (
         unsupported_result.producer_status == unsupported_result.reader_status == unsupported_result.existence_check_status == "unsupported"
     )
@@ -3615,7 +3615,7 @@ def test_outgoing_calls_single_rpc_and_local_rejection(tmp_path: pathlib.Path, i
     fn_sha = hashlib.sha256(fn_file.read_bytes()).hexdigest()
     server.send_request.reset_mock()
     server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
         "callerId": "e1",
         "callerKind": "function",
         "sites": [],
@@ -3652,7 +3652,7 @@ def test_outgoing_calls_single_rpc_and_local_rejection(tmp_path: pathlib.Path, i
     script_sha = hashlib.sha256(script_file.read_bytes()).hexdigest()
     server.send_request.reset_mock()
     server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
         "callerId": "e_script",
         "callerKind": "script",
         "sites": [],
@@ -3782,7 +3782,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
         ],
     }
     base_ok: dict[str, Any] = {
-        "status": "complete",
+        "outcome": "analyzed",
         "callerId": "e_caller",
         "callerKind": "function",
         "sites": [valid_site],
@@ -3831,7 +3831,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
         (
             "foreign_caller_uri",
             {
-                "status": "complete",
+                "outcome": "analyzed",
                 "callerId": "e_other",
                 "callerKind": "function",
                 "sites": [],
@@ -3849,7 +3849,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
         (
             "invalid_prototype_role",
             {
-                "status": "complete",
+                "outcome": "analyzed",
                 "callerId": "e_caller",
                 "callerKind": "method",
                 "prototypeId": "e_other",
@@ -3873,37 +3873,14 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
                 ],
             },
         ),
-        (
-            "complete_with_unresolved_site",
-            {
-                **base_ok,
-                "sites": [
-                    valid_site,
-                    {
-                        "range": {"start": {"line": 1, "character": 14}, "end": {"line": 1, "character": 20}},
-                        "expression": "dyn",
-                        "kind": "unresolved",
-                        "issue": "not_found",
-                        "reason": "missing",
-                        "candidates": [],
-                    },
-                ],
-            },
-        ),
-        (
-            "unsupported_with_sites",
-            {
-                "status": "unsupported",
-                "reason": "unsupported",
-                "sites": [valid_site],
-                "entities": [],
-                "sources": [],
-            },
-        ),
+        ("unknown_outcome", {**base_ok, "outcome": "partial"}),
+        ("analyzed_with_reason", {**base_ok, "reason": "Unexpected summary."}),
+        ("unsupported_with_sites", {"outcome": "unsupported", "reason": "Unsupported caller.", "sites": [valid_site]}),
+        ("unsupported_without_explanation", {"outcome": "unsupported", "reason": " "}),
         (
             "named_request_returns_script_caller",
             {
-                "status": "complete",
+                "outcome": "analyzed",
                 "callerId": "e_script",
                 "callerKind": "script",
                 "sites": [],
@@ -3964,7 +3941,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
         (
             "workspace_file_presented_as_external",
             {
-                "status": "complete",
+                "outcome": "analyzed",
                 "callerId": "e_caller",
                 "callerKind": "function",
                 "sites": [
@@ -3995,7 +3972,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
         (
             "external_legacy_fspath_rejected",
             {
-                "status": "complete",
+                "outcome": "analyzed",
                 "callerId": "e_caller",
                 "callerKind": "function",
                 "sites": [
@@ -4027,7 +4004,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
         (
             "external_relative_uri_rejected",
             {
-                "status": "complete",
+                "outcome": "analyzed",
                 "callerId": "e_caller",
                 "callerKind": "function",
                 "sites": [
@@ -4070,7 +4047,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
     replacement = caller_bytes + b"% changed\n"
     caller_file.write_bytes(replacement)
     server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
         "callerId": "e_caller",
         "callerKind": "function",
         "sites": [],
@@ -4086,7 +4063,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
     script_file.write_text("x = 1;\n", encoding="utf-8")
     snap, _ = nav.capture_source_view("s.m")
     server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
         "callerId": "e_s",
         "callerKind": "script",
         "sites": [],
@@ -4203,7 +4180,7 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
 
     # Multi-edge site (one valid + one ignored), single-edge ignored site -> filtered_target, plus pathless builtin
     server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
         "callerId": "e_caller",
         "callerKind": "function",
         "sites": [
@@ -4266,8 +4243,7 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
 
     res = nav.resolve_outgoing_calls(named_target)
     assert res.status == "partial"
-    assert res.reason is not None
-    assert "secret.m" not in res.reason and "ignored/" not in res.reason
+    assert [drop.reason for drop in res.dropped_locations] == ["ignored_path", "ignored_path"]
     assert len(res.sites) == 3
     # Site 0 keeps remaining edge (e_helper)
     assert isinstance(res.sites[0], ResolvedCallSite)
@@ -4282,9 +4258,19 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
     # Each retained URI verified once (never verifying ignored_file)
     assert sorted(verified_uris) == sorted([caller_file.as_uri(), helper_file.as_uri()])
 
+    # keep the verified edge and report the lost edge even when every site resolves
+    response = server.send_request.return_value
+    server.send_request.return_value = {**response, "sites": response["sites"][:1]}
+    one_site = nav.resolve_outgoing_calls(named_target)
+    assert one_site.status == "partial"
+    assert [drop.reason for drop in one_site.dropped_locations] == ["ignored_path"]
+    (retained,) = one_site.sites
+    assert isinstance(retained, ResolvedCallSite) and len(retained.edges) == 1
+    assert retained.edges[0].target == res.sites[0].edges[0].target
+
     # Ignored workspace file disguised as external is dropped without exposing path
     server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
         "callerId": "e_caller",
         "callerKind": "function",
         "sites": [
@@ -4317,11 +4303,11 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
     assert res_ext_ignored.status == "partial"
     assert isinstance(res_ext_ignored.sites[0], UnresolvedCallSite)
     assert res_ext_ignored.sites[0].issue == "filtered_target"
-    assert "secret.m" not in (res_ext_ignored.reason or "")
+    assert "secret.m" not in res_ext_ignored.sites[0].reason
 
     # Legitimate external outside-workspace target succeeds
     server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
         "callerId": "e_caller",
         "callerKind": "function",
         "sites": [
@@ -5544,7 +5530,7 @@ def test_outgoing_content_modified_is_terminal(
     cm_err = Request.Result(error=LSPError(LSPErrorCodes.ContentModified, "workspace changed"))
     trap_ok = Request.Result(
         payload={
-            "status": "complete",
+            "outcome": "analyzed",
             "callerId": "e1",
             "callerKind": "function" if target_kind == "name" else "script",
             "sites": [],
@@ -5897,7 +5883,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     assert refused.site_mode == "counts"
     assert refused.status == refused.produced_status == refused.consumed_status == "unsupported"
     assert refused.coverage.unsupported_reason == "No struct at the selection."
-    assert refused.skipped_files == [use_file.as_uri()]
+    assert refused.skipped_files == ["use.m"]
     assert refused.max_depth == 6
 
     # 3. Strict pre-drop invariant rejections
@@ -7722,7 +7708,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
         assert impl_res.target == expected_ext
 
         server.send_request.return_value = {
-            "status": "complete",
+            "outcome": "analyzed",
             "callerId": "e_caller",
             "callerKind": "function",
             "sites": [
@@ -7770,8 +7756,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
     )
 
     server.send_request.return_value = {
-        "status": "partial",
-        "reason": "Ambiguous call.",
+        "outcome": "analyzed",
         "callerId": "e_caller",
         "callerKind": "function",
         "sites": [
@@ -7870,7 +7855,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
             nav.resolve_implementations(bound_pos)
 
         server.send_request.return_value = {
-            "status": "complete",
+            "outcome": "analyzed",
             "callerId": "e_caller",
             "callerKind": "function",
             "sites": [
@@ -7901,7 +7886,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
         ({"origin": "file", "qualifiedName": "ExtCls.Evt", "kind": "event", "uri": outside_m.as_uri()}, "unknown"),
     ):
         server.send_request.return_value = {
-            "status": "complete",
+            "outcome": "analyzed",
             "callerId": "e_caller",
             "callerKind": "function",
             "sites": [
@@ -7953,7 +7938,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
             nav.resolve_implementations(bound_pos)
 
         server.send_request.return_value = {
-            "status": "complete",
+            "outcome": "analyzed",
             "callerId": "e_caller",
             "callerKind": "function",
             "sites": [
@@ -7992,7 +7977,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
 
     # 6. Blocked outgoing secondary external target retains verified sibling and redacts dropped target
     server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
         "callerId": "e_caller",
         "callerKind": "function",
         "sites": [
@@ -8034,15 +8019,14 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
     }
     filtered_res = nav.resolve_outgoing_calls(named_caller)
     assert filtered_res.status == "partial"
-    assert filtered_res.reason is not None and "secret.m" not in filtered_res.reason
+    assert len(filtered_res.dropped_locations) == 2
     assert isinstance(filtered_res.sites[0], ResolvedCallSite) and len(filtered_res.sites[0].edges) == 1
     assert isinstance(filtered_res.sites[1], UnresolvedCallSite) and filtered_res.sites[1].issue == "filtered_target"
     assert "secret.m" not in filtered_res.sites[1].reason
 
     # 7. Whitespace-only outgoing external candidate label raises SolidLSPException (not ValueError)
     server.send_request.return_value = {
-        "status": "partial",
-        "reason": "Ambiguous call.",
+        "outcome": "analyzed",
         "callerId": "e_caller",
         "callerKind": "function",
         "sites": [

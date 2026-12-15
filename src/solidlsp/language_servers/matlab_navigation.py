@@ -14,11 +14,11 @@ from __future__ import annotations
 import os
 import pathlib
 import re
-from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 from urllib.parse import unquote, urlparse
 
+from solidlsp.language_servers.matlab_diagnostics import MatlabFileDiagnostics
 from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls import (
@@ -59,7 +59,6 @@ from solidlsp.navigation import (
     NavigationCoverageCause,
     NavigationDeclarationRole,
     NavigationDefinitionCandidate,
-    NavigationDiagnosticKind,
     NavigationDroppedLocation,
     NavigationEntity,
     NavigationEntityKind,
@@ -73,7 +72,6 @@ from solidlsp.navigation import (
     NavigationUnresolvedSuperclass,
     OutgoingCallEdgeKind,
     OutgoingCallerKind,
-    OutgoingCallsCompletenessStatus,
     OutgoingCallSite,
     OutgoingCallTargetKind,
     OutgoingCallUnresolvedKind,
@@ -879,22 +877,6 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             raise cls._proto_err(method, "coverageCauses must match the method and its diagnostic evidence.")
         return cast(tuple[NavigationCoverageCause, ...], tuple(causes))
 
-    def _admit_diagnostic_files(
-        self,
-        uris: list[str],
-        kind: NavigationDiagnosticKind,
-        dropped: list[DroppedNavigationDiagnostic],
-    ) -> tuple[str, ...]:
-        """Count rejected file diagnostics separately from search matches."""
-        admitted: dict[str, str] = {}
-        for uri in uris:
-            _, path, reason = self._ls._normalize_workspace_file_uri(uri, require_exists=False)
-            if reason is not None or path is None:
-                dropped.append(DroppedNavigationDiagnostic(kind=kind, reason=reason or "invalid_item"))
-            else:
-                admitted.setdefault(os.path.normcase(path), path)
-        return tuple(admitted.values())
-
     # ------------------------------------------------------------------
     # Materialization with source verification
     # ------------------------------------------------------------------
@@ -1284,9 +1266,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         dropped_locations: list[NavigationDroppedLocation] = []
 
         # admit diagnostic metadata separately from confirmed matches
-        dropped_diagnostics: list[DroppedNavigationDiagnostic] = []
-        normalized_failed = self._admit_diagnostic_files(failed_files, "failed_files", dropped_diagnostics)
-        normalized_skipped = self._admit_diagnostic_files(skipped_files, "skipped_files", dropped_diagnostics)
+        diagnostics = MatlabFileDiagnostics.admit(self._ls, failed_files, skipped_files)
+        dropped_diagnostics = list(diagnostics.dropped)
 
         normalized_candidates: list[NavigationUnresolvedCandidate] = []
         for cand in unresolved_candidates:
@@ -1352,8 +1333,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             reason=self._ls._sanitize_reference_reason_text(reason) if reason is not None else None,
             coverage_causes=coverage_causes,
             dropped_diagnostics=tuple(dropped_diagnostics),
-            failed_files=normalized_failed,
-            skipped_files=normalized_skipped,
+            failed_files=diagnostics.failed_files,
+            skipped_files=diagnostics.skipped_files,
             unresolved_candidates=tuple(normalized_candidates),
             dropped_locations=tuple(dropped_locations),
         )
@@ -1557,9 +1538,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             )
 
         # admit diagnostic metadata separately from confirmed matches
-        dropped_diagnostics: list[DroppedNavigationDiagnostic] = []
-        normalized_failed = self._admit_diagnostic_files(failed_files, "failed_files", dropped_diagnostics)
-        normalized_skipped = self._admit_diagnostic_files(skipped_files, "skipped_files", dropped_diagnostics)
+        diagnostics = MatlabFileDiagnostics.admit(self._ls, failed_files, skipped_files)
+        dropped_diagnostics = list(diagnostics.dropped)
 
         normalized_unresolved: list[NavigationUnresolvedSuperclass] = []
         for unresolved in unresolved_superclasses:
@@ -1607,8 +1587,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             reason=self._ls._sanitize_reference_reason_text(reason) if reason is not None else None,
             coverage_causes=coverage_causes,
             dropped_diagnostics=tuple(dropped_diagnostics),
-            failed_files=normalized_failed,
-            skipped_files=normalized_skipped,
+            failed_files=diagnostics.failed_files,
+            skipped_files=diagnostics.skipped_files,
             unresolved_superclasses=tuple(normalized_unresolved),
             cycles=tuple(normalized_cycles),
             dropped_locations=tuple(dropped_locations),
@@ -1672,54 +1652,22 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if not isinstance(response, dict):
             raise self._proto_err(method, f"expected object, got {type(response).__name__}.")
         payload = cast(dict[str, Any], response)
-        keys = set(payload.keys())
-        for k in keys:
-            if payload[k] is None:
-                raise self._proto_err(method, f"field '{k}' must not be null.")
+        outcome = payload.get("outcome")
+        if outcome == "unsupported":
+            reason = payload.get("reason")
+            if payload.keys() != {"outcome", "reason"} or not isinstance(reason, str) or not reason.strip():
+                raise self._proto_err(method, "unsupported outcome requires only a non-blank reason.")
+            return AuthoritativeOutgoingResult(unsupported_reason=self._ls._sanitize_reference_reason_text(reason))
 
-        status = payload.get("status")
-        if status not in ("complete", "partial", "unsupported"):
-            raise self._proto_err(method, f"invalid status {status!r}.")
-
-        source_table = MatlabSourceTable(payload.get("sources"), method, submitted_target.source)
-        entities_ordered, entities_by_id = self._parse_entities_table(payload.get("entities"), method)
-
-        raw_sites = payload.get("sites")
+        # validate the complete site and source tables before applying project rules
+        required = {"outcome", "callerId", "callerKind", "sites", "entities", "sources"}
+        if outcome != "analyzed" or payload.keys() not in (required, required | {"prototypeId"}):
+            raise self._proto_err(method, "invalid outcome or analyzed fields.")
+        source_table = MatlabSourceTable(payload["sources"], method, submitted_target.source)
+        _, entities_by_id = self._parse_entities_table(payload["entities"], method)
+        raw_sites = payload["sites"]
         if not isinstance(raw_sites, list):
             raise self._proto_err(method, "'sites' must be a list.")
-
-        if status == "unsupported":
-            expected_unsup = {"status", "reason", "sites", "entities", "sources"}
-            if keys != expected_unsup:
-                raise self._proto_err(method, f"unsupported keys {sorted(keys)} != {sorted(expected_unsup)}.")
-            reason = payload["reason"]
-            if not isinstance(reason, str) or not reason.strip():
-                raise self._proto_err(method, "unsupported status requires a non-blank reason.")
-            if raw_sites or entities_ordered or source_table.uris:
-                raise self._proto_err(method, "unsupported status requires empty sites, entities, and sources.")
-            return AuthoritativeOutgoingResult(
-                status="unsupported",
-                reason=self._ls._sanitize_reference_reason_text(reason),
-            )
-
-        required_analyzed = {"status", "callerId", "callerKind", "sites", "entities", "sources"}
-        if status == "partial":
-            required_analyzed.add("reason")
-        allowed_analyzed = required_analyzed | {"prototypeId"}
-        missing_keys = required_analyzed - keys
-        extra_keys = keys - allowed_analyzed
-        if missing_keys or extra_keys:
-            raise self._proto_err(
-                method,
-                f"{status} keys mismatch (missing={sorted(missing_keys)}, extra={sorted(extra_keys)}).",
-            )
-
-        server_reason: str | None = None
-        if status == "partial":
-            r = payload["reason"]
-            if not isinstance(r, str) or not r.strip():
-                raise self._proto_err(method, "partial status requires a non-blank reason.")
-            server_reason = r
 
         caller_id = payload["callerId"]
         if not isinstance(caller_id, str) or caller_id not in entities_by_id:
@@ -1878,8 +1826,6 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                         raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].target.kind invalid: {tkind!r}.")
                 parsed_sites.append({"kind": "resolved", "range": site_range, "expression": expr, "edges": parsed_edges})
             elif site_kind == "unresolved":
-                if status == "complete":
-                    raise self._proto_err(method, "complete outgoing result forbids unresolved sites.")
                 if set(site_obj.keys()) != {"range", "expression", "kind", "issue", "reason", "candidates"}:
                     raise self._proto_err(method, f"sites[{idx}] unresolved keys {sorted(site_obj.keys())} are invalid.")
                 issue = site_obj["issue"]
@@ -2092,23 +2038,10 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                     )
                 )
 
-        final_status: OutgoingCallsCompletenessStatus = cast(OutgoingCallsCompletenessStatus, status)
-        final_reason: str | None = self._ls._sanitize_reference_reason_text(server_reason) if server_reason is not None else None
-        if dropped_locations:
-            final_status = "partial"
-            counts_by_reason: dict[str, int] = defaultdict(int)
-            for dropped in dropped_locations:
-                counts_by_reason[dropped.reason] += 1
-            breakdown = ", ".join(f"{r}={c}" for r, c in sorted(counts_by_reason.items()))
-            drop_msg = f"Omitted {len(dropped_locations)} outgoing call target(s) by project access policy ({breakdown})."
-            final_reason = f"{drop_msg} {final_reason}" if final_reason else drop_msg
-
         return AuthoritativeOutgoingResult(
-            status=final_status,
             caller=caller_entity,
             caller_kind=cast(OutgoingCallerKind, caller_kind),
             prototype=prototype_entity,
             sites=tuple(sites_out),
-            reason=final_reason,
             dropped_locations=tuple(dropped_locations),
         )

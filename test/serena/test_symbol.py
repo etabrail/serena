@@ -1455,7 +1455,6 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
 
     # Three-site oracle for mainFn/localHelper + two sites on the same line (line 3) + three distinct external identities
     complete_res = AuthoritativeOutgoingResult(
-        status="complete",
         caller=caller_ent,
         caller_kind="function",
         sites=(
@@ -1491,9 +1490,9 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
     )
 
     # 2. Hiding external callees counts distinct externals without downgrading status and renders paired per-site objects
-    assert LspApi._format_outgoing_calls_completeness_warning(complete_res) is None
+    assert complete_res.status == "complete"
     renderer = LspOutgoingCallsRenderer(mock_agent, max_answer_chars=-1)
-    rendered_no_ext = LspOutgoingCalls(complete_res, renderer, include_external=False, completeness_warning=None).represent()
+    rendered_no_ext = LspOutgoingCalls(complete_res, renderer, include_external=False).represent()
     assert not rendered_no_ext.startswith("WARNING:")
     parsed_no_ext = json.loads(rendered_no_ext)
     assert parsed_no_ext["status"] == "complete"
@@ -1508,7 +1507,7 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
         (6, "direct_call", False),
     ]
 
-    rendered_with_ext = LspOutgoingCalls(complete_res, renderer, include_external=True, completeness_warning=None).represent()
+    rendered_with_ext = LspOutgoingCalls(complete_res, renderer, include_external=True).represent()
     parsed_with_ext = json.loads(rendered_with_ext)
     assert len(parsed_with_ext["external_callees"]) == 3
     ext_builtin, ext_meta, ext_file = parsed_with_ext["external_callees"]
@@ -1550,10 +1549,8 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
         }
     ]
 
-    # 3. Partial status with unresolved call + filtered target preserves warning, unresolved_sites & counts under small budget
+    # report the final issue counts once and fit the entire warning within the answer limit
     partial_res = AuthoritativeOutgoingResult(
-        status="partial",
-        reason="Omitted 1 outgoing call target(s) by project access policy (ignored_path=1).",
         caller=caller_ent,
         caller_kind="function",
         sites=(
@@ -1573,17 +1570,27 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
         ),
         dropped_locations=(NavigationDroppedLocation(uri="", path=None, reason="ignored_path"),),
     )
-    warning = LspApi._format_outgoing_calls_completeness_warning(partial_res)
+    answer = LspOutgoingCalls(partial_res, renderer)
+    warning = answer.completeness_warning
     assert warning is not None and warning.startswith("WARNING: Outgoing-calls results are partial")
-    rendered_partial = LspOutgoingCalls(partial_res, renderer, include_external=False, completeness_warning=warning).represent()
+    assert "unresolved_sites=2" in warning and "dropped_locations=1" in warning
+    assert "untyped_receiver=1" in warning and "filtered_target=1" in warning and "ignored_path=1" in warning
+    rendered_partial = answer.represent()
     assert rendered_partial.startswith(warning + "\n")
     parsed_partial = json.loads(rendered_partial.split("\n", 1)[1])
     assert [u["issue"] for u in parsed_partial["unresolved_sites"]] == ["untyped_receiver", "filtered_target"]
 
-    tiny_renderer = LspOutgoingCallsRenderer(mock_agent, max_answer_chars=60)
-    rendered_tiny = LspOutgoingCalls(partial_res, tiny_renderer, include_external=False, completeness_warning=warning).represent()
-    assert warning in rendered_tiny
-    assert "untyped_receiver" in rendered_tiny and "filtered_target" in rendered_tiny
+    # keep status and whole counts when site details do not fit
+    for limit in (8, 15, 16, 40, 60, len(warning), 256, 800, len(rendered_partial) - 1, len(rendered_partial)):
+        rendered = LspOutgoingCalls(partial_res, LspOutgoingCallsRenderer(mock_agent, limit)).represent()
+        assert len(rendered) <= limit
+        assert rendered.startswith("WARNING:")
+        if limit >= 60:
+            assert "partial" in rendered and "unresolved_sites=2" in rendered and "dropped_locations=1" in rendered
+    counts = LspOutgoingCalls(partial_res, LspOutgoingCallsRenderer(mock_agent, 256)).represent()
+    assert "workspace_callees=1" in counts and "external_callees=3" in counts
+    with pytest.raises(ValueError, match="max_answer_chars"):
+        LspOutgoingCalls(partial_res, LspOutgoingCallsRenderer(mock_agent, 7)).represent()
 
     # 4. Both public entry points (LspApi + FindOutgoingCallsTool) enforce explicit caller_kind and reject legacy/invalid calls
     mock_project = MagicMock()
@@ -1672,7 +1679,15 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
     with patch.object(retriever_inst, "find_unique", side_effect=AssertionError("must not call find_unique")):
         unsup_res = retriever_inst.find_outgoing_calls(relative_file_path="mod.py", caller_kind="script")
         assert unsup_res.status == "unsupported"
-        assert unsup_res.reason and "python" in unsup_res.reason
+        assert unsup_res.unsupported_reason and "python" in unsup_res.unsupported_reason
+        unsupported = LspOutgoingCalls(unsup_res, renderer).represent()
+        banner, body = unsupported.split("\n", 1)
+        assert banner == "WARNING: unsupported"
+        assert json.loads(body)["unsupported_reason"] == unsup_res.unsupported_reason
+        explanation = f"WARNING: unsupported {unsup_res.unsupported_reason}"
+        assert LspOutgoingCalls(unsup_res, LspOutgoingCallsRenderer(mock_agent, len(explanation))).represent() == explanation
+        short = LspOutgoingCalls(unsup_res, LspOutgoingCallsRenderer(mock_agent, 32)).represent()
+        assert short.startswith("WARNING: unsupported") and len(short) <= 32
         plain_ls.open_file.assert_not_called()
 
 

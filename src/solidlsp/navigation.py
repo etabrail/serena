@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 from abc import ABC, abstractmethod
+from functools import cached_property
 from typing import TYPE_CHECKING, Literal
 
 from sensai.util.string import ToStringMixin
@@ -87,7 +88,6 @@ DefinitionStatus = Literal["resolved", "external", "ambiguous", "unsupported", "
 ReferenceCompletenessStatus = Literal["complete", "partial", "unsupported"]
 ImplementationCompletenessStatus = Literal["complete", "partial", "unsupported"]
 ReferenceSymbolScope = Literal["file", "class", "workspace"]
-OutgoingCallsCompletenessStatus = Literal["complete", "partial", "unsupported"]
 OutgoingCallerKind = Literal[
     "function",
     "local_function",
@@ -658,36 +658,45 @@ class AuthoritativeOutgoingResult:
     Immutable result of a source-verified depth-1 outgoing calls lookup.
     """
 
-    status: OutgoingCallsCompletenessStatus
     caller: NavigationEntity | None = None
     caller_kind: OutgoingCallerKind | None = None
     prototype: NavigationEntity | None = None
     sites: tuple[OutgoingCallSite, ...] = ()
-    reason: str | None = None
     dropped_locations: tuple[NavigationDroppedLocation, ...] = ()
+    unsupported_reason: str | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.sites, tuple):
-            raise TypeError("AuthoritativeOutgoingResult.sites must be a tuple.")
-        if not isinstance(self.dropped_locations, tuple):
-            raise TypeError("AuthoritativeOutgoingResult.dropped_locations must be a tuple.")
-        if self.status == "unsupported":
-            if self.caller is not None or self.caller_kind is not None or self.prototype is not None:
-                raise ValueError("Unsupported AuthoritativeOutgoingResult forbids caller, caller_kind, and prototype.")
-            if self.sites:
-                raise ValueError("Unsupported AuthoritativeOutgoingResult forbids sites.")
-            if not isinstance(self.reason, str) or not self.reason.strip():
-                raise ValueError("Unsupported AuthoritativeOutgoingResult requires a non-blank reason.")
-            return
-        if self.caller is None or self.caller_kind is None:
-            raise ValueError(f"Analyzed AuthoritativeOutgoingResult ({self.status}) requires caller and caller_kind.")
-        if self.status == "complete":
-            if self.reason is not None:
-                raise ValueError("Complete AuthoritativeOutgoingResult forbids a reason.")
-            if any(isinstance(site, UnresolvedCallSite) for site in self.sites):
-                raise ValueError("Complete AuthoritativeOutgoingResult forbids unresolved sites.")
-        elif not isinstance(self.reason, str) or not self.reason.strip():
-            raise ValueError("Partial AuthoritativeOutgoingResult requires a non-blank reason.")
+        if not isinstance(self.sites, tuple) or not isinstance(self.dropped_locations, tuple):
+            raise TypeError("Outgoing sites and dropped locations must be tuples.")
+        if self.unsupported_reason is not None:
+            if not self.unsupported_reason.strip():
+                raise ValueError("An unsupported outgoing request requires a non-blank reason.")
+            if (
+                self.caller is not None
+                or self.caller_kind is not None
+                or self.prototype is not None
+                or self.sites
+                or self.dropped_locations
+            ):
+                raise ValueError("An unsupported outgoing request cannot carry analysis evidence.")
+        elif self.caller is None or self.caller_kind is None:
+            raise ValueError("An analyzed outgoing request requires a caller and caller kind.")
+
+    @cached_property
+    def _unresolved_sites(self) -> tuple[UnresolvedCallSite, ...]:
+        return tuple(site for site in self.sites if isinstance(site, UnresolvedCallSite))
+
+    @property
+    def unresolved_sites(self) -> tuple[UnresolvedCallSite, ...]:
+        """Unresolved occurrences in caller order after project filtering."""
+        return self._unresolved_sites
+
+    @property
+    def status(self) -> Literal["complete", "partial", "unsupported"]:
+        """Completeness of the retained calls, including lost targets on otherwise resolved sites."""
+        if self.unsupported_reason is not None:
+            return "unsupported"
+        return "partial" if self.unresolved_sites or self.dropped_locations else "complete"
 
 
 class AuthoritativeNavigation(ABC):

@@ -1802,8 +1802,7 @@ class LanguageServerSymbolRetriever:
         nav = lang_server.get_authoritative_navigation()
         if not isinstance(nav, AuthoritativeNavigation):
             return AuthoritativeOutgoingResult(
-                status="unsupported",
-                reason=f"Language server '{lang_server.language_id}' does not support authoritative outgoing-call analysis.",
+                unsupported_reason=f"Language server '{lang_server.language_id}' does not support authoritative outgoing-call analysis.",
             )
 
         if caller_kind == "script":

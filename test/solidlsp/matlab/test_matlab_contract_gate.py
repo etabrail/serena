@@ -69,6 +69,12 @@ _REVISION_TEST_NAMES = (
         for operation in ("references", "implementations")
         for case in ("ignored-match", "ignored-diagnostic")
     ),
+    *(
+        f"test_runtime_matlab_outgoing_coverage[{calls}-{helper}]"
+        for calls in ("resolved", "missing")
+        for helper in ("admitted", "ignored")
+    ),
+    *(f"test_runtime_matlab_outgoing_ambiguity[{case}]" for case in ("admitted", "ignored")),
 )
 
 _REQUIRED_NAMES = [

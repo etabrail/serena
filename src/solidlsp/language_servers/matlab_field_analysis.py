@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast, get_args
 
 from solidlsp import ls_types
+from solidlsp.language_servers.matlab_diagnostics import MatlabFileDiagnostics
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.language_servers.matlab_struct_shape import MatlabStructShapeDecoder
 from solidlsp.ls import (
@@ -82,8 +83,7 @@ class _BoundContext:
 @dataclass(frozen=True, kw_only=True)
 class _UnsupportedFieldAnalysis:
     reason: str
-    failed_files: list[str]
-    skipped_files: list[str]
+    diagnostics: MatlabFileDiagnostics
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -94,8 +94,7 @@ class _FieldFindings:
     candidate_count: int
     received: int
     candidates: list[FieldPathUnresolvedCandidate]
-    failed_files: list[str]
-    skipped_files: list[str]
+    diagnostics: MatlabFileDiagnostics
 
     def coverage(self, filtered: Mapping[FieldCoverageDimension, int]) -> FieldAnalysisCoverage:
         """Retain the server causes and the counts for categories with excluded occurrences."""
@@ -191,9 +190,12 @@ class MatlabFieldAnalysisDecoder:
             if payload.keys() != {"outcome", "reason", "failedFiles", "skippedFiles"} or not isinstance(reason, str) or not reason.strip():
                 raise SolidLSPException(prefix + "invalid unsupported outcome or reason.")
             return _UnsupportedFieldAnalysis(
-                reason=reason,
-                failed_files=self._parse_string_list(payload["failedFiles"], "failedFiles"),
-                skipped_files=self._parse_string_list(payload["skippedFiles"], "skippedFiles"),
+                reason=self._ls._sanitize_reference_reason_text(reason),
+                diagnostics=MatlabFileDiagnostics.admit(
+                    self._ls,
+                    self._parse_string_list(payload["failedFiles"], "failedFiles"),
+                    self._parse_string_list(payload["skippedFiles"], "skippedFiles"),
+                ),
             )
 
         # bind every analyzed location to the selected source revision
@@ -425,8 +427,7 @@ class MatlabFieldAnalysisDecoder:
             candidate_count=total,
             received=len(raw_candidates),
             candidates=self._parse_unresolved_candidates(raw_candidates),
-            failed_files=failed,
-            skipped_files=skipped,
+            diagnostics=MatlabFileDiagnostics.admit(self._ls, failed, skipped),
         )
 
     def _verify_sources(self, *, include_snippets: bool = False) -> dict[str, dict[int, str]]:
@@ -483,7 +484,12 @@ class MatlabFieldAnalysisDecoder:
         """Resolve every confirmed occurrence and extract snippets from verified text."""
         payload = self._begin(response, shape_mode=None)
         if isinstance(payload, _UnsupportedFieldAnalysis):
-            return FieldPathUsagesResult.unsupported(payload.reason, failed_files=payload.failed_files, skipped_files=payload.skipped_files)
+            return FieldPathUsagesResult.unsupported(
+                payload.reason,
+                failed_files=payload.diagnostics.failed_files,
+                skipped_files=payload.diagnostics.skipped_files,
+                dropped_diagnostics=payload.diagnostics.dropped,
+            )
 
         # account for every returned location before verifying admitted files
         producers, prod_drops = self._parse_occurrences(payload["producers"], "producers")
@@ -493,7 +499,11 @@ class MatlabFieldAnalysisDecoder:
         self._check_source_coverage()
         if self._query is None:
             return FieldPathUsagesResult.unsupported(
-                "Query location was filtered out by project policy.", dropped_locations=self._dropped_locations
+                "Query location was filtered out by project policy.",
+                dropped_locations=self._dropped_locations,
+                failed_files=findings.diagnostics.failed_files,
+                skipped_files=findings.diagnostics.skipped_files,
+                dropped_diagnostics=findings.diagnostics.dropped,
             )
 
         # extract requested snippets from the same verified source text
@@ -512,8 +522,9 @@ class MatlabFieldAnalysisDecoder:
             unresolved_candidate_count=findings.candidate_count,
             unresolved_candidates_received=findings.received,
             unresolved_candidates=findings.candidates,
-            failed_files=findings.failed_files,
-            skipped_files=findings.skipped_files,
+            failed_files=list(findings.diagnostics.failed_files),
+            skipped_files=list(findings.diagnostics.skipped_files),
+            dropped_diagnostics=findings.diagnostics.dropped,
             dropped_locations=list(self._dropped_locations),
         )
 
@@ -525,8 +536,9 @@ class MatlabFieldAnalysisDecoder:
                 payload.reason,
                 site_mode=site_mode,
                 max_depth=max_depth,
-                failed_files=payload.failed_files,
-                skipped_files=payload.skipped_files,
+                failed_files=payload.diagnostics.failed_files,
+                skipped_files=payload.diagnostics.skipped_files,
+                dropped_diagnostics=payload.diagnostics.dropped,
             )
 
         raw_max_depth = payload.get("maxDepth")
@@ -552,6 +564,9 @@ class MatlabFieldAnalysisDecoder:
                 site_mode=site_mode,
                 max_depth=max_depth,
                 dropped_locations=self._dropped_locations,
+                failed_files=findings.diagnostics.failed_files,
+                skipped_files=findings.diagnostics.skipped_files,
+                dropped_diagnostics=findings.diagnostics.dropped,
             )
         self._verify_sources()
 
@@ -566,7 +581,8 @@ class MatlabFieldAnalysisDecoder:
             unresolved_candidates_received=findings.received,
             unresolved_candidates=findings.candidates,
             fields=tree.fields,
-            failed_files=findings.failed_files,
-            skipped_files=findings.skipped_files,
+            failed_files=list(findings.diagnostics.failed_files),
+            skipped_files=list(findings.diagnostics.skipped_files),
+            dropped_diagnostics=findings.diagnostics.dropped,
             dropped_locations=list(self._dropped_locations),
         )

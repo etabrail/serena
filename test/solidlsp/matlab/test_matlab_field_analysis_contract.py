@@ -164,6 +164,86 @@ def test_matlab_field_analysis_preserves_non_content_modified_errors(
     assert exc_info.value.__cause__ is transport_error
 
 
+@pytest.mark.parametrize("operation", ["field_path", "sampled", "counts"])
+@pytest.mark.parametrize("outcome", ["analyzed", "unsupported"])
+def test_matlab_field_file_diagnostics(tmp_path: pathlib.Path, operation: _FieldRequest, outcome: str) -> None:
+    """Keep coverage when project rules exclude file diagnostics in a second workspace."""
+    from serena.repl.api.lsp_api import LspFieldPathUsages, LspFieldPathUsagesRenderer, LspStructShape, LspStructShapeRenderer
+
+    # include both kinds of ignored diagnostic and an admitted failure
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    hidden = extra / "hiddenLarge.m"
+    hidden.write_text("v = 1;\n" * 100, encoding="utf-8")
+    hidden_failure = extra / "hiddenFailure.m"
+    visible = tmp_path / "repo" / "failed.m"
+    payload: dict[str, Any] = {
+        "outcome": outcome,
+        "failedFiles": [visible.as_uri(), hidden_failure.as_uri()],
+        "skippedFiles": [hidden.as_uri()],
+    }
+    ls, _, src = _make_scripted_adapter(tmp_path, [Request.Result(payload=payload)])
+    ls._abs_workspace_folders_all.append(str(extra))
+    cast(Any, ls).is_ignored_path = Mock(side_effect=lambda path, **kwargs: path in {hidden.name, hidden_failure.name})
+
+    # include only the queried source in the revision table
+    dimensions = ["producer", "reader", "existence_check"] if operation == "field_path" else ["produced", "consumed"]
+    if outcome == "unsupported":
+        payload["reason"] = "Selection is unsupported."
+    else:
+        payload.update(
+            workspaceScope="closed_world_indexed_workspace",
+            coverageCauses=[{"kind": kind, "affects": dimensions} for kind in ("failed_files", "skipped_files")],
+            sources=[{"uri": src.as_uri(), "lifecycleState": "closed", "rawByteSha256": hashlib.sha256(src.read_bytes()).hexdigest()}],
+            query={
+                "sourceId": 0,
+                "rootVariable": "cfg",
+                "segments": ["sentinelField"],
+                "range": {"start": {"line": 2, "character": 12}, "end": {"line": 2, "character": 25}},
+                "enclosingScope": "demo",
+                "origins": [],
+            },
+            unresolvedCandidateCount=0,
+            unresolvedCandidates=[],
+        )
+        if operation != "counts":
+            payload["siteContexts"] = []
+        if operation == "field_path":
+            payload.update(producers=[], readers=[], existenceChecks=[])
+        else:
+            payload.update(maxDepth=4, truncatedByDepth=False, fields={})
+
+    # distinguish a dropped diagnostic from a dropped occurrence
+    target = _capture_target(ls, "demo.m", 2, 12)
+    if operation == "field_path":
+        result = ls.request_field_path_usages_with_status(target)
+        rendered = LspFieldPathUsages(result, LspFieldPathUsagesRenderer(Mock(), 10_000)).represent()
+    else:
+        result = ls.request_struct_shape_with_status(target, site_mode=operation)
+        rendered = LspStructShape(result, LspStructShapeRenderer(Mock(), 10_000)).represent()
+    assert result.failed_files == [visible.name]
+    assert result.skipped_files == []
+    assert [(d.kind, d.reason) for d in result.dropped_diagnostics] == [("failed_files", "ignored_path"), ("skipped_files", "ignored_path")]
+    assert result.dropped_locations == [] and result.coverage.filtered_occurrence_count == 0
+    assert result.status == ("partial" if outcome == "analyzed" else "unsupported")
+    if outcome == "analyzed":
+        assert [(c.kind, list(c.affects)) for c in result.coverage.causes] == [(k, dimensions) for k in ("failed_files", "skipped_files")]
+
+    warning, body = rendered.split("\n", 1)
+    assert "dropped_diagnostics=2" in warning
+    assert hidden.name not in rendered and hidden_failure.name not in rendered
+    details = json.loads(body)
+    assert details["failed_files"] == [visible.name]
+    assert details["dropped_diagnostics_count"] == 2
+    assert details["dropped_diagnostics"] == [
+        {"kind": "failed_files", "reason": "ignored_path", "count": 1},
+        {"kind": "skipped_files", "reason": "ignored_path", "count": 1},
+    ]
+    if outcome == "unsupported":
+        assert payload["reason"] not in warning
+        assert details["unsupported_reason"] == payload["reason"]
+
+
 def _check_field_path_coverage(result: FieldPathUsagesResult, size: int) -> None:
     """Check coverage of all candidates and the exact locations retained in the sample."""
     from serena.repl.api.lsp_api import LspFieldPathUsages, LspFieldPathUsagesRenderer

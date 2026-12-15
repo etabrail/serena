@@ -13,7 +13,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from serena.repl.api.lsp_api import LspApi
+from serena.repl.api.lsp_api import LspApi, LspOutgoingCalls
 from serena.symbol import LanguageServerSymbolLocation, LanguageServerSymbolRetriever
 from serena.tools.symbol_tools import FindImplementationsTool
 from serena.util.text_utils import MatchedConsecutiveLines
@@ -26,6 +26,7 @@ from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import (
     BoundPositionTarget,
     ExternalNavigationTarget,
+    LocalDefinitionCandidate,
     NavigationEntity,
     NavigationPosition,
     ResolvedCallSite,
@@ -2082,6 +2083,116 @@ def _make_non_bmp_caller_code_info() -> dict[str, Any]:
     }
 
 
+def _query_outgoing_calls(
+    tmp_path: pathlib.Path,
+    sources: dict[pathlib.Path, str],
+    path_map: dict[str, pathlib.Path],
+    ignored_paths: list[str],
+    budget: int,
+) -> LspOutgoingCalls:
+    """Run one outgoing request with dependencies in a second workspace."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    root = tmp_path / "repo"
+    extra = tmp_path / "extra"
+    for path, text in sources.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+
+    # apply the project policy to the same server evidence
+    ls, stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload={
+            "workspaceRootUri": root.as_uri(),
+            "workspaceFolderUris": [root.as_uri(), extra.as_uri()],
+            "indexWorkspace": True,
+            "files": [{"uri": path.as_uri(), "source": text, "lifecycleState": "closed"} for path, text in sources.items()],
+            "pathMap": {name: path.as_uri() for name, path in path_map.items()},
+        },
+        stdio_harness=harness,
+        server_package_json=package,
+        ignored_paths=ignored_paths,
+    )
+    try:
+        ls.start()
+        answer = _make_navigation_api(ls).find_outgoing_calls("main.m", "name", "/main", max_answer_chars=budget)
+    finally:
+        ls.stop()
+
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    assert stats["totalCustomRpcCount"] == 1
+    assert stats["outcomes"] == [{"method": "matlab/resolveOutgoingCalls", "kind": "result", "outcome": "analyzed"}]
+    return answer
+
+
+@pytest.mark.parametrize("ignored", [False, True], ids=["admitted", "ignored"])
+@pytest.mark.parametrize("missing", [False, True], ids=["resolved", "missing"])
+def test_runtime_matlab_outgoing_coverage(tmp_path: pathlib.Path, missing: bool, ignored: bool) -> None:
+    """Report unresolved calls and excluded targets once after project filtering."""
+    # resolve a helper in a second workspace, with an optional independent missing call
+    root = tmp_path / "repo"
+    extra = tmp_path / "extra"
+    helper = extra / "ignored" / "helper.m"
+    second_call = "    z = MetaOnly();\n" if missing else ""
+    sources = {
+        root / "main.m": f"function y = main(x)\n    y = helper(x);\n{second_call}end\n",
+        helper: "function y = helper(x)\n    y = x + 1;\nend\n",
+    }
+    answer = _query_outgoing_calls(tmp_path, sources, {"helper": helper}, ["ignored/**"] if ignored else [], budget=60)
+    result = answer.result
+    issues = (["filtered_target"] if ignored else []) + (["not_found"] if missing else [])
+    assert [s.issue for s in result.sites if isinstance(s, UnresolvedCallSite)] == issues
+    assert [s.expression for s in result.sites if isinstance(s, ResolvedCallSite)] == ([] if ignored else ["helper"])
+    assert [d.reason for d in result.dropped_locations] == (["ignored_path"] if ignored else [])
+    warning = answer.completeness_warning
+    rendered = answer.represent()
+    assert len(rendered) <= 60
+    if not issues:
+        assert result.status == "complete" and warning is None
+        assert "complete" in rendered
+        return
+
+    assert result.status == "partial" and warning is not None
+    for summary in (warning, rendered):
+        assert summary.startswith("WARNING:") and "partial" in summary
+        assert summary.count(f"unresolved_sites={len(issues)}") == 1
+        if ignored:
+            assert summary.count("dropped_locations=1") == 1
+    for issue in issues:
+        assert warning.count(f"{issue}=1") == 1
+
+
+@pytest.mark.parametrize("ignored", [False, True], ids=["admitted", "ignored"])
+def test_runtime_matlab_outgoing_ambiguity(tmp_path: pathlib.Path, ignored: bool) -> None:
+    """Keep the ambiguity without disclosing a rejected candidate in the reason."""
+    root = tmp_path / "repo"
+    first = root / "+pkgA" / "helper.m"
+    second = tmp_path / "extra" / "+pkgB" / "helper.m"
+    sources = {
+        root / "main.m": "function y = main(x)\n    import pkgA.*\n    import pkgB.*\n    y = helper(x);\nend\n",
+        first: "function y = helper(x)\n    y = x + 1;\nend\n",
+        second: "function y = helper(x)\n    y = x + 2;\nend\n",
+    }
+    path_map = {"pkgA.helper": first, "pkgB.helper": second}
+    answer = _query_outgoing_calls(tmp_path, sources, path_map, ["+pkgB/**"] if ignored else [], budget=10_000)
+    result = answer.result
+    assert result.status == "partial"
+    assert [d.reason for d in result.dropped_locations] == (["ignored_path"] if ignored else [])
+    (site,) = result.sites
+    assert isinstance(site, UnresolvedCallSite) and site.issue == "ambiguous"
+    assert all(isinstance(c, LocalDefinitionCandidate) for c in site.candidates)
+    labels = ["pkgA.helper"] if ignored else list(path_map)
+    assert [c.label for c in site.candidates] == labels
+
+    rendered = answer.represent()
+    assert tmp_path.name not in rendered
+    if ignored:
+        assert "pkgB" not in rendered
+    (detail,) = json.loads(rendered.split("\n", 1)[1])["unresolved_sites"]
+    assert detail["candidates"] == labels
+    assert detail["issue"] == "ambiguous" and detail["reason"] == site.reason
+
+
 def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
     """
     Paired outgoing-calls contract over real framed stdio using the shared navigation vectors:
@@ -2428,11 +2539,13 @@ def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
                 name_path="UnsupportedCls",
             )
             assert cls_res.status == "unsupported"
+            assert cls_res.unsupported_reason and cls_res.unsupported_reason.strip()
             fn_as_script = retriever.find_outgoing_calls(
                 relative_file_path=helper_spec["relativePath"],
                 caller_kind="script",
             )
             assert fn_as_script.status == "unsupported"
+            assert fn_as_script.unsupported_reason and fn_as_script.unsupported_reason.strip()
 
             # Verify no closed caller was opened before opening openV0Script.m
             stats_before_open = json.loads(stats_path.read_text(encoding="utf-8"))

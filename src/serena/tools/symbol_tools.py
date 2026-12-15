@@ -359,8 +359,10 @@ class FindOutgoingCallsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         :param name_path: required non-blank symbol name path when `caller_kind="name"`; forbidden when `caller_kind="script"`.
         :param include_external: whether to include external/toolbox/builtin callees in the output.
             Default False (distinct external callee count is still reported; hiding externals does not downgrade status).
-        :param max_answer_chars: max result length; -1 for default.
-        :return: compact JSON of workspace callees, optional external callees, and unresolved call sites.
+        :param max_answer_chars: maximum answer length including the warning. Use -1 for the default.
+            A partial or unsupported result needs at least eight characters.
+        :return: workspace callees, optional external callees and unresolved sites in JSON.
+            Short answers give priority to status and counts.
         """
         relative_path = self._sanitize_input_param(relative_path)
         return (

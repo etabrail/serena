@@ -229,6 +229,11 @@ class TestReplExecution:
         assert "site_mode: Literal['counts', 'sampled']" in shape_info
         assert "fields: dict[str, StructShapeFieldNode]" in shape_info
 
+    def test_outgoing_result_help_describes_derived_values(self, repl: SerenaRepl) -> None:
+        info = repl.execute('s.info("lsp.AuthoritativeOutgoingResult")')
+        assert "status: Literal['complete', 'partial', 'unsupported']" in info
+        assert "unresolved_sites: tuple[UnresolvedCallSite, ...]" in info
+
     def test_contained_types_are_documented_once_per_session(self, repl: SerenaRepl) -> None:
         session = SerenaSession("test")
 

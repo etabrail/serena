@@ -66,7 +66,6 @@ from solidlsp.navigation import (
     NavigationRange,
     OutgoingCallTargetKind,
     ResolvedCallSite,
-    UnresolvedCallSite,
 )
 from solidlsp.symbol_source import StaleSymbolSourceError, SymbolSourceSnapshot, SymbolSourceVerifier, VerifiedSourceView
 
@@ -788,6 +787,53 @@ class LspDiagnosticsRenderer(Renderer[LspDiagnostics]):
 
 
 @dataclass(frozen=True)
+class _AnalysisAnswer:
+    """Fit the warning and evidence together, with whole facts for short answers."""
+
+    status: str
+    warning: str | None
+    facts: tuple[str, ...]
+    standalone: str | None = None
+
+    @classmethod
+    def unsupported(cls, reason: str, dropped_diagnostics: int = 0) -> "_AnalysisAnswer":
+        """Show the explanation once, in the JSON body or in a standalone warning."""
+        facts = (f"dropped_diagnostics={dropped_diagnostics}",) if dropped_diagnostics else ()
+        warning = " ".join(("WARNING: unsupported", *facts))
+        return cls("unsupported", warning, facts, f"{warning} {' '.join(reason.split())}")
+
+    def fit(self, budget: int, bodies: Iterator[str]) -> str:
+        """Preserve the warning and the most detailed result that fits the answer limit."""
+        if budget <= 0:
+            raise ValueError(f"max_answer_chars must be positive, got {budget}")
+        if self.status != "complete" and budget < len("WARNING:"):
+            raise ValueError("max_answer_chars must be at least 8 for analysis warnings.")
+
+        warning = self.warning
+        prefix = f"{warning}\n" if warning else ""
+        text = f"WARNING: {self.status}" if warning else self.status
+        # each JSON body already contains all coverage facts
+        compact_answer = None
+        for body in bodies:
+            if len(prefix) + len(body) <= budget:
+                return prefix + body
+            if warning and compact_answer is None and len(text) + 1 + len(body) <= budget:
+                compact_answer = f"{text}\n{body}"
+        if compact_answer is not None:
+            return compact_answer
+        if self.standalone and len(self.standalone) <= budget:
+            return self.standalone
+
+        # retain the status and as many whole coverage facts as fit
+        if len(text) > budget:
+            return "WARNING:" if warning else self.status[:budget]
+        for part in self.facts:
+            if len(text) + 1 + len(part) <= budget:
+                text += " " + part
+        return text
+
+
+@dataclass(frozen=True)
 class _FieldAnswer:
     """Coverage, admitted examples and final answer length for a field analysis."""
 
@@ -810,6 +856,8 @@ class _FieldAnswer:
             "unresolved_candidates_retained": len(res.unresolved_candidates),
             "filtered_occurrence_count": res.coverage.filtered_occurrence_count,
         }
+        if res.dropped_diagnostics:
+            data["dropped_diagnostics_count"] = len(res.dropped_diagnostics)
         if res.coverage.unsupported_reason:
             data["unsupported_reason"] = res.coverage.unsupported_reason
         if isinstance(res, StructShapeResult):
@@ -858,6 +906,11 @@ class _FieldAnswer:
             data["failed_files"] = list(res.failed_files)
         if res.skipped_files:
             data["skipped_files"] = list(res.skipped_files)
+        if res.dropped_diagnostics:
+            counts = Counter((d.kind, d.reason) for d in res.dropped_diagnostics)
+            data["dropped_diagnostics"] = [
+                {"kind": kind, "reason": reason, "count": count} for (kind, reason), count in sorted(counts.items())
+            ]
         if res.dropped_locations:
             data["dropped_locations_count"] = len(res.dropped_locations)
             data["dropped_locations"] = [{"reason": d.reason} for d in res.dropped_locations]
@@ -884,18 +937,17 @@ class _FieldAnswer:
             yield f"failed_files={len(res.failed_files)}"
         if res.skipped_files:
             yield f"skipped_files={len(res.skipped_files)}"
+        if res.dropped_diagnostics:
+            yield f"dropped_diagnostics={len(res.dropped_diagnostics)}"
         for cause in res.coverage.causes:
             if cause.kind not in {"unresolved_candidates", "field_limit", "failed_files", "skipped_files"}:
                 yield cause.kind
 
     def _warning(self) -> str | None:
-        """Describe the coverage of this answer or explain why analysis is unavailable."""
+        """Describe the coverage of an analyzed result."""
         res = self.result
         if res.status == "complete":
             return None
-        if res.status == "unsupported":
-            reason = " ".join((res.coverage.unsupported_reason or "").split())
-            return f"WARNING: unsupported {reason}".rstrip()
         if isinstance(res, FieldPathUsagesResult):
             label = "Field-path"
             categories = [
@@ -910,31 +962,11 @@ class _FieldAnswer:
         return f"WARNING: {label} results are {res.status} ({details})"
 
     def fit(self, budget: int, bodies: Iterator[str]) -> str:
-        """Preserve the warning and the most detailed result that fits the answer limit."""
+        """Give coverage facts priority over known occurrence counts."""
         res = self.result
-        if budget <= 0:
-            raise ValueError(f"max_answer_chars must be positive, got {budget}")
-        if res.status != "complete" and budget < len("WARNING:"):
-            raise ValueError("max_answer_chars must be at least 8 for field analysis warnings.")
+        if res.coverage.unsupported_reason is not None:
+            return _AnalysisAnswer.unsupported(res.coverage.unsupported_reason, len(res.dropped_diagnostics)).fit(budget, bodies)
 
-        warning = self._warning()
-        prefix = f"{warning}\n" if warning else ""
-        text = f"WARNING: {res.status}" if warning else res.status
-        # each JSON body already contains all coverage facts
-        compact_answer = None
-        for body in bodies:
-            if len(prefix) + len(body) <= budget:
-                return prefix + body
-            if warning and compact_answer is None and len(text) + 1 + len(body) <= budget:
-                compact_answer = f"{text}\n{body}"
-        if compact_answer is not None:
-            return compact_answer
-        if warning and len(warning) <= budget:
-            return warning
-
-        # retain the status and as many whole coverage facts as fit
-        if len(text) > budget:
-            return "WARNING:" if warning else res.status[:budget]
         parts = list(self._summary())
         if isinstance(res, FieldPathUsagesResult):
             parts.extend(
@@ -944,12 +976,8 @@ class _FieldAnswer:
                     f"existence_checks={len(res.existence_checks)}",
                 ]
             )
-        separator = " "
-        for part in parts:
-            if len(text) + len(separator) + len(part) <= budget:
-                text += separator + part
-                separator = ", "
-        return text
+        warning = self._warning()
+        return _AnalysisAnswer(res.status, warning, tuple(parts), standalone=warning).fit(budget, bodies)
 
 
 class LspFieldPathUsages(RepresentableViaRenderer):
@@ -1209,7 +1237,6 @@ class LspOutgoingCalls(RepresentableViaRenderer):
 
     result: AuthoritativeOutgoingResult
     include_external: bool
-    completeness_warning: str | None
 
     def __init__(
         self,
@@ -1217,12 +1244,33 @@ class LspOutgoingCalls(RepresentableViaRenderer):
         renderer: "LspOutgoingCallsRenderer",
         *,
         include_external: bool = False,
-        completeness_warning: str | None = None,
     ):
         super().__init__(renderer)
         self.result = result
         self.include_external = include_external
-        self.completeness_warning = completeness_warning
+        self.coverage_facts_ = tuple(self._coverage_facts())
+
+    @property
+    def completeness_warning(self) -> str | None:
+        """Coverage of the complete result before shortening the displayed answer."""
+        res = self.result
+        if res.status == "complete":
+            return None
+        if res.unsupported_reason is not None:
+            return _AnalysisAnswer.unsupported(res.unsupported_reason).standalone
+        return f"WARNING: Outgoing-calls results are partial ({', '.join(self.coverage_facts_)})"
+
+    def _coverage_facts(self) -> Iterator[str]:
+        """Report unresolved sites separately from excluded edges and candidates."""
+        res = self.result
+        if res.unresolved_sites:
+            yield f"unresolved_sites={len(res.unresolved_sites)}"
+        if res.dropped_locations:
+            yield f"dropped_locations={len(res.dropped_locations)}"
+        for issue, count in sorted(Counter(s.issue for s in res.unresolved_sites).items()):
+            yield f"{issue}={count}"
+        for reason, count in sorted(Counter(d.reason for d in res.dropped_locations).items()):
+            yield f"{reason}={count}"
 
 
 class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
@@ -1252,63 +1300,44 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
                 file_key = target.uri.lower()
         return (target.origin, target.qualified_name, target.kind, file_key)
 
-    @classmethod
-    def _group_sites(
-        cls,
-        res: AuthoritativeOutgoingResult,
-    ) -> tuple[
-        list[tuple[NavigationEntity, OutgoingCallTargetKind, list[tuple[ResolvedCallSite, CallEdge]]]],
-        list[tuple[ExternalNavigationTarget, OutgoingCallTargetKind, list[tuple[ResolvedCallSite, CallEdge]]]],
-        list[UnresolvedCallSite],
-    ]:
-        workspace_order: list[str] = []
-        workspace_map: dict[str, tuple[NavigationEntity, OutgoingCallTargetKind, list[tuple[ResolvedCallSite, CallEdge]]]] = {}
-        external_order: list[tuple[str, str, str, str | None]] = []
-        external_map: dict[
+    @dataclass
+    class _Groups:
+        """Callee identities in first occurrence order for one rendering."""
+
+        workspace: dict[str, tuple[NavigationEntity, OutgoingCallTargetKind, list[tuple[ResolvedCallSite, CallEdge]]]]
+        external: dict[
             tuple[str, str, str, str | None],
             tuple[ExternalNavigationTarget, OutgoingCallTargetKind, list[tuple[ResolvedCallSite, CallEdge]]],
-        ] = {}
-        unresolved: list[UnresolvedCallSite] = []
+        ]
 
+    @classmethod
+    def _group_sites(cls, res: AuthoritativeOutgoingResult) -> _Groups:
+        groups = cls._Groups(workspace={}, external={})
         for site in res.sites:
-            if isinstance(site, UnresolvedCallSite):
-                unresolved.append(site)
+            if not isinstance(site, ResolvedCallSite):
                 continue
             for edge in site.edges:
                 if isinstance(edge.target, NavigationEntity):
-                    key = edge.target.id
-                    if key not in workspace_map:
-                        workspace_order.append(key)
-                        workspace_map[key] = (edge.target, edge.target_kind, [])
-                    workspace_map[key][2].append((site, edge))
+                    entries = groups.workspace.setdefault(edge.target.id, (edge.target, edge.target_kind, []))[2]
                 else:
-                    ext_key = cls._external_target_group_key(edge.target)
-                    if ext_key not in external_map:
-                        external_order.append(ext_key)
-                        external_map[ext_key] = (edge.target, edge.target_kind, [])
-                    external_map[ext_key][2].append((site, edge))
-
-        return (
-            [workspace_map[k] for k in workspace_order],
-            [external_map[k] for k in external_order],
-            unresolved,
-        )
+                    key = cls._external_target_group_key(edge.target)
+                    entries = groups.external.setdefault(key, (edge.target, edge.target_kind, []))[2]
+                entries.append((site, edge))
+        return groups
 
     def _serialize_site_entry(
         self,
         site: ResolvedCallSite,
         edge: CallEdge,
         *,
-        include_expressions: bool,
-        include_full_ranges: bool,
+        detailed: bool,
     ) -> dict[str, Any]:
         entry: dict[str, Any] = {}
-        if include_full_ranges:
+        if detailed:
             entry["range"] = self._serialize_range(site.range)
+            entry["expression"] = site.expression
         else:
             entry["line"] = site.range.start.line
-        if include_expressions:
-            entry["expression"] = site.expression
         entry["edge_kind"] = edge.edge_kind
         entry["is_virtual_dispatch"] = edge.is_virtual_dispatch
         return entry
@@ -1319,8 +1348,7 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
         target_kind: OutgoingCallTargetKind,
         entries: list[tuple[ResolvedCallSite, CallEdge]],
         *,
-        include_expressions: bool,
-        include_full_ranges: bool,
+        detailed: bool,
     ) -> dict[str, Any]:
         return {
             "entity_id": entity.id,
@@ -1330,15 +1358,7 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
             "kind": target_kind,
             "line": entity.selection_range.start.line,
             "body_lines": [entity.range.start.line, entity.range.end.line],
-            "sites": [
-                self._serialize_site_entry(
-                    site,
-                    edge,
-                    include_expressions=include_expressions,
-                    include_full_ranges=include_full_ranges,
-                )
-                for site, edge in entries
-            ],
+            "sites": [self._serialize_site_entry(site, edge, detailed=detailed) for site, edge in entries],
         }
 
     def _serialize_external_group(
@@ -1347,22 +1367,13 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
         target_kind: OutgoingCallTargetKind,
         entries: list[tuple[ResolvedCallSite, CallEdge]],
         *,
-        include_expressions: bool,
-        include_full_ranges: bool,
+        detailed: bool,
     ) -> dict[str, Any]:
         entry: dict[str, Any] = {
             "origin": target.origin,
             "qualified_name": target.qualified_name,
             "kind": target_kind,
-            "sites": [
-                self._serialize_site_entry(
-                    site,
-                    edge,
-                    include_expressions=include_expressions,
-                    include_full_ranges=include_full_ranges,
-                )
-                for site, edge in entries
-            ],
+            "sites": [self._serialize_site_entry(site, edge, detailed=detailed) for site, edge in entries],
         }
         if isinstance(target, FileExternalTarget):
             entry["uri"] = target.uri
@@ -1371,18 +1382,14 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
     def _build_payload(
         self,
         obj: LspOutgoingCalls,
+        groups: _Groups,
         *,
-        include_expressions: bool,
-        include_full_ranges: bool,
-        include_external: bool,
+        detailed: bool,
     ) -> dict[str, Any]:
         res = obj.result
-        workspace_groups, external_groups, unresolved_sites = self._group_sites(res)
-        payload: dict[str, Any] = {
-            "status": res.status,
-        }
-        if res.reason:
-            payload["reason"] = res.reason
+        payload: dict[str, Any] = {"status": res.status}
+        if res.unsupported_reason is not None:
+            return {**payload, "unsupported_reason": res.unsupported_reason}
         if res.caller is not None:
             caller_dict: dict[str, Any] = {
                 "entity_id": res.caller.id,
@@ -1402,34 +1409,31 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
                 entity,
                 target_kind,
                 entries,
-                include_expressions=include_expressions,
-                include_full_ranges=include_full_ranges,
+                detailed=detailed,
             )
-            for entity, target_kind, entries in workspace_groups
+            for entity, target_kind, entries in groups.workspace.values()
         ]
-        payload["external_callees_count"] = len(external_groups)
-        if include_external:
+        payload["external_callees_count"] = len(groups.external)
+        if obj.include_external:
             payload["external_callees"] = [
                 self._serialize_external_group(
                     target,
                     target_kind,
                     entries,
-                    include_expressions=include_expressions,
-                    include_full_ranges=include_full_ranges,
+                    detailed=detailed,
                 )
-                for target, target_kind, entries in external_groups
+                for target, target_kind, entries in groups.external.values()
             ]
-        if unresolved_sites:
+        if res.unresolved_sites:
             unresolved_list: list[dict[str, Any]] = []
-            for u in unresolved_sites:
+            for u in res.unresolved_sites:
                 u_dict: dict[str, Any] = {
                     "line": u.range.start.line,
                     "issue": u.issue,
                     "reason": u.reason,
                 }
-                if include_full_ranges:
+                if detailed:
                     u_dict["range"] = self._serialize_range(u.range)
-                if include_expressions:
                     u_dict["expression"] = u.expression
                 if u.candidates:
                     u_dict["candidates"] = [c.label for c in u.candidates]
@@ -1441,85 +1445,42 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
             payload["dropped_locations"] = [{"reason": d.reason} for d in res.dropped_locations]
         return payload
 
-    def render(self, obj: LspOutgoingCalls) -> str:
+    def _bodies(self, obj: LspOutgoingCalls, groups: _Groups) -> Iterator[str]:
+        """Reduce the site detail without changing which callees contribute to the result."""
         res = obj.result
-        workspace_groups, external_groups, unresolved_sites = self._group_sites(res)
-        warning = obj.completeness_warning
-        warning_prefix = f"{warning}\n" if warning else ""
+        yield self._to_json(self._build_payload(obj, groups, detailed=True))
+        if res.caller is None:
+            return
+        yield self._to_json(self._build_payload(obj, groups, detailed=False))
 
-        full_json = self._to_json(
-            self._build_payload(
-                obj,
-                include_expressions=True,
-                include_full_ranges=True,
-                include_external=obj.include_external,
-            )
-        )
-        result = f"{warning_prefix}{full_json}"
-
-        def make_compact_without_ranges_and_expressions() -> str:
-            compact_json = self._to_json(
-                self._build_payload(
-                    obj,
-                    include_expressions=False,
-                    include_full_ranges=False,
-                    include_external=obj.include_external,
-                )
-            )
-            return f"{warning_prefix}Compact outgoing calls:\n{compact_json}"
-
-        def make_workspace_summary() -> str:
-            summary: dict[str, Any] = {
-                "status": res.status,
-                "caller": (res.caller.qualified_name or res.caller.name_path) if res.caller is not None else None,
-                "workspace_callees": [
-                    {
-                        "entity_id": entity.id,
-                        "qualified_name": entity.qualified_name or entity.name_path,
-                        "relative_path": entity.relative_path,
-                        "call_sites": len(entries),
-                    }
-                    for entity, _target_kind, entries in workspace_groups
-                ],
-                "external_callees_count": len(external_groups),
-                "unresolved_sites_count": len(unresolved_sites),
-            }
-            if unresolved_sites:
-                summary["unresolved_sites"] = [{"line": u.range.start.line, "issue": u.issue, "reason": u.reason} for u in unresolved_sites]
-            if res.dropped_locations:
-                summary["dropped_locations_count"] = len(res.dropped_locations)
-            if res.reason:
-                summary["reason"] = res.reason
-            return f"{warning_prefix}Outgoing calls summary:\n{self._to_json(summary)}"
-
-        def make_minimal_summary() -> str:
-            caller_part = f" for {res.caller.qualified_name or res.caller.name_path}" if res.caller is not None else ""
-            unresolved_part = ""
-            if unresolved_sites:
-                issues = ", ".join(f"L{u.range.start.line}:{u.issue}" for u in unresolved_sites)
-                unresolved_part = f" unresolved=[{issues}]"
-            dropped_part = f", dropped_locations={len(res.dropped_locations)}" if res.dropped_locations else ""
-            return (
-                f"{warning_prefix}Outgoing calls{caller_part} (status={res.status}): "
-                f"workspace_callees={len(workspace_groups)}, "
-                f"external_callees={len(external_groups)}, "
-                f"unresolved_sites={len(unresolved_sites)}{dropped_part}.{unresolved_part}"
-            )
-
-        rendered = self._limit_length(
-            result,
-            shortened_result_factories=[
-                make_compact_without_ranges_and_expressions,
-                make_workspace_summary,
-                make_minimal_summary,
+        # retain callee counts and per-site issues when full evidence does not fit
+        summary = {
+            "status": res.status,
+            "caller": res.caller.qualified_name or res.caller.name_path,
+            "workspace_callees": [
+                {
+                    "entity_id": entity.id,
+                    "qualified_name": entity.qualified_name or entity.name_path,
+                    "relative_path": entity.relative_path,
+                    "call_sites": len(entries),
+                }
+                for entity, _, entries in groups.workspace.values()
             ],
-        )
-        # Always preserve redacted completeness warning, status, counts, and unresolved site issues even under tiny budgets
-        if f'"status": "{res.status}"' not in rendered and f"(status={res.status})" not in rendered:
-            return f"{make_minimal_summary()}\n{rendered}"
-        if warning and warning not in rendered:
-            return f"{warning}\n{rendered}"
-        return rendered
+            "external_callees_count": len(groups.external),
+            "unresolved_sites_count": len(res.unresolved_sites),
+            "dropped_locations_count": len(res.dropped_locations),
+            "unresolved_sites": [{"line": site.range.start.line, "issue": site.issue} for site in res.unresolved_sites],
+        }
+        yield self._to_json(summary)
+
+    def render(self, obj: LspOutgoingCalls) -> str:
+        groups = self._group_sites(obj.result)
+        if obj.result.unsupported_reason is not None:
+            answer = _AnalysisAnswer.unsupported(obj.result.unsupported_reason)
+        else:
+            facts = (*obj.coverage_facts_, f"workspace_callees={len(groups.workspace)}", f"external_callees={len(groups.external)}")
+            answer = _AnalysisAnswer(obj.result.status, obj.completeness_warning, facts)
+        return answer.fit(self._get_max_answer_chars(), self._bodies(obj, groups))
 
 
 def _is_not_low_level(symbol: LanguageServerSymbol) -> bool:
@@ -2204,25 +2165,6 @@ class LspApi(FacadeApi):
         renderer = LspStructShapeRenderer(self._agent, max_answer_chars)
         return LspStructShape(result, renderer)
 
-    @staticmethod
-    def _format_outgoing_calls_completeness_warning(result: AuthoritativeOutgoingResult) -> str | None:
-        if result.status == "complete":
-            return None
-        unresolved_count = sum(1 for s in result.sites if isinstance(s, UnresolvedCallSite))
-        details: list[str] = []
-        if unresolved_count:
-            details.append(f"unresolved_sites={unresolved_count}")
-        if result.dropped_locations:
-            details.append(f"dropped_locations={len(result.dropped_locations)}")
-        detail_str = f" ({', '.join(details)})" if details else ""
-        reason_str = ""
-        if result.reason:
-            compact_reason = " ".join(result.reason.split())
-            if len(compact_reason) > 240:
-                compact_reason = f"{compact_reason[:237]}..."
-            reason_str = f": {compact_reason}"
-        return f"WARNING: Outgoing-calls results are {result.status}{detail_str}{reason_str}"
-
     @facade_method(uses_project_server=True, corresponding_tool=FindOutgoingCallsTool)
     def find_outgoing_calls(
         self,
@@ -2241,8 +2183,10 @@ class LspApi(FacadeApi):
         :param name_path: required non-blank name path when ``caller_kind="name"``; must be ``None``
             when ``caller_kind="script"``. The legacy ``"<file>"`` sentinel is rejected.
         :param include_external: whether to include external/toolbox/builtin callees in the output. Default False.
-        :param max_answer_chars: max result length; -1 for default.
-        :return: structured outgoing-calls results with completeness metadata.
+        :param max_answer_chars: maximum answer length including the warning. Use -1 for the default.
+            A partial or unsupported result needs at least eight characters.
+        :return: outgoing calls with completeness computed after project filtering. Shortening the displayed
+            answer preserves all admitted sites in the result.
         """
         if caller_kind == "name":
             if not isinstance(name_path, str) or not name_path.strip():
@@ -2264,13 +2208,7 @@ class LspApi(FacadeApi):
             name_path=name_path,
         )
         renderer = LspOutgoingCallsRenderer(self._agent, max_answer_chars)
-        completeness_warning = self._format_outgoing_calls_completeness_warning(result)
-        return LspOutgoingCalls(
-            result,
-            renderer,
-            include_external=include_external,
-            completeness_warning=completeness_warning,
-        )
+        return LspOutgoingCalls(result, renderer, include_external=include_external)
 
     @facade_method(uses_project_server=True, corresponding_tool=FindDeclarationTool)
     def find_declaration(
