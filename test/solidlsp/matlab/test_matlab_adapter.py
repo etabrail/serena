@@ -33,7 +33,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 12}},
+        "experimental": {"matlabAnalysisProtocol": {"version": 13}},
     }
     caps.update(overrides)
     return caps
@@ -336,7 +336,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 12}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 13}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -404,7 +404,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v12_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_v13_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -461,68 +461,15 @@ def test_matlab_protocol_handshake_accepts_v12_and_serves_workspace_configuratio
             },
             "matlabAnalysisProtocol",
         ),
+        *[
+            (
+                {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": version}})},
+                "expected exact version 13",
+            )
+            for version in (*range(1, 13), 14, True, "13", 13.5)
+        ],
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 1}})},
-            "expected exact version 12",
-        ),
-        (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 2}})},
-            "expected exact version 12",
-        ),
-        (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 3}})},
-            "expected exact version 12",
-        ),
-        (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 4}})},
-            "expected exact version 12",
-        ),
-        (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 5}})},
-            "expected exact version 12",
-        ),
-        (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 6}})},
-            "expected exact version 12",
-        ),
-        (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 7}})},
-            "expected exact version 12",
-        ),
-        (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 8}})},
-            "expected exact version 12",
-        ),
-        (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 9}})},
-            "expected exact version 12",
-        ),
-        (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 10}})},
-            "expected exact version 12",
-        ),
-        (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 11}})},
-            "expected exact version 12",
-        ),
-        (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 13}})},
-            "expected exact version 12",
-        ),
-        (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": True}})},
-            "expected exact version 12",
-        ),
-        (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "12"}})},
-            "expected exact version 12",
-        ),
-        (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 12.5}})},
-            "expected exact version 12",
-        ),
-        (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 12, "extra": True}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 13, "extra": True}})},
             "malformed",
         ),
         (
@@ -2617,7 +2564,7 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
         {"status": "bogus", "entities": [], "sources": []},
         {"status": "resolved", "declarationIds": [], "entities": [], "sources": []},
         {"status": "external", "reason": "missing externalTarget", "entities": [], "sources": []},
-        # Deliberately untagged v8 externalTarget MUST fail closed under v12
+        # Deliberately untagged v8 externalTarget MUST fail closed under v13
         {
             "status": "external",
             "reason": "untagged v8 target",
@@ -5137,6 +5084,136 @@ def test_symbol_query_rejects_incomplete_source_revision(
         ls.request_symbol_query(query)
 
 
+def test_symbol_body_requires_exact_admitted_revision(tmp_path: pathlib.Path) -> None:
+    """A result cannot borrow a snapshot through a matching path or a previous revision."""
+    from dataclasses import replace
+
+    from solidlsp.ls import CatalogSymbolRecord, SymbolQueryResult
+    from solidlsp.ls_exceptions import StaleSymbolSourceError
+    from solidlsp.symbol_source import DiskSourceEvidence, SymbolSourceSnapshot
+
+    ls, _, root = _setup_refs_with_status_server(tmp_path)
+    file = root / "main.m"
+    file.write_bytes(b"function main()\nend\n")
+    uri = file.as_uri()
+    alias = uri.replace("main.m", "%6Dain.m")
+    snapshot = SymbolSourceSnapshot(
+        uri=uri,
+        absolute_path=str(file),
+        relative_path=file.name,
+        evidence=DiskSourceEvidence(raw_byte_sha256=_make_closed_source_record(file)["rawByteSha256"]),
+    )
+    location: ls_types.Range = {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}}
+    symbol = CatalogSymbolRecord(
+        id="one",
+        name="main",
+        kind=ls_types.SymbolKind.Function,
+        uri=uri,
+        name_path="main",
+        container_name="",
+        absolute_path=str(file),
+        relative_path=file.name,
+        range=location,
+        selection_range=location,
+    )
+    result = SymbolQueryResult(
+        status="complete",
+        scope_kind="file",
+        view="physical",
+        depth=0,
+        matched_root_ids=["one"],
+        symbols=[symbol],
+        sources=[replace(snapshot, uri=alias)],
+    )
+    with pytest.raises(StaleSymbolSourceError):
+        ls.materialize_symbol_query_result(result, include_body=True)
+
+    stale = replace(snapshot, uri=alias, evidence=DiskSourceEvidence(raw_byte_sha256="0" * 64))
+    other = replace(symbol, id="two", uri=alias)
+    conflicting = replace(result, matched_root_ids=["one", "two"], symbols=[symbol, other], sources=[snapshot, stale])
+    for include_body in (False, True):
+        with pytest.raises(StaleSymbolSourceError):
+            ls.materialize_symbol_query_result(conflicting, include_body=include_body)
+
+    # materialization must also reject inconsistent results supplied directly by callers
+    duplicate = replace(snapshot, evidence=stale.evidence)
+    for sources in ([duplicate, snapshot], [snapshot, duplicate]):
+        with pytest.raises(StaleSymbolSourceError):
+            ls.materialize_symbol_query_result(replace(result, sources=sources), include_body=False)
+
+    wrong_file = root / "other.m"
+    wrong_file.write_bytes(b"function test()\nend\n")
+    misplaced = replace(
+        snapshot,
+        absolute_path=str(wrong_file),
+        relative_path=wrong_file.name,
+        evidence=DiskSourceEvidence(raw_byte_sha256=_make_closed_source_record(wrong_file)["rawByteSha256"]),
+    )
+    with pytest.raises(StaleSymbolSourceError):
+        ls.materialize_symbol_query_result(replace(result, sources=[misplaced]), include_body=True)
+    misplaced_symbol = replace(symbol, absolute_path=str(wrong_file), relative_path=wrong_file.name)
+    with pytest.raises(StaleSymbolSourceError, match="Source path does not match symbol"):
+        ls.materialize_symbol_query_result(replace(result, symbols=[misplaced_symbol], sources=[snapshot]), include_body=False)
+    with pytest.raises(StaleSymbolSourceError):
+        ls.materialize_symbol_query_result(replace(result, symbols=[misplaced_symbol], sources=[misplaced]), include_body=True)
+
+
+def test_symbol_query_rejects_duplicate_file_identities(tmp_path: pathlib.Path) -> None:
+    """Reject aliases before returning even a metadata-only result, regardless of root order."""
+    from solidlsp.ls import SymbolQuery, SymbolQueryAllSelector
+
+    ls, server, root = _setup_refs_with_status_server(tmp_path)
+    file = root / "main.m"
+    file.write_bytes(b"function main()\nend\nfunction local()\nend\n")
+    source = _make_closed_source_record(file)
+    uri = file.as_uri()
+    query = SymbolQuery(scope_kind="file", scope_relative_path=file.name, selector=SymbolQueryAllSelector(), view="physical")
+
+    def symbol(name: str, line: int, location: str) -> dict[str, Any]:
+        return {
+            "id": name,
+            "name": name,
+            "namePath": name,
+            "containerName": "",
+            "kind": int(ls_types.SymbolKind.Function),
+            "uri": location,
+            "range": {"start": {"line": line, "character": 0}, "end": {"line": line + 1, "character": 3}},
+            "selectionRange": {"start": {"line": line, "character": 9}, "end": {"line": line, "character": 9 + len(name)}},
+        }
+
+    reply = {
+        "status": "complete",
+        "scopeKind": "file",
+        "view": "physical",
+        "matchedRootIds": ["main", "local"],
+        "symbols": [symbol("main", 0, uri), symbol("local", 2, uri)],
+        "sources": [source],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    server.send_request.return_value = reply
+    result = ls.request_symbol_query(query)
+    assert len(result.sources) == 1
+    nodes = ls.materialize_symbol_query_result(result, include_body=True)
+    assert [node["name"] for node in nodes] == ["main", "local"]
+    assert all(node["source_snapshot"] == result.sources[0] for node in nodes)
+
+    aliases = [uri.replace("main.m", "%6Dain.m")]
+    if os.name == "nt":
+        aliases.append(uri.replace("main.m", "MAIN.m"))
+    for alias in aliases:
+        for digest in ("0" * 64, source["rawByteSha256"]):
+            for order in (["main", "local"], ["local", "main"]):
+                server.send_request.return_value = {
+                    **reply,
+                    "matchedRootIds": order,
+                    "symbols": [symbol("main", 0, uri), symbol("local", 2, alias)],
+                    "sources": [source, {**source, "uri": alias, "rawByteSha256": digest}],
+                }
+                with pytest.raises(SolidLSPException, match="duplicate source"):
+                    ls.request_symbol_query(query)
+
+
 def test_symbol_query_enforces_exact_source_shapes_and_version_bounds(tmp_path: pathlib.Path) -> None:
     """Verify public request_symbol_query accepts exact open/closed shapes and int32 boundaries,
     while rejecting obsolete open rawByteSha256, mixed variants, extra keys, and invalid versions.
@@ -5197,14 +5274,14 @@ def test_symbol_query_enforces_exact_source_shapes_and_version_bounds(tmp_path: 
             "skippedFiles": [],
         }
 
-    # 1. Valid closed and open records (including zero, int32 min/max, and integral JSON float)
+    # 1. Valid closed and open records (including zero and the int32 limits)
     mock_server.send_request.return_value = payload_with_source({"lifecycleState": "closed", "rawByteSha256": closed_sha})
     closed_res = ls.request_symbol_query(query)
     assert len(closed_res.sources) == 1
     assert isinstance(closed_res.sources[0], SymbolSourceSnapshot)
     assert closed_res.sources[0].evidence == DiskSourceEvidence(raw_byte_sha256=closed_sha)
 
-    for raw_ver, expected_ver in ((0, 0), (-2147483648, -2147483648), (2147483647, 2147483647), (2.0, 2)):
+    for raw_ver, expected_ver in ((0, 0), (-2147483648, -2147483648), (2147483647, 2147483647)):
         mock_server.send_request.return_value = payload_with_source(
             {"lifecycleState": "open", "openVersion": raw_ver, "textUtf8Sha256": open_sha}
         )
@@ -5212,6 +5289,17 @@ def test_symbol_query_enforces_exact_source_shapes_and_version_bounds(tmp_path: 
         assert len(open_res.sources) == 1
         assert open_res.sources[0].evidence == OpenSourceEvidence(open_version=expected_ver, text_utf8_sha256=open_sha)
         assert type(open_res.sources[0].evidence.open_version) is int
+
+    # reject invalid file identities even when the source and symbol agree on the URI
+    invalid_names = ("%0Ademo.m", "demo.m?x", "demo.m#L1", "%2e%2e/demo.m", "%ZZdemo.m", "%2Fdemo.m")
+    invalid_uris = [target_file.as_uri().replace("/demo.m", "/" + name) for name in invalid_names]
+    invalid_uris.extend(["file:////demo.m", "file://%2fsrv/share/demo.m"])
+    for invalid_uri in invalid_uris:
+        malformed = payload_with_source({"lifecycleState": "closed", "rawByteSha256": closed_sha})
+        malformed["sources"][0]["uri"] = malformed["symbols"][0]["uri"] = invalid_uri
+        mock_server.send_request.return_value = malformed
+        with pytest.raises(SolidLSPException, match=r"sources\[0\]"):
+            ls.request_symbol_query(query)
 
     # 2. Reject obsolete open rawByteSha256, mixed variants, forbidden keys, unknown keys, and bad version values
     invalid_records: list[tuple[str, dict[str, Any]]] = [
@@ -5230,6 +5318,7 @@ def test_symbol_query_enforces_exact_source_shapes_and_version_bounds(tmp_path: 
         ("closed_extra_key", {"lifecycleState": "closed", "rawByteSha256": closed_sha, "extra": 1}),
         ("open_bool_true", {"lifecycleState": "open", "openVersion": True, "textUtf8Sha256": open_sha}),
         ("open_bool_false", {"lifecycleState": "open", "openVersion": False, "textUtf8Sha256": open_sha}),
+        ("open_float", {"lifecycleState": "open", "openVersion": 2.0, "textUtf8Sha256": open_sha}),
         ("open_fraction", {"lifecycleState": "open", "openVersion": 1.5, "textUtf8Sha256": open_sha}),
         ("open_string", {"lifecycleState": "open", "openVersion": "1", "textUtf8Sha256": open_sha}),
         ("open_inf", {"lifecycleState": "open", "openVersion": float("inf"), "textUtf8Sha256": open_sha}),
@@ -6056,6 +6145,15 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "matlab/referencesWithStatus": {"target": bound_name, **reference_options},
     }
     invalid: tuple[tuple[str, dict[str, Any]], ...] = (
+        (
+            "matlab/querySymbols",
+            {
+                "scope": {"kind": "file", "uri": sample_file.as_uri()},
+                "selector": {**selector, "segments": [{"name": "demo", "overloadIndx": 1}]},
+                "view": "physical",
+                "depth": 0,
+            },
+        ),
         ("matlab/definitionWithStatus", unbound),
         ("matlab/fieldPathUsagesWithStatus", unbound),
         ("matlab/structShapeWithStatus", {**unbound, "maxDepth": 4}),
@@ -6087,7 +6185,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
     }
 
-    # 1. Maintained client sending Serena's real capabilities negotiates protocol v12 and routes custom RPCs
+    # 1. Maintained client sending Serena's real capabilities negotiates protocol v13 and routes custom RPCs
     serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
     srv_ok = spawn_bundle()
     try:
@@ -6098,8 +6196,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 12
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 12}}
+        assert session.version == 13
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 13}}
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
@@ -6144,8 +6242,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     finally:
         srv_ok.stop()
 
-    # 2. Wrong protocol versions (v1..v10 and v12) are rejected with InvalidParams
-    for rejected_version in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13):
+    # 2. Other protocol versions are rejected with InvalidParams
+    for rejected_version in (*range(1, 13), 14):
         srv_bad = spawn_bundle()
         try:
             with pytest.raises(SolidLSPException) as exc_info:
@@ -6778,12 +6876,12 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         assert "out = obj.Prop + 10;" in helper_file.read_text(encoding="utf-8")
         assert widget_file.read_bytes() == widget_bytes
 
-        # 9. Shared v12 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
-        v12_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v12.json"
-        assert v12_fixture_path.is_file(), f"Shared v12 fixture missing at {v12_fixture_path}"
-        v12_fixture = json.loads(v12_fixture_path.read_text(encoding="utf-8"))
-        assert v12_fixture["protocolVersion"] == 12
-        vectors = v12_fixture["vectors"]
+        # 9. Shared v13 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
+        v13_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v13.json"
+        assert v13_fixture_path.is_file(), f"Shared v13 fixture missing at {v13_fixture_path}"
+        v13_fixture = json.loads(v13_fixture_path.read_text(encoding="utf-8"))
+        assert v13_fixture["protocolVersion"] == 13
+        vectors = v13_fixture["vectors"]
 
         bom_crlf_vec = vectors["bom_crlf"]
         bom_crlf_file = repo_root / "src" / "bomCrlfVec.m"
@@ -7132,8 +7230,8 @@ def test_runtime_matlab_query_symbols_attempt_budget(tmp_path: pathlib.Path) -> 
         assert not ls.server.is_running()
 
 
-def test_v12_external_target_contract(tmp_path: pathlib.Path) -> None:
-    """Validate strict v12 externalTarget wire decoding, callability, and workspace admission."""
+def test_v13_external_target_contract(tmp_path: pathlib.Path) -> None:
+    """Validate strict v13 externalTarget wire decoding, callability, and workspace admission."""
     import hashlib
 
     import pathspec
@@ -7642,7 +7740,7 @@ def test_v12_external_target_contract(tmp_path: pathlib.Path) -> None:
         ls._match_workspace_folder = orig_match  # type: ignore[method-assign]
 
 
-def test_v12_partial_implementation_target(tmp_path: pathlib.Path) -> None:
+def test_v13_partial_implementation_target(tmp_path: pathlib.Path) -> None:
     """Permit omitted target on partial implementations only with unresolved superclass evidence."""
     from solidlsp.navigation import BoundPositionTarget, MetadataExternalTarget, NavigationPosition
 

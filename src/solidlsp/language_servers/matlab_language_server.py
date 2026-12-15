@@ -4,7 +4,7 @@ MATLAB language server integration using the maintained MATLAB Language Server f
 Architecture:
     This module launches a Node.js-based MATLAB Language Server configured via
     ``ls_specific_settings.matlab.server_script`` and validates exact agreement on
-    ``experimental.matlabAnalysisProtocol`` v12 during LSP initialization. The server
+    ``experimental.matlabAnalysisProtocol`` v13 during LSP initialization. The server
     spawns a local MATLAB session to perform semantic analysis, diagnostics, and
     cross-file refactoring.
 
@@ -21,7 +21,6 @@ import glob
 import hashlib
 import json
 import logging
-import math
 import os
 import pathlib
 import platform
@@ -36,6 +35,7 @@ from serena.util.file_system import is_symlink_or_junction
 from solidlsp import ls_types
 from solidlsp.language_servers.matlab_mutation import MatlabAuthoritativeMutations
 from solidlsp.language_servers.matlab_navigation import MatlabAuthoritativeNavigation
+from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls import (
     CatalogSymbolRecord,
@@ -65,7 +65,6 @@ from solidlsp.ls import (
     SymbolBody,
     SymbolMatchMode,
     SymbolQuery,
-    SymbolQueryAllSelector,
     SymbolQueryCompletenessStatus,
     SymbolQueryNamePathSelector,
     SymbolQueryPathSegment,
@@ -89,11 +88,6 @@ from solidlsp.navigation import (
 )
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.symbol_source import (
-    LSP_INT32_MAX,
-    LSP_INT32_MIN,
-    DiskSourceEvidence,
-    OpenSourceEvidence,
-    SymbolSourceEvidence,
     SymbolSourceSnapshot,
     SymbolSourceVerifier,
     VerifiedSourceView,
@@ -108,7 +102,7 @@ MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
 class MatlabLanguageServer(SolidLanguageServer):
     """
     MATLAB-specific instantiation of :class:`SolidLanguageServer` targeting the maintained
-    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v12).
+    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v13).
 
     Requirements:
         - MATLAB R2021b or later installed on the system
@@ -129,7 +123,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Validated maintained MATLAB analysis protocol session."""
 
         PROTOCOL_KEY: ClassVar[str] = "matlabAnalysisProtocol"
-        PROTOCOL_VERSION: ClassVar[int] = 12
+        PROTOCOL_VERSION: ClassVar[int] = 13
 
         version: int
         index_workspace: bool
@@ -170,7 +164,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not valid_sync:
                 raise SolidLSPException(f"MATLAB language server does not advertise valid Full or Incremental textDocumentSync: {sync!r}.")
 
-            # validate exact experimental.matlabAnalysisProtocol v12 agreement
+            # validate exact experimental.matlabAnalysisProtocol v13 agreement
             raw_experimental = capabilities.get("experimental")
             if not isinstance(raw_experimental, dict) or cls.PROTOCOL_KEY not in raw_experimental:
                 raise SolidLSPException(
@@ -793,8 +787,7 @@ class MatlabLanguageServer(SolidLanguageServer):
     class _FieldFile:
         """Locations from one admitted file in a field analysis response."""
 
-        absolute_path: str
-        relative_path: str
+        snapshot: SymbolSourceSnapshot
         ranges: list[ls_types.Range] = field(default_factory=list)
 
         def verify(self, view: VerifiedSourceView, method: str, *, include_snippets: bool) -> dict[int, str]:
@@ -863,9 +856,8 @@ class MatlabLanguageServer(SolidLanguageServer):
             self.language_server = language_server
             self.target = target
             self.dropped_locations: list[DroppedReferenceLocation] = []
-            self._sources: dict[str, SymbolSourceEvidence] = {}
+            self._sources: MatlabSourceTable
             self._referenced_uris: set[str] = set()
-            self._admitted_paths: set[str] = set()
             self._files: dict[str, MatlabLanguageServer._FieldFile] = {}
 
         def _send(self, *, max_depth: int | None = None) -> dict[str, Any]:
@@ -877,7 +869,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not isinstance(response, dict):
                 raise SolidLSPException(f"Invalid {self._RPC_NAME} response (expected object, got {type(response).__name__})")
             payload = cast(dict[str, Any], response)
-            self._sources = MatlabSourceTable.parse(payload.get("sources"), self._RPC_NAME, self.target.source)
+            self._sources = MatlabSourceTable(payload.get("sources"), self._RPC_NAME, self.target.source)
             return payload
 
         @classmethod
@@ -892,7 +884,7 @@ class MatlabLanguageServer(SolidLanguageServer):
 
         def _admit_file(self, uri: str, location: ls_types.Range, *, is_query: bool = False) -> str | None:
             # count all returned locations, including those excluded by project policy
-            if uri not in self._sources:
+            if uri not in self._sources.uris:
                 raise SolidLSPException(f"Invalid {self._RPC_NAME} response: location has no matching source record.")
             self._referenced_uris.add(uri)
             ls = self.language_server
@@ -903,23 +895,17 @@ class MatlabLanguageServer(SolidLanguageServer):
                 if drop_reason is not None or abs_path is None or rel_path is None:
                     self.dropped_locations.append(DroppedReferenceLocation(uri="", reason=drop_reason or "invalid_item"))
                     return None
-                key = ls._norm_platform_path(abs_path)
-                if key in self._admitted_paths:
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: duplicate source for one workspace file.")
-                self._admitted_paths.add(key)
-                admitted = MatlabLanguageServer._FieldFile(absolute_path=abs_path, relative_path=rel_path)
+                admitted = MatlabLanguageServer._FieldFile(snapshot=self._sources.admit(uri, abs_path, rel_path))
                 self._files[uri] = admitted
             if is_query:
-                if ls._norm_platform_path(admitted.absolute_path) != ls._norm_platform_path(self.target.source.absolute_path):
+                if ls._norm_platform_path(admitted.snapshot.absolute_path) != ls._norm_platform_path(self.target.source.absolute_path):
                     raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query URI does not match requested file.")
-                if self._sources[uri] != self.target.source.evidence:
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query source does not match the submitted revision.")
             admitted.ranges.append(location)
-            return admitted.relative_path
+            return admitted.snapshot.relative_path
 
         def _check_source_coverage(self) -> None:
             """Check all reported locations, including those that project policy excluded."""
-            if self._sources.keys() != self._referenced_uris:
+            if self._sources.uris != self._referenced_uris:
                 raise SolidLSPException(f"Invalid {self._RPC_NAME} response: sources must match the returned locations exactly.")
 
         @staticmethod
@@ -941,11 +927,8 @@ class MatlabLanguageServer(SolidLanguageServer):
             """Verify each admitted source once and retain only requested lines."""
             snippets: dict[str, dict[int, str]] = {}
             for uri, admitted in self._files.items():
-                snapshot = SymbolSourceSnapshot(
-                    uri=uri, absolute_path=admitted.absolute_path, relative_path=admitted.relative_path, evidence=self._sources[uri]
-                )
-                buffer = self.language_server.find_open_buffer_for_path(admitted.absolute_path)
-                view = SymbolSourceVerifier.read_verified_source(snapshot, buffer)
+                buffer = self.language_server.find_open_buffer_for_path(admitted.snapshot.absolute_path)
+                view = SymbolSourceVerifier.read_verified_source(admitted.snapshot, buffer)
                 lines = admitted.verify(view, self._RPC_NAME, include_snippets=include_snippets)
                 if lines:
                     snippets[uri] = lines
@@ -1712,7 +1695,6 @@ class MatlabLanguageServer(SolidLanguageServer):
         return False
 
     _SYMBOL_SEGMENT_OVERLOAD_RE: ClassVar[re.Pattern[str]] = re.compile(r"^(.*)\[(\d+)\]$")
-    _SHA256_HEX_RE: ClassVar[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 
     def request_workspace_symbol(self, query: str) -> list[ls_types.UnifiedSymbolInformation] | None:
         """
@@ -1790,49 +1772,6 @@ class MatlabLanguageServer(SolidLanguageServer):
 
         segments = tuple(self._parse_selector_segment(p, full_pattern=name_path_pattern) for p in parts)
         return SymbolQueryNamePathSelector(segments=segments, match_mode=match_mode)
-
-    @staticmethod
-    def _serialize_wire_match_mode(match_mode: SymbolMatchMode) -> str:
-        if match_mode == "anchored_substring":
-            return "anchoredSubstring"
-        return match_mode
-
-    @staticmethod
-    def _serialize_wire_segment(seg: SymbolQueryPathSegment) -> dict[str, Any]:
-        payload: dict[str, Any] = {"name": seg.name}
-        if seg.overload_index is not None:
-            payload["overloadIndex"] = seg.overload_index
-        return payload
-
-    @classmethod
-    def _serialize_wire_selector(cls, selector: SymbolQuerySelector) -> dict[str, Any]:
-        if isinstance(selector, SymbolQueryAllSelector):
-            payload: dict[str, Any] = {"kind": "all"}
-            if selector.top_level_only:
-                payload["topLevelOnly"] = True
-            return payload
-        if isinstance(selector, SymbolQueryNamePathSelector):
-            if not selector.segments:
-                raise ValueError("SymbolQueryNamePathSelector requires at least one segment.")
-            return {
-                "kind": "namePath",
-                "segments": [cls._serialize_wire_segment(s) for s in selector.segments],
-                "matchMode": cls._serialize_wire_match_mode(selector.match_mode),
-            }
-        if isinstance(selector, SymbolQueryQualifiedNameSelector):
-            if not selector.qualified_path:
-                raise ValueError("SymbolQueryQualifiedNameSelector requires a non-empty qualified_path.")
-            q_payload: dict[str, Any] = {
-                "kind": "qualifiedName",
-                "qualifiedPath": selector.qualified_path,
-                "matchMode": cls._serialize_wire_match_mode(selector.match_mode),
-            }
-            if selector.overload_index is not None:
-                q_payload["overloadIndex"] = selector.overload_index
-            if selector.local_segments:
-                q_payload["localSegments"] = [cls._serialize_wire_segment(s) for s in selector.local_segments]
-            return q_payload
-        raise ValueError(f"Unsupported symbol query selector type: {type(selector).__name__}")
 
     @staticmethod
     def _validate_symbol_query_range(raw: object, context: str) -> ls_types.Range:
@@ -1977,16 +1916,6 @@ class MatlabLanguageServer(SolidLanguageServer):
         scope_uri = pathlib.Path(scope_abs_path).as_uri()
         return ({"kind": query.scope_kind, "uri": scope_uri}, scope_abs_path)
 
-    _OPEN_SOURCE_RECORD_KEYS: ClassVar[frozenset[str]] = frozenset({"uri", "lifecycleState", "openVersion", "textUtf8Sha256"})
-    _CLOSED_SOURCE_RECORD_KEYS: ClassVar[frozenset[str]] = frozenset({"uri", "lifecycleState", "rawByteSha256"})
-
-    @dataclass(frozen=True, kw_only=True)
-    class _DecodedSourceRecord:
-        """Validated wire source record carrying complete evidence prior to project admission."""
-
-        uri: str
-        evidence: SymbolSourceEvidence
-
     @dataclass(frozen=True, kw_only=True)
     class _DecodedSymbolQueryPayload:
         """Validated wire payload returned by ``matlab/querySymbols`` prior to project admission."""
@@ -1996,28 +1925,9 @@ class MatlabLanguageServer(SolidLanguageServer):
         matched_root_ids: list[str]
         symbols: list[CatalogSymbolRecord]
         symbols_by_id: dict[str, CatalogSymbolRecord]
-        sources: list["MatlabLanguageServer._DecodedSourceRecord"]
-        sources_by_uri: dict[str, "MatlabLanguageServer._DecodedSourceRecord"]
+        source_table: MatlabSourceTable
         failed_files: list[str]
         skipped_files: list[str]
-
-    @staticmethod
-    def _parse_lsp_int32(value: object, field_desc: str) -> int:
-        if isinstance(value, bool):
-            raise SolidLSPException(f"Invalid matlab/querySymbols response: {field_desc} must be a signed 32-bit integer, got {value!r}.")
-        if type(value) is int:
-            int_val = value
-        elif type(value) is float:
-            if not math.isfinite(value) or not value.is_integer():
-                raise SolidLSPException(
-                    f"Invalid matlab/querySymbols response: {field_desc} must be a signed 32-bit integer, got {value!r}."
-                )
-            int_val = int(value)
-        else:
-            raise SolidLSPException(f"Invalid matlab/querySymbols response: {field_desc} must be a signed 32-bit integer, got {value!r}.")
-        if not (LSP_INT32_MIN <= int_val <= LSP_INT32_MAX):
-            raise SolidLSPException(f"Invalid matlab/querySymbols response: {field_desc} out of 32-bit signed integer range: {int_val!r}.")
-        return int_val
 
     @staticmethod
     def _compute_symbol_view_remaining_depths(
@@ -2099,9 +2009,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         raw_symbols = payload.get("symbols")
         if not isinstance(raw_symbols, list):
             raise SolidLSPException("Invalid matlab/querySymbols response: 'symbols' must be a list.")
-        raw_sources = payload.get("sources")
-        if not isinstance(raw_sources, list):
-            raise SolidLSPException("Invalid matlab/querySymbols response: 'sources' must be a list.")
+        source_table = MatlabSourceTable(payload.get("sources"), "matlab/querySymbols")
 
         if status == "complete" and (reason is not None or raw_failed or raw_skipped):
             raise SolidLSPException(
@@ -2112,58 +2020,10 @@ class MatlabLanguageServer(SolidLanguageServer):
         if status == "unsupported":
             if reason is None:
                 raise SolidLSPException("Invalid matlab/querySymbols response: 'unsupported' status requires a non-empty reason.")
-            if matched_root_ids or raw_symbols or raw_sources:
+            if matched_root_ids or raw_symbols or source_table.uris:
                 raise SolidLSPException(
                     "Invalid matlab/querySymbols response: 'unsupported' status must return empty matchedRootIds, symbols, and sources."
                 )
-
-        # decode and validate complete source revision evidence
-        parsed_sources: list[MatlabLanguageServer._DecodedSourceRecord] = []
-        sources_by_uri: dict[str, MatlabLanguageServer._DecodedSourceRecord] = {}
-        for idx, raw_src in enumerate(raw_sources):
-            if not isinstance(raw_src, dict):
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: sources[{idx}] must be an object.")
-            src_dict = cast(dict[str, Any], raw_src)
-            src_uri = src_dict.get("uri")
-            lifecycle_state = src_dict.get("lifecycleState")
-            if not isinstance(src_uri, str) or not src_uri:
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: sources[{idx}].uri must be a non-empty string.")
-            if src_uri in sources_by_uri:
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: duplicate source URI {src_uri!r}.")
-            if lifecycle_state not in ("open", "closed"):
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: invalid sources[{idx}].lifecycleState {lifecycle_state!r}.")
-
-            evidence: SymbolSourceEvidence
-            actual_keys = set(src_dict.keys())
-            if lifecycle_state == "open":
-                if actual_keys != self._OPEN_SOURCE_RECORD_KEYS:
-                    raise SolidLSPException(
-                        f"Invalid matlab/querySymbols response: sources[{idx}] open record keys "
-                        f"{sorted(actual_keys)} do not match exact v6 contract {sorted(self._OPEN_SOURCE_RECORD_KEYS)}."
-                    )
-                open_version = self._parse_lsp_int32(src_dict["openVersion"], f"sources[{idx}].openVersion")
-                text_sha = src_dict["textUtf8Sha256"]
-                if not isinstance(text_sha, str) or not self._SHA256_HEX_RE.fullmatch(text_sha):
-                    raise SolidLSPException(
-                        f"Invalid matlab/querySymbols response: sources[{idx}].textUtf8Sha256 must be a 64-char lowercase hex digest."
-                    )
-                evidence = OpenSourceEvidence(open_version=open_version, text_utf8_sha256=text_sha)
-            else:
-                if actual_keys != self._CLOSED_SOURCE_RECORD_KEYS:
-                    raise SolidLSPException(
-                        f"Invalid matlab/querySymbols response: sources[{idx}] closed record keys "
-                        f"{sorted(actual_keys)} do not match exact v6 contract {sorted(self._CLOSED_SOURCE_RECORD_KEYS)}."
-                    )
-                raw_sha = src_dict["rawByteSha256"]
-                if not isinstance(raw_sha, str) or not self._SHA256_HEX_RE.fullmatch(raw_sha):
-                    raise SolidLSPException(
-                        f"Invalid matlab/querySymbols response: sources[{idx}].rawByteSha256 must be a 64-char lowercase hex digest."
-                    )
-                evidence = DiskSourceEvidence(raw_byte_sha256=raw_sha)
-
-            src_rec = self._DecodedSourceRecord(uri=src_uri, evidence=evidence)
-            parsed_sources.append(src_rec)
-            sources_by_uri[src_uri] = src_rec
 
         # decode and validate projected symbol records
         parsed_symbols: list[CatalogSymbolRecord] = []
@@ -2238,7 +2098,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             symbol_uris.add(sym_uri)
 
         # verify 1-to-1 source URI coverage, root references, and strict forest structure
-        if set(sources_by_uri.keys()) != symbol_uris:
+        if source_table.uris != symbol_uris:
             raise SolidLSPException("Invalid matlab/querySymbols response: 'sources' URIs do not match emitted 'symbols' URIs 1-to-1.")
         for root_id in matched_root_ids:
             if root_id not in symbols_by_id:
@@ -2300,15 +2160,14 @@ class MatlabLanguageServer(SolidLanguageServer):
             matched_root_ids=matched_root_ids,
             symbols=parsed_symbols,
             symbols_by_id=symbols_by_id,
-            sources=parsed_sources,
-            sources_by_uri=sources_by_uri,
+            source_table=source_table,
             failed_files=raw_failed,
             skipped_files=raw_skipped,
         )
 
     def _admit_symbol_query_sources(
         self,
-        sources_by_uri: dict[str, "MatlabLanguageServer._DecodedSourceRecord"],
+        source_table: MatlabSourceTable,
         *,
         query: SymbolQuery,
         scope_abs_path: str | None,
@@ -2316,16 +2175,16 @@ class MatlabLanguageServer(SolidLanguageServer):
         indexed_folders: list[str],
         additional_folders: list[str],
         is_trusted: bool,
-    ) -> tuple[dict[str, tuple[str, str]], list[DroppedReferenceLocation], bool]:
+    ) -> tuple[dict[str, SymbolSourceSnapshot], list[DroppedReferenceLocation], bool]:
         """Apply Serena project scope, trust/symlink, and ignore admission checks to returned source URIs."""
-        admitted_paths_by_uri: dict[str, tuple[str, str]] = {}
+        admitted_sources: dict[str, SymbolSourceSnapshot] = {}
         dropped_locations: list[DroppedReferenceLocation] = []
         has_unexpected_drops = False
 
         norm_scope_abs = self._norm_platform_path(scope_abs_path) if scope_abs_path is not None else None
         norm_scope_dir = self._norm_platform_path(os.path.dirname(scope_abs_path)) if scope_abs_path is not None else None
 
-        for src_uri in sources_by_uri:
+        for src_uri in source_table.uris:
             try:
                 abs_path = PathUtils.uri_to_path(src_uri)
             except Exception:
@@ -2414,14 +2273,14 @@ class MatlabLanguageServer(SolidLanguageServer):
                         has_unexpected_drops = True
                         continue
 
-            admitted_paths_by_uri[src_uri] = (abs_path, rel_path)
+            admitted_sources[src_uri] = source_table.admit(src_uri, abs_path, rel_path)
 
-        return admitted_paths_by_uri, dropped_locations, has_unexpected_drops
+        return admitted_sources, dropped_locations, has_unexpected_drops
 
     def _prune_symbol_query_view(
         self,
         decoded: "MatlabLanguageServer._DecodedSymbolQueryPayload",
-        admitted_paths_by_uri: dict[str, tuple[str, str]],
+        admitted_sources: dict[str, SymbolSourceSnapshot],
         *,
         query: SymbolQuery,
         query_depth: int,
@@ -2431,7 +2290,7 @@ class MatlabLanguageServer(SolidLanguageServer):
     ) -> tuple[list[str], list[CatalogSymbolRecord], list[SymbolSourceSnapshot], bool]:
         """Prune rejected records, recompute admitted remaining depths, and align sources 1-to-1."""
         # filter matched roots to admitted sources and enforce exact physical root for file queries
-        kept_ids = {rec.id for rec in decoded.symbols if rec.uri in admitted_paths_by_uri}
+        kept_ids = {rec.id for rec in decoded.symbols if rec.uri in admitted_sources}
         norm_scope_abs = self._norm_platform_path(scope_abs_path) if scope_abs_path is not None else None
         pruned_matched_root_ids: list[str] = []
         for rid in decoded.matched_root_ids:
@@ -2439,7 +2298,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                 continue
             if query.scope_kind == "file" and norm_scope_abs is not None:
                 root_rec = decoded.symbols_by_id[rid]
-                root_abs, _ = admitted_paths_by_uri[root_rec.uri]
+                root_abs = admitted_sources[root_rec.uri].absolute_path
                 if self._norm_platform_path(root_abs) != norm_scope_abs:
                     dropped_locations.append(DroppedReferenceLocation(uri=root_rec.uri, path=root_abs, reason="outside_repository"))
                     has_unexpected_drops = True
@@ -2461,7 +2320,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             rem = admitted_max_rem.get(rec.id)
             if rem is None:
                 continue
-            abs_path, rel_path = admitted_paths_by_uri[rec.uri]
+            snapshot = admitted_sources[rec.uri]
             used_uris.add(rec.uri)
             pruned_child_ids: tuple[str, ...] | None = (
                 tuple(cid for cid in (rec.child_ids or ()) if cid in admitted_max_rem) if rem > 0 else None
@@ -2472,8 +2331,8 @@ class MatlabLanguageServer(SolidLanguageServer):
                     name=rec.name,
                     kind=rec.kind,
                     uri=rec.uri,
-                    relative_path=rel_path,
-                    absolute_path=abs_path,
+                    relative_path=snapshot.relative_path,
+                    absolute_path=snapshot.absolute_path,
                     name_path=rec.name_path,
                     qualified_name=rec.qualified_name,
                     container_name=rec.container_name,
@@ -2484,21 +2343,8 @@ class MatlabLanguageServer(SolidLanguageServer):
                 )
             )
 
-        # construct admitted source snapshots 1-to-1 for surviving symbols
-        pruned_sources: list[SymbolSourceSnapshot] = []
-        for src_rec in decoded.sources:
-            if src_rec.uri not in used_uris:
-                continue
-            abs_path, rel_path = admitted_paths_by_uri[src_rec.uri]
-            pruned_sources.append(
-                SymbolSourceSnapshot(
-                    uri=src_rec.uri,
-                    absolute_path=abs_path,
-                    relative_path=rel_path,
-                    evidence=src_rec.evidence,
-                )
-            )
-
+        # retain exactly the snapshots used in the projected view
+        pruned_sources = [snapshot for uri, snapshot in admitted_sources.items() if uri in used_uris]
         return pruned_matched_root_ids, pruned_symbols, pruned_sources, has_unexpected_drops
 
     def request_symbol_query(
@@ -2535,7 +2381,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         # send single symbol query request
         wire_params: dict[str, Any] = {
             "scope": wire_scope,
-            "selector": self._serialize_wire_selector(query.selector),
+            "selector": MatlabSelectorEncoder.encode_query(query.selector),
             "view": query.view,
             "depth": query_depth,
         }
@@ -2594,8 +2440,8 @@ class MatlabLanguageServer(SolidLanguageServer):
             )
 
         # apply project admission and prune rejected records from the projected view
-        admitted_paths_by_uri, dropped_locations, has_unexpected_drops = self._admit_symbol_query_sources(
-            decoded.sources_by_uri,
+        admitted_sources, dropped_locations, has_unexpected_drops = self._admit_symbol_query_sources(
+            decoded.source_table,
             query=query,
             scope_abs_path=scope_abs_path,
             all_folders=all_folders,
@@ -2605,7 +2451,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         )
         pruned_matched_root_ids, pruned_symbols, pruned_sources, has_unexpected_drops = self._prune_symbol_query_view(
             decoded,
-            admitted_paths_by_uri,
+            admitted_sources,
             query=query,
             query_depth=query_depth,
             scope_abs_path=scope_abs_path,
@@ -2639,16 +2485,15 @@ class MatlabLanguageServer(SolidLanguageServer):
     def _get_verified_source_view(
         self,
         snapshot: SymbolSourceSnapshot,
-        views_cache: dict[str, VerifiedSourceView],
+        views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView],
     ) -> VerifiedSourceView:
-        norm_path = self._norm_platform_path(snapshot.absolute_path)
-        cached = views_cache.get(norm_path)
+        cached = views_cache.get(snapshot)
         if cached is not None:
             return cached
 
         open_buf = self.find_open_buffer_for_path(snapshot.absolute_path)
         verified_view = SymbolSourceVerifier.read_verified_source(snapshot, open_buf)
-        views_cache[norm_path] = verified_view
+        views_cache[snapshot] = verified_view
         return verified_view
 
     def materialize_symbol_query_result(
@@ -2664,20 +2509,17 @@ class MatlabLanguageServer(SolidLanguageServer):
         requested per-root depth bounds, and non-reparented external logical children.
         """
         by_id: dict[str, CatalogSymbolRecord] = {rec.id: rec for rec in result.symbols}
-        sources_by_uri: dict[str, SymbolSourceSnapshot] = {src.uri: src for src in result.sources}
-        sources_by_norm_path: dict[str, SymbolSourceSnapshot] = {self._norm_platform_path(src.absolute_path): src for src in result.sources}
-        views_cache: dict[str, VerifiedSourceView] = {}
+        sources_by_uri = MatlabSourceTable.index_snapshots(result.sources)
+        views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView] = {}
         max_depth = max(0, int(result.depth))
 
         def _require_source(rec: CatalogSymbolRecord) -> SymbolSourceSnapshot:
             src = sources_by_uri.get(rec.uri)
-            if src is not None:
-                return src
-            if rec.absolute_path:
-                by_path = sources_by_norm_path.get(self._norm_platform_path(rec.absolute_path))
-                if by_path is not None:
-                    return by_path
-            raise StaleSymbolSourceError(f"Missing admitted source snapshot for symbol {rec.name_path!r} ({rec.uri}).")
+            if src is None:
+                raise StaleSymbolSourceError(f"Missing admitted source snapshot for symbol {rec.name_path!r} ({rec.uri}).")
+            if src.absolute_path != rec.absolute_path or src.relative_path != rec.relative_path:
+                raise StaleSymbolSourceError(f"Source path does not match symbol {rec.name_path!r} ({rec.uri}).")
+            return src
 
         def _build_node(rec_id: str, visited: frozenset[str], remaining_depth: int) -> ls_types.UnifiedSymbolInformation:
             rec = by_id[rec_id]
@@ -2844,7 +2686,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             self.server_ready.clear()
 
     def _start_server(self) -> None:
-        """Start the MATLAB Language Server, validate protocol v7, and wait for readiness."""
+        """Start the MATLAB Language Server, require the exact analysis protocol and wait for readiness."""
         self._protocol_session = None
         index_workspace = self._parse_index_workspace_setting(getattr(self, "_custom_settings", None))
 

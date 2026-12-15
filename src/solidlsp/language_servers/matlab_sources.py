@@ -1,4 +1,4 @@
-"""Source revision records for MATLAB navigation and field analysis."""
+"""Source revision records for MATLAB symbol queries, navigation and field analysis."""
 
 # SPDX-License-Identifier: MIT
 
@@ -6,16 +6,17 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterable, KeysView
 from typing import Any, cast
 from urllib.parse import unquote, urlsplit
 
-from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
 from solidlsp.ls_utils import PathUtils
 from solidlsp.symbol_source import DiskSourceEvidence, OpenSourceEvidence, SymbolSourceEvidence, SymbolSourceSnapshot
 
 
 class MatlabSourceTable:
-    """Decode open and closed source records before applying project admission rules."""
+    """Bind the source records of one response to unique admitted files."""
 
     _OPEN_KEYS = frozenset({"uri", "lifecycleState", "openVersion", "textUtf8Sha256"})
     _CLOSED_KEYS = frozenset({"uri", "lifecycleState", "rawByteSha256"})
@@ -26,6 +27,71 @@ class MatlabSourceTable:
         return os.path.normcase(os.path.normpath(PathUtils.uri_to_path(uri)))
 
     @classmethod
+    def _checked_file_key(cls, uri: str) -> str:
+        """Reject paths that can change file identity during URI decoding."""
+        if not uri.lower().startswith("file://"):
+            raise ValueError("expected a file:// URI")
+        if re.search(r"[\x00-\x1f\x7f]|%(?![0-9a-fA-F]{2})|%2[fF]", uri):
+            raise ValueError("invalid character, escape or encoded separator in file URI")
+        path = urlsplit(uri).path
+        if not path.startswith("/") or path == "/" or path.startswith("//") or "?" in uri or "#" in uri:
+            raise ValueError("expected an absolute file URI without a query or fragment")
+        decoded = unquote(uri, errors="strict")
+        if "\\" in decoded or re.search(r"[\x00-\x1f\x7f]", decoded) or ".." in decoded.split("/"):
+            raise ValueError("invalid file URI path")
+        return cls.file_key(uri)
+
+    @classmethod
+    def index_snapshots(cls, snapshots: Iterable[SymbolSourceSnapshot]) -> dict[str, SymbolSourceSnapshot]:
+        """Check the file bindings of a supplied result before displaying metadata or reading bodies."""
+        by_uri: dict[str, SymbolSourceSnapshot] = {}
+        seen: set[str] = set()
+        for snapshot in snapshots:
+            try:
+                key = cls._checked_file_key(snapshot.uri)
+                if key != os.path.normcase(os.path.normpath(snapshot.absolute_path)):
+                    raise ValueError("source path does not match the admitted URI")
+                key = cls._local_key(snapshot.absolute_path)
+            except (ValueError, OSError) as exc:
+                raise StaleSymbolSourceError(f"Invalid source snapshot for {snapshot.uri!r}: {exc}") from exc
+            if key in seen:
+                raise StaleSymbolSourceError(f"Multiple source snapshots for the same file {snapshot.uri!r}.")
+            seen.add(key)
+            by_uri[snapshot.uri] = snapshot
+        return by_uri
+
+    def __init__(self, raw_sources: object, method: str, source: SymbolSourceSnapshot | None = None) -> None:
+        self._method = method
+        self._records = self._decode(raw_sources, method, source)
+        self._source = source
+        self._admitted_keys: set[str] = set()
+        self._target_key: str | None = None
+
+    @property
+    def uris(self) -> KeysView[str]:
+        """Exact wire identities for coverage checks before project filtering."""
+        return self._records.keys()
+
+    @staticmethod
+    def _local_key(absolute_path: str) -> str:
+        """Resolve workspace aliases only for paths admitted by the project."""
+        return os.path.normcase(os.path.realpath(absolute_path))
+
+    def admit(self, uri: str, absolute_path: str, relative_path: str) -> SymbolSourceSnapshot:
+        """Bind a record once after checking scope, trust and ignore rules."""
+        evidence = self._records[uri]
+        key = self._local_key(absolute_path)
+        if key in self._admitted_keys:
+            raise SolidLSPException(f"Invalid {self._method} response: duplicate source for one workspace file.")
+        if self._source is not None:
+            if self._target_key is None:
+                self._target_key = self._local_key(self._source.absolute_path)
+            if key == self._target_key and evidence != self._source.evidence:
+                raise SolidLSPException(f"Invalid {self._method} response: source evidence does not match the submitted revision.")
+        self._admitted_keys.add(key)
+        return SymbolSourceSnapshot(uri=uri, absolute_path=absolute_path, relative_path=relative_path, evidence=evidence)
+
+    @classmethod
     def _evidence(cls, item: dict[str, Any]) -> SymbolSourceEvidence:
         if item.get("lifecycleState") == "open" and item.keys() == cls._OPEN_KEYS:
             return OpenSourceEvidence(open_version=item["openVersion"], text_utf8_sha256=item["textUtf8Sha256"])
@@ -34,12 +100,12 @@ class MatlabSourceTable:
         raise ValueError("expected exactly the fields for an open or closed source record")
 
     @classmethod
-    def parse(cls, raw_sources: object, method: str, source: SymbolSourceSnapshot) -> dict[str, SymbolSourceEvidence]:
+    def _decode(cls, raw_sources: object, method: str, source: SymbolSourceSnapshot | None) -> dict[str, SymbolSourceEvidence]:
         """Check record shape, unique file identities and the submitted revision."""
         if not isinstance(raw_sources, list):
             raise SolidLSPException(f"Invalid {method} response: 'sources' must be a list.")
 
-        requested_key = cls.file_key(source.uri)
+        requested_key = cls.file_key(source.uri) if source is not None else None
         parsed: dict[str, SymbolSourceEvidence] = {}
         seen: set[str] = set()
         for idx, raw in enumerate(raw_sources):
@@ -48,22 +114,14 @@ class MatlabSourceTable:
                     raise ValueError("expected a source record")
                 item = cast(dict[str, Any], raw)
                 uri = item.get("uri")
-                if not isinstance(uri, str) or not uri.lower().startswith("file://"):
+                if not isinstance(uri, str):
                     raise ValueError("expected a file:// URI")
-                if re.search(r"[\x00-\x1f\x7f]|%(?![0-9a-fA-F]{2})", uri):
-                    raise ValueError("invalid character or percent escape in file URI")
-                parsed_uri = urlsplit(uri)
-                decoded = unquote(uri, errors="strict")
-                if not parsed_uri.path.startswith("/") or parsed_uri.path == "/" or "?" in uri or "#" in uri:
-                    raise ValueError("expected an absolute file URI without a query or fragment")
-                if "\\" in decoded or "\x00" in decoded or ".." in decoded.split("/"):
-                    raise ValueError("invalid file URI path")
-                key = cls.file_key(uri)
+                key = cls._checked_file_key(uri)
                 if key in seen:
                     raise ValueError(f"duplicate source record for URI {uri!r}")
                 seen.add(key)
                 evidence = cls._evidence(item)
-                if key == requested_key and evidence != source.evidence:
+                if source is not None and key == requested_key and evidence != source.evidence:
                     raise ValueError("source evidence does not match the submitted revision")
                 parsed[uri] = evidence
             except (ValueError, OSError) as exc:

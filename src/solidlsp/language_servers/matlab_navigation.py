@@ -15,9 +15,11 @@ import os
 import pathlib
 import re
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 from urllib.parse import unquote, urlparse
 
+from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls import (
     DroppedLocationReason,
@@ -146,6 +148,14 @@ _OPTIONAL_ENTITY_KEYS_BY_KIND: dict[str, frozenset[str]] = {
     "file": frozenset({"qualifiedName"}),
     "section": frozenset({"overloadIndex"}),
 }
+
+
+@dataclass(frozen=True, kw_only=True)
+class _SourceAdmission:
+    """Workspace decision for each URI in a navigation response."""
+
+    snapshots: dict[str, SymbolSourceSnapshot]
+    rejected: dict[str, DroppedLocationReason]
 
 
 class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
@@ -319,7 +329,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if isinstance(target, BoundPositionTarget):
             return {"kind": "position", "source": record, "position": target.position.to_lsp_position()}
         if isinstance(target, BoundNameTarget):
-            return {"kind": "name", "source": record, "selector": self._encode_named_selector(target.selector)}
+            return {"kind": "name", "source": record, "selector": MatlabSelectorEncoder.encode_action(target.selector)}
         return {"kind": "script", "source": record}
 
     @staticmethod
@@ -336,32 +346,6 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             "lifecycleState": "closed",
             "rawByteSha256": source.evidence.raw_byte_sha256,
         }
-
-    @staticmethod
-    def _encode_path_segment(segment: NavigationPathSegment) -> dict[str, Any]:
-        encoded: dict[str, Any] = {"name": segment.name}
-        if segment.overload_index is not None:
-            encoded["overloadIndex"] = segment.overload_index
-        return encoded
-
-    @classmethod
-    def _encode_named_selector(cls, selector: NamedNavigationSelector) -> dict[str, Any]:
-        if isinstance(selector, NavigationNamePathSelector):
-            return {
-                "kind": "namePath",
-                "segments": [cls._encode_path_segment(seg) for seg in selector.segments],
-                "matchMode": selector.match_mode,
-            }
-        encoded: dict[str, Any] = {
-            "kind": "qualifiedName",
-            "qualifiedPath": selector.qualified_path,
-            "matchMode": selector.match_mode,
-        }
-        if selector.overload_index is not None:
-            encoded["overloadIndex"] = selector.overload_index
-        if selector.local_segments:
-            encoded["localSegments"] = [cls._encode_path_segment(seg) for seg in selector.local_segments]
-        return encoded
 
     # ------------------------------------------------------------------
     # Structured target-selection error mapping
@@ -465,18 +449,28 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         uri = pathlib.Path(abs_path).as_uri()
         return abs_path, rel_clean, uri
 
-    def _check_uri_admission(self, uri: str) -> tuple[tuple[str, str] | None, str | None]:
-        """
-        Checks Serena's project admission policy for a response ``file://`` URI by delegating to
-        :meth:`SolidLanguageServer._normalize_workspace_file_uri`, which guards against non-local
-        SMB/UNC probes and arbitrary outside-repository existence checks before touching the filesystem.
+    def _admit_sources(
+        self,
+        sources: MatlabSourceTable,
+        *,
+        required_role: str | None = None,
+    ) -> _SourceAdmission:
+        """Bind each source to one workspace file and retain the reason for each rejected URI."""
+        admitted: dict[str, SymbolSourceSnapshot] = {}
+        rejected: dict[str, DroppedLocationReason] = {}
+        for uri in sources.uris:
+            # reject required declarations immediately and retain optional drops for completeness reporting
+            abs_path, rel_path, reason = self._ls._normalize_workspace_file_uri(uri, require_exists=True)
+            if reason is not None or abs_path is None or rel_path is None:
+                rejected[uri] = reason or "outside_repository"
+                if required_role is not None:
+                    label = self._format_admission_refusal_target(uri, rejected[uri])
+                    raise ValueError(f"{required_role} at {label} was rejected by project admission policy ({rejected[uri]}).")
+                continue
 
-        :return: ``((abs_path, rel_path), None)`` if admitted, or ``(None, rejection_reason)``
-        """
-        abs_path, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(uri, require_exists=True)
-        if drop_reason is not None or abs_path is None or rel_path is None:
-            return None, drop_reason or "outside_repository"
-        return (abs_path, rel_path), None
+            admitted[uri] = sources.admit(uri, abs_path, rel_path)
+
+        return _SourceAdmission(snapshots=admitted, rejected=rejected)
 
     @staticmethod
     def _format_admission_refusal_target(uri: str, reject_reason: str | None) -> str:
@@ -884,7 +878,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         snapshot: SymbolSourceSnapshot,
         *,
         include_body: bool,
-        views_cache: dict[str, VerifiedSourceView],
+        views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView],
     ) -> NavigationEntity:
         body: SymbolBody | None = None
         if include_body:
@@ -940,7 +934,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             if payload[k] is None:
                 raise self._proto_err(method, f"field '{k}' must not be null.")
 
-        sources_raw = MatlabSourceTable.parse(payload.get("sources"), method, source)
+        source_table = MatlabSourceTable(payload.get("sources"), method, source)
         entities_ordered, entities_by_id = self._parse_entities_table(payload.get("entities"), method)
 
         if status == "resolved":
@@ -955,29 +949,15 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             if referenced_ids != set(entities_by_id.keys()):
                 raise self._proto_err(method, "entity table must match referenced declarationIds 1-to-1.")
             needed_uris = {entities_by_id[eid]["uri"] for eid in raw_decl_ids}
-            if needed_uris != set(sources_raw.keys()):
+            if needed_uris != source_table.uris:
                 raise self._proto_err(method, "sources table must cover all referenced entity URIs with no unused entries.")
 
-            # enforce project admission on EVERY resolved declaration (refusal is terminal ValueError, never not_found)
-            snapshots_by_uri: dict[str, SymbolSourceSnapshot] = {}
-            for uri, evidence in sources_raw.items():
-                admitted, reject_reason = self._check_uri_admission(uri)
-                if admitted is None:
-                    label = self._format_admission_refusal_target(uri, reject_reason)
-                    raise ValueError(f"Resolved declaration at {label} was rejected by project admission policy ({reject_reason}).")
-                abs_path, rel_path = admitted
-                snapshots_by_uri[uri] = SymbolSourceSnapshot(
-                    uri=uri,
-                    absolute_path=abs_path,
-                    relative_path=rel_path,
-                    evidence=evidence,
-                )
-
-            views_cache: dict[str, VerifiedSourceView] = {}
+            admission = self._admit_sources(source_table, required_role="Resolved declaration")
+            views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView] = {}
             declarations = tuple(
                 self._materialize_entity(
                     entities_by_id[eid],
-                    snapshots_by_uri[entities_by_id[eid]["uri"]],
+                    admission.snapshots[entities_by_id[eid]["uri"]],
                     include_body=include_body,
                     views_cache=views_cache,
                 )
@@ -988,7 +968,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if status == "external":
             if keys != {"status", "externalTarget", "reason", "entities", "sources"}:
                 raise self._proto_err(method, f"external keys {sorted(keys)} do not match the response schema.")
-            if entities_ordered or sources_raw:
+            if entities_ordered or source_table.uris:
                 raise self._proto_err(method, "external status requires empty entities and sources.")
             reason = payload["reason"]
             if not isinstance(reason, str) or not reason.strip():
@@ -1000,7 +980,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if status == "unsupported":
             if keys != {"status", "reason", "entities", "sources"}:
                 raise self._proto_err(method, f"unsupported keys {sorted(keys)} do not match the response schema.")
-            if entities_ordered or sources_raw:
+            if entities_ordered or source_table.uris:
                 raise self._proto_err(method, "unsupported status requires empty entities and sources.")
             reason = payload["reason"]
             if not isinstance(reason, str) or not reason.strip():
@@ -1011,7 +991,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             allowed_nf = {"status", "entities", "sources", "reason"}
             if not {"status", "entities", "sources"}.issubset(keys) or not keys.issubset(allowed_nf):
                 raise self._proto_err(method, f"not_found keys {sorted(keys)} do not match the response schema.")
-            if entities_ordered or sources_raw:
+            if entities_ordered or source_table.uris:
                 raise self._proto_err(method, "not_found status requires empty entities and sources.")
             reason_nf: str | None = None
             if "reason" in payload:
@@ -1065,18 +1045,10 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if referenced_local_ids != set(entities_by_id.keys()):
             raise self._proto_err(method, "ambiguous entities table must match local candidate entityIds 1-to-1.")
         needed_uris = {entities_by_id[eid]["uri"] for eid in referenced_local_ids}
-        if needed_uris != set(sources_raw.keys()):
+        if needed_uris != source_table.uris:
             raise self._proto_err(method, "ambiguous sources table must match local candidate entity URIs 1-to-1.")
 
-        snapshots_by_uri = {}
-        for uri, evidence in sources_raw.items():
-            admitted, reject_reason = self._check_uri_admission(uri)
-            if admitted is None:
-                label = self._format_admission_refusal_target(uri, reject_reason)
-                raise ValueError(f"Ambiguous local candidate at {label} was rejected by project admission policy ({reject_reason}).")
-            abs_path, rel_path = admitted
-            snapshots_by_uri[uri] = SymbolSourceSnapshot(uri=uri, absolute_path=abs_path, relative_path=rel_path, evidence=evidence)
-
+        admission = self._admit_sources(source_table, required_role="Ambiguous local candidate")
         views_cache = {}
         mat_by_id: dict[str, NavigationEntity] = {}
         candidates_out: list[NavigationDefinitionCandidate] = []
@@ -1087,7 +1059,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                     raw_ent = entities_by_id[eid]
                     mat_by_id[eid] = self._materialize_entity(
                         raw_ent,
-                        snapshots_by_uri[raw_ent["uri"]],
+                        admission.snapshots[raw_ent["uri"]],
                         include_body=False,
                         views_cache=views_cache,
                     )
@@ -1123,7 +1095,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             if payload[k] is None:
                 raise self._proto_err(method, f"field '{k}' must not be null.")
 
-        sources_raw = MatlabSourceTable.parse(payload.get("sources"), method, submitted_target.source)
+        source_table = MatlabSourceTable(payload.get("sources"), method, submitted_target.source)
         entities_ordered, entities_by_id = self._parse_entities_table(payload.get("entities"), method)
         failed_files = self._parse_string_list(payload.get("failedFiles"), method, "failedFiles")
         skipped_files = self._parse_string_list(payload.get("skippedFiles"), method, "skippedFiles")
@@ -1196,7 +1168,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             else:
                 if keys != base_unsup:
                     raise self._proto_err(method, f"targetless unsupported keys {sorted(keys)} != {sorted(base_unsup)}.")
-                if entities_ordered or sources_raw:
+                if entities_ordered or source_table.uris:
                     raise self._proto_err(method, "targetless unsupported requires empty entities and sources.")
 
         if symbol_scope is not None and symbol_scope not in _VALID_SYMBOL_SCOPES:
@@ -1276,38 +1248,25 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
         if referenced_entity_ids != set(entities_by_id.keys()):
             raise self._proto_err(method, "references entity table must match referenced target/owner IDs 1-to-1.")
-        if referenced_uris != set(sources_raw.keys()):
+        if referenced_uris != source_table.uris:
             raise self._proto_err(method, "references sources table must match referenced URIs 1-to-1.")
 
         # enforce project admission: target rejection is a terminal local ValueError;
         # non-target occurrence/owner rejection retains drop evidence and downgrades to partial
-        admitted_snapshots: dict[str, SymbolSourceSnapshot] = {}
-        rejected_reasons: dict[str, str] = {}
-        for uri, evidence in sources_raw.items():
-            admitted, reject_reason = self._check_uri_admission(uri)
-            if admitted is None:
-                rejected_reasons[uri] = reject_reason or "outside_repository"
-            else:
-                abs_path, rel_path = admitted
-                admitted_snapshots[uri] = SymbolSourceSnapshot(
-                    uri=uri,
-                    absolute_path=abs_path,
-                    relative_path=rel_path,
-                    evidence=evidence,
-                )
+        admission = self._admit_sources(source_table)
 
-        views_cache: dict[str, VerifiedSourceView] = {}
+        views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView] = {}
         target_entity: NavigationEntity | None = None
         if target_entity_id is not None:
             target_raw = entities_by_id[target_entity_id]
             target_uri = target_raw["uri"]
-            if target_uri not in admitted_snapshots:
-                reject_reason = rejected_reasons.get(target_uri, "outside_repository")
+            if target_uri not in admission.snapshots:
+                reject_reason = admission.rejected[target_uri]
                 label = self._format_admission_refusal_target(target_uri, reject_reason)
                 raise ValueError(f"Selected reference target at {label} was rejected by project admission policy ({reject_reason}).")
             target_entity = self._materialize_entity(
                 target_raw,
-                admitted_snapshots[target_uri],
+                admission.snapshots[target_uri],
                 include_body=False,
                 views_cache=views_cache,
             )
@@ -1362,8 +1321,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
         for occ in parsed_occs:
             occ_uri = occ["uri"]
-            if occ_uri not in admitted_snapshots:
-                reject_reason = rejected_reasons.get(occ_uri, "outside_repository")
+            if occ_uri not in admission.snapshots:
+                reject_reason = admission.rejected[occ_uri]
                 dropped_locations.append(
                     NavigationDroppedLocation(
                         uri="",
@@ -1372,7 +1331,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                     )
                 )
                 continue
-            occ_snapshot = admitted_snapshots[occ_uri]
+            occ_snapshot = admission.snapshots[occ_uri]
             owner_entity: NavigationEntity | None = None
             if occ["ownerId"] is not None:
                 oid = occ["ownerId"]
@@ -1491,7 +1450,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             if payload[k] is None:
                 raise self._proto_err(method, f"field '{k}' must not be null.")
 
-        sources_raw = MatlabSourceTable.parse(payload.get("sources"), method, submitted_target.source)
+        source_table = MatlabSourceTable(payload.get("sources"), method, submitted_target.source)
         entities_ordered, entities_by_id = self._parse_entities_table(payload.get("entities"), method)
         failed_files = self._parse_string_list(payload.get("failedFiles"), method, "failedFiles")
         skipped_files = self._parse_string_list(payload.get("skippedFiles"), method, "skippedFiles")
@@ -1570,7 +1529,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             else:
                 if keys != base_partial:
                     raise self._proto_err(method, f"targetless partial keys {sorted(keys)} != {sorted(base_partial)}.")
-                if raw_impl_ids or entities_ordered or sources_raw:
+                if raw_impl_ids or entities_ordered or source_table.uris:
                     raise self._proto_err(method, "targetless partial requires empty implementationIds, entities, and sources.")
                 if not unresolved_superclasses:
                     raise self._proto_err(method, "targetless partial requires at least one unresolvedSuperclasses diagnostic.")
@@ -1605,7 +1564,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             else:
                 if keys != base_unsup:
                     raise self._proto_err(method, f"targetless unsupported keys {sorted(keys)} != {sorted(base_unsup)}.")
-                if entities_ordered or sources_raw:
+                if entities_ordered or source_table.uris:
                     raise self._proto_err(method, "targetless unsupported requires empty entities and sources.")
 
         # verify exact 1-to-1 closure across entities and sources
@@ -1616,39 +1575,26 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if referenced_entity_ids != set(entities_by_id.keys()):
             raise self._proto_err(method, "implementations entity table must match referenced target/implementation IDs 1-to-1.")
         referenced_uris = {entities_by_id[eid]["uri"] for eid in referenced_entity_ids}
-        if referenced_uris != set(sources_raw.keys()):
+        if referenced_uris != source_table.uris:
             raise self._proto_err(method, "implementations sources table must match referenced entity URIs 1-to-1.")
 
         # enforce project admission before reading any source file
-        admitted_snapshots: dict[str, SymbolSourceSnapshot] = {}
-        rejected_reasons: dict[str, str] = {}
-        for uri, evidence in sources_raw.items():
-            admitted, reject_reason = self._check_uri_admission(uri)
-            if admitted is None:
-                rejected_reasons[uri] = reject_reason or "outside_repository"
-            else:
-                abs_path, rel_path = admitted
-                admitted_snapshots[uri] = SymbolSourceSnapshot(
-                    uri=uri,
-                    absolute_path=abs_path,
-                    relative_path=rel_path,
-                    evidence=evidence,
-                )
+        admission = self._admit_sources(source_table)
 
-        views_cache: dict[str, VerifiedSourceView] = {}
+        views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView] = {}
         resolved_target: AuthoritativeImplementationTarget | None = target_external
         if target_external is not None:
             self._check_external_target_admission(target_external, method, "target.externalTarget", refuse_selected=True)
         if target_entity_id is not None:
             target_raw = entities_by_id[target_entity_id]
             target_uri = target_raw["uri"]
-            if target_uri not in admitted_snapshots:
-                reject_reason = rejected_reasons.get(target_uri, "outside_repository")
+            if target_uri not in admission.snapshots:
+                reject_reason = admission.rejected[target_uri]
                 label = self._format_admission_refusal_target(target_uri, reject_reason)
                 raise ValueError(f"Selected implementation target at {label} was rejected by project admission policy ({reject_reason}).")
             resolved_target = self._materialize_entity(
                 target_raw,
-                admitted_snapshots[target_uri],
+                admission.snapshots[target_uri],
                 include_body=False,
                 views_cache=views_cache,
             )
@@ -1659,14 +1605,14 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         for eid in raw_impl_ids:
             ent_raw = entities_by_id[eid]
             ent_uri = ent_raw["uri"]
-            if ent_uri not in admitted_snapshots:
-                reject_reason = rejected_reasons.get(ent_uri, "outside_repository")
+            if ent_uri not in admission.snapshots:
+                reject_reason = admission.rejected[ent_uri]
                 dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=reject_reason))
                 continue
             implementations_out.append(
                 self._materialize_entity(
                     ent_raw,
-                    admitted_snapshots[ent_uri],
+                    admission.snapshots[ent_uri],
                     include_body=include_body,
                     views_cache=views_cache,
                 )
@@ -1803,7 +1749,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         raw_ent: dict[str, Any],
         snapshot: SymbolSourceSnapshot,
         *,
-        views_cache: dict[str, VerifiedSourceView],
+        views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView],
         method: str,
         ctx: str,
     ) -> tuple[NavigationEntity, VerifiedSourceView]:
@@ -1833,7 +1779,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if status not in ("complete", "partial", "unsupported"):
             raise self._proto_err(method, f"invalid status {status!r}.")
 
-        sources_raw = MatlabSourceTable.parse(payload.get("sources"), method, submitted_target.source)
+        source_table = MatlabSourceTable(payload.get("sources"), method, submitted_target.source)
         entities_ordered, entities_by_id = self._parse_entities_table(payload.get("entities"), method)
 
         raw_sites = payload.get("sites")
@@ -1847,7 +1793,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             reason = payload["reason"]
             if not isinstance(reason, str) or not reason.strip():
                 raise self._proto_err(method, "unsupported status requires a non-blank reason.")
-            if raw_sites or entities_ordered or sources_raw:
+            if raw_sites or entities_ordered or source_table.uris:
                 raise self._proto_err(method, "unsupported status requires empty sites, entities, and sources.")
             return AuthoritativeOutgoingResult(
                 status="unsupported",
@@ -2092,7 +2038,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if referenced_ids != set(entities_by_id.keys()):
             raise self._proto_err(method, "outgoing entity table must match referenced IDs 1-to-1.")
         referenced_uris = {entities_by_id[eid]["uri"] for eid in referenced_ids}
-        if referenced_uris != set(sources_raw.keys()):
+        if referenced_uris != source_table.uris:
             raise self._proto_err(method, "outgoing sources table must match referenced entity URIs 1-to-1.")
 
         # the submitted file can be the prototype of a method implemented in a separate file
@@ -2103,39 +2049,26 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             raise self._proto_err(method, "outgoing response caller/prototype URI does not match the requested file URI.")
 
         # evaluate project admission on all local source URIs
-        admitted_snapshots: dict[str, SymbolSourceSnapshot] = {}
-        rejected_reasons: dict[str, str] = {}
-        for uri, evidence in sources_raw.items():
-            admitted, reject_reason = self._check_uri_admission(uri)
-            if admitted is None:
-                rejected_reasons[uri] = reject_reason or "outside_repository"
-            else:
-                abs_path, rel_path = admitted
-                admitted_snapshots[uri] = SymbolSourceSnapshot(
-                    uri=uri,
-                    absolute_path=abs_path,
-                    relative_path=rel_path,
-                    evidence=evidence,
-                )
+        admission = self._admit_sources(source_table)
 
         # refuse disallowed caller or prototype
         caller_uri = caller_raw["uri"]
-        if caller_uri not in admitted_snapshots:
-            reject_reason = rejected_reasons.get(caller_uri, "outside_repository")
+        if caller_uri not in admission.snapshots:
+            reject_reason = admission.rejected[caller_uri]
             label = self._format_admission_refusal_target(caller_uri, reject_reason)
             raise ValueError(f"Selected outgoing-calls caller at {label} was rejected by project admission policy ({reject_reason}).")
-        if proto_raw is not None and proto_raw["uri"] not in admitted_snapshots:
-            reject_reason = rejected_reasons.get(proto_raw["uri"], "outside_repository")
+        if proto_raw is not None and proto_raw["uri"] not in admission.snapshots:
+            reject_reason = admission.rejected[proto_raw["uri"]]
             label = self._format_admission_refusal_target(proto_raw["uri"], reject_reason)
             raise ValueError(f"Linked method prototype at {label} was rejected by project admission policy ({reject_reason}).")
 
         # verify retained sources once per URI via request-local cache
-        views_cache: dict[str, VerifiedSourceView] = {}
+        views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView] = {}
         materialized_entities: dict[str, NavigationEntity] = {}
 
         def get_verified_entity(eid: str, ctx_label: str) -> tuple[NavigationEntity, VerifiedSourceView]:
             ent_raw = entities_by_id[eid]
-            snap = admitted_snapshots[ent_raw["uri"]]
+            snap = admission.snapshots[ent_raw["uri"]]
             if eid in materialized_entities:
                 view = self._ls._get_verified_source_view(snap, views_cache)
                 return materialized_entities[eid], view
@@ -2170,8 +2103,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                     if pedge["targetKindType"] == "entity":
                         eid = pedge["entityId"]
                         ent_uri = entities_by_id[eid]["uri"]
-                        if ent_uri not in admitted_snapshots:
-                            reject_reason = rejected_reasons.get(ent_uri, "outside_repository")
+                        if ent_uri not in admission.snapshots:
+                            reject_reason = admission.rejected[ent_uri]
                             dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=reject_reason))
                             continue
                         target_ent, _ = get_verified_entity(eid, f"sites[{idx}].edges[{eidx}]")
@@ -2227,8 +2160,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                     if pcand["kind"] == "local":
                         ceid = pcand["entityId"]
                         cand_uri = entities_by_id[ceid]["uri"]
-                        if cand_uri not in admitted_snapshots:
-                            reject_reason = rejected_reasons.get(cand_uri, "outside_repository")
+                        if cand_uri not in admission.snapshots:
+                            reject_reason = admission.rejected[cand_uri]
                             dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=reject_reason))
                             continue
                         cand_ent, _ = get_verified_entity(ceid, f"sites[{idx}].candidates[{cidx}]")
