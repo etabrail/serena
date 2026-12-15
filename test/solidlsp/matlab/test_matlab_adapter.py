@@ -34,7 +34,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 17}},
+        "experimental": {"matlabAnalysisProtocol": {"version": 18}},
     }
     caps.update(overrides)
     return caps
@@ -337,7 +337,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 17}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 18}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -405,7 +405,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v17_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_v18_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -465,12 +465,12 @@ def test_matlab_protocol_handshake_accepts_v17_and_serves_workspace_configuratio
         *[
             (
                 {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": version}})},
-                "expected exact version 17",
+                "expected exact version 18",
             )
-            for version in (*range(1, 17), 18, True, "17", 17.5)
+            for version in (*range(1, 18), 19, True, "18", 18.5)
         ],
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 17, "extra": True}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 18, "extra": True}})},
             "malformed",
         ),
         (
@@ -3105,8 +3105,8 @@ def test_field_path_snippet_uses_the_verified_buffer(tmp_path: pathlib.Path) -> 
         ls.request_field_path_usages_with_status(target)
 
 
-def test_field_path_keeps_all_candidates_when_a_producer_is_filtered(tmp_path: pathlib.Path) -> None:
-    """Field usage can return more than 40 candidates independently of excluded occurrences."""
+def test_field_path_distinguishes_omitted_candidates_from_filtered_sites(tmp_path: pathlib.Path) -> None:
+    """An omitted dynamic read and a filtered producer affect separate counts."""
     ls, target, producer, response = _field_producer_response(tmp_path)
 
     # provide a separate, verified source with 41 dynamic reads
@@ -3127,7 +3127,7 @@ def test_field_path_keeps_all_candidates_when_a_producer_is_filtered(tmp_path: p
             "kind": "dynamic_field_access",
             "reason": f"Dynamic read of {expr}.",
         }
-        for i, expr in enumerate(expressions)
+        for i, expr in enumerate(expressions[:40])
     ]
 
     # exclude a known producer without changing the server's findings
@@ -3137,9 +3137,11 @@ def test_field_path_keeps_all_candidates_when_a_producer_is_filtered(tmp_path: p
     assert result.existence_checks.status == "complete"
     assert result.coverage_causes == (FieldCoverageCause(kind="unresolved_candidates", affects=("reader",)),)
     assert result.filtered_occurrence_count == 1
-    assert result.unresolved_candidate_count == result.unresolved_candidates_received == 41
-    assert result.unresolved_candidates_omitted == result.unresolved_candidates_filtered == 0
-    assert [candidate.expression for candidate in result.unresolved_candidates] == expressions
+    assert result.unresolved_candidate_count == 41
+    assert result.unresolved_candidates_received == 40
+    assert result.unresolved_candidates_omitted == 1
+    assert result.unresolved_candidates_filtered == 0
+    assert [candidate.expression for candidate in result.unresolved_candidates] == expressions[:40]
 
 
 def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) -> None:
@@ -6389,7 +6391,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
     }
 
-    # 1. Maintained client sending Serena's real capabilities negotiates protocol v17 and routes custom RPCs
+    # 1. Maintained client sending Serena's real capabilities negotiates protocol v18 and routes custom RPCs
     serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
     srv_ok = spawn_bundle()
     try:
@@ -6400,8 +6402,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 17
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 17}}
+        assert session.version == 18
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 18}}
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
@@ -6447,7 +6449,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         srv_ok.stop()
 
     # 2. Other protocol versions are rejected with InvalidParams
-    for rejected_version in (*range(1, 17), 18):
+    for rejected_version in (*range(1, 18), 19):
         srv_bad = spawn_bundle()
         try:
             with pytest.raises(SolidLSPException) as exc_info:
@@ -7080,12 +7082,12 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         assert "out = obj.Prop + 10;" in helper_file.read_text(encoding="utf-8")
         assert widget_file.read_bytes() == widget_bytes
 
-        # 9. Shared v17 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
-        v17_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v17.json"
-        assert v17_fixture_path.is_file(), f"Shared v17 fixture missing at {v17_fixture_path}"
-        v17_fixture = json.loads(v17_fixture_path.read_text(encoding="utf-8"))
-        assert v17_fixture["protocolVersion"] == 17
-        vectors = v17_fixture["vectors"]
+        # 9. Shared v18 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
+        v18_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v18.json"
+        assert v18_fixture_path.is_file(), f"Shared v18 fixture missing at {v18_fixture_path}"
+        v18_fixture = json.loads(v18_fixture_path.read_text(encoding="utf-8"))
+        assert v18_fixture["protocolVersion"] == 18
+        vectors = v18_fixture["vectors"]
 
         bom_crlf_vec = vectors["bom_crlf"]
         bom_crlf_file = repo_root / "src" / "bomCrlfVec.m"
@@ -7434,8 +7436,8 @@ def test_runtime_matlab_query_symbols_attempt_budget(tmp_path: pathlib.Path) -> 
         assert not ls.server.is_running()
 
 
-def test_v17_external_target_contract(tmp_path: pathlib.Path) -> None:
-    """Validate strict v17 externalTarget wire decoding, callability, and workspace admission."""
+def test_v18_external_target_contract(tmp_path: pathlib.Path) -> None:
+    """Validate strict v18 externalTarget wire decoding, callability, and workspace admission."""
     import hashlib
 
     import pathspec
@@ -7944,7 +7946,7 @@ def test_v17_external_target_contract(tmp_path: pathlib.Path) -> None:
         ls._match_workspace_folder = orig_match  # type: ignore[method-assign]
 
 
-def test_v17_partial_implementation_target(tmp_path: pathlib.Path) -> None:
+def test_v18_partial_implementation_target(tmp_path: pathlib.Path) -> None:
     """Permit omitted target on partial implementations only with unresolved superclass evidence."""
     from solidlsp.navigation import BoundPositionTarget, MetadataExternalTarget, NavigationPosition
 

@@ -161,6 +161,39 @@ def test_matlab_field_analysis_preserves_non_content_modified_errors(
     assert exc_info.value.__cause__ is transport_error
 
 
+def _check_field_path_coverage(result: FieldPathUsagesResult, size: int) -> None:
+    """Check coverage of all candidates and the exact locations retained in the sample."""
+    from serena.repl.api.lsp_api import LspFieldPathUsages, LspFieldPathUsagesRenderer
+
+    assert result.status == "partial"
+    assert result.producers.status == "complete"
+    assert result.readers.status == result.existence_checks.status == "partial"
+    assert {cause.kind: set(cause.affects) for cause in result.coverage_causes} == {"unresolved_candidates": {"reader", "existence_check"}}
+    assert [item.range["start"]["line"] for item in result.producers.items] == [2]
+    assert [item.range["start"]["line"] for item in result.readers.items] == [3]
+    assert [item.range["start"]["line"] for item in result.existence_checks.items] == [4]
+
+    retained = min(size, 40)
+    assert result.unresolved_candidate_count == size
+    assert result.unresolved_candidates_received == len(result.unresolved_candidates) == retained
+    assert result.unresolved_candidates_omitted == size - retained
+    assert result.unresolved_candidates_filtered == result.filtered_occurrence_count == 0
+    # a sample of forty readers still leaves the existence check partial
+    expected = [("reader", "src/consumer.m", 5 + i) for i in range(size - 1)]
+    expected.append(("existence_check", "src/makeConfig.m", 1))
+    assert [
+        (item.category, pathlib.Path(item.relative_path or "").as_posix(), item.range["start"]["line"])
+        for item in result.unresolved_candidates
+    ] == expected[:retained]
+
+    answer = LspFieldPathUsages(result, LspFieldPathUsagesRenderer(MagicMock(), 150)).represent()
+    assert len(answer) <= 150
+    assert answer.startswith("WARNING:")
+    assert f"unresolved={size}" in answer
+    if size > retained:
+        assert f"omitted={size - retained}" in answer
+
+
 def _struct_shape_coverage_source(size: int) -> tuple[str, int]:
     """Build a source at the candidate or field limit and locate the selected struct."""
     if size < 500:
@@ -416,8 +449,21 @@ def _run_paired_field_scenarios(
 
     selected_line: int | None = None
     if coverage_size is not None:
-        consumer_src, selected_line = _struct_shape_coverage_source(coverage_size)
-        helper_v0 = "function cfg = makeConfig()\ncfg = struct();\nend\n"
+        if operation == "field_path":
+            # only the final candidate uses the helper file and affects existence checks
+            lines = [
+                "function out = consumer(key)",
+                "cfg = struct();",
+                "cfg.value = 3;",
+                "out = cfg.value;",
+                "known = isfield(cfg, 'value');",
+            ]
+            lines.extend(f"v{i} = cfg.(key);" for i in range(coverage_size - 1))
+            consumer_src = "\n".join([*lines, "found = makeConfig(cfg, key);", "end", ""])
+            helper_v0 = "function found = makeConfig(cfg, key)\nfound = isfield(cfg, key);\nend\n"
+        else:
+            consumer_src, selected_line = _struct_shape_coverage_source(coverage_size)
+            helper_v0 = "function cfg = makeConfig()\ncfg = struct();\nend\n"
 
     if site_case is not None and site_case != "excluded_helper":
         consumer_src = _site_source(site_case)
@@ -525,6 +571,8 @@ def _run_paired_field_scenarios(
                     line, column = (1, 0) if site_case == "excluded_helper" else (0, 9)
                     target = _capture_target(ls, "src/consumer.m", line, column)
                     result = ls.request_struct_shape_with_status(target, max_depth=4)
+                elif coverage_size is not None and operation == "field_path":
+                    result = ls.request_field_path_usages_with_status(_capture_target(ls, "src/consumer.m", 3, 10))
                 elif selected_line is not None:
                     target = _capture_target(ls, "src/consumer.m", selected_line, 6)
                     result = ls.request_struct_shape_with_status(target, max_depth=4)
@@ -574,8 +622,12 @@ def _run_paired_field_scenarios(
             _check_site_contexts(result, site_case, consumer_src)
         elif coverage_size is not None:
             assert caught_exc is None, f"Unexpected exception {caught_exc!r}; stats={stats_summary}"
-            assert isinstance(result, StructShapeResult)
-            _check_struct_shape_coverage(result, coverage_size)
+            if operation == "field_path":
+                assert isinstance(result, FieldPathUsagesResult)
+                _check_field_path_coverage(result, coverage_size)
+            else:
+                assert isinstance(result, StructShapeResult)
+                _check_struct_shape_coverage(result, coverage_size)
         elif scenario_group == "before_verification":
             assert isinstance(caught_exc, StaleSymbolSourceError), f"Expected stale producer revision, received {caught_exc!r}"
         elif scenario["expected_status"] == "complete":
@@ -647,6 +699,12 @@ def test_runtime_matlab_field_coverage(
     if cause == "workspace_discovery":
         _run_paired_field_scenarios(operation, tmp_path / "complete", coverage_case=_FieldCoverageCase(read))
     _run_paired_field_scenarios(operation, tmp_path, coverage_case=_FieldCoverageCase(read, cause))
+
+
+@pytest.mark.parametrize("size", [39, 40, 41, 80], ids=str)
+def test_runtime_matlab_field_path_coverage(tmp_path: pathlib.Path, size: int) -> None:
+    """Keep the effect of an existence check beyond the field-path candidate sample."""
+    _run_paired_field_scenarios("field_path", tmp_path, coverage_size=size)
 
 
 @pytest.mark.parametrize("size", [39, 40, 41, 80, 500, 501], ids=str)

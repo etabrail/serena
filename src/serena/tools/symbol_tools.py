@@ -315,8 +315,9 @@ class FindFieldPathUsagesTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         :param max_answer_chars: maximum answer length including warnings. Use -1 for the default.
             Incomplete results need at least 8 characters for a warning.
         :return: field usages by category and file with zero-based line numbers. Coverage causes identify
-            affected categories. The unresolved total includes filtered candidates. Filtered occurrences
-            are counted separately. Small limits return a summary.
+            affected categories. The server returns up to 40 unresolved examples. The total includes
+            omitted and filtered candidates. Filtered occurrences have a separate count.
+            Small limits return a summary.
         """
         relative_path = self._sanitize_input_param(relative_path)
         regex = self._sanitize_input_param(regex)
@@ -408,7 +409,7 @@ class GetStructShapeTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
             Each context gives the project-relative path, expression, scope and syntax information. Default True.
         :param max_answer_chars: maximum answer length including warnings. Use -1 for the default.
             Incomplete results need at least 8 characters for a warning.
-        :return: field tree and coverage causes. The unresolved total includes omitted and filtered
+        :return: field tree, coverage causes and up to 40 unresolved examples. The total includes omitted and filtered
             candidates. Filtered sites are counted separately. Small limits return a summary.
         """
         relative_path = self._sanitize_input_param(relative_path)

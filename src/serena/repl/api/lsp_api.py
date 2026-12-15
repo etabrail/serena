@@ -2148,7 +2148,7 @@ class LspApi(FacadeApi):
         r"""
         Finds cross-file struct field-path producers, readers, and existence checks for the field access matched by `regex`.
 
-        The unresolved total includes candidates excluded by project policy.
+        The server returns up to 40 unresolved examples. The total includes omitted and filtered candidates.
         Coverage causes identify affected categories separately from filtered occurrences.
 
         :param relative_path: the relative path to the source file containing the struct field access to trace.
@@ -2195,7 +2195,7 @@ class LspApi(FacadeApi):
         Returns the cross-file produced and consumed struct field shape (nested field tree) for the
         struct variable or struct prefix expression matched by `regex`.
 
-        The unresolved count includes examples omitted by the server and examples filtered by the project.
+        The server returns up to 40 unresolved examples. The total includes omitted and filtered candidates.
         Field count describes the returned tree. Field and depth limits are reported separately.
         Coverage causes identify production or consumption limits separately from filtered sites.
 

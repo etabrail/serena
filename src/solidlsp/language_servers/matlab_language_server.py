@@ -4,7 +4,7 @@ MATLAB language server integration using the maintained MATLAB Language Server f
 Architecture:
     This module launches a Node.js-based MATLAB Language Server configured via
     ``ls_specific_settings.matlab.server_script`` and validates exact agreement on
-    ``experimental.matlabAnalysisProtocol`` v17 during LSP initialization. The server
+    ``experimental.matlabAnalysisProtocol`` v18 during LSP initialization. The server
     spawns a local MATLAB session to perform semantic analysis, diagnostics, and
     cross-file refactoring.
 
@@ -106,7 +106,7 @@ MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
 class MatlabLanguageServer(SolidLanguageServer):
     """
     MATLAB-specific instantiation of :class:`SolidLanguageServer` targeting the maintained
-    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v17).
+    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v18).
 
     Requirements:
         - MATLAB R2021b or later installed on the system
@@ -127,7 +127,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Validated maintained MATLAB analysis protocol session."""
 
         PROTOCOL_KEY: ClassVar[str] = "matlabAnalysisProtocol"
-        PROTOCOL_VERSION: ClassVar[int] = 17
+        PROTOCOL_VERSION: ClassVar[int] = 18
 
         version: int
         index_workspace: bool
@@ -168,7 +168,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not valid_sync:
                 raise SolidLSPException(f"MATLAB language server does not advertise valid Full or Incremental textDocumentSync: {sync!r}.")
 
-            # validate exact experimental.matlabAnalysisProtocol v17 agreement
+            # validate exact experimental.matlabAnalysisProtocol v18 agreement
             raw_experimental = capabilities.get("experimental")
             if not isinstance(raw_experimental, dict) or cls.PROTOCOL_KEY not in raw_experimental:
                 raise SolidLSPException(
@@ -841,6 +841,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         _RPC_NAME: ClassVar[str]
         _VALID_STATUSES = frozenset({"complete", "partial", "unsupported"})
         _VALID_WORKSPACE_SCOPE = "closed_world_indexed_workspace"
+        _MAX_CANDIDATE_EXAMPLES = 40
         _VALID_CANDIDATE_CATEGORIES = frozenset({"producer", "reader", "existence_check", "all"})
         _VALID_SYNTAX_KINDS = frozenset(
             {
@@ -949,7 +950,6 @@ class MatlabLanguageServer(SolidLanguageServer):
             categories: dict[FieldCoverageDimension, FieldPathCompletenessStatus],
             *,
             truncated_by_field_limit: bool = False,
-            sample_limit: int | None = None,
         ) -> "MatlabLanguageServer._FieldCoverage":
             """Check server findings against the original category statuses and sample, then admit examples."""
             prefix = f"Invalid {self._RPC_NAME} response: "
@@ -972,7 +972,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             raw_candidates = payload.get("unresolvedCandidates")
             if type(total) is not int or total < 0 or (status != "partial" and total):
                 raise SolidLSPException(prefix + "invalid unresolvedCandidateCount for this status.")
-            expected = total if sample_limit is None else min(total, sample_limit)
+            expected = min(total, self._MAX_CANDIDATE_EXAMPLES)
             if not isinstance(raw_candidates, list) or len(raw_candidates) != expected:
                 raise SolidLSPException(prefix + "unresolvedCandidates does not match unresolvedCandidateCount and the sample limit.")
             failed = self._parse_string_list(payload.get("failedFiles"), "failedFiles")
@@ -1248,7 +1248,6 @@ class MatlabLanguageServer(SolidLanguageServer):
         _VALID_CONSUMPTION = frozenset({"required", "optional", "never"})
         _MAX_DEPTH_CAP = 8
         _MAX_NODE_CAP = 500
-        _MAX_CANDIDATE_EXAMPLES = 40
 
         def _parse_query(self, raw_query: object) -> StructShapeQueryInfo | None:
             if not isinstance(raw_query, dict):
@@ -1559,7 +1558,6 @@ class MatlabLanguageServer(SolidLanguageServer):
                 payload,
                 {"produced": produced_status, "consumed": consumed_status},
                 truncated_by_field_limit=truncated_by_field_limit,
-                sample_limit=self._MAX_CANDIDATE_EXAMPLES,
             )
             if coverage.status == "unsupported" and (raw_field_count or raw_truncated_by_depth):
                 raise SolidLSPException(
