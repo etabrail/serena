@@ -25,7 +25,6 @@ from solidlsp.ls import (
 )
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_types import SymbolKind
-from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import (
@@ -327,16 +326,16 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if not self._ls._is_path_within_folder(abs_path, repo_root):
             raise ValueError(f"Path {relative_file_path!r} resolves outside the repository root.")
 
-        if not is_trusted:
-            if self._ls._has_symlink_or_junction_on_path(repo_root, abs_path):
-                raise ValueError(f"Path {relative_file_path!r} traverses a symlink/junction in an untrusted project.")
-            try:
-                resolved_abs = str(pathlib.Path(abs_path).resolve())
-                resolved_root = str(pathlib.Path(repo_root).resolve())
-                if not self._ls._is_path_within_folder(resolved_abs, resolved_root):
-                    raise ValueError(f"Path {relative_file_path!r} resolves outside the repository root in an untrusted project.")
-            except OSError as exc:
-                raise ValueError(f"Path {relative_file_path!r} cannot be resolved safely: {exc}") from exc
+        if not is_trusted and self._ls._has_symlink_or_junction_on_path(repo_root, abs_path):
+            raise ValueError(f"Path {relative_file_path!r} traverses a symlink/junction in an untrusted project.")
+
+        try:
+            resolved_abs = str(pathlib.Path(abs_path).resolve())
+            resolved_root = str(pathlib.Path(repo_root).resolve())
+            if not self._ls._is_path_within_folder(resolved_abs, resolved_root):
+                raise ValueError(f"Path {relative_file_path!r} resolves outside the repository root.")
+        except OSError as exc:
+            raise ValueError(f"Path {relative_file_path!r} cannot be resolved safely: {exc}") from exc
 
         rel_clean = os.path.relpath(abs_path, repo_root)
         if self._ls.is_ignored_path(rel_clean, check_path_for_ignored_dirnames=True):
@@ -347,56 +346,22 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
     def _check_uri_admission(self, uri: str) -> tuple[tuple[str, str] | None, str | None]:
         """
-        Checks Serena's project admission policy for a response ``file://`` URI.
+        Checks Serena's project admission policy for a response ``file://`` URI by delegating to
+        :meth:`SolidLanguageServer._normalize_workspace_file_uri`, which guards against non-local
+        SMB/UNC probes and arbitrary outside-repository existence checks before touching the filesystem.
 
         :return: ``((abs_path, rel_path), None)`` if admitted, or ``(None, rejection_reason)``
         """
-        all_folders = list(getattr(self._ls, "_abs_workspace_folders_all", None) or [self._ls.repository_root_path])
-        is_trusted = bool(getattr(self._ls.config, "is_project_trusted", False))
-
-        try:
-            abs_path = PathUtils.uri_to_path(uri)
-        except Exception:
-            return None, "outside_repository"
-        if not os.path.exists(abs_path):
-            return None, "nonexistent_path"
-
-        matched_folder: str | None = None
-        for folder in all_folders:
-            if self._ls._is_path_within_folder(abs_path, folder):
-                matched_folder = folder
-                break
-        if matched_folder is None:
-            return None, "outside_repository"
-
-        if not is_trusted and self._ls._has_symlink_or_junction_on_path(matched_folder, abs_path):
-            return None, "outside_repository"
-        try:
-            resolved_abs = str(pathlib.Path(abs_path).resolve())
-            resolved_folder = str(pathlib.Path(matched_folder).resolve())
-            if not self._ls._is_path_within_folder(resolved_abs, resolved_folder):
-                return None, "outside_repository"
-        except OSError:
-            return None, "nonexistent_path"
-
-        try:
-            rel_path = os.path.relpath(abs_path, self._ls.repository_root_path)
-        except ValueError:
-            return None, "outside_repository"
-
-        if not rel_path.startswith(".."):
-            if self._ls.is_ignored_path(rel_path, check_path_for_ignored_dirnames=True):
-                return None, "ignored_path"
-        else:
-            try:
-                ws_rel = os.path.relpath(abs_path, matched_folder)
-            except ValueError:
-                ws_rel = ""
-            if ws_rel and not ws_rel.startswith(".."):
-                if self._ls.is_ignored_path(ws_rel, check_path_for_ignored_dirnames=True, root_path=matched_folder):
-                    return None, "ignored_path"
-
+        abs_path, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(uri, require_exists=True)
+        if drop_reason is not None or abs_path is None or rel_path is None:
+            return None, drop_reason or "outside_repository"
         return (abs_path, rel_path), None
+
+    @staticmethod
+    def _format_admission_refusal_target(uri: str, reject_reason: str | None) -> str:
+        if reject_reason == "outside_repository":
+            return "outside-repository path"
+        return f"'{uri}'"
 
     # ------------------------------------------------------------------
     # Strict primitive wire validators
@@ -524,6 +489,11 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
             ent_range = cls._parse_range(item["range"], method, f"entities[{idx}].range")
             sel_range = cls._parse_range(item["selectionRange"], method, f"entities[{idx}].selectionRange")
+            if (ent_range.start.line, ent_range.start.character) > (sel_range.start.line, sel_range.start.character) or (
+                sel_range.end.line,
+                sel_range.end.character,
+            ) > (ent_range.end.line, ent_range.end.character):
+                raise cls._proto_err(method, f"entities[{idx}].selectionRange must lie within range.")
 
             qual_name: str | None = None
             if "qualifiedName" in item:
@@ -705,7 +675,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             for uri, (_, evidence) in sources_raw.items():
                 admitted, reject_reason = self._check_uri_admission(uri)
                 if admitted is None:
-                    raise ValueError(f"Resolved declaration at '{uri}' was rejected by project admission policy ({reject_reason}).")
+                    label = self._format_admission_refusal_target(uri, reject_reason)
+                    raise ValueError(f"Resolved declaration at {label} was rejected by project admission policy ({reject_reason}).")
                 abs_path, rel_path = admitted
                 snapshots_by_uri[uri] = SymbolSourceSnapshot(
                     uri=uri,
@@ -807,7 +778,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         for uri, (_, evidence) in sources_raw.items():
             admitted, reject_reason = self._check_uri_admission(uri)
             if admitted is None:
-                raise ValueError(f"Ambiguous local candidate at '{uri}' was rejected by project admission policy ({reject_reason}).")
+                label = self._format_admission_refusal_target(uri, reject_reason)
+                raise ValueError(f"Ambiguous local candidate at {label} was rejected by project admission policy ({reject_reason}).")
             abs_path, rel_path = admitted
             snapshots_by_uri[uri] = SymbolSourceSnapshot(uri=uri, absolute_path=abs_path, relative_path=rel_path, evidence=evidence)
 
@@ -1041,7 +1013,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             target_uri = target_raw["uri"]
             if target_uri not in admitted_snapshots:
                 reject_reason = rejected_reasons.get(target_uri, "outside_repository")
-                raise ValueError(f"Selected reference target at '{target_uri}' was rejected by project admission policy ({reject_reason}).")
+                label = self._format_admission_refusal_target(target_uri, reject_reason)
+                raise ValueError(f"Selected reference target at {label} was rejected by project admission policy ({reject_reason}).")
             target_entity = self._materialize_entity(
                 target_raw,
                 admitted_snapshots[target_uri],
@@ -1145,17 +1118,29 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 final_reason = self._ls._sanitize_reference_reason_text(reason) if reason is not None else None
             else:
                 final_status = "partial"
-                final_reason = self._ls._reconstruct_partial_reference_reason(
-                    retained_candidates=[
-                        UnresolvedReferenceCandidate(
-                            uri=c.uri,
-                            relative_path=c.relative_path,
-                            range=c.range.to_lsp_range(),
-                            expression=c.expression,
-                            reason=c.reason,
+                retained_cands_for_reason = [
+                    UnresolvedReferenceCandidate(
+                        uri=c.uri,
+                        relative_path=c.relative_path,
+                        range=c.range.to_lsp_range(),
+                        expression=c.expression,
+                        reason=c.reason,
+                    )
+                    for c in normalized_candidates
+                ]
+                for occ in occurrences_out:
+                    if occ.owner is None:
+                        retained_cands_for_reason.append(
+                            UnresolvedReferenceCandidate(
+                                uri=occ.uri,
+                                relative_path=occ.relative_path,
+                                range=occ.range.to_lsp_range(),
+                                expression="",
+                                reason=occ.unresolved_owner_reason or "Physical owner symbol could not be determined.",
+                            )
                         )
-                        for c in normalized_candidates
-                    ],
+                reconstructed = self._ls._reconstruct_partial_reference_reason(
+                    retained_candidates=retained_cands_for_reason,
                     retained_failed_files=normalized_failed,
                     retained_skipped_files=normalized_skipped,
                     dropped_locations=[
@@ -1167,6 +1152,17 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                         for d in dropped_locations
                     ],
                 )
+                extra_owner_reasons = [
+                    occ.unresolved_owner_reason for occ in occurrences_out if occ.owner is None and occ.unresolved_owner_reason
+                ]
+                if extra_owner_reasons:
+                    unique_owner_reasons = list(dict.fromkeys(extra_owner_reasons))
+                    final_reason = f"{reconstructed} Unresolved owners: {'; '.join(unique_owner_reasons)}"
+                elif reason is not None and not failed_files and not skipped_files and not unresolved_candidates:
+                    sanitized_server_reason = self._ls._sanitize_reference_reason_text(reason)
+                    final_reason = f"{reconstructed} {sanitized_server_reason}" if sanitized_server_reason else reconstructed
+                else:
+                    final_reason = reconstructed
         else:
             final_reason = self._ls._sanitize_reference_reason_text(reason) if reason is not None else None
 

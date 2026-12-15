@@ -14,6 +14,7 @@ import pytest
 from serena.repl.api.lsp_api import LspApi
 from serena.symbol import (
     LanguageServerSymbol,
+    LanguageServerSymbolLocation,
     LanguageServerSymbolRetriever,
     ReferenceInLanguageServerSymbol,
     ReferencingLanguageServerSymbolsResult,
@@ -161,6 +162,7 @@ def test_find_declaration_rejects_stale_source_when_replacement_identifier_occup
 
 def _make_stub_matlab_ls(root: pathlib.Path) -> MatlabLanguageServer:
     ls = object.__new__(MatlabLanguageServer)
+    ls.language_id = "matlab"
     ls.repository_root_path = str(root)
     ls._abs_workspace_folders_all = [str(root.resolve())]
     ls.config = LanguageServerConfig(ls_id=LanguageServerId.MATLAB, ignored_paths=[])
@@ -371,7 +373,8 @@ def test_n20_symbol_diagnostics_uses_authoritative_owners_and_verifies_source_be
     # Must NOT remap authoritative owners via find_diagnostic_owner_symbol!
     mock_find_owner = Mock(side_effect=AssertionError("Must not remap authoritative reference owners"))
     retriever.find_diagnostic_owner_symbol = mock_find_owner  # type: ignore[method-assign]
-    retriever.find_unique = Mock(return_value=LanguageServerSymbol(target_entity.to_unified_symbol()))  # type: ignore[method-assign]
+    mock_find_unique = Mock(return_value=LanguageServerSymbol(target_entity.to_unified_symbol()))
+    retriever.find_unique = mock_find_unique  # type: ignore[method-assign]
 
     fake_diag: Any = {
         "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}},
@@ -388,6 +391,8 @@ def test_n20_symbol_diagnostics_uses_authoritative_owners_and_verifies_source_be
     owner_names = {sym.name for sym in diags.keys()}
     assert owner_names == {"Demo Section"}
     mock_find_owner.assert_not_called()
+    # Named diagnostics with reference_file + check_symbol_references=True must not run a find_unique preflight
+    mock_find_unique.assert_not_called()
 
     # Now mutate run_demo.m DURING get_file_diagnostics -> post-retrieval check MUST fail StaleSymbolSourceError!
     def _mutating_file_diags(relative_file_path: str, **_kwargs: Any) -> list[Any]:
@@ -440,3 +445,232 @@ def test_n23_pickled_facade_and_reference_results_preserve_source_evidence(tmp_p
     f.write_bytes(b"function y = foo()\n    y = 999;\nend\n")
     with pytest.raises(StaleSymbolSourceError):
         SymbolSourceVerifier.read_verified_source(unpickled_res.references[0].source_snapshot, open_buffer=None)
+
+
+def test_symbol_diagnostics_by_location_fails_closed_without_duplicate_reference_call(tmp_path: pathlib.Path) -> None:
+    """get_symbol_diagnostics_by_location checks supports_reference_diagnostics first and never retries targetless unsupported."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    src_path = root / "demo.m"
+    src_path.write_bytes(b"function y = demo(x)\n    y = x + 1;\nend\n")
+
+    loc = LanguageServerSymbolLocation(
+        relative_path="demo.m",
+        line=0,
+        column=13,
+    )
+
+    # 1. When supports_reference_diagnostics() is False -> raises before sending resolve_references
+    ls_disabled = _make_stub_matlab_ls(root)
+    ls_disabled.supports_reference_diagnostics = Mock(return_value=False)  # type: ignore[method-assign]
+    nav_disabled = ls_disabled.get_authoritative_navigation()
+    mock_refs_disabled = Mock(side_effect=AssertionError("Must not call resolve_references when unsupported"))
+    nav_disabled.resolve_references = mock_refs_disabled  # type: ignore[method-assign]
+
+    mock_mgr_disabled = Mock()
+    mock_mgr_disabled.get_language_server.return_value = ls_disabled
+    mock_proj_disabled = Mock()
+    mock_proj_disabled.project_root = str(root)
+    mock_proj_disabled.get_language_server_manager_or_raise.return_value = mock_mgr_disabled
+    retriever_disabled = LanguageServerSymbolRetriever(mock_proj_disabled)
+
+    with pytest.raises(ValueError, match="does not support complete cross-file references"):
+        retriever_disabled.get_symbol_diagnostics_by_location(loc, check_symbol_references=True)
+    mock_refs_disabled.assert_not_called()
+
+    # 2. When resolve_references returns targetless unsupported -> fails closed with exactly 1 call (no fallthrough)
+    ls = _make_stub_matlab_ls(root)
+    nav = ls.get_authoritative_navigation()
+    mock_refs = Mock(
+        return_value=AuthoritativeReferencesResult(
+            status="unsupported",
+            target=None,
+            symbol_scope=None,
+            reason="Unsupported construct",
+        )
+    )
+    nav.resolve_references = mock_refs  # type: ignore[method-assign]
+
+    mock_mgr = Mock()
+    mock_mgr.get_language_server.return_value = ls
+    mock_proj = Mock()
+    mock_proj.project_root = str(root)
+    mock_proj.get_language_server_manager_or_raise.return_value = mock_mgr
+    retriever = LanguageServerSymbolRetriever(mock_proj)
+    retriever.find_by_location = Mock(side_effect=AssertionError("Must not fall through to find_by_location"))  # type: ignore[method-assign]
+
+    with pytest.raises(ValueError, match="Unsupported construct"):
+        retriever.get_symbol_diagnostics_by_location(loc, check_symbol_references=True)
+    assert mock_refs.call_count == 1
+
+
+def test_matlab_navigation_rejects_unc_smb_without_probing_and_redacts_outside_repo_uri(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """UNC/SMB URIs must be rejected before os.path.exists is called and outside-repo URIs must be redacted."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "local.m").write_bytes(b"function y = local()\n    y = 1;\nend\n")
+    ls = _make_stub_matlab_ls(root)
+    nav = ls.get_authoritative_navigation()
+
+    import os as _os
+
+    real_exists = _os.path.exists
+
+    def _guarded_exists(p: Any) -> bool:
+        if "attacker.example" in str(p).lower():
+            raise AssertionError(f"os.path.exists must never probe non-local UNC host: {p!r}")
+        return real_exists(p)
+
+    monkeypatch.setattr(_os.path, "exists", _guarded_exists)
+
+    evil_uri = "file://attacker.example/share/secret.m"
+    raw_def = {
+        "status": "resolved",
+        "declarationIds": ["e0"],
+        "entities": [
+            {
+                "id": "e0",
+                "entityKind": "symbol",
+                "uri": evil_uri,
+                "name": "secret",
+                "namePath": "secret",
+                "containerName": "",
+                "symbolKind": int(SymbolKind.Function),
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 10}},
+                "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+            }
+        ],
+        "sources": [
+            {
+                "uri": evil_uri,
+                "lifecycleState": "closed",
+                "rawByteSha256": "a" * 64,
+            }
+        ],
+    }
+    with pytest.raises(ValueError) as exc_info:
+        nav._decode_and_admit_definition_response(raw_def, include_body=False)  # type: ignore[attr-defined]
+    assert "outside_repository" in str(exc_info.value)
+    assert "attacker.example" not in str(exc_info.value)
+
+
+def test_matlab_navigation_rejects_selection_range_outside_entity_range(tmp_path: pathlib.Path) -> None:
+    """Entity selectionRange outside range must fail closed as a protocol error."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    f = root / "foo.m"
+    f.write_bytes(b"function y = foo()\n    y = 1;\nend\n")
+    ls = _make_stub_matlab_ls(root)
+    nav = ls.get_authoritative_navigation()
+    snap = _disk_snapshot(root, "foo.m")
+    assert isinstance(snap.evidence, DiskSourceEvidence)
+
+    bad_def = {
+        "status": "resolved",
+        "declarationIds": ["e0"],
+        "entities": [
+            {
+                "id": "e0",
+                "entityKind": "symbol",
+                "uri": f.as_uri(),
+                "name": "foo",
+                "namePath": "foo",
+                "containerName": "",
+                "symbolKind": int(SymbolKind.Function),
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 5}},
+                "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+            }
+        ],
+        "sources": [
+            {
+                "uri": f.as_uri(),
+                "lifecycleState": "closed",
+                "rawByteSha256": snap.evidence.raw_byte_sha256,
+            }
+        ],
+    }
+    with pytest.raises(SolidLSPException, match="selectionRange must lie within range"):
+        nav._decode_and_admit_definition_response(bad_def, include_body=False)  # type: ignore[attr-defined]
+
+
+def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dropped(tmp_path: pathlib.Path) -> None:
+    """Dropping an outside-repo occurrence must not erase unresolved-owner reasons from partial reason."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    target_f = root / "target.m"
+    caller_f = root / "caller.m"
+    target_f.write_bytes(b"function y = target()\n    y = 1;\nend\n")
+    caller_f.write_bytes(b"x = target();\n")
+    target_snap = _disk_snapshot(root, "target.m")
+    caller_snap = _disk_snapshot(root, "caller.m")
+    assert isinstance(target_snap.evidence, DiskSourceEvidence)
+    assert isinstance(caller_snap.evidence, DiskSourceEvidence)
+
+    ls = _make_stub_matlab_ls(root)
+    nav = ls.get_authoritative_navigation()
+
+    outside_uri = (tmp_path / "outside.m").as_uri()
+    raw_refs = {
+        "status": "partial",
+        "targetEntityId": "e0",
+        "symbolScope": "workspace",
+        "reason": "Conflicting enclosing script section ranges for occurrence.",
+        "entities": [
+            {
+                "id": "e0",
+                "entityKind": "symbol",
+                "uri": target_f.as_uri(),
+                "name": "target",
+                "namePath": "target",
+                "containerName": "",
+                "symbolKind": int(SymbolKind.Function),
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+                "selectionRange": {"start": {"line": 0, "character": 13}, "end": {"line": 0, "character": 19}},
+            }
+        ],
+        "sources": [
+            {
+                "uri": target_f.as_uri(),
+                "lifecycleState": "closed",
+                "rawByteSha256": target_snap.evidence.raw_byte_sha256,
+            },
+            {
+                "uri": caller_f.as_uri(),
+                "lifecycleState": "closed",
+                "rawByteSha256": caller_snap.evidence.raw_byte_sha256,
+            },
+            {
+                "uri": outside_uri,
+                "lifecycleState": "closed",
+                "rawByteSha256": "b" * 64,
+            },
+        ],
+        "occurrences": [
+            {
+                "uri": caller_f.as_uri(),
+                "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 10}},
+                "source": "identifier",
+                "isDeclaration": False,
+                "owner": {"kind": "unresolved", "reason": "Conflicting enclosing script section ranges"},
+            },
+            {
+                "uri": outside_uri,
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+                "source": "identifier",
+                "isDeclaration": False,
+                "owner": {"kind": "unresolved", "reason": "Outside owner"},
+            },
+        ],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+    }
+
+    res = nav._decode_and_admit_references_response(raw_refs, include_body=False)  # type: ignore[attr-defined]
+    assert res.status == "partial"
+    assert len(res.dropped_locations) == 1
+    assert res.reason is not None
+    assert "Conflicting enclosing script section ranges" in res.reason

@@ -1692,6 +1692,39 @@ class LanguageServerSymbolRetriever:
         :param min_severity: minimum LSP severity to include, where 1=Error, 2=Warning, 3=Information, 4=Hint.
         :return: a mapping from symbols to the diagnostics that overlap their body ranges.
         """
+        if reference_file and check_symbol_references:
+            lang_server = self.get_language_server(reference_file)
+            nav = lang_server.get_authoritative_navigation()
+            if isinstance(nav, AuthoritativeNavigation):
+                if not lang_server.supports_reference_diagnostics():
+                    raise ValueError(
+                        f"Language server '{lang_server.language_id}' does not support complete cross-file references "
+                        "required for check_symbol_references=True."
+                    )
+                selector = nav.parse_named_selector(name_path)
+                auth_refs = nav.resolve_references(
+                    NamedReferenceTarget(relative_path=reference_file, selector=selector),
+                    include_declaration=False,
+                    include_imports=False,
+                    include_body=False,
+                )
+                if auth_refs.target is None or auth_refs.status != "complete":
+                    reason_suffix = f": {auth_refs.reason}" if auth_refs.reason else ""
+                    raise ValueError(
+                        f"Cannot verify symbol references for check_symbol_references=True: "
+                        f"reference lookup returned status '{auth_refs.status}'{reason_suffix}"
+                    )
+                return self._collect_symbol_diagnostics(
+                    LanguageServerSymbol(auth_refs.target.to_unified_symbol()),
+                    check_symbol_references=True,
+                    min_severity=min_severity,
+                    precomputed_references=lang_server._project_authoritative_references_result(
+                        auth_refs,
+                        include_file_symbols=True,
+                    ),
+                    authoritative_owners=True,
+                )
+
         symbol = self.find_unique(name_path, substring_matching=False, within_relative_path=reference_file or None)
         return self._collect_symbol_diagnostics(
             symbol,
@@ -1722,6 +1755,11 @@ class LanguageServerSymbolRetriever:
         lang_server = self.get_language_server(symbol_location.relative_path)
         nav = lang_server.get_authoritative_navigation()
         if isinstance(nav, AuthoritativeNavigation) and check_symbol_references:
+            if not lang_server.supports_reference_diagnostics():
+                raise ValueError(
+                    f"Language server '{lang_server.language_id}' does not support complete cross-file references "
+                    "required for check_symbol_references=True."
+                )
             snap, _view = nav.capture_source_view(symbol_location.relative_path)
             auth_refs = nav.resolve_references(
                 BoundPositionTarget(
@@ -1732,17 +1770,22 @@ class LanguageServerSymbolRetriever:
                 include_imports=False,
                 include_body=False,
             )
-            if auth_refs.target is not None:
-                return self._collect_symbol_diagnostics(
-                    LanguageServerSymbol(auth_refs.target.to_unified_symbol()),
-                    check_symbol_references=True,
-                    min_severity=min_severity,
-                    precomputed_references=lang_server._project_authoritative_references_result(
-                        auth_refs,
-                        include_file_symbols=True,
-                    ),
-                    authoritative_owners=True,
+            if auth_refs.target is None or auth_refs.status != "complete":
+                reason_suffix = f": {auth_refs.reason}" if auth_refs.reason else ""
+                raise ValueError(
+                    f"Cannot verify symbol references for check_symbol_references=True: "
+                    f"reference lookup returned status '{auth_refs.status}'{reason_suffix}"
                 )
+            return self._collect_symbol_diagnostics(
+                LanguageServerSymbol(auth_refs.target.to_unified_symbol()),
+                check_symbol_references=True,
+                min_severity=min_severity,
+                precomputed_references=lang_server._project_authoritative_references_result(
+                    auth_refs,
+                    include_file_symbols=True,
+                ),
+                authoritative_owners=True,
+            )
 
         symbol = self.find_by_location(symbol_location)
         if symbol is None:
