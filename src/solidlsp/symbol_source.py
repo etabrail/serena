@@ -326,26 +326,25 @@ class SymbolSourceVerifier:
                 snapshot.evidence,
                 open_buffer,
             )
+            if not open_buffer.is_open_in_ls:
+                raise StaleSymbolSourceError(f"Buffer for '{snapshot.relative_path}' closed during verification.")
             return VerifiedSourceView(
                 analysis_text=analysis_text,
                 leading_bom_offset=bom_offset,
                 buffer_text=buffer_text,
             )
 
-        # reject closed-source reads superseded by a modified open buffer
-        if open_buffer is not None:
-            buf_state = open_buffer.capture_state()
-            if buf_state.version != 0:
-                raise StaleSymbolSourceError(
-                    f"Closed symbol snapshot for '{snapshot.relative_path}' is superseded by modified open buffer "
-                    f"(version {buf_state.version})."
-                )
+        # a document opened at version zero already supersedes a closed snapshot
+        if open_buffer is not None and open_buffer.is_open_in_ls:
+            raise StaleSymbolSourceError(f"Closed source '{snapshot.relative_path}' is now open in the language server.")
 
         _disk_stat, _had_bom, analysis_text = cls._read_and_verify_disk_evidence(
             snapshot.absolute_path,
             snapshot.relative_path,
             snapshot.evidence,
         )
+        if open_buffer is not None and open_buffer.is_open_in_ls:
+            raise StaleSymbolSourceError(f"Closed source '{snapshot.relative_path}' opened during verification.")
         return VerifiedSourceView(analysis_text=analysis_text)
 
     @classmethod

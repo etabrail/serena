@@ -1698,9 +1698,11 @@ class LanguageServerSymbolRetriever:
             include_body=include_body,
         ).symbol
 
-    def find_field_path_usages(self, target: BoundPositionTarget) -> FieldPathUsagesResult:
+    def find_field_path_usages(self, target: BoundPositionTarget, *, include_snippets: bool = False) -> FieldPathUsagesResult:
         """Find producers, readers and existence checks for the selected field."""
-        return self.get_language_server(target.source.relative_path).request_field_path_usages_with_status(target)
+        return self.get_language_server(target.source.relative_path).request_field_path_usages_with_status(
+            target, include_snippets=include_snippets
+        )
 
     def get_struct_shape(self, target: BoundPositionTarget, max_depth: int = 4) -> StructShapeResult:
         """Inspect the produced and consumed struct fields at the selected position."""

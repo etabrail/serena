@@ -280,6 +280,7 @@ class FieldPathOccurrence:
     conditional: bool = False
     origin_label: str | None = None
     via_helper: str | None = None
+    snippet: str | None = None
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -4960,6 +4961,8 @@ class SolidLanguageServer(ABC):
     def request_field_path_usages_with_status(
         self,
         target: BoundPositionTarget,
+        *,
+        include_snippets: bool = False,
     ) -> FieldPathUsagesResult:
         """
         Requests cross-file struct field-path producers, readers, and existence checks with

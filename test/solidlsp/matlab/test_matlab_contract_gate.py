@@ -31,6 +31,9 @@ _REVISION_TEST_NAMES = (
     "test_runtime_matlab_field_path_target_revision",
     "test_runtime_matlab_struct_shape_target_revision",
     *(f"test_runtime_matlab_target_lifecycle[{method}]" for method in ("definition", "references", "implementations", "outgoing")),
+    "test_runtime_matlab_field_result_revision[field_path]",
+    "test_runtime_matlab_field_result_revision[struct_shape]",
+    "test_runtime_matlab_verified_field_snippets",
 )
 
 _REQUIRED_NAMES = [
@@ -117,8 +120,8 @@ def _create_fake_paired_repos(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pat
     (server_repo / "tests" / "helpers" / "fieldAnalysisStdioHarness.ts").write_text("export {}\n", encoding="utf-8")
     (server_repo / "tests" / "helpers" / "navigationStdioHarness.ts").write_text("export {}\n", encoding="utf-8")
     (server_repo / "tests" / "fixtures").mkdir(parents=True)
-    (server_repo / "tests" / "fixtures" / "matlab-source-revision-v11.json").write_text('{"protocolVersion": 11}\n', encoding="utf-8")
-    (server_repo / "tests" / "fixtures" / "matlab-navigation-v11.json").write_text('{"protocolVersion": 11}\n', encoding="utf-8")
+    (server_repo / "tests" / "fixtures" / "matlab-source-revision-v12.json").write_text('{"protocolVersion": 12}\n', encoding="utf-8")
+    (server_repo / "tests" / "fixtures" / "matlab-navigation-v12.json").write_text('{"protocolVersion": 12}\n', encoding="utf-8")
 
     # Ignored build output (stale pre-existing bundle) and installed tsx CLI
     (server_repo / "out").mkdir(parents=True)
@@ -300,12 +303,12 @@ def test_matlab_contract_gate_requires_all_tests_without_skips(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Gate must reject missing, skipped, failed, errored, or duplicate tests and emit a passing v11 receipt only when all required cases pass."""
+    """Gate must reject missing, skipped, failed, errored, or duplicate tests and emit a passing v12 receipt only when all required cases pass."""
     serena_repo, server_repo, serena_head, server_head = _create_fake_paired_repos(tmp_path)
     gate = _load_gate_module()
     monkeypatch.setattr(gate, "__file__", str(serena_repo / "scripts" / "verify_matlab_contract.py"))
     bundle_path = server_repo / "out" / "index.js"
-    fresh_bundle = b"// built v11 artifact for paired check\n"
+    fresh_bundle = b"// built v12 artifact for paired check\n"
     expected_bundle_sha = hashlib.sha256(fresh_bundle).hexdigest()
 
     def build_writes_fresh(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -430,7 +433,7 @@ def test_matlab_contract_gate_requires_all_tests_without_skips(
     assert gate.main(["--server-repo", str(server_repo), "--receipt", str(pass_receipt)]) == 0
     assert observed_env_bundle == [str(bundle_path.resolve())]
     receipt = json.loads(pass_receipt.read_text(encoding="utf-8"))
-    assert receipt["protocol_version"] == 11
+    assert receipt["protocol_version"] == 12
     assert receipt["status"] == "passed"
     assert receipt["failure_reason"] is None
     assert receipt["node_version"] == "v22.12.0"
@@ -453,12 +456,12 @@ def test_matlab_contract_gate_requires_all_tests_without_skips(
     assert set(receipt["tests"]["executed_names"]) == set(_REQUIRED_NAMES)
 
 
-def test_matlab_contract_gate_requires_v11_fixture_prerequisites_and_version(
+def test_matlab_contract_gate_requires_v12_fixture_prerequisites_and_version(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Gate must fail early if either shared v11 fixture prerequisite is missing or has an incorrect protocolVersion."""
-    for missing_name in ("matlab-source-revision-v11.json", "matlab-navigation-v11.json"):
+    """Gate must fail early if either shared v12 fixture prerequisite is missing or has an incorrect protocolVersion."""
+    for missing_name in ("matlab-source-revision-v12.json", "matlab-navigation-v12.json"):
         sub = tmp_path / ("missing_" + missing_name.replace(".", "_"))
         serena_repo, server_repo, _, _ = _create_fake_paired_repos(sub)
         (server_repo / "tests" / "fixtures" / missing_name).unlink()
@@ -472,8 +475,8 @@ def test_matlab_contract_gate_requires_v11_fixture_prerequisites_and_version(
         receipt = _assert_not_passing_receipt(receipt_path)
         assert missing_name in receipt["failure_reason"]
 
-    for bad_name in ("matlab-source-revision-v11.json", "matlab-navigation-v11.json"):
-        for label, bad_content in (("v10", '{"protocolVersion": 10}\n'), ("bool", '{"protocolVersion": true}\n')):
+    for bad_name in ("matlab-source-revision-v12.json", "matlab-navigation-v12.json"):
+        for label, bad_content in (("v11", '{"protocolVersion": 11}\n'), ("bool", '{"protocolVersion": true}\n')):
             sub = tmp_path / f"badver_{label}_{bad_name.replace('.', '_')}"
             serena_repo, server_repo, _, _ = _create_fake_paired_repos(sub)
             (server_repo / "tests" / "fixtures" / bad_name).write_text(bad_content, encoding="utf-8")

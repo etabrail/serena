@@ -18,6 +18,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 from urllib.parse import unquote, urlparse
 
+from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls import (
     DroppedLocationReason,
     DroppedReferenceLocation,
@@ -82,11 +83,7 @@ from solidlsp.navigation import (
     UnresolvedCallSite,
 )
 from solidlsp.symbol_source import (
-    LSP_INT32_MAX,
-    LSP_INT32_MIN,
-    DiskSourceEvidence,
     OpenSourceEvidence,
-    SymbolSourceEvidence,
     SymbolSourceSnapshot,
     SymbolSourceVerifier,
     VerifiedSourceView,
@@ -95,7 +92,6 @@ from solidlsp.symbol_source import (
 if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 
-_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
 _VALID_EXTERNAL_FILE_KINDS = frozenset({"class", "function", "method", "property", "event", "script", "unknown"})
 _VALID_EXTERNAL_METADATA_KINDS = frozenset({"class", "method", "property"})
 _CALLABLE_EXTERNAL_KINDS = frozenset({"class", "function", "method", "builtin", "script", "unknown"})
@@ -150,8 +146,6 @@ _OPTIONAL_ENTITY_KEYS_BY_KIND: dict[str, frozenset[str]] = {
     "file": frozenset({"qualifiedName"}),
     "section": frozenset({"overloadIndex"}),
 }
-_OPEN_SOURCE_KEYS = frozenset({"uri", "lifecycleState", "openVersion", "textUtf8Sha256"})
-_CLOSED_SOURCE_KEYS = frozenset({"uri", "lifecycleState", "rawByteSha256"})
 
 
 class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
@@ -179,7 +173,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             uri.scheme != "file"
             or uri.query
             or uri.fragment
-            or self._canonical_file_uri_key(source.uri) != self._canonical_file_uri_key(admitted_uri)
+            or MatlabSourceTable.file_key(source.uri) != MatlabSourceTable.file_key(admitted_uri)
             or self._ls._norm_platform_path(source.relative_path) != self._ls._norm_platform_path(clean_relative)
             or self._ls._norm_platform_path(source.absolute_path) != self._ls._norm_platform_path(path)
         ):
@@ -527,53 +521,10 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     @classmethod
     def _validate_named_target_uri(cls, method: str, submitted_target: BoundSymbolTarget, uri: str) -> None:
         """Require a local named target to identify the selected physical file."""
-        if isinstance(submitted_target, BoundNameTarget) and cls._canonical_file_uri_key(uri) != cls._canonical_file_uri_key(
+        if isinstance(submitted_target, BoundNameTarget) and MatlabSourceTable.file_key(uri) != MatlabSourceTable.file_key(
             submitted_target.source.uri
         ):
             raise cls._proto_err(method, "named target URI does not match the requested file.")
-
-    @classmethod
-    def _parse_sources_table(
-        cls, raw_sources: object, method: str, source: SymbolSourceSnapshot
-    ) -> dict[str, tuple[str, SymbolSourceEvidence]]:
-        if not isinstance(raw_sources, list):
-            raise cls._proto_err(method, "'sources' must be a list.")
-        requested_key = cls._canonical_file_uri_key(source.uri)
-        parsed: dict[str, tuple[str, SymbolSourceEvidence]] = {}
-        for idx, raw_item in enumerate(raw_sources):
-            if not isinstance(raw_item, dict):
-                raise cls._proto_err(method, f"sources[{idx}] must be an object.")
-            item = cast(dict[str, Any], raw_item)
-            uri = item.get("uri")
-            if not isinstance(uri, str) or not uri.lower().startswith("file://"):
-                raise cls._proto_err(method, f"sources[{idx}].uri must be a file:// URI.")
-            if uri in parsed:
-                raise cls._proto_err(method, f"duplicate source record for URI {uri!r}.")
-            lifecycle = item.get("lifecycleState")
-            keys = set(item.keys())
-            if lifecycle == "open":
-                if keys != _OPEN_SOURCE_KEYS:
-                    raise cls._proto_err(method, f"sources[{idx}] open keys {sorted(keys)} != {sorted(_OPEN_SOURCE_KEYS)}.")
-                ver = item["openVersion"]
-                if type(ver) is not int or not (LSP_INT32_MIN <= ver <= LSP_INT32_MAX):
-                    raise cls._proto_err(method, f"sources[{idx}].openVersion must be int32.")
-                sha = item["textUtf8Sha256"]
-                if not isinstance(sha, str) or not _SHA256_HEX_RE.fullmatch(sha):
-                    raise cls._proto_err(method, f"sources[{idx}].textUtf8Sha256 must be 64-char lowercase hex.")
-                evidence: SymbolSourceEvidence = OpenSourceEvidence(open_version=ver, text_utf8_sha256=sha)
-            elif lifecycle == "closed":
-                if keys != _CLOSED_SOURCE_KEYS:
-                    raise cls._proto_err(method, f"sources[{idx}] closed keys {sorted(keys)} != {sorted(_CLOSED_SOURCE_KEYS)}.")
-                sha = item["rawByteSha256"]
-                if not isinstance(sha, str) or not _SHA256_HEX_RE.fullmatch(sha):
-                    raise cls._proto_err(method, f"sources[{idx}].rawByteSha256 must be 64-char lowercase hex.")
-                evidence = DiskSourceEvidence(raw_byte_sha256=sha)
-            else:
-                raise cls._proto_err(method, f"sources[{idx}].lifecycleState must be 'open' or 'closed'.")
-            if cls._canonical_file_uri_key(uri) == requested_key and evidence != source.evidence:
-                raise cls._proto_err(method, "source evidence does not match the submitted revision.")
-            parsed[uri] = (uri, evidence)
-        return parsed
 
     @classmethod
     def _parse_entities_table(cls, raw_entities: object, method: str) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
@@ -989,7 +940,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             if payload[k] is None:
                 raise self._proto_err(method, f"field '{k}' must not be null.")
 
-        sources_raw = self._parse_sources_table(payload.get("sources"), method, source)
+        sources_raw = MatlabSourceTable.parse(payload.get("sources"), method, source)
         entities_ordered, entities_by_id = self._parse_entities_table(payload.get("entities"), method)
 
         if status == "resolved":
@@ -1009,7 +960,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
             # enforce project admission on EVERY resolved declaration (refusal is terminal ValueError, never not_found)
             snapshots_by_uri: dict[str, SymbolSourceSnapshot] = {}
-            for uri, (_, evidence) in sources_raw.items():
+            for uri, evidence in sources_raw.items():
                 admitted, reject_reason = self._check_uri_admission(uri)
                 if admitted is None:
                     label = self._format_admission_refusal_target(uri, reject_reason)
@@ -1118,7 +1069,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             raise self._proto_err(method, "ambiguous sources table must match local candidate entity URIs 1-to-1.")
 
         snapshots_by_uri = {}
-        for uri, (_, evidence) in sources_raw.items():
+        for uri, evidence in sources_raw.items():
             admitted, reject_reason = self._check_uri_admission(uri)
             if admitted is None:
                 label = self._format_admission_refusal_target(uri, reject_reason)
@@ -1172,7 +1123,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             if payload[k] is None:
                 raise self._proto_err(method, f"field '{k}' must not be null.")
 
-        sources_raw = self._parse_sources_table(payload.get("sources"), method, submitted_target.source)
+        sources_raw = MatlabSourceTable.parse(payload.get("sources"), method, submitted_target.source)
         entities_ordered, entities_by_id = self._parse_entities_table(payload.get("entities"), method)
         failed_files = self._parse_string_list(payload.get("failedFiles"), method, "failedFiles")
         skipped_files = self._parse_string_list(payload.get("skippedFiles"), method, "skippedFiles")
@@ -1332,7 +1283,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         # non-target occurrence/owner rejection retains drop evidence and downgrades to partial
         admitted_snapshots: dict[str, SymbolSourceSnapshot] = {}
         rejected_reasons: dict[str, str] = {}
-        for uri, (_, evidence) in sources_raw.items():
+        for uri, evidence in sources_raw.items():
             admitted, reject_reason = self._check_uri_admission(uri)
             if admitted is None:
                 rejected_reasons[uri] = reject_reason or "outside_repository"
@@ -1540,7 +1491,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             if payload[k] is None:
                 raise self._proto_err(method, f"field '{k}' must not be null.")
 
-        sources_raw = self._parse_sources_table(payload.get("sources"), method, submitted_target.source)
+        sources_raw = MatlabSourceTable.parse(payload.get("sources"), method, submitted_target.source)
         entities_ordered, entities_by_id = self._parse_entities_table(payload.get("entities"), method)
         failed_files = self._parse_string_list(payload.get("failedFiles"), method, "failedFiles")
         skipped_files = self._parse_string_list(payload.get("skippedFiles"), method, "skippedFiles")
@@ -1671,7 +1622,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         # enforce project admission before reading any source file
         admitted_snapshots: dict[str, SymbolSourceSnapshot] = {}
         rejected_reasons: dict[str, str] = {}
-        for uri, (_, evidence) in sources_raw.items():
+        for uri, evidence in sources_raw.items():
             admitted, reject_reason = self._check_uri_admission(uri)
             if admitted is None:
                 rejected_reasons[uri] = reject_reason or "outside_repository"
@@ -1820,14 +1771,6 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _canonical_file_uri_key(uri: str) -> str:
-        try:
-            fs_path = PathUtils.uri_to_path(uri)
-            return os.path.normcase(os.path.normpath(fs_path))
-        except (ValueError, OSError):
-            return uri.lower()
-
-    @staticmethod
     def _is_absolute_fs_path(fs_path: str) -> bool:
         return os.path.isabs(fs_path) or bool(_WINDOWS_ABS_PATH_RE.match(fs_path))
 
@@ -1890,7 +1833,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if status not in ("complete", "partial", "unsupported"):
             raise self._proto_err(method, f"invalid status {status!r}.")
 
-        sources_raw = self._parse_sources_table(payload.get("sources"), method, submitted_target.source)
+        sources_raw = MatlabSourceTable.parse(payload.get("sources"), method, submitted_target.source)
         entities_ordered, entities_by_id = self._parse_entities_table(payload.get("entities"), method)
 
         raw_sites = payload.get("sites")
@@ -2153,16 +2096,16 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             raise self._proto_err(method, "outgoing sources table must match referenced entity URIs 1-to-1.")
 
         # the submitted file can be the prototype of a method implemented in a separate file
-        req_key = self._canonical_file_uri_key(submitted_target.source.uri)
-        caller_key = self._canonical_file_uri_key(caller_raw["uri"])
-        proto_key = self._canonical_file_uri_key(proto_raw["uri"]) if proto_raw is not None else None
+        req_key = MatlabSourceTable.file_key(submitted_target.source.uri)
+        caller_key = MatlabSourceTable.file_key(caller_raw["uri"])
+        proto_key = MatlabSourceTable.file_key(proto_raw["uri"]) if proto_raw is not None else None
         if req_key != caller_key and req_key != proto_key:
             raise self._proto_err(method, "outgoing response caller/prototype URI does not match the requested file URI.")
 
         # evaluate project admission on all local source URIs
         admitted_snapshots: dict[str, SymbolSourceSnapshot] = {}
         rejected_reasons: dict[str, str] = {}
-        for uri, (_, evidence) in sources_raw.items():
+        for uri, evidence in sources_raw.items():
             admitted, reject_reason = self._check_uri_admission(uri)
             if admitted is None:
                 rejected_reasons[uri] = reject_reason or "outside_repository"

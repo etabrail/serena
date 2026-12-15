@@ -33,7 +33,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 11}},
+        "experimental": {"matlabAnalysisProtocol": {"version": 12}},
     }
     caps.update(overrides)
     return caps
@@ -336,7 +336,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 11}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 12}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -404,7 +404,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v11_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_v12_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -463,62 +463,66 @@ def test_matlab_protocol_handshake_accepts_v11_and_serves_workspace_configuratio
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 1}})},
-            "expected exact version 11",
+            "expected exact version 12",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 2}})},
-            "expected exact version 11",
+            "expected exact version 12",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 3}})},
-            "expected exact version 11",
+            "expected exact version 12",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 4}})},
-            "expected exact version 11",
+            "expected exact version 12",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 5}})},
-            "expected exact version 11",
+            "expected exact version 12",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 6}})},
-            "expected exact version 11",
+            "expected exact version 12",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 7}})},
-            "expected exact version 11",
+            "expected exact version 12",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 8}})},
-            "expected exact version 11",
+            "expected exact version 12",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 9}})},
-            "expected exact version 11",
+            "expected exact version 12",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 10}})},
-            "expected exact version 11",
+            "expected exact version 12",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 12}})},
-            "expected exact version 11",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 11}})},
+            "expected exact version 12",
+        ),
+        (
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 13}})},
+            "expected exact version 12",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": True}})},
-            "expected exact version 11",
+            "expected exact version 12",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "11"}})},
-            "expected exact version 11",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "12"}})},
+            "expected exact version 12",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 11.5}})},
-            "expected exact version 11",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 12.5}})},
+            "expected exact version 12",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 11, "extra": True}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 12, "extra": True}})},
             "malformed",
         ),
         (
@@ -2613,7 +2617,7 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
         {"status": "bogus", "entities": [], "sources": []},
         {"status": "resolved", "declarationIds": [], "entities": [], "sources": []},
         {"status": "external", "reason": "missing externalTarget", "entities": [], "sources": []},
-        # Deliberately untagged v8 externalTarget MUST fail closed under v11
+        # Deliberately untagged v8 externalTarget MUST fail closed under v12
         {
             "status": "external",
             "reason": "untagged v8 target",
@@ -2892,6 +2896,260 @@ def test_field_path_index_workspace_and_started_guards(tmp_path: pathlib.Path) -
         ls_no_idx.request_field_path_usages_with_status(target)
 
 
+def _field_producer_response(tmp_path: pathlib.Path) -> tuple[MatlabLanguageServer, BoundPositionTarget, pathlib.Path, dict[str, Any]]:
+    """Set up a field read and a producer in a separate file with UTF-16 coordinates."""
+    ls, server, _ = _start_mock_matlab_server(tmp_path, _valid_protocol_capabilities(textDocumentSync=1))
+    cast(Any, ls).is_ignored_path = Mock(return_value=False)
+    root = pathlib.Path(ls.repository_root_path)
+    selector = root / "read.m"
+    selector.write_bytes(b"x = c.a;\n")
+    target = _field_position(ls, selector.name, 0, 6)
+    producer = root / "make.m"
+    producer.write_bytes('function c = make()\r\n"\U0001f600"; c.a = 1;\r\nend\r\n'.encode("utf-8-sig"))
+    sources = [_make_closed_source_record(selector), _make_closed_source_record(producer)]
+    location = {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 9}}
+    response: dict[str, Any] = {
+        "status": "complete",
+        "workspaceScope": "closed_world_indexed_workspace",
+        "sources": sources,
+        "query": {
+            "uri": selector.as_uri(),
+            "range": {"start": {"line": 0, "character": 6}, "end": {"line": 0, "character": 7}},
+            "rootVariable": "c",
+            "fieldPath": ["a"],
+            "canonicalPath": "a",
+            "enclosingScope": "read",
+            "origins": ["make:c"],
+        },
+        "producers": {
+            "status": "complete",
+            "reasons": [],
+            "items": [
+                {
+                    "uri": producer.as_uri(),
+                    "range": location,
+                    "expression": "c.a = 1",
+                    "enclosingScope": "make",
+                    "syntaxKind": "dotted_write",
+                    "matchRole": "exact",
+                    "conditional": False,
+                }
+            ],
+        },
+        "readers": {"status": "complete", "reasons": [], "items": []},
+        "existenceChecks": {"status": "complete", "reasons": [], "items": []},
+        "unresolvedCandidates": [],
+        "failedFiles": [],
+        "skippedFiles": [],
+    }
+    server.send_request.return_value = response
+    return ls, target, producer, response
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing_table",
+        "missing_producer",
+        "extra_source",
+        "duplicate_record",
+        "duplicate_alias",
+        "invalid_authority",
+        "invalid_escape",
+        "raw_tab",
+        "encoded_backslash",
+        "unlisted_malformed_location",
+        "wrong_target",
+        "mixed_record",
+        "bad_digest",
+        "excess_column",
+        "split_surrogate",
+        "stale_producer",
+    ],
+)
+def test_field_path_requires_verified_locations(tmp_path: pathlib.Path, case: str) -> None:
+    """Check source coverage, local drift and exact UTF-16 coordinates on a cross-file producer."""
+    from solidlsp.ls_exceptions import StaleSymbolSourceError
+
+    ls, target, producer, response = _field_producer_response(tmp_path)
+    sources = response["sources"]
+    location = response["producers"]["items"][0]["range"]
+    assert ls.request_field_path_usages_with_status(target).producers.items[0].range == location
+
+    # vary one property of a previously accepted result
+    if case == "missing_table":
+        del response["sources"]
+    elif case == "missing_producer":
+        sources.pop()
+    elif case == "extra_source":
+        unrelated = producer.with_name("other.m")
+        unrelated.write_bytes(b"x = 1;\n")
+        sources.append(_make_closed_source_record(unrelated))
+    elif case == "duplicate_record":
+        sources.append(sources[1].copy())
+    elif case == "duplicate_alias":
+        sources.append({**sources[1], "uri": producer.as_uri().replace("/make.m", "/%6Dake.m")})
+    elif case in ("invalid_authority", "invalid_escape", "unlisted_malformed_location"):
+        bad_uri = producer.as_uri().replace("make.m", "%ZZ.m") if case == "invalid_escape" else "file://[broken/x.m"
+        response["producers"]["items"][0]["uri"] = bad_uri
+        if case != "unlisted_malformed_location":
+            sources[1]["uri"] = bad_uri
+    elif case in ("raw_tab", "encoded_backslash"):
+        suffix = "/ma\tke.m" if case == "raw_tab" else "%5Cmake.m"
+        bad_uri = producer.as_uri().replace("/make.m", suffix)
+        response["producers"]["items"][0]["uri"] = bad_uri
+        sources[1]["uri"] = bad_uri
+    elif case == "wrong_target":
+        sources[0]["rawByteSha256"] = "0" * 64
+    elif case == "mixed_record":
+        sources[1]["openVersion"] = 0
+    elif case == "bad_digest":
+        sources[1]["rawByteSha256"] = "x" * 64
+    elif case == "excess_column":
+        location["end"]["character"] = 999
+    elif case == "split_surrogate":
+        location["start"]["character"] = 2
+    elif case == "stale_producer":
+        producer.write_bytes(producer.read_bytes().replace(b"c.a", b"c.b"))
+        with pytest.raises(StaleSymbolSourceError):
+            ls.request_field_path_usages_with_status(target)
+        return
+
+    with pytest.raises(SolidLSPException, match="Invalid matlab/fieldPathUsagesWithStatus response"):
+        ls.request_field_path_usages_with_status(target)
+
+
+@pytest.mark.parametrize("case", ["replaced_query", "duplicate_file"])
+def test_field_workspace_alias_cannot_change_source_identity(tmp_path: pathlib.Path, case: str) -> None:
+    """Check the submitted revision and unique source identities after workspace root resolution."""
+    import subprocess
+
+    ls, target, producer, response = _field_producer_response(tmp_path)
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(producer.parent, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            pytest.skip("Cannot create a workspace alias")
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(producer.parent)], check=True, capture_output=True)
+
+    if case == "replaced_query":
+        replacement = alias / "read.m"
+        replacement.write_bytes(b"x = c.b;\n")
+        response["sources"][0] = _make_closed_source_record(replacement)
+        response["query"]["uri"] = replacement.as_uri()
+    else:
+        second = alias / producer.name
+        response["sources"].append(_make_closed_source_record(second))
+        items = response["producers"]["items"]
+        items.append({**items[0], "uri": second.as_uri()})
+
+    with pytest.raises(SolidLSPException, match="Invalid matlab/fieldPathUsagesWithStatus response"):
+        ls.request_field_path_usages_with_status(target)
+
+
+@pytest.mark.parametrize("deleted", ["query", "producer"])
+def test_field_result_rejects_deleted_closed_source(tmp_path: pathlib.Path, deleted: str) -> None:
+    """A deleted source invalidates the answer even if the other sources still match."""
+    from solidlsp.ls_exceptions import StaleSymbolSourceError
+
+    ls, target, producer, _ = _field_producer_response(tmp_path)
+    path = pathlib.Path(target.source.absolute_path) if deleted == "query" else producer
+    path.unlink()
+
+    with pytest.raises(StaleSymbolSourceError):
+        ls.request_field_path_usages_with_status(target)
+
+
+def test_filtered_field_query_precedes_dependent_source_reads(tmp_path: pathlib.Path) -> None:
+    """An excluded query returns a policy refusal even when another source changed."""
+    ls, target, producer, payload = _field_producer_response(tmp_path)
+    outside = tmp_path / "outside.m"
+    outside.write_bytes(b"x = c.a;")
+    payload["query"]["uri"] = outside.as_uri()
+    payload["sources"][0] = _make_closed_source_record(outside)
+    producer.write_bytes(b"c.a = 2;")
+
+    result = ls.request_field_path_usages_with_status(target, include_snippets=True)
+    assert result.status == "unsupported"
+    assert result.dropped_locations[0].reason == "outside_repository"
+
+
+def test_closed_field_record_expires_at_did_open(tmp_path: pathlib.Path) -> None:
+    """A local buffer becomes authoritative at didOpen, including at version zero."""
+    from solidlsp.ls import LSPFileBuffer
+    from solidlsp.ls_exceptions import StaleSymbolSourceError
+
+    ls, target, producer, _ = _field_producer_response(tmp_path)
+    buffer = LSPFileBuffer(
+        abs_path=producer,
+        uri=producer.as_uri(),
+        encoding="utf-8",
+        version=0,
+        language_id="matlab",
+        ref_count=1,
+        language_server=ls,
+        open_in_ls=False,
+    )
+    ls.open_file_buffers = {producer.as_uri(): buffer}
+    assert ls.request_field_path_usages_with_status(target).status == "complete"
+
+    buffer.ensure_open_in_ls()
+    with pytest.raises(StaleSymbolSourceError):
+        ls.request_field_path_usages_with_status(target)
+
+
+def test_field_path_snippet_uses_the_verified_buffer(tmp_path: pathlib.Path) -> None:
+    """Use the open text even when the on-disk line differs and reject subsequent changes."""
+    import hashlib
+
+    from solidlsp.ls import LSPFileBuffer
+    from solidlsp.ls_exceptions import StaleSymbolSourceError
+
+    ls, target, producer, response = _field_producer_response(tmp_path)
+    line = '"\U0001f600"; c.a = 1;'
+    text = f"\ufefffunction c = make()\r\n{line}\r\nend\r\n"
+    producer.write_bytes(b"function c = make()\nc.b = 99;\nend\n")
+    buffer = LSPFileBuffer(
+        abs_path=producer,
+        uri=producer.as_uri(),
+        encoding="utf-8",
+        version=5,
+        language_id="matlab",
+        ref_count=1,
+        language_server=ls,
+        open_in_ls=False,
+    )
+    buffer.contents = text
+    buffer.ensure_open_in_ls()
+    ls.open_file_buffers = {producer.as_uri(): buffer}
+    response["sources"][1] = {
+        "uri": producer.as_uri(),
+        "lifecycleState": "open",
+        "openVersion": buffer.version,
+        "textUtf8Sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+    }
+
+    result = ls.request_field_path_usages_with_status(target, include_snippets=True)
+    assert result.producers.items[0].snippet == line
+
+    # a live document can outlast its file
+    producer.unlink()
+    still_open = ls.request_field_path_usages_with_status(target, include_snippets=True)
+    assert still_open.status == "complete"
+    assert still_open.producers.items[0].snippet == line
+
+    buffer.contents = text.replace("c.a", "c.b")
+    with pytest.raises(StaleSymbolSourceError):
+        ls.request_field_path_usages_with_status(target)
+    assert result.producers.items[0].snippet == line
+
+    buffer.contents = text
+    buffer.version += 1
+    with pytest.raises(StaleSymbolSourceError):
+        ls.request_field_path_usages_with_status(target)
+
+
 def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) -> None:
     ls, mock_server, _ = _start_mock_matlab_server(
         tmp_path,
@@ -2917,9 +3175,11 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
     target = _field_position(ls, "cfg.m", 1, 2)
 
     valid_range = {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 3}}
+    src_record = _make_closed_source_record(src_file)
     base_payload = {
         "status": "complete",
         "workspaceScope": "closed_world_indexed_workspace",
+        "sources": [src_record],
         "query": {
             "uri": src_uri,
             "range": valid_range,
@@ -2964,8 +3224,10 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
 
     # 2. Dropped reader occurrence (outside repo / ignored) downgrades ONLY readers + overall to partial;
     #    producers and existence_checks remain complete!
+    outside_record = _make_closed_source_record(outside_file)
     payload_with_drops = {
         **base_payload,
+        "sources": [src_record, outside_record, _make_closed_source_record(ignored_file)],
         "readers": {
             "status": "complete",
             "reasons": [],
@@ -2991,6 +3253,11 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
             ],
         },
     }
+    # an excluded location still needs a record but its local contents do not participate in verification
+    mock_server.send_request.return_value = {**payload_with_drops, "sources": [src_record, outside_record]}
+    with pytest.raises(SolidLSPException, match="Invalid matlab/fieldPathUsagesWithStatus response"):
+        ls.request_field_path_usages_with_status(target)
+    ignored_file.write_bytes(b"changed after indexing")
     mock_server.send_request.return_value = payload_with_drops
     res_dropped = ls.request_field_path_usages_with_status(target)
     assert res_dropped.status == "partial"
@@ -3003,6 +3270,7 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
     # 3. Dropped query location -> unsupported with dropped_locations populated
     payload_outside_query = {
         **base_payload,
+        "sources": [src_record, outside_record],
         "query": {**base_payload["query"], "uri": outside_uri},
     }
     mock_server.send_request.return_value = payload_outside_query
@@ -3011,12 +3279,14 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
     assert len(res_q_drop.dropped_locations) == 1
     assert res_q_drop.dropped_locations[0].reason == "outside_repository"
 
-    # 3b. Dropped unresolved candidate on an already-partial response appends containment loss to overall reason (#21)
+    # a filtered location can also appear in the server's aggregate reasons
+    excluded_reason = "Dynamic read of privateConfig.(key) in outside.m."
     payload_partial_cand_drop = {
         **base_payload,
+        "sources": [src_record, outside_record],
         "status": "partial",
-        "reason": "Dynamic field read detected.",
-        "readers": {"status": "partial", "reasons": ["Dynamic field read."], "items": []},
+        "reason": excluded_reason,
+        "readers": {"status": "partial", "reasons": [excluded_reason], "items": []},
         "unresolvedCandidates": [
             {
                 "uri": outside_uri,
@@ -3024,7 +3294,7 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
                 "expression": "c.(k)",
                 "category": "reader",
                 "kind": "dynamic_field_access",
-                "reason": "Dynamic field read outside repo.",
+                "reason": excluded_reason,
             }
         ],
     }
@@ -3036,11 +3306,44 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
     assert res_p_drop.readers.status == "partial"
     assert res_p_drop.unresolved_candidates == []
     assert len(res_p_drop.dropped_locations) == 1
-    assert "Filtered out 1 location(s)" in (res_p_drop.reason or "")
+    assert (res_p_drop.reason or "").startswith("Filtered out 1 location(s)")
+    assert len(res_p_drop.readers.reasons) == 1
+    assert res_p_drop.readers.reasons[0].startswith("Filtered out 1")
+    assert "privateConfig" not in (res_p_drop.reason or "")
+    assert "privateConfig" not in res_p_drop.readers.reasons[0]
+
+    # A partial category can repeat an excluded expression without losing any sites of its own.
+    mock_server.send_request.return_value = {
+        **payload_partial_cand_drop,
+        "producers": {"status": "partial", "reasons": [excluded_reason], "items": []},
+    }
+    mixed = ls.request_field_path_usages_with_status(target)
+    assert mixed.producers.status == "partial"
+    assert len(mixed.producers.reasons) == 1
+    assert "privateConfig" not in mixed.producers.reasons[0]
+    assert "Filtered out 1" not in mixed.producers.reasons[0]
+
+    # a response without locations needs an empty table, including when diagnostics mention a file
+    unsupported_category = {"status": "unsupported", "reasons": ["Not a field."], "items": []}
+    unsupported = {
+        "status": "unsupported",
+        "workspaceScope": "closed_world_indexed_workspace",
+        "reason": "Not a field.",
+        "producers": unsupported_category,
+        "readers": unsupported_category,
+        "existenceChecks": unsupported_category,
+        "failedFiles": [src_uri],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+        "sources": [],
+    }
+    mock_server.send_request.return_value = unsupported
+    assert ls.request_field_path_usages_with_status(target).status == "unsupported"
 
     # 4. Strict schema validation rejects contradictory / malformed payloads (#20)
     bad_payloads: list[object] = [
         "not-a-dict",
+        {**unsupported, "sources": [src_record]},
         {**base_payload, "status": "bogus"},
         {**base_payload, "workspaceScope": "open_world"},
         {**base_payload, "status": "complete", "reason": "should not have reason"},
@@ -5115,7 +5418,11 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     ignored_file = ignored_dir / "hidden.m"
     outside_file = tmp_path / "outside.m"
     for f in (cfg_file, use_file, linked_prod, linked_read, ignored_file, outside_file):
-        f.write_text("function f()\nend\n", encoding="utf-8")
+        f.write_text("cfg.channel.cfoMax = 1;\n", encoding="utf-8")
+    candidate_file = repo_root / "dynamic.m"
+    candidate_file.write_text("".join(f"s.(k{i});\n" for i in range(40)), encoding="utf-8")
+    cfg_record = _make_closed_source_record(cfg_file)
+    use_record = _make_closed_source_record(use_file)
 
     ls_any = cast(Any, ls)
     ls_any.is_ignored_path = Mock(side_effect=lambda rel_path, **_kwargs: str(rel_path).replace("\\", "/").startswith("ignored/"))
@@ -5137,6 +5444,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     base_payload: dict[str, Any] = {
         "status": "complete",
         "workspaceScope": "closed_world_indexed_workspace",
+        "sources": [cfg_record, use_record],
         "query": {
             "uri": cfg_file.as_uri(),
             "range": r0,
@@ -5231,6 +5539,13 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         None,
         "bad",
         mut(lambda d: d.update(status="bogus")),
+        mut(lambda d: d.pop("sources")),
+        mut(lambda d: d.update(sources=[cfg_record])),
+        mut(
+            lambda d: d["fields"]["channel"]["children"]["cfoMax"]["readers"][0].update(
+                range={"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 999}}
+            )
+        ),
         mut(lambda d: d.update(workspaceScope="wrong")),
         # complete forbids reason / failedFiles / skippedFiles / unresolvedCandidates / non-complete categories / partial node
         mut(lambda d: d.update(reason="not allowed")),
@@ -5295,6 +5610,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     prod_symlink_payload = mut(
         lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(producers=[make_site(linked_prod, "dotted_write")])
     )
+    prod_symlink_payload["sources"].append(_make_closed_source_record(linked_prod))
     mock_server.send_request.return_value = prod_symlink_payload
     res_pdrop = ls.request_struct_shape_with_status(target)
     assert res_pdrop.status == "partial"
@@ -5310,6 +5626,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     read_symlink_payload = mut(
         lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(readers=[make_site(linked_read, "dotted_read")])
     )
+    read_symlink_payload["sources"].append(_make_closed_source_record(linked_read))
     mock_server.send_request.return_value = read_symlink_payload
     res_rdrop = ls.request_struct_shape_with_status(target)
     assert res_rdrop.status == "partial"
@@ -5333,6 +5650,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     outside_payload = mut(
         lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(producers=[make_site(outside_file, "dotted_write")])
     )
+    outside_payload["sources"].append(_make_closed_source_record(outside_file))
     mock_server.send_request.return_value = outside_payload
     res_outside = ls.request_struct_shape_with_status(target)
     assert res_outside.status == "partial"
@@ -5359,6 +5677,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
             ],
         )
     )
+    cand_drop_payload["sources"].append(_make_closed_source_record(ignored_file))
     mock_server.send_request.return_value = cand_drop_payload
     res_cdrop = ls.request_struct_shape_with_status(target)
     assert res_cdrop.status == "partial"
@@ -5369,6 +5688,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
 
     # 4f. Dropped query returns unsupported
     query_drop_payload = mut(lambda d: d["query"].update(uri=linked_prod.as_uri()))
+    query_drop_payload["sources"].append(_make_closed_source_record(linked_prod))
     mock_server.send_request.return_value = query_drop_payload
     res_qdrop = ls.request_struct_shape_with_status(target)
     assert res_qdrop.status == "unsupported"
@@ -5395,6 +5715,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
             ],
         )
     )
+    leak_payload["sources"].append(_make_closed_source_record(ignored_file))
     mock_server.send_request.return_value = leak_payload
     res_sanitized = ls.request_struct_shape_with_status(target)
     assert res_sanitized.status == "partial"
@@ -5407,6 +5728,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     empty_wrong_depth = {
         "status": "complete",
         "workspaceScope": "closed_world_indexed_workspace",
+        "sources": [cfg_record],
         "query": copy.deepcopy(base_payload["query"]),
         "producedStatus": "complete",
         "consumedStatus": "complete",
@@ -5474,9 +5796,10 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     capped_40["producedStatus"] = "partial"
     capped_40["consumedStatus"] = "partial"
     capped_40["reason"] = "Dynamic access. (1 additional unresolved candidates omitted)"
+    capped_40["sources"] = [cfg_record, _make_closed_source_record(candidate_file)]
     capped_40["unresolvedCandidates"] = [
         {
-            "uri": cfg_file.as_uri(),
+            "uri": candidate_file.as_uri(),
             "range": {"start": {"line": i, "character": 0}, "end": {"line": i, "character": 5}},
             "expression": f"s.(k{i})",
             "category": "producer" if i % 2 == 0 else "reader",
@@ -5489,6 +5812,11 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     res_40 = ls.request_struct_shape_with_status(target)
     assert res_40.status == "partial"
     assert len(res_40.unresolved_candidates) == 40
+
+    # require revision evidence even for files that occur only in unresolved candidates
+    mock_server.send_request.return_value = {**capped_40, "sources": [cfg_record]}
+    with pytest.raises(SolidLSPException, match="Invalid matlab/structShapeWithStatus response"):
+        ls.request_struct_shape_with_status(target)
 
     # 7d. 500-field capped tree is valid in Serena; 2001-field payload exceeds Serena's safety cap
     fields_500 = {
@@ -5520,6 +5848,14 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     res_500 = ls.request_struct_shape_with_status(target)
     assert res_500.status == "partial"
     assert res_500.field_count == 500
+
+    # a nested reader in a changed file makes the whole shape stale
+    from solidlsp.ls_exceptions import StaleSymbolSourceError
+
+    use_file.write_bytes(b"x = cfg.other;\n")
+    mock_server.send_request.return_value = base_payload
+    with pytest.raises(StaleSymbolSourceError):
+        ls.request_struct_shape_with_status(target)
 
 
 def test_matlab_bound_inputs_follow_workspace_folders(tmp_path: pathlib.Path) -> None:
@@ -5643,6 +5979,7 @@ def test_field_analysis_respects_project_policy_before_sending(
         mock_server.send_request.return_value = {
             "status": "complete",
             "workspaceScope": "closed_world_indexed_workspace",
+            "sources": [_make_closed_source_record(link_dir / "ok.m")],
             "query": {
                 "uri": (link_dir / "ok.m").as_uri(),
                 "range": r0,
@@ -5750,7 +6087,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
     }
 
-    # 1. Maintained client sending Serena's real capabilities negotiates protocol v11 and routes custom RPCs
+    # 1. Maintained client sending Serena's real capabilities negotiates protocol v12 and routes custom RPCs
     serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
     srv_ok = spawn_bundle()
     try:
@@ -5761,8 +6098,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 11
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 11}}
+        assert session.version == 12
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 12}}
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
@@ -5808,7 +6145,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         srv_ok.stop()
 
     # 2. Wrong protocol versions (v1..v10 and v12) are rejected with InvalidParams
-    for rejected_version in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12):
+    for rejected_version in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13):
         srv_bad = spawn_bundle()
         try:
             with pytest.raises(SolidLSPException) as exc_info:
@@ -6441,12 +6778,12 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         assert "out = obj.Prop + 10;" in helper_file.read_text(encoding="utf-8")
         assert widget_file.read_bytes() == widget_bytes
 
-        # 9. Shared v11 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
-        v11_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v11.json"
-        assert v11_fixture_path.is_file(), f"Shared v11 fixture missing at {v11_fixture_path}"
-        v11_fixture = json.loads(v11_fixture_path.read_text(encoding="utf-8"))
-        assert v11_fixture["protocolVersion"] == 11
-        vectors = v11_fixture["vectors"]
+        # 9. Shared v12 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
+        v12_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v12.json"
+        assert v12_fixture_path.is_file(), f"Shared v12 fixture missing at {v12_fixture_path}"
+        v12_fixture = json.loads(v12_fixture_path.read_text(encoding="utf-8"))
+        assert v12_fixture["protocolVersion"] == 12
+        vectors = v12_fixture["vectors"]
 
         bom_crlf_vec = vectors["bom_crlf"]
         bom_crlf_file = repo_root / "src" / "bomCrlfVec.m"
@@ -6795,8 +7132,8 @@ def test_runtime_matlab_query_symbols_attempt_budget(tmp_path: pathlib.Path) -> 
         assert not ls.server.is_running()
 
 
-def test_v11_external_target_contract(tmp_path: pathlib.Path) -> None:
-    """Validate strict v11 externalTarget wire decoding, callability, and workspace admission."""
+def test_v12_external_target_contract(tmp_path: pathlib.Path) -> None:
+    """Validate strict v12 externalTarget wire decoding, callability, and workspace admission."""
     import hashlib
 
     import pathspec
@@ -7305,7 +7642,7 @@ def test_v11_external_target_contract(tmp_path: pathlib.Path) -> None:
         ls._match_workspace_folder = orig_match  # type: ignore[method-assign]
 
 
-def test_v11_partial_implementation_target(tmp_path: pathlib.Path) -> None:
+def test_v12_partial_implementation_target(tmp_path: pathlib.Path) -> None:
     """Permit omitted target on partial implementations only with unresolved superclass evidence."""
     from solidlsp.navigation import BoundPositionTarget, MetadataExternalTarget, NavigationPosition
 

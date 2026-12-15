@@ -213,6 +213,7 @@ def test_local_buffer_uses_disk_evidence_for_field_analysis_until_did_open(tmp_p
         "producers": category,
         "readers": category,
         "existenceChecks": category,
+        "sources": [],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedCandidates": [],

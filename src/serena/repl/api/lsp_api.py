@@ -788,12 +788,10 @@ class LspFieldPathUsages(RepresentableViaRenderer):
         self,
         result: FieldPathUsagesResult,
         renderer: "LspFieldPathUsagesRenderer",
-        snippets_by_location: dict[tuple[str, int], str] | None = None,
         completeness_warning: str | None = None,
     ):
         super().__init__(renderer)
         self.result = result
-        self.snippets_by_location_ = snippets_by_location or {}
         self.completeness_warning = completeness_warning
 
 
@@ -810,7 +808,6 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
     def _serialize_occurrence(
         occ: FieldPathOccurrence,
         *,
-        snippets_by_location: dict[tuple[str, int], str],
         include_expression: bool,
         include_snippets: bool,
     ) -> dict[str, Any]:
@@ -828,17 +825,14 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
             entry["origin_label"] = occ.origin_label
         if occ.via_helper:
             entry["via_helper"] = occ.via_helper
-        if include_snippets and occ.relative_path is not None:
-            snippet = snippets_by_location.get((occ.relative_path, line))
-            if snippet is not None:
-                entry["snippet"] = snippet
+        if include_snippets and occ.snippet is not None:
+            entry["snippet"] = occ.snippet
         return entry
 
     def _serialize_category(
         self,
         category: FieldPathCategoryResult,
         *,
-        snippets_by_location: dict[tuple[str, int], str],
         include_expression: bool,
         include_snippets: bool,
     ) -> dict[str, Any]:
@@ -848,7 +842,6 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
             by_file[file_key].append(
                 self._serialize_occurrence(
                     occ,
-                    snippets_by_location=snippets_by_location,
                     include_expression=include_expression,
                     include_snippets=include_snippets,
                 )
@@ -888,19 +881,16 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
             }
         payload["producers"] = self._serialize_category(
             res.producers,
-            snippets_by_location=obj.snippets_by_location_,
             include_expression=include_expression,
             include_snippets=include_snippets,
         )
         payload["readers"] = self._serialize_category(
             res.readers,
-            snippets_by_location=obj.snippets_by_location_,
             include_expression=include_expression,
             include_snippets=include_snippets,
         )
         payload["existence_checks"] = self._serialize_category(
             res.existence_checks,
-            snippets_by_location=obj.snippets_by_location_,
             include_expression=include_expression,
             include_snippets=include_snippets,
         )
@@ -933,7 +923,7 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
         warning = obj.completeness_warning
         warning_prefix = f"{warning}\n" if warning else ""
 
-        full_json = self._to_json(self._build_payload(obj, include_expression=True, include_snippets=bool(obj.snippets_by_location_)))
+        full_json = self._to_json(self._build_payload(obj, include_expression=True, include_snippets=True))
         result = f"{warning_prefix}{full_json}"
 
         def make_compact_without_snippets_and_expressions() -> str:
@@ -2235,38 +2225,13 @@ class LspApi(FacadeApi):
                 regex,
                 containing_symbol_name_path=containing_symbol_name_path,
             )
-            result = symbol_retriever.find_field_path_usages(target)
-
-        snippets_by_location: dict[tuple[str, int], str] = {}
-        if include_snippets:
-            project = self._get_project()
-            seen_keys: set[tuple[str, int]] = set()
-            for cat in (result.producers, result.readers, result.existence_checks):
-                for occ in cat.items:
-                    if occ.relative_path is None:
-                        continue
-                    occ_line = occ.range["start"]["line"]
-                    key = (occ.relative_path, occ_line)
-                    if key in seen_keys:
-                        continue
-                    seen_keys.add(key)
-                    try:
-                        content = project.retrieve_content_around_line(
-                            relative_file_path=occ.relative_path,
-                            line=occ_line,
-                            context_lines_before=0,
-                            context_lines_after=0,
-                        )
-                        snippets_by_location[key] = content.to_display_string().strip()
-                    except Exception as exc:
-                        log.debug("Failed to retrieve snippet for %s:%d: %s", occ.relative_path, occ_line, exc)
+            result = symbol_retriever.find_field_path_usages(target, include_snippets=include_snippets)
 
         renderer = LspFieldPathUsagesRenderer(self._agent, max_answer_chars)
         completeness_warning = self._format_field_path_completeness_warning(result)
         return LspFieldPathUsages(
             result,
             renderer,
-            snippets_by_location=snippets_by_location,
             completeness_warning=completeness_warning,
         )
 

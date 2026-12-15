@@ -9,15 +9,16 @@ import os
 import pathlib
 import shutil
 from typing import Any, Literal, cast
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
 from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 from solidlsp.ls import FieldPathUsagesResult, StructShapeResult
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
-from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
 from solidlsp.ls_process import LanguageServerInterface, Request
+from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes, LSPErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import BoundPositionTarget, NavigationPosition
@@ -159,12 +160,13 @@ def test_matlab_field_analysis_preserves_non_content_modified_errors(
     assert exc_info.value.__cause__ is transport_error
 
 
-def _run_paired_field_analysis_budget_scenarios(
+def _run_paired_field_scenarios(
     operation: Literal["field_path", "struct_shape"],
     tmp_path: pathlib.Path,
     *,
-    replace_target: bool = False,
+    scenario_group: Literal["budget", "replace_target", "before_verification", "before_render"] = "budget",
 ) -> None:
+    replace_target = scenario_group == "replace_target"
     script_env = os.environ.get("SERENA_TEST_MATLAB_SERVER_SCRIPT")
     if script_env is None:
         pytest.skip("SERENA_TEST_MATLAB_SERVER_SCRIPT is not set")
@@ -239,6 +241,8 @@ def _run_paired_field_analysis_budget_scenarios(
                 "expected_status": "invalidated",
             }
         ]
+    elif scenario_group != "budget":
+        scenarios = [next(s for s in scenarios if s["name"] == "stable")]
 
     for scenario in scenarios:
         scenario_dir = tmp_path / f"{operation}_{scenario['name']}"
@@ -306,11 +310,19 @@ def _run_paired_field_analysis_budget_scenarios(
         try:
             ls.start()
             try:
-                if operation == "field_path":
-                    result = ls.request_field_path_usages_with_status(_capture_target(ls, "src/consumer.m", 2, 10))
+                if scenario_group == "before_render":
+                    result = _check_verified_snippets(ls, repo_root, helper_file)
                 else:
-                    result = ls.request_struct_shape_with_status(_capture_target(ls, "src/consumer.m", 1, 0), max_depth=requested_depth)
-            except Exception as exc:
+                    result = _request_analysis(
+                        ls,
+                        operation,
+                        method_name,
+                        requested_depth,
+                        consumer_file,
+                        helper_file,
+                        change_before_verification=scenario_group == "before_verification",
+                    )
+            except SolidLSPException as exc:
                 caught_exc = exc
         finally:
             ls.stop()
@@ -334,7 +346,9 @@ def _run_paired_field_analysis_budget_scenarios(
             f"Scenario {scenario['name']!r}: expected {scenario['expected_passes']} preparation passes, "
             f"got {stats['preparationPasses']}; stats={stats_summary}"
         )
-        if scenario["expected_status"] == "complete":
+        if scenario_group == "before_verification":
+            assert isinstance(caught_exc, StaleSymbolSourceError), f"Expected stale producer revision, received {caught_exc!r}"
+        elif scenario["expected_status"] == "complete":
             assert caught_exc is None, f"Unexpected exception {caught_exc!r}; stats={stats_summary}"
             assert result is not None
             assert result.status == "complete", f"Scenario {scenario['name']!r}: expected complete, got {result!r}"
@@ -384,19 +398,102 @@ def _run_paired_field_analysis_budget_scenarios(
 
 def test_runtime_matlab_field_path_attempt_budget(tmp_path: pathlib.Path) -> None:
     """Exercise the real Python adapter, JSON-RPC transport, and TypeScript FieldPathProvider for field-path usages."""
-    _run_paired_field_analysis_budget_scenarios("field_path", tmp_path)
+    _run_paired_field_scenarios("field_path", tmp_path)
 
 
 def test_runtime_matlab_struct_shape_attempt_budget(tmp_path: pathlib.Path) -> None:
     """Exercise the real Python adapter, JSON-RPC transport, and TypeScript FieldPathProvider for struct shape."""
-    _run_paired_field_analysis_budget_scenarios("struct_shape", tmp_path)
+    _run_paired_field_scenarios("struct_shape", tmp_path)
 
 
 def test_runtime_matlab_field_path_target_revision(tmp_path: pathlib.Path) -> None:
     """A field selection cannot move to a replacement source during analysis."""
-    _run_paired_field_analysis_budget_scenarios("field_path", tmp_path, replace_target=True)
+    _run_paired_field_scenarios("field_path", tmp_path, scenario_group="replace_target")
 
 
 def test_runtime_matlab_struct_shape_target_revision(tmp_path: pathlib.Path) -> None:
     """A struct selection cannot move to a replacement source during analysis."""
-    _run_paired_field_analysis_budget_scenarios("struct_shape", tmp_path, replace_target=True)
+    _run_paired_field_scenarios("struct_shape", tmp_path, scenario_group="replace_target")
+
+
+def _move_producer(helper_file: pathlib.Path) -> None:
+    # leave a valid range at the old position so only a revision check detects the change
+    source = helper_file.read_bytes()
+    assignment = b"cfg.value = 10;"
+    assert source.count(assignment) == 1
+    helper_file.write_bytes(source.replace(assignment, b"cfg.other = 99;\n" + assignment))
+
+
+def _request_analysis(
+    ls: MatlabLanguageServer,
+    operation: Literal["field_path", "struct_shape"],
+    method_name: str,
+    requested_depth: int,
+    consumer_file: pathlib.Path,
+    helper_file: pathlib.Path,
+    *,
+    change_before_verification: bool,
+) -> FieldPathUsagesResult | StructShapeResult:
+    """Check the wire evidence of the successful attempt before the adapter consumes it."""
+    send = ls.server.send_request
+
+    def deliver(method: str, params: dict[str, Any] | None = None) -> object:
+        payload = send(method, params)
+        if method == method_name:
+            if change_before_verification:
+                _move_producer(helper_file)
+            else:
+                # check both files against the current bytes, including after a retry
+                records = cast(dict[str, Any], payload)["sources"]
+                assert len(records) == 2
+                assert {pathlib.Path(PathUtils.uri_to_path(r["uri"])): r["rawByteSha256"] for r in records} == {
+                    path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (consumer_file, helper_file)
+                }
+        return payload
+
+    with patch.object(ls.server, "send_request", deliver):
+        if operation == "field_path":
+            return ls.request_field_path_usages_with_status(_capture_target(ls, "src/consumer.m", 2, 10))
+        return ls.request_struct_shape_with_status(_capture_target(ls, "src/consumer.m", 1, 0), max_depth=requested_depth)
+
+
+def _check_verified_snippets(ls: MatlabLanguageServer, root: pathlib.Path, helper_file: pathlib.Path) -> FieldPathUsagesResult:
+    """Render a successful field result after the producer has moved on disk."""
+    from serena.project import Project
+    from serena.repl.api.lsp_api import LspApi
+
+    agent = MagicMock()
+    agent.serena_config.default_max_tool_answer_chars = 10000
+    project = agent.get_active_project_or_raise.return_value
+    project.read_file.side_effect = lambda path: (root / path).read_text(encoding="utf-8")
+    project.retrieve_content_around_line.side_effect = lambda **kw: Project.retrieve_content_around_line(project, **kw)
+    project.get_language_server_manager_or_raise.return_value.get_language_server.return_value = ls
+    lookup = ls.request_field_path_usages_with_status
+
+    # move the producer after the adapter returns and before the API assembles the answer
+    def deliver(target: BoundPositionTarget, **kwargs: Any) -> FieldPathUsagesResult:
+        result = lookup(target, **kwargs)
+        _move_producer(helper_file)
+        return result
+
+    api = LspApi(agent)
+    with patch.object(ls, "request_field_path_usages_with_status", deliver):
+        answer = api.find_field_path_usages(relative_path="src/consumer.m", regex=r"cfg[.](value)", include_snippets=True)
+    rendered = json.loads(answer.represent())
+    assert rendered["status"] == "complete"
+    producer = next(iter(rendered["producers"]["by_file"].values()))[0]
+    assert producer["line"] == 3
+    assert producer["expression"] == "cfg.value = 10"
+    assert producer["snippet"] == "cfg.value = 10;"
+    return answer.result
+
+
+@pytest.mark.parametrize("operation", ["field_path", "struct_shape"])
+def test_runtime_matlab_field_result_revision(operation: Literal["field_path", "struct_shape"], tmp_path: pathlib.Path) -> None:
+    """Reject a producer changed after analysis and before local verification."""
+    _run_paired_field_scenarios(operation, tmp_path, scenario_group="before_verification")
+
+
+def test_runtime_matlab_verified_field_snippets(tmp_path: pathlib.Path) -> None:
+    """Keep each snippet attached to the verified source of its occurrence."""
+    _run_paired_field_scenarios("field_path", tmp_path, scenario_group="before_render")

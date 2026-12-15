@@ -1196,6 +1196,7 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
                     relative_path="defaultConfig.m",
                     range={"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 22}},
                     expression="cfg.channel.cfoMax = 100",
+                    snippet="cfg.channel.cfoMax = 100;",
                     enclosing_scope="defaultConfig",
                     syntax_kind="dotted_write",
                     match_role="exact",
@@ -1243,7 +1244,6 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
     full_obj = LspFieldPathUsages(
         partial_res,
         full_renderer,
-        snippets_by_location={("defaultConfig.m", 2): "cfg.channel.cfoMax = 100;"},
         completeness_warning=warning,
     )
     rendered_full = full_obj.represent()
@@ -1282,7 +1282,7 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
             containing_symbol_name_path="demo",
             include_snippets=False,
         )
-    retriever.find_field_path_usages.assert_called_once_with(target)
+    retriever.find_field_path_usages.assert_called_once_with(target, include_snippets=False)
     assert res_obj.result is partial_res
 
 
@@ -3183,7 +3183,7 @@ def test_field_regex_uses_exact_symbol_range(tmp_path: Path, prefix: str, body: 
     with patch.object(api, "_create_symbol_retriever", return_value=retriever):
         api.find_field_path_usages(path.name, r"cfg\.(value)", containing_symbol_name_path="run")
     retriever.find_field_path_usages.assert_called_once_with(
-        BoundPositionTarget(source=source, position=NavigationPosition(line=line, character=column))
+        BoundPositionTarget(source=source, position=NavigationPosition(line=line, character=column)), include_snippets=False
     )
 
 
