@@ -16,6 +16,7 @@ import pytest
 from serena.repl.api.lsp_api import LspApi
 from serena.symbol import LanguageServerSymbolRetriever
 from serena.tools.symbol_tools import FindImplementationsTool
+from serena.util.text_utils import MatchedConsecutiveLines
 from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
@@ -112,7 +113,7 @@ def test_runtime_matlab_declaration_contract(tmp_path: pathlib.Path) -> None:
     - Former unbound textDocument/position request shape is strictly rejected with InvalidParams
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v13.json").read_text(encoding="utf-8"))
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v14.json").read_text(encoding="utf-8"))
     fixtures = navigation_fixture["fixtures"]
 
     scenario_dir = tmp_path / "declaration_contract"
@@ -305,6 +306,94 @@ def _make_retriever_for_ls(ls: MatlabLanguageServer) -> LanguageServerSymbolRetr
     return LanguageServerSymbolRetriever(project)
 
 
+def test_runtime_matlab_reference_files(tmp_path: pathlib.Path) -> None:
+    """Keep reference sites in source order and render each site under its physical owner."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    root = tmp_path / "repo"
+    root.mkdir()
+    calls = [f"    a = callee(a + {n});" for n in range(50)]
+    sources = {
+        "callee.m": "function y = callee(x)\n    y = x + 1;\nend\n",
+        "caller.m": "function z = caller(a)\n" + "\n".join(calls) + "\n    z = a;\nend\n",
+        "run_demo.m": "top_val = callee(1);\n%% Analysis Section\nsec_val = callee(2);\n",
+    }
+    for name, text in sources.items():
+        (root / name).write_bytes(text.encode("utf-8"))
+
+    callee_uri = (root / "callee.m").as_uri()
+    ls, stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload={
+            "workspaceRootUri": root.as_uri(),
+            "indexWorkspace": True,
+            "files": [{"uri": (root / name).as_uri(), "source": text, "lifecycleState": "closed"} for name, text in sources.items()],
+            "pathMap": {"callee": callee_uri},
+        },
+        stdio_harness=harness,
+        server_package_json=package,
+    )
+
+    try:
+        ls.start()
+
+        # check the grouped wire result, including the target without a declaration site
+        result = ls.server.send_request(
+            "matlab/referencesWithStatus",
+            {
+                "target": {
+                    "kind": "name",
+                    "source": {
+                        "uri": callee_uri,
+                        "lifecycleState": "closed",
+                        "rawByteSha256": hashlib.sha256(sources["callee.m"].encode("utf-8")).hexdigest(),
+                    },
+                    "selector": {"kind": "namePath", "segments": [{"name": "callee"}], "matchMode": "exact"},
+                },
+                "includeDeclaration": False,
+                "includeImports": False,
+            },
+        )
+        assert result["status"] == "complete"
+        assert [(PathUtils.uri_to_path(f["revision"]["uri"]), len(f["sites"])) for f in result["files"]] == [
+            (str(root / "callee.m"), 0),
+            (str(root / "caller.m"), 50),
+            (str(root / "run_demo.m"), 2),
+        ]
+
+        # verify order and snippet alignment after projection into the user-facing collection
+        agent = Mock()
+        project = agent.get_active_project_or_raise.return_value
+        project.project_root = str(root)
+        project.get_language_server_manager_or_raise.return_value.get_language_server.return_value = ls
+        agent.serena_config.default_max_tool_answer_chars = 100_000
+        api = LspApi(agent)
+        all_refs = api.find_referencing_symbols("callee", "callee.m")
+        assert all_refs.result.status == "complete"
+        expected = [
+            *(("caller.m", "caller", line) for line in range(1, len(calls) + 1)),
+            ("run_demo.m", "run_demo", 0),
+            ("run_demo.m", "Analysis Section", 2),
+        ]
+        assert [(ref.get_relative_path(), ref.symbol.name, ref.line) for ref in all_refs.references] == expected
+        assert all_refs.contents_around_references_ == [
+            MatchedConsecutiveLines.from_file_contents(
+                sources[path], line, context_lines_before=1, context_lines_after=1
+            ).to_display_string()
+            for path, _, line in expected
+        ]
+
+        sections = api.find_referencing_symbols("callee", "callee.m", include_kinds=[SymbolKind.Module])
+        assert [r.symbol.name for r in sections.references] == ["Analysis Section"]
+        assert sections.contents_around_references_ == all_refs.contents_around_references_[-1:]
+    finally:
+        ls.stop()
+
+    # one direct wire request and one request per facade call
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    assert stats["rpcCounts"] == {"matlab/referencesWithStatus": 3}
+
+
 def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> None:
     """
     Paired referencing-symbols contract over real framed stdio:
@@ -317,7 +406,7 @@ def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> 
     - Former unbound textDocument/position/context request shape is rejected with InvalidParams
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v13.json").read_text(encoding="utf-8"))
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v14.json").read_text(encoding="utf-8"))
     fixtures = navigation_fixture["fixtures"]
 
     scenario_dir = tmp_path / "references_contract"
@@ -623,7 +712,7 @@ def test_runtime_matlab_navigation_input_revision(tmp_path: pathlib.Path) -> Non
     - Stale post-response disk mutation causes SymbolSourceVerifier to fail closed with StaleSymbolSourceError
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v13.json").read_text(encoding="utf-8"))
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v14.json").read_text(encoding="utf-8"))
     stale_fix = navigation_fixture["fixtures"]["stale_replacement"]
 
     scenario_dir = tmp_path / "input_revision"
@@ -965,7 +1054,7 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
     - REPL LspApi and MCP FindImplementationsTool output/warning parity
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v13.json").read_text(encoding="utf-8"))
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v14.json").read_text(encoding="utf-8"))
     hier = navigation_fixture["fixtures"]["implementations_hierarchy"]
 
     # ------------------------------------------------------------------
@@ -1456,7 +1545,7 @@ def test_runtime_matlab_implementations_consistency_and_attempt_budget(tmp_path:
       body verification fails StaleSymbolSourceError, optional hover is omitted with 0 hover/didOpen RPCs, while fresh files still hover
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v13.json").read_text(encoding="utf-8"))
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v14.json").read_text(encoding="utf-8"))
     race = navigation_fixture["fixtures"]["implementations_replacement_race"]
 
     base_before_src = race["baseBefore"]["source"]
@@ -1890,7 +1979,7 @@ def _make_non_bmp_caller_code_info() -> dict[str, Any]:
 
 def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
     """
-    Paired outgoing-calls v13 contract over real framed stdio using shared matlab-navigation-v13.json vectors:
+    Paired outgoing-calls v14 contract over real framed stdio using shared matlab-navigation-v14.json vectors:
     - All six script caller/target combinations (bare, relative, subfolder, missing absolute; first-col, space, comment)
     - Named selection, repeated sites, mixed direct/handle/anonymous edges, nested body exclusion
     - Open version 0 script evidence, closed BOM+CRLF UTF-16 ranges, non-BMP UTF-16 offsets
@@ -1899,8 +1988,8 @@ def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
     - On-demand lazy resolution with index_workspace=False
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v13.json").read_text(encoding="utf-8"))
-    assert navigation_fixture["protocolVersion"] == 13
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v14.json").read_text(encoding="utf-8"))
+    assert navigation_fixture["protocolVersion"] == 14
     outgoing_scripts = navigation_fixture["fixtures"]["outgoing_scripts"]
     outgoing_sites = navigation_fixture["fixtures"]["outgoing_sites"]
 
@@ -2274,7 +2363,7 @@ def test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget(tmp_path: 
     - Resolver error during attempt: 1 RPC, 1 attempt, original error/cause preserved
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v13.json").read_text(encoding="utf-8"))
+    navigation_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v14.json").read_text(encoding="utf-8"))
     races = navigation_fixture["fixtures"]["outgoing_races"]
     sites_fx = navigation_fixture["fixtures"]["outgoing_sites"]
 

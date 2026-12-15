@@ -121,11 +121,12 @@ def test_lsp_api_find_referencing_symbols_syncs_unconditionally_and_attaches_war
         symbol_scope="workspace",
     )
     monkeypatch.setattr(api, "_create_symbol_retriever", lambda: retriever)
-    monkeypatch.setattr(api, "_retrieve_content_around_reference", lambda _ref: "  2: foo();")
+    project.retrieve_content_around_line.return_value.to_display_string.return_value = "  2: foo();"
 
     collection = api.find_referencing_symbols("foo", relative_path="")
 
     project.ls_sync_file_system_changes.assert_called_once()
+    assert collection.contents_around_references_ == ["  2: foo();"]
     assert collection.completeness_warning is not None
     assert "partial" in collection.completeness_warning
     assert "failed_files=1" in collection.completeness_warning

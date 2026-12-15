@@ -66,7 +66,7 @@ from solidlsp.navigation import (
     ResolvedCallSite,
     UnresolvedCallSite,
 )
-from solidlsp.symbol_source import StaleSymbolSourceError, SymbolSourceSnapshot, SymbolSourceVerifier
+from solidlsp.symbol_source import StaleSymbolSourceError, SymbolSourceSnapshot, SymbolSourceVerifier, VerifiedSourceView
 
 from ..facade import SUCCESS_RESULT, FacadeApi, ReferencedType, facade_method
 from ..representable import Renderer, RepresentableViaRenderer
@@ -1644,35 +1644,49 @@ class LspApi(FacadeApi):
             return {s: info for s, info in symbol_retriever.request_info_for_symbol_batch(symbols).items() if info}
         return {}
 
-    def _retrieve_content_around_reference(self, reference: ReferenceInLanguageServerSymbol) -> str:
-        relative_path = reference.symbol.location.relative_path
-        assert relative_path is not None, f"Referencing symbol {reference.symbol.name} has no relative path, this is likely a bug."
-        snapshot = reference.source_snapshot or reference.symbol.source_snapshot
-        if isinstance(snapshot, SymbolSourceSnapshot):
-            lang_server = self._get_project().get_language_server_manager_or_raise().get_language_server(relative_path)
-            open_buf = lang_server.find_open_buffer_for_path(snapshot.absolute_path)
-            verified_view = SymbolSourceVerifier.read_verified_source(snapshot, open_buffer=open_buf)
-            start_lineno, window_lines = verified_view.extract_line_window(
-                reference.line,
-                context_lines_before=1,
-                context_lines_after=1,
-            )
-            text_lines: list[TextLine] = []
-            for offset, line_content in enumerate(window_lines):
-                lineno = start_lineno + offset
-                if lineno < reference.line:
-                    match_type = LineType.BEFORE_MATCH
-                elif lineno == reference.line:
-                    match_type = LineType.MATCH
-                else:
-                    match_type = LineType.AFTER_MATCH
-                text_lines.append(TextLine(line_number=lineno, line_content=line_content, match_type=match_type))
-            return MatchedConsecutiveLines(lines=text_lines, source_file_path=relative_path).to_display_string()
+    @staticmethod
+    def _format_reference_context(view: VerifiedSourceView, line: int, relative_path: str) -> str:
+        """Format a verified reference and its neighbouring lines."""
+        start_line, window = view.extract_line_window(line, context_lines_before=1, context_lines_after=1)
+        lines: list[TextLine] = []
+        for number, content in enumerate(window, start=start_line):
+            if number < line:
+                match_type = LineType.BEFORE_MATCH
+            elif number == line:
+                match_type = LineType.MATCH
+            else:
+                match_type = LineType.AFTER_MATCH
+            lines.append(TextLine(line_number=number, line_content=content, match_type=match_type))
+        return MatchedConsecutiveLines(lines=lines, source_file_path=relative_path).to_display_string()
 
-        content = self._get_project().retrieve_content_around_line(
-            relative_file_path=relative_path, line=reference.line, context_lines_before=1, context_lines_after=1
-        )
-        return content.to_display_string()
+    def _retrieve_reference_contexts(self, references: Sequence[ReferenceInLanguageServerSymbol]) -> list[str]:
+        """Extract snippets in result order using one verified view per source snapshot."""
+        project = self._get_project()
+        contexts = [""] * len(references)
+        by_snapshot: defaultdict[SymbolSourceSnapshot, list[int]] = defaultdict(list)
+
+        # group verified references by revision and read unbound references directly
+        for index, reference in enumerate(references):
+            snapshot = reference.source_snapshot or reference.symbol.source_snapshot
+            if isinstance(snapshot, SymbolSourceSnapshot):
+                by_snapshot[snapshot].append(index)
+                continue
+            relative_path = reference.get_relative_path()
+            assert relative_path is not None, f"Referencing symbol {reference.symbol.name} has no relative path."
+            content = project.retrieve_content_around_line(
+                relative_file_path=relative_path, line=reference.line, context_lines_before=1, context_lines_after=1
+            )
+            contexts[index] = content.to_display_string()
+
+        # keep only the formatted snippets when moving to the next file
+        for snapshot, indices in by_snapshot.items():
+            lang_server = project.get_language_server_manager_or_raise().get_language_server(snapshot.relative_path)
+            open_buf = lang_server.find_open_buffer_for_path(snapshot.absolute_path)
+            view = SymbolSourceVerifier.read_verified_source(snapshot, open_buffer=open_buf)
+            for index in indices:
+                contexts[index] = self._format_reference_context(view, references[index].line, snapshot.relative_path)
+            del view
+        return contexts
 
     @staticmethod
     def _parse_kinds(kinds: Sequence[int]) -> Sequence[SymbolKind] | None:
@@ -1964,7 +1978,7 @@ class LspApi(FacadeApi):
                 reason=ref_result.reason or "Reference results include incomplete analysis evidence.",
             )
         references = ref_result.references
-        contents_around_references = [self._retrieve_content_around_reference(ref) for ref in references]
+        contents_around_references = self._retrieve_reference_contexts(references)
         renderer = LspReferenceCollectionRenderer(self._agent, max_answer_chars, self.references_grouper_)
         completeness_warning = self._format_reference_completeness_warning(ref_result)
         return LspReferenceCollection(

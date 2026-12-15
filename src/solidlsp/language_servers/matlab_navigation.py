@@ -158,6 +158,23 @@ class _SourceAdmission:
     rejected: dict[str, DroppedLocationReason]
 
 
+@dataclass(frozen=True, kw_only=True)
+class _UnresolvedOwner:
+    """Reason that a verified reference has no physical owner."""
+
+    reason: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class _ReferenceSite:
+    """One reference within a file, with an owner entity ID or an unresolved owner."""
+
+    range: NavigationRange
+    source_kind: ReferenceOccurrenceSourceKind
+    is_declaration: bool
+    owner: str | _UnresolvedOwner
+
+
 class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     """
     MATLAB navigation provider executing bound declaration, named/bound reference,
@@ -1076,6 +1093,101 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     # References response decoding & admission
     # ------------------------------------------------------------------
 
+    @classmethod
+    def _parse_reference_site(cls, raw: object, context: str) -> _ReferenceSite:
+        """Decode one location in the coordinates of its enclosing revision."""
+        method = cls.METHOD_REFERENCES
+        if not isinstance(raw, dict) or raw.keys() != {"range", "source", "isDeclaration", "owner"}:
+            raise cls._proto_err(method, f"{context} does not match the expected site keys.")
+        item = cast(dict[str, object], raw)
+        source = item["source"]
+        if not isinstance(source, str) or source not in _VALID_OCCURRENCE_SOURCES:
+            raise cls._proto_err(method, f"{context}.source invalid: {source!r}.")
+        is_declaration = item["isDeclaration"]
+        if type(is_declaration) is not bool:
+            raise cls._proto_err(method, f"{context}.isDeclaration must be bool.")
+
+        # retain the distinction between entity IDs and unresolved ownership
+        raw_owner = item["owner"]
+        if not isinstance(raw_owner, dict):
+            raise cls._proto_err(method, f"{context}.owner must be an object.")
+        owner = cast(dict[str, object], raw_owner)
+        parsed_owner: str | _UnresolvedOwner
+        if owner.get("kind") == "entity" and owner.keys() == {"kind", "entityId"} and isinstance(owner["entityId"], str):
+            parsed_owner = owner["entityId"]
+        elif owner.get("kind") == "unresolved" and owner.keys() == {"kind", "reason"}:
+            reason = owner["reason"]
+            if not isinstance(reason, str) or not reason.strip():
+                raise cls._proto_err(method, f"{context}.owner.reason must be a non-empty string.")
+            parsed_owner = _UnresolvedOwner(reason=reason)
+        else:
+            raise cls._proto_err(method, f"{context}.owner must identify an entity or explain unresolved ownership.")
+
+        return _ReferenceSite(
+            range=cls._parse_range(item["range"], method, f"{context}.range"),
+            source_kind=cast(ReferenceOccurrenceSourceKind, source),
+            is_declaration=is_declaration,
+            owner=parsed_owner,
+        )
+
+    @classmethod
+    def _parse_reference_files(
+        cls,
+        raw_files: object,
+        submitted_target: BoundSymbolTarget,
+        status: ReferenceCompletenessStatus,
+        entities: dict[str, dict[str, Any]],
+        target_id: str | None,
+    ) -> tuple[MatlabSourceTable, dict[str, list[_ReferenceSite]]]:
+        """Check all file revisions and owner links before workspace filtering."""
+        method = cls.METHOD_REFERENCES
+        if not isinstance(raw_files, list):
+            raise cls._proto_err(method, "'files' must be a list.")
+        groups: list[dict[str, Any]] = []
+        for idx, raw_group in enumerate(raw_files):
+            if not isinstance(raw_group, dict) or raw_group.keys() != {"revision", "sites"}:
+                raise cls._proto_err(method, f"files[{idx}] must contain exactly revision and sites.")
+            group = cast(dict[str, Any], raw_group)
+            if not isinstance(group["sites"], list):
+                raise cls._proto_err(method, f"files[{idx}].sites must be a list.")
+            groups.append(group)
+        sources = MatlabSourceTable([group["revision"] for group in groups], method, submitted_target.source)
+
+        # require the target revision even when all declaration sites were excluded
+        target_uri: str | None = None
+        referenced_ids: set[str] = set()
+        if target_id is not None:
+            target_uri = entities[target_id]["uri"]
+            if target_uri not in sources.uris:
+                raise cls._proto_err(method, "reference target has no matching file revision.")
+            cls._validate_named_target_uri(method, submitted_target, target_uri)
+            referenced_ids.add(target_id)
+
+        # each verified owner belongs to the same file as its reference
+        sites_by_uri: dict[str, list[_ReferenceSite]] = {}
+        for idx, group in enumerate(groups):
+            uri = group["revision"]["uri"]
+            if not group["sites"] and uri != target_uri:
+                raise cls._proto_err(method, f"files[{idx}] has no sites and does not contain the target.")
+            if group["sites"] and status == "unsupported":
+                raise cls._proto_err(method, "unsupported status forbids reference sites.")
+            sites: list[_ReferenceSite] = []
+            for site_idx, raw_site in enumerate(group["sites"]):
+                context = f"files[{idx}].sites[{site_idx}]"
+                site = cls._parse_reference_site(raw_site, context)
+                if isinstance(site.owner, str):
+                    if site.owner not in entities or entities[site.owner]["uri"] != uri:
+                        raise cls._proto_err(method, f"{context}.owner must identify an entity in the same file.")
+                    referenced_ids.add(site.owner)
+                elif status != "partial":
+                    raise cls._proto_err(method, f"{context} with unresolved owner requires partial status.")
+                sites.append(site)
+            sites_by_uri[uri] = sites
+
+        if referenced_ids != entities.keys():
+            raise cls._proto_err(method, "reference entities must match the target and owner IDs exactly.")
+        return sources, sites_by_uri
+
     def _decode_and_admit_references_response(
         self,
         response: object,
@@ -1095,167 +1207,44 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             if payload[k] is None:
                 raise self._proto_err(method, f"field '{k}' must not be null.")
 
-        source_table = MatlabSourceTable(payload.get("sources"), method, submitted_target.source)
-        entities_ordered, entities_by_id = self._parse_entities_table(payload.get("entities"), method)
-        failed_files = self._parse_string_list(payload.get("failedFiles"), method, "failedFiles")
-        skipped_files = self._parse_string_list(payload.get("skippedFiles"), method, "skippedFiles")
-        unresolved_candidates = self._parse_unresolved_candidates(payload.get("unresolvedCandidates"), method)
+        # check the exact fields for each status and target variant
+        expected_keys = {"status", "entities", "files", "failedFiles", "skippedFiles", "unresolvedCandidates"}
+        if status != "unsupported":
+            expected_keys.update({"targetEntityId", "symbolScope"})
+        elif "targetEntityId" in keys:
+            expected_keys.add("targetEntityId")
+            if "symbolScope" in keys:
+                expected_keys.add("symbolScope")
+        if status != "complete":
+            expected_keys.add("reason")
+        if keys != expected_keys:
+            raise self._proto_err(method, f"{status} keys {sorted(keys)} != {sorted(expected_keys)}.")
 
-        raw_occurrences = payload.get("occurrences")
-        if not isinstance(raw_occurrences, list):
-            raise self._proto_err(method, "'occurrences' must be a list.")
-
-        # validate top-level closed key sets per status variant
-        target_entity_id: str | None = None
-        symbol_scope: ReferenceSymbolScope | None = None
-        reason: str | None = None
-
+        # decode completeness evidence independently of file admission
+        _, entities_by_id = self._parse_entities_table(payload["entities"], method)
+        failed_files = self._parse_string_list(payload["failedFiles"], method, "failedFiles")
+        skipped_files = self._parse_string_list(payload["skippedFiles"], method, "skippedFiles")
+        unresolved_candidates = self._parse_unresolved_candidates(payload["unresolvedCandidates"], method)
+        reason = payload.get("reason")
         if status == "complete":
-            expected_keys = {
-                "status",
-                "targetEntityId",
-                "symbolScope",
-                "entities",
-                "sources",
-                "occurrences",
-                "failedFiles",
-                "skippedFiles",
-                "unresolvedCandidates",
-            }
-            if keys != expected_keys:
-                raise self._proto_err(method, f"complete keys {sorted(keys)} != {sorted(expected_keys)}.")
             if failed_files or skipped_files or unresolved_candidates:
                 raise self._proto_err(method, "complete status forbids non-empty failedFiles/skippedFiles/unresolvedCandidates.")
-            target_entity_id = payload["targetEntityId"]
-            symbol_scope = payload["symbolScope"]
-        elif status == "partial":
-            expected_keys = {
-                "status",
-                "targetEntityId",
-                "symbolScope",
-                "reason",
-                "entities",
-                "sources",
-                "occurrences",
-                "failedFiles",
-                "skippedFiles",
-                "unresolvedCandidates",
-            }
-            if keys != expected_keys:
-                raise self._proto_err(method, f"partial keys {sorted(keys)} != {sorted(expected_keys)}.")
-            r = payload["reason"]
-            if not isinstance(r, str) or not r.strip():
-                raise self._proto_err(method, "partial status requires a non-empty reason.")
-            reason = r
-            target_entity_id = payload["targetEntityId"]
-            symbol_scope = payload["symbolScope"]
-        else:
-            # unsupported: either targetless (forbids targetEntityId and symbolScope) or target-verified
-            base_unsup = {"status", "reason", "entities", "sources", "occurrences", "failedFiles", "skippedFiles", "unresolvedCandidates"}
-            r = payload.get("reason")
-            if not isinstance(r, str) or not r.strip():
-                raise self._proto_err(method, "unsupported status requires a non-empty reason.")
-            reason = r
-            if raw_occurrences:
-                raise self._proto_err(method, "unsupported status forbids non-empty occurrences.")
-            if "targetEntityId" in keys:
-                allowed_unsup = base_unsup | {"targetEntityId", "symbolScope"}
-                if not (base_unsup | {"targetEntityId"}).issubset(keys) or not keys.issubset(allowed_unsup):
-                    raise self._proto_err(method, f"target-verified unsupported keys {sorted(keys)} are invalid.")
-                target_entity_id = payload["targetEntityId"]
-                if "symbolScope" in keys:
-                    symbol_scope = payload["symbolScope"]
-            else:
-                if keys != base_unsup:
-                    raise self._proto_err(method, f"targetless unsupported keys {sorted(keys)} != {sorted(base_unsup)}.")
-                if entities_ordered or source_table.uris:
-                    raise self._proto_err(method, "targetless unsupported requires empty entities and sources.")
+        elif not isinstance(reason, str) or not reason.strip():
+            raise self._proto_err(method, f"{status} status requires a non-empty reason.")
 
-        if symbol_scope is not None and symbol_scope not in _VALID_SYMBOL_SCOPES:
+        # bind the response to the selected source before applying project rules
+        symbol_scope: ReferenceSymbolScope | None = payload.get("symbolScope")
+        if symbol_scope is not None and (not isinstance(symbol_scope, str) or symbol_scope not in _VALID_SYMBOL_SCOPES):
             raise self._proto_err(method, f"invalid symbolScope {symbol_scope!r}.")
+        target_entity_id = payload.get("targetEntityId")
         if target_entity_id is not None and (not isinstance(target_entity_id, str) or target_entity_id not in entities_by_id):
             raise self._proto_err(method, f"targetEntityId {target_entity_id!r} not found in entities.")
+        source_table, sites_by_uri = self._parse_reference_files(
+            payload["files"], submitted_target, status, entities_by_id, target_entity_id
+        )
 
-        # validate every occurrence and compute exact closure sets
-        referenced_entity_ids: set[str] = set()
-        referenced_uris: set[str] = set()
-        if target_entity_id is not None:
-            self._validate_named_target_uri(method, submitted_target, entities_by_id[target_entity_id]["uri"])
-            referenced_entity_ids.add(target_entity_id)
-            referenced_uris.add(entities_by_id[target_entity_id]["uri"])
-
-        parsed_occs: list[dict[str, Any]] = []
-        for idx, raw_occ_obj in enumerate(raw_occurrences):
-            if not isinstance(raw_occ_obj, dict):
-                raise self._proto_err(method, f"occurrences[{idx}] does not match the expected keys.")
-            raw_occ = cast(dict[str, Any], raw_occ_obj)
-            if set(raw_occ.keys()) != {"uri", "range", "source", "isDeclaration", "owner"}:
-                raise self._proto_err(method, f"occurrences[{idx}] does not match the expected keys.")
-            occ_uri = raw_occ["uri"]
-            if not isinstance(occ_uri, str) or not occ_uri.lower().startswith("file://"):
-                raise self._proto_err(method, f"occurrences[{idx}].uri must be a file:// URI.")
-            occ_range = self._parse_range(raw_occ["range"], method, f"occurrences[{idx}].range")
-            occ_source = raw_occ["source"]
-            if not isinstance(occ_source, str) or occ_source not in _VALID_OCCURRENCE_SOURCES:
-                raise self._proto_err(method, f"occurrences[{idx}].source invalid: {occ_source!r}.")
-            is_decl = raw_occ["isDeclaration"]
-            if type(is_decl) is not bool:
-                raise self._proto_err(method, f"occurrences[{idx}].isDeclaration must be bool.")
-            raw_owner_obj = raw_occ["owner"]
-            if not isinstance(raw_owner_obj, dict):
-                raise self._proto_err(method, f"occurrences[{idx}].owner must be an object.")
-            raw_owner = cast(dict[str, Any], raw_owner_obj)
-            owner_kind = raw_owner.get("kind")
-            owner_id: str | None = None
-            unresolved_owner_reason: str | None = None
-            if owner_kind == "entity":
-                if set(raw_owner.keys()) != {"kind", "entityId"}:
-                    raise self._proto_err(method, f"occurrences[{idx}].owner entity keys invalid.")
-                eid = raw_owner["entityId"]
-                if not isinstance(eid, str) or eid not in entities_by_id:
-                    raise self._proto_err(method, f"occurrences[{idx}].owner.entityId {eid!r} not found in entities.")
-                if entities_by_id[eid]["uri"] != occ_uri:
-                    raise self._proto_err(
-                        method,
-                        f"occurrences[{idx}] owner entity URI {entities_by_id[eid]['uri']!r} != occurrence URI {occ_uri!r}.",
-                    )
-                owner_id = eid
-                referenced_entity_ids.add(eid)
-                referenced_uris.add(entities_by_id[eid]["uri"])
-            elif owner_kind == "unresolved":
-                if set(raw_owner.keys()) != {"kind", "reason"}:
-                    raise self._proto_err(method, f"occurrences[{idx}].owner unresolved keys invalid.")
-                or_reason = raw_owner["reason"]
-                if not isinstance(or_reason, str) or not or_reason.strip():
-                    raise self._proto_err(method, f"occurrences[{idx}].owner.reason must be a non-empty string.")
-                if status == "complete":
-                    raise self._proto_err(method, "complete status forbids occurrences with unresolved owners.")
-                unresolved_owner_reason = or_reason
-            else:
-                raise self._proto_err(method, f"occurrences[{idx}].owner.kind must be 'entity' or 'unresolved'.")
-
-            referenced_uris.add(occ_uri)
-            parsed_occs.append(
-                {
-                    "uri": occ_uri,
-                    "range": occ_range,
-                    "source": cast(ReferenceOccurrenceSourceKind, occ_source),
-                    "isDeclaration": is_decl,
-                    "ownerId": owner_id,
-                    "unresolvedOwnerReason": unresolved_owner_reason,
-                }
-            )
-
-        if referenced_entity_ids != set(entities_by_id.keys()):
-            raise self._proto_err(method, "references entity table must match referenced target/owner IDs 1-to-1.")
-        if referenced_uris != source_table.uris:
-            raise self._proto_err(method, "references sources table must match referenced URIs 1-to-1.")
-
-        # enforce project admission: target rejection is a terminal local ValueError;
-        # non-target occurrence/owner rejection retains drop evidence and downgrades to partial
+        # refuse a rejected target and count other dropped references individually
         admission = self._admit_sources(source_table)
-
-        views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView] = {}
         target_entity: NavigationEntity | None = None
         if target_entity_id is not None:
             target_raw = entities_by_id[target_entity_id]
@@ -1264,16 +1253,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 reject_reason = admission.rejected[target_uri]
                 label = self._format_admission_refusal_target(target_uri, reject_reason)
                 raise ValueError(f"Selected reference target at {label} was rejected by project admission policy ({reject_reason}).")
-            target_entity = self._materialize_entity(
-                target_raw,
-                admission.snapshots[target_uri],
-                include_body=False,
-                views_cache=views_cache,
-            )
-
-        mat_owners: dict[str, NavigationEntity] = {}
-        if target_entity is not None and not include_body:
-            mat_owners[target_entity.id] = target_entity
+            target_entity = self._materialize_entity(target_raw, admission.snapshots[target_uri], include_body=False, views_cache={})
 
         occurrences_out: list[AuthoritativeReferenceOccurrence] = []
         dropped_locations: list[NavigationDroppedLocation] = []
@@ -1319,47 +1299,41 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 )
             )
 
-        for occ in parsed_occs:
-            occ_uri = occ["uri"]
-            if occ_uri not in admission.snapshots:
-                reject_reason = admission.rejected[occ_uri]
-                dropped_locations.append(
-                    NavigationDroppedLocation(
-                        uri="",
-                        path=None,
-                        reason=reject_reason,
-                    )
-                )
+        # share verified text and owner bodies within each admitted revision
+        for uri, sites in sites_by_uri.items():
+            snapshot = admission.snapshots.get(uri)
+            if snapshot is None:
+                dropped_locations.extend(NavigationDroppedLocation(uri="", path=None, reason=admission.rejected[uri]) for _ in sites)
                 continue
-            occ_snapshot = admission.snapshots[occ_uri]
-            owner_entity: NavigationEntity | None = None
-            if occ["ownerId"] is not None:
-                oid = occ["ownerId"]
-                if oid not in mat_owners:
-                    mat_owners[oid] = self._materialize_entity(
-                        entities_by_id[oid],
-                        occ_snapshot,
-                        include_body=include_body,
-                        views_cache=views_cache,
+
+            views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView] = {}
+            owners: dict[str, NavigationEntity] = {}
+            if target_entity is not None and target_entity.uri == uri and not include_body:
+                owners[target_entity.id] = target_entity
+            for site in sites:
+                owner: NavigationEntity | None = None
+                unresolved_reason: str | None = None
+                if isinstance(site.owner, str):
+                    if site.owner not in owners:
+                        owners[site.owner] = self._materialize_entity(
+                            entities_by_id[site.owner], snapshot, include_body=include_body, views_cache=views_cache
+                        )
+                    owner = owners[site.owner]
+                else:
+                    unresolved_reason = self._ls._sanitize_reference_reason_text(site.owner.reason)
+                occurrences_out.append(
+                    AuthoritativeReferenceOccurrence(
+                        uri=uri,
+                        relative_path=snapshot.relative_path,
+                        absolute_path=snapshot.absolute_path,
+                        range=site.range,
+                        source_kind=site.source_kind,
+                        is_declaration=site.is_declaration,
+                        source_snapshot=snapshot,
+                        owner=owner,
+                        unresolved_owner_reason=unresolved_reason,
                     )
-                owner_entity = mat_owners[oid]
-            occurrences_out.append(
-                AuthoritativeReferenceOccurrence(
-                    uri=occ_uri,
-                    relative_path=occ_snapshot.relative_path,
-                    absolute_path=occ_snapshot.absolute_path,
-                    range=occ["range"],
-                    source_kind=occ["source"],
-                    is_declaration=occ["isDeclaration"],
-                    source_snapshot=occ_snapshot,
-                    owner=owner_entity,
-                    unresolved_owner_reason=(
-                        self._ls._sanitize_reference_reason_text(occ["unresolvedOwnerReason"])
-                        if occ["unresolvedOwnerReason"] is not None
-                        else None
-                    ),
                 )
-            )
 
         final_status: ReferenceCompletenessStatus = cast(ReferenceCompletenessStatus, status)
         if dropped_locations:

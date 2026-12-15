@@ -21,6 +21,7 @@ from serena.symbol import (
     ReferencingLanguageServerSymbolsResult,
 )
 from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+from solidlsp.ls import LSPFileBuffer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes, SymbolKind
@@ -35,7 +36,7 @@ from solidlsp.navigation import (
     NavigationRange,
 )
 from solidlsp.settings import SolidLSPSettings
-from solidlsp.symbol_source import DiskSourceEvidence, OpenSourceEvidence, SymbolSourceSnapshot, SymbolSourceVerifier
+from solidlsp.symbol_source import DiskSourceEvidence, OpenSourceEvidence, SymbolSourceSnapshot, SymbolSourceVerifier, VerifiedSourceView
 
 
 def test_find_declaration_rejects_stale_source_when_replacement_identifier_occupies_same_coordinate(
@@ -315,12 +316,14 @@ def test_n06_stale_containing_symbol_bounds_rejected_before_regex_matching(tmp_p
     ls.server.send_request.assert_not_called()
 
 
-def test_n19_stale_reference_snippet_fails_closed_instead_of_displaying_newer_text(tmp_path: pathlib.Path) -> None:
-    """N19: Modifying the file after a reference response must fail closed with StaleSymbolSourceError when building snippets."""
+def test_n19_stale_reference_snippet_fails_closed_instead_of_displaying_newer_text(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N19: Use the verified text for all snippets in a result and reject stale text on the next request."""
     root = tmp_path / "repo"
     root.mkdir()
     caller_path = root / "caller.m"
-    caller_v1 = "function y = caller()\n    y = old_call();\nend\n"
+    caller_v1 = "function y = caller()\n    a = old_call(1);\n    b = a + 1;\n    y = old_call(b);\nend\n"
     caller_v2 = "function y = caller()\n    y = NEW_TEXT_MUST_NOT_APPEAR();\nend\n"
     caller_path.write_bytes(caller_v1.encode("utf-8"))
     snap_v1 = _disk_snapshot(root, "caller.m")
@@ -331,17 +334,16 @@ def test_n19_stale_reference_snippet_fails_closed_instead_of_displaying_newer_te
     mock_project = Mock()
     mock_project.project_root = str(root)
     mock_project.get_language_server_manager_or_raise.return_value = mock_ls_manager
-    mock_project.read_file = Mock(side_effect=lambda rel: (root / rel).read_text(encoding="utf-8"))
 
     owner_sym = LanguageServerSymbol(
         {
             "name": "caller",
             "kind": SymbolKind.Function,
-            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 4, "character": 3}},
             "selectionRange": {"start": {"line": 0, "character": 13}, "end": {"line": 0, "character": 19}},
             "location": {
                 "uri": caller_path.as_uri(),
-                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 4, "character": 3}},
                 "absolutePath": str(caller_path),
                 "relativePath": "caller.m",
             },
@@ -349,20 +351,34 @@ def test_n19_stale_reference_snippet_fails_closed_instead_of_displaying_newer_te
             "children": [],
         }
     )
-    ref = ReferenceInLanguageServerSymbol(symbol=owner_sym, line=1, character=8, source_snapshot=snap_v1)
+    references = [ReferenceInLanguageServerSymbol(symbol=owner_sym, line=line, character=8, source_snapshot=snap_v1) for line in (1, 3)]
+    agent = Mock()
+    agent.get_active_project_or_raise.return_value = mock_project
+    agent.serena_config.default_max_tool_answer_chars = 10_000
+    api = LspApi(agent)
+    monkeypatch.setattr(
+        LanguageServerSymbolRetriever,
+        "find_referencing_symbols_with_status",
+        Mock(return_value=ReferencingLanguageServerSymbolsResult(references=references)),
+    )
 
-    api = object.__new__(LspApi)
-    api_any = cast(Any, api)
-    api_any._get_project = Mock(return_value=mock_project)
+    # simulate a disk edit immediately after successful verification
+    verify = SymbolSourceVerifier.read_verified_source
 
-    # Matching source succeeds and returns verified lines
-    ok_snippet = api._retrieve_content_around_reference(ref)
-    assert "old_call" in ok_snippet
+    def edit_after_verification(snapshot: SymbolSourceSnapshot, open_buffer: LSPFileBuffer | None) -> VerifiedSourceView:
+        view = verify(snapshot, open_buffer=open_buffer)
+        caller_path.write_bytes(caller_v2.encode("utf-8"))
+        return view
 
-    # Mutate file on disk -> snippet retrieval MUST raise StaleSymbolSourceError, never show NEW_TEXT_MUST_NOT_APPEAR
-    caller_path.write_bytes(caller_v2.encode("utf-8"))
+    monkeypatch.setattr(SymbolSourceVerifier, "read_verified_source", staticmethod(edit_after_verification))
+    result = api.find_referencing_symbols("old_call", "old_call.m")
+    first, second = result.contents_around_references_
+    assert "a = old_call(1);" in first
+    assert "y = old_call(b);" in second
+
+    # repeat the request with the previous snapshot
     with pytest.raises(StaleSymbolSourceError):
-        api._retrieve_content_around_reference(ref)
+        api.find_referencing_symbols("old_call", "old_call.m")
 
 
 def test_n20_symbol_diagnostics_uses_authoritative_owners_and_verifies_source_before_and_after(tmp_path: pathlib.Path) -> None:
@@ -700,37 +716,32 @@ def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dr
                 "selectionRange": {"start": {"line": 0, "character": 13}, "end": {"line": 0, "character": 19}},
             }
         ],
-        "sources": [
+        "files": [
             {
-                "uri": target_f.as_uri(),
-                "lifecycleState": "closed",
-                "rawByteSha256": target_snap.evidence.raw_byte_sha256,
+                "revision": {"uri": target_f.as_uri(), "lifecycleState": "closed", "rawByteSha256": target_snap.evidence.raw_byte_sha256},
+                "sites": [],
             },
             {
-                "uri": caller_f.as_uri(),
-                "lifecycleState": "closed",
-                "rawByteSha256": caller_snap.evidence.raw_byte_sha256,
+                "revision": {"uri": caller_f.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_snap.evidence.raw_byte_sha256},
+                "sites": [
+                    {
+                        "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 10}},
+                        "source": "identifier",
+                        "isDeclaration": False,
+                        "owner": {"kind": "unresolved", "reason": "Conflicting enclosing script section ranges"},
+                    }
+                ],
             },
             {
-                "uri": outside_uri,
-                "lifecycleState": "closed",
-                "rawByteSha256": "b" * 64,
-            },
-        ],
-        "occurrences": [
-            {
-                "uri": caller_f.as_uri(),
-                "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 10}},
-                "source": "identifier",
-                "isDeclaration": False,
-                "owner": {"kind": "unresolved", "reason": "Conflicting enclosing script section ranges"},
-            },
-            {
-                "uri": outside_uri,
-                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
-                "source": "identifier",
-                "isDeclaration": False,
-                "owner": {"kind": "unresolved", "reason": "Outside owner"},
+                "revision": {"uri": outside_uri, "lifecycleState": "closed", "rawByteSha256": "b" * 64},
+                "sites": [
+                    {
+                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+                        "source": "identifier",
+                        "isDeclaration": False,
+                        "owner": {"kind": "unresolved", "reason": "Outside owner"},
+                    }
+                ],
             },
         ],
         "failedFiles": [],

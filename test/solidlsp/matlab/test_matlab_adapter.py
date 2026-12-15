@@ -33,7 +33,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 13}},
+        "experimental": {"matlabAnalysisProtocol": {"version": 14}},
     }
     caps.update(overrides)
     return caps
@@ -336,7 +336,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 13}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 14}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -404,7 +404,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v13_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_v14_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -464,12 +464,12 @@ def test_matlab_protocol_handshake_accepts_v13_and_serves_workspace_configuratio
         *[
             (
                 {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": version}})},
-                "expected exact version 13",
+                "expected exact version 14",
             )
-            for version in (*range(1, 13), 14, True, "13", 13.5)
+            for version in (*range(1, 14), 15, True, "14", 14.5)
         ],
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 13, "extra": True}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 14, "extra": True}})},
             "malformed",
         ),
         (
@@ -673,33 +673,36 @@ def _v6_symbol_entity(
     }
 
 
+def _reference_site(owner_id: str, line: int = 0) -> dict[str, Any]:
+    return {
+        "range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": 3}},
+        "source": "identifier",
+        "isDeclaration": False,
+        "owner": {"kind": "entity", "entityId": owner_id},
+    }
+
+
 def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path: pathlib.Path) -> None:
     language_server, server, root = _setup_refs_with_status_server(tmp_path)
     target = root / "foo.m"
     caller = root / "caller.m"
     target.write_bytes(b"function foo()\nend\n")
-    caller.write_bytes(b"foo();\n")
+    caller.write_bytes(b"foo();\nfoo();\n")
     target_src_rec = _v6_closed_source(target)
     caller_src_rec = _v6_closed_source(caller)
 
-    # Complete response (v6 closed schema)
+    # multiple sites share the caller revision, and the target has no sites
     server.send_request.return_value = {
         "status": "complete",
         "targetEntityId": "e0",
         "symbolScope": "workspace",
         "entities": [
             _v6_symbol_entity("e0", target, "foo"),
-            _v6_symbol_entity("e1", caller, "caller"),
+            _v6_symbol_entity("e1", caller, "caller", rng={"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 6}}),
         ],
-        "sources": [target_src_rec, caller_src_rec],
-        "occurrences": [
-            {
-                "uri": caller.as_uri(),
-                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
-                "source": "identifier",
-                "isDeclaration": False,
-                "owner": {"kind": "entity", "entityId": "e1"},
-            }
+        "files": [
+            {"revision": caller_src_rec, "sites": [_reference_site("e1", 0), _reference_site("e1", 1)]},
+            {"revision": target_src_rec, "sites": []},
         ],
         "failedFiles": [],
         "skippedFiles": [],
@@ -709,8 +712,7 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
     assert res.status == "complete"
     assert res.reason is None
     assert res.symbol_scope == "workspace"
-    assert len(res.locations) == 1
-    assert res.locations[0]["relativePath"] == "caller.m"
+    assert [(loc["relativePath"], loc["range"]["start"]["line"]) for loc in res.locations] == [("caller.m", 0), ("caller.m", 1)]
     assert res.dropped_locations == []
     server.send_request.assert_called_once_with(
         "matlab/referencesWithStatus",
@@ -734,8 +736,7 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
         "symbolScope": "workspace",
         "reason": "1 workspace file failed to parse",
         "entities": [_v6_symbol_entity("e0", target, "foo")],
-        "sources": [target_src_rec],
-        "occurrences": [],
+        "files": [{"revision": target_src_rec, "sites": []}],
         "failedFiles": [broken.as_uri()],
         "skippedFiles": [huge.as_uri()],
         "unresolvedCandidates": [
@@ -769,8 +770,7 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
         "symbolScope": "class",
         "reason": "Untyped instance member reference resolution is unsupported.",
         "entities": [_v6_symbol_entity("e0", target, "foo")],
-        "sources": [target_src_rec],
-        "occurrences": [],
+        "files": [{"revision": target_src_rec, "sites": []}],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedCandidates": [],
@@ -779,6 +779,52 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
     assert unsupported_res.status == "unsupported"
     assert unsupported_res.symbol_scope == "class"
     assert "Untyped instance member" in (unsupported_res.reason or "")
+
+    # unsupported search without a selected target
+    server.send_request.return_value = {
+        "status": "unsupported",
+        "reason": "Cannot resolve target.",
+        "entities": [],
+        "files": [],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+    }
+    unresolved = language_server.request_references_with_status("foo.m", 0, 9)
+    assert unresolved.status == "unsupported"
+    assert unresolved.reason == "Cannot resolve target."
+    assert unresolved.locations == []
+
+
+def test_matlab_reference_groups_require_exact_target_and_owner_coverage_before_admission(tmp_path: pathlib.Path) -> None:
+    language_server, server, root = _setup_refs_with_status_server(tmp_path)
+    target = root / "foo.m"
+    target.write_bytes(b"function foo()\nend\n")
+    caller = root / "ignored" / "caller.m"
+    caller.parent.mkdir()
+    caller.write_bytes(b"foo();\n")
+
+    target_group = {"revision": _v6_closed_source(target), "sites": []}
+    caller_group = {"revision": _v6_closed_source(caller), "sites": [_reference_site("e1")]}
+    for files in (
+        [caller_group],
+        [target_group, caller_group, caller_group],
+        [target_group, {**caller_group, "sites": [_reference_site("e0")]}],
+        [target_group, {**caller_group, "sites": [{**_reference_site("e1"), "uri": caller.as_uri()}]}],
+        [target_group, caller_group, {"revision": _v6_closed_source(root / "unused.m"), "sites": []}],
+    ):
+        server.send_request.return_value = {
+            "status": "complete",
+            "targetEntityId": "e0",
+            "symbolScope": "workspace",
+            "entities": [_v6_symbol_entity("e0", target, "foo"), _v6_symbol_entity("e1", caller, "caller")],
+            "files": files,
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedCandidates": [],
+        }
+        with pytest.raises(SolidLSPException, match="Invalid matlab/referencesWithStatus response"):
+            language_server.request_references_with_status("foo.m", 0, 9)
 
 
 def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_partial(tmp_path: pathlib.Path) -> None:
@@ -789,13 +835,12 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
     valid.write_bytes(b"foo();\n")
     ignored = root / "ignored" / "skip.m"
     ignored.parent.mkdir(parents=True)
-    ignored.write_bytes(b"foo();\n")
+    ignored.write_bytes(b"foo();\nfoo();\n")
     outside = tmp_path / "external" / "outside.m"
     outside.parent.mkdir(parents=True)
     outside.write_bytes(b"foo();\n")
     missing = root / "missing.m"
 
-    zero_range = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}
     server.send_request.return_value = {
         "status": "complete",
         "targetEntityId": "e0",
@@ -807,42 +852,12 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
             _v6_symbol_entity("e3", outside, "outside"),
             _v6_symbol_entity("e4", missing, "missing"),
         ],
-        "sources": [
-            _v6_closed_source(target),
-            _v6_closed_source(valid),
-            _v6_closed_source(ignored),
-            _v6_closed_source(outside),
-            _v6_closed_source(missing),
-        ],
-        "occurrences": [
-            {
-                "uri": valid.as_uri(),
-                "range": zero_range,
-                "source": "identifier",
-                "isDeclaration": False,
-                "owner": {"kind": "entity", "entityId": "e1"},
-            },
-            {
-                "uri": ignored.as_uri(),
-                "range": zero_range,
-                "source": "identifier",
-                "isDeclaration": False,
-                "owner": {"kind": "entity", "entityId": "e2"},
-            },
-            {
-                "uri": outside.as_uri(),
-                "range": zero_range,
-                "source": "identifier",
-                "isDeclaration": False,
-                "owner": {"kind": "entity", "entityId": "e3"},
-            },
-            {
-                "uri": missing.as_uri(),
-                "range": zero_range,
-                "source": "identifier",
-                "isDeclaration": False,
-                "owner": {"kind": "entity", "entityId": "e4"},
-            },
+        "files": [
+            {"revision": _v6_closed_source(target), "sites": []},
+            {"revision": _v6_closed_source(valid), "sites": [_reference_site("e1")]},
+            {"revision": _v6_closed_source(ignored), "sites": [_reference_site("e2"), _reference_site("e2", 1)]},
+            {"revision": _v6_closed_source(outside), "sites": [_reference_site("e3")]},
+            {"revision": _v6_closed_source(missing), "sites": [_reference_site("e4")]},
         ],
         "failedFiles": [],
         "skippedFiles": [],
@@ -859,7 +874,7 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
         "outside_repository",
         "nonexistent_path",
     }
-    assert "Dropped 3 reference location(s)" in (res.reason or "")
+    assert "Dropped 4 reference location(s)" in (res.reason or "")
 
 
 @pytest.mark.parametrize(
@@ -868,14 +883,12 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
         None,
         [],
         {"status": "complete"},
-        # Former v5 location-only response shape MUST be strictly rejected under exact v6
         {"locations": [], "status": "complete", "symbolScope": "workspace"},
         {"locations": "not-a-list", "status": "complete"},
         {
             "status": "unknown",
             "entities": [],
-            "sources": [],
-            "occurrences": [],
+            "files": [],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedCandidates": [],
@@ -885,8 +898,7 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
             "targetEntityId": "e0",
             "symbolScope": "invalid",
             "entities": [],
-            "sources": [],
-            "occurrences": [],
+            "files": [],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedCandidates": [],
@@ -897,8 +909,7 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
             "symbolScope": "workspace",
             "reason": "x",
             "entities": [],
-            "sources": [],
-            "occurrences": [],
+            "files": [],
             "failedFiles": [123],
             "skippedFiles": [],
             "unresolvedCandidates": [],
@@ -909,8 +920,7 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
             "symbolScope": "workspace",
             "reason": "x",
             "entities": [],
-            "sources": [],
-            "occurrences": [],
+            "files": [],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedCandidates": [{"uri": "file:///a.m"}],
@@ -921,8 +931,7 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
             "symbolScope": "workspace",
             "reason": "x",
             "entities": [],
-            "sources": [],
-            "occurrences": [],
+            "files": [],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedCandidates": [
@@ -939,20 +948,18 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
             "status": "unsupported",
             "reason": "x",
             "entities": [{"id": "e0"}],
-            "sources": [],
-            "occurrences": [],
+            "files": [],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedCandidates": [],
         },
-        # Non-file URI in sources
+        # Non-file URI in a revision
         {
             "status": "complete",
             "targetEntityId": "e0",
             "symbolScope": "workspace",
             "entities": [],
-            "sources": [{"uri": "untitled:Untitled-1.m", "lifecycleState": "closed", "rawByteSha256": "0" * 64}],
-            "occurrences": [],
+            "files": [{"revision": {"uri": "untitled:Untitled-1.m", "lifecycleState": "closed", "rawByteSha256": "0" * 64}, "sites": []}],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedCandidates": [],
@@ -998,8 +1005,7 @@ def test_matlab_references_with_status_rejects_complete_with_incomplete_metadata
         "targetEntityId": "e0",
         "symbolScope": "workspace",
         "entities": [_v6_symbol_entity("e0", target, "foo")],
-        "sources": [_v6_closed_source(target)],
-        "occurrences": [],
+        "files": [{"revision": _v6_closed_source(target), "sites": []}],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedCandidates": [],
@@ -1077,8 +1083,7 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
         "symbolScope": "workspace",
         "reason": f"Reference search is partial: secret in {outside.as_uri()}",
         "entities": [_v6_symbol_entity("e0", target, "foo")],
-        "sources": [_v6_closed_source(target)],
-        "occurrences": [],
+        "files": [{"revision": _v6_closed_source(target), "sites": []}],
         "failedFiles": [
             broken_in_repo.as_uri(),
             ignored_missing.as_uri(),  # non-existent file inside ignored dir must still be ignored
@@ -1170,8 +1175,7 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
         "symbolScope": "workspace",
         "reason": "Reference search is partial: 1 file(s) failed to index; 1 candidate reference(s) unresolved or ambiguous.",
         "entities": [_v6_symbol_entity("e0", target, "foo")],
-        "sources": [_v6_closed_source(target)],
-        "occurrences": [],
+        "files": [{"revision": _v6_closed_source(target), "sites": []}],
         "failedFiles": [outside.as_uri()],
         "skippedFiles": [],
         "unresolvedCandidates": [
@@ -1209,15 +1213,9 @@ def test_matlab_request_references_delegates_to_references_with_status(tmp_path:
             _v6_symbol_entity("e0", target, "foo"),
             _v6_symbol_entity("e1", caller, "caller"),
         ],
-        "sources": [_v6_closed_source(target), _v6_closed_source(caller)],
-        "occurrences": [
-            {
-                "uri": caller.as_uri(),
-                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
-                "source": "identifier",
-                "isDeclaration": False,
-                "owner": {"kind": "entity", "entityId": "e1"},
-            }
+        "files": [
+            {"revision": _v6_closed_source(caller), "sites": [_reference_site("e1")]},
+            {"revision": _v6_closed_source(target), "sites": []},
         ],
         "failedFiles": [],
         "skippedFiles": [],
@@ -1337,18 +1335,26 @@ def test_matlab_named_local_target_matches_requested_file(tmp_path: pathlib.Path
     payload: dict[str, Any] = {"status": "complete", "failedFiles": [], "skippedFiles": []}
     if operation == "references":
         resolve = nav.resolve_references
-        payload.update(targetEntityId="base", symbolScope="workspace", occurrences=[], unresolvedCandidates=[])
+        payload.update(targetEntityId="base", symbolScope="workspace", unresolvedCandidates=[])
     else:
         resolve = nav.resolve_implementations
         payload.update(target={"kind": "entity", "entityId": "base"}, implementationIds=[], unresolvedSuperclasses=[], cycles=[])
 
+    def set_declaration(path: pathlib.Path) -> None:
+        payload["entities"] = [_make_v7_class_entity("base", path, "Base")]
+        revision = _make_closed_source_record(path)
+        if operation == "references":
+            payload["files"] = [{"revision": revision, "sites": []}]
+        else:
+            payload["sources"] = [revision]
+
     # a named selection identifies a physical declaration in the requested file
     server.send_request.return_value = payload
-    payload.update(entities=[_make_v7_class_entity("base", requested, "Base")], sources=[_make_closed_source_record(requested)])
+    set_declaration(requested)
     assert resolve(named).status == "complete"
 
     # a position can refer to a declaration in another file
-    payload.update(entities=[_make_v7_class_entity("base", other, "Base")], sources=[_make_closed_source_record(other)])
+    set_declaration(other)
     position = BoundPositionTarget(source=named.source, position=NavigationPosition(line=0, character=9))
     assert resolve(position).status == "complete"
     with pytest.raises(SolidLSPException, match="named target"):
@@ -2564,7 +2570,7 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
         {"status": "bogus", "entities": [], "sources": []},
         {"status": "resolved", "declarationIds": [], "entities": [], "sources": []},
         {"status": "external", "reason": "missing externalTarget", "entities": [], "sources": []},
-        # Deliberately untagged v8 externalTarget MUST fail closed under v13
+        # Deliberately untagged v8 externalTarget MUST fail closed under v14
         {
             "status": "external",
             "reason": "untagged v8 target",
@@ -6185,7 +6191,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
     }
 
-    # 1. Maintained client sending Serena's real capabilities negotiates protocol v13 and routes custom RPCs
+    # 1. Maintained client sending Serena's real capabilities negotiates protocol v14 and routes custom RPCs
     serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
     srv_ok = spawn_bundle()
     try:
@@ -6196,8 +6202,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 13
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 13}}
+        assert session.version == 14
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 14}}
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
@@ -6243,7 +6249,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         srv_ok.stop()
 
     # 2. Other protocol versions are rejected with InvalidParams
-    for rejected_version in (*range(1, 13), 14):
+    for rejected_version in (*range(1, 14), 15):
         srv_bad = spawn_bundle()
         try:
             with pytest.raises(SolidLSPException) as exc_info:
@@ -6876,12 +6882,12 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         assert "out = obj.Prop + 10;" in helper_file.read_text(encoding="utf-8")
         assert widget_file.read_bytes() == widget_bytes
 
-        # 9. Shared v13 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
-        v13_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v13.json"
-        assert v13_fixture_path.is_file(), f"Shared v13 fixture missing at {v13_fixture_path}"
-        v13_fixture = json.loads(v13_fixture_path.read_text(encoding="utf-8"))
-        assert v13_fixture["protocolVersion"] == 13
-        vectors = v13_fixture["vectors"]
+        # 9. Shared v14 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
+        v14_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v14.json"
+        assert v14_fixture_path.is_file(), f"Shared v14 fixture missing at {v14_fixture_path}"
+        v14_fixture = json.loads(v14_fixture_path.read_text(encoding="utf-8"))
+        assert v14_fixture["protocolVersion"] == 14
+        vectors = v14_fixture["vectors"]
 
         bom_crlf_vec = vectors["bom_crlf"]
         bom_crlf_file = repo_root / "src" / "bomCrlfVec.m"
@@ -7230,8 +7236,8 @@ def test_runtime_matlab_query_symbols_attempt_budget(tmp_path: pathlib.Path) -> 
         assert not ls.server.is_running()
 
 
-def test_v13_external_target_contract(tmp_path: pathlib.Path) -> None:
-    """Validate strict v13 externalTarget wire decoding, callability, and workspace admission."""
+def test_v14_external_target_contract(tmp_path: pathlib.Path) -> None:
+    """Validate strict v14 externalTarget wire decoding, callability, and workspace admission."""
     import hashlib
 
     import pathspec
@@ -7740,7 +7746,7 @@ def test_v13_external_target_contract(tmp_path: pathlib.Path) -> None:
         ls._match_workspace_folder = orig_match  # type: ignore[method-assign]
 
 
-def test_v13_partial_implementation_target(tmp_path: pathlib.Path) -> None:
+def test_v14_partial_implementation_target(tmp_path: pathlib.Path) -> None:
     """Permit omitted target on partial implementations only with unresolved superclass evidence."""
     from solidlsp.navigation import BoundPositionTarget, MetadataExternalTarget, NavigationPosition
 
