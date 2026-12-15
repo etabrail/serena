@@ -4,7 +4,7 @@ MATLAB language server integration using the maintained MATLAB Language Server f
 Architecture:
     This module launches a Node.js-based MATLAB Language Server configured via
     ``ls_specific_settings.matlab.server_script`` and validates exact agreement on
-    ``experimental.matlabAnalysisProtocol`` v5 during LSP initialization. The server
+    ``experimental.matlabAnalysisProtocol`` v7 during LSP initialization. The server
     spawns a local MATLAB session to perform semantic analysis, diagnostics, and
     cross-file refactoring.
 
@@ -48,7 +48,6 @@ from solidlsp.ls import (
     FieldPathUsagesResult,
     FreshnessResult,
     HierarchyCycleInfo,
-    ImplementationCompletenessStatus,
     ImplementationLocationsResult,
     LanguageServerDependencyProvider,
     LSPFileBuffer,
@@ -118,7 +117,7 @@ MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
 class MatlabLanguageServer(SolidLanguageServer):
     """
     MATLAB-specific instantiation of :class:`SolidLanguageServer` targeting the maintained
-    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v5).
+    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v7).
 
     Requirements:
         - MATLAB R2021b or later installed on the system
@@ -139,7 +138,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Validated maintained MATLAB analysis protocol session."""
 
         PROTOCOL_KEY: ClassVar[str] = "matlabAnalysisProtocol"
-        PROTOCOL_VERSION: ClassVar[int] = 6
+        PROTOCOL_VERSION: ClassVar[int] = 7
 
         version: int
         index_workspace: bool
@@ -180,7 +179,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not valid_sync:
                 raise SolidLSPException(f"MATLAB language server does not advertise valid Full or Incremental textDocumentSync: {sync!r}.")
 
-            # validate exact experimental.matlabAnalysisProtocol v6 agreement
+            # validate exact experimental.matlabAnalysisProtocol v7 agreement
             raw_experimental = capabilities.get("experimental")
             if not isinstance(raw_experimental, dict) or cls.PROTOCOL_KEY not in raw_experimental:
                 raise SolidLSPException(
@@ -478,7 +477,6 @@ class MatlabLanguageServer(SolidLanguageServer):
                     "staleRequestSupport": {
                         "cancel": False,
                         "retryOnContentModified": [
-                            "matlab/implementationsWithStatus",
                             "matlab/outgoingCallsWithStatus",
                             "matlab/renameWithStatus",
                             "matlab/safeDelete",
@@ -641,9 +639,9 @@ class MatlabLanguageServer(SolidLanguageServer):
 
     def get_authoritative_navigation(self) -> AuthoritativeNavigation:
         """
-        Returns the MATLAB protocol v6 authoritative navigation provider.
+        Returns the MATLAB protocol v7 authoritative navigation provider.
 
-        Raises if the maintained protocol v6 session is not active; never returns ``None``
+        Raises if the maintained protocol v7 session is not active; never returns ``None``
         to fall back to generic location reconstruction.
         """
         self._require_protocol_session()
@@ -763,164 +761,6 @@ class MatlabLanguageServer(SolidLanguageServer):
             dropped_locations=dropped_locations,
         )
 
-    class _MatlabImplementationsWithStatusRequest(SolidLanguageServer.ImplementationLocationRequest):
-        def __init__(self, language_server: "MatlabLanguageServer", relative_file_path: str, line: int, column: int) -> None:
-            super().__init__(language_server, relative_file_path, line, column)
-            self.request_name = "matlab/implementationsWithStatus"
-            self.enforce_workspace_containment = True
-            self.status: ImplementationCompletenessStatus = "complete"
-            self.reason: str | None = None
-            self.failed_files: list[str] = []
-            self.skipped_files: list[str] = []
-            self.unresolved_superclasses: list[UnresolvedSuperclassInfo] = []
-            self.cycles: list[HierarchyCycleInfo] = []
-
-        def send_request(self) -> object | None:
-            return self.language_server.server.send_request(
-                "matlab/implementationsWithStatus",
-                {
-                    "textDocument": {"uri": self.language_server._resolve_file_uri(self.relative_file_path)},
-                    "position": {"line": self.line, "character": self.column},
-                },
-            )
-
-        @staticmethod
-        def _validate_lsp_range(value: object, context: str) -> ls_types.Range:
-            if not isinstance(value, dict):
-                raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: malformed range in {context}")
-            range_dict = cast(dict[str, Any], value)
-            coords: list[tuple[int, int]] = []
-            for endpoint in ("start", "end"):
-                pos = range_dict.get(endpoint)
-                if not isinstance(pos, dict):
-                    raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: malformed range.{endpoint} in {context}")
-                pos_dict = cast(dict[str, Any], pos)
-                line = pos_dict.get("line")
-                character = pos_dict.get("character")
-                if type(line) is not int or line < 0 or type(character) is not int or character < 0:
-                    raise SolidLSPException(
-                        f"Invalid matlab/implementationsWithStatus response: invalid range.{endpoint} coordinates in {context}"
-                    )
-                coords.append((line, character))
-            if coords[0] > coords[1]:
-                raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: reversed range in {context}")
-            return cast(ls_types.Range, range_dict)
-
-        @staticmethod
-        def _parse_string_list(value: object, field_name: str, *, allow_none: bool = False) -> list[str]:
-            if value is None:
-                if allow_none:
-                    return []
-                raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: '{field_name}' must be a list of strings")
-            if not isinstance(value, list):
-                raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: '{field_name}' must be a list of strings")
-            parsed: list[str] = []
-            for item in value:
-                if not isinstance(item, str):
-                    raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: '{field_name}' must be a list of strings")
-                parsed.append(item)
-            return parsed
-
-        @staticmethod
-        def _parse_unresolved_superclasses(value: object) -> list[UnresolvedSuperclassInfo]:
-            if not isinstance(value, list):
-                raise SolidLSPException("Invalid matlab/implementationsWithStatus response: 'unresolvedSuperclasses' must be a list")
-            parsed: list[UnresolvedSuperclassInfo] = []
-            for raw_item in value:
-                if not isinstance(raw_item, dict):
-                    raise SolidLSPException("Invalid matlab/implementationsWithStatus response: unresolved superclass must be an object")
-                item = cast(dict[str, Any], raw_item)
-                subclass_uri = item.get("subclassUri")
-                subclass_name = item.get("subclassName")
-                superclass_name = item.get("superclassName")
-                reason = item.get("reason")
-                if (
-                    not isinstance(subclass_uri, str)
-                    or not isinstance(subclass_name, str)
-                    or not isinstance(superclass_name, str)
-                    or not isinstance(reason, str)
-                ):
-                    raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: malformed unresolved superclass {item!r}")
-                parsed.append(
-                    UnresolvedSuperclassInfo(
-                        subclass_uri=subclass_uri,
-                        subclass_name=subclass_name,
-                        superclass_name=superclass_name,
-                        reason=reason,
-                    )
-                )
-            return parsed
-
-        @classmethod
-        def _parse_cycles(cls, value: object) -> list[HierarchyCycleInfo]:
-            if not isinstance(value, list):
-                raise SolidLSPException("Invalid matlab/implementationsWithStatus response: 'cycles' must be a list")
-            parsed: list[HierarchyCycleInfo] = []
-            for raw_item in value:
-                if not isinstance(raw_item, dict):
-                    raise SolidLSPException("Invalid matlab/implementationsWithStatus response: cycle entry must be an object")
-                item = cast(dict[str, Any], raw_item)
-                if "classes" not in item:
-                    raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: missing cycle classes {item!r}")
-                classes = cls._parse_string_list(item.get("classes"), "cycles.classes")
-                uris = cls._parse_string_list(item.get("uris"), "cycles.uris") if "uris" in item else []
-                if not classes:
-                    raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: empty cycle classes {item!r}")
-                parsed.append(HierarchyCycleInfo(classes=tuple(classes), uris=tuple(uris)))
-            return parsed
-
-        def normalize_response(self, response: object | None) -> list[ls_types.Location]:
-            if not isinstance(response, dict):
-                raise SolidLSPException(
-                    f"Invalid matlab/implementationsWithStatus response (expected object, got {type(response).__name__})"
-                )
-            payload = cast(dict[str, Any], response)
-
-            raw_locations = payload.get("locations")
-            if not isinstance(raw_locations, list):
-                raise SolidLSPException("Invalid matlab/implementationsWithStatus response: 'locations' must be a list")
-
-            raw_status = payload.get("status")
-            if raw_status not in ("complete", "partial", "unsupported"):
-                raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: unsupported status {raw_status!r}")
-            self.status = cast(ImplementationCompletenessStatus, raw_status)
-
-            if "reason" in payload:
-                raw_reason = payload.get("reason")
-                if not isinstance(raw_reason, str) or not raw_reason:
-                    raise SolidLSPException("Invalid matlab/implementationsWithStatus response: 'reason' must be a non-empty string")
-                self.reason = raw_reason
-            else:
-                self.reason = None
-
-            self.failed_files = self._parse_string_list(payload["failedFiles"], "failedFiles") if "failedFiles" in payload else []
-            self.skipped_files = self._parse_string_list(payload["skippedFiles"], "skippedFiles") if "skippedFiles" in payload else []
-            self.unresolved_superclasses = (
-                self._parse_unresolved_superclasses(payload["unresolvedSuperclasses"]) if "unresolvedSuperclasses" in payload else []
-            )
-            self.cycles = self._parse_cycles(payload["cycles"]) if "cycles" in payload else []
-
-            # Enforce strict cross-field invariants so contradictory server payloads never bypass warnings
-            if self.status == "complete" and (self.failed_files or self.skipped_files or self.unresolved_superclasses or self.cycles):
-                raise SolidLSPException(
-                    "Invalid matlab/implementationsWithStatus response: 'complete' status cannot carry "
-                    "failedFiles, skippedFiles, unresolvedSuperclasses, or cycles."
-                )
-            if self.status == "unsupported" and raw_locations:
-                raise SolidLSPException("Invalid matlab/implementationsWithStatus response: 'unsupported' status cannot carry locations.")
-
-            ret: list[ls_types.Location] = []
-            for raw_item in raw_locations:
-                if not isinstance(raw_item, dict):
-                    raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: malformed location item {raw_item!r}")
-                item = cast(dict[str, Any], raw_item)
-                if not isinstance(item.get(LSPConstants.URI), str):
-                    raise SolidLSPException(f"Invalid matlab/implementationsWithStatus response: location uri must be a string in {item!r}")
-                self._validate_lsp_range(item.get(LSPConstants.RANGE), "locations")
-                if location := self.convert_location_item(cast(dict[str, object], item)):
-                    ret.append(location)
-            return ret
-
     def request_implementation(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
         return self.request_implementation_with_status(relative_file_path, line, column).locations
 
@@ -933,24 +773,48 @@ class MatlabLanguageServer(SolidLanguageServer):
                 reason=self.get_unsupported_implementation_reason(),
             )
 
-        request = self._MatlabImplementationsWithStatusRequest(self, relative_file_path, line, column)
-        locations = request.execute()
-        dropped = list(request.dropped_locations)
-        status, reason = self._downgrade_for_dropped_locations(
-            request.status,
-            request.reason,
-            dropped,
-            kind_label="implementation",
+        nav = self.get_authoritative_navigation()
+        snapshot, _view = nav.capture_source_view(relative_file_path)
+        auth_result = nav.resolve_implementations(
+            BoundPositionTarget(source=snapshot, position=NavigationPosition(line=line, character=column)),
+            include_body=False,
         )
+        locations = [
+            ls_types.Location(
+                uri=ent.uri,
+                range=ent.selection_range.to_lsp_range(),
+                absolutePath=ent.absolute_path,
+                relativePath=ent.relative_path,
+            )
+            for ent in auth_result.implementations
+        ]
+        unresolved_superclasses = [
+            UnresolvedSuperclassInfo(
+                subclass_uri=u.subclass_uri,
+                subclass_name=u.subclass_name,
+                superclass_name=u.superclass_name,
+                reason=u.reason,
+            )
+            for u in auth_result.unresolved_superclasses
+        ]
+        cycles = [HierarchyCycleInfo(classes=c.classes, uris=c.uris) for c in auth_result.cycles]
+        dropped_locations = [
+            DroppedReferenceLocation(
+                uri=d.uri,
+                reason=cast(DroppedLocationReason, d.reason),
+                path=d.path,
+            )
+            for d in auth_result.dropped_locations
+        ]
         return ImplementationLocationsResult(
             locations=locations,
-            status=status,
-            reason=reason,
-            failed_files=list(request.failed_files),
-            skipped_files=list(request.skipped_files),
-            unresolved_superclasses=list(request.unresolved_superclasses),
-            cycles=list(request.cycles),
-            dropped_locations=dropped,
+            status=auth_result.status,
+            reason=auth_result.reason,
+            failed_files=list(auth_result.failed_files),
+            skipped_files=list(auth_result.skipped_files),
+            unresolved_superclasses=unresolved_superclasses,
+            cycles=cycles,
+            dropped_locations=dropped_locations,
         )
 
     class _MatlabFieldPathUsagesRequest(SolidLanguageServer.SymbolLocationRequest):
@@ -3977,7 +3841,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             self.server_ready.clear()
 
     def _start_server(self) -> None:
-        """Start the MATLAB Language Server, validate protocol v6, and wait for readiness."""
+        """Start the MATLAB Language Server, validate protocol v7, and wait for readiness."""
         self._protocol_session = None
         index_workspace = self._parse_index_workspace_setting(getattr(self, "_custom_settings", None))
 

@@ -1,9 +1,10 @@
 """
-MATLAB protocol v6 implementation of :class:`AuthoritativeNavigation`.
+MATLAB protocol v7 implementation of :class:`AuthoritativeNavigation`.
 
-Owns exact v6 wire encoding, strict closed-key response validation and closure verification,
+Owns exact v7 wire encoding, strict closed-key response validation and closure verification,
 project admission policy enforcement, source-verified body materialization, and structured
-target-selection error mapping for ``matlab/definitionWithStatus`` and ``matlab/referencesWithStatus``.
+target-selection error mapping for ``matlab/definitionWithStatus``,
+``matlab/referencesWithStatus``, and ``matlab/resolveImplementations``.
 """
 
 # SPDX-License-Identifier: MIT
@@ -13,6 +14,7 @@ from __future__ import annotations
 import os
 import pathlib
 import re
+from collections import defaultdict
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from solidlsp.ls import (
@@ -29,12 +31,15 @@ from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import (
     AuthoritativeDefinitionResult,
+    AuthoritativeImplementationsResult,
+    AuthoritativeImplementationTarget,
     AuthoritativeNavigation,
     AuthoritativeReferenceOccurrence,
     AuthoritativeReferencesResult,
     BoundPositionTarget,
     ExternalDefinitionCandidate,
     ExternalNavigationTarget,
+    ImplementationCompletenessStatus,
     LocalDefinitionCandidate,
     NamedNavigationSelector,
     NamedReferenceTarget,
@@ -43,6 +48,7 @@ from solidlsp.navigation import (
     NavigationDroppedLocation,
     NavigationEntity,
     NavigationEntityKind,
+    NavigationHierarchyCycle,
     NavigationNamePathSelector,
     NavigationPathSegment,
     NavigationPosition,
@@ -50,6 +56,7 @@ from solidlsp.navigation import (
     NavigationRange,
     NavigationReferenceTarget,
     NavigationUnresolvedCandidate,
+    NavigationUnresolvedSuperclass,
     ReferenceCompletenessStatus,
     ReferenceOccurrenceSourceKind,
     ReferenceSymbolScope,
@@ -89,12 +96,14 @@ _EXTERNAL_TARGET_ALLOWED_KEYS = frozenset({"qualifiedName", "uri", "fsPath", "ki
 
 class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     """
-    MATLAB v6 navigation provider executing bound declaration and named/bound reference
-    requests through one wire RPC with strict closed-schema validation and admission checks.
+    MATLAB v7 navigation provider executing bound declaration, named/bound reference, and
+    named/bound implementation requests through one wire RPC with strict closed-schema
+    validation and admission checks.
     """
 
     METHOD_DEFINITION: ClassVar[str] = "matlab/definitionWithStatus"
     METHOD_REFERENCES: ClassVar[str] = "matlab/referencesWithStatus"
+    METHOD_IMPLEMENTATIONS: ClassVar[str] = "matlab/resolveImplementations"
 
     def __init__(self, language_server: MatlabLanguageServer) -> None:
         self._ls = language_server
@@ -192,10 +201,46 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         try:
             raw_response = self._ls.server.send_request(self.METHOD_REFERENCES, payload)
         except SolidLSPException as exc:
-            self._raise_if_target_selection_error(exc)
+            self._raise_if_target_selection_error(exc, method=self.METHOD_REFERENCES)
             raise
 
         return self._decode_and_admit_references_response(raw_response, include_body=include_body)
+
+    def resolve_implementations(
+        self,
+        target: NavigationReferenceTarget,
+        *,
+        include_body: bool = False,
+    ) -> AuthoritativeImplementationsResult:
+        session = self._ls._require_protocol_session()
+        if not session.index_workspace:
+            return AuthoritativeImplementationsResult(
+                status="unsupported",
+                target=None,
+                reason=self._ls.get_unsupported_implementation_reason(),
+            )
+
+        if isinstance(target, BoundPositionTarget):
+            self._admit_local_input_path(target.source.relative_path)
+            wire_target = self._encode_bound_position_target(target)
+        elif isinstance(target, NamedReferenceTarget):
+            _abs_path, _rel_path, uri = self._admit_local_input_path(target.relative_path)
+            wire_target = {
+                "kind": "name",
+                "uri": uri,
+                "selector": self._encode_named_selector(target.selector),
+            }
+        else:
+            raise TypeError(f"Expected BoundPositionTarget or NamedReferenceTarget, got {type(target).__name__}.")
+
+        payload = {"target": wire_target}
+        try:
+            raw_response = self._ls.server.send_request(self.METHOD_IMPLEMENTATIONS, payload)
+        except SolidLSPException as exc:
+            self._raise_if_target_selection_error(exc, method=self.METHOD_IMPLEMENTATIONS)
+            raise
+
+        return self._decode_and_admit_implementations_response(raw_response, include_body=include_body)
 
     # ------------------------------------------------------------------
     # Wire encoding
@@ -255,7 +300,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _raise_if_target_selection_error(exc: SolidLSPException) -> None:
+    def _raise_if_target_selection_error(exc: SolidLSPException, *, method: str) -> None:
         cause = exc.cause
         if not isinstance(cause, LSPError) or cause.code != LSPErrorCodes.RequestFailed:
             return
@@ -268,7 +313,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
         message = data.get("message")
         if not isinstance(message, str) or not message.strip():
-            raise SolidLSPException(f"Invalid matlab/referencesWithStatus selection error data: missing message ({data!r}).")
+            raise SolidLSPException(f"Invalid {method} selection error data: missing message ({data!r}).")
 
         # validate closed error-data keys strictly
         allowed_keys = {"reason", "message"}
@@ -278,7 +323,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             allowed_keys.add("failedFiles")
         unknown_keys = set(data.keys()) - allowed_keys
         if unknown_keys:
-            raise SolidLSPException(f"Invalid matlab/referencesWithStatus selection error data: unexpected keys {sorted(unknown_keys)}.")
+            raise SolidLSPException(f"Invalid {method} selection error data: unexpected keys {sorted(unknown_keys)}.")
 
         if reason == "target_ambiguous" and "candidates" in data:
             raw_cands = data["candidates"]
@@ -586,6 +631,114 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             rng = cls._parse_range(item["range"], method, f"unresolvedCandidates[{idx}].range")
             out.append(NavigationUnresolvedCandidate(uri=uri, range=rng, expression=expr, reason=reason))
         return out
+
+    @classmethod
+    def _parse_unresolved_superclasses(cls, raw: object, method: str) -> list[NavigationUnresolvedSuperclass]:
+        if not isinstance(raw, list):
+            raise cls._proto_err(method, "'unresolvedSuperclasses' must be a list.")
+        out: list[NavigationUnresolvedSuperclass] = []
+        expected_keys = {"subclassUri", "subclassName", "superclassName", "reason"}
+        for idx, raw_item in enumerate(raw):
+            if not isinstance(raw_item, dict):
+                raise cls._proto_err(method, f"unresolvedSuperclasses[{idx}] must be an object.")
+            item = cast(dict[str, Any], raw_item)
+            if set(item.keys()) != expected_keys:
+                raise cls._proto_err(method, f"unresolvedSuperclasses[{idx}] has invalid keys {sorted(item.keys())}.")
+            subclass_uri = item["subclassUri"]
+            subclass_name = item["subclassName"]
+            superclass_name = item["superclassName"]
+            reason = item["reason"]
+            if (
+                not isinstance(subclass_uri, str)
+                or not subclass_uri.lower().startswith("file://")
+                or not isinstance(subclass_name, str)
+                or not subclass_name
+                or not isinstance(superclass_name, str)
+                or not superclass_name
+                or not isinstance(reason, str)
+                or not reason
+            ):
+                raise cls._proto_err(method, f"unresolvedSuperclasses[{idx}] has invalid field values.")
+            out.append(
+                NavigationUnresolvedSuperclass(
+                    subclass_uri=subclass_uri,
+                    subclass_name=subclass_name,
+                    superclass_name=superclass_name,
+                    reason=reason,
+                )
+            )
+        return out
+
+    @classmethod
+    def _parse_cycles(cls, raw: object, method: str) -> list[NavigationHierarchyCycle]:
+        if not isinstance(raw, list):
+            raise cls._proto_err(method, "'cycles' must be a list.")
+        out: list[NavigationHierarchyCycle] = []
+        for idx, raw_item in enumerate(raw):
+            if not isinstance(raw_item, dict):
+                raise cls._proto_err(method, f"cycles[{idx}] must be an object.")
+            item = cast(dict[str, Any], raw_item)
+            if set(item.keys()) != {"classes", "uris"}:
+                raise cls._proto_err(method, f"cycles[{idx}] has invalid keys {sorted(item.keys())}.")
+            classes = cls._parse_string_list(item["classes"], method, f"cycles[{idx}].classes")
+            if not classes or any(not c for c in classes):
+                raise cls._proto_err(method, f"cycles[{idx}].classes must be a non-empty list of non-empty strings.")
+            uris = cls._parse_string_list(item["uris"], method, f"cycles[{idx}].uris")
+            if any(not u.lower().startswith("file://") for u in uris):
+                raise cls._proto_err(method, f"cycles[{idx}].uris must contain file:// URIs.")
+            out.append(NavigationHierarchyCycle(classes=tuple(classes), uris=tuple(uris)))
+        return out
+
+    @classmethod
+    def _parse_implementation_target(
+        cls,
+        raw: object,
+        entities_by_id: dict[str, dict[str, Any]],
+        method: str,
+    ) -> tuple[str | None, ExternalNavigationTarget | None]:
+        if not isinstance(raw, dict):
+            raise cls._proto_err(method, "'target' must be an object.")
+        obj = cast(dict[str, Any], raw)
+        kind = obj.get("kind")
+        if kind == "entity":
+            if set(obj.keys()) != {"kind", "entityId"}:
+                raise cls._proto_err(method, f"entity target has invalid keys {sorted(obj.keys())}.")
+            eid = obj["entityId"]
+            if not isinstance(eid, str) or eid not in entities_by_id:
+                raise cls._proto_err(method, f"target.entityId {eid!r} not found in entities.")
+            return eid, None
+        if kind == "external":
+            if set(obj.keys()) != {"kind", "externalTarget"}:
+                raise cls._proto_err(method, f"external target has invalid keys {sorted(obj.keys())}.")
+            ext = cls._parse_external_target(obj["externalTarget"], method, "target.externalTarget")
+            return None, ext
+        raise cls._proto_err(method, f"target.kind must be 'entity' or 'external', got {kind!r}.")
+
+    @staticmethod
+    def _reconstruct_partial_implementation_reason(
+        *,
+        retained_failed_files: list[str],
+        retained_skipped_files: list[str],
+        retained_unresolved_superclasses: list[NavigationUnresolvedSuperclass],
+        retained_cycles: list[NavigationHierarchyCycle],
+        dropped_locations: list[NavigationDroppedLocation],
+    ) -> str:
+        counts_by_reason: dict[str, int] = defaultdict(int)
+        for dropped in dropped_locations:
+            counts_by_reason[dropped.reason] += 1
+        breakdown = ", ".join(f"{drop_reason}={count}" for drop_reason, count in sorted(counts_by_reason.items()))
+        parts: list[str] = []
+        if dropped_locations:
+            parts.append(f"Dropped {len(dropped_locations)} implementation location(s) during SolidLSP normalization ({breakdown}).")
+        if retained_failed_files:
+            parts.append(f"{len(retained_failed_files)} file(s) failed to index.")
+        if retained_skipped_files:
+            parts.append(f"{len(retained_skipped_files)} file(s) skipped due to size limits.")
+        if retained_unresolved_superclasses:
+            parts.append(f"{len(retained_unresolved_superclasses)} unresolved superclass(es) encountered.")
+        if retained_cycles:
+            parts.append(f"{len(retained_cycles)} inheritance cycle(s) detected.")
+        return " ".join(parts) if parts else "Implementation search is partial."
 
     # ------------------------------------------------------------------
     # Materialization with source verification
@@ -1175,5 +1328,286 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             failed_files=tuple(normalized_failed),
             skipped_files=tuple(normalized_skipped),
             unresolved_candidates=tuple(normalized_candidates),
+            dropped_locations=tuple(dropped_locations),
+        )
+
+    # ------------------------------------------------------------------
+    # Implementations v7 response decoding & admission
+    # ------------------------------------------------------------------
+
+    def _decode_and_admit_implementations_response(
+        self,
+        response: object,
+        *,
+        include_body: bool,
+    ) -> AuthoritativeImplementationsResult:
+        method = self.METHOD_IMPLEMENTATIONS
+        if not isinstance(response, dict):
+            raise self._proto_err(method, f"expected object, got {type(response).__name__}.")
+        payload = cast(dict[str, Any], response)
+        status = payload.get("status")
+        if status not in ("complete", "partial", "unsupported"):
+            raise self._proto_err(method, f"invalid status {status!r}.")
+        keys = set(payload.keys())
+        for k in keys:
+            if payload[k] is None:
+                raise self._proto_err(method, f"field '{k}' must not be null.")
+
+        sources_raw = self._parse_sources_table(payload.get("sources"), method)
+        entities_ordered, entities_by_id = self._parse_entities_table(payload.get("entities"), method)
+        failed_files = self._parse_string_list(payload.get("failedFiles"), method, "failedFiles")
+        skipped_files = self._parse_string_list(payload.get("skippedFiles"), method, "skippedFiles")
+        unresolved_superclasses = self._parse_unresolved_superclasses(payload.get("unresolvedSuperclasses"), method)
+        cycles = self._parse_cycles(payload.get("cycles"), method)
+
+        raw_impl_ids = payload.get("implementationIds")
+        if not isinstance(raw_impl_ids, list) or not all(isinstance(x, str) and x for x in raw_impl_ids):
+            raise self._proto_err(method, "'implementationIds' must be a list of non-empty entity IDs.")
+        if len(set(raw_impl_ids)) != len(raw_impl_ids):
+            raise self._proto_err(method, "'implementationIds' contains duplicate entity IDs.")
+        for eid in raw_impl_ids:
+            if eid not in entities_by_id:
+                raise self._proto_err(method, f"implementationId {eid!r} not found in entities.")
+            if entities_by_id[eid]["entityKind"] != "symbol":
+                raise self._proto_err(
+                    method,
+                    f"implementation entity {eid!r} must have entityKind 'symbol', got {entities_by_id[eid]['entityKind']!r}.",
+                )
+
+        target_entity_id: str | None = None
+        target_external: ExternalNavigationTarget | None = None
+        reason: str | None = None
+
+        if status == "complete":
+            expected_keys = {
+                "status",
+                "target",
+                "implementationIds",
+                "entities",
+                "sources",
+                "failedFiles",
+                "skippedFiles",
+                "unresolvedSuperclasses",
+                "cycles",
+            }
+            if keys != expected_keys:
+                raise self._proto_err(method, f"complete keys {sorted(keys)} != {sorted(expected_keys)}.")
+            if failed_files or skipped_files or unresolved_superclasses or cycles:
+                raise self._proto_err(
+                    method,
+                    "complete status forbids non-empty failedFiles/skippedFiles/unresolvedSuperclasses/cycles.",
+                )
+            target_entity_id, target_external = self._parse_implementation_target(payload["target"], entities_by_id, method)
+            if target_entity_id is not None and entities_by_id[target_entity_id]["entityKind"] != "symbol":
+                raise self._proto_err(
+                    method,
+                    f"complete local target entity must have entityKind 'symbol', got {entities_by_id[target_entity_id]['entityKind']!r}.",
+                )
+        elif status == "partial":
+            expected_keys = {
+                "status",
+                "target",
+                "reason",
+                "implementationIds",
+                "entities",
+                "sources",
+                "failedFiles",
+                "skippedFiles",
+                "unresolvedSuperclasses",
+                "cycles",
+            }
+            if keys != expected_keys:
+                raise self._proto_err(method, f"partial keys {sorted(keys)} != {sorted(expected_keys)}.")
+            r = payload["reason"]
+            if not isinstance(r, str) or not r.strip():
+                raise self._proto_err(method, "partial status requires a non-empty reason.")
+            reason = r
+            target_entity_id, target_external = self._parse_implementation_target(payload["target"], entities_by_id, method)
+            if target_entity_id is not None and entities_by_id[target_entity_id]["entityKind"] != "symbol":
+                raise self._proto_err(
+                    method,
+                    f"partial local target entity must have entityKind 'symbol', got {entities_by_id[target_entity_id]['entityKind']!r}.",
+                )
+        else:
+            # unsupported: either targetless (forbids target, requires empty entities/sources) or target-verified
+            base_unsup = {
+                "status",
+                "reason",
+                "implementationIds",
+                "entities",
+                "sources",
+                "failedFiles",
+                "skippedFiles",
+                "unresolvedSuperclasses",
+                "cycles",
+            }
+            r = payload.get("reason")
+            if not isinstance(r, str) or not r.strip():
+                raise self._proto_err(method, "unsupported status requires a non-empty reason.")
+            reason = r
+            if raw_impl_ids:
+                raise self._proto_err(method, "unsupported status forbids non-empty implementationIds.")
+            if "target" in keys:
+                if keys != (base_unsup | {"target"}):
+                    raise self._proto_err(method, f"target-verified unsupported keys {sorted(keys)} are invalid.")
+                target_entity_id, target_external = self._parse_implementation_target(payload["target"], entities_by_id, method)
+                if target_entity_id is not None and entities_by_id[target_entity_id]["entityKind"] not in ("symbol", "section", "file"):
+                    raise self._proto_err(
+                        method,
+                        f"unsupported local target entityKind invalid: {entities_by_id[target_entity_id]['entityKind']!r}.",
+                    )
+            else:
+                if keys != base_unsup:
+                    raise self._proto_err(method, f"targetless unsupported keys {sorted(keys)} != {sorted(base_unsup)}.")
+                if entities_ordered or sources_raw:
+                    raise self._proto_err(method, "targetless unsupported requires empty entities and sources.")
+
+        # verify exact 1-to-1 closure across entities and sources
+        referenced_entity_ids: set[str] = {cast(str, eid) for eid in raw_impl_ids}
+        if target_entity_id is not None:
+            referenced_entity_ids.add(target_entity_id)
+        if referenced_entity_ids != set(entities_by_id.keys()):
+            raise self._proto_err(method, "implementations entity table must match referenced target/implementation IDs 1-to-1.")
+        referenced_uris = {entities_by_id[eid]["uri"] for eid in referenced_entity_ids}
+        if referenced_uris != set(sources_raw.keys()):
+            raise self._proto_err(method, "implementations sources table must match referenced entity URIs 1-to-1.")
+
+        # enforce project admission before reading any source file
+        admitted_snapshots: dict[str, SymbolSourceSnapshot] = {}
+        rejected_reasons: dict[str, str] = {}
+        for uri, (_, evidence) in sources_raw.items():
+            admitted, reject_reason = self._check_uri_admission(uri)
+            if admitted is None:
+                rejected_reasons[uri] = reject_reason or "outside_repository"
+            else:
+                abs_path, rel_path = admitted
+                admitted_snapshots[uri] = SymbolSourceSnapshot(
+                    uri=uri,
+                    absolute_path=abs_path,
+                    relative_path=rel_path,
+                    evidence=evidence,
+                )
+
+        views_cache: dict[str, VerifiedSourceView] = {}
+        resolved_target: AuthoritativeImplementationTarget | None = target_external
+        if target_entity_id is not None:
+            target_raw = entities_by_id[target_entity_id]
+            target_uri = target_raw["uri"]
+            if target_uri not in admitted_snapshots:
+                reject_reason = rejected_reasons.get(target_uri, "outside_repository")
+                label = self._format_admission_refusal_target(target_uri, reject_reason)
+                raise ValueError(f"Selected implementation target at {label} was rejected by project admission policy ({reject_reason}).")
+            resolved_target = self._materialize_entity(
+                target_raw,
+                admitted_snapshots[target_uri],
+                include_body=False,
+                views_cache=views_cache,
+            )
+
+        implementations_out: list[NavigationEntity] = []
+        dropped_locations: list[NavigationDroppedLocation] = []
+
+        for eid in raw_impl_ids:
+            ent_raw = entities_by_id[eid]
+            ent_uri = ent_raw["uri"]
+            if ent_uri not in admitted_snapshots:
+                reject_reason = rejected_reasons.get(ent_uri, "outside_repository")
+                dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=reject_reason))
+                continue
+            implementations_out.append(
+                self._materialize_entity(
+                    ent_raw,
+                    admitted_snapshots[ent_uri],
+                    include_body=include_body,
+                    views_cache=views_cache,
+                )
+            )
+
+        # normalize diagnostic metadata through project admission
+        normalized_failed: list[str] = []
+        seen_failed: set[str] = set()
+        for raw_entry in failed_files:
+            _abs, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(raw_entry, require_exists=False)
+            if drop_reason is not None or rel_path is None:
+                dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "invalid_item"))
+                continue
+            key = os.path.normcase(rel_path)
+            if key not in seen_failed:
+                seen_failed.add(key)
+                normalized_failed.append(rel_path)
+
+        normalized_skipped: list[str] = []
+        seen_skipped: set[str] = set()
+        for raw_entry in skipped_files:
+            _abs, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(raw_entry, require_exists=False)
+            if drop_reason is not None or rel_path is None:
+                dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "invalid_item"))
+                continue
+            key = os.path.normcase(rel_path)
+            if key not in seen_skipped:
+                seen_skipped.add(key)
+                normalized_skipped.append(rel_path)
+
+        normalized_unresolved: list[NavigationUnresolvedSuperclass] = []
+        for unresolved in unresolved_superclasses:
+            _abs, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(unresolved.subclass_uri, require_exists=True)
+            if drop_reason is not None or rel_path is None:
+                dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "invalid_item"))
+                continue
+            normalized_unresolved.append(
+                NavigationUnresolvedSuperclass(
+                    subclass_uri=unresolved.subclass_uri,
+                    subclass_name=unresolved.subclass_name,
+                    superclass_name=unresolved.superclass_name,
+                    reason=self._ls._sanitize_reference_reason_text(unresolved.reason),
+                    subclass_relative_path=rel_path,
+                )
+            )
+
+        normalized_cycles: list[NavigationHierarchyCycle] = []
+        for cycle in cycles:
+            admitted_cycle_uris: list[str] = []
+            seen_cycle_uris: set[str] = set()
+            for cycle_uri in cycle.uris:
+                _abs, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(cycle_uri, require_exists=True)
+                if drop_reason is not None or rel_path is None:
+                    dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "invalid_item"))
+                    continue
+                norm_key = os.path.normcase(rel_path)
+                if norm_key not in seen_cycle_uris:
+                    seen_cycle_uris.add(norm_key)
+                    admitted_cycle_uris.append(cycle_uri)
+            normalized_cycles.append(NavigationHierarchyCycle(classes=cycle.classes, uris=tuple(admitted_cycle_uris)))
+
+        final_status: ImplementationCompletenessStatus = cast(ImplementationCompletenessStatus, status)
+        if dropped_locations:
+            if final_status == "unsupported":
+                final_reason = self._ls._sanitize_reference_reason_text(reason) if reason is not None else None
+            else:
+                final_status = "partial"
+                reconstructed = self._reconstruct_partial_implementation_reason(
+                    retained_failed_files=normalized_failed,
+                    retained_skipped_files=normalized_skipped,
+                    retained_unresolved_superclasses=normalized_unresolved,
+                    retained_cycles=normalized_cycles,
+                    dropped_locations=dropped_locations,
+                )
+                if reason is not None and not failed_files and not skipped_files and not unresolved_superclasses and not cycles:
+                    sanitized_server_reason = self._ls._sanitize_reference_reason_text(reason)
+                    final_reason = f"{reconstructed} {sanitized_server_reason}" if sanitized_server_reason else reconstructed
+                else:
+                    final_reason = reconstructed
+        else:
+            final_reason = self._ls._sanitize_reference_reason_text(reason) if reason is not None else None
+
+        return AuthoritativeImplementationsResult(
+            status=final_status,
+            target=resolved_target,
+            implementations=tuple(implementations_out),
+            reason=final_reason,
+            failed_files=tuple(normalized_failed),
+            skipped_files=tuple(normalized_skipped),
+            unresolved_superclasses=tuple(normalized_unresolved),
+            cycles=tuple(normalized_cycles),
             dropped_locations=tuple(dropped_locations),
         )

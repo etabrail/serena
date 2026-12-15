@@ -1,4 +1,4 @@
-"""Paired cross-repository MATLAB navigation v6 contract tests over real framed JSON-RPC stdio."""
+"""Paired cross-repository MATLAB navigation v7 contract tests over real framed JSON-RPC stdio."""
 
 from __future__ import annotations
 
@@ -11,15 +11,30 @@ from unittest.mock import Mock
 
 import pytest
 
+from serena.repl.api.lsp_api import LspApi
 from serena.symbol import LanguageServerSymbolRetriever
+from serena.tools.symbol_tools import FindImplementationsTool
 from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes, LSPErrorCodes, SymbolKind
 from solidlsp.lsp_protocol_handler.server import LSPError
-from solidlsp.navigation import BoundPositionTarget, NamedReferenceTarget, NavigationPosition
+from solidlsp.navigation import (
+    BoundPositionTarget,
+    ExternalNavigationTarget,
+    NamedReferenceTarget,
+    NavigationEntity,
+    NavigationPosition,
+)
 from solidlsp.settings import SolidLSPSettings
-from solidlsp.symbol_source import DiskSourceEvidence, OpenSourceEvidence, StaleSymbolSourceError, SymbolSourceVerifier
+from solidlsp.symbol_source import (
+    DiskSourceEvidence,
+    OpenSourceEvidence,
+    StaleSymbolSourceError,
+    SymbolSourceSnapshot,
+    SymbolSourceVerifier,
+)
 
 
 def _resolve_server_repo_and_harness() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
@@ -93,8 +108,8 @@ def test_runtime_matlab_declaration_contract(tmp_path: pathlib.Path) -> None:
     - Former unbound textDocument/position request shape is strictly rejected with InvalidParams
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v6_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v6.json").read_text(encoding="utf-8"))
-    fixtures = v6_fixture["fixtures"]
+    v7_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v7.json").read_text(encoding="utf-8"))
+    fixtures = v7_fixture["fixtures"]
 
     scenario_dir = tmp_path / "declaration_contract"
     repo_root = scenario_dir / "repo"
@@ -279,6 +294,9 @@ def _make_retriever_for_ls(ls: MatlabLanguageServer) -> LanguageServerSymbolRetr
     ls_manager = Mock()
     ls_manager.get_language_server.return_value = ls
     project = Mock()
+    project.project_root = ls.repository_root_path
+    project.serena_config.symbol_info_budget = 5.0
+    project.project_config.symbol_info_budget = None
     project.get_language_server_manager_or_raise.return_value = ls_manager
     return LanguageServerSymbolRetriever(project)
 
@@ -295,8 +313,8 @@ def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> 
     - Former unbound textDocument/position/context request shape is rejected with InvalidParams
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v6_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v6.json").read_text(encoding="utf-8"))
-    fixtures = v6_fixture["fixtures"]
+    v7_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v7.json").read_text(encoding="utf-8"))
+    fixtures = v7_fixture["fixtures"]
 
     scenario_dir = tmp_path / "references_contract"
     repo_root = scenario_dir / "repo"
@@ -601,8 +619,8 @@ def test_runtime_matlab_navigation_input_revision(tmp_path: pathlib.Path) -> Non
     - Stale post-response disk mutation causes SymbolSourceVerifier to fail closed with StaleSymbolSourceError
     """
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
-    v6_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v6.json").read_text(encoding="utf-8"))
-    stale_fix = v6_fixture["fixtures"]["stale_replacement"]
+    v7_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v7.json").read_text(encoding="utf-8"))
+    stale_fix = v7_fixture["fixtures"]["stale_replacement"]
 
     scenario_dir = tmp_path / "input_revision"
     repo_root = scenario_dir / "repo"
@@ -927,3 +945,777 @@ def test_runtime_matlab_navigation_attempt_budget(tmp_path: pathlib.Path) -> Non
     stats_c = json.loads(stats_c_path.read_text(encoding="utf-8"))
     assert stats_c["rpcCounts"]["matlab/definitionWithStatus"] == 2
     assert stats_c["resolvePathCalls"] == 3, "Non-retryable PathResolver error must not consume a consistency retry"
+
+
+def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Paired implementation lookup v7 contract over real framed stdio:
+    - Single matlab/resolveImplementations RPC for 1-subclass and multi-subclass hierarchies (0 querySymbols / 0 documentSymbol)
+    - Closed files remain closed (zero didOpen)
+    - Diamond inheritance, Abstract properties, Access = {?FriendChild}, Sealed class/method, Constructor, @Class prototype -> impl
+    - External superclass (CustomTestBase), unresolved external base (FlakyExt preserving subclass URI/name), direct outside-workspace
+      open file (CustomExtBase.m), and ignored workspace base (refused with ValueError)
+    - Inheritance cycles, ignored implementation dropped with sanitized partial reason, cross-drive additional workspace folder
+    - index_workspace=False returns unsupported with 0 wire RPCs
+    - Structured target_not_found / target_ambiguous / target_incomplete errors, InvalidParams on bare request, MethodNotFound on legacy
+    - REPL LspApi and MCP FindImplementationsTool output/warning parity
+    """
+    server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
+    v7_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v7.json").read_text(encoding="utf-8"))
+    hier = v7_fixture["fixtures"]["implementations_hierarchy"]
+
+    # ------------------------------------------------------------------
+    # Scenario A: Complete OOP hierarchy, external targets, admission, REPL/MCP parity
+    # ------------------------------------------------------------------
+    sc_a = tmp_path / "impl_contract_main"
+    repo_a = sc_a / "repo"
+    repo_a.mkdir(parents=True)
+    outside_dir = sc_a / "outside"
+    outside_dir.mkdir(parents=True)
+
+    written: dict[str, pathlib.Path] = {}
+    for key in ("base", "left", "right", "diamond", "friendChild", "nonFriendChild", "sealedBase", "protoClass", "protoImpl"):
+        entry = hier[key]
+        p = repo_a / entry["relativePath"]
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(entry["source"].encode("utf-8"))
+        written[key] = p
+
+    simple_base = repo_a / "SimpleBase.m"
+    simple_child = repo_a / "SimpleChild.m"
+    ignored_child = repo_a / "ignored" / "IgnoredChild.m"
+    ignored_base = repo_a / "ignored" / "IgnoredBase.m"
+    ignored_sub = repo_a / "IgnoredSub.m"
+    ext_sub = repo_a / "ExtSub.m"
+    ext_open_base = outside_dir / "CustomExtBase.m"
+    ext_child = repo_a / "ExtChild.m"
+    ambig_file = repo_a / "Ambig.m"
+    broken_file = repo_a / "Broken.m"
+
+    ignored_child.parent.mkdir(parents=True, exist_ok=True)
+
+    simple_base_src = "classdef SimpleBase\n    methods\n        function y = act(obj)\n            y = 0;\n        end\n    end\nend\n"
+    simple_child_src = (
+        "classdef SimpleChild < SimpleBase\n    methods\n        function y = act(obj)\n            y = 1;\n        end\n    end\nend\n"
+    )
+    ignored_child_src = (
+        "classdef IgnoredChild < SimpleBase\n    methods\n        function y = act(obj)\n            y = 2;\n        end\n    end\nend\n"
+    )
+    ignored_base_src = "classdef IgnoredBase\nend\n"
+    ignored_sub_src = "classdef IgnoredSub < IgnoredBase\nend\n"
+    ext_sub_src = "classdef ExtSub < CustomTestBase\nend\n"
+    ext_open_base_src = "classdef CustomExtBase\nend\n"
+    ext_child_src = "classdef ExtChild < CustomExtBase\nend\n"
+    ambig_src = "%% Dup\nx = 1;\n%% Dup\ny = 2;\n"
+    broken_src = "classdef Broken\n"
+
+    for p, src in (
+        (simple_base, simple_base_src),
+        (simple_child, simple_child_src),
+        (ignored_child, ignored_child_src),
+        (ignored_base, ignored_base_src),
+        (ignored_sub, ignored_sub_src),
+        (ext_sub, ext_sub_src),
+        (ext_open_base, ext_open_base_src),
+        (ext_child, ext_child_src),
+        (ambig_file, ambig_src),
+        (broken_file, broken_src),
+    ):
+        p.write_bytes(src.encode("utf-8"))
+
+    proto_dir = repo_a / "@ProtoBase"
+    fixture_a = {
+        "workspaceRootUri": repo_a.as_uri(),
+        "indexWorkspace": True,
+        "files": [
+            {"uri": written["base"].as_uri(), "source": hier["base"]["source"], "lifecycleState": "closed"},
+            {"uri": written["left"].as_uri(), "source": hier["left"]["source"], "lifecycleState": "closed"},
+            {"uri": written["right"].as_uri(), "source": hier["right"]["source"], "lifecycleState": "closed"},
+            {"uri": written["diamond"].as_uri(), "source": hier["diamond"]["source"], "lifecycleState": "closed"},
+            {"uri": written["friendChild"].as_uri(), "source": hier["friendChild"]["source"], "lifecycleState": "closed"},
+            {"uri": written["nonFriendChild"].as_uri(), "source": hier["nonFriendChild"]["source"], "lifecycleState": "closed"},
+            {"uri": written["sealedBase"].as_uri(), "source": hier["sealedBase"]["source"], "lifecycleState": "closed"},
+            {
+                "uri": written["protoClass"].as_uri(),
+                "source": hier["protoClass"]["source"],
+                "classDefFolder": proto_dir.as_uri(),
+                "lifecycleState": "closed",
+            },
+            {
+                "uri": written["protoImpl"].as_uri(),
+                "source": hier["protoImpl"]["source"],
+                "classDefFolder": proto_dir.as_uri(),
+                "isExternalClassMethod": True,
+                "lifecycleState": "closed",
+            },
+            {"uri": simple_base.as_uri(), "source": simple_base_src, "lifecycleState": "closed"},
+            {"uri": simple_child.as_uri(), "source": simple_child_src, "lifecycleState": "closed"},
+            {"uri": ignored_child.as_uri(), "source": ignored_child_src, "lifecycleState": "closed"},
+            {
+                "uri": ignored_base.as_uri(),
+                "source": ignored_base_src,
+                "lifecycleState": "closed",
+                "includeInEligible": False,
+            },
+            {"uri": ignored_sub.as_uri(), "source": ignored_sub_src, "lifecycleState": "closed"},
+            {"uri": ext_sub.as_uri(), "source": ext_sub_src, "lifecycleState": "closed"},
+            {
+                "uri": ext_open_base.as_uri(),
+                "source": ext_open_base_src,
+                "lifecycleState": "open",
+                "openVersion": 1,
+                "includeInEligible": False,
+            },
+            {"uri": ext_child.as_uri(), "source": ext_child_src, "lifecycleState": "closed"},
+            {"uri": ambig_file.as_uri(), "source": ambig_src, "lifecycleState": "closed"},
+            {
+                "uri": broken_file.as_uri(),
+                "source": broken_src,
+                "lifecycleState": "closed",
+                "markFailed": "Syntax error",
+                "includeInEligible": False,
+            },
+        ],
+        "pathMap": {
+            "Base": written["base"].as_uri(),
+            "Left": written["left"].as_uri(),
+            "Right": written["right"].as_uri(),
+            "Diamond": written["diamond"].as_uri(),
+            "FriendChild": written["friendChild"].as_uri(),
+            "NonFriendChild": written["nonFriendChild"].as_uri(),
+            "SealedBase": written["sealedBase"].as_uri(),
+            "ProtoBase": written["protoClass"].as_uri(),
+            "SimpleBase": simple_base.as_uri(),
+            "SimpleChild": simple_child.as_uri(),
+            "IgnoredBase": ignored_base.as_uri(),
+        },
+        "externalMetadata": {
+            "CustomTestBase": {
+                "status": "ok",
+                "metadata": {
+                    "name": "CustomTestBase",
+                    "isAbstract": True,
+                    "isSealed": False,
+                    "restrictsSubclassing": False,
+                    "directSuperclasses": [],
+                    "transitiveSuperclasses": [],
+                    "abstractMethods": [],
+                    "abstractProperties": [],
+                    "methods": [],
+                    "properties": [],
+                },
+            },
+            "CustomExtBase": {
+                "status": "ok",
+                "metadata": {
+                    "name": "CustomExtBase",
+                    "isAbstract": False,
+                    "isSealed": False,
+                    "restrictsSubclassing": False,
+                    "directSuperclasses": [],
+                    "transitiveSuperclasses": [],
+                    "abstractMethods": [],
+                    "abstractProperties": [],
+                    "methods": [],
+                    "properties": [],
+                },
+            },
+        },
+    }
+
+    ls_a, stats_a_path = _launch_paired_navigation_server(
+        sc_a,
+        repo_root=repo_a,
+        fixture_payload=fixture_a,
+        stdio_harness=stdio_harness,
+        server_package_json=server_package_json,
+        ignored_paths=["ignored/**"],
+    )
+
+    try:
+        ls_a.start()
+        nav_a = ls_a.get_authoritative_navigation()
+        retriever_a = _make_retriever_for_ls(ls_a)
+
+        # 1. Diamond Abstract method (many subclasses) -> single RPC, closed files stay closed, verified bodies
+        run_res = retriever_a.find_implementing_symbols_with_status("Base/run", "Base.m", include_body=True)
+        assert run_res.status == "complete"
+        assert sorted(s.relative_path for s in run_res.symbols) == ["Diamond.m", "Left.m", "Right.m"]
+        assert all(isinstance(s.source_snapshot, SymbolSourceSnapshot) for s in run_res.symbols)
+        assert all(s.body is not None and "function y = run" in s.body for s in run_res.symbols)
+        assert not ls_a.open_file_buffers
+
+        # 2. Abstract property Base/Mode
+        prop_res = retriever_a.find_implementing_symbols_with_status("Base/Mode", "Base.m")
+        assert prop_res.status == "complete"
+        assert sorted(s.relative_path for s in prop_res.symbols) == ["Diamond.m", "FriendChild.m", "Left.m", "Right.m"]
+        assert all(s.symbol_kind == SymbolKind.Property for s in prop_res.symbols)
+
+        # 3. Access = {?FriendChild} excludes NonFriendChild
+        helper_res = retriever_a.find_implementing_symbols_with_status("Base/helper", "Base.m")
+        assert helper_res.status == "complete"
+        assert [s.relative_path for s in helper_res.symbols] == ["FriendChild.m"]
+
+        # 4. Sealed method, Sealed class, and Constructor -> complete empty
+        locked_res = retriever_a.find_implementing_symbols_with_status("Base/locked", "Base.m")
+        assert locked_res.status == "complete" and locked_res.symbols == []
+
+        sealed_res = retriever_a.find_implementing_symbols_with_status("SealedBase", "SealedBase.m")
+        assert sealed_res.status == "complete" and sealed_res.symbols == []
+
+        ctor_res = retriever_a.find_implementing_symbols_with_status("Base/Base", "Base.m")
+        assert ctor_res.status == "complete" and ctor_res.symbols == []
+
+        # 5. @ProtoBase prototype -> physical @ProtoBase/compute.m with declaration_role == "implementation"
+        proto_auth = nav_a.resolve_implementations(
+            NamedReferenceTarget(relative_path="@ProtoBase/ProtoBase.m", selector=nav_a.parse_named_selector("ProtoBase/compute")),
+            include_body=True,
+        )
+        assert proto_auth.status == "complete"
+        assert isinstance(proto_auth.target, NavigationEntity)
+        assert proto_auth.target.declaration_role == "prototype"
+        assert len(proto_auth.implementations) == 1
+        proto_impl_ent = proto_auth.implementations[0]
+        assert proto_impl_ent.relative_path.replace("\\", "/") == "@ProtoBase/compute.m"
+        assert proto_impl_ent.declaration_role == "implementation"
+        assert proto_impl_ent.body is not None and "x * 2" in proto_impl_ent.body.get_text()
+
+        # 6. External superclass CustomTestBase -> target is ExternalNavigationTarget, local ExtSub returned
+        ext_snap, _ = nav_a.capture_source_view("ExtSub.m")
+        ext_res = nav_a.resolve_implementations(
+            BoundPositionTarget(source=ext_snap, position=NavigationPosition(line=0, character=20)),
+            include_body=False,
+        )
+        assert ext_res.status == "complete"
+        assert isinstance(ext_res.target, ExternalNavigationTarget)
+        assert ext_res.target.qualified_name == "CustomTestBase"
+        assert [e.relative_path for e in ext_res.implementations] == ["ExtSub.m"]
+
+        # 7. Direct external open file outside workspace (CustomExtBase.m) -> server emits target.kind == "external" + local ExtChild
+        import hashlib
+
+        raw_direct_ext = ls_a.server.send_request(
+            "matlab/resolveImplementations",
+            {
+                "target": {
+                    "kind": "position",
+                    "source": {
+                        "uri": ext_open_base.as_uri(),
+                        "lifecycleState": "open",
+                        "openVersion": 1,
+                        "textUtf8Sha256": hashlib.sha256(ext_open_base_src.encode("utf-8")).hexdigest(),
+                    },
+                    "position": {"line": 0, "character": 9},
+                }
+            },
+        )
+        assert isinstance(raw_direct_ext, dict)
+        assert raw_direct_ext["status"] == "complete"
+        assert raw_direct_ext["target"]["kind"] == "external"
+        assert raw_direct_ext["target"]["externalTarget"]["qualifiedName"] == "CustomExtBase"
+        assert len(raw_direct_ext["entities"]) == 1
+        assert pathlib.Path(PathUtils.uri_to_path(raw_direct_ext["entities"][0]["uri"])).resolve() == ext_child.resolve()
+
+        # 8. Ignored workspace base referenced from admitted IgnoredSub.m -> server keeps local entity -> Serena refuses with ValueError
+        ign_sub_snap, _ = nav_a.capture_source_view("IgnoredSub.m")
+        with pytest.raises(ValueError, match="ignored_path"):
+            nav_a.resolve_implementations(
+                BoundPositionTarget(source=ign_sub_snap, position=NavigationPosition(line=0, character=24)),
+                include_body=False,
+            )
+
+        # 9. Ignored implementing subclass dropped with sanitized partial reason while retaining admitted SimpleChild
+        simple_res = retriever_a.find_implementing_symbols_with_status("SimpleBase/act", "SimpleBase.m")
+        assert simple_res.status == "partial"
+        assert [s.relative_path for s in simple_res.symbols] == ["SimpleChild.m"]
+        assert len(simple_res.dropped_locations) == 1
+        assert simple_res.dropped_locations[0].reason == "ignored_path"
+        assert "Dropped 1 implementation location(s)" in (simple_res.reason or "")
+
+        # 10. Structured target_not_found, target_ambiguous, target_incomplete -> ValueError
+        with pytest.raises(ValueError, match="No matching symbol"):
+            retriever_a.find_implementing_symbols_with_status("Base/noSuchMethod", "Base.m")
+        with pytest.raises(ValueError, match="Multiple symbols"):
+            retriever_a.find_implementing_symbols_with_status("Dup", "Ambig.m")
+        with pytest.raises(ValueError, match="Cannot establish unique target"):
+            retriever_a.find_implementing_symbols_with_status("Broken", "Broken.m")
+
+        # 11. Bare textDocument/position rejected with InvalidParams; legacy matlab/implementationsWithStatus rejected with MethodNotFound
+        with pytest.raises(SolidLSPException) as bare_exc:
+            ls_a.server.send_request(
+                "matlab/resolveImplementations",
+                {"textDocument": {"uri": written["base"].as_uri()}, "position": {"line": 0, "character": 9}},
+            )
+        assert isinstance(bare_exc.value.cause, LSPError)
+        assert bare_exc.value.cause.code == ErrorCodes.InvalidParams
+
+        with pytest.raises(SolidLSPException) as legacy_exc:
+            ls_a.server.send_request(
+                "matlab/implementationsWithStatus",
+                {"textDocument": {"uri": written["base"].as_uri()}, "position": {"line": 0, "character": 9}},
+            )
+        assert isinstance(legacy_exc.value.cause, LSPError)
+        assert legacy_exc.value.cause.code == ErrorCodes.MethodNotFound
+
+        # 12. REPL LspApi and MCP FindImplementationsTool output & warning parity
+        agent = Mock()
+        agent.serena_config.default_max_tool_answer_chars = 10_000
+        agent.get_language_backend.return_value.is_lsp.return_value = True
+        project = Mock()
+        project.project_root = str(repo_a)
+        project.validate_relative_path = Mock()
+        project.ls_sync_file_system_changes = Mock()
+        agent.get_active_project_or_raise.return_value = project
+        api = LspApi(agent)
+        monkeypatch.setattr(api, "_create_symbol_retriever", lambda: retriever_a)
+        tool = object.__new__(FindImplementationsTool)
+        tool.agent = agent
+        monkeypatch.setattr(tool, "_api", lambda: api)
+
+        repl_complete = api.find_implementations("Base/run", "Base.m")
+        mcp_complete = tool.apply("Base/run", "Base.m")
+        assert repl_complete.completeness_warning is None
+        assert repl_complete.represent() == mcp_complete
+
+        repl_partial = api.find_implementations("SimpleBase/act", "SimpleBase.m")
+        mcp_partial = tool.apply("SimpleBase/act", "SimpleBase.m")
+        assert repl_partial.completeness_warning is not None
+        assert "WARNING: Implementation results are partial" in repl_partial.completeness_warning
+        assert repl_partial.represent() == mcp_partial
+    finally:
+        ls_a.stop()
+
+    stats_a = json.loads(stats_a_path.read_text(encoding="utf-8"))
+    assert stats_a["rpcCounts"].get("matlab/querySymbols", 0) == 0
+    assert stats_a["rpcCounts"].get("textDocument/documentSymbol", 0) == 0
+    assert stats_a["didOpenUris"] == [], "Closed files must remain closed throughout implementation lookups"
+
+    # ------------------------------------------------------------------
+    # Scenario B: FlakyExt unresolved external base, inheritance cycle, cross-drive workspace folder
+    # ------------------------------------------------------------------
+    sc_b = tmp_path / "impl_contract_diagnostics"
+    repo_b = sc_b / "repo"
+    extra_root = sc_b / "extra_drive_root"
+    repo_b.mkdir(parents=True)
+    extra_root.mkdir(parents=True)
+
+    flaky_sub = repo_b / "FlakySub.m"
+    cycle_a = repo_b / "CycleA.m"
+    cycle_b = repo_b / "CycleB.m"
+    base_b = repo_b / "BaseB.m"
+    extra_child = extra_root / "ExtraChild.m"
+    extra_gen = extra_root / "generated" / "IgnoredExtra.m"
+    extra_gen.parent.mkdir(parents=True)
+
+    flaky_sub_src = "classdef FlakySub < FlakyExt\nend\n"
+    cycle_a_src = "classdef CycleA < CycleB\nend\n"
+    cycle_b_src = "classdef CycleB < CycleA\nend\n"
+    base_b_src = "classdef BaseB\nend\n"
+    extra_child_src = "classdef ExtraChild < BaseB\nend\n"
+    extra_gen_src = "classdef IgnoredExtra < BaseB\nend\n"
+
+    for p, src in (
+        (flaky_sub, flaky_sub_src),
+        (cycle_a, cycle_a_src),
+        (cycle_b, cycle_b_src),
+        (base_b, base_b_src),
+        (extra_child, extra_child_src),
+        (extra_gen, extra_gen_src),
+    ):
+        p.write_bytes(src.encode("utf-8"))
+
+    ls_b, _stats_b_path = _launch_paired_navigation_server(
+        sc_b,
+        repo_root=repo_b,
+        fixture_payload={
+            "workspaceRootUri": repo_b.as_uri(),
+            "workspaceFolderUris": [repo_b.as_uri(), extra_root.as_uri()],
+            "indexWorkspace": True,
+            "files": [
+                {"uri": flaky_sub.as_uri(), "source": flaky_sub_src, "lifecycleState": "closed"},
+                {"uri": cycle_a.as_uri(), "source": cycle_a_src, "lifecycleState": "closed"},
+                {"uri": cycle_b.as_uri(), "source": cycle_b_src, "lifecycleState": "closed"},
+                {"uri": base_b.as_uri(), "source": base_b_src, "lifecycleState": "closed"},
+                {"uri": extra_child.as_uri(), "source": extra_child_src, "lifecycleState": "closed"},
+                {"uri": extra_gen.as_uri(), "source": extra_gen_src, "lifecycleState": "closed"},
+            ],
+            "pathMap": {
+                "CycleA": cycle_a.as_uri(),
+                "CycleB": cycle_b.as_uri(),
+                "BaseB": base_b.as_uri(),
+            },
+            "externalMetadata": {
+                "FlakyExt": {
+                    "status": "error",
+                    "className": "FlakyExt",
+                    "message": "MVM metadata error for FlakyExt",
+                }
+            },
+        },
+        stdio_harness=stdio_harness,
+        server_package_json=server_package_json,
+        ignored_paths=["generated/**"],
+    )
+
+    try:
+        ls_b.start()
+        ls_b._abs_workspace_folders_all = [str(repo_b.resolve()), str(extra_root.resolve())]
+        orig_rel = PathUtils.get_relative_path
+
+        def _fake_cross_drive_rel(path: str, base_path: str) -> str | None:
+            resolved = pathlib.Path(path).resolve()
+            if resolved in (extra_child.resolve(), extra_gen.resolve()):
+                return None
+            return orig_rel(path, base_path)
+
+        monkeypatch.setattr(PathUtils, "get_relative_path", staticmethod(_fake_cross_drive_rel))
+
+        nav_b = ls_b.get_authoritative_navigation()
+        # 1. Unresolved external superclass FlakyExt preserves FlakySub URI & name
+        flaky_snap, _ = nav_b.capture_source_view("FlakySub.m")
+        flaky_res = nav_b.resolve_implementations(
+            BoundPositionTarget(source=flaky_snap, position=NavigationPosition(line=0, character=22)),
+        )
+        assert flaky_res.status == "partial"
+        assert isinstance(flaky_res.target, ExternalNavigationTarget)
+        assert flaky_res.target.qualified_name == "FlakyExt"
+        assert len(flaky_res.unresolved_superclasses) == 1
+        assert pathlib.Path(PathUtils.uri_to_path(flaky_res.unresolved_superclasses[0].subclass_uri)).resolve() == flaky_sub.resolve()
+        assert flaky_res.unresolved_superclasses[0].subclass_name == "FlakySub"
+        assert flaky_res.unresolved_superclasses[0].superclass_name == "FlakyExt"
+
+        # 2. Inheritance cycle reported cleanly
+        cycle_res = nav_b.resolve_implementations(
+            NamedReferenceTarget(relative_path="CycleA.m", selector=nav_b.parse_named_selector("CycleA")),
+        )
+        assert cycle_res.status == "partial"
+        assert len(cycle_res.cycles) == 1
+        assert "CycleA" in cycle_res.cycles[0].classes and "CycleB" in cycle_res.cycles[0].classes
+
+        # 3. Cross-drive additional workspace root: ExtraChild preserved, generated/IgnoredExtra dropped as ignored_path
+        cross_res = nav_b.resolve_implementations(
+            NamedReferenceTarget(relative_path="BaseB.m", selector=nav_b.parse_named_selector("BaseB")),
+        )
+        assert cross_res.status == "partial"
+        assert [pathlib.Path(e.absolute_path).resolve() for e in cross_res.implementations] == [extra_child.resolve()]
+        assert any(d.reason == "ignored_path" for d in cross_res.dropped_locations)
+    finally:
+        ls_b.stop()
+
+    # ------------------------------------------------------------------
+    # Scenario C: index_workspace=False -> unsupported with 0 wire RPCs
+    # ------------------------------------------------------------------
+    sc_c = tmp_path / "impl_contract_disabled"
+    repo_c = sc_c / "repo"
+    repo_c.mkdir(parents=True)
+    (repo_c / "Base.m").write_bytes(hier["base"]["source"].encode("utf-8"))
+
+    ls_c, stats_c_path = _launch_paired_navigation_server(
+        sc_c,
+        repo_root=repo_c,
+        fixture_payload={
+            "workspaceRootUri": repo_c.as_uri(),
+            "indexWorkspace": False,
+            "files": [{"uri": (repo_c / "Base.m").as_uri(), "source": hier["base"]["source"], "lifecycleState": "closed"}],
+        },
+        stdio_harness=stdio_harness,
+        server_package_json=server_package_json,
+        index_workspace=False,
+    )
+    try:
+        ls_c.start()
+        retriever_c = _make_retriever_for_ls(ls_c)
+        disabled_res = retriever_c.find_implementing_symbols_with_status("Base/run", "Base.m")
+        assert disabled_res.status == "unsupported"
+        assert disabled_res.symbols == []
+        assert "index_workspace" in (disabled_res.reason or "")
+    finally:
+        ls_c.stop()
+
+    stats_c = json.loads(stats_c_path.read_text(encoding="utf-8"))
+    assert stats_c["totalCustomRpcCount"] == 0
+    assert stats_c["implementationAttempts"] == 0
+
+
+def test_runtime_matlab_implementations_consistency_and_attempt_budget(tmp_path: pathlib.Path) -> None:
+    """
+    Paired implementation lookup consistency, race prevention, and attempt-budget contract over real stdio:
+    - Race 1A: Bound position Base.run -> Base.log mid-request fails terminally on attempt 1 with ContentModified (0 retries, never returns Child.log)
+    - Race 1B: Named Base/run -> Base.log mid-request retries once and re-runs selector -> ValueError (target_not_found), never returns Child.log
+    - Race 2: Single dependency mutation -> 1 RPC, 2 server attempts, complete; double mutation -> 1 RPC, 2 server attempts, terminal ContentModified
+    - Race 3: Client result-replacement (Child.run replaced on disk with Child.log at same coordinates) -> returned symbol stays Child/run,
+      body verification fails StaleSymbolSourceError, optional hover is omitted with 0 hover/didOpen RPCs, while fresh files still hover
+    """
+    server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
+    v7_fixture = json.loads((server_repo / "tests" / "fixtures" / "matlab-navigation-v7.json").read_text(encoding="utf-8"))
+    race = v7_fixture["fixtures"]["implementations_replacement_race"]
+
+    base_before_src = race["baseBefore"]["source"]
+    base_after_src = race["baseAfter"]["source"]
+    child_before_src = race["childBefore"]["source"]
+    child_after_src = race["childAfter"]["source"]
+    child_both_src = race["childBoth"]["source"]
+
+    # ------------------------------------------------------------------
+    # Race 1A: Bound position Base.run -> Base.log rejects on attempt 1 with 0 retries
+    # ------------------------------------------------------------------
+    sc_1a = tmp_path / "race_1a_bound_position"
+    repo_1a = sc_1a / "repo"
+    repo_1a.mkdir(parents=True)
+    base_1a = repo_1a / "Base.m"
+    child_1a = repo_1a / "Child.m"
+    base_1a.write_bytes(base_before_src.encode("utf-8"))
+    child_1a.write_bytes(child_both_src.encode("utf-8"))
+
+    ls_1a, stats_1a_path = _launch_paired_navigation_server(
+        sc_1a,
+        repo_root=repo_1a,
+        fixture_payload={
+            "workspaceRootUri": repo_1a.as_uri(),
+            "indexWorkspace": True,
+            "files": [
+                {"uri": base_1a.as_uri(), "source": base_before_src, "lifecycleState": "closed"},
+                {"uri": child_1a.as_uri(), "source": child_both_src, "lifecycleState": "closed"},
+            ],
+            "pathMap": {"Base": base_1a.as_uri()},
+            "mutations": [
+                {
+                    "trigger": "resolvePath",
+                    "onCall": 1,
+                    "kind": "open_document",
+                    "uri": base_1a.as_uri(),
+                    "source": base_after_src,
+                    "version": 2,
+                }
+            ],
+        },
+        stdio_harness=stdio_harness,
+        server_package_json=server_package_json,
+    )
+    try:
+        ls_1a.start()
+        nav_1a = ls_1a.get_authoritative_navigation()
+        with ls_1a.open_file("Base.m"):
+            snap_1a, _ = nav_1a.capture_source_view("Base.m")
+            assert isinstance(snap_1a.evidence, OpenSourceEvidence)
+            with pytest.raises(SolidLSPException) as exc_1a:
+                nav_1a.resolve_implementations(
+                    BoundPositionTarget(
+                        source=snap_1a,
+                        position=NavigationPosition(
+                            line=race["baseBefore"]["methodPosition"][0],
+                            character=race["baseBefore"]["methodPosition"][1],
+                        ),
+                    ),
+                )
+            assert isinstance(exc_1a.value.cause, LSPError)
+            assert exc_1a.value.cause.code == LSPErrorCodes.ContentModified
+    finally:
+        ls_1a.stop()
+    stats_1a = json.loads(stats_1a_path.read_text(encoding="utf-8"))
+    assert stats_1a["rpcCounts"]["matlab/resolveImplementations"] == 1
+    assert stats_1a["implementationAttempts"] == 1, "Bound input replacement must reject on attempt 1 with 0 retries"
+
+    # ------------------------------------------------------------------
+    # Race 1B: Named Base/run -> Base.log retries once and re-runs selector -> target_not_found
+    # ------------------------------------------------------------------
+    sc_1b = tmp_path / "race_1b_named_target"
+    repo_1b = sc_1b / "repo"
+    repo_1b.mkdir(parents=True)
+    base_1b = repo_1b / "Base.m"
+    child_1b = repo_1b / "Child.m"
+    base_1b.write_bytes(base_before_src.encode("utf-8"))
+    child_1b.write_bytes(child_both_src.encode("utf-8"))
+
+    ls_1b, stats_1b_path = _launch_paired_navigation_server(
+        sc_1b,
+        repo_root=repo_1b,
+        fixture_payload={
+            "workspaceRootUri": repo_1b.as_uri(),
+            "indexWorkspace": True,
+            "files": [
+                {"uri": base_1b.as_uri(), "source": base_before_src, "lifecycleState": "closed"},
+                {"uri": child_1b.as_uri(), "source": child_both_src, "lifecycleState": "closed"},
+            ],
+            "pathMap": {"Base": base_1b.as_uri()},
+            "mutations": [
+                {
+                    "trigger": "resolvePath",
+                    "onCall": 1,
+                    "kind": "open_document",
+                    "uri": base_1b.as_uri(),
+                    "source": base_after_src,
+                    "version": 2,
+                }
+            ],
+        },
+        stdio_harness=stdio_harness,
+        server_package_json=server_package_json,
+    )
+    try:
+        ls_1b.start()
+        retriever_1b = _make_retriever_for_ls(ls_1b)
+        with ls_1b.open_file("Base.m"):
+            with pytest.raises(ValueError, match="No matching symbol"):
+                retriever_1b.find_implementing_symbols_with_status("Base/run", "Base.m")
+    finally:
+        ls_1b.stop()
+    stats_1b = json.loads(stats_1b_path.read_text(encoding="utf-8"))
+    assert stats_1b["rpcCounts"]["matlab/resolveImplementations"] == 1
+    assert stats_1b["implementationAttempts"] == 2, "Named target mutation must retry once and re-run selector"
+
+    # ------------------------------------------------------------------
+    # Race 2A: Single benign dependency mutation -> 1 RPC, 2 attempts, complete
+    # ------------------------------------------------------------------
+    sc_2a = tmp_path / "race_2a_single_dep"
+    repo_2a = sc_2a / "repo"
+    repo_2a.mkdir(parents=True)
+    base_2a = repo_2a / "Base.m"
+    child_2a = repo_2a / "Child.m"
+    base_2a.write_bytes(base_before_src.encode("utf-8"))
+    child_2a.write_bytes(child_before_src.encode("utf-8"))
+
+    ls_2a, stats_2a_path = _launch_paired_navigation_server(
+        sc_2a,
+        repo_root=repo_2a,
+        fixture_payload={
+            "workspaceRootUri": repo_2a.as_uri(),
+            "indexWorkspace": True,
+            "files": [
+                {"uri": base_2a.as_uri(), "source": base_before_src, "lifecycleState": "closed"},
+                {"uri": child_2a.as_uri(), "source": child_before_src, "lifecycleState": "closed"},
+            ],
+            "pathMap": {"Base": base_2a.as_uri()},
+            "mutations": [{"trigger": "resolvePath", "onCall": 1, "kind": "workspace_mutation_epoch"}],
+        },
+        stdio_harness=stdio_harness,
+        server_package_json=server_package_json,
+    )
+    try:
+        ls_2a.start()
+        retriever_2a = _make_retriever_for_ls(ls_2a)
+        res_2a = retriever_2a.find_implementing_symbols_with_status("Base/run", "Base.m", include_body=True)
+        assert res_2a.status == "complete"
+        assert [s.get_name_path() for s in res_2a.symbols] == ["Child/run"]
+    finally:
+        ls_2a.stop()
+    stats_2a = json.loads(stats_2a_path.read_text(encoding="utf-8"))
+    assert stats_2a["rpcCounts"]["matlab/resolveImplementations"] == 1
+    assert stats_2a["implementationAttempts"] == 2
+
+    # ------------------------------------------------------------------
+    # Race 2B: Repeated dependency mutation -> 1 RPC (0 client replay), 2 attempts, terminal ContentModified
+    # ------------------------------------------------------------------
+    sc_2b = tmp_path / "race_2b_double_dep"
+    repo_2b = sc_2b / "repo"
+    repo_2b.mkdir(parents=True)
+    base_2b = repo_2b / "Base.m"
+    child_2b = repo_2b / "Child.m"
+    base_2b.write_bytes(base_before_src.encode("utf-8"))
+    child_2b.write_bytes(child_before_src.encode("utf-8"))
+
+    ls_2b, stats_2b_path = _launch_paired_navigation_server(
+        sc_2b,
+        repo_root=repo_2b,
+        fixture_payload={
+            "workspaceRootUri": repo_2b.as_uri(),
+            "indexWorkspace": True,
+            "files": [
+                {"uri": base_2b.as_uri(), "source": base_before_src, "lifecycleState": "closed"},
+                {"uri": child_2b.as_uri(), "source": child_before_src, "lifecycleState": "closed"},
+            ],
+            "pathMap": {"Base": base_2b.as_uri()},
+            "mutations": [
+                {"trigger": "resolvePath", "onCall": 1, "kind": "workspace_mutation_epoch"},
+                {"trigger": "resolvePath", "onCall": 2, "kind": "workspace_mutation_epoch"},
+            ],
+        },
+        stdio_harness=stdio_harness,
+        server_package_json=server_package_json,
+    )
+    try:
+        ls_2b.start()
+        retriever_2b = _make_retriever_for_ls(ls_2b)
+        with pytest.raises(SolidLSPException) as exc_2b:
+            retriever_2b.find_implementing_symbols_with_status("Base/run", "Base.m")
+        assert isinstance(exc_2b.value.cause, LSPError)
+        assert exc_2b.value.cause.code == LSPErrorCodes.ContentModified
+    finally:
+        ls_2b.stop()
+    stats_2b = json.loads(stats_2b_path.read_text(encoding="utf-8"))
+    assert stats_2b["rpcCounts"]["matlab/resolveImplementations"] == 1, "Client must never silently replay ContentModified"
+    assert stats_2b["implementationAttempts"] == 2
+
+    # ------------------------------------------------------------------
+    # Race 3: Client result-replacement (Child.run -> Child.log on disk at same coordinates)
+    # ------------------------------------------------------------------
+    sc_3 = tmp_path / "race_3_client_result_replacement"
+    repo_3 = sc_3 / "repo"
+    repo_3.mkdir(parents=True)
+    base_3 = repo_3 / "Base.m"
+    child_3 = repo_3 / "Child.m"
+    fresh_child_3 = repo_3 / "FreshChild.m"
+    fresh_child_src = (
+        "classdef FreshChild < Base\n    methods\n        function y = run(obj)\n            y = 30;\n        end\n    end\nend\n"
+    )
+    base_3.write_bytes(base_before_src.encode("utf-8"))
+    child_3.write_bytes(child_before_src.encode("utf-8"))
+    fresh_child_3.write_bytes(fresh_child_src.encode("utf-8"))
+
+    ls_3, stats_3_path = _launch_paired_navigation_server(
+        sc_3,
+        repo_root=repo_3,
+        fixture_payload={
+            "workspaceRootUri": repo_3.as_uri(),
+            "indexWorkspace": True,
+            "files": [
+                {"uri": base_3.as_uri(), "source": base_before_src, "lifecycleState": "closed"},
+                {"uri": child_3.as_uri(), "source": child_before_src, "lifecycleState": "closed"},
+                {"uri": fresh_child_3.as_uri(), "source": fresh_child_src, "lifecycleState": "closed"},
+            ],
+            "pathMap": {"Base": base_3.as_uri()},
+        },
+        stdio_harness=stdio_harness,
+        server_package_json=server_package_json,
+    )
+    try:
+        ls_3.start()
+        retriever_3 = _make_retriever_for_ls(ls_3)
+        res_3 = retriever_3.find_implementing_symbols_with_status("Base/run", "Base.m", include_body=False)
+        assert res_3.status == "complete"
+        by_file = {s.relative_path: s for s in res_3.symbols}
+        child_sym = by_file["Child.m"]
+        fresh_sym = by_file["FreshChild.m"]
+        assert child_sym.name == "run" and child_sym.get_name_path() == "Child/run"
+        assert isinstance(child_sym.source_snapshot, SymbolSourceSnapshot)
+        assert isinstance(fresh_sym.source_snapshot, SymbolSourceSnapshot)
+
+        # Replace Child.m on disk so Child.log occupies the exact same coordinates as Child.run
+        child_3.write_bytes(child_after_src.encode("utf-8"))
+
+        # 1. Symbol identity remains Child/run; body read against committed snapshot fails StaleSymbolSourceError
+        assert child_sym.get_name_path() == "Child/run"
+        with pytest.raises(StaleSymbolSourceError):
+            SymbolSourceVerifier.read_verified_source(child_sym.source_snapshot, open_buffer=None)
+
+        # 2. Optional hover for stale Child.m is omitted WITHOUT sending didOpen or textDocument/hover
+        assert retriever_3.request_info_for_symbol(child_sym) is None
+        batch_stale = retriever_3.request_info_for_symbol_batch([child_sym])
+        assert batch_stale == {child_sym: None}
+
+        stats_mid = json.loads(stats_3_path.read_text(encoding="utf-8"))
+        assert stats_mid["rpcCounts"].get("textDocument/hover", 0) == 0
+        assert stats_mid["didOpenUris"] == []
+
+        # 3. Unmodified FreshChild.m still receives verified hover info
+        batch_fresh = retriever_3.request_info_for_symbol_batch([fresh_sym])
+        assert batch_fresh[fresh_sym] is not None
+        assert "function y = run" in batch_fresh[fresh_sym]
+    finally:
+        ls_3.stop()
+
+    stats_3 = json.loads(stats_3_path.read_text(encoding="utf-8"))
+    assert stats_3["rpcCounts"].get("textDocument/documentSymbol", 0) == 0
+    assert stats_3["rpcCounts"].get("matlab/querySymbols", 0) == 0
+    assert stats_3["rpcCounts"]["matlab/resolveImplementations"] == 1
+    assert stats_3["rpcCounts"]["textDocument/hover"] == 1

@@ -25,6 +25,7 @@ from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes, SymbolKind
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import (
+    AuthoritativeImplementationsResult,
     AuthoritativeReferenceOccurrence,
     AuthoritativeReferencesResult,
     NavigationEntity,
@@ -32,7 +33,7 @@ from solidlsp.navigation import (
     NavigationRange,
 )
 from solidlsp.settings import SolidLSPSettings
-from solidlsp.symbol_source import DiskSourceEvidence, SymbolSourceSnapshot, SymbolSourceVerifier
+from solidlsp.symbol_source import DiskSourceEvidence, OpenSourceEvidence, SymbolSourceSnapshot, SymbolSourceVerifier
 
 
 def test_find_declaration_rejects_stale_source_when_replacement_identifier_occupies_same_coordinate(
@@ -674,3 +675,224 @@ def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dr
     assert len(res.dropped_locations) == 1
     assert res.reason is not None
     assert "Conflicting enclosing script section ranges" in res.reason
+
+
+def test_implementation_symbol_snapshots_survive_filtering_pickling_and_verify_bodies(tmp_path: pathlib.Path) -> None:
+    """Authoritative implementing symbols preserve source_snapshot across kind filtering and pickling and reject stale reads."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    child_f = root / "Child.m"
+    child_v1 = "classdef Child < Base\n    methods\n        function y = run(obj)\n            y = 1;\n        end\n    end\nend\n"
+    child_v2 = "classdef Child < Base\n    methods\n        function y = log(obj)\n            y = 2;\n        end\n    end\nend\n"
+    child_f.write_bytes(child_v1.encode("utf-8"))
+    child_snap = _disk_snapshot(root, "Child.m")
+
+    impl_entity = NavigationEntity(
+        id="e1",
+        entity_kind="symbol",
+        uri=child_f.as_uri(),
+        relative_path="Child.m",
+        absolute_path=str(child_f),
+        name="run",
+        name_path="Child/run",
+        container_name="Child",
+        symbol_kind=SymbolKind.Method,
+        range=NavigationRange(start=NavigationPosition(line=2, character=8), end=NavigationPosition(line=4, character=11)),
+        selection_range=NavigationRange(start=NavigationPosition(line=2, character=21), end=NavigationPosition(line=2, character=24)),
+        source_snapshot=child_snap,
+        qualified_name="Child.run",
+        declaration_role="definition",
+    )
+    auth_impl = AuthoritativeImplementationsResult(
+        status="complete",
+        target=impl_entity,
+        implementations=(impl_entity,),
+    )
+    ls = _make_stub_matlab_ls(root)
+    projected = ls._project_authoritative_implementations_result(auth_impl)
+    filtered = LanguageServerSymbolRetriever._filter_implementing_symbols_result(
+        projected,
+        include_kinds=[SymbolKind.Method],
+    )
+    assert len(filtered.symbols) == 1
+    sym = filtered.symbols[0]
+    assert sym.source_snapshot == child_snap
+
+    restored = pickle.loads(pickle.dumps(sym))
+    assert restored.source_snapshot == child_snap
+
+    # Matching source verifies cleanly; disk drift raises StaleSymbolSourceError
+    view = SymbolSourceVerifier.read_verified_source(restored.source_snapshot, open_buffer=None)
+    assert "function y = run" in view.analysis_text
+    child_f.write_bytes(child_v2.encode("utf-8"))
+    with pytest.raises(StaleSymbolSourceError):
+        SymbolSourceVerifier.read_verified_source(restored.source_snapshot, open_buffer=None)
+
+
+def test_revision_checked_hover_open_disk_drift_cache_isolation_and_cross_drive(tmp_path: pathlib.Path) -> None:
+    """Optional hover verifies committed snapshots without opening stale/open-evidence files and isolates cache by snapshot."""
+    from contextlib import contextmanager
+
+    from solidlsp.ls import LSPFileBufferState
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    extra_dir = tmp_path / "other_drive"
+    extra_dir.mkdir()
+
+    open_file_path = root / "OpenTarget.m"
+    disk_file_path = root / "DiskTarget.m"
+    cross_file_path = extra_dir / "CrossTarget.m"
+
+    open_v1 = "function y = alpha()\n    y = 1;\nend\n"
+    open_v2 = "function y = beta()\n    y = 2;\nend\n"
+    disk_v1 = "function y = run()\n    y = 10;\nend\n"
+    disk_v2 = "function y = log()\n    y = 20;\nend\n"
+    cross_v1 = "function y = extra()\n    y = 30;\nend\n"
+
+    open_file_path.write_bytes(open_v1.encode("utf-8"))
+    disk_file_path.write_bytes(disk_v1.encode("utf-8"))
+    cross_file_path.write_bytes(cross_v1.encode("utf-8"))
+
+    ls = _make_stub_matlab_ls(root)
+    ls_any = cast(Any, ls)
+
+    open_file_calls: list[str] = []
+    hover_calls: list[tuple[str, int, int]] = []
+    hover_side_effect: Any = None
+
+    class _FakeOpenBuffer:
+        def __init__(self, abs_path: pathlib.Path, contents: str, version: int) -> None:
+            self.abs_path = abs_path
+            self.uri = abs_path.as_uri()
+            self.contents = contents
+            self.version = version
+            self.encoding = "utf-8"
+            st = abs_path.stat() if abs_path.exists() else None
+            self.read_file_stat = (st.st_mtime_ns, st.st_size) if st is not None else None
+
+        def capture_state(self) -> LSPFileBufferState:
+            return LSPFileBufferState(
+                version=self.version,
+                contents=self.contents,
+                encoding=self.encoding,
+                read_file_stat=self.read_file_stat,
+            )
+
+    @contextmanager
+    def _fake_open_file(rel_path: str):
+        open_file_calls.append(rel_path)
+        abs_p = pathlib.Path(root, rel_path)
+        fb = _FakeOpenBuffer(abs_p, abs_p.read_text(encoding="utf-8"), version=0)
+        yield fb
+
+    def _fake_request_hover(relative_file_path: str, line: int, column: int, file_buffer: Any = None) -> dict[str, Any]:
+        hover_calls.append((relative_file_path, line, column))
+        if callable(hover_side_effect):
+            hover_side_effect(relative_file_path, file_buffer)
+        return {"contents": {"kind": "markdown", "value": f"hover:{relative_file_path}:{line}:{column}"}}
+
+    ls_any.open_file = _fake_open_file
+    ls_any.request_hover = _fake_request_hover
+
+    mock_ls_manager = Mock()
+    mock_ls_manager.get_language_server.return_value = ls
+    mock_project = Mock()
+    mock_project.project_root = str(root)
+    mock_project.serena_config.symbol_info_budget = 5.0
+    mock_project.project_config.symbol_info_budget = None
+    mock_project.get_language_server_manager_or_raise.return_value = mock_ls_manager
+    retriever = LanguageServerSymbolRetriever(mock_project)
+
+    def _make_sym(name: str, rel_path: str, abs_path: pathlib.Path, snap: SymbolSourceSnapshot | None) -> LanguageServerSymbol:
+        node: dict[str, Any] = {
+            "name": name,
+            "kind": SymbolKind.Function,
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+            "selectionRange": {"start": {"line": 0, "character": 13}, "end": {"line": 0, "character": 13 + len(name)}},
+            "location": {
+                "uri": abs_path.as_uri(),
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+                "absolutePath": str(abs_path),
+                "relativePath": rel_path,
+            },
+            "children": [],
+        }
+        if snap is not None:
+            node["source_snapshot"] = snap
+        return LanguageServerSymbol(cast(Any, node))
+
+    open_snap_v1 = SymbolSourceSnapshot(
+        uri=open_file_path.as_uri(),
+        absolute_path=str(open_file_path),
+        relative_path="OpenTarget.m",
+        evidence=OpenSourceEvidence(open_version=1, text_utf8_sha256=hashlib.sha256(open_v1.encode("utf-8")).hexdigest()),
+    )
+    open_snap_v2 = SymbolSourceSnapshot(
+        uri=open_file_path.as_uri(),
+        absolute_path=str(open_file_path),
+        relative_path="OpenTarget.m",
+        evidence=OpenSourceEvidence(open_version=2, text_utf8_sha256=hashlib.sha256(open_v2.encode("utf-8")).hexdigest()),
+    )
+    sym_open_v1 = _make_sym("alpha", "OpenTarget.m", open_file_path, open_snap_v1)
+    sym_open_v2 = _make_sym("beta", "OpenTarget.m", open_file_path, open_snap_v2)
+
+    # 1. OpenSourceEvidence when buffer is closed -> omitted WITHOUT calling open_file or request_hover
+    assert retriever.request_info_for_symbol(sym_open_v1) is None
+    assert retriever.request_info_for_symbol_batch([sym_open_v1]) == {sym_open_v1: None}
+    assert open_file_calls == []
+    assert hover_calls == []
+
+    # 2. OpenSourceEvidence when matching open buffer exists -> verified hover succeeds without open_file
+    fb_open = _FakeOpenBuffer(open_file_path, open_v1, version=1)
+    ls.open_file_buffers[open_file_path.as_uri()] = cast(Any, fb_open)
+    assert retriever.request_info_for_symbol(sym_open_v1) == "hover:OpenTarget.m:0:13"
+    assert open_file_calls == []
+    assert len(hover_calls) == 1
+
+    # 3. Cache isolation: same (line, column) with two different snapshots must NOT share cache entry!
+    batch_two_snaps = retriever.request_info_for_symbol_batch([sym_open_v1, sym_open_v2])
+    assert batch_two_snaps[sym_open_v1] == "hover:OpenTarget.m:0:13"
+    assert batch_two_snaps[sym_open_v2] is None
+    assert open_file_calls == []
+
+    # 4. OpenSourceEvidence mutating DURING hover -> post-hover check detects drift and omits (None)
+    def _mutate_open_during_hover(_rel: str, _fb: Any) -> None:
+        fb_open.version = 2
+        fb_open.contents = open_v2
+
+    hover_side_effect = _mutate_open_during_hover
+    assert retriever.request_info_for_symbol(sym_open_v1) is None
+    hover_side_effect = None
+    ls.open_file_buffers.clear()
+
+    # 5. DiskSourceEvidence: valid disk file verifies before opening and before/after hover
+    disk_snap = _disk_snapshot(root, "DiskTarget.m")
+    sym_disk = _make_sym("run", "DiskTarget.m", disk_file_path, disk_snap)
+    assert retriever.request_info_for_symbol(sym_disk) == "hover:DiskTarget.m:0:13"
+    assert open_file_calls == ["DiskTarget.m"]
+
+    # 6. DiskSourceEvidence mutating DURING hover -> post-hover verify_edit_buffer omits (None)
+    def _mutate_disk_during_hover(_rel: str, _fb: Any) -> None:
+        disk_file_path.write_bytes(disk_v2.encode("utf-8"))
+
+    hover_side_effect = _mutate_disk_during_hover
+    assert retriever.request_info_for_symbol(sym_disk) is None
+    hover_side_effect = None
+
+    # 7. DiskSourceEvidence already stale BEFORE opening -> omits WITHOUT calling open_file
+    calls_before = len(open_file_calls)
+    assert retriever.request_info_for_symbol(sym_disk) is None
+    assert retriever.request_info_for_symbol_batch([sym_disk]) == {sym_disk: None}
+    assert len(open_file_calls) == calls_before
+
+    # 8. Cross-drive absolute relative_path with DiskSourceEvidence works cleanly
+    cross_snap = SymbolSourceSnapshot(
+        uri=cross_file_path.as_uri(),
+        absolute_path=str(cross_file_path),
+        relative_path=str(cross_file_path),
+        evidence=DiskSourceEvidence(raw_byte_sha256=hashlib.sha256(cross_v1.encode("utf-8")).hexdigest()),
+    )
+    sym_cross = _make_sym("extra", str(cross_file_path), cross_file_path, cross_snap)
+    cross_batch = retriever.request_info_for_symbol_batch([sym_cross])
+    assert cross_batch[sym_cross] == f"hover:{cross_file_path}:0:13"

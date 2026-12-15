@@ -24,6 +24,7 @@ NamedNavigationMatchMode = Literal["exact", "suffix"]
 ReferenceOccurrenceSourceKind = Literal["identifier", "import", "metaclass", "string_dispatch", "run_script"]
 DefinitionStatus = Literal["resolved", "external", "ambiguous", "unsupported", "not_found"]
 ReferenceCompletenessStatus = Literal["complete", "partial", "unsupported"]
+ImplementationCompletenessStatus = Literal["complete", "partial", "unsupported"]
 ReferenceSymbolScope = Literal["file", "class", "workspace"]
 
 
@@ -334,6 +335,49 @@ class AuthoritativeReferencesResult:
     dropped_locations: tuple[NavigationDroppedLocation, ...] = ()
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class NavigationUnresolvedSuperclass:
+    """
+    Immutable record describing an unresolved superclass encountered during implementation lookup.
+    """
+
+    subclass_uri: str
+    subclass_name: str
+    superclass_name: str
+    reason: str
+    subclass_relative_path: str | None = None
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class NavigationHierarchyCycle:
+    """
+    Immutable record describing an inheritance cycle detected during implementation lookup.
+    """
+
+    classes: tuple[str, ...]
+    uris: tuple[str, ...] = ()
+
+
+AuthoritativeImplementationTarget = NavigationEntity | ExternalNavigationTarget
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class AuthoritativeImplementationsResult:
+    """
+    Immutable result of a source-backed authoritative implementation lookup.
+    """
+
+    status: ImplementationCompletenessStatus
+    target: AuthoritativeImplementationTarget | None
+    implementations: tuple[NavigationEntity, ...] = ()
+    reason: str | None = None
+    failed_files: tuple[str, ...] = ()
+    skipped_files: tuple[str, ...] = ()
+    unresolved_superclasses: tuple[NavigationUnresolvedSuperclass, ...] = ()
+    cycles: tuple[NavigationHierarchyCycle, ...] = ()
+    dropped_locations: tuple[NavigationDroppedLocation, ...] = ()
+
+
 class AuthoritativeNavigation(ABC):
     """
     Typed navigation extension implemented by language servers that own declaration selection,
@@ -392,4 +436,19 @@ class AuthoritativeNavigation(ABC):
         :param include_imports: whether import occurrences are retained
         :param include_body: whether to attach verified :class:`SymbolBody` objects to owner/target entities
         :return: authoritative references result
+        """
+
+    @abstractmethod
+    def resolve_implementations(
+        self,
+        target: NavigationReferenceTarget,
+        *,
+        include_body: bool = False,
+    ) -> AuthoritativeImplementationsResult:
+        """
+        Resolves concrete implementing symbols for a bound position or file-scoped named selector.
+
+        :param target: bound position or file-scoped named target
+        :param include_body: whether to attach verified :class:`SymbolBody` objects to implementing entities
+        :return: authoritative implementations result
         """

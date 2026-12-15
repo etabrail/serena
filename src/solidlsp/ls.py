@@ -64,6 +64,7 @@ from solidlsp.lsp_protocol_handler.server import (
 )
 from solidlsp.navigation import (
     AuthoritativeDefinitionResult,
+    AuthoritativeImplementationsResult,
     AuthoritativeNavigation,
     AuthoritativeReferencesResult,
     BoundPositionTarget,
@@ -5218,6 +5219,41 @@ class SolidLanguageServer(ABC):
             include_body=include_body,
         ).symbol
 
+    @staticmethod
+    def _project_authoritative_implementations_result(
+        auth_result: AuthoritativeImplementationsResult,
+    ) -> ImplementingSymbolsResult:
+        """
+        Projects an :class:`AuthoritativeImplementationsResult` into an :class:`ImplementingSymbolsResult`
+        using server-verified physical symbol entities directly without client-side reconstruction.
+        """
+        return ImplementingSymbolsResult(
+            symbols=[ent.to_unified_symbol() for ent in auth_result.implementations],
+            status=auth_result.status,
+            reason=auth_result.reason,
+            failed_files=list(auth_result.failed_files),
+            skipped_files=list(auth_result.skipped_files),
+            unresolved_superclasses=[
+                UnresolvedSuperclassInfo(
+                    subclass_uri=u.subclass_uri,
+                    subclass_name=u.subclass_name,
+                    superclass_name=u.superclass_name,
+                    reason=u.reason,
+                )
+                for u in auth_result.unresolved_superclasses
+            ],
+            cycles=[HierarchyCycleInfo(classes=c.classes, uris=c.uris) for c in auth_result.cycles],
+            dropped_locations=[
+                DroppedReferenceLocation(
+                    uri=d.uri,
+                    reason=cast(DroppedLocationReason, d.reason),
+                    path=d.path,
+                )
+                for d in auth_result.dropped_locations
+            ],
+            dropped_symbol_locations=[],
+        )
+
     def request_implementing_symbols_with_status(
         self,
         relative_file_path: str,
@@ -5236,6 +5272,21 @@ class SolidLanguageServer(ABC):
         if not self.server_started:
             log.error("request_implementing_symbols_with_status called before language server started")
             raise SolidLSPException("Language Server not started")
+
+        nav = self.get_authoritative_navigation()
+        if isinstance(nav, AuthoritativeNavigation):
+            if not self.supports_implementation_request_for_server():
+                return ImplementingSymbolsResult(
+                    symbols=[],
+                    status="unsupported",
+                    reason=self.get_unsupported_implementation_reason(),
+                )
+            snapshot, _view = nav.capture_source_view(relative_file_path)
+            auth_result = nav.resolve_implementations(
+                BoundPositionTarget(source=snapshot, position=NavigationPosition(line=line, character=column)),
+                include_body=include_body,
+            )
+            return self._project_authoritative_implementations_result(auth_result)
 
         impl_result = self.request_implementation_with_status(relative_file_path, line, column)
         if not impl_result.locations:

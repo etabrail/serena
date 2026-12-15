@@ -25,6 +25,7 @@ from solidlsp.ls import (
     FieldPathUsagesResult,
     HierarchyCycleInfo,
     ImplementationCompletenessStatus,
+    ImplementingSymbolsResult,
     LSPFileBuffer,
     OutgoingCallsResult,
     ReferenceCompletenessStatus,
@@ -39,13 +40,13 @@ from solidlsp.ls import (
     UnresolvedSuperclassInfo,
 )
 from solidlsp.ls import ReferenceInSymbol as LSPReferenceInSymbol
-from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
 from solidlsp.ls_types import Position, SymbolKind, UnifiedSymbolInformation
 from solidlsp.ls_utils import TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import AuthoritativeNavigation, BoundPositionTarget, NamedReferenceTarget, NavigationPosition
-from solidlsp.symbol_source import SymbolSourceSnapshot, SymbolSourceVerifier
+from solidlsp.symbol_source import DiskSourceEvidence, OpenSourceEvidence, SymbolSourceSnapshot, SymbolSourceVerifier
 
 from .ls_manager import LanguageServerManager
 from .project import Project
@@ -743,10 +744,75 @@ class LanguageServerSymbolRetriever:
     ) -> str | None:
         return self._request_info(relative_file_path=relative_file_path, line=line, column=column, file_buffer=file_buffer)
 
+    def _request_verified_info_for_open_snapshot(
+        self,
+        ls: SolidLanguageServer,
+        file_path: str,
+        line: int,
+        column: int,
+        snapshot: SymbolSourceSnapshot,
+    ) -> str | None:
+        # check the existing open buffer directly without opening closed files
+        open_buf = ls.find_open_buffer_for_path(snapshot.absolute_path)
+        if open_buf is None:
+            return None
+        try:
+            SymbolSourceVerifier.read_verified_source(snapshot, open_buffer=open_buf)
+        except StaleSymbolSourceError:
+            return None
+
+        info = self._request_info(file_path, line, column, file_buffer=open_buf)
+
+        open_buf_after = ls.find_open_buffer_for_path(snapshot.absolute_path)
+        if open_buf_after is not open_buf:
+            return None
+        try:
+            SymbolSourceVerifier.read_verified_source(snapshot, open_buffer=open_buf_after)
+        except StaleSymbolSourceError:
+            return None
+        return info
+
+    def _request_verified_info_for_disk_snapshot(
+        self,
+        ls: SolidLanguageServer,
+        file_path: str,
+        line: int,
+        column: int,
+        snapshot: SymbolSourceSnapshot,
+    ) -> str | None:
+        # verify disk bytes before opening so stale closed files never send didOpen
+        existing_open = ls.find_open_buffer_for_path(snapshot.absolute_path)
+        try:
+            SymbolSourceVerifier.read_verified_source(snapshot, open_buffer=existing_open)
+        except StaleSymbolSourceError:
+            return None
+
+        with ls.open_file(file_path) as file_buffer:
+            try:
+                SymbolSourceVerifier.verify_edit_buffer(snapshot, file_buffer)
+            except StaleSymbolSourceError:
+                return None
+            info = self._request_info(file_path, line, column, file_buffer=file_buffer)
+            try:
+                SymbolSourceVerifier.verify_edit_buffer(snapshot, file_buffer)
+            except StaleSymbolSourceError:
+                return None
+            return info
+
     def request_info_for_symbol(self, symbol: LanguageServerSymbol) -> str | None:
         if None in [symbol.relative_path, symbol.line, symbol.column]:
             return None
-        return self._request_info(relative_file_path=symbol.relative_path, line=symbol.line, column=symbol.column)  # type: ignore[arg-type]
+        file_path = symbol.relative_path
+        line = symbol.line
+        column = symbol.column
+        assert file_path is not None and line is not None and column is not None
+        snapshot = symbol.source_snapshot
+        if not isinstance(snapshot, SymbolSourceSnapshot):
+            return self._request_info(relative_file_path=file_path, line=line, column=column)
+        ls = self.get_language_server(file_path)
+        if isinstance(snapshot.evidence, OpenSourceEvidence):
+            return self._request_verified_info_for_open_snapshot(ls, file_path, line, column, snapshot)
+        return self._request_verified_info_for_disk_snapshot(ls, file_path, line, column, snapshot)
 
     def _get_symbol_info_budget(self) -> float:
         symbol_info_budget = self.project.serena_config.symbol_info_budget
@@ -766,7 +832,8 @@ class LanguageServerSymbolRetriever:
         The hover budget is 5s by default
 
         Groups symbols by file path to minimize file switching overhead and uses a per-file
-        cache keyed by (line, col) to avoid duplicate hover lookups.
+        cache keyed by ``(line, col, source_snapshot)`` to avoid duplicate hover lookups while
+        keeping snapshot-verified symbols tied to their committed source revision.
 
         The hover budget (symbol_info_budget) limits total time spent on hover
         requests. If exceeded, remaining symbols get info=None (partial results).
@@ -806,35 +873,118 @@ class LanguageServerSymbolRetriever:
         for file_path, file_symbols in symbols_by_file.items():
             t0_file = perf_counter() if debug_enabled else 0.0
             file_hover_lookups = 0
-            file_hover_cache: dict[tuple[int, int], str | None] = {}
+            file_hover_cache: dict[tuple[int, int, SymbolSourceSnapshot | None], str | None] = {}
 
             ls = self.get_language_server(file_path)
-            with ls.open_file(file_path) as file_buffer:
-                for sym in file_symbols:
-                    line = sym.line
-                    column = sym.column
-                    assert line is not None and column is not None  # for mypy, we filtered invalid symbols above
-                    coord_key = (line, column)
-                    if coord_key in file_hover_cache:
-                        hover_cache_hits += 1
-                        info = file_hover_cache[coord_key]
-                    elif 0 < symbol_info_budget_seconds <= hover_spent_seconds:
-                        # Check budget before starting a new hover request
-                        # symbol_info_budget_seconds=0 disables the budget mechanism (the first inequality)
+
+            non_snapshot_syms: list[LanguageServerSymbol] = []
+            open_snapshot_syms: list[LanguageServerSymbol] = []
+            disk_snapshot_groups: dict[SymbolSourceSnapshot, list[LanguageServerSymbol]] = {}
+            for sym in file_symbols:
+                snap = sym.source_snapshot
+                if not isinstance(snap, SymbolSourceSnapshot):
+                    non_snapshot_syms.append(sym)
+                elif isinstance(snap.evidence, OpenSourceEvidence):
+                    open_snapshot_syms.append(sym)
+                else:
+                    disk_snapshot_groups.setdefault(snap, []).append(sym)
+
+            # non-snapshot symbols preserve existing blanket open_file batching
+            if non_snapshot_syms:
+                with ls.open_file(file_path) as file_buffer:
+                    for sym in non_snapshot_syms:
+                        line = sym.line
+                        column = sym.column
+                        assert line is not None and column is not None
+                        coord_key: tuple[int, int, SymbolSourceSnapshot | None] = (line, column, None)
+                        if coord_key in file_hover_cache:
+                            hover_cache_hits += 1
+                            info = file_hover_cache[coord_key]
+                        elif 0 < symbol_info_budget_seconds <= hover_spent_seconds:
+                            skipped_due_to_budget += 1
+                            info = None
+                            if skipped_due_to_budget == 1:
+                                log.debug("Skipping further hover operations due to budget exceeded")
+                        else:
+                            t0_hover = perf_counter()
+                            info = self._request_info(file_path, line, column, file_buffer=file_buffer)
+                            hover_spent_seconds += perf_counter() - t0_hover
+                            file_hover_cache[coord_key] = info
+                            file_hover_lookups += 1
+                            total_hover_lookups += 1
+                        info_by_symbol[sym] = info
+
+            # open-snapshot symbols verify the existing open buffer directly without sending didOpen
+            for sym in open_snapshot_syms:
+                line = sym.line
+                column = sym.column
+                snap = sym.source_snapshot
+                assert line is not None and column is not None and isinstance(snap, SymbolSourceSnapshot)
+                coord_key = (line, column, snap)
+                if coord_key in file_hover_cache:
+                    hover_cache_hits += 1
+                    info = file_hover_cache[coord_key]
+                elif 0 < symbol_info_budget_seconds <= hover_spent_seconds:
+                    skipped_due_to_budget += 1
+                    info = None
+                    if skipped_due_to_budget == 1:
+                        log.debug("Skipping further hover operations due to budget exceeded")
+                else:
+                    t0_hover = perf_counter()
+                    info = self._request_verified_info_for_open_snapshot(ls, file_path, line, column, snap)
+                    hover_spent_seconds += perf_counter() - t0_hover
+                    file_hover_cache[coord_key] = info
+                    file_hover_lookups += 1
+                    total_hover_lookups += 1
+                info_by_symbol[sym] = info
+
+            # disk-snapshot symbols verify disk bytes before opening and re-verify edit buffer around each hover
+            for disk_snap, group_syms in disk_snapshot_groups.items():
+                assert isinstance(disk_snap.evidence, DiskSourceEvidence)
+                if 0 < symbol_info_budget_seconds <= hover_spent_seconds:
+                    for sym in group_syms:
                         skipped_due_to_budget += 1
-                        info = None
-                        # log once when budget exceeded
                         if skipped_due_to_budget == 1:
                             log.debug("Skipping further hover operations due to budget exceeded")
-                    else:
-                        t0_hover = perf_counter()
-                        info = self._request_info(file_path, line, column, file_buffer=file_buffer)
-                        hover_spent_seconds += perf_counter() - t0_hover
-                        file_hover_cache[coord_key] = info
-                        file_hover_lookups += 1
-                        total_hover_lookups += 1
+                        info_by_symbol[sym] = None
+                    continue
 
-                    info_by_symbol[sym] = info
+                existing_open = ls.find_open_buffer_for_path(disk_snap.absolute_path)
+                try:
+                    SymbolSourceVerifier.read_verified_source(disk_snap, open_buffer=existing_open)
+                except StaleSymbolSourceError:
+                    for sym in group_syms:
+                        info_by_symbol[sym] = None
+                    continue
+
+                with ls.open_file(file_path) as file_buffer:
+                    for sym in group_syms:
+                        line = sym.line
+                        column = sym.column
+                        assert line is not None and column is not None
+                        coord_key = (line, column, disk_snap)
+                        if coord_key in file_hover_cache:
+                            hover_cache_hits += 1
+                            info = file_hover_cache[coord_key]
+                        elif 0 < symbol_info_budget_seconds <= hover_spent_seconds:
+                            skipped_due_to_budget += 1
+                            info = None
+                            if skipped_due_to_budget == 1:
+                                log.debug("Skipping further hover operations due to budget exceeded")
+                        else:
+                            t0_hover = perf_counter()
+                            try:
+                                SymbolSourceVerifier.verify_edit_buffer(disk_snap, file_buffer)
+                                raw_info = self._request_info(file_path, line, column, file_buffer=file_buffer)
+                                SymbolSourceVerifier.verify_edit_buffer(disk_snap, file_buffer)
+                                info = raw_info
+                            except StaleSymbolSourceError:
+                                info = None
+                            hover_spent_seconds += perf_counter() - t0_hover
+                            file_hover_cache[coord_key] = info
+                            file_hover_lookups += 1
+                            total_hover_lookups += 1
+                        info_by_symbol[sym] = info
 
             if debug_enabled:
                 file_elapsed_ms = (perf_counter() - t0_file) * 1000
@@ -1210,6 +1360,34 @@ class LanguageServerSymbolRetriever:
             exclude_kinds=exclude_kinds,
         )
 
+    @staticmethod
+    def _filter_implementing_symbols_result(
+        impl_result: ImplementingSymbolsResult,
+        *,
+        include_kinds: Sequence[SymbolKind] | None = None,
+        exclude_kinds: Sequence[SymbolKind] | None = None,
+    ) -> ImplementingLanguageServerSymbolsResult:
+        """
+        Applies kind filters to implementing symbols while preserving source snapshots,
+        completeness status, and diagnostic metadata unchanged.
+        """
+        implementing_symbols = impl_result.symbols
+        if include_kinds is not None:
+            implementing_symbols = [s for s in implementing_symbols if s["kind"] in include_kinds]
+        if exclude_kinds is not None:
+            implementing_symbols = [s for s in implementing_symbols if s["kind"] not in exclude_kinds]
+        return ImplementingLanguageServerSymbolsResult(
+            symbols=[LanguageServerSymbol(s) for s in implementing_symbols],
+            status=impl_result.status,
+            reason=impl_result.reason,
+            failed_files=list(impl_result.failed_files),
+            skipped_files=list(impl_result.skipped_files),
+            unresolved_superclasses=list(impl_result.unresolved_superclasses),
+            cycles=list(impl_result.cycles),
+            dropped_locations=list(impl_result.dropped_locations),
+            dropped_symbol_locations=list(impl_result.dropped_symbol_locations),
+        )
+
     def find_implementing_symbols_with_status(
         self,
         name_path: str,
@@ -1222,6 +1400,26 @@ class LanguageServerSymbolRetriever:
         Like :meth:`find_implementing_symbols`, but returns an
         :class:`ImplementingLanguageServerSymbolsResult` carrying tri-state completeness metadata.
         """
+        lang_server = self.get_language_server(relative_file_path)
+        if not lang_server.supports_implementation_request_for_server():
+            return ImplementingLanguageServerSymbolsResult(
+                symbols=[],
+                status="unsupported",
+                reason=lang_server.get_unsupported_implementation_reason(),
+            )
+        nav = lang_server.get_authoritative_navigation()
+        if isinstance(nav, AuthoritativeNavigation):
+            selector = nav.parse_named_selector(name_path)
+            auth_result = nav.resolve_implementations(
+                NamedReferenceTarget(relative_path=relative_file_path, selector=selector),
+                include_body=include_body,
+            )
+            lsp_result = lang_server._project_authoritative_implementations_result(auth_result)
+            return self._filter_implementing_symbols_result(
+                lsp_result,
+                include_kinds=include_kinds,
+                exclude_kinds=exclude_kinds,
+            )
         symbol = self.find_unique(name_path, substring_matching=False, within_relative_path=relative_file_path)
         return self.find_implementing_symbols_by_location_with_status(
             symbol.location,
@@ -1285,24 +1483,10 @@ class LanguageServerSymbolRetriever:
             column=symbol_location.column,
             include_body=include_body,
         )
-        implementing_symbols = impl_result.symbols
-
-        if include_kinds is not None:
-            implementing_symbols = [s for s in implementing_symbols if s["kind"] in include_kinds]
-
-        if exclude_kinds is not None:
-            implementing_symbols = [s for s in implementing_symbols if s["kind"] not in exclude_kinds]
-
-        return ImplementingLanguageServerSymbolsResult(
-            symbols=[LanguageServerSymbol(s) for s in implementing_symbols],
-            status=impl_result.status,
-            reason=impl_result.reason,
-            failed_files=list(impl_result.failed_files),
-            skipped_files=list(impl_result.skipped_files),
-            unresolved_superclasses=list(impl_result.unresolved_superclasses),
-            cycles=list(impl_result.cycles),
-            dropped_locations=list(impl_result.dropped_locations),
-            dropped_symbol_locations=list(impl_result.dropped_symbol_locations),
+        return self._filter_implementing_symbols_result(
+            impl_result,
+            include_kinds=include_kinds,
+            exclude_kinds=exclude_kinds,
         )
 
     def find_implementing_symbols_by_location(

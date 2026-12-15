@@ -31,7 +31,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 6}},
+        "experimental": {"matlabAnalysisProtocol": {"version": 7}},
     }
     caps.update(overrides)
     return caps
@@ -334,12 +334,11 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 6}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 7}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
             "retryOnContentModified": [
-                "matlab/implementationsWithStatus",
                 "matlab/outgoingCallsWithStatus",
                 "matlab/renameWithStatus",
                 "matlab/safeDelete",
@@ -406,7 +405,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v6_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_v7_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -465,38 +464,42 @@ def test_matlab_protocol_handshake_accepts_v6_and_serves_workspace_configuration
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 1}})},
-            "expected exact version 6",
+            "expected exact version 7",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 2}})},
-            "expected exact version 6",
+            "expected exact version 7",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 3}})},
-            "expected exact version 6",
+            "expected exact version 7",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 4}})},
-            "expected exact version 6",
+            "expected exact version 7",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 5}})},
-            "expected exact version 6",
+            "expected exact version 7",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 7}})},
-            "expected exact version 6",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 6}})},
+            "expected exact version 7",
+        ),
+        (
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 8}})},
+            "expected exact version 7",
         ),
         (
             {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": True}})},
-            "expected exact version 6",
+            "expected exact version 7",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "6"}})},
-            "expected exact version 6",
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": "7"}})},
+            "expected exact version 7",
         ),
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 6, "extra": True}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 7, "extra": True}})},
             "malformed",
         ),
         (
@@ -1310,38 +1313,103 @@ def test_matlab_implementation_support_tracks_index_workspace(
     assert language_server.supports_implementation_request_for_server() is expected_supported
 
 
+def _make_v7_class_entity(
+    eid: str,
+    file_path: pathlib.Path,
+    class_name: str,
+    *,
+    body_end_line: int = 1,
+    body_end_char: int = 3,
+    sel_start_char: int = 9,
+) -> dict[str, Any]:
+    return {
+        "id": eid,
+        "entityKind": "symbol",
+        "uri": file_path.as_uri(),
+        "name": class_name,
+        "namePath": class_name,
+        "containerName": "",
+        "symbolKind": 5,
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": body_end_line, "character": body_end_char}},
+        "selectionRange": {
+            "start": {"line": 0, "character": sel_start_char},
+            "end": {"line": 0, "character": sel_start_char + len(class_name)},
+        },
+        "qualifiedName": class_name,
+        "declarationRole": "definition",
+    }
+
+
+def _make_closed_source_record(file_path: pathlib.Path) -> dict[str, Any]:
+    import hashlib
+
+    return {
+        "uri": file_path.as_uri(),
+        "lifecycleState": "closed",
+        "rawByteSha256": hashlib.sha256(file_path.read_bytes()).hexdigest(),
+    }
+
+
 def test_matlab_implementations_with_status_complete_partial_unsupported_and_dropped(tmp_path: pathlib.Path) -> None:
     language_server, server, root = _setup_impl_with_status_server(tmp_path)
     base_file = root / "Base.m"
     sub_file = root / "Sub.m"
+    broken_file = root / "broken.m"
+    huge_file = root / "huge.m"
     ignored_file = root / "ignored" / "IgnoredSub.m"
     ignored_file.parent.mkdir(parents=True)
     base_file.write_text("classdef Base\nend\n", encoding="utf-8")
     sub_file.write_text("classdef Sub < Base\nend\n", encoding="utf-8")
+    broken_file.write_text("classdef broken\n", encoding="utf-8")
+    huge_file.write_text("classdef huge\nend\n", encoding="utf-8")
     ignored_file.write_text("classdef IgnoredSub < Base\nend\n", encoding="utf-8")
 
-    # 1. Complete response
+    base_ent = _make_v7_class_entity("ent_base", base_file, "Base")
+    sub_ent = _make_v7_class_entity("ent_sub", sub_file, "Sub")
+    ignored_ent = _make_v7_class_entity("ent_ignored", ignored_file, "IgnoredSub")
+    base_src = _make_closed_source_record(base_file)
+    sub_src = _make_closed_source_record(sub_file)
+    ignored_src = _make_closed_source_record(ignored_file)
+
+    # 1. Complete response projects selectionRange (not body range) and sends bound v7 target
     server.send_request.return_value = {
-        "locations": [{"uri": sub_file.as_uri(), "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 12}}}],
         "status": "complete",
+        "target": {"kind": "entity", "entityId": "ent_base"},
+        "implementationIds": ["ent_sub"],
+        "entities": [base_ent, sub_ent],
+        "sources": [base_src, sub_src],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedSuperclasses": [],
+        "cycles": [],
     }
     res = language_server.request_implementation_with_status("Base.m", 0, 9)
     assert res.status == "complete"
     assert len(res.locations) == 1
     assert res.locations[0]["relativePath"] == "Sub.m"
+    assert res.locations[0]["range"] == sub_ent["selectionRange"]
     assert res.dropped_locations == []
     server.send_request.assert_called_once_with(
-        "matlab/implementationsWithStatus",
-        {"textDocument": {"uri": base_file.as_uri()}, "position": {"line": 0, "character": 9}},
+        "matlab/resolveImplementations",
+        {
+            "target": {
+                "kind": "position",
+                "source": base_src,
+                "position": {"line": 0, "character": 9},
+            }
+        },
     )
 
-    # 2. Partial response with unresolvedSuperclasses, cycles, failedFiles, skippedFiles
+    # 2. Partial response with unresolvedSuperclasses, failedFiles, skippedFiles, and external cycle (len(uris) < len(classes))
     server.send_request.return_value = {
-        "locations": [],
         "status": "partial",
+        "target": {"kind": "entity", "entityId": "ent_base"},
         "reason": "1 inheritance cycle detected",
-        "failedFiles": ["file:///repo/broken.m"],
-        "skippedFiles": ["file:///repo/huge.m"],
+        "implementationIds": [],
+        "entities": [base_ent],
+        "sources": [base_src],
+        "failedFiles": [broken_file.as_uri()],
+        "skippedFiles": [huge_file.as_uri()],
         "unresolvedSuperclasses": [
             {
                 "subclassUri": sub_file.as_uri(),
@@ -1350,12 +1418,12 @@ def test_matlab_implementations_with_status_complete_partial_unsupported_and_dro
                 "reason": "not found",
             }
         ],
-        "cycles": [{"classes": ["A", "B", "A"], "uris": [base_file.as_uri(), sub_file.as_uri()]}],
+        "cycles": [{"classes": ["A", "ExtCycle", "A"], "uris": [base_file.as_uri()]}],
     }
     partial_res = language_server.request_implementation_with_status("Base.m", 0, 9)
     assert partial_res.status == "partial"
-    assert partial_res.failed_files == ["file:///repo/broken.m"]
-    assert partial_res.skipped_files == ["file:///repo/huge.m"]
+    assert partial_res.failed_files == ["broken.m"]
+    assert partial_res.skipped_files == ["huge.m"]
     assert partial_res.unresolved_superclasses == [
         UnresolvedSuperclassInfo(
             subclass_uri=sub_file.as_uri(),
@@ -1364,77 +1432,190 @@ def test_matlab_implementations_with_status_complete_partial_unsupported_and_dro
             reason="not found",
         )
     ]
-    assert partial_res.cycles == [HierarchyCycleInfo(classes=("A", "B", "A"), uris=(base_file.as_uri(), sub_file.as_uri()))]
+    assert partial_res.cycles == [HierarchyCycleInfo(classes=("A", "ExtCycle", "A"), uris=(base_file.as_uri(),))]
 
-    # 3. Dropped location during normalization downgrades complete -> partial
+    # 3. Dropped ignored implementation downgrades complete -> partial with sanitized reason
     server.send_request.return_value = {
-        "locations": [
-            {"uri": sub_file.as_uri(), "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 12}}},
-            {"uri": ignored_file.as_uri(), "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 19}}},
-        ],
         "status": "complete",
+        "target": {"kind": "entity", "entityId": "ent_base"},
+        "implementationIds": ["ent_sub", "ent_ignored"],
+        "entities": [base_ent, sub_ent, ignored_ent],
+        "sources": [base_src, sub_src, ignored_src],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedSuperclasses": [],
+        "cycles": [],
     }
     dropped_res = language_server.request_implementation_with_status("Base.m", 0, 9)
     assert dropped_res.status == "partial"
     assert len(dropped_res.locations) == 1
+    assert dropped_res.locations[0]["relativePath"] == "Sub.m"
     assert len(dropped_res.dropped_locations) == 1
     assert dropped_res.dropped_locations[0].reason == "ignored_path"
     assert "Dropped 1 implementation location(s)" in (dropped_res.reason or "")
 
+    # 4. Rejected local target (ignored or outside repo) raises ValueError without disclosing outside path
+    outside_file = tmp_path / "secret_outside.m"
+    outside_file.write_text("classdef secret_outside\nend\n", encoding="utf-8")
+    outside_ent = _make_v7_class_entity("ent_out", outside_file, "secret_outside")
+    outside_src = _make_closed_source_record(outside_file)
+    server.send_request.return_value = {
+        "status": "complete",
+        "target": {"kind": "entity", "entityId": "ent_out"},
+        "implementationIds": [],
+        "entities": [outside_ent],
+        "sources": [outside_src],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedSuperclasses": [],
+        "cycles": [],
+    }
+    with pytest.raises(ValueError, match="outside-repository path") as exc_info:
+        language_server.request_implementation_with_status("Base.m", 0, 9)
+    assert "secret_outside" not in str(exc_info.value)
 
-@pytest.mark.parametrize(
-    "bad_payload",
-    [
+    # 5. External target keeps admitted local workspace implementations
+    server.send_request.return_value = {
+        "status": "complete",
+        "target": {"kind": "external", "externalTarget": {"qualifiedName": "CustomTestBase", "kind": "class"}},
+        "implementationIds": ["ent_sub"],
+        "entities": [sub_ent],
+        "sources": [sub_src],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedSuperclasses": [],
+        "cycles": [],
+    }
+    ext_res = language_server.request_implementation_with_status("Base.m", 0, 9)
+    assert ext_res.status == "complete"
+    assert len(ext_res.locations) == 1
+    assert ext_res.locations[0]["relativePath"] == "Sub.m"
+
+
+def test_matlab_implementations_with_status_malformed_payload_raises(tmp_path: pathlib.Path) -> None:
+    language_server, server, root = _setup_impl_with_status_server(tmp_path)
+    base_file = root / "Base.m"
+    sub_file = root / "Sub.m"
+    base_file.write_text("classdef Base\nend\n", encoding="utf-8")
+    sub_file.write_text("classdef Sub < Base\nend\n", encoding="utf-8")
+
+    base_ent = _make_v7_class_entity("ent_base", base_file, "Base")
+    sub_ent = _make_v7_class_entity("ent_sub", sub_file, "Sub")
+    binding_ent = {
+        "id": "ent_bind",
+        "entityKind": "binding",
+        "uri": sub_file.as_uri(),
+        "name": "x",
+        "namePath": "x",
+        "containerName": "",
+        "symbolKind": 13,
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+        "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+    }
+    base_src = _make_closed_source_record(base_file)
+    sub_src = _make_closed_source_record(sub_file)
+
+    valid_complete = {
+        "status": "complete",
+        "target": {"kind": "entity", "entityId": "ent_base"},
+        "implementationIds": ["ent_sub"],
+        "entities": [base_ent, sub_ent],
+        "sources": [base_src, sub_src],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedSuperclasses": [],
+        "cycles": [],
+    }
+
+    bad_payloads: list[object] = [
         None,
         [],
-        {"status": "complete"},
-        {"locations": [], "status": "bogus"},
-        {"locations": [], "status": "partial", "failedFiles": [123]},
-        {"locations": [], "status": "partial", "unresolvedSuperclasses": [{"subclassUri": "a"}]},
-        {"locations": [], "status": "partial", "cycles": [{"classes": [], "uris": []}]},
-        {"locations": [{"uri": "file:///a.m"}], "status": "complete"},
-        # Reversed range (start > end)
+        # Legacy v6 location-only response rejected fail-closed
+        {"locations": [], "status": "complete"},
+        {**valid_complete, "status": "bogus"},
+        {**valid_complete, "extra": True},
+        {**valid_complete, "reason": "complete forbids reason"},
+        {**valid_complete, "failedFiles": None},
+        {**valid_complete, "failedFiles": [sub_file.as_uri()]},
+        {**valid_complete, "skippedFiles": [sub_file.as_uri()]},
+        {**valid_complete, "cycles": [{"classes": ["A", "A"], "uris": []}]},
         {
-            "locations": [
-                {
-                    "uri": "file:///a.m",
-                    "range": {"start": {"line": 2, "character": 0}, "end": {"line": 1, "character": 5}},
-                }
+            **valid_complete,
+            "unresolvedSuperclasses": [
+                {"subclassUri": sub_file.as_uri(), "subclassName": "Sub", "superclassName": "B", "reason": "missing"}
             ],
-            "status": "complete",
         },
-        # Contradictory complete status with diagnostics
-        {"locations": [], "status": "complete", "failedFiles": ["file:///repo/broken.m"]},
-        {"locations": [], "status": "complete", "skippedFiles": ["file:///repo/huge.m"]},
-        {"locations": [], "status": "complete", "cycles": [{"classes": ["A", "A"], "uris": []}]},
+        # Duplicate or dangling implementationIds
+        {**valid_complete, "implementationIds": ["ent_sub", "ent_sub"]},
+        {**valid_complete, "implementationIds": ["missing_id"]},
+        # Non-symbol implementation entity (binding forbidden)
+        {**valid_complete, "implementationIds": ["ent_bind"], "entities": [base_ent, binding_ent]},
+        # Non-symbol local target on complete
         {
-            "locations": [],
-            "status": "complete",
-            "unresolvedSuperclasses": [{"subclassUri": "file:///a.m", "subclassName": "A", "superclassName": "B", "reason": "missing"}],
+            **valid_complete,
+            "target": {"kind": "entity", "entityId": "ent_bind"},
+            "implementationIds": [],
+            "entities": [binding_ent],
+            "sources": [sub_src],
         },
-        # Contradictory unsupported status with locations
+        # Unreferenced entity / unreferenced source
+        {**valid_complete, "implementationIds": [], "entities": [base_ent, sub_ent], "sources": [base_src, sub_src]},
+        {**valid_complete, "implementationIds": [], "entities": [base_ent], "sources": [base_src, sub_src]},
+        # Unsupported with non-empty implementationIds
         {
-            "locations": [
-                {
-                    "uri": "file:///a.m",
-                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
-                }
-            ],
             "status": "unsupported",
             "reason": "unsupported target",
+            "implementationIds": ["ent_sub"],
+            "entities": [sub_ent],
+            "sources": [sub_src],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedSuperclasses": [],
+            "cycles": [],
         },
-        # Explicit null diagnostics must be rejected rather than silently defaulted
-        {"locations": [], "status": "partial", "failedFiles": None},
-        {"locations": [], "status": "partial", "reason": None},
-    ],
-)
-def test_matlab_implementations_with_status_malformed_payload_raises(tmp_path: pathlib.Path, bad_payload: object) -> None:
-    language_server, server, root = _setup_impl_with_status_server(tmp_path)
-    (root / "Base.m").write_text("classdef Base\nend\n", encoding="utf-8")
-    server.send_request.return_value = bad_payload
+        # Targetless unsupported with non-empty entities
+        {
+            "status": "unsupported",
+            "reason": "unsupported target",
+            "implementationIds": [],
+            "entities": [base_ent],
+            "sources": [base_src],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedSuperclasses": [],
+            "cycles": [],
+        },
+        # Malformed partial diagnostics
+        {
+            "status": "partial",
+            "target": {"kind": "entity", "entityId": "ent_base"},
+            "reason": "partial",
+            "implementationIds": [],
+            "entities": [base_ent],
+            "sources": [base_src],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedSuperclasses": [{"subclassUri": sub_file.as_uri()}],
+            "cycles": [],
+        },
+        {
+            "status": "partial",
+            "target": {"kind": "entity", "entityId": "ent_base"},
+            "reason": "partial",
+            "implementationIds": [],
+            "entities": [base_ent],
+            "sources": [base_src],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedSuperclasses": [],
+            "cycles": [{"classes": [], "uris": []}],
+        },
+    ]
 
-    with pytest.raises(SolidLSPException, match="Invalid matlab/implementationsWithStatus response"):
-        language_server.request_implementation_with_status("Base.m", 0, 9)
+    for bad_payload in bad_payloads:
+        server.send_request.return_value = bad_payload
+        with pytest.raises(SolidLSPException, match="Invalid matlab/resolveImplementations response"):
+            language_server.request_implementation_with_status("Base.m", 0, 9)
 
 
 def test_matlab_implementations_with_status_fails_closed_when_index_workspace_disabled(tmp_path: pathlib.Path) -> None:
@@ -1475,6 +1656,8 @@ def test_request_implementing_symbols_downgrades_on_dropped_symbol_but_not_on_de
     }
 
     ls_any = cast(Any, language_server)
+    # Exercise generic non-authoritative SolidLanguageServer fallback behavior
+    ls_any.get_authoritative_navigation = Mock(return_value=None)
     # 1. Duplicate locations resolving to same symbol -> intentional dedup stays complete
     ls_any.request_implementation_with_status = Mock(
         return_value=ImplementationLocationsResult(locations=[loc_a, loc_a], status="complete")
@@ -1526,10 +1709,22 @@ def test_cross_drive_additional_workspace_implementation_is_preserved(tmp_path: 
             return None
         return orig_rel(path, base_path)
 
+    base_ent = _make_v7_class_entity("ent_base", base_file, "Base")
+    ext_ent = _make_v7_class_entity("ent_ext", ext_sub, "ExtSub")
+    base_src = _make_closed_source_record(base_file)
+    ext_src = _make_closed_source_record(ext_sub)
+
     monkeypatch.setattr(PathUtils, "get_relative_path", staticmethod(fake_rel))
     server.send_request.return_value = {
-        "locations": [{"uri": ext_sub.as_uri(), "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}}}],
         "status": "complete",
+        "target": {"kind": "entity", "entityId": "ent_base"},
+        "implementationIds": ["ent_ext"],
+        "entities": [base_ent, ext_ent],
+        "sources": [base_src, ext_src],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedSuperclasses": [],
+        "cycles": [],
     }
 
     res = language_server.request_implementation_with_status("Base.m", 0, 9)
@@ -1545,6 +1740,8 @@ def test_cross_drive_additional_workspace_implementation_is_preserved(tmp_path: 
     gen_dir.mkdir()
     gen_sub = gen_dir / "GenSub.m"
     gen_sub.write_text("classdef GenSub < Base\nend\n", encoding="utf-8")
+    gen_ent = _make_v7_class_entity("ent_gen", gen_sub, "GenSub")
+    gen_src = _make_closed_source_record(gen_sub)
 
     # Remove the instance-level mock so real SolidLanguageServer.is_ignored_path runs with configured ignore spec
     del language_server.__dict__["is_ignored_path"]
@@ -1562,11 +1759,15 @@ def test_cross_drive_additional_workspace_implementation_is_preserved(tmp_path: 
 
     monkeypatch.setattr(PathUtils, "get_relative_path", staticmethod(fake_rel_both))
     server.send_request.return_value = {
-        "locations": [
-            {"uri": ext_sub.as_uri(), "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}}},
-            {"uri": gen_sub.as_uri(), "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}}},
-        ],
         "status": "complete",
+        "target": {"kind": "entity", "entityId": "ent_base"},
+        "implementationIds": ["ent_ext", "ent_gen"],
+        "entities": [base_ent, ext_ent, gen_ent],
+        "sources": [base_src, ext_src, gen_src],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedSuperclasses": [],
+        "cycles": [],
     }
     res_ignored = language_server.request_implementation_with_status("Base.m", 0, 9)
     assert res_ignored.status == "partial"
@@ -4346,7 +4547,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
     }
 
-    # 1. Maintained client sending Serena's real capabilities negotiates protocol v6 and can query matlab/querySymbols
+    # 1. Maintained client sending Serena's real capabilities negotiates protocol v7 and routes custom RPCs
     serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
     srv_ok = spawn_bundle()
     try:
@@ -4357,8 +4558,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 6
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 6}}
+        assert session.version == 7
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 7}}
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
@@ -4376,8 +4577,9 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         assert query_res["symbols"] == []
         assert query_res["sources"] == []
 
-        # Under accepted v6 with --matlabConnectionTiming never, both field-analysis methods
-        # route cleanly to FieldPathProvider and return RequestFailed when MATLAB is unavailable.
+        # Under accepted v7 with --matlabConnectionTiming never, field-analysis methods and
+        # matlab/resolveImplementations route cleanly, bare params fail InvalidParams, and deleted
+        # legacy matlab/implementationsWithStatus fails with MethodNotFound (-32601).
         with pytest.raises(SolidLSPException) as fp_exc:
             srv_ok.send_request(
                 "matlab/fieldPathUsagesWithStatus",
@@ -4393,11 +4595,41 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             )
         assert isinstance(shape_exc.value.cause, LSPError)
         assert shape_exc.value.cause.code == LSPErrorCodes.RequestFailed
+
+        with pytest.raises(SolidLSPException) as impl_bare_exc:
+            srv_ok.send_request(
+                "matlab/resolveImplementations",
+                {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}},
+            )
+        assert isinstance(impl_bare_exc.value.cause, LSPError)
+        assert impl_bare_exc.value.cause.code == ErrorCodes.InvalidParams
+
+        with pytest.raises(SolidLSPException) as impl_v7_exc:
+            srv_ok.send_request(
+                "matlab/resolveImplementations",
+                {
+                    "target": {
+                        "kind": "name",
+                        "uri": sample_file.as_uri(),
+                        "selector": {"kind": "namePath", "segments": [{"name": "sample"}], "matchMode": "exact"},
+                    }
+                },
+            )
+        assert isinstance(impl_v7_exc.value.cause, LSPError)
+        assert impl_v7_exc.value.cause.code == LSPErrorCodes.RequestFailed
+
+        with pytest.raises(SolidLSPException) as legacy_impl_exc:
+            srv_ok.send_request(
+                "matlab/implementationsWithStatus",
+                {"textDocument": {"uri": sample_file.as_uri()}, "position": {"line": 0, "character": 9}},
+            )
+        assert isinstance(legacy_impl_exc.value.cause, LSPError)
+        assert legacy_impl_exc.value.cause.code == ErrorCodes.MethodNotFound
     finally:
         srv_ok.stop()
 
-    # 2. Wrong protocol versions (v1, v2, v3, v4, v5, and v7) are rejected with InvalidParams
-    for rejected_version in (1, 2, 3, 4, 5, 7):
+    # 2. Wrong protocol versions (v1..v6 and v8) are rejected with InvalidParams
+    for rejected_version in (1, 2, 3, 4, 5, 6, 8):
         srv_bad = spawn_bundle()
         try:
             with pytest.raises(SolidLSPException) as exc_info:
@@ -4434,6 +4666,20 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         assert isinstance(def_exc.value.cause, LSPError)
         assert def_exc.value.cause.code == ErrorCodes.InvalidRequest
 
+        with pytest.raises(SolidLSPException) as impl_editor_exc:
+            srv_editor.send_request(
+                "matlab/resolveImplementations",
+                {
+                    "target": {
+                        "kind": "name",
+                        "uri": sample_file.as_uri(),
+                        "selector": {"kind": "namePath", "segments": [{"name": "sample"}], "matchMode": "exact"},
+                    }
+                },
+            )
+        assert isinstance(impl_editor_exc.value.cause, LSPError)
+        assert impl_editor_exc.value.cause.code == ErrorCodes.InvalidRequest
+
         with pytest.raises(SolidLSPException) as del_exc:
             srv_editor.send_request(
                 "matlab/safeDelete",
@@ -4460,7 +4706,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     finally:
         srv_editor.stop()
 
-    # 4. Real MatlabLanguageServer.start() failing protocol handshake (v5 mismatch) tears down the spawned Node.js process
+    # 4. Real MatlabLanguageServer.start() failing protocol handshake (v6 mismatch) tears down the spawned Node.js process
     fake_matlab_dir = tmp_path / "fake_matlab"
     fake_matlab_dir.mkdir()
     ls = MatlabLanguageServer(
@@ -4478,7 +4724,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
     monkeypatch.setattr(
         MatlabLanguageServer._MatlabAnalysisProtocolSession,
         "client_experimental_capabilities",
-        classmethod(lambda cls: {cls.PROTOCOL_KEY: {"version": 5}}),
+        classmethod(lambda cls: {cls.PROTOCOL_KEY: {"version": 6}}),
     )
     with pytest.raises(SolidLSPException):
         ls.start()
@@ -5053,11 +5299,11 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         assert "out = obj.Prop + 10;" in helper_file.read_text(encoding="utf-8")
         assert widget_file.read_bytes() == widget_bytes
 
-        # 9. Shared v6 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
-        v6_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v6.json"
-        assert v6_fixture_path.is_file(), f"Shared v6 fixture missing at {v6_fixture_path}"
-        v6_fixture = json.loads(v6_fixture_path.read_text(encoding="utf-8"))
-        vectors = v6_fixture["vectors"]
+        # 9. Shared v7 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
+        v7_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v7.json"
+        assert v7_fixture_path.is_file(), f"Shared v7 fixture missing at {v7_fixture_path}"
+        v7_fixture = json.loads(v7_fixture_path.read_text(encoding="utf-8"))
+        vectors = v7_fixture["vectors"]
 
         bom_crlf_vec = vectors["bom_crlf"]
         bom_crlf_file = repo_root / "src" / "bomCrlfVec.m"
