@@ -4,7 +4,7 @@ MATLAB language server integration using the maintained MATLAB Language Server f
 Architecture:
     This module launches a Node.js-based MATLAB Language Server configured via
     ``ls_specific_settings.matlab.server_script`` and validates exact agreement on
-    ``experimental.matlabAnalysisProtocol`` v14 during LSP initialization. The server
+    ``experimental.matlabAnalysisProtocol`` v15 during LSP initialization. The server
     spawns a local MATLAB session to perform semantic analysis, diagnostics, and
     cross-file refactoring.
 
@@ -102,7 +102,7 @@ MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
 class MatlabLanguageServer(SolidLanguageServer):
     """
     MATLAB-specific instantiation of :class:`SolidLanguageServer` targeting the maintained
-    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v14).
+    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v15).
 
     Requirements:
         - MATLAB R2021b or later installed on the system
@@ -123,7 +123,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Validated maintained MATLAB analysis protocol session."""
 
         PROTOCOL_KEY: ClassVar[str] = "matlabAnalysisProtocol"
-        PROTOCOL_VERSION: ClassVar[int] = 14
+        PROTOCOL_VERSION: ClassVar[int] = 15
 
         version: int
         index_workspace: bool
@@ -164,7 +164,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not valid_sync:
                 raise SolidLSPException(f"MATLAB language server does not advertise valid Full or Incremental textDocumentSync: {sync!r}.")
 
-            # validate exact experimental.matlabAnalysisProtocol v14 agreement
+            # validate exact experimental.matlabAnalysisProtocol v15 agreement
             raw_experimental = capabilities.get("experimental")
             if not isinstance(raw_experimental, dict) or cls.PROTOCOL_KEY not in raw_experimental:
                 raise SolidLSPException(
@@ -1251,7 +1251,8 @@ class MatlabLanguageServer(SolidLanguageServer):
         _VALID_PRESENCE = frozenset({"always", "conditional", "never"})
         _VALID_CONSUMPTION = frozenset({"required", "optional", "never"})
         _MAX_DEPTH_CAP = 8
-        _MAX_NODE_CAP = 2000
+        _MAX_NODE_CAP = 500
+        _MAX_CANDIDATE_EXAMPLES = 40
 
         def _parse_query(self, raw_query: object) -> StructShapeQueryInfo | None:
             if not isinstance(raw_query, dict):
@@ -1533,10 +1534,28 @@ class MatlabLanguageServer(SolidLanguageServer):
             if type(raw_field_count) is not int or not (0 <= raw_field_count <= self._MAX_NODE_CAP):
                 raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'fieldCount' must be an int in 0..{self._MAX_NODE_CAP}")
 
-            if "failedFiles" not in payload or "skippedFiles" not in payload or "unresolvedCandidates" not in payload:
+            # distinguish field truncation from returning exactly the maximum number of nodes
+            truncated_by_field_limit = payload.get("truncatedByFieldLimit")
+            if type(truncated_by_field_limit) is not bool:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'truncatedByFieldLimit' must be a boolean")
+            if truncated_by_field_limit and (status != "partial" or raw_field_count != self._MAX_NODE_CAP):
                 raise SolidLSPException(
-                    f"Invalid {self._RPC_NAME} response: 'failedFiles', 'skippedFiles', and 'unresolvedCandidates' are required."
+                    f"Invalid {self._RPC_NAME} response: truncatedByFieldLimit requires partial status and {self._MAX_NODE_CAP} fields."
                 )
+
+            # validate the sample against the server total before filtering any locations
+            candidate_count = payload.get("unresolvedCandidateCount")
+            if type(candidate_count) is not int or candidate_count < 0:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: 'unresolvedCandidateCount' must be a nonnegative integer")
+            if status != "partial" and candidate_count:
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: {status} requires unresolvedCandidateCount=0.")
+            raw_candidates = payload.get("unresolvedCandidates")
+            if not isinstance(raw_candidates, list) or len(raw_candidates) != min(candidate_count, self._MAX_CANDIDATE_EXAMPLES):
+                raise SolidLSPException(
+                    f"Invalid {self._RPC_NAME} response: unresolvedCandidates must match unresolvedCandidateCount up to "
+                    f"{self._MAX_CANDIDATE_EXAMPLES} examples."
+                )
+
             failed_files = self._parse_string_list(payload.get("failedFiles"), "failedFiles", allow_none=False)
             skipped_files = self._parse_string_list(payload.get("skippedFiles"), "skippedFiles", allow_none=False)
 
@@ -1567,7 +1586,6 @@ class MatlabLanguageServer(SolidLanguageServer):
                     f"Invalid {self._RPC_NAME} response: fieldCount={raw_field_count} does not match actual recursive node count {node_counter[0]}."
                 )
 
-            raw_candidates = payload.get("unresolvedCandidates")
             candidates, cand_drops = self._parse_unresolved_candidates(raw_candidates)
 
             # Enforce strict pre-drop cross-field invariants
@@ -1587,7 +1605,6 @@ class MatlabLanguageServer(SolidLanguageServer):
                 if (
                     failed_files
                     or skipped_files
-                    or cast(list[Any], raw_candidates)
                     or raw_produced_status != "complete"
                     or raw_consumed_status != "complete"
                     or raw_any_node_partial
@@ -1605,13 +1622,14 @@ class MatlabLanguageServer(SolidLanguageServer):
                     raw_produced_status == "complete"
                     and raw_consumed_status == "complete"
                     and not raw_any_node_partial
-                    and not cast(list[Any], raw_candidates)
+                    and not candidate_count
+                    and not truncated_by_field_limit
                     and not failed_files
                     and not skipped_files
                 ):
                     raise SolidLSPException(
                         f"Invalid {self._RPC_NAME} response: 'partial' status requires at least one partial category/node, "
-                        "unresolved candidate, failed file, or skipped file."
+                        "field limit truncation, unresolved candidate, failed file, or skipped file."
                     )
 
             self._check_source_coverage()
@@ -1647,7 +1665,10 @@ class MatlabLanguageServer(SolidLanguageServer):
                 consumed_status=consumed_status,
                 max_depth=raw_max_depth,
                 truncated_by_depth=raw_truncated_by_depth,
+                truncated_by_field_limit=truncated_by_field_limit,
                 field_count=raw_field_count,
+                unresolved_candidate_count=candidate_count,
+                unresolved_candidates_received=len(raw_candidates),
                 fields=fields,
                 unresolved_candidates=candidates,
                 failed_files=failed_files,

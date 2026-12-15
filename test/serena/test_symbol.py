@@ -2913,6 +2913,9 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         children={"cfoMax": leaf_node},
     )
     partial_res = StructShapeResult(
+        truncated_by_field_limit=False,
+        unresolved_candidate_count=1,
+        unresolved_candidates_received=1,
         status="partial",
         reason="Dynamic field read cfg.channel.(k) detected in inspect.m while traversing consumer graph.",
         query=StructShapeQueryInfo(
@@ -2949,6 +2952,9 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
 
     # Complete status emits no WARNING
     complete_res = StructShapeResult(
+        truncated_by_field_limit=False,
+        unresolved_candidate_count=0,
+        unresolved_candidates_received=0,
         status="complete",
         query=partial_res.query,
         produced_status="complete",
@@ -2963,7 +2969,10 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         complete_res, LspStructShapeRenderer(mock_agent, -1), include_sites=True, completeness_warning=None
     ).represent()
     assert not complete_rendered.startswith("WARNING:")
-    assert json.loads(complete_rendered)["status"] == "complete"
+    complete_data = json.loads(complete_rendered)
+    assert complete_data["status"] == "complete"
+    assert complete_data["truncated_by_field_limit"] is False
+    assert complete_data["unresolved_candidate_count"] == 0
 
     # Partial status: full render with sites vs include_sites=False (starts at tier 2 without sites)
     warning = LspApi._format_struct_shape_completeness_warning(partial_res)
@@ -3010,6 +3019,10 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     assert rendered_t3.startswith("WARNING:")
     assert "Flat struct shape map:" in rendered_t3
     assert "channel.cfoMax" in rendered_t3
+    flat_parsed = json.loads(rendered_t3.split("Flat struct shape map:\n", 1)[1])
+    for data in (full_parsed, no_sites_parsed, flat_parsed):
+        assert data["unresolved_candidate_count"] == 1
+        assert data["truncated_by_field_limit"] is False
     assert len(rendered_t3) <= flat_budget
 
     # Tight / tiny budgets must ALWAYS preserve WARNING: AND satisfy len(rendered) <= budget
@@ -3044,6 +3057,9 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
 
     # L2: minimal summary tier preserves truncated_by_depth=true
     trunc_complete = StructShapeResult(
+        truncated_by_field_limit=False,
+        unresolved_candidate_count=0,
+        unresolved_candidates_received=0,
         status="complete",
         workspace_scope="closed_world_indexed_workspace",
         query=partial_res.query,
@@ -3067,6 +3083,9 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     from solidlsp.ls import DroppedReferenceLocation
 
     dropped_res = StructShapeResult(
+        truncated_by_field_limit=False,
+        unresolved_candidate_count=0,
+        unresolved_candidates_received=0,
         status="partial",
         reason="Filtered out 1 location(s).",
         workspace_scope="closed_world_indexed_workspace",
@@ -3090,6 +3109,28 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     dropped_json = json.loads(dropped_rendered.split("\n", 1)[1])
     assert dropped_json["dropped_locations_count"] == 1
     assert dropped_json["dropped_locations"] == [{"reason": "outside_repository"}]
+    assert dropped_json["unresolved_candidates_filtered"] == 0
+
+    # preserve the total before sampling and distinguish filtered examples from dropped field sites
+    from dataclasses import replace
+
+    sampled = replace(
+        partial_res,
+        unresolved_candidate_count=41,
+        unresolved_candidates_received=40,
+        unresolved_candidates=[],
+        reason="Filtered out 40 locations.",
+        dropped_locations=dropped_res.dropped_locations * 40,
+    )
+    sampled_warning = LspApi._format_struct_shape_completeness_warning(sampled)
+    for budget in (150, 200, 100_000):
+        answer = LspStructShape(sampled, LspStructShapeRenderer(mock_agent, budget), completeness_warning=sampled_warning).represent()
+        assert len(answer) <= budget
+        assert "unresolved=41" in answer and "omitted=1" in answer and "filtered=40" in answer
+    sampled_json = json.loads(answer.split("\n", 1)[1])
+    assert sampled_json["unresolved_candidate_count"] == 41
+    assert sampled_json["unresolved_candidates_omitted"] == 1
+    assert sampled_json["unresolved_candidates_filtered"] == 40
 
     # 5. LspApi.get_struct_shape: UTF-16 emoji offset + containing_symbol_name_path + strict max_depth validation
     mock_project = MagicMock()

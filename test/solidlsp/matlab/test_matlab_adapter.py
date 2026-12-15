@@ -33,7 +33,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 14}},
+        "experimental": {"matlabAnalysisProtocol": {"version": 15}},
     }
     caps.update(overrides)
     return caps
@@ -336,7 +336,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 14}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 15}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -404,7 +404,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v14_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_v15_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -464,12 +464,12 @@ def test_matlab_protocol_handshake_accepts_v14_and_serves_workspace_configuratio
         *[
             (
                 {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": version}})},
-                "expected exact version 14",
+                "expected exact version 15",
             )
-            for version in (*range(1, 14), 15, True, "14", 14.5)
+            for version in (*range(1, 15), 16, True, "15", 15.5)
         ],
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 14, "extra": True}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 15, "extra": True}})},
             "malformed",
         ),
         (
@@ -2570,7 +2570,7 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
         {"status": "bogus", "entities": [], "sources": []},
         {"status": "resolved", "declarationIds": [], "entities": [], "sources": []},
         {"status": "external", "reason": "missing externalTarget", "entities": [], "sources": []},
-        # Deliberately untagged v8 externalTarget MUST fail closed under v14
+        # Deliberately untagged v8 externalTarget MUST fail closed under v15
         {
             "status": "external",
             "reason": "untagged v8 target",
@@ -5553,6 +5553,8 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         "consumedStatus": "complete",
         "maxDepth": 4,
         "truncatedByDepth": False,
+        "truncatedByFieldLimit": False,
+        "unresolvedCandidateCount": 0,
         "fieldCount": 2,
         "fields": {
             "channel": {
@@ -5599,6 +5601,8 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     assert res_ok.produced_status == "complete"
     assert res_ok.consumed_status == "complete"
     assert res_ok.field_count == 2
+    assert res_ok.truncated_by_field_limit is False
+    assert res_ok.unresolved_candidate_count == 0
     assert res_ok.fields["channel"].producer_count == 0
     assert res_ok.fields["channel"].children["cfoMax"].producers[0].relative_path == "cfg.m"
 
@@ -5607,6 +5611,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     unbound_payload["status"] = "partial"
     unbound_payload["producedStatus"] = "partial"
     unbound_payload["reason"] = "Parameter has no callers."
+    unbound_payload["unresolvedCandidateCount"] = 1
     unbound_payload["unresolvedCandidates"] = [
         {
             "uri": cfg_file.as_uri(),
@@ -5634,6 +5639,24 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         None,
         "bad",
         mut(lambda d: d.update(status="bogus")),
+        mut(lambda d: d.pop("truncatedByFieldLimit")),
+        mut(lambda d: d.pop("unresolvedCandidateCount")),
+        mut(lambda d: d.update(truncatedByFieldLimit=0)),
+        mut(lambda d: d.update(truncatedByFieldLimit=True, status="partial", reason="Limit", producedStatus="partial")),
+        mut(lambda d: d.update(unresolvedCandidateCount=False)),
+        mut(lambda d: d.update(unresolvedCandidateCount=0.0)),
+        mut(lambda d: d.update(unresolvedCandidateCount=-1)),
+        {**unbound_payload, "unresolvedCandidateCount": 0},
+        {**unbound_payload, "unresolvedCandidateCount": 2},
+        {
+            **unbound_payload,
+            "status": "unsupported",
+            "producedStatus": "unsupported",
+            "consumedStatus": "unsupported",
+            "fields": {},
+            "fieldCount": 0,
+            "sources": [cfg_record],
+        },
         mut(lambda d: d.pop("sources")),
         mut(lambda d: d.update(sources=[cfg_record])),
         mut(
@@ -5760,6 +5783,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
             reason="Dynamic read",
             consumedStatus="complete",
             producedStatus="complete",
+            unresolvedCandidateCount=1,
             unresolvedCandidates=[
                 {
                     "uri": ignored_file.as_uri(),
@@ -5779,6 +5803,9 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     assert res_cdrop.produced_status == "complete"
     assert res_cdrop.consumed_status == "partial"
     assert res_cdrop.unresolved_candidates == []
+    assert res_cdrop.unresolved_candidate_count == 1
+    assert res_cdrop.unresolved_candidates_filtered == 1
+    assert res_cdrop.unresolved_candidates_omitted == 0
     assert len(res_cdrop.dropped_locations) == 1
 
     # 4f. Dropped query returns unsupported
@@ -5787,6 +5814,8 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     mock_server.send_request.return_value = query_drop_payload
     res_qdrop = ls.request_struct_shape_with_status(target)
     assert res_qdrop.status == "unsupported"
+    assert res_qdrop.unresolved_candidate_count == 0
+    assert res_qdrop.truncated_by_field_limit is False
     assert "Query location was filtered out" in (res_qdrop.reason or "")
     assert len(res_qdrop.dropped_locations) == 1
 
@@ -5798,6 +5827,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
             reason='Dynamic field read "secretIgnoredExpr.(dynKey)" in ignored/hidden.m.',
             consumedStatus="partial",
             producedStatus="complete",
+            unresolvedCandidateCount=1,
             unresolvedCandidates=[
                 {
                     "uri": ignored_file.as_uri(),
@@ -5829,6 +5859,8 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         "consumedStatus": "complete",
         "maxDepth": 2,
         "truncatedByDepth": False,
+        "truncatedByFieldLimit": False,
+        "unresolvedCandidateCount": 0,
         "fieldCount": 0,
         "fields": {},
         "unresolvedCandidates": [],
@@ -5882,17 +5914,19 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     res_rollup = ls.request_struct_shape_with_status(target, max_depth=1)
     assert res_rollup.status == "complete"
     assert res_rollup.truncated_by_depth is True
+    assert res_rollup.truncated_by_field_limit is False
     assert res_rollup.fields["constructor"].consumed == "required"
     assert res_rollup.fields["constructor"].reader_count == 0
 
-    # 7c. 40 capped mixed-category unresolved candidates with omitted-count summary (partial produced+consumed)
+    # 7c. 40 mixed-category examples for 41 unresolved candidates (partial produced+consumed)
     capped_40 = copy.deepcopy(empty_ok)
     capped_40["status"] = "partial"
     capped_40["producedStatus"] = "partial"
     capped_40["consumedStatus"] = "partial"
-    capped_40["reason"] = "Dynamic access. (1 additional unresolved candidates omitted)"
+    capped_40["reason"] = "Dynamic access."
+    capped_40["unresolvedCandidateCount"] = 41
     capped_40["sources"] = [cfg_record, _make_closed_source_record(candidate_file)]
-    capped_40["unresolvedCandidates"] = [
+    examples = [
         {
             "uri": candidate_file.as_uri(),
             "range": {"start": {"line": i, "character": 0}, "end": {"line": i, "character": 5}},
@@ -5903,17 +5937,38 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         }
         for i in range(40)
     ]
+    capped_40["unresolvedCandidates"] = examples
     mock_server.send_request.return_value = capped_40
     res_40 = ls.request_struct_shape_with_status(target)
     assert res_40.status == "partial"
     assert len(res_40.unresolved_candidates) == 40
+    assert res_40.unresolved_candidate_count == 41
+    assert res_40.unresolved_candidates_omitted == 1
+    assert res_40.unresolved_candidates_filtered == 0
+
+    # keep server omissions separate from excluded examples when project policy replaces the reason
+    mixed = {
+        **capped_40,
+        "unresolvedCandidates": [cand_drop_payload["unresolvedCandidates"][0], *examples[1:]],
+        "sources": [cfg_record, _make_closed_source_record(candidate_file), _make_closed_source_record(ignored_file)],
+    }
+    mock_server.send_request.return_value = mixed
+    filtered = ls.request_struct_shape_with_status(target)
+    assert filtered.unresolved_candidate_count == 41
+    assert filtered.unresolved_candidates_omitted == 1
+    assert filtered.unresolved_candidates_filtered == 1
+    assert len(filtered.unresolved_candidates) == 39
+
+    mock_server.send_request.return_value = {**mixed, "unresolvedCandidateCount": 39}
+    with pytest.raises(SolidLSPException, match="unresolvedCandidateCount"):
+        ls.request_struct_shape_with_status(target)
 
     # require revision evidence even for files that occur only in unresolved candidates
     mock_server.send_request.return_value = {**capped_40, "sources": [cfg_record]}
     with pytest.raises(SolidLSPException, match="Invalid matlab/structShapeWithStatus response"):
         ls.request_struct_shape_with_status(target)
 
-    # 7d. 500-field capped tree is valid in Serena; 2001-field payload exceeds Serena's safety cap
+    # 7d. field-limit truncation requires a partial tree of 500 nodes
     fields_500 = {
         f"f{i}": {
             "name": f"f{i}",
@@ -5937,12 +5992,18 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     payload_500["producedStatus"] = "partial"
     payload_500["consumedStatus"] = "partial"
     payload_500["reason"] = "Struct shape exceeded maximum returned field node cap (500)."
+    payload_500["truncatedByFieldLimit"] = True
     payload_500["fieldCount"] = 500
     payload_500["fields"] = fields_500
     mock_server.send_request.return_value = payload_500
     res_500 = ls.request_struct_shape_with_status(target)
     assert res_500.status == "partial"
     assert res_500.field_count == 500
+    assert res_500.truncated_by_field_limit is True
+
+    mock_server.send_request.return_value = {**empty_ok, "fieldCount": 500, "fields": fields_500, "truncatedByFieldLimit": True}
+    with pytest.raises(SolidLSPException, match="truncatedByFieldLimit"):
+        ls.request_struct_shape_with_status(target)
 
     # a nested reader in a changed file makes the whole shape stale
     from solidlsp.ls_exceptions import StaleSymbolSourceError
@@ -6088,6 +6149,8 @@ def test_field_analysis_respects_project_policy_before_sending(
             "consumedStatus": "complete",
             "maxDepth": 4,
             "truncatedByDepth": False,
+            "truncatedByFieldLimit": False,
+            "unresolvedCandidateCount": 0,
             "fieldCount": 0,
             "fields": {},
             "unresolvedCandidates": [],
@@ -6191,7 +6254,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
     }
 
-    # 1. Maintained client sending Serena's real capabilities negotiates protocol v14 and routes custom RPCs
+    # 1. Maintained client sending Serena's real capabilities negotiates protocol v15 and routes custom RPCs
     serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
     srv_ok = spawn_bundle()
     try:
@@ -6202,8 +6265,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 14
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 14}}
+        assert session.version == 15
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 15}}
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
@@ -6249,7 +6312,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         srv_ok.stop()
 
     # 2. Other protocol versions are rejected with InvalidParams
-    for rejected_version in (*range(1, 14), 15):
+    for rejected_version in (*range(1, 15), 16):
         srv_bad = spawn_bundle()
         try:
             with pytest.raises(SolidLSPException) as exc_info:
@@ -6882,12 +6945,12 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         assert "out = obj.Prop + 10;" in helper_file.read_text(encoding="utf-8")
         assert widget_file.read_bytes() == widget_bytes
 
-        # 9. Shared v14 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
-        v14_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v14.json"
-        assert v14_fixture_path.is_file(), f"Shared v14 fixture missing at {v14_fixture_path}"
-        v14_fixture = json.loads(v14_fixture_path.read_text(encoding="utf-8"))
-        assert v14_fixture["protocolVersion"] == 14
-        vectors = v14_fixture["vectors"]
+        # 9. Shared v15 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
+        v15_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v15.json"
+        assert v15_fixture_path.is_file(), f"Shared v15 fixture missing at {v15_fixture_path}"
+        v15_fixture = json.loads(v15_fixture_path.read_text(encoding="utf-8"))
+        assert v15_fixture["protocolVersion"] == 15
+        vectors = v15_fixture["vectors"]
 
         bom_crlf_vec = vectors["bom_crlf"]
         bom_crlf_file = repo_root / "src" / "bomCrlfVec.m"
@@ -7236,8 +7299,8 @@ def test_runtime_matlab_query_symbols_attempt_budget(tmp_path: pathlib.Path) -> 
         assert not ls.server.is_running()
 
 
-def test_v14_external_target_contract(tmp_path: pathlib.Path) -> None:
-    """Validate strict v14 externalTarget wire decoding, callability, and workspace admission."""
+def test_v15_external_target_contract(tmp_path: pathlib.Path) -> None:
+    """Validate strict v15 externalTarget wire decoding, callability, and workspace admission."""
     import hashlib
 
     import pathspec
@@ -7746,7 +7809,7 @@ def test_v14_external_target_contract(tmp_path: pathlib.Path) -> None:
         ls._match_workspace_folder = orig_match  # type: ignore[method-assign]
 
 
-def test_v14_partial_implementation_target(tmp_path: pathlib.Path) -> None:
+def test_v15_partial_implementation_target(tmp_path: pathlib.Path) -> None:
     """Permit omitted target on partial implementations only with unresolved superclass evidence."""
     from solidlsp.navigation import BoundPositionTarget, MetadataExternalTarget, NavigationPosition
 

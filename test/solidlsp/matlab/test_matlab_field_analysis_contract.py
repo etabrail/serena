@@ -160,10 +160,57 @@ def test_matlab_field_analysis_preserves_non_content_modified_errors(
     assert exc_info.value.__cause__ is transport_error
 
 
+def _struct_shape_coverage_source(size: int) -> tuple[str, int]:
+    """Build a source at the candidate or field limit and locate the selected struct."""
+    if size < 500:
+        lines = ["function out = consumer(k)", "s = struct();", "s.value = 3;", "out = s.value;"]
+        lines.extend(f"v{i} = s.(k);" for i in range(size))
+        return "\n".join([*lines, "end", ""]), 3
+
+    # each of the twenty parents contributes its own field and twenty-four children
+    children = ",".join(f"'f{i}',{i}" for i in range(24))
+    parents = ",".join(f"'a{i}',{{q}}" for i in range(20))
+    if size == 501:
+        parents += ",'z',1"
+    lines = ["function out = consumer(k0,k1,k2,k3)", f"q = struct({children});", f"s = struct({parents});"]
+    lines.extend(f"s.(k{i}) = {i};" for i in range(4))
+    selected_line = len(lines)
+    lines.extend(["out = s;", "v = s.(k0);", "end", ""])
+    return "\n".join(lines), selected_line
+
+
+def _check_struct_shape_coverage(result: StructShapeResult, size: int) -> None:
+    """Check the reported totals, retained evidence and short answers for the same analysis."""
+    from serena.repl.api.lsp_api import LspApi, LspStructShape, LspStructShapeRenderer
+
+    expected_fields = 500 if size >= 500 else 1
+    unresolved = 5 if size >= 500 else size
+    assert result.status == "partial"
+    assert result.field_count == expected_fields
+    assert result.truncated_by_field_limit is (size == 501)
+    assert result.unresolved_candidate_count == unresolved
+    assert len(result.unresolved_candidates) == min(unresolved, 40)
+
+    # check both answer budgets independently of the retained evidence sample
+    agent = MagicMock()
+    warning = LspApi._format_struct_shape_completeness_warning(result)
+    for budget in (150, 200):
+        answer = LspStructShape(result, LspStructShapeRenderer(agent, budget), completeness_warning=warning).represent()
+        assert len(answer) <= budget
+        assert answer.startswith("WARNING:")
+        assert f"fields={expected_fields}" in answer
+        assert f"unresolved={unresolved}" in answer
+        if unresolved > 40:
+            assert f"omitted={unresolved - 40}" in answer
+        if size == 501:
+            assert "field_limit=true" in answer
+
+
 def _run_paired_field_scenarios(
     operation: Literal["field_path", "struct_shape"],
     tmp_path: pathlib.Path,
     *,
+    coverage_size: int | None = None,
     scenario_group: Literal["budget", "replace_target", "before_verification", "before_render"] = "budget",
 ) -> None:
     replace_target = scenario_group == "replace_target"
@@ -231,6 +278,11 @@ def _run_paired_field_scenarios(
         },
     ]
 
+    selected_line: int | None = None
+    if coverage_size is not None:
+        consumer_src, selected_line = _struct_shape_coverage_source(coverage_size)
+        helper_v0 = "function cfg = makeConfig()\ncfg = struct();\nend\n"
+
     if replace_target:
         scenarios = [
             {
@@ -241,7 +293,7 @@ def _run_paired_field_scenarios(
                 "expected_status": "invalidated",
             }
         ]
-    elif scenario_group != "budget":
+    elif scenario_group != "budget" or coverage_size is not None:
         scenarios = [next(s for s in scenarios if s["name"] == "stable")]
 
     for scenario in scenarios:
@@ -310,7 +362,10 @@ def _run_paired_field_scenarios(
         try:
             ls.start()
             try:
-                if scenario_group == "before_render":
+                if selected_line is not None:
+                    target = _capture_target(ls, "src/consumer.m", selected_line, 6)
+                    result = ls.request_struct_shape_with_status(target, max_depth=4)
+                elif scenario_group == "before_render":
                     result = _check_verified_snippets(ls, repo_root, helper_file)
                 else:
                     result = _request_analysis(
@@ -346,7 +401,11 @@ def _run_paired_field_scenarios(
             f"Scenario {scenario['name']!r}: expected {scenario['expected_passes']} preparation passes, "
             f"got {stats['preparationPasses']}; stats={stats_summary}"
         )
-        if scenario_group == "before_verification":
+        if coverage_size is not None:
+            assert caught_exc is None, f"Unexpected exception {caught_exc!r}; stats={stats_summary}"
+            assert isinstance(result, StructShapeResult)
+            _check_struct_shape_coverage(result, coverage_size)
+        elif scenario_group == "before_verification":
             assert isinstance(caught_exc, StaleSymbolSourceError), f"Expected stale producer revision, received {caught_exc!r}"
         elif scenario["expected_status"] == "complete":
             assert caught_exc is None, f"Unexpected exception {caught_exc!r}; stats={stats_summary}"
@@ -404,6 +463,12 @@ def test_runtime_matlab_field_path_attempt_budget(tmp_path: pathlib.Path) -> Non
 def test_runtime_matlab_struct_shape_attempt_budget(tmp_path: pathlib.Path) -> None:
     """Exercise the real Python adapter, JSON-RPC transport, and TypeScript FieldPathProvider for struct shape."""
     _run_paired_field_scenarios("struct_shape", tmp_path)
+
+
+@pytest.mark.parametrize("size", [39, 40, 41, 80, 500, 501], ids=str)
+def test_runtime_matlab_struct_shape_coverage(tmp_path: pathlib.Path, size: int) -> None:
+    """Preserve coverage counts across the MATLAB server, Python adapter and renderer."""
+    _run_paired_field_scenarios("struct_shape", tmp_path, coverage_size=size)
 
 
 def test_runtime_matlab_field_path_target_revision(tmp_path: pathlib.Path) -> None:

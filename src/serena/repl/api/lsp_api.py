@@ -1043,6 +1043,33 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
             entry["children"] = {k: self._serialize_field_node(child, include_sites=include_sites) for k, child in node.children.items()}
         return entry
 
+    @staticmethod
+    def _coverage_payload(res: StructShapeResult) -> dict[str, int | bool]:
+        """Return the same coverage metadata for the tree and flat map."""
+        return {
+            "field_count": res.field_count,
+            "truncated_by_depth": res.truncated_by_depth,
+            "truncated_by_field_limit": res.truncated_by_field_limit,
+            "unresolved_candidate_count": res.unresolved_candidate_count,
+            "unresolved_candidates_omitted": res.unresolved_candidates_omitted,
+            "unresolved_candidates_filtered": res.unresolved_candidates_filtered,
+        }
+
+    @staticmethod
+    def coverage_summary(res: StructShapeResult) -> str:
+        """Describe sample and field limits independently of the free-text reason."""
+        parts = [f"fields={res.field_count}"]
+        if res.truncated_by_field_limit:
+            parts.append("field_limit=true")
+        if res.truncated_by_depth:
+            parts.append("truncated_by_depth=true")
+        parts.append(f"unresolved={res.unresolved_candidate_count}")
+        if res.unresolved_candidates_omitted:
+            parts.append(f"omitted={res.unresolved_candidates_omitted}")
+        if res.unresolved_candidates_filtered:
+            parts.append(f"filtered={res.unresolved_candidates_filtered}")
+        return ", ".join(parts)
+
     def _build_payload(self, obj: LspStructShape, *, include_sites: bool) -> dict[str, Any]:
         res = obj.result
         payload: dict[str, Any] = {
@@ -1051,8 +1078,7 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
             "consumed_status": res.consumed_status,
             "workspace_scope": res.workspace_scope,
             "max_depth": res.max_depth,
-            "truncated_by_depth": res.truncated_by_depth,
-            "field_count": res.field_count,
+            **self._coverage_payload(res),
         }
         if res.reason:
             payload["reason"] = res.reason
@@ -1138,21 +1164,17 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
                 "produced_status": res.produced_status,
                 "consumed_status": res.consumed_status,
                 "target": target_label or None,
-                "field_count": res.field_count,
-                "truncated_by_depth": res.truncated_by_depth,
+                **self._coverage_payload(res),
                 "fields": flat_fields,
-                "unresolved_candidates": len(res.unresolved_candidates),
             }
             if res.reason:
                 flat_payload["reason"] = res.reason
             return f"Flat struct shape map:\n{self._to_json(flat_payload)}"
 
         def make_minimal_summary() -> str:
-            trunc_part = ", truncated_by_depth=true" if res.truncated_by_depth else ""
             return (
-                f"Struct shape{target_part} (status={res.status}, produced={res.produced_status}, "
-                f"consumed={res.consumed_status}): fields={res.field_count}, "
-                f"unresolved={len(res.unresolved_candidates)}{trunc_part}."
+                f"Struct shape{target_part} ({res.status}, produced={res.produced_status}, "
+                f"consumed={res.consumed_status}) {self.coverage_summary(res)}."
             )
 
         if obj.include_sites:
@@ -1231,7 +1253,12 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
                 if len(cand) <= budget:
                     return cand
 
-        # 3. Very small budget: preserve WARNING banner within budget
+        # prefer complete counts over a clipped reason when the target label is too long
+        coverage_banner = f"{tiny_banner} {self.coverage_summary(res)}"
+        if len(coverage_banner) <= budget:
+            return coverage_banner
+
+        # preserve the warning even when the counts cannot fit
         if len(warning) <= budget:
             return warning
         if len(compact_banner) <= budget:
@@ -2256,12 +2283,8 @@ class LspApi(FacadeApi):
         details = [
             f"produced={result.produced_status}",
             f"consumed={result.consumed_status}",
-            f"fields={result.field_count}",
+            LspStructShapeRenderer.coverage_summary(result),
         ]
-        if result.truncated_by_depth:
-            details.append("truncated_by_depth=true")
-        if result.unresolved_candidates:
-            details.append(f"unresolved_candidates={len(result.unresolved_candidates)}")
         if result.failed_files:
             details.append(f"failed_files={len(result.failed_files)}")
         if result.skipped_files:
@@ -2290,6 +2313,9 @@ class LspApi(FacadeApi):
         r"""
         Returns the cross-file produced and consumed struct field shape (nested field tree) for the
         struct variable or struct prefix expression matched by `regex`.
+
+        The unresolved count includes examples omitted by the server and examples filtered by the project.
+        Field count describes the returned tree. Field and depth limits are reported separately.
 
         :param relative_path: the relative path to the source file containing the struct reference.
         :param regex: a regular expression with one capturing group matching the target struct variable

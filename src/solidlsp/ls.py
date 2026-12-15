@@ -410,7 +410,14 @@ class StructShapeQueryInfo:
 
 @dataclasses.dataclass(kw_only=True)
 class StructShapeResult:
-    """Cross-file unified produced & consumed struct contract tree with tri-state completeness."""
+    """Produced and consumed fields with coverage measured before and after project filtering.
+
+    :ivar field_count: Number of nodes in the returned tree.
+    :ivar truncated_by_field_limit: Whether the server omitted further field nodes at its output limit.
+    :ivar unresolved_candidate_count: Number of distinct candidates found before sampling.
+    :ivar unresolved_candidates_received: Number of examples received before project filtering.
+    :ivar unresolved_candidates: Examples admitted by project policy.
+    """
 
     status: FieldPathCompletenessStatus = "unsupported"
     reason: str | None = None
@@ -420,12 +427,25 @@ class StructShapeResult:
     consumed_status: FieldPathCompletenessStatus = "unsupported"
     max_depth: int = 4
     truncated_by_depth: bool = False
+    truncated_by_field_limit: bool
     field_count: int = 0
+    unresolved_candidate_count: int
+    unresolved_candidates_received: int
     fields: dict[str, StructShapeFieldNode] = dataclasses.field(default_factory=dict)
     unresolved_candidates: list[FieldPathUnresolvedCandidate] = dataclasses.field(default_factory=list)
     failed_files: list[str] = dataclasses.field(default_factory=list)
     skipped_files: list[str] = dataclasses.field(default_factory=list)
     dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
+
+    @property
+    def unresolved_candidates_omitted(self) -> int:
+        """Number of candidates omitted by the server's sample limit."""
+        return self.unresolved_candidate_count - self.unresolved_candidates_received
+
+    @property
+    def unresolved_candidates_filtered(self) -> int:
+        """Number of received examples excluded by project policy."""
+        return self.unresolved_candidates_received - len(self.unresolved_candidates)
 
     @classmethod
     def unsupported(
@@ -444,7 +464,10 @@ class StructShapeResult:
             consumed_status="unsupported",
             max_depth=max_depth,
             truncated_by_depth=False,
+            truncated_by_field_limit=False,
             field_count=0,
+            unresolved_candidate_count=0,
+            unresolved_candidates_received=0,
             fields={},
             failed_files=list(failed_files or ()),
             skipped_files=list(skipped_files or ()),
