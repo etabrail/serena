@@ -206,11 +206,70 @@ def _check_struct_shape_coverage(result: StructShapeResult, size: int) -> None:
             assert "field_limit=true" in answer
 
 
+_SiteCase = Literal["flat500", "flat501", "assignments", "excluded_helper"]
+
+
+def _site_source(case: _SiteCase) -> str:
+    """Construct a wide shape with either shared or distinct producer contexts."""
+    if case == "assignments":
+        body = "cfg = struct();\n" + "\n".join(f"cfg.field{i} = {i};" for i in range(500))
+    else:
+        count = 501 if case == "flat501" else 500
+        args = ", ".join(f"'field{i}', {i}" for i in range(count))
+        body = f"cfg = struct({args});"
+    return f"function cfg = consumer()\n{body}\nend\n"
+
+
+def _check_site_contexts(result: StructShapeResult, case: _SiteCase, source: str) -> None:
+    """Check exact locations and resolve displayed references after local filtering."""
+    from serena.repl.api.lsp_api import LspApi, LspStructShape, LspStructShapeRenderer
+
+    # use the normal answer budget for the wide constructor
+    budget = 250_000 if case == "assignments" else 150_000
+    warning = LspApi._format_struct_shape_completeness_warning(result)
+    answer = LspStructShape(result, LspStructShapeRenderer(MagicMock(), budget), completeness_warning=warning).represent()
+    assert len(answer) <= budget
+    rendered = json.loads(answer.split("\n", 1)[1] if warning else answer)
+    contexts = rendered["site_contexts"]
+
+    # only the retained reader contributes to the displayed table
+    if case == "excluded_helper":
+        assert (result.status, result.produced_status, result.consumed_status) == ("partial", "partial", "complete")
+        assert len(contexts) == 1
+        assert contexts[0]["relative_path"].replace("\\", "/") == "src/consumer.m"
+        assert rendered["fields"]["value"]["readers"] == [{"context_id": 0, "line": 2}]
+        assert rendered["dropped_locations_count"] == 2
+        return
+
+    assert result.field_count == len(rendered["fields"]) == 500
+    assert result.truncated_by_field_limit is (case == "flat501")
+    assert result.status == ("partial" if case == "flat501" else "complete")
+    if case == "flat501":
+        assert "field_limit=true" in answer.split("\n", 1)[0]
+    assert len(contexts) == (500 if case == "assignments" else 1)
+    lines = source.splitlines()
+    for name, field in result.fields.items():
+        (site,) = field.producers
+        (ref,) = rendered["fields"][name]["producers"]
+        context = contexts[ref["context_id"]]
+        assert context["expression"] == site.context.expression
+        if case == "assignments":
+            line = int(name.removeprefix("field")) + 2
+            assert ref["line"] == site.range["start"]["line"] == line
+            assert context["expression"] == lines[line].rstrip(";")
+        else:
+            column = lines[1].index(f"'{name}'") + 1
+            assert ref == {"context_id": 0, "line": 1}
+            assert context["expression"] == lines[1][6:-1]
+            assert site.range == {"start": {"line": 1, "character": column}, "end": {"line": 1, "character": column + len(name)}}
+
+
 def _run_paired_field_scenarios(
     operation: Literal["field_path", "struct_shape"],
     tmp_path: pathlib.Path,
     *,
     coverage_size: int | None = None,
+    site_case: _SiteCase | None = None,
     scenario_group: Literal["budget", "replace_target", "before_verification", "before_render"] = "budget",
 ) -> None:
     replace_target = scenario_group == "replace_target"
@@ -283,6 +342,9 @@ def _run_paired_field_scenarios(
         consumer_src, selected_line = _struct_shape_coverage_source(coverage_size)
         helper_v0 = "function cfg = makeConfig()\ncfg = struct();\nend\n"
 
+    if site_case is not None and site_case != "excluded_helper":
+        consumer_src = _site_source(site_case)
+
     if replace_target:
         scenarios = [
             {
@@ -293,7 +355,7 @@ def _run_paired_field_scenarios(
                 "expected_status": "invalidated",
             }
         ]
-    elif scenario_group != "budget" or coverage_size is not None:
+    elif scenario_group != "budget" or coverage_size is not None or site_case is not None:
         scenarios = [next(s for s in scenarios if s["name"] == "stable")]
 
     for scenario in scenarios:
@@ -344,7 +406,10 @@ def _run_paired_field_scenarios(
         launcher_path.write_text(launcher_source, encoding="utf-8")
 
         ls = MatlabLanguageServer(
-            LanguageServerConfig(ls_id=LanguageServerId.MATLAB),
+            LanguageServerConfig(
+                ls_id=LanguageServerId.MATLAB,
+                ignored_paths=["src/makeConfig.m"] if site_case == "excluded_helper" else [],
+            ),
             str(repo_root),
             SolidLSPSettings(
                 ls_specific_settings={
@@ -362,7 +427,11 @@ def _run_paired_field_scenarios(
         try:
             ls.start()
             try:
-                if selected_line is not None:
+                if site_case is not None:
+                    line, column = (1, 0) if site_case == "excluded_helper" else (0, 9)
+                    target = _capture_target(ls, "src/consumer.m", line, column)
+                    result = ls.request_struct_shape_with_status(target, max_depth=4)
+                elif selected_line is not None:
                     target = _capture_target(ls, "src/consumer.m", selected_line, 6)
                     result = ls.request_struct_shape_with_status(target, max_depth=4)
                 elif scenario_group == "before_render":
@@ -401,7 +470,11 @@ def _run_paired_field_scenarios(
             f"Scenario {scenario['name']!r}: expected {scenario['expected_passes']} preparation passes, "
             f"got {stats['preparationPasses']}; stats={stats_summary}"
         )
-        if coverage_size is not None:
+        if site_case is not None:
+            assert caught_exc is None, f"Unexpected exception {caught_exc!r}; stats={stats_summary}"
+            assert isinstance(result, StructShapeResult)
+            _check_site_contexts(result, site_case, consumer_src)
+        elif coverage_size is not None:
             assert caught_exc is None, f"Unexpected exception {caught_exc!r}; stats={stats_summary}"
             assert isinstance(result, StructShapeResult)
             _check_struct_shape_coverage(result, coverage_size)
@@ -469,6 +542,12 @@ def test_runtime_matlab_struct_shape_attempt_budget(tmp_path: pathlib.Path) -> N
 def test_runtime_matlab_struct_shape_coverage(tmp_path: pathlib.Path, size: int) -> None:
     """Preserve coverage counts across the MATLAB server, Python adapter and renderer."""
     _run_paired_field_scenarios("struct_shape", tmp_path, coverage_size=size)
+
+
+@pytest.mark.parametrize("case", ["flat500", "flat501", "assignments", "excluded_helper"])
+def test_runtime_matlab_struct_shape_sites(tmp_path: pathlib.Path, case: _SiteCase) -> None:
+    """Preserve distinct field locations and publish only admitted contexts over stdio."""
+    _run_paired_field_scenarios("struct_shape", tmp_path, site_case=case)
 
 
 def test_runtime_matlab_field_path_target_revision(tmp_path: pathlib.Path) -> None:

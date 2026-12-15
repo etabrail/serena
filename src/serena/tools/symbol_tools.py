@@ -401,8 +401,9 @@ class GetStructShapeTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         :param containing_symbol_name_path: optional name path of a containing symbol whose body shall be searched
             instead of the full file.
         :param max_depth: maximum nesting depth to expand (integer 1..8, default 4).
-        :param include_sites: whether to include representative producer/reader/existence-check site arrays
-            on each field node. Default True.
+        :param include_sites: whether to include representative producers, readers and existence checks.
+            Each site gives a zero-based ``line`` and a zero-based ``context_id`` that indexes ``site_contexts``.
+            Each context gives the project-relative path, expression, scope and syntax information. Default True.
         :param max_answer_chars: max result length; -1 for default.
         :return: compact JSON describing the unified struct contract tree and tri-state completeness metadata.
         """

@@ -33,7 +33,7 @@ def _valid_protocol_capabilities(**overrides: Any) -> dict[str, Any]:
         "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
         "hoverProvider": True,
         "documentSymbolProvider": True,
-        "experimental": {"matlabAnalysisProtocol": {"version": 15}},
+        "experimental": {"matlabAnalysisProtocol": {"version": 16}},
     }
     caps.update(overrides)
     return caps
@@ -336,7 +336,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 15}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 16}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -404,7 +404,7 @@ def _start_mock_matlab_server(
         ({"index_workspace": False}, False),
     ],
 )
-def test_matlab_protocol_handshake_accepts_v15_and_serves_workspace_configuration(
+def test_matlab_protocol_handshake_accepts_v16_and_serves_workspace_configuration(
     tmp_path: pathlib.Path,
     sync_cap: object,
     custom_settings: dict,
@@ -464,12 +464,12 @@ def test_matlab_protocol_handshake_accepts_v15_and_serves_workspace_configuratio
         *[
             (
                 {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": version}})},
-                "expected exact version 15",
+                "expected exact version 16",
             )
-            for version in (*range(1, 15), 16, True, "15", 15.5)
+            for version in (*range(1, 16), 17, True, "16", 16.5)
         ],
         (
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 15, "extra": True}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 16, "extra": True}})},
             "malformed",
         ),
         (
@@ -2570,7 +2570,7 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
         {"status": "bogus", "entities": [], "sources": []},
         {"status": "resolved", "declarationIds": [], "entities": [], "sources": []},
         {"status": "external", "reason": "missing externalTarget", "entities": [], "sources": []},
-        # Deliberately untagged v8 externalTarget MUST fail closed under v15
+        # Reject an untagged externalTarget
         {
             "status": "external",
             "reason": "untagged v8 target",
@@ -5491,9 +5491,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Wave 9b: strict pre-drop cross-field invariants, intermediate container nodes,
-    unbound_param kind, and trust-aware recursive symlink/containment category-scoped drops.
-    """
+    """Check struct shape records, shared site contexts and category coverage after path filtering."""
     import copy
 
     import solidlsp.language_servers.matlab_language_server as mls_mod
@@ -5512,8 +5510,9 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     ignored_dir.mkdir(exist_ok=True)
     ignored_file = ignored_dir / "hidden.m"
     outside_file = tmp_path / "outside.m"
-    for f in (cfg_file, use_file, linked_prod, linked_read, ignored_file, outside_file):
+    for f in (cfg_file, use_file, linked_read, ignored_file, outside_file):
         f.write_text("cfg.channel.cfoMax = 1;\n", encoding="utf-8")
+    linked_prod.write_text("cfg.channel.cfoMax = 1;\ncfg.channel.cfoMax = 2;\n", encoding="utf-8")
     candidate_file = repo_root / "dynamic.m"
     candidate_file.write_text("".join(f"s.(k{i});\n" for i in range(40)), encoding="utf-8")
     cfg_record = _make_closed_source_record(cfg_file)
@@ -5525,10 +5524,9 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
 
     r0 = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 10}}
 
-    def make_site(p: pathlib.Path, syntax_kind: str = "dotted_write") -> dict[str, Any]:
+    def make_context(p: pathlib.Path, syntax_kind: str = "dotted_write") -> dict[str, Any]:
         return {
             "uri": p.as_uri(),
-            "range": r0,
             "expression": "cfg.channel.cfoMax",
             "enclosingScope": "cfg",
             "syntaxKind": syntax_kind,
@@ -5540,6 +5538,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         "status": "complete",
         "workspaceScope": "closed_world_indexed_workspace",
         "sources": [cfg_record, use_record],
+        "siteContexts": [make_context(cfg_file), make_context(use_file, "dotted_read"), make_context(use_file, "isfield_literal")],
         "query": {
             "uri": cfg_file.as_uri(),
             "range": r0,
@@ -5581,9 +5580,9 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
                         "producerCount": 1,
                         "readerCount": 1,
                         "existenceCheckCount": 1,
-                        "producers": [make_site(cfg_file, "dotted_write")],
-                        "readers": [make_site(use_file, "dotted_read")],
-                        "existenceChecks": [make_site(use_file, "isfield_literal")],
+                        "producers": [{"contextId": 0, "range": r0}],
+                        "readers": [{"contextId": 1, "range": r0}],
+                        "existenceChecks": [{"contextId": 2, "range": r0}],
                         "children": {},
                     }
                 },
@@ -5604,7 +5603,10 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     assert res_ok.truncated_by_field_limit is False
     assert res_ok.unresolved_candidate_count == 0
     assert res_ok.fields["channel"].producer_count == 0
-    assert res_ok.fields["channel"].children["cfoMax"].producers[0].relative_path == "cfg.m"
+    child = res_ok.fields["channel"].children["cfoMax"]
+    assert child.producers[0].context.relative_path == "cfg.m"
+    assert child.readers[0].context.syntax_kind == "dotted_read"
+    assert child.existence_checks[0].context.syntax_kind == "isfield_literal"
 
     # 2. Valid partial response with `unbound_param` candidate passes
     unbound_payload = copy.deepcopy(base_payload)
@@ -5629,6 +5631,22 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     assert res_unbound.consumed_status == "complete"
     assert res_unbound.unresolved_candidates[0].kind == "unbound_param"
 
+    # an unsupported selection has no locations or contexts
+    unsupported = {
+        **base_payload,
+        "status": "unsupported",
+        "reason": "No struct at the selection.",
+        "producedStatus": "unsupported",
+        "consumedStatus": "unsupported",
+        "fieldCount": 0,
+        "fields": {},
+        "siteContexts": [],
+        "sources": [],
+    }
+    del unsupported["query"]
+    mock_server.send_request.return_value = unsupported
+    assert ls.request_struct_shape_with_status(target).status == "unsupported"
+
     # 3. Strict pre-drop invariant rejections
     def mut(fn: Any) -> dict[str, Any]:
         d = copy.deepcopy(base_payload)
@@ -5639,6 +5657,18 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         None,
         "bad",
         mut(lambda d: d.update(status="bogus")),
+        mut(lambda d: d.pop("siteContexts")),
+        mut(lambda d: d.update(siteContexts=None)),
+        mut(lambda d: d["siteContexts"].append(make_context(cfg_file, "dotted_read"))),
+        mut(lambda d: d["siteContexts"][2].update(d["siteContexts"][1])),
+        mut(lambda d: d["siteContexts"][0].pop("expression")),
+        mut(lambda d: d["siteContexts"][0].update(range=r0)),
+        mut(lambda d: d["siteContexts"][0].update(viaHelper=None)),
+        mut(lambda d: d["siteContexts"][0].update(conditional=0)),
+        mut(lambda d: d["siteContexts"][0].update(syntaxKind="unknown")),
+        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"]["producers"][0].update(expression="cfg.channel.cfoMax")),
+        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"]["producers"][0].pop("contextId")),
+        mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"]["producers"][0].pop("range")),
         mut(lambda d: d.pop("truncatedByFieldLimit")),
         mut(lambda d: d.pop("unresolvedCandidateCount")),
         mut(lambda d: d.update(truncatedByFieldLimit=0)),
@@ -5655,6 +5685,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
             "consumedStatus": "unsupported",
             "fields": {},
             "fieldCount": 0,
+            "siteContexts": [],
             "sources": [cfg_record],
         },
         mut(lambda d: d.pop("sources")),
@@ -5676,25 +5707,12 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         mut(lambda d: d.update(status="partial")),
         mut(lambda d: d.update(status="partial", reason="no partial cause")),
         mut(lambda d: d.update(status="partial", reason="has unsupported", producedStatus="unsupported")),
-        # unsupported requires reason, both unsupported, empty fields, fieldCount=0, truncatedByDepth=False
-        mut(lambda d: d.update(status="unsupported", producedStatus="unsupported", consumedStatus="unsupported", fields={}, fieldCount=0)),
-        mut(
-            lambda d: d.update(
-                status="unsupported", reason="x", producedStatus="partial", consumedStatus="unsupported", fields={}, fieldCount=0
-            )
-        ),
-        mut(lambda d: d.update(status="unsupported", reason="x", producedStatus="unsupported", consumedStatus="unsupported", fieldCount=2)),
-        mut(
-            lambda d: d.update(
-                status="unsupported",
-                reason="x",
-                producedStatus="unsupported",
-                consumedStatus="unsupported",
-                fields={},
-                fieldCount=0,
-                truncatedByDepth=True,
-            )
-        ),
+        # unsupported requires a reason and an empty result
+        {key: value for key, value in unsupported.items() if key != "reason"},
+        {key: value for key, value in unsupported.items() if key != "siteContexts"},
+        {**unsupported, "producedStatus": "partial"},
+        {**unsupported, "truncatedByDepth": True},
+        mut(lambda d: d.update(status="unsupported", reason="x", producedStatus="unsupported", consumedStatus="unsupported")),
         # never / false existence check forbids counts & sites
         mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(produced="never")),
         mut(lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(consumed="never")),
@@ -5709,6 +5727,18 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         mut(lambda d: d.update(maxDepth=True)),
         mut(lambda d: d["query"].update(canonicalPrefix="mismatch")),
     ]
+    for invalid_id in (False, 0.0, "0", None, -1, 3):
+        payload = copy.deepcopy(base_payload)
+        payload["fields"]["channel"]["children"]["cfoMax"]["producers"][0]["contextId"] = invalid_id
+        bad_payloads.append(payload)
+
+    # all contexts are referenced, but first use must follow table order
+    unordered = copy.deepcopy(base_payload)
+    unordered_child = unordered["fields"]["channel"]["children"]["cfoMax"]
+    unordered_child["readers"][0]["contextId"] = 2
+    unordered_child["existenceChecks"][0]["contextId"] = 1
+    bad_payloads.append(unordered)
+
     for bad in bad_payloads:
         mock_server.send_request.return_value = bad
         with pytest.raises(SolidLSPException, match="Invalid matlab/structShapeWithStatus response"):
@@ -5725,9 +5755,13 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     import dataclasses
 
     ls.config = dataclasses.replace(ls.config, is_project_trusted=False)
-    prod_symlink_payload = mut(
-        lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(producers=[make_site(linked_prod, "dotted_write")])
-    )
+
+    # two writes share a context but count as two excluded locations
+    r1 = {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 10}}
+    prod_symlink_payload = mut(lambda d: d["siteContexts"][0].update(uri=linked_prod.as_uri()))
+    producer_field = prod_symlink_payload["fields"]["channel"]["children"]["cfoMax"]
+    producer_field["producerCount"] = 2
+    producer_field["producers"].append({"contextId": 0, "range": r1})
     prod_symlink_payload["sources"].append(_make_closed_source_record(linked_prod))
     mock_server.send_request.return_value = prod_symlink_payload
     res_pdrop = ls.request_struct_shape_with_status(target)
@@ -5737,13 +5771,12 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     assert res_pdrop.fields["channel"].status == "partial"
     assert res_pdrop.fields["channel"].children["cfoMax"].status == "partial"
     assert res_pdrop.fields["channel"].children["cfoMax"].producers == []
-    assert len(res_pdrop.dropped_locations) == 1
-    assert "Filtered out 1 location" in (res_pdrop.reason or "")
+    assert len(res_pdrop.dropped_locations) == 2
+    assert "Filtered out 2 location" in (res_pdrop.reason or "")
+    assert res_pdrop.fields["channel"].children["cfoMax"].readers[0].context.relative_path == "use.m"
 
     # 4b. Untrusted project: symlinked reader site inside child -> downgrades child, parent, consumed_status, overall status ONLY (produced stays complete)
-    read_symlink_payload = mut(
-        lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(readers=[make_site(linked_read, "dotted_read")])
-    )
+    read_symlink_payload = mut(lambda d: d["siteContexts"][1].update(uri=linked_read.as_uri()))
     read_symlink_payload["sources"].append(_make_closed_source_record(linked_read))
     mock_server.send_request.return_value = read_symlink_payload
     res_rdrop = ls.request_struct_shape_with_status(target)
@@ -5761,13 +5794,22 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     assert res_trusted.status == "complete"
     assert res_trusted.produced_status == "complete"
     assert res_trusted.consumed_status == "complete"
-    assert len(res_trusted.fields["channel"].children["cfoMax"].producers) == 1
+    producers = res_trusted.fields["channel"].children["cfoMax"].producers
+    assert [site.range for site in producers] == [r0, r1]
+    assert producers[0].context == producers[1].context
+    assert producers[0].context.relative_path == "linked_prod.m"
     assert res_trusted.dropped_locations == []
 
+    # verify every occurrence even when a previous one used the same context
+    invalid_second_site = copy.deepcopy(prod_symlink_payload)
+    second = invalid_second_site["fields"]["channel"]["children"]["cfoMax"]["producers"][1]
+    second["range"]["end"]["character"] = 999
+    mock_server.send_request.return_value = invalid_second_site
+    with pytest.raises(SolidLSPException, match="invalid UTF-16 position"):
+        ls.request_struct_shape_with_status(target)
+
     # 4d. Trusted project STILL drops outside-repository locations
-    outside_payload = mut(
-        lambda d: d["fields"]["channel"]["children"]["cfoMax"].update(producers=[make_site(outside_file, "dotted_write")])
-    )
+    outside_payload = mut(lambda d: d["siteContexts"][0].update(uri=outside_file.as_uri()))
     outside_payload["sources"].append(_make_closed_source_record(outside_file))
     mock_server.send_request.return_value = outside_payload
     res_outside = ls.request_struct_shape_with_status(target)
@@ -5861,6 +5903,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         "truncatedByDepth": False,
         "truncatedByFieldLimit": False,
         "unresolvedCandidateCount": 0,
+        "siteContexts": [],
         "fieldCount": 0,
         "fields": {},
         "unresolvedCandidates": [],
@@ -5892,6 +5935,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     rollup_ok["maxDepth"] = 1
     rollup_ok["truncatedByDepth"] = True
     rollup_ok["fieldCount"] = 1
+    rollup_ok["siteContexts"] = [{**make_context(cfg_file, "helper_write"), "viaHelper": "writeField"}]
     rollup_ok["fields"] = {
         "constructor": {
             "name": "constructor",
@@ -5904,7 +5948,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
             "producerCount": 1,
             "readerCount": 0,
             "existenceCheckCount": 0,
-            "producers": [make_site(cfg_file, "dotted_write")],
+            "producers": [{"contextId": 0, "range": r0}],
             "readers": [],
             "existenceChecks": [],
             "children": {},
@@ -5917,6 +5961,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     assert res_rollup.truncated_by_field_limit is False
     assert res_rollup.fields["constructor"].consumed == "required"
     assert res_rollup.fields["constructor"].reader_count == 0
+    assert res_rollup.fields["constructor"].producers[0].context.via_helper == "writeField"
 
     # 7c. 40 mixed-category examples for 41 unresolved candidates (partial produced+consumed)
     capped_40 = copy.deepcopy(empty_ok)
@@ -6151,6 +6196,7 @@ def test_field_analysis_respects_project_policy_before_sending(
             "truncatedByDepth": False,
             "truncatedByFieldLimit": False,
             "unresolvedCandidateCount": 0,
+            "siteContexts": [],
             "fieldCount": 0,
             "fields": {},
             "unresolvedCandidates": [],
@@ -6254,7 +6300,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         "workspaceFolders": [{"uri": repo_root.as_uri(), "name": repo_root.name}],
     }
 
-    # 1. Maintained client sending Serena's real capabilities negotiates protocol v15 and routes custom RPCs
+    # 1. Maintained client sending Serena's real capabilities negotiates protocol v16 and routes custom RPCs
     serena_client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
     srv_ok = spawn_bundle()
     try:
@@ -6265,8 +6311,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
             }
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
-        assert session.version == 15
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 15}}
+        assert session.version == 16
+        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": 16}}
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
@@ -6312,7 +6358,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         srv_ok.stop()
 
     # 2. Other protocol versions are rejected with InvalidParams
-    for rejected_version in (*range(1, 15), 16):
+    for rejected_version in (*range(1, 16), 17):
         srv_bad = spawn_bundle()
         try:
             with pytest.raises(SolidLSPException) as exc_info:
@@ -6945,12 +6991,12 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         assert "out = obj.Prop + 10;" in helper_file.read_text(encoding="utf-8")
         assert widget_file.read_bytes() == widget_bytes
 
-        # 9. Shared v15 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
-        v15_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v15.json"
-        assert v15_fixture_path.is_file(), f"Shared v15 fixture missing at {v15_fixture_path}"
-        v15_fixture = json.loads(v15_fixture_path.read_text(encoding="utf-8"))
-        assert v15_fixture["protocolVersion"] == 15
-        vectors = v15_fixture["vectors"]
+        # 9. Shared v16 contract vectors (BOM+CRLF, non-BMP UTF-16, open BOM+CRLF) and partial omission from real TS producer
+        v16_fixture_path = server_repo / "tests" / "fixtures" / "matlab-source-revision-v16.json"
+        assert v16_fixture_path.is_file(), f"Shared v16 fixture missing at {v16_fixture_path}"
+        v16_fixture = json.loads(v16_fixture_path.read_text(encoding="utf-8"))
+        assert v16_fixture["protocolVersion"] == 16
+        vectors = v16_fixture["vectors"]
 
         bom_crlf_vec = vectors["bom_crlf"]
         bom_crlf_file = repo_root / "src" / "bomCrlfVec.m"
@@ -7299,8 +7345,8 @@ def test_runtime_matlab_query_symbols_attempt_budget(tmp_path: pathlib.Path) -> 
         assert not ls.server.is_running()
 
 
-def test_v15_external_target_contract(tmp_path: pathlib.Path) -> None:
-    """Validate strict v15 externalTarget wire decoding, callability, and workspace admission."""
+def test_v16_external_target_contract(tmp_path: pathlib.Path) -> None:
+    """Validate strict v16 externalTarget wire decoding, callability, and workspace admission."""
     import hashlib
 
     import pathspec
@@ -7809,7 +7855,7 @@ def test_v15_external_target_contract(tmp_path: pathlib.Path) -> None:
         ls._match_workspace_folder = orig_match  # type: ignore[method-assign]
 
 
-def test_v15_partial_implementation_target(tmp_path: pathlib.Path) -> None:
+def test_v16_partial_implementation_target(tmp_path: pathlib.Path) -> None:
     """Permit omitted target on partial implementations only with unresolved superclass evidence."""
     from solidlsp.navigation import BoundPositionTarget, MetadataExternalTarget, NavigationPosition
 

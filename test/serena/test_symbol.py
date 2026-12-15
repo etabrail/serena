@@ -2810,6 +2810,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         StructShapeQueryInfo,
         StructShapeResult,
         StructShapeSite,
+        StructShapeSiteContext,
     )
     from solidlsp.navigation import BoundPositionTarget, NavigationPosition
     from solidlsp.symbol_source import SymbolSourceVerifier
@@ -2856,6 +2857,31 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     r_r = {"start": {"line": 12, "character": 8}, "end": {"line": 12, "character": 30}}
     r_c = {"start": {"line": 11, "character": 7}, "end": {"line": 11, "character": 31}}
 
+    writer = StructShapeSiteContext(
+        uri="file:///repo/config.m",
+        relative_path="config.m",
+        expression="cfg.channel.cfoMax = 100",
+        enclosing_scope="config",
+        syntax_kind="dotted_write",
+        conditional=False,
+    )
+    reader = StructShapeSiteContext(
+        uri="file:///repo/run.m",
+        relative_path="run.m",
+        expression="cfg.channel.cfoMax",
+        enclosing_scope="run",
+        syntax_kind="helper_read",
+        conditional=True,
+        via_helper="getField",
+    )
+    check = StructShapeSiteContext(
+        uri="file:///repo/run.m",
+        relative_path="run.m",
+        expression="isfield(cfg.channel, 'cfoMax')",
+        enclosing_scope="run",
+        syntax_kind="isfield_literal",
+        conditional=False,
+    )
     leaf_node = StructShapeFieldNode(
         name="cfoMax",
         path="channel.cfoMax",
@@ -2863,43 +2889,15 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         consumed="optional",
         has_existence_check=True,
         status="complete",
-        producer_count=1,
+        producer_count=2,
         reader_count=1,
         existence_check_count=1,
         producers=[
-            StructShapeSite(
-                uri="file:///repo/config.m",
-                relative_path="config.m",
-                range=r_p,
-                expression="cfg.channel.cfoMax = 100",
-                enclosing_scope="config",
-                syntax_kind="dotted_write",
-                conditional=False,
-            )
+            StructShapeSite(context=writer, range=r_p),
+            StructShapeSite(context=writer, range={"start": {"line": 7, "character": 4}, "end": {"line": 7, "character": 32}}),
         ],
-        readers=[
-            StructShapeSite(
-                uri="file:///repo/run.m",
-                relative_path="run.m",
-                range=r_r,
-                expression="cfg.channel.cfoMax",
-                enclosing_scope="run",
-                syntax_kind="helper_read",
-                conditional=True,
-                via_helper="getField",
-            )
-        ],
-        existence_checks=[
-            StructShapeSite(
-                uri="file:///repo/run.m",
-                relative_path="run.m",
-                range=r_c,
-                expression="isfield(cfg.channel, 'cfoMax')",
-                enclosing_scope="run",
-                syntax_kind="isfield_literal",
-                conditional=False,
-            )
-        ],
+        readers=[StructShapeSite(context=reader, range=r_r)],
+        existence_checks=[StructShapeSite(context=check, range=r_c)],
     )
     container_node = StructShapeFieldNode(
         name="channel",
@@ -2986,9 +2984,21 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     assert full_rendered.startswith(warning + "\n")
     full_parsed = json.loads(full_rendered.split("\n", 1)[1])
     leaf_json = full_parsed["fields"]["channel"]["children"]["cfoMax"]
-    assert leaf_json["producers"][0]["relative_path"] == "config.m"
-    assert leaf_json["readers"][0]["via_helper"] == "getField"
-    assert leaf_json["existence_checks"][0]["syntax_kind"] == "isfield_literal"
+    assert leaf_json["producers"] == [{"context_id": 0, "line": 5}, {"context_id": 0, "line": 7}]
+    assert leaf_json["readers"] == [{"context_id": 1, "line": 12}]
+    assert leaf_json["existence_checks"] == [{"context_id": 2, "line": 11}]
+    producer_context, reader_context, check_context = full_parsed["site_contexts"]
+    assert producer_context == {
+        "relative_path": "config.m",
+        "expression": "cfg.channel.cfoMax = 100",
+        "enclosing_scope": "config",
+        "syntax_kind": "dotted_write",
+        "conditional": False,
+    }
+    assert reader_context["relative_path"] == "run.m"
+    assert reader_context["via_helper"] == "getField"
+    assert reader_context["conditional"] is True
+    assert check_context["syntax_kind"] == "isfield_literal"
 
     no_sites_rendered = LspStructShape(
         partial_res, LspStructShapeRenderer(mock_agent, -1), include_sites=False, completeness_warning=warning
@@ -2999,7 +3009,8 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     assert "producers" not in leaf_no_sites
     assert "readers" not in leaf_no_sites
     assert "existence_checks" not in leaf_no_sites
-    assert leaf_no_sites["producer_count"] == 1
+    assert leaf_no_sites["producer_count"] == 2
+    assert "site_contexts" not in no_sites_parsed
     assert len(no_sites_rendered) < len(full_rendered)
 
     # 4. Progressive tier truncation & budget-aware WARNING reservation (NEVER exceeds max_answer_chars)
@@ -3100,6 +3111,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     ).represent()
     assert "/secret/outside.m" not in dropped_rendered
     dropped_json = json.loads(dropped_rendered.split("\n", 1)[1])
+    assert dropped_json["site_contexts"] == []
     assert dropped_json["dropped_locations_count"] == 1
     assert dropped_json["dropped_locations"] == [{"reason": "outside_repository"}]
     assert dropped_json["unresolved_candidates_filtered"] == 0

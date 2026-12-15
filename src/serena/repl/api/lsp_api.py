@@ -48,6 +48,7 @@ from solidlsp.ls import (
     StructShapeFieldNode,
     StructShapeResult,
     StructShapeSite,
+    StructShapeSiteContext,
     UnresolvedReferenceCandidate,
 )
 from solidlsp.ls_utils import PathUtils, TextUtils
@@ -1006,21 +1007,32 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
     def __init__(self, agent: "SerenaAgent", max_answer_chars: int):
         super().__init__(agent, max_answer_chars)
 
-    @staticmethod
-    def _serialize_site(site: StructShapeSite) -> dict[str, Any]:
-        entry: dict[str, Any] = {
-            "relative_path": site.relative_path or site.uri,
-            "line": site.range["start"]["line"],
-            "expression": site.expression,
-            "enclosing_scope": site.enclosing_scope,
-            "syntax_kind": site.syntax_kind,
-            "conditional": site.conditional,
-        }
-        if site.via_helper:
-            entry["via_helper"] = site.via_helper
-        return entry
+    class _SiteContexts:
+        """Index the admitted contexts of one detailed answer in first-use order."""
 
-    def _serialize_field_node(self, node: StructShapeFieldNode, *, include_sites: bool) -> dict[str, Any]:
+        def __init__(self) -> None:
+            self._ids: dict[StructShapeSiteContext, int] = {}
+
+        def reference(self, site: StructShapeSite) -> dict[str, int]:
+            context_id = self._ids.setdefault(site.context, len(self._ids))
+            return {"context_id": context_id, "line": site.range["start"]["line"]}
+
+        def serialize(self) -> list[dict[str, Any]]:
+            entries: list[dict[str, Any]] = []
+            for context in self._ids:
+                entry: dict[str, Any] = {
+                    "relative_path": context.relative_path,
+                    "expression": context.expression,
+                    "enclosing_scope": context.enclosing_scope,
+                    "syntax_kind": context.syntax_kind,
+                    "conditional": context.conditional,
+                }
+                if context.via_helper is not None:
+                    entry["via_helper"] = context.via_helper
+                entries.append(entry)
+            return entries
+
+    def _serialize_field_node(self, node: StructShapeFieldNode, contexts: _SiteContexts | None) -> dict[str, Any]:
         entry: dict[str, Any] = {
             "produced": node.produced,
             "consumed": node.consumed,
@@ -1032,15 +1044,15 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
         }
         if node.truncated_by_depth:
             entry["truncated_by_depth"] = True
-        if include_sites:
+        if contexts is not None:
             if node.producers:
-                entry["producers"] = [self._serialize_site(s) for s in node.producers]
+                entry["producers"] = [contexts.reference(s) for s in node.producers]
             if node.readers:
-                entry["readers"] = [self._serialize_site(s) for s in node.readers]
+                entry["readers"] = [contexts.reference(s) for s in node.readers]
             if node.existence_checks:
-                entry["existence_checks"] = [self._serialize_site(s) for s in node.existence_checks]
+                entry["existence_checks"] = [contexts.reference(s) for s in node.existence_checks]
         if node.children:
-            entry["children"] = {k: self._serialize_field_node(child, include_sites=include_sites) for k, child in node.children.items()}
+            entry["children"] = {k: self._serialize_field_node(child, contexts) for k, child in node.children.items()}
         return entry
 
     @staticmethod
@@ -1092,7 +1104,13 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
                 "enclosing_scope": res.query.enclosing_scope,
                 "origins": list(res.query.origins),
             }
-        payload["fields"] = {k: self._serialize_field_node(v, include_sites=include_sites) for k, v in res.fields.items()}
+
+        # index only the sites retained in this rendering
+        contexts = self._SiteContexts() if include_sites else None
+        payload["fields"] = {k: self._serialize_field_node(v, contexts) for k, v in res.fields.items()}
+        if contexts is not None:
+            payload["site_contexts"] = contexts.serialize()
+
         if res.unresolved_candidates:
             payload["unresolved_candidates"] = [
                 {
@@ -2327,8 +2345,9 @@ class LspApi(FacadeApi):
         :param containing_symbol_name_path: optional name path of a containing symbol whose body shall
             be searched instead of the full file.
         :param max_depth: maximum nested field depth to expand (1..8, default 4).
-        :param include_sites: whether to include capped producer/reader/existence-check witness sites on
-            each field node. Default True.
+        :param include_sites: whether to render representative producers, readers and existence checks.
+            Each site gives a zero-based ``line`` and a zero-based ``context_id`` that indexes ``site_contexts``.
+            The result object holds the full range and shared context on each site. Default True.
         :param max_answer_chars: max result length; -1 for default.
         :return: structured produced/consumed struct field tree with tri-state completeness metadata.
         """

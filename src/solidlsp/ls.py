@@ -361,17 +361,24 @@ StructFieldConsumption = Literal["required", "optional", "never"]
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class StructShapeSite:
-    """A representative producer, reader, or existence-check site on a struct field node."""
+class StructShapeSiteContext:
+    """Source and expression shared by occurrences in an admitted struct shape."""
 
     uri: str
-    relative_path: str | None
-    range: ls_types.Range
+    relative_path: str
     expression: str
     enclosing_scope: str
     syntax_kind: str
     conditional: bool = False
     via_helper: str | None = None
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class StructShapeSite:
+    """One producer, reader or existence check at its exact UTF-16 range."""
+
+    context: StructShapeSiteContext
+    range: ls_types.Range
 
 
 @dataclasses.dataclass(kw_only=True)

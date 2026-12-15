@@ -4,7 +4,7 @@ MATLAB language server integration using the maintained MATLAB Language Server f
 Architecture:
     This module launches a Node.js-based MATLAB Language Server configured via
     ``ls_specific_settings.matlab.server_script`` and validates exact agreement on
-    ``experimental.matlabAnalysisProtocol`` v15 during LSP initialization. The server
+    ``experimental.matlabAnalysisProtocol`` v16 during LSP initialization. The server
     spawns a local MATLAB session to perform semantic analysis, diagnostics, and
     cross-file refactoring.
 
@@ -62,6 +62,7 @@ from solidlsp.ls import (
     StructShapeQueryInfo,
     StructShapeResult,
     StructShapeSite,
+    StructShapeSiteContext,
     SymbolBody,
     SymbolMatchMode,
     SymbolQuery,
@@ -102,7 +103,7 @@ MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
 class MatlabLanguageServer(SolidLanguageServer):
     """
     MATLAB-specific instantiation of :class:`SolidLanguageServer` targeting the maintained
-    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v15).
+    MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol`` v16).
 
     Requirements:
         - MATLAB R2021b or later installed on the system
@@ -123,7 +124,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Validated maintained MATLAB analysis protocol session."""
 
         PROTOCOL_KEY: ClassVar[str] = "matlabAnalysisProtocol"
-        PROTOCOL_VERSION: ClassVar[int] = 15
+        PROTOCOL_VERSION: ClassVar[int] = 16
 
         version: int
         index_workspace: bool
@@ -164,7 +165,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if not valid_sync:
                 raise SolidLSPException(f"MATLAB language server does not advertise valid Full or Incremental textDocumentSync: {sync!r}.")
 
-            # validate exact experimental.matlabAnalysisProtocol v15 agreement
+            # validate exact experimental.matlabAnalysisProtocol v16 agreement
             raw_experimental = capabilities.get("experimental")
             if not isinstance(raw_experimental, dict) or cls.PROTOCOL_KEY not in raw_experimental:
                 raise SolidLSPException(
@@ -882,7 +883,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                 value, field_name, allow_none=allow_none, rpc_name=cls._RPC_NAME
             )
 
-        def _admit_file(self, uri: str, location: ls_types.Range, *, is_query: bool = False) -> str | None:
+        def _admit_source(self, uri: str) -> "MatlabLanguageServer._FieldFile | DroppedReferenceLocation":
             # count all returned locations, including those excluded by project policy
             if uri not in self._sources.uris:
                 raise SolidLSPException(f"Invalid {self._RPC_NAME} response: location has no matching source record.")
@@ -893,11 +894,18 @@ class MatlabLanguageServer(SolidLanguageServer):
                 # apply path policy here and check availability against the recorded lifecycle during verification
                 abs_path, rel_path, drop_reason = ls._normalize_workspace_file_uri(uri, require_exists=False)
                 if drop_reason is not None or abs_path is None or rel_path is None:
-                    self.dropped_locations.append(DroppedReferenceLocation(uri="", reason=drop_reason or "invalid_item"))
-                    return None
+                    return DroppedReferenceLocation(uri="", reason=drop_reason or "invalid_item")
                 admitted = MatlabLanguageServer._FieldFile(snapshot=self._sources.admit(uri, abs_path, rel_path))
                 self._files[uri] = admitted
+            return admitted
+
+        def _admit_file(self, uri: str, location: ls_types.Range, *, is_query: bool = False) -> str | None:
+            admitted = self._admit_source(uri)
+            if isinstance(admitted, DroppedReferenceLocation):
+                self.dropped_locations.append(admitted)
+                return None
             if is_query:
+                ls = self.language_server
                 if ls._norm_platform_path(admitted.snapshot.absolute_path) != ls._norm_platform_path(self.target.source.absolute_path):
                     raise SolidLSPException(f"Invalid {self._RPC_NAME} response: query URI does not match requested file.")
             admitted.ranges.append(location)
@@ -1293,50 +1301,84 @@ class MatlabLanguageServer(SolidLanguageServer):
                 origins=origins,
             )
 
+        def _parse_site_contexts(self, raw: object) -> list[StructShapeSiteContext | DroppedReferenceLocation]:
+            """Bind each distinct context to its source without counting it as an occurrence."""
+            if not isinstance(raw, list):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: siteContexts must be a list.")
+
+            # validate the complete context identity even for files excluded by project policy
+            required = {"uri", "expression", "enclosingScope", "syntaxKind", "conditional"}
+            seen: set[tuple[str, str, str, str, bool, str | None]] = set()
+            contexts: list[StructShapeSiteContext | DroppedReferenceLocation] = []
+            for index, raw_item in enumerate(raw):
+                if not isinstance(raw_item, dict) or raw_item.keys() not in (required, required | {"viaHelper"}):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: unexpected keys in siteContexts[{index}].")
+                item = cast(dict[str, Any], raw_item)
+                uri = item["uri"]
+                expression = item["expression"]
+                scope = item["enclosingScope"]
+                syntax = item["syntaxKind"]
+                conditional = item["conditional"]
+                helper = item.get("viaHelper")
+                if (
+                    not isinstance(uri, str)
+                    or not uri
+                    or not isinstance(expression, str)
+                    or not isinstance(scope, str)
+                    or not isinstance(syntax, str)
+                    or syntax not in self._VALID_SYNTAX_KINDS
+                    or type(conditional) is not bool
+                    or ("viaHelper" in item and not isinstance(helper, str))
+                ):
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed siteContexts[{index}].")
+                key = (uri, expression, scope, syntax, conditional, helper)
+                if key in seen:
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: duplicate context at siteContexts[{index}].")
+                seen.add(key)
+
+                # retain only a refusal reason for an excluded source
+                source = self._admit_source(uri)
+                if isinstance(source, DroppedReferenceLocation):
+                    contexts.append(source)
+                    continue
+                contexts.append(
+                    StructShapeSiteContext(
+                        uri=uri,
+                        relative_path=source.snapshot.relative_path,
+                        expression=expression,
+                        enclosing_scope=scope,
+                        syntax_kind=syntax,
+                        conditional=conditional,
+                        via_helper=helper,
+                    )
+                )
+            return contexts
+
         def _parse_sites(self, raw_sites: object, field_name: str) -> tuple[list[StructShapeSite], int]:
+            """Resolve references in first-use order and account for every range, including repeated contexts."""
             if not isinstance(raw_sites, list):
                 raise SolidLSPException(f"Invalid {self._RPC_NAME} response: '{field_name}' must be a list")
             sites: list[StructShapeSite] = []
             dropped_count = 0
             for raw_item in raw_sites:
-                if not isinstance(raw_item, dict):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed site in {field_name}")
-                occ = cast(dict[str, Any], raw_item)
-                uri = occ.get("uri")
-                expression = occ.get("expression")
-                enclosing_scope = occ.get("enclosingScope")
-                syntax_kind = occ.get("syntaxKind")
-                conditional = occ.get("conditional")
-                if (
-                    not isinstance(uri, str)
-                    or not uri
-                    or not isinstance(expression, str)
-                    or not isinstance(enclosing_scope, str)
-                    or not isinstance(syntax_kind, str)
-                    or syntax_kind not in self._VALID_SYNTAX_KINDS
-                    or type(conditional) is not bool
-                ):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed site in {field_name}: {occ!r}")
-                via_helper = occ.get("viaHelper")
-                if via_helper is not None and not isinstance(via_helper, str):
-                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: {field_name}[].viaHelper must be a string")
-                valid_range = self._validate_range(occ.get("range"), field_name)
-                relative_path = self._admit_file(uri, valid_range)
-                if relative_path is None:
+                if not isinstance(raw_item, dict) or raw_item.keys() != {"contextId", "range"}:
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: malformed site in {field_name}.")
+                item = cast(dict[str, Any], raw_item)
+                context_id = item["contextId"]
+                if type(context_id) is not int or not 0 <= context_id < len(self._site_contexts) or context_id > self._next_context_id:
+                    raise SolidLSPException(f"Invalid {self._RPC_NAME} response: invalid contextId in {field_name}.")
+                if context_id == self._next_context_id:
+                    self._next_context_id += 1
+
+                # verify ranges per occurrence, including different keys in the same constructor
+                location = self._validate_range(item["range"], field_name)
+                context = self._site_contexts[context_id]
+                if isinstance(context, DroppedReferenceLocation):
+                    self.dropped_locations.append(context)
                     dropped_count += 1
                     continue
-                sites.append(
-                    StructShapeSite(
-                        uri=uri,
-                        relative_path=relative_path,
-                        range=valid_range,
-                        expression=expression,
-                        enclosing_scope=enclosing_scope,
-                        syntax_kind=syntax_kind,
-                        conditional=conditional,
-                        via_helper=via_helper,
-                    )
-                )
+                self._files[context.uri].ranges.append(location)
+                sites.append(StructShapeSite(context=context, range=location))
             return sites, dropped_count
 
         def _parse_fields(
@@ -1572,6 +1614,8 @@ class MatlabLanguageServer(SolidLanguageServer):
             elif status != "unsupported":
                 raise SolidLSPException(f"Invalid {self._RPC_NAME} response: status={status!r} requires 'query'.")
 
+            self._site_contexts = self._parse_site_contexts(payload.get("siteContexts"))
+            self._next_context_id = 0
             node_counter = [0]
             fields, raw_any_node_partial, dropped_prod_sites, dropped_cons_sites = self._parse_fields(
                 payload.get("fields"),
@@ -1581,6 +1625,8 @@ class MatlabLanguageServer(SolidLanguageServer):
                 node_counter=node_counter,
             )
 
+            if self._next_context_id != len(self._site_contexts):
+                raise SolidLSPException(f"Invalid {self._RPC_NAME} response: siteContexts contains an unreferenced context.")
             if raw_field_count != node_counter[0]:
                 raise SolidLSPException(
                     f"Invalid {self._RPC_NAME} response: fieldCount={raw_field_count} does not match actual recursive node count {node_counter[0]}."
