@@ -2943,6 +2943,19 @@ def test_outgoing_calls_single_rpc_and_local_rejection(tmp_path: pathlib.Path, i
         nav.resolve_outgoing_calls(ignored_target)
     server.send_request.assert_not_called()
 
+    # 4. ScriptTarget whose uri disagrees with admitted relative_path is rejected before transport with zero RPCs
+    from solidlsp.symbol_source import DiskSourceEvidence, SymbolSourceSnapshot
+
+    crafted_snap = SymbolSourceSnapshot(
+        uri=(ignored_dir / "secret.m").as_uri(),
+        absolute_path=str(script_file),
+        relative_path="run_demo.m",
+        evidence=DiskSourceEvidence(raw_byte_sha256=script_sha),
+    )
+    with pytest.raises(ValueError, match="does not match admitted relative_path"):
+        nav.resolve_outgoing_calls(ScriptTarget(source=crafted_snap))
+    server.send_request.assert_not_called()
+
 
 def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.Path) -> None:
     import hashlib
@@ -3148,6 +3161,67 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
                 "sites": [valid_site],
                 "entities": [],
                 "sources": [],
+            },
+        ),
+        (
+            "named_request_returns_script_caller",
+            {
+                "status": "complete",
+                "callerId": "e_script",
+                "callerKind": "script",
+                "sites": [],
+                "entities": [
+                    {
+                        "id": "e_script",
+                        "entityKind": "file",
+                        "uri": caller_file.as_uri(),
+                        "name": "caller",
+                        "namePath": "caller",
+                        "containerName": "",
+                        "symbolKind": int(SymbolKind.File),
+                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+                        "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+                    }
+                ],
+                "sources": [{"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha}],
+            },
+        ),
+        (
+            "local_symbol_edge_with_script_target_kind",
+            {
+                **base_ok,
+                "sites": [
+                    {
+                        **valid_site,
+                        "edges": [
+                            {
+                                "target": {"kind": "entity", "entityId": "e_helper"},
+                                "targetKind": "script",
+                                "edgeKind": "direct_call",
+                                "isVirtualDispatch": False,
+                            }
+                        ],
+                    }
+                ],
+            },
+        ),
+        (
+            "local_symbol_edge_with_builtin_target_kind",
+            {
+                **base_ok,
+                "sites": [
+                    {
+                        **valid_site,
+                        "edges": [
+                            {
+                                "target": {"kind": "entity", "entityId": "e_helper"},
+                                "targetKind": "builtin",
+                                "edgeKind": "direct_call",
+                                "isVirtualDispatch": False,
+                            }
+                        ],
+                    }
+                ],
             },
         ),
         (

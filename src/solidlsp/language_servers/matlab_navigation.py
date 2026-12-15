@@ -146,9 +146,9 @@ _EXTERNAL_TARGET_ALLOWED_KEYS = frozenset({"qualifiedName", "uri", "fsPath", "ki
 
 class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     """
-    MATLAB v7 navigation provider executing bound declaration, named/bound reference, and
-    named/bound implementation requests through one wire RPC with strict closed-schema
-    validation and admission checks.
+    MATLAB v8 navigation provider executing bound declaration, named/bound reference,
+    named/bound implementation, and named/script outgoing-call requests through one wire RPC
+    with strict closed-schema validation and admission checks.
     """
 
     METHOD_DEFINITION: ClassVar[str] = "matlab/definitionWithStatus"
@@ -308,7 +308,9 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         elif isinstance(target, ScriptTarget):
             if not isinstance(target.source, SymbolSourceSnapshot):
                 raise TypeError(f"Expected SymbolSourceSnapshot on ScriptTarget.source, got {type(target.source).__name__}.")
-            self._admit_local_input_path(target.source.relative_path)
+            _abs_path, _rel_path, admitted_uri = self._admit_local_input_path(target.source.relative_path)
+            if self._canonical_file_uri_key(target.source.uri) != self._canonical_file_uri_key(admitted_uri):
+                raise ValueError(f"ScriptTarget source URI does not match admitted relative_path {target.source.relative_path!r}.")
             request_uri = target.source.uri
             submitted_script_evidence = target.source.evidence
             wire_target = {
@@ -1964,6 +1966,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 )
         if submitted_script_evidence is not None and caller_kind != "script":
             raise self._proto_err(method, f"script request must resolve to callerKind 'script', got {caller_kind!r}.")
+        if submitted_script_evidence is None and caller_kind == "script":
+            raise self._proto_err(method, "named outgoing request must not resolve to callerKind 'script'.")
 
         prototype_id: str | None = None
         proto_raw: dict[str, Any] | None = None
@@ -2049,6 +2053,11 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                         elif ent["entityKind"] == "symbol":
                             if ent["symbolKind"] not in _CALLABLE_TARGET_SYMBOL_KINDS:
                                 raise self._proto_err(method, f"sites[{idx}].edges[{eidx}] local symbol target must be callable.")
+                            if target_kind in ("script", "builtin"):
+                                raise self._proto_err(
+                                    method,
+                                    f"sites[{idx}].edges[{eidx}] local symbol target cannot have targetKind {target_kind!r}.",
+                                )
                         else:
                             raise self._proto_err(
                                 method,
