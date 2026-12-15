@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: MIT
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 
 from solidlsp.ls import (
@@ -16,10 +16,29 @@ from solidlsp.ls import (
 from solidlsp.ls_exceptions import SolidLSPException
 
 
-class StructShapeSources(Protocol):
-    """Register a site for verification against its admitted source."""
+@dataclass(frozen=True, kw_only=True)
+class ShapeSample:
+    """Source of one sample and the site retained after admission."""
 
-    def read_shape_site(self, raw: object, label: str) -> FieldSite | None: ...
+    source_id: int
+    site: FieldSite | None
+
+
+class StructShapeSources(Protocol):
+    """Bind each contributing source and verify its sampled sites."""
+
+    def admit_shape_source(self, source_id: int) -> bool: ...
+
+    def read_shape_site(self, raw: object, label: str) -> ShapeSample: ...
+
+
+@dataclass(kw_only=True)
+class _CountsBySource:
+    """Confirmed occurrences for a single field before project filtering."""
+
+    producers: dict[int, int] = field(default_factory=dict)
+    readers: dict[int, int] = field(default_factory=dict)
+    checks: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -51,9 +70,7 @@ class MatlabStructShapeDecoder:
             "consumed",
             "hasExistenceCheck",
             "status",
-            "producerCount",
-            "readerCount",
-            "existenceCheckCount",
+            "countsBySource",
             "producers",
             "readers",
             "existenceChecks",
@@ -91,24 +108,50 @@ class MatlabStructShapeDecoder:
             dropped_consumers=self._dropped_consumers,
         )
 
-    def _parse_sites(self, raw_sites: object, count: object, label: str, *, allowed: bool, producer: bool = False) -> _SiteGroup:
-        """Resolve references in first-use order and account for each excluded occurrence."""
-        if type(count) is not int or count < 0:
-            raise SolidLSPException(f"Invalid {self.RPC_NAME} response: invalid occurrence count for {label}.")
-        if not isinstance(raw_sites, list) or len(raw_sites) > count:
+    def _parse_counts(self, raw: object, path: str) -> _CountsBySource:
+        """Count exclusions across all sources, including files with no sampled sites."""
+        error = f"Invalid {self.RPC_NAME} response: invalid countsBySource at {path!r}."
+        if not isinstance(raw, list):
+            raise SolidLSPException(error)
+        counts = _CountsBySource()
+        for item in raw:
+            if not isinstance(item, dict) or item.keys() != {"sourceId", "producers", "readers", "existenceChecks"}:
+                raise SolidLSPException(error)
+            row = cast(dict[str, object], item)
+            source_id = row["sourceId"]
+            if type(source_id) is not int or source_id in counts.producers:
+                raise SolidLSPException(error)
+            producers, readers, checks = row["producers"], row["readers"], row["existenceChecks"]
+            if type(producers) is not int or type(readers) is not int or type(checks) is not int:
+                raise SolidLSPException(error)
+            if min(producers, readers, checks) < 0 or producers + readers + checks == 0:
+                raise SolidLSPException(error)
+            counts.producers[source_id] = producers
+            counts.readers[source_id] = readers
+            counts.checks[source_id] = checks
+            if not self._sources.admit_shape_source(source_id):
+                self._dropped_producers += producers
+                self._dropped_consumers += readers + checks
+        return counts
+
+    def _parse_sites(self, raw_sites: object, counts: dict[int, int], label: str, *, allowed: bool, limit: int) -> _SiteGroup:
+        """Validate sample multiplicity per source before retaining admitted sites."""
+        count = sum(counts.values())
+        if not isinstance(raw_sites, list) or len(raw_sites) > min(limit, count):
             raise SolidLSPException(f"Invalid {self.RPC_NAME} response: invalid site sample for {label}.")
         if not allowed and count:
             raise SolidLSPException(f"Invalid {self.RPC_NAME} response: field metadata forbids occurrences in {label}.")
 
         sites: list[FieldSite] = []
+        sampled: dict[int, int] = {}
         for raw_item in raw_sites:
-            site = self._sources.read_shape_site(raw_item, label)
-            if site is not None:
-                sites.append(site)
-            elif producer:
-                self._dropped_producers += 1
-            else:
-                self._dropped_consumers += 1
+            sample = self._sources.read_shape_site(raw_item, label)
+            source_id = sample.source_id
+            sampled[source_id] = sampled.get(source_id, 0) + 1
+            if sampled[source_id] > counts.get(source_id, 0):
+                raise SolidLSPException(f"Invalid {self.RPC_NAME} response: sample exceeds source count in {label}.")
+            if sample.site is not None:
+                sites.append(sample.site)
         return _SiteGroup(count=count, sites=sites)
 
     def _parse_fields(self, raw_fields: object, prefix: tuple[str, ...]) -> dict[str, StructShapeFieldNode]:
@@ -154,12 +197,13 @@ class MatlabStructShapeDecoder:
 
         # a filtered descendant also makes each of its ancestors partial
         before = self._dropped_producers + self._dropped_consumers
+        counts = self._parse_counts(node["countsBySource"], relative_path)
         producers = self._parse_sites(
-            node["producers"], node["producerCount"], f"{relative_path}.producers", allowed=raw_produced != "never", producer=True
+            node["producers"], counts.producers, f"{relative_path}.producers", allowed=raw_produced != "never", limit=3
         )
-        readers = self._parse_sites(node["readers"], node["readerCount"], f"{relative_path}.readers", allowed=raw_consumed != "never")
+        readers = self._parse_sites(node["readers"], counts.readers, f"{relative_path}.readers", allowed=raw_consumed != "never", limit=3)
         checks = self._parse_sites(
-            node["existenceChecks"], node["existenceCheckCount"], f"{relative_path}.existenceChecks", allowed=has_existence_check
+            node["existenceChecks"], counts.checks, f"{relative_path}.existenceChecks", allowed=has_existence_check, limit=2
         )
         children = self._parse_fields(node["children"], path)
         self._has_partial_node |= raw_node_status == "partial"

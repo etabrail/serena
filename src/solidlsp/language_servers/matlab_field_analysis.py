@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, cast, get_args
 
 from solidlsp import ls_types
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
-from solidlsp.language_servers.matlab_struct_shape import MatlabStructShapeDecoder
+from solidlsp.language_servers.matlab_struct_shape import MatlabStructShapeDecoder, ShapeSample
 from solidlsp.ls import (
     DroppedReferenceLocation,
     FieldAnalysisCoverage,
@@ -68,6 +68,14 @@ class _FieldFile:
                 if include_snippets and pos is location["start"]:
                     snippets[line] = text
         return snippets
+
+
+@dataclass(frozen=True, kw_only=True)
+class _BoundContext:
+    """Retain the source index even when project policy excludes the context."""
+
+    source_id: int
+    value: FieldSiteContext | DroppedReferenceLocation
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -262,7 +270,7 @@ class MatlabFieldAnalysisDecoder:
             origins=tuple(origins),
         )
 
-    def _parse_site_contexts(self, raw: object) -> list[FieldSiteContext | DroppedReferenceLocation]:
+    def _parse_site_contexts(self, raw: object) -> list[_BoundContext]:
         """Bind each distinct context to its source without counting it as an occurrence."""
         if not isinstance(raw, list):
             raise SolidLSPException(f"Invalid {self._method} response: siteContexts must be a list.")
@@ -270,7 +278,7 @@ class MatlabFieldAnalysisDecoder:
         # validate the complete context identity even for files excluded by project policy
         required = {"sourceId", "expression", "enclosingScope", "syntaxKind", "conditional"}
         seen: set[tuple[int, str, str, str, bool, str | None]] = set()
-        contexts: list[FieldSiteContext | DroppedReferenceLocation] = []
+        contexts: list[_BoundContext] = []
         for index, raw_item in enumerate(raw):
             if not isinstance(raw_item, dict) or raw_item.keys() not in (required, required | {"viaHelper"}):
                 raise SolidLSPException(f"Invalid {self._method} response: unexpected keys in siteContexts[{index}].")
@@ -296,21 +304,20 @@ class MatlabFieldAnalysisDecoder:
                 raise SolidLSPException(f"Invalid {self._method} response: duplicate context at siteContexts[{index}].")
             seen.add(key)
 
-            # retain only a refusal reason for an excluded source
+            # keep excluded contexts free of source text
             if isinstance(source, DroppedReferenceLocation):
-                contexts.append(source)
+                contexts.append(_BoundContext(source_id=source_id, value=source))
                 continue
-            contexts.append(
-                FieldSiteContext(
-                    uri=source.snapshot.uri,
-                    relative_path=source.snapshot.relative_path,
-                    expression=expression,
-                    enclosing_scope=scope,
-                    syntax_kind=syntax,
-                    conditional=conditional,
-                    via_helper=helper,
-                )
+            context = FieldSiteContext(
+                uri=source.snapshot.uri,
+                relative_path=source.snapshot.relative_path,
+                expression=expression,
+                enclosing_scope=scope,
+                syntax_kind=syntax,
+                conditional=conditional,
+                via_helper=helper,
             )
+            contexts.append(_BoundContext(source_id=source_id, value=context))
         return contexts
 
     def _resolve_site(self, item: dict[str, Any], label: str) -> FieldSite | None:
@@ -320,7 +327,7 @@ class MatlabFieldAnalysisDecoder:
         if context_id == self._next_context_id:
             self._next_context_id += 1
 
-        context = self._contexts[context_id]
+        context = self._contexts[context_id].value
         location = self._validate_range(item["range"], label)
         if isinstance(context, DroppedReferenceLocation):
             self._dropped_locations.append(context)
@@ -328,11 +335,17 @@ class MatlabFieldAnalysisDecoder:
         self._files[context.uri].ranges.append(location)
         return FieldSite(context=context, range=location)
 
-    def read_shape_site(self, raw: object, label: str) -> FieldSite | None:
+    def admit_shape_source(self, source_id: int) -> bool:
+        """Register a contributing revision even when it has no sampled sites."""
+        return isinstance(self._source(source_id), _FieldFile)
+
+    def read_shape_site(self, raw: object, label: str) -> ShapeSample:
         """Resolve one sampled shape site or account for its exclusion."""
         if not isinstance(raw, dict) or raw.keys() != {"contextId", "range"}:
             raise SolidLSPException(f"Invalid {self._method} response: malformed site in {label}.")
-        return self._resolve_site(cast(dict[str, Any], raw), label)
+        item = cast(dict[str, Any], raw)
+        site = self._resolve_site(item, label)
+        return ShapeSample(source_id=self._contexts[item["contextId"]].source_id, site=site)
 
     def _parse_occurrences(self, raw_items: object, label: str) -> tuple[list[FieldUsageSite], int]:
         if not isinstance(raw_items, list):

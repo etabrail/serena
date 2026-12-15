@@ -400,12 +400,103 @@ class _FieldCoverageCase:
                 assert {cause["kind"]: set(cause["affects"]) for cause in body["coverage_causes"]} == expected_causes
 
 
+@dataclass(frozen=True)
+class _ShapeCounts:
+    """Confirmed sites in the caller and a helper before example selection."""
+
+    kind: Literal["read", "check", "producer", "nested"]
+    local: int
+    helper: int
+    mode: Literal["excluded", "first", "admitted", "stale"] = "excluded"
+
+    @property
+    def exclude_helper(self) -> bool:
+        return self.mode in ("excluded", "first")
+
+    def sources(self) -> tuple[str, str]:
+        if self.kind == "producer":
+            # four alternative definitions reach the same field
+            return (
+                "function out = consumer(key)\ncfg = makeConfig(key);\nout = cfg.value;\nend\n",
+                "function cfg = makeConfig(key)\ncfg = struct();\n"
+                "if key == 1\n cfg.value = 1;\nelseif key == 2\n cfg.value = 2;\n"
+                "elseif key == 3\n cfg.value = 3;\nelse\n cfg.value = 4;\nend\nend\n",
+            )
+        constructor = "struct('value', 10)"
+        expression = "isfield(cfg, 'value')" if self.kind == "check" else "cfg.value"
+        if self.kind == "nested":
+            constructor = f"struct('inner', {constructor})"
+            expression = "cfg.inner.value"
+        statement = f"out = {expression};\n"
+        return (
+            f"function out = consumer(key)\ncfg = {constructor};\n" + statement * self.local + "out = makeConfig(cfg, key);\nend\n",
+            "function out = makeConfig(cfg, key)\n" + statement * self.helper + "end\n",
+        )
+
+    def request(self, ls: MatlabLanguageServer, helper_file: pathlib.Path) -> StructShapeResult:
+        target = _capture_target(ls, "src/consumer.m", 1, 0)
+        if self.mode != "stale":
+            return ls.request_struct_shape_with_status(target)
+
+        # change a source that contributes a count and no sampled site
+        send = ls.server.send_request
+
+        def deliver(method: str, params: dict[str, Any] | None = None) -> object:
+            payload = send(method, params)
+            if method == "matlab/structShapeWithStatus":
+                data = cast(dict[str, Any], payload)
+                assert all(context["sourceId"] == 0 for context in data["siteContexts"])
+                helper_file.write_bytes(helper_file.read_bytes().replace(b"cfg.value", b"cfg.other"))
+            return payload
+
+        with patch.object(ls.server, "send_request", deliver):
+            return ls.request_struct_shape_with_status(target)
+
+    def check(self, result: StructShapeResult) -> None:
+        from serena.repl.api.lsp_api import LspStructShape, LspStructShapeRenderer
+
+        excluded = self.helper if self.exclude_helper else 0
+        expected = "partial" if excluded else "complete"
+        assert result.status == expected
+        assert result.coverage.filtered_occurrence_count == excluded
+        assert result.coverage.causes == ()
+        assert result.produced_status == (expected if self.kind == "producer" else "complete")
+        assert result.consumed_status == ("complete" if self.kind == "producer" else expected)
+        fields = result.fields
+        if self.kind == "nested":
+            assert fields["inner"].status == expected
+            fields = fields["inner"].children
+        node = fields["value"]
+        assert node.status == expected
+        if self.kind == "producer":
+            total, sites, limit = node.producer_count, node.producers, 3
+        elif self.kind == "check":
+            total, sites, limit = node.existence_check_count, node.existence_checks, 2
+        else:
+            total, sites, limit = node.reader_count, node.readers, 3
+        assert total == self.local + self.helper
+        dropped = min(excluded, limit if self.mode == "first" else max(0, limit - self.local))
+        assert len(result.dropped_locations) == dropped
+        assert len(sites) == min(limit, total) - dropped
+
+        # the display option does not change coverage or publish excluded sites
+        for include_sites in (False, True):
+            answer = LspStructShape(result, LspStructShapeRenderer(MagicMock(), 10_000), include_sites=include_sites).represent()
+            assert answer.startswith("WARNING:") == bool(excluded)
+            rendered = json.loads(answer.rsplit("\n", 1)[-1])
+            assert rendered["filtered_occurrence_count"] == excluded
+            assert ("site_contexts" in rendered) == include_sites
+            if excluded:
+                assert all("makeConfig.m" not in ctx["relative_path"] for ctx in rendered.get("site_contexts", []))
+
+
 def _run_paired_field_scenarios(
     operation: Literal["field_path", "struct_shape"],
     tmp_path: pathlib.Path,
     *,
     coverage_size: int | None = None,
     site_case: _SiteCase | None = None,
+    counts: _ShapeCounts | None = None,
     coverage_case: _FieldCoverageCase | None = None,
     scenario_group: Literal["budget", "replace_target", "before_verification", "before_render"] = "budget",
 ) -> None:
@@ -502,6 +593,9 @@ def _run_paired_field_scenarios(
         expression = "cfg.(key)" if coverage_case.read == "dynamic" else "cfg.value"
         helper_v0 = f"function out = makeConfig(cfg, key)\nout = {expression};\nend\n"
 
+    if counts is not None:
+        consumer_src, helper_v0 = counts.sources()
+
     if replace_target:
         scenarios = [
             {
@@ -512,7 +606,9 @@ def _run_paired_field_scenarios(
                 "expected_status": "invalidated",
             }
         ]
-    elif scenario_group != "budget" or coverage_size is not None or site_case is not None or coverage_case is not None:
+    elif (
+        scenario_group != "budget" or coverage_size is not None or site_case is not None or coverage_case is not None or counts is not None
+    ):
         scenarios = [next(s for s in scenarios if s["name"] == "stable")]
 
     for scenario in scenarios:
@@ -524,7 +620,9 @@ def _run_paired_field_scenarios(
         fake_matlab_dir.mkdir(parents=True)
 
         consumer_file = src_dir / "consumer.m"
-        helper_file = src_dir / "makeConfig.m"
+        helper_dir = src_dir / "a" if counts is not None and counts.mode == "first" else src_dir
+        helper_dir.mkdir(exist_ok=True)
+        helper_file = helper_dir / "makeConfig.m"
         consumer_file.write_bytes(consumer_src.encode("utf-8"))
         helper_file.write_bytes(helper_v0.encode("utf-8"))
 
@@ -567,10 +665,11 @@ def _run_paired_field_scenarios(
         )
         launcher_path.write_text(launcher_source, encoding="utf-8")
 
+        exclude_helper = site_case == "excluded_helper" or coverage_case is not None or (counts is not None and counts.exclude_helper)
         ls = MatlabLanguageServer(
             LanguageServerConfig(
                 ls_id=LanguageServerId.MATLAB,
-                ignored_paths=["src/makeConfig.m"] if site_case == "excluded_helper" or coverage_case is not None else [],
+                ignored_paths=[helper_file.relative_to(repo_root).as_posix()] if exclude_helper else [],
             ),
             str(repo_root),
             SolidLSPSettings(
@@ -589,7 +688,9 @@ def _run_paired_field_scenarios(
         try:
             ls.start()
             try:
-                if coverage_case is not None:
+                if counts is not None:
+                    result = counts.request(ls, helper_file)
+                elif coverage_case is not None:
                     if operation == "field_path":
                         result = ls.request_field_path_usages_with_status(_capture_target(ls, "src/consumer.m", 3, 10))
                     else:
@@ -639,7 +740,14 @@ def _run_paired_field_scenarios(
             f"Scenario {scenario['name']!r}: expected {scenario['expected_passes']} preparation passes, "
             f"got {stats['preparationPasses']}; stats={stats_summary}"
         )
-        if coverage_case is not None:
+        if counts is not None:
+            if counts.mode == "stale":
+                assert isinstance(caught_exc, StaleSymbolSourceError), caught_exc
+            else:
+                assert caught_exc is None, f"Unexpected exception {caught_exc!r}; stats={stats_summary}"
+                assert isinstance(result, StructShapeResult)
+                counts.check(result)
+        elif coverage_case is not None:
             assert caught_exc is None, f"Unexpected exception {caught_exc!r}; stats={stats_summary}"
             assert result is not None
             coverage_case.check(result)
@@ -745,6 +853,31 @@ def test_runtime_matlab_struct_shape_coverage(tmp_path: pathlib.Path, size: int)
 def test_runtime_matlab_struct_shape_sites(tmp_path: pathlib.Path, case: _SiteCase) -> None:
     """Preserve distinct field locations and publish only admitted contexts over stdio."""
     _run_paired_field_scenarios("struct_shape", tmp_path, site_case=case)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(_ShapeCounts("read", 3, 1), id="read-beyond"),
+        pytest.param(_ShapeCounts("read", 3, 1, "admitted"), id="read-admitted"),
+        pytest.param(_ShapeCounts("read", 3, 1, "first"), id="read-first"),
+        pytest.param(_ShapeCounts("read", 2, 1), id="read-within"),
+        pytest.param(_ShapeCounts("read", 0, 4), id="read-only"),
+        pytest.param(_ShapeCounts("read", 3, 4), id="read-many"),
+        pytest.param(_ShapeCounts("check", 2, 1), id="check-beyond"),
+        pytest.param(_ShapeCounts("check", 2, 1, "admitted"), id="check-admitted"),
+        pytest.param(_ShapeCounts("check", 2, 1, "first"), id="check-first"),
+        pytest.param(_ShapeCounts("check", 1, 1), id="check-within"),
+        pytest.param(_ShapeCounts("check", 0, 3), id="check-only"),
+        pytest.param(_ShapeCounts("check", 2, 4), id="check-many"),
+        pytest.param(_ShapeCounts("producer", 0, 4), id="producer"),
+        pytest.param(_ShapeCounts("nested", 3, 1), id="nested"),
+        pytest.param(_ShapeCounts("read", 3, 1, "stale"), id="stale"),
+    ],
+)
+def test_runtime_matlab_struct_shape_counts(tmp_path: pathlib.Path, case: _ShapeCounts) -> None:
+    """Count all excluded occurrences and verify revisions beyond the sample."""
+    _run_paired_field_scenarios("struct_shape", tmp_path, counts=case)
 
 
 def test_runtime_matlab_field_path_target_revision(tmp_path: pathlib.Path) -> None:

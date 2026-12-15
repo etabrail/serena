@@ -458,7 +458,7 @@ def _make_started_matlab_ls(
             "documentSymbolProvider": True,
             "hoverProvider": True,
             "diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False},
-            "experimental": {"matlabAnalysisProtocol": {"version": 21}},
+            "experimental": {"matlabAnalysisProtocol": {"version": 22}},
         }
     }
 
