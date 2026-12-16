@@ -15,7 +15,10 @@ from solidlsp.ls import (
     FieldCoverageCause,
     HierarchyCycleInfo,
     ImplementationLocationsResult,
+    MutationPlan,
     MutationPlanToken,
+    RenameRefusal,
+    SafeDeleteRefusal,
     UnresolvedSuperclassInfo,
     WorkspaceEditPlan,
 )
@@ -344,7 +347,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 28}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 29}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -2173,19 +2176,22 @@ def test_matlab_mutation_rejects_inconsistent_source_identity(tmp_path: pathlib.
     server.send_request.assert_not_called()
 
 
-@pytest.mark.parametrize("status", ["complete", "unsupported"])
-def test_matlab_safe_delete_requires_consistent_refusal(tmp_path: pathlib.Path, status: str) -> None:
-    """A safe-delete refusal must have an incomplete status and an explicit reason."""
+@pytest.mark.parametrize("field", ["code", "reason", "blockingReferences", "failedFiles", "skippedFiles", "unresolvedCandidates"])
+def test_matlab_safe_delete_requires_complete_refusal(tmp_path: pathlib.Path, field: str) -> None:
+    """Each refusal identifies its cause and all available evidence, including empty collections."""
     ls, server, root = _setup_mutation_server(tmp_path)
     path = root / "demo.m"
     path.write_bytes(b"function demo()\nend\n")
-    payload: dict[str, Any] = {"canDelete": False, "status": status}
-    if status == "complete":
-        payload["reason"] = "Constructor deletion is forbidden."
-    else:
-        payload["blockingReferences"] = [
-            {"uri": path.as_uri(), "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}}}
-        ]
+    payload: dict[str, Any] = {
+        "outcome": "refused",
+        "code": "unsupported",
+        "reason": "Constructor deletion is forbidden.",
+        "blockingReferences": [],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+    }
+    del payload[field]
     server.send_request.return_value = payload
     with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation"):
         ls.get_authoritative_mutations().plan_safe_delete(_mutation_position(ls, path.name))
@@ -2195,15 +2201,17 @@ def test_matlab_mutations_fail_closed_when_index_workspace_disabled(tmp_path: pa
     ls, server, root = _setup_mutation_server(tmp_path, index_workspace=False)
     (root / "foo.m").write_text("function foo()\nend\n", encoding="utf-8")
 
-    with pytest.raises(SolidLSPException, match="index_workspace"):
-        ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, "foo.m"), "bar")
+    rename_res = ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, "foo.m"), "bar")
+    assert isinstance(rename_res, RenameRefusal)
+    assert rename_res.code == "unsupported"
+    assert "index_workspace" in rename_res.reason
     with pytest.raises(SolidLSPException, match="plan_rename"):
         ls.request_rename_symbol_edit("foo.m", 0, 10, "bar")
 
     delete_res = ls.get_authoritative_mutations().plan_safe_delete(_mutation_position(ls, "foo.m"))
-    assert delete_res.can_delete is False
-    assert delete_res.status == "unsupported"
-    assert "index_workspace" in (delete_res.reason or "")
+    assert isinstance(delete_res, SafeDeleteRefusal)
+    assert delete_res.code == "unsupported"
+    assert "index_workspace" in delete_res.reason
 
     server.send_request.assert_not_called()
     server.send.rename.assert_not_called()
@@ -2214,7 +2222,7 @@ def test_matlab_request_rename_symbol_edit_refuses_even_when_supported(tmp_path:
     ls, server, root = _setup_mutation_server(tmp_path, index_workspace=True)
     (root / "foo.m").write_text("function foo()\nend\n", encoding="utf-8")
 
-    with pytest.raises(SolidLSPException, match="freshness-sealed WorkspaceEditPlan"):
+    with pytest.raises(SolidLSPException, match="source-bound MutationPlan"):
         ls.request_rename_symbol_edit("foo.m", 0, 10, "bar")
 
     server.send_request.assert_not_called()
@@ -2259,7 +2267,7 @@ def test_matlab_plan_rename_valid_plan_and_freshness(tmp_path: pathlib.Path) -> 
     }
     digest = _workspace_edit_digest(edit)
     server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "planned",
         "workspaceEdit": edit,
         "planToken": {
             "planId": "rename-plan-1",
@@ -2270,7 +2278,7 @@ def test_matlab_plan_rename_valid_plan_and_freshness(tmp_path: pathlib.Path) -> 
     }
 
     plan = ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, "oldFn.m"), "newFn")
-    assert plan.plan_token is not None
+    assert isinstance(plan, MutationPlan)
     assert plan.plan_token.plan_id == "rename-plan-1"
     assert plan.summary == "Rename oldFn to newFn"
 
@@ -2366,7 +2374,7 @@ def test_matlab_plan_rejects_unknown_edit_coordinates(tmp_path: pathlib.Path, ex
     change = {"textDocument": {"uri": path.as_uri(), "version": None}, "edits": [{"range": span, "newText": "renamed"}]}
     edit = {"documentChanges": [change]}
     server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "planned",
         "workspaceEdit": edit,
         "planToken": {
             "planId": "p1",
@@ -2395,9 +2403,16 @@ def test_matlab_plan_rejects_unknown_diagnostic_fields(tmp_path: pathlib.Path, f
         record.update(expression="demo", reason="Unknown binding")
     nested = record if extra_at == "record" else record["range"]["start"]
     nested["extra"] = True
-    payload: dict[str, Any] = {"status": "partial", "reason": "Cannot verify target", field: [record]}
-    if field != "collisions":
-        payload["canDelete"] = False
+    payload: dict[str, Any] = {
+        "outcome": "refused",
+        "code": "partial",
+        "reason": "Cannot verify target",
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+        "collisions" if field == "collisions" else "blockingReferences": [],
+    }
+    payload[field] = [record]
     server.send_request.return_value = payload
     target = _mutation_position(ls, path.name)
     with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation response"):
@@ -2412,9 +2427,13 @@ def test_matlab_plan_rename_surfaces_collisions_and_rejects_malformed_payloads(t
     old_file = root / "oldFn.m"
     old_file.write_text("function oldFn()\nend\n", encoding="utf-8")
 
-    # 1. Valid rejection surfaces status, reason, and formatted collision details
-    server.send_request.return_value = {
-        "status": "rejected",
+    # retain the collision and its source location
+    refusal = {
+        "outcome": "refused",
+        "code": "rejected",
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
         "reason": 'Target name "disp" shadows a MATLAB built-in function.',
         "collisions": [
             {
@@ -2425,10 +2444,17 @@ def test_matlab_plan_rename_surfaces_collisions_and_rejects_malformed_payloads(t
             }
         ],
     }
-    with pytest.raises(SolidLSPException, match=r"rejected.*builtin_shadowing.*oldFn\.m:1"):
-        ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, "oldFn.m"), "disp")
+    server.send_request.return_value = refusal
+    result = ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, "oldFn.m"), "disp")
+    assert isinstance(result, RenameRefusal)
+    assert result.code == "rejected"
+    assert result.reason == refusal["reason"]
+    (collision,) = result.collisions
+    assert collision.kind == "builtin_shadowing"
+    assert collision.uri == old_file.as_uri()
+    assert collision.range is not None and collision.range["start"] == {"line": 0, "character": 9}
 
-    # 2. Strict schema validation rejects contradictory / malformed payloads
+    # reject contradictory plans and incomplete refusals
     valid_token = {"planId": "p1", "editDigest": "a" * 64, "touchedFileHashes": {}}
     valid_edit = {
         "documentChanges": [
@@ -2445,37 +2471,37 @@ def test_matlab_plan_rename_surfaces_collisions_and_rejects_malformed_payloads(t
     }
     bad_payloads: list[object] = [
         None,
-        {"status": "bogus"},
-        {"status": "complete", "workspaceEdit": valid_edit, "planToken": {**valid_token, "openedForPlanningUris": []}},
-        {"status": "complete", "workspaceEdit": valid_edit, "planToken": valid_token, "canDelete": True},
-        # complete with forbidden diagnostic fields
-        {"status": "complete", "reason": "nope", "workspaceEdit": valid_edit, "planToken": valid_token},
+        {"outcome": "bogus"},
+        {"outcome": "planned", "workspaceEdit": valid_edit, "planToken": {**valid_token, "openedForPlanningUris": []}},
+        {"outcome": "planned", "workspaceEdit": valid_edit, "planToken": valid_token, "code": "partial"},
+        # plans with forbidden diagnostic fields
+        {"outcome": "planned", "reason": "nope", "workspaceEdit": valid_edit, "planToken": valid_token},
         {
-            "status": "complete",
+            "outcome": "planned",
             "collisions": [{"uri": old_file.as_uri(), "kind": "x", "message": "y"}],
             "workspaceEdit": valid_edit,
             "planToken": valid_token,
         },
-        # complete with legacy changes map (including explicit None!), unsupported DeleteFile op, or missing planToken
+        # incompatible edits or missing plan token
         {
-            "status": "complete",
+            "outcome": "planned",
             "workspaceEdit": {"changes": {}, "documentChanges": valid_edit["documentChanges"]},
             "planToken": valid_token,
         },
         {
-            "status": "complete",
+            "outcome": "planned",
             "workspaceEdit": {"changes": None, "documentChanges": valid_edit["documentChanges"]},
             "planToken": valid_token,
         },
         {
-            "status": "complete",
+            "outcome": "planned",
             "workspaceEdit": {"documentChanges": [{"kind": "delete", "uri": old_file.as_uri()}]},
             "planToken": valid_token,
         },
-        {"status": "complete", "workspaceEdit": valid_edit},
+        {"outcome": "planned", "workspaceEdit": valid_edit},
         # Medium #2: mixed RenameFile + TextDocumentEdit entry MUST be rejected
         {
-            "status": "complete",
+            "outcome": "planned",
             "workspaceEdit": {
                 "documentChanges": [
                     {
@@ -2491,50 +2517,51 @@ def test_matlab_plan_rename_surfaces_collisions_and_rejects_malformed_payloads(t
         },
         # Medium #3: omitted/mistyped textDocument.version, explicit kind: None, RenameFile options: None
         {
-            "status": "complete",
+            "outcome": "planned",
             "workspaceEdit": {"documentChanges": [{"textDocument": {"uri": old_file.as_uri()}, "edits": [valid_text_edit]}]},
             "planToken": valid_token,
         },
         {
-            "status": "complete",
+            "outcome": "planned",
             "workspaceEdit": {
                 "documentChanges": [{"textDocument": {"uri": old_file.as_uri(), "version": "1"}, "edits": [valid_text_edit]}]
             },
             "planToken": valid_token,
         },
         {
-            "status": "complete",
+            "outcome": "planned",
             "workspaceEdit": {
                 "documentChanges": [{"textDocument": {"uri": old_file.as_uri(), "version": True}, "edits": [valid_text_edit]}]
             },
             "planToken": valid_token,
         },
         {
-            "status": "complete",
+            "outcome": "planned",
             "workspaceEdit": {
                 "documentChanges": [{"kind": None, "textDocument": {"uri": old_file.as_uri(), "version": None}, "edits": [valid_text_edit]}]
             },
             "planToken": valid_token,
         },
         {
-            "status": "complete",
+            "outcome": "planned",
             "workspaceEdit": {
                 "documentChanges": [{"kind": "rename", "oldUri": old_file.as_uri(), "newUri": (root / "newFn.m").as_uri(), "options": None}]
             },
             "planToken": valid_token,
         },
-        # non-complete carrying workspaceEdit/planToken/summary or omitting reason
-        {"status": "rejected", "reason": "bad", "workspaceEdit": valid_edit},
-        {"status": "rejected", "reason": "bad", "planToken": valid_token},
-        {"status": "rejected", "reason": "bad", "summary": None},
-        {"status": "rejected", "reason": "bad", "summary": "unexpected"},
-        {"status": "rejected"},
-        # Low #4: null/malformed diagnostics MUST raise with exact `matlab/planMutation` RPC name
-        {"status": "partial", "reason": "x", "failedFiles": None},
-        {"status": "partial", "reason": "x", "skippedFiles": None},
-        {"status": "partial", "reason": "x", "unresolvedCandidates": None},
-        {"status": "partial", "reason": "x", "unresolvedCandidates": [{}]},
-        {"status": "rejected", "reason": "x", "collisions": None},
+        {**refusal, "workspaceEdit": valid_edit},
+        {**refusal, "planToken": valid_token},
+        {**refusal, "summary": None},
+        {**refusal, "summary": "unexpected"},
+        {**refusal, "code": "complete"},
+        {**refusal, "reason": " "},
+        {**refusal, "failedFiles": None},
+        {**refusal, "skippedFiles": None},
+        {**refusal, "unresolvedCandidates": None},
+        {**refusal, "unresolvedCandidates": [{}]},
+        {**refusal, "collisions": None},
+        {k: v for k, v in refusal.items() if k != "collisions"},
+        {**refusal, "blockingReferences": []},
     ]
     for bad_payload in bad_payloads:
         server.send_request.return_value = bad_payload

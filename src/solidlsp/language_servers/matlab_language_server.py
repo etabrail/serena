@@ -63,7 +63,6 @@ from solidlsp.ls import (
     SymbolQueryQualifiedNameSelector,
     SymbolQueryResult,
     SymbolQuerySelector,
-    UnresolvedReferenceCandidate,
     UnresolvedSuperclassInfo,
     WorkspaceEditPlan,
 )
@@ -90,7 +89,7 @@ log = logging.getLogger(__name__)
 
 # Environment variable for MATLAB installation path
 MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
-MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 28
+MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 29
 
 
 class MatlabLanguageServer(SolidLanguageServer):
@@ -534,7 +533,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         return 0.0
 
     class _MatlabWireValidators:
-        """Shared primitive wire validators used by non-migrated MATLAB custom endpoints."""
+        """Shared wire validators for MATLAB analysis and mutation results."""
 
         @staticmethod
         def _validate_lsp_range(
@@ -577,41 +576,6 @@ class MatlabLanguageServer(SolidLanguageServer):
                 if not isinstance(item, str):
                     raise SolidLSPException(f"Invalid {rpc_name} response: '{field_name}' must be a list of strings")
                 parsed.append(item)
-            return parsed
-
-        @classmethod
-        def _parse_unresolved_candidates(
-            cls,
-            value: object,
-            *,
-            allow_none: bool = True,
-            rpc_name: str = "matlab/referencesWithStatus",
-        ) -> list[UnresolvedReferenceCandidate]:
-            if value is None:
-                if allow_none:
-                    return []
-                raise SolidLSPException(f"Invalid {rpc_name} response: 'unresolvedCandidates' must be a list")
-            if not isinstance(value, list):
-                raise SolidLSPException(f"Invalid {rpc_name} response: 'unresolvedCandidates' must be a list")
-            parsed: list[UnresolvedReferenceCandidate] = []
-            for raw_item in value:
-                if not isinstance(raw_item, dict) or set(raw_item) != {"uri", "range", "expression", "reason"}:
-                    raise SolidLSPException(f"Invalid {rpc_name} response: malformed unresolved candidate")
-                item = cast(dict[str, Any], raw_item)
-                uri = item.get("uri")
-                expression = item.get("expression")
-                reason = item.get("reason")
-                if not isinstance(uri, str) or not isinstance(expression, str) or not isinstance(reason, str):
-                    raise SolidLSPException(f"Invalid {rpc_name} response: malformed unresolved candidate {item!r}")
-                valid_range = cls._validate_lsp_range(item.get("range"), "unresolvedCandidates", rpc_name=rpc_name, exact_keys=True)
-                parsed.append(
-                    UnresolvedReferenceCandidate(
-                        uri=uri,
-                        range=valid_range,
-                        expression=expression,
-                        reason=reason,
-                    )
-                )
             return parsed
 
     def get_authoritative_mutations(self) -> AuthoritativeMutations:
@@ -1681,7 +1645,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         server-side freshness validation (`matlab/validatePlanFreshness`) or touched-file
         SHA-256 verification.
         """
-        raise SolidLSPException("MATLAB rename requires a freshness-sealed WorkspaceEditPlan. Use plan_rename().")
+        raise SolidLSPException("MATLAB rename requires a source-bound MutationPlan. Use plan_rename().")
 
     def validate_plan_freshness(
         self,

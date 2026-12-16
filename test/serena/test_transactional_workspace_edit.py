@@ -24,10 +24,11 @@ from solidlsp.ls import (
     CommittedSyncFailedError,
     FreshnessResult,
     LSPFileBuffer,
+    MutationPlan,
     MutationPlanToken,
     MutationSyncResult,
     PathReservedError,
-    SafeDeletePlanResult,
+    SafeDeleteRefusal,
     WorkspaceEditPlan,
     WorkspaceEditRollbackError,
 )
@@ -556,7 +557,7 @@ def test_matlab_named_mutation_binds_original_source_and_selector(tmp_path: Path
     assert path.read_bytes() == replacement
 
 
-def _safe_delete_at_declaration(ls: MatlabLanguageServer, relative_path: str) -> SafeDeletePlanResult:
+def _safe_delete_at_declaration(ls: MatlabLanguageServer, relative_path: str) -> MutationPlan | SafeDeleteRefusal:
     snapshot, _ = ls.get_authoritative_navigation().capture_source_view(relative_path)
     target = BoundPositionTarget(source=snapshot, position=NavigationPosition(line=0, character=9))
     return ls.get_authoritative_mutations().plan_safe_delete(target)
@@ -566,13 +567,12 @@ def test_matlab_safe_delete_capability_gate_and_strict_schema_validation(tmp_pat
     target = tmp_path / "unused.m"
     target.write_text("function unused()\nend\n", encoding="utf-8")
 
-    # 1. index_workspace=False -> returns SafeDeletePlanResult(can_delete=False), NEVER None!
+    # refuse locally when workspace indexing is disabled
     ls, server = _make_started_matlab_ls(tmp_path, index_workspace=False)
     disabled_res = _safe_delete_at_declaration(ls, "unused.m")
-    assert isinstance(disabled_res, SafeDeletePlanResult)
-    assert disabled_res.can_delete is False
-    assert disabled_res.status == "unsupported"
-    assert "index_workspace" in (disabled_res.reason or "")
+    assert isinstance(disabled_res, SafeDeleteRefusal)
+    assert disabled_res.code == "unsupported"
+    assert "index_workspace" in disabled_res.reason
 
     # Verify LspApi.safe_delete_symbol refuses cleanly when index_workspace=False and NEVER calls generic delete_symbol()!
     agent = MagicMock()
@@ -601,54 +601,54 @@ def test_matlab_safe_delete_capability_gate_and_strict_schema_validation(tmp_pat
     assert "index_workspace" in msg
     delete_spy.assert_not_called()
 
-    # 2. Strict cross-field schema validation rejects contradictory server responses!
+    # refuse inconsistent plans and unexpected evidence fields
     ls, server = _make_started_matlab_ls(tmp_path, index_workspace=True)
-
-    bad_payloads: list[dict[str, Any]] = [
-        {
-            "canDelete": True,
-            "status": "partial",
-            "workspaceEdit": {"documentChanges": [{"kind": "delete", "uri": target.as_uri()}]},
-            "planToken": {"planId": "p", "editDigest": "a" * 64, "touchedFileHashes": {}},
-        },
-        {
-            "canDelete": True,
-            "status": "complete",
-            "blockingReferences": [
-                {"uri": target.as_uri(), "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}
-            ],
-            "workspaceEdit": {"documentChanges": [{"kind": "delete", "uri": target.as_uri()}]},
-            "planToken": {"planId": "p", "editDigest": "a" * 64, "touchedFileHashes": {}},
-        },
-        {"canDelete": False, "status": "unsupported", "reason": "nope", "workspaceEdit": {"documentChanges": []}},
-        {"canDelete": False, "status": "unsupported", "planToken": {"planId": "p", "editDigest": "a" * 64, "touchedFileHashes": {}}},
-    ]
-    for bad in bad_payloads:
+    planned = {
+        "outcome": "planned",
+        "workspaceEdit": {"documentChanges": [{"kind": "delete", "uri": target.as_uri()}]},
+        "planToken": {"planId": "p", "editDigest": "a" * 64, "touchedFileHashes": {}},
+    }
+    refused = {
+        "outcome": "refused",
+        "code": "unsupported",
+        "reason": "Constructor deletion is forbidden",
+        "blockingReferences": [],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+    }
+    blocker = {"uri": target.as_uri(), "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}
+    for bad in (
+        {**planned, "code": "partial"},
+        {**planned, "blockingReferences": [blocker]},
+        {**refused, "workspaceEdit": planned["workspaceEdit"]},
+        {**refused, "planToken": planned["planToken"]},
+        {**refused, "collisions": []},
+    ):
         server.send_request.return_value = bad
-        with pytest.raises(SolidLSPException):
+        with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation"):
             _safe_delete_at_declaration(ls, "unused.m")
 
     # preserve contract refusals and reference locations
-    server.send_request.return_value = {"canDelete": False, "status": "unsupported", "reason": "Constructor deletion is forbidden"}
+    server.send_request.return_value = refused
     contract_refusal = _safe_delete_at_declaration(ls, "unused.m")
-    assert contract_refusal.can_delete is False
-    assert contract_refusal.status == "unsupported"
+    assert isinstance(contract_refusal, SafeDeleteRefusal)
+    assert contract_refusal.code == "unsupported"
     assert contract_refusal.reason == "Constructor deletion is forbidden"
 
     server.send_request.return_value = {
-        "canDelete": False,
-        "status": "unsupported",
+        **refused,
+        "code": "rejected",
         "reason": "The symbol has references",
-        "blockingReferences": [
-            {"uri": target.as_uri(), "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}
-        ],
+        "blockingReferences": [blocker],
     }
     refused_with_references = _safe_delete_at_declaration(ls, "unused.m")
-    assert refused_with_references.can_delete is False
+    assert isinstance(refused_with_references, SafeDeleteRefusal)
+    assert refused_with_references.code == "rejected"
     assert refused_with_references.reason == "The symbol has references"
     assert len(refused_with_references.blocking_references) == 1
 
-    # 4. InitializeParams advertises workspace.workspaceEdit documentChanges + delete + retryOnContentModified
+    # InitializeParams advertises workspace.workspaceEdit documentChanges + delete + retryOnContentModified
     init_params = ls._create_base_initialize_params()
     ws_edit_cap = init_params["capabilities"]["workspace"]["workspaceEdit"]
     assert ws_edit_cap["documentChanges"] is True
@@ -912,10 +912,9 @@ def test_review_r1_matlab_freshness_and_sync_strict_validation_and_ignore_owner_
     with pytest.raises(SolidLSPException):
         ls.sync_after_workspace_mutation([f.as_uri()])
 
-    # Med #2: empty edits inside canDelete=True rejected!
+    # reject empty text edits in a plan
     server.send_request.return_value = {
-        "canDelete": True,
-        "status": "complete",
+        "outcome": "planned",
         "workspaceEdit": {"documentChanges": [{"textDocument": {"uri": f.as_uri(), "version": None}, "edits": []}]},
         "planToken": {"planId": "pid", "editDigest": "d" * 64, "touchedFileHashes": {}},
     }
@@ -1250,8 +1249,7 @@ def test_review_r3_bom_coordinates_generic_vs_matlab_and_safedelete_op_whitelist
         {"kind": "rename", "oldUri": f_mat.as_uri(), "newUri": (tmp_path / "moved.m").as_uri()},
     ]:
         bad_payload = {
-            "canDelete": True,
-            "status": "complete",
+            "outcome": "planned",
             "workspaceEdit": {"documentChanges": [bad_op]},
             "planToken": {"planId": "p1", "editDigest": "a" * 64, "touchedFileHashes": {}},
         }

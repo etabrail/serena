@@ -29,6 +29,11 @@ _EXTERNAL_TARGET_TEST_NAMES = tuple(
 _MUTATION_TEST_NAMES = (
     "test_runtime_matlab_mutation_planning[rename]",
     "test_runtime_matlab_mutation_planning[safeDelete]",
+    *(
+        f"test_runtime_matlab_mutation_evidence[{operation}-{coverage}]"
+        for operation in ("rename", "safeDelete")
+        for coverage in ("complete", "partial")
+    ),
 )
 
 _SHAPE_MODES = ("sampled", "counts")

@@ -133,7 +133,7 @@ DefinitionResolutionStatus = Literal["resolved", "external", "ambiguous", "unsup
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class UnresolvedReferenceCandidate:
-    """A possible reference that the safe-delete planner could not resolve."""
+    """A possible reference that the mutation planner could not resolve."""
 
     uri: str
     range: ls_types.Range
@@ -692,17 +692,45 @@ class WorkspaceEditPlan:
 
 
 @dataclass(frozen=True)
-class SafeDeletePlanResult:
-    """Structured result from a server-backed safe-delete planner."""
+class MutationPlan(WorkspaceEditPlan):
+    """A server-issued workspace edit with a mandatory freshness token."""
 
-    can_delete: bool
-    status: Literal["complete", "partial", "unsupported"]
-    reason: str | None = None
-    blocking_references: list[ls_types.Location] = dataclasses.field(default_factory=list)
-    failed_files: list[str] = dataclasses.field(default_factory=list)
-    skipped_files: list[str] = dataclasses.field(default_factory=list)
-    unresolved_candidates: list[UnresolvedReferenceCandidate] = dataclasses.field(default_factory=list)
-    plan: WorkspaceEditPlan | None = None
+    plan_token: MutationPlanToken = dataclasses.field()
+
+
+@dataclass(frozen=True, kw_only=True)
+class MutationRefusal:
+    """The decision and evidence for an operation that cannot proceed."""
+
+    code: Literal["partial", "unsupported", "rejected"]
+    reason: str
+    failed_files: tuple[str, ...] = ()
+    skipped_files: tuple[str, ...] = ()
+    unresolved_candidates: tuple[UnresolvedReferenceCandidate, ...] = ()
+
+
+@dataclass(frozen=True, kw_only=True)
+class RenameCollision:
+    """A confirmed conflict with a proposed rename."""
+
+    uri: str
+    kind: str
+    message: str
+    range: ls_types.Range | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class RenameRefusal(MutationRefusal):
+    """A refused rename, including conflicts known even with incomplete coverage."""
+
+    collisions: tuple[RenameCollision, ...] = ()
+
+
+@dataclass(frozen=True, kw_only=True)
+class SafeDeleteRefusal(MutationRefusal):
+    """A refused deletion, including references that would survive the deletion."""
+
+    blocking_references: tuple[ls_types.Location, ...] = ()
 
 
 @dataclass(frozen=True)

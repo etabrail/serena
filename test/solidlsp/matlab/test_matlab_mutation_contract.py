@@ -5,16 +5,20 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from solidlsp.ls import WorkspaceEditPlan
+from solidlsp.ls import MutationPlan
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import BoundNameTarget, BoundPositionTarget, NavigationPosition
 from test.solidlsp.matlab.test_matlab_navigation_contract import (
     _launch_paired_navigation_server,
+    _make_navigation_api,
+    _make_raw_ident,
+    _make_script_code_info,
     _resolve_server_repo_and_harness,
 )
 
@@ -56,12 +60,10 @@ def test_runtime_matlab_mutation_planning(tmp_path: Path, operation: str) -> Non
         nav = ls.get_authoritative_navigation()
         mutations = ls.get_authoritative_mutations()
 
-        def plan(selection: BoundNameTarget | BoundPositionTarget) -> WorkspaceEditPlan:
-            if operation == "rename":
-                return mutations.plan_rename(selection, "freshName")
-            result = mutations.plan_safe_delete(selection)
-            assert result.can_delete and result.plan is not None, result
-            return result.plan
+        def plan(selection: BoundNameTarget | BoundPositionTarget) -> MutationPlan:
+            result = mutations.plan_rename(selection, "freshName") if operation == "rename" else mutations.plan_safe_delete(selection)
+            assert isinstance(result, MutationPlan), result
+            return result
 
         # replace the selected local function at the same position after capture
         previous, _ = nav.capture_source_view(target.name)
@@ -87,7 +89,6 @@ def test_runtime_matlab_mutation_planning(tmp_path: Path, operation: str) -> Non
         # recover from one dependency change and verify the actual edits
         selected = BoundNameTarget(source=snapshot, selector=nav.parse_named_selector("f2"))
         prepared = plan(selected)
-        assert prepared.plan_token is not None
         assert list(prepared.plan_token.touched_file_hashes.values()) == [hashlib.sha256(current).hexdigest()]
         changes = prepared.workspace_edit["documentChanges"]
         assert len(changes) == 1 and "edits" in changes[0]
@@ -129,3 +130,100 @@ def test_runtime_matlab_mutation_planning(tmp_path: Path, operation: str) -> Non
         "planMutation[6]#1:lifecycle_open",
         "planMutation[6]#1:lifecycle_close",
     ]
+
+
+def _caller_code_info(name: str, end_line: int, references: list[dict[str, Any]], inputs: list[str]) -> dict[str, Any]:
+    """Describe a caller with the identifiers that MATLAB reports outside string literals."""
+    info = _make_script_code_info([])
+    info["globalScope"]["functionScopes"].append(
+        {
+            "declarationNameId": {"name": name, "range": [0, 9, 0, 9 + len(name)]},
+            "range": [0, 0, end_line, 3],
+            "isPublic": True,
+            "isPrototype": False,
+            "isConstructor": False,
+            "isStaticMethod": False,
+            "variableDefinitions": [],
+            "variableReferences": [],
+            "functionOrUnboundReferences": references,
+            "globals": [],
+            "nestedScopes": [],
+            "inputArgs": inputs,
+            "outputArgs": [],
+            "argumentsBlocks": [],
+        }
+    )
+    return info
+
+
+@pytest.mark.parametrize("coverage", ["complete", "partial"])
+@pytest.mark.parametrize("operation", ["rename", "safeDelete"])
+def test_runtime_matlab_mutation_evidence(tmp_path: Path, operation: str, coverage: str) -> None:
+    """A conditional import must preserve confirmed conflicts in the same planning response."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    root = tmp_path / "repo"
+    target = root / "+pkgA" / "sharedFn.m"
+    target.parent.mkdir(parents=True)
+    files: list[dict[str, Any]] = []
+
+    def add_file(path: Path, source: str, **details: Any) -> None:
+        path.write_bytes(source.encode())
+        files.append({"uri": path.as_uri(), "source": source, "lifecycleState": "closed", **details})
+
+    # distinguish direct calls from literal dispatch
+    add_file(target, "function sharedFn()\nend\n", pkg="pkgA")
+    add_file(root / "caller.m", "function caller()\n    pkgA.sharedFn();\nend\n")
+    add_file(
+        root / "dynamicCaller.m",
+        "function dynamicCaller()\n    feval('pkgA.sharedFn');\nend\n",
+        codeInfo=_caller_code_info("dynamicCaller", 2, [_make_raw_ident(1, 4, "feval")], []),
+    )
+    if coverage == "partial":
+        # the import and subsequent bare call both depend on the branch
+        info = _caller_code_info("condCaller", 5, [_make_raw_ident(2, 8, "import"), _make_raw_ident(4, 4, "sharedFn")], ["flag"])
+        info["conditionalBlocks"] = [
+            {
+                "range": [1, 4, 3, 7],
+                "startKeywordRange": [1, 4, 1, 6],
+                "endKeywordRange": [3, 4, 3, 7],
+                "middleKeywordRanges": [],
+            }
+        ]
+        add_file(
+            root / "condCaller.m",
+            "function condCaller(flag)\n    if flag\n        import pkgA.sharedFn\n    end\n    sharedFn();\nend\n",
+            codeInfo=info,
+        )
+
+    # exercise the actual editor response over framed stdio
+    ls, stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload={
+            "workspaceRootUri": root.as_uri(),
+            "indexWorkspace": True,
+            "files": files,
+            "pathMap": {"pkgA.sharedFn": target.as_uri()},
+        },
+        stdio_harness=harness,
+        server_package_json=package,
+    )
+    try:
+        ls.start()
+        api = _make_navigation_api(ls)
+        if operation == "rename":
+            message = api.rename_symbol("sharedFn", "+pkgA/sharedFn.m", "movedFn")
+            assert "Collisions (1)" in message and "string_dispatch_reference" in message and "dynamicCaller.m" in message, message
+        else:
+            message = api.safe_delete_symbol("sharedFn", "+pkgA/sharedFn.m")
+            assert "Blocking references (2)" in message and "caller.m" in message and "dynamicCaller.m" in message, message
+        if coverage == "partial":
+            assert "partial" in message and "Unresolved candidates (2)" in message, message
+        else:
+            assert "rejected" in message, message
+        assert target.read_bytes() == b"function sharedFn()\nend\n"
+    finally:
+        ls.stop()
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    assert stats["rpcCounts"] == {"matlab/planMutation": 1}
+    assert stats["planningAttempts"] == [1]

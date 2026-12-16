@@ -131,6 +131,11 @@ REQUIRED_TESTS += (
         f"test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_outgoing_ambiguity[{case}]"
         for case in ("admitted", "ignored")
     ),
+    *(
+        f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_mutation_evidence[{operation}-{coverage}]"
+        for operation in ("rename", "safeDelete")
+        for coverage in ("complete", "partial")
+    ),
 )
 
 REQUIRED_TEST_NAMES: frozenset[str] = frozenset(test_id.split("::")[-1] for test_id in REQUIRED_TESTS)

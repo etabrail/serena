@@ -93,7 +93,15 @@ def test_query_and_named_action_encode_the_same_selection(tmp_path: Path, patter
 
     nav = ls.get_authoritative_navigation()
     target = nav.bind_name_target("Widget.m", pattern)
-    server.send_request.return_value = {"status": "unsupported", "canDelete": False, "reason": "Unavailable"}
+    server.send_request.return_value = {
+        "outcome": "refused",
+        "code": "unsupported",
+        "reason": "Unavailable",
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+        "blockingReferences": [],
+    }
     ls.get_authoritative_mutations().plan_safe_delete(target)
     assert server.send_request.call_args.args[1]["target"]["selector"] == expected
 

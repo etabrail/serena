@@ -20,7 +20,7 @@ from solidlsp.ls_types import SymbolKind
 from solidlsp.symbol_source import SymbolSourceSnapshot, VerifiedSourceView
 
 if TYPE_CHECKING:
-    from solidlsp.ls import SafeDeletePlanResult, WorkspaceEditPlan
+    from solidlsp.ls import MutationPlan, RenameRefusal, SafeDeleteRefusal
 
 
 class SymbolBody(ToStringMixin):
@@ -280,11 +280,11 @@ class AuthoritativeMutations(ABC):
     """Plan complete workspace edits against an explicit source revision."""
 
     @abstractmethod
-    def plan_rename(self, target: BoundSymbolTarget, new_name: str) -> WorkspaceEditPlan:
-        """Plan a rename or raise an error if a safe edit cannot be established."""
+    def plan_rename(self, target: BoundSymbolTarget, new_name: str) -> MutationPlan | RenameRefusal:
+        """Plan a rename or return the reason for refusing the request."""
 
     @abstractmethod
-    def plan_safe_delete(self, target: BoundSymbolTarget) -> SafeDeletePlanResult:
+    def plan_safe_delete(self, target: BoundSymbolTarget) -> MutationPlan | SafeDeleteRefusal:
         """Plan a deletion or return the reason for refusing the request."""
 
 

@@ -12,6 +12,7 @@ Requirements:
 """
 
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -23,6 +24,7 @@ from serena.project import Project
 from serena.symbol import LanguageServerSymbolLocation, LanguageServerSymbolRetriever
 from solidlsp import SolidLanguageServer
 from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+from solidlsp.ls import MutationPlan
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
 from solidlsp.navigation import BoundPositionTarget, NavigationPosition
@@ -884,11 +886,11 @@ class TestMatlabLanguageServerSafeDelete:
 
             # A. Refusals (REPL & MCP parity)
             imp_refusal = api.safe_delete_symbol("importedOnly", "+pkg/importedOnly.m")
-            assert "Cannot delete" in imp_refusal and "impHolder.m" in imp_refusal
+            assert "Cannot safely delete" in imp_refusal and "impHolder.m" in imp_refusal
             assert imp_only_target.exists()
 
             meta_refusal = tool.apply("MetaCls", "MetaCls.m")
-            assert "Cannot delete" in meta_refusal and "metaReader.m" in meta_refusal
+            assert "Cannot safely delete" in meta_refusal and "metaReader.m" in meta_refusal
             assert meta_cls.exists()
 
             helper_primary_refusal = api.safe_delete_symbol("withHelper", "withHelper.m")
@@ -912,7 +914,7 @@ class TestMatlabLanguageServerSafeDelete:
             assert fn_test_file.exists()
 
             via_sub_refusal = api.safe_delete_symbol("BaseStatic/viaSub", "BaseStatic.m")
-            assert "Cannot delete" in via_sub_refusal and "callStatic.m" in via_sub_refusal
+            assert "Cannot safely delete" in via_sub_refusal and "callStatic.m" in via_sub_refusal
 
             via_obj_refusal = api.safe_delete_symbol("BaseStatic/viaObj", "BaseStatic.m")
             assert "Cannot safely delete" in via_obj_refusal and "partial" in via_obj_refusal
@@ -954,22 +956,22 @@ class TestMatlabLanguageServerSafeDelete:
             snapshot, _ = ls.get_authoritative_navigation().capture_source_view("toctouFn.m")
             target = BoundPositionTarget(source=snapshot, position=NavigationPosition(line=0, character=10))
             plan_res = planner.plan_safe_delete(target)
-            assert plan_res.can_delete is True and plan_res.plan is not None
+            assert isinstance(plan_res, MutationPlan)
             sneaky_caller = repo_root / "sneakyCaller.m"
             sneaky_caller.write_text("function sneakyCaller()\n    toctouFn();\nend\n", encoding="utf-8")
             editor = api._create_ls_code_editor()
             with pytest.raises(ValueError, match="Mutation plan is stale"):
-                editor._apply_workspace_edit_plan(ls, plan_res.plan)
+                editor._apply_workspace_edit_plan(ls, plan_res)
             assert toctou_fn.exists()
             sneaky_caller.unlink()
             project.ls_sync_file_system_changes()
 
             # D. Active concurrent buffer (ref_count > 0) refuses cleanly before writing any byte
             plan_res_2 = planner.plan_safe_delete(target)
-            assert plan_res_2.can_delete is True and plan_res_2.plan is not None
+            assert isinstance(plan_res_2, MutationPlan)
             with ls.open_file("toctouFn.m"):
                 with pytest.raises(ValueError, match="still open"):
-                    editor._apply_workspace_edit_plan(ls, plan_res_2.plan)
+                    editor._apply_workspace_edit_plan(ls, plan_res_2)
             assert toctou_fn.exists()
         finally:
             agent.on_shutdown()
@@ -1010,7 +1012,6 @@ class TestMatlabLanguageServerRename:
         from serena.config.serena_config import ProjectConfig, RegisteredProject
         from serena.repl.api.lsp_api import LspApi
         from serena.tools.symbol_tools import RenameSymbolTool
-        from solidlsp.ls_exceptions import SolidLSPException
 
         repo_root = tmp_path / "matlab_wave6_repo"
         repo_root.mkdir()
@@ -1158,20 +1159,16 @@ class TestMatlabLanguageServerRename:
             tool = agent.get_tool(RenameSymbolTool)
             editor = api._create_ls_code_editor()
 
-            # A. Refusals: built-in `disp`, Step 6 `private/` capture, static `loadobj`, `+PropBox/nsClash.m`
-            with pytest.raises(SolidLSPException, match=r"built-in|builtin"):
-                api.rename_symbol("rootTarget", "rootTarget.m", "disp")
+            # surface conflicts with built-ins, private functions and class members
+            for symbol, path, new_name, reason in (
+                ("rootTarget", "rootTarget.m", "disp", "built-in|builtin"),
+                ("rootTarget", "rootTarget.m", "shadowedName", "private|Step 6"),
+                ("PropBox/loadobj", "PropBox.m", "customLoad", "lifecycle|loadobj|contract"),
+                ("PropBox/safeStatic", "PropBox.m", "nsClash", "nsClash|namespace|shadow"),
+            ):
+                refusal = api.rename_symbol(symbol, path, new_name)
+                assert "Cannot safely rename" in refusal and re.search(reason, refusal), refusal
             assert root_target.exists()
-
-            with pytest.raises(SolidLSPException, match=r"private|Step 6"):
-                api.rename_symbol("rootTarget", "rootTarget.m", "shadowedName")
-            assert root_target.exists()
-
-            with pytest.raises(SolidLSPException, match=r"lifecycle|loadobj|contract"):
-                api.rename_symbol("PropBox/loadobj", "PropBox.m", "customLoad")
-
-            with pytest.raises(SolidLSPException, match=r"nsClash|namespace|shadow"):
-                api.rename_symbol("PropBox/safeStatic", "PropBox.m", "nsClash")
 
             # B. Legal Step 2 exact & Step 5 wildcard outranking `private/newFn.m` + `import('pkg.oldFn')` + astral UTF-16!
             pkg_res = tool.apply("oldFn", "+pkg/oldFn.m", "newFn")
@@ -1232,6 +1229,7 @@ class TestMatlabLanguageServerRename:
             p_plan = planner.plan_rename(
                 BoundPositionTarget(source=snapshot, position=NavigationPosition(line=1, character=16)), "cachedVal"
             )
+            assert isinstance(p_plan, MutationPlan)
             editor._apply_workspace_edit_plan(ls, p_plan)
             p_after = persist_file.read_text(encoding="utf-8")
             assert "persistent cachedVal" in p_after
@@ -1242,6 +1240,7 @@ class TestMatlabLanguageServerRename:
             t_plan = planner.plan_rename(
                 BoundPositionTarget(source=snapshot, position=NavigationPosition(line=0, character=14)), "toctouRenameV2"
             )
+            assert isinstance(t_plan, MutationPlan)
             sneaky = repo_root / "sneakyRenameCaller.m"
             sneaky.write_text("function sneakyRenameCaller()\n    toctouRename(1);\nend\n", encoding="utf-8")
             with pytest.raises(ValueError, match="Mutation plan is stale"):
@@ -1271,10 +1270,9 @@ class TestMatlabLanguageServerRename:
             disabled_api = LspApi(disabled_agent)
             disabled_tool = disabled_agent.get_tool(RenameSymbolTool)
 
-            with pytest.raises(SolidLSPException, match="index_workspace"):
-                disabled_api.rename_symbol("toctouRename", "toctouRename.m", "toctouRenameV2")
-            with pytest.raises(SolidLSPException, match="index_workspace"):
-                disabled_tool.apply("toctouRename", "toctouRename.m", "toctouRenameV2")
+            for rename in (disabled_api.rename_symbol, disabled_tool.apply):
+                refusal = rename("toctouRename", "toctouRename.m", "toctouRenameV2")
+                assert "Cannot safely rename" in refusal and "index_workspace" in refusal
             assert toctou_rename.exists()
         finally:
             disabled_agent.on_shutdown()

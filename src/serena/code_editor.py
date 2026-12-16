@@ -26,7 +26,9 @@ from solidlsp import SolidLanguageServer, ls_types
 from solidlsp.ls import (
     CommittedSyncFailedError,
     LSPFileBuffer,
-    SafeDeletePlanResult,
+    MutationPlan,
+    RenameRefusal,
+    SafeDeleteRefusal,
     WorkspaceEditPlan,
     WorkspaceEditRollbackError,
 )
@@ -1840,48 +1842,52 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         apply_res = self._apply_workspace_edit_plan(lang_server, WorkspaceEditPlan(workspace_edit=workspace_edit))
         return len(apply_res.executed_operations)
 
+    def _format_mutation_refusal(self, name_path: str, refusal: RenameRefusal | SafeDeleteRefusal) -> str:
+        """Describe a refused mutation with confirmed conflicts and evidence of incomplete coverage."""
+        action = "rename" if isinstance(refusal, RenameRefusal) else "delete"
+        details = [f"Cannot safely {action} {name_path} ({refusal.code}). {refusal.reason}"]
+
+        # identify confirmed conflicts even if other sites remain unresolved
+        if isinstance(refusal, SafeDeleteRefusal) and refusal.blocking_references:
+            file_to_lines: dict[str, list[int]] = defaultdict(list)
+            for ref in refusal.blocking_references:
+                path = ref["relativePath"] or ref["absolutePath"]
+                file_to_lines[path].append(ref["range"]["start"]["line"])
+            details.append(
+                f"Blocking references ({len(refusal.blocking_references)}) by zero-based line {json.dumps(dict(file_to_lines), ensure_ascii=False)}"
+            )
+        if isinstance(refusal, RenameRefusal) and refusal.collisions:
+            details.append(f"Collisions ({len(refusal.collisions)})")
+            for collision in refusal.collisions[:5]:
+                absolute_path = PathUtils.uri_to_path(collision.uri)
+                location = PathUtils.get_relative_path(absolute_path, self.project_root) or absolute_path
+                if collision.range is not None:
+                    location += f":{collision.range['start']['line'] + 1}"
+                details.append(f"[{collision.kind}] {location} {collision.message}")
+
+        # show search limitations independently of the confirmed locations
+        if refusal.failed_files:
+            details.append(f"Failed files ({len(refusal.failed_files)}) {', '.join(refusal.failed_files[:5])}")
+        if refusal.skipped_files:
+            details.append(f"Skipped files ({len(refusal.skipped_files)}) {', '.join(refusal.skipped_files[:5])}")
+        if refusal.unresolved_candidates:
+            candidate = refusal.unresolved_candidates[0]
+            details.append(
+                f"Unresolved candidates ({len(refusal.unresolved_candidates)}) including {candidate.expression}. {candidate.reason}"
+            )
+        return "\n".join(details)
+
     def apply_safe_delete_plan(
         self,
         lang_server: SolidLanguageServer,
         symbol_name_path: str,
-        plan_result: SafeDeletePlanResult,
+        plan_result: MutationPlan | SafeDeleteRefusal,
     ) -> str:
-        """
-        Applies a server-returned :class:`SafeDeletePlanResult` (or formats its structured refusal).
-        """
-        if not plan_result.can_delete:
-            if plan_result.blocking_references:
-                file_to_lines: dict[str, list[int]] = defaultdict(list)
-                for ref_loc in plan_result.blocking_references:
-                    ref_rel = ref_loc.get("relativePath")
-                    if ref_rel is None:
-                        uri = ref_loc.get("uri")
-                        if isinstance(uri, str):
-                            try:
-                                ref_rel = self._relative_path_from_uri(uri)
-                            except Exception:
-                                ref_rel = uri
-                    if ref_rel is not None:
-                        file_to_lines[ref_rel].append(ref_loc["range"]["start"]["line"])
-                if file_to_lines:
-                    return f"Cannot delete, the symbol {symbol_name_path} is referenced in: {json.dumps(dict(file_to_lines))}"
-            reason_parts: list[str] = []
-            if plan_result.reason:
-                reason_parts.append(plan_result.reason)
-            if plan_result.failed_files:
-                reason_parts.append(f"failed files: {', '.join(plan_result.failed_files[:5])}")
-            if plan_result.skipped_files:
-                reason_parts.append(f"skipped files: {', '.join(plan_result.skipped_files[:5])}")
-            if plan_result.unresolved_candidates:
-                first_cand = plan_result.unresolved_candidates[0]
-                reason_parts.append(f"unresolved candidate ({first_cand.expression}): {first_cand.reason}")
-            detail = "; ".join(reason_parts) if reason_parts else f"status was {plan_result.status}"
-            return f"Cannot safely delete {symbol_name_path} ({plan_result.status}): {detail}"
+        """Apply a verified deletion plan or report the reason for refusing deletion."""
+        if isinstance(plan_result, SafeDeleteRefusal):
+            return self._format_mutation_refusal(symbol_name_path, plan_result)
 
-        if plan_result.plan is None:
-            raise ValueError(f"Language server returned can_delete=True without a WorkspaceEditPlan for {symbol_name_path}.")
-
-        apply_res = self._apply_workspace_edit_plan(lang_server, plan_result.plan)
+        apply_res = self._apply_workspace_edit_plan(lang_server, plan_result)
         if not apply_res.executed_operations:
             raise ValueError(f"Safe delete of '{symbol_name_path}' resulted in no executed filesystem operations.")
         ops_summary = ", ".join(apply_res.executed_operations)
@@ -1944,6 +1950,8 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         if mutations is not None:
             target = self._bind_mutation_target(lang_server, relative_path, name_path)
             plan = mutations.plan_rename(target, new_name)
+            if isinstance(plan, RenameRefusal):
+                return self._format_mutation_refusal(name_path, plan)
         else:
             # use the editor's standard LSP rename for servers without a mutation planner
             symbol = self._find_unique_symbol(name_path, relative_path)
