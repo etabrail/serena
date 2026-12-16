@@ -34,6 +34,7 @@ from serena.util.file_system import is_symlink_or_junction
 from solidlsp import ls_types
 from solidlsp.language_servers.matlab_field_analysis import MatlabFieldAnalysisDecoder
 from solidlsp.language_servers.matlab_mutation import MatlabAuthoritativeMutations
+from solidlsp.language_servers.matlab_mutation_policy import MatlabMutationPolicy
 from solidlsp.language_servers.matlab_navigation import MatlabAuthoritativeNavigation
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.language_servers.matlab_symbol_query import MatlabSymbolQuery
@@ -41,14 +42,16 @@ from solidlsp.ls import (
     CatalogSymbolRecord,
     DefinitionLocationsResult,
     FieldPathUsagesResult,
-    FreshnessResult,
     ImplementationLocationsResult,
     LanguageServerDependencyProvider,
     LSPFileBuffer,
     MutationPlan,
-    MutationSyncResult,
+    MutationSynced,
+    MutationSyncFailure,
     ReferenceLocationsResult,
+    SealedPlan,
     SolidLanguageServer,
+    StalePlan,
     StructShapeResult,
     StructShapeSiteMode,
     SymbolBody,
@@ -82,7 +85,7 @@ log = logging.getLogger(__name__)
 
 # Environment variable for MATLAB installation path
 MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
-MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 31
+MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 32
 
 
 class MatlabLanguageServer(SolidLanguageServer):
@@ -907,10 +910,10 @@ class MatlabLanguageServer(SolidLanguageServer):
         """
         raise SolidLSPException("MATLAB rename requires a source-bound MutationPlan. Use plan_rename().")
 
-    def validate_plan_freshness(
-        self,
-        plan: MutationPlan,
-    ) -> FreshnessResult:
+    def admit_mutation_plan(self, plan: MutationPlan) -> None:
+        MatlabMutationPolicy(self).admit_plan(plan)
+
+    def validate_plan_freshness(self, plan: MutationPlan) -> SealedPlan | StalePlan:
         """Seals a MATLAB mutation plan via ``matlab/validatePlanFreshness`` before writing."""
         self._require_protocol_session()
 
@@ -923,77 +926,16 @@ class MatlabLanguageServer(SolidLanguageServer):
         if digest != plan.plan_token.edit_digest:
             raise SolidLSPException("MATLAB workspace edit does not match the plan's editDigest.")
 
-        response = self.server.send_request(
-            "matlab/validatePlanFreshness",
-            {
-                "planId": plan.plan_token.plan_id,
-                "editDigest": digest,
-            },
-        )
-        if not isinstance(response, dict):
-            raise SolidLSPException(f"Invalid matlab/validatePlanFreshness response (expected object, got {type(response).__name__})")
-        payload = cast(dict[str, Any], response)
-        fresh = payload.get("fresh")
-        if type(fresh) is not bool:
-            raise SolidLSPException("Invalid matlab/validatePlanFreshness response: 'fresh' must be a boolean")
+        policy = MatlabMutationPolicy(self)
+        response = self.server.send_request(policy.FRESHNESS, {"planId": plan.plan_token.plan_id, "editDigest": digest})
+        return policy.decode_freshness(response, plan.plan_token.plan_id)
 
-        # accept only a seal for the submitted plan or a stale result with a reason
-        if fresh:
-            if set(payload) != {"fresh", "sealedPlanId"} or payload["sealedPlanId"] != plan.plan_token.plan_id:
-                raise SolidLSPException("Invalid matlab/validatePlanFreshness response: expected a seal for the submitted plan")
-            return FreshnessResult(fresh=True, sealed_plan_id=plan.plan_token.plan_id)
-
-        reason = payload.get("reason")
-        if payload.keys() - {"fresh", "reason", "staleUris"} or not isinstance(reason, str) or not reason.strip():
-            raise SolidLSPException("Invalid matlab/validatePlanFreshness response: expected a stale result with a reason")
-        stale_uris = self._MatlabWireValidators._parse_string_list(
-            payload.get("staleUris", []), "staleUris", allow_none=False, rpc_name="matlab/validatePlanFreshness"
-        )
-        return FreshnessResult(fresh=False, reason=reason, stale_uris=stale_uris)
-
-    def sync_after_workspace_mutation(self, changed_uris: list[str]) -> MutationSyncResult:
-        """Awaits MATLAB LS post-mutation `rehash` and indexing convergence via ``matlab/syncAfterWorkspaceMutation``."""
+    def sync_after_workspace_mutation(self, changed_uris: list[str]) -> MutationSynced | MutationSyncFailure:
+        """Wait for the MATLAB path and index to reflect the final filesystem state."""
         self._require_protocol_session()
-
-        response = self.server.send_request(
-            "matlab/syncAfterWorkspaceMutation",
-            {"changedUris": list(changed_uris)},
-        )
-        if not isinstance(response, dict):
-            raise SolidLSPException(f"Invalid matlab/syncAfterWorkspaceMutation response (expected object, got {type(response).__name__})")
-        payload = cast(dict[str, Any], response)
-        synced = payload.get("synced")
-        if type(synced) is not bool:
-            raise SolidLSPException("Invalid matlab/syncAfterWorkspaceMutation response: 'synced' must be a boolean")
-
-        workspace_epoch = payload.get("workspaceEpoch")
-        if workspace_epoch is not None and type(workspace_epoch) is not int:
-            raise SolidLSPException("Invalid matlab/syncAfterWorkspaceMutation response: 'workspaceEpoch' must be an int")
-        path_epoch = payload.get("pathEpoch")
-        if path_epoch is not None and type(path_epoch) is not int:
-            raise SolidLSPException("Invalid matlab/syncAfterWorkspaceMutation response: 'pathEpoch' must be an int")
-        failed_uris = self._MatlabWireValidators._parse_string_list(payload["failedUris"], "failedUris") if "failedUris" in payload else []
-        reason: str | None = None
-        if "reason" in payload:
-            raw_reason = payload.get("reason")
-            if not isinstance(raw_reason, str) or not raw_reason:
-                raise SolidLSPException("Invalid matlab/syncAfterWorkspaceMutation response: 'reason' must be a non-empty string")
-            reason = raw_reason
-
-        if synced:
-            if failed_uris or reason is not None:
-                raise SolidLSPException("Invalid matlab/syncAfterWorkspaceMutation response: synced=True cannot carry failedUris or reason")
-        else:
-            if reason is None:
-                raise SolidLSPException("Invalid matlab/syncAfterWorkspaceMutation response: synced=False requires a non-empty 'reason'")
-
-        return MutationSyncResult(
-            synced=synced,
-            workspace_epoch=workspace_epoch,
-            path_epoch=path_epoch,
-            failed_uris=failed_uris,
-            reason=reason,
-        )
+        policy = MatlabMutationPolicy(self)
+        response = self.server.send_request(policy.SYNC, {"changedUris": list(changed_uris)})
+        return policy.decode_sync(response)
 
     def stop(self, shutdown_timeout: float = 2.0) -> None:
         """Stop the MATLAB language server process and clear protocol readiness."""

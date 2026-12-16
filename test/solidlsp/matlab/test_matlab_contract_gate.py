@@ -39,6 +39,18 @@ _MUTATION_TEST_NAMES = (
         for operation in ("rename", "safeDelete")
         for case in ("admitted", "mixed", "hidden-only", "conditional", "skipped", "limit")
     ),
+    *(
+        f"test_runtime_matlab_mutation_transaction[{case}]"
+        for case in (
+            "write-admitted",
+            "write-hidden",
+            "destination-hidden",
+            "stale-admitted",
+            "stale-hidden",
+            "sync-admitted",
+            "sync-hidden",
+        )
+    ),
 )
 
 _SHAPE_MODES = ("sampled", "counts")

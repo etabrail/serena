@@ -27,8 +27,10 @@ from solidlsp.ls import (
     CommittedSyncFailedError,
     LSPFileBuffer,
     MutationPlan,
+    MutationSyncFailure,
     RenameRefusal,
     SafeDeleteRefusal,
+    StalePlan,
     WorkspaceEditPlan,
     WorkspaceEditRollbackError,
 )
@@ -913,11 +915,11 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
 
         all_changed_uris = list(dict.fromkeys([*deleted_uris, *created_uris, *changed_uris]))
         sync_res = lang_server.sync_after_workspace_mutation(all_changed_uris)
-        if not sync_res.synced:
+        if isinstance(sync_res, MutationSyncFailure):
             raise CommittedSyncFailedError(
                 executed_operations=[],
-                failed_uris=list(sync_res.failed_uris) if sync_res.failed_uris else all_changed_uris,
-                reason=sync_res.reason or "Post-mutation server synchronization failed.",
+                failed_uris=list(sync_res.failed_uris),
+                reason=sync_res.describe(),
             )
         return all_changed_uris
 
@@ -938,6 +940,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         # isolate mutable edits and hashes so the transaction executes exactly what it validates
         if isinstance(plan, MutationPlan):
             plan = deepcopy(plan)
+            lang_server.admit_mutation_plan(plan)
         allowed_roots = self._get_allowed_roots(lang_server)
         ops = self._parse_workspace_edit_ops(plan.workspace_edit, allowed_roots)
         if not ops:
@@ -976,11 +979,8 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             expected_hashes_by_norm: dict[str, str] | None = None
             if isinstance(plan, MutationPlan):
                 freshness = lang_server.validate_plan_freshness(plan)
-                if not freshness.fresh:
-                    stale_suffix = f" (stale: {', '.join(freshness.stale_uris)})" if freshness.stale_uris else ""
-                    raise ValueError(
-                        f"Mutation plan is stale and was not applied: {freshness.reason or 'workspace state changed'}{stale_suffix}"
-                    )
+                if isinstance(freshness, StalePlan):
+                    raise ValueError(f"Mutation plan is stale and was not applied: {freshness.describe()}")
 
                 expected_hashes_by_norm = {}
                 for touched_uri, expected_sha in plan.plan_token.touched_file_hashes.items():
@@ -1780,7 +1780,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 combined_reason = "; ".join([sync_err.reason, *cleanup_errors]) if cleanup_errors else sync_err.reason
                 raise CommittedSyncFailedError(
                     executed_operations=executed_ops_desc,
-                    failed_uris=list(sync_err.failed_uris) if sync_err.failed_uris else derived_retry_uris,
+                    failed_uris=sync_err.failed_uris,
                     reason=combined_reason,
                 ) from (post_commit_cause or sync_err)
             except BaseException as sync_exc:

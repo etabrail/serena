@@ -9,8 +9,9 @@ from typing import Any
 
 import pytest
 
-from solidlsp.ls import MutationPlan
+from solidlsp.ls import CommittedSyncFailedError, MutationPlan, SealedPlan, StalePlan
 from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import BoundNameTarget, BoundPositionTarget, NavigationPosition
@@ -96,7 +97,7 @@ def test_runtime_matlab_mutation_planning(tmp_path: Path, operation: str) -> Non
         assert len(edits) == 1
         assert edits[0]["newText"] == ("freshName" if operation == "rename" else "")
         assert edits[0]["range"]["start"] == {"line": 3, "character": 9 if operation == "rename" else 0}
-        assert ls.validate_plan_freshness(prepared).fresh
+        assert isinstance(ls.validate_plan_freshness(prepared), SealedPlan)
 
         # exhaust both attempts in a single planning RPC
         with pytest.raises(SolidLSPException) as exhausted:
@@ -115,7 +116,7 @@ def test_runtime_matlab_mutation_planning(tmp_path: Path, operation: str) -> Non
         # detect a file created after planning even without a watcher notification
         pending = plan(selected)
         (repo / "added.m").write_bytes(b"function added()\nend\n")
-        assert not ls.validate_plan_freshness(pending).fresh
+        assert isinstance(ls.validate_plan_freshness(pending), StalePlan)
         assert target.read_bytes() == current
     finally:
         ls.stop()
@@ -294,3 +295,109 @@ def test_runtime_matlab_mutation_admission(tmp_path: Path, operation: str, case:
         assert "partial" in message and "Unresolved candidates (2)" in message and "hidden=2" in message, message
     else:
         assert "rejected" in message, message
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["write-admitted", "write-hidden", "destination-hidden", "stale-admitted", "stale-hidden", "sync-admitted", "sync-hidden"],
+)
+def test_runtime_matlab_mutation_transaction(tmp_path: Path, case: str) -> None:
+    """Apply project rules to planned writes, stale dependencies and post-commit diagnostics."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    stage, visibility = case.split("-")
+    root = tmp_path / "repo"
+    extra = tmp_path / "extra"
+    ignored = extra / "ignored"
+    target = root / "+pkgA" / "sharedFn.m"
+    destination = target.with_name("movedFn.m")
+    caller = (ignored if stage == "write" else root) / "caller.m"
+    dependency = ignored / "dependency.m"
+    target.parent.mkdir(parents=True)
+    ignored.mkdir(parents=True)
+
+    # include the second workspace in the server's analysis independently of the editor's ignore rules
+    sources = {
+        target: "function sharedFn()\nend\n",
+        caller: "function caller()\n    pkgA.sharedFn();\nend\n",
+        dependency: "function dependency()\nend\n",
+    }
+    files: list[dict[str, Any]] = []
+    for path, source in sources.items():
+        path.write_bytes(source.encode())
+        spec = {"uri": path.as_uri(), "source": source, "lifecycleState": "closed"}
+        if path == target:
+            spec["pkg"] = "pkgA"
+        files.append(spec)
+    fixture: dict[str, Any] = {
+        "workspaceRootUri": root.as_uri(),
+        "workspaceFolderUris": [root.as_uri(), extra.as_uri()],
+        "indexWorkspace": True,
+        "files": files,
+        "pathMap": {"pkgA.sharedFn": target.as_uri()},
+    }
+    changed = "function dependency()\n    x = 1;\nend\n"
+    if stage == "stale":
+        fixture["mutations"] = [
+            {"trigger": "validatePlanFreshness", "onCall": 1, "kind": "bound_input_disk", "uri": dependency.as_uri(), "source": changed}
+        ]
+    if stage == "sync":
+        fixture["syncFailedUris"] = [dependency.as_uri()]
+    ignored_paths = ["**/movedFn.m"] if stage == "destination" else ["ignored/**"]
+    ls, stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload=fixture,
+        stdio_harness=harness,
+        server_package_json=package,
+        ignored_paths=ignored_paths if visibility == "hidden" else [],
+    )
+    try:
+        ls.start()
+        api = _make_navigation_api(ls)
+        project = api._get_project()
+        project.language_server_manager = None
+        project.project_config.encoding = "utf-8"
+
+        # run the editor's transaction across the planning, freshness and synchronization requests
+        def rename() -> str:
+            return api.rename_symbol("sharedFn", "+pkgA/sharedFn.m", "movedFn")
+
+        if case == "write-admitted":
+            assert "Successfully renamed" in rename()
+        else:
+            if stage == "sync":
+                with pytest.raises(CommittedSyncFailedError) as committed:
+                    rename()
+                message = str(committed.value)
+                retry_paths = [Path(PathUtils.uri_to_path(uri)) for uri in committed.value.failed_uris]
+                assert retry_paths == ([dependency] if visibility == "admitted" else [])
+            else:
+                expected = "Mutation plan is stale" if stage == "stale" else "Mutation refused"
+                with pytest.raises(ValueError, match=expected) as refused:
+                    rename()
+                message = str(refused.value)
+            if visibility == "hidden":
+                hidden = {"write": caller, "destination": destination}.get(stage, dependency)
+                assert "hidden=1" in message and hidden.name not in message and "ignored/" not in message.replace("\\", "/"), message
+            else:
+                assert dependency.name in message, message
+            assert "file://" not in message and str(tmp_path) not in message, message
+    finally:
+        ls.stop()
+
+    # the editor must preserve the committed rename even if synchronization fails
+    expected_calls = {"matlab/planMutation": 1}
+    if stage in ("stale", "sync") or case == "write-admitted":
+        expected_calls["matlab/validatePlanFreshness"] = 1
+    if stage == "sync" or case == "write-admitted":
+        expected_calls["matlab/syncAfterWorkspaceMutation"] = 1
+        assert not target.exists()
+        assert destination.read_bytes() == sources[target].replace("sharedFn", "movedFn").encode()
+        assert caller.read_bytes() == sources[caller].replace("sharedFn", "movedFn").encode()
+    else:
+        assert not destination.exists()
+        assert target.read_bytes() == sources[target].encode()
+        assert caller.read_bytes() == sources[caller].encode()
+    assert dependency.read_bytes() == (changed if stage == "stale" else sources[dependency]).encode()
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    assert stats["rpcCounts"] == expected_calls

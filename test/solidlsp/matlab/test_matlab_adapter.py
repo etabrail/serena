@@ -16,8 +16,10 @@ from solidlsp.ls import (
     ImplementationLocationsResult,
     MutationPlan,
     MutationPlanToken,
+    MutationSynced,
     RenameRefusal,
     SafeDeleteRefusal,
+    SealedPlan,
 )
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
@@ -346,7 +348,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 31}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 32}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -2302,23 +2304,27 @@ def test_matlab_plan_rename_valid_plan_and_freshness(tmp_path: pathlib.Path) -> 
     )
 
     # Freshness and mutation barrier work under the validated protocol session
-    server.send_request.return_value = {"fresh": True, "sealedPlanId": "rename-plan-1"}
+    server.send_request.return_value = {"outcome": "fresh", "sealedPlanId": "rename-plan-1"}
     fresh = ls.validate_plan_freshness(plan)
     server.send_request.assert_called_with("matlab/validatePlanFreshness", {"planId": "rename-plan-1", "editDigest": digest})
-    assert fresh.fresh is True
+    assert isinstance(fresh, SealedPlan)
     assert fresh.sealed_plan_id == "rename-plan-1"
 
-    server.send_request.return_value = {"synced": True, "workspaceEpoch": 2, "pathEpoch": 3}
+    server.send_request.return_value = {"outcome": "synced", "workspaceEpoch": 2, "pathEpoch": 3}
     sync = ls.sync_after_workspace_mutation([old_file.as_uri(), new_file.as_uri()])
-    assert sync.synced is True
+    assert isinstance(sync, MutationSynced)
+    assert (sync.workspace_epoch, sync.path_epoch) == (2, 3)
 
 
 @pytest.mark.parametrize(
     "response",
     [
-        {"fresh": True, "sealedPlanId": "p1", "closedPlanningUris": []},
-        {"fresh": True, "sealedPlanId": "p1", "staleUris": []},
-        {"fresh": False, "reason": "changed", "staleUris": None},
+        {"outcome": "fresh", "sealedPlanId": "p1", "affectedUris": []},
+        {"outcome": "fresh", "sealedPlanId": "another-plan"},
+        {"outcome": "stale", "reasonCode": "workspace_changed", "affectedUris": None},
+        {"outcome": "stale", "reasonCode": "workspace_changed", "affectedUris": [], "reason": "changed"},
+        {"outcome": "stale", "reasonCode": "sync_failed", "affectedUris": []},
+        {"outcome": "stale", "reasonCode": "file_set_changed", "affectedUris": ["relative.m"]},
     ],
 )
 def test_matlab_freshness_requires_exact_result(tmp_path: pathlib.Path, response: dict[str, Any]) -> None:
@@ -2331,6 +2337,24 @@ def test_matlab_freshness_requires_exact_result(tmp_path: pathlib.Path, response
     server.send_request.return_value = response
     with pytest.raises(SolidLSPException, match="Invalid matlab/validatePlanFreshness"):
         ls.validate_plan_freshness(plan)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"outcome": "synced", "workspaceEpoch": 1},
+        {"outcome": "synced", "workspaceEpoch": True, "pathEpoch": 1},
+        {"outcome": "synced", "workspaceEpoch": 2, "pathEpoch": 1, "affectedUris": []},
+        {"outcome": "failed", "reasonCode": "index_mismatch", "affectedUris": [], "reason": "failed"},
+        {"outcome": "failed", "reasonCode": "plan_inactive", "affectedUris": []},
+        {"outcome": "failed", "reasonCode": "index_incomplete", "affectedUris": ["relative.m"]},
+    ],
+)
+def test_matlab_sync_requires_exact_result(tmp_path: pathlib.Path, response: dict[str, Any]) -> None:
+    ls, server, root = _setup_mutation_server(tmp_path)
+    server.send_request.return_value = response
+    with pytest.raises(SolidLSPException, match="Invalid matlab/syncAfterWorkspaceMutation"):
+        ls.sync_after_workspace_mutation([(root / "demo.m").as_uri()])
 
 
 def test_matlab_seals_canonical_unicode_edit(tmp_path: pathlib.Path) -> None:
@@ -2358,8 +2382,8 @@ def test_matlab_seals_canonical_unicode_edit(tmp_path: pathlib.Path) -> None:
         },
         plan_token=MutationPlanToken(plan_id="p1", edit_digest="883fad8163247a3f9ba5ee5e77e4319fd69103a48667ff3f2f702bb0dbf5414d"),
     )
-    server.send_request.return_value = {"fresh": True, "sealedPlanId": "p1"}
-    assert ls.validate_plan_freshness(plan).fresh
+    server.send_request.return_value = {"outcome": "fresh", "sealedPlanId": "p1"}
+    assert isinstance(ls.validate_plan_freshness(plan), SealedPlan)
 
 
 @pytest.mark.parametrize("extra_at", ["range", "start", "end"])

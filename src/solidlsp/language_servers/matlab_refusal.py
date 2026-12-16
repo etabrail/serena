@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast, get_args
 
 from solidlsp.language_servers.matlab_diagnostics import MatlabCandidateDiagnostics, MatlabFileDiagnostics
+from solidlsp.language_servers.matlab_mutation_policy import MatlabMutationPolicy
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls import (
     BlockingReference,
@@ -155,6 +156,7 @@ class MatlabMutationRefusal:
     def __init__(self, ls: MatlabLanguageServer, method: str) -> None:
         self._ls = ls
         self._method = method
+        self._policy = MatlabMutationPolicy(ls)
 
     @classmethod
     def indexing_disabled(cls, operation: Literal["rename", "safeDelete"]) -> RenameRefusal | SafeDeleteRefusal:
@@ -276,7 +278,7 @@ class MatlabMutationRefusal:
         blockers: list[BlockingReference] = []
         collisions: list[RenameCollision] = []
         for conflict in conflicts:
-            _, path, rejection = self._ls._normalize_workspace_file_uri(conflict.uri, require_exists=True)
+            path, rejection = self._policy.diagnostic_path(conflict.uri, require_exists=True)
             if rejection is not None or path is None:
                 dropped.append(rejection or "invalid_item")
                 continue
@@ -285,7 +287,7 @@ class MatlabMutationRefusal:
                 continue
             related = None
             if conflict.related_uri is not None:
-                _, related, rejection = self._ls._normalize_workspace_file_uri(conflict.related_uri, require_exists=True)
+                related, rejection = self._policy.diagnostic_path(conflict.related_uri, require_exists=True)
                 if rejection is not None or related is None:
                     dropped.append(rejection or "invalid_item")
                     continue

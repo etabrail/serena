@@ -600,8 +600,8 @@ class CommittedSyncFailedError(SolidLSPException):
         self.failed_uris = failed_uris
         self.reason = reason
         super().__init__(
-            f"Workspace edit committed to disk ({len(executed_operations)} operation(s): {', '.join(executed_operations)}), "
-            f"but post-commit language server synchronization failed: {reason} (retryable URIs: {', '.join(failed_uris)})"
+            f"Workspace edit committed to disk ({len(executed_operations)} operation(s)), "
+            f"but post-commit language server synchronization failed: {reason}"
         )
 
 
@@ -693,25 +693,45 @@ class SafeDeleteRefusal(MutationRefusal):
     blocking_references: tuple[BlockingReference, ...] = ()
 
 
-@dataclass(frozen=True)
-class FreshnessResult:
-    """Result of server-side plan freshness validation."""
+@dataclass(frozen=True, kw_only=True)
+class SealedPlan:
+    """A plan whose identity and workspace evidence have been verified."""
 
-    fresh: bool
-    sealed_plan_id: str | None = None
-    reason: str | None = None
-    stale_uris: list[str] = dataclasses.field(default_factory=list)
+    sealed_plan_id: str
 
 
-@dataclass(frozen=True)
-class MutationSyncResult:
-    """Result of server-side post-mutation synchronization barrier."""
+@dataclass(frozen=True, kw_only=True)
+class _MutationFailure:
+    """Only admitted locations may be included in an explanation."""
 
-    synced: bool
-    workspace_epoch: int | None = None
-    path_epoch: int | None = None
-    failed_uris: list[str] = dataclasses.field(default_factory=list)
-    reason: str | None = None
+    reason: str
+    affected_paths: tuple[str, ...] = ()
+    hidden: int = 0
+
+    def describe(self) -> str:
+        paths = f" Affected files: {', '.join(self.affected_paths)}" if self.affected_paths else ""
+        hidden = f" hidden={self.hidden}" if self.hidden else ""
+        return self.reason + paths + hidden
+
+
+@dataclass(frozen=True, kw_only=True)
+class StalePlan(_MutationFailure):
+    """A failed freshness check that prevents a transaction from starting."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class MutationSynced:
+    """The index and path epochs after successful synchronization."""
+
+    workspace_epoch: int
+    path_epoch: int
+
+
+@dataclass(frozen=True, kw_only=True)
+class MutationSyncFailure(_MutationFailure):
+    """A synchronization failure with admitted retry locations."""
+
+    failed_uris: tuple[str, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -5283,19 +5303,16 @@ class SolidLanguageServer(ABC):
         """Return a source-bound mutation planner for servers that support it."""
         return None
 
-    def validate_plan_freshness(self, plan: MutationPlan) -> FreshnessResult:
-        """Check the server's workspace evidence before applying a planned edit."""
-        return FreshnessResult(
-            fresh=False,
-            reason=f"Language server {self.ls_id} issued a plan token without implementing validate_plan_freshness.",
-        )
+    def admit_mutation_plan(self, plan: MutationPlan) -> None:
+        """Check any provider-specific project rules before reserving an edit."""
 
-    def sync_after_workspace_mutation(self, changed_uris: list[str]) -> MutationSyncResult:
-        """
-        Optional post-mutation synchronization barrier awaited after a transactional
-        workspace edit commits or rolls back.
-        """
-        return MutationSyncResult(synced=True)
+    def validate_plan_freshness(self, plan: MutationPlan) -> SealedPlan | StalePlan:
+        """Check the server's workspace evidence before applying a planned edit."""
+        return StalePlan(reason=f"Language server {self.ls_id} cannot validate the issued plan.")
+
+    def sync_after_workspace_mutation(self, changed_uris: list[str]) -> MutationSynced | MutationSyncFailure | None:
+        """Await the optional synchronization barrier after commit or rollback."""
+        return None
 
     def apply_text_edits_to_file(self, relative_path: str, edits: list[ls_types.TextEdit]) -> None:
         """

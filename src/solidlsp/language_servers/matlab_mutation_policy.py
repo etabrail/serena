@@ -1,0 +1,175 @@
+"""Project admission for MATLAB mutation plans and diagnostic evidence."""
+
+# SPDX-License-Identifier: MIT
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import TYPE_CHECKING, cast
+
+from solidlsp.language_servers.matlab_sources import MatlabSourceTable
+from solidlsp.ls import MutationPlan, MutationSynced, MutationSyncFailure, SealedPlan, StalePlan
+from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.ls_utils import PathUtils
+from solidlsp.navigation import DroppedLocationReason
+
+if TYPE_CHECKING:
+    from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+
+
+class MatlabMutationPolicy:
+    """Require all writes to be allowed and retain only admitted diagnostic locations."""
+
+    FRESHNESS = "matlab/validatePlanFreshness"
+    SYNC = "matlab/syncAfterWorkspaceMutation"
+
+    _STALE = {
+        "plan_inactive": "The plan expired or was invalidated.",
+        "digest_mismatch": "The edit differs from the registered plan.",
+        "path_changed": "The MATLAB search path changed.",
+        "workspace_roots_changed": "The workspace folders changed.",
+        "open_documents_changed": "The open documents or their contents changed.",
+        "disk_content_changed": "File contents changed on disk.",
+        "touched_file_mismatch": "Save and close the affected document before planning again.",
+        "workspace_changed": "The workspace or index changed.",
+        "unverified_symlink": "The server could not verify a symbolic link.",
+        "file_set_changed": "The set of MATLAB files changed.",
+        "directory_changed": "A directory affected by the operation changed.",
+        "rename_destination_changed": "The source or destination of a rename changed.",
+    }
+    _FAILED = {
+        "index_incomplete": "Workspace indexing is incomplete.",
+        "index_mismatch": "The index does not match the files on disk.",
+        "workspace_changed": "The workspace changed during synchronization.",
+        "sync_failed": "MATLAB synchronization failed.",
+    }
+
+    def __init__(self, ls: MatlabLanguageServer) -> None:
+        self._ls = ls
+
+    def diagnostic_path(self, uri: str, *, require_exists: bool) -> tuple[str | None, DroppedLocationReason | None]:
+        """Admit a diagnostic using the rules of the workspace folder that contains it."""
+        _, path, reason = self._ls._normalize_workspace_file_uri(uri, require_exists=require_exists)
+        return path, reason
+
+    def _resource_allowed(self, path: Path, *, directory: bool) -> bool:
+        # apply project trust before checking lexical ignore patterns
+        absolute, _, rejection = self._ls._normalize_workspace_abs_path(str(path), require_exists=False, skip_ignored=False)
+        if rejection is not None or absolute is None:
+            return False
+        folder, matched = self._ls._match_workspace_folder(absolute)
+        if folder is None:
+            return False
+
+        # folder moves include non-MATLAB files and destinations that do not yet exist
+        relative = os.path.relpath(matched, folder)
+        if directory:
+            relative += os.sep
+        return not self._ls.is_ignored_path(relative, root_path=folder, ignore_unsupported_files=False)
+
+    @staticmethod
+    def _checked_path(uri: str) -> Path:
+        try:
+            MatlabSourceTable.checked_file_key(uri)
+        except (ValueError, OSError) as exc:
+            raise SolidLSPException("Invalid matlab/planMutation response: expected a file URI.") from exc
+        return Path(PathUtils.uri_to_path(uri))
+
+    def admit_plan(self, plan: MutationPlan) -> None:
+        """Check the ordered edit, including intermediate names and implicit folder moves."""
+        paths = {self._checked_path(uri): False for uri in plan.plan_token.touched_file_hashes}
+        moves: list[tuple[Path, Path]] = []
+        for change in plan.workspace_edit["documentChanges"]:
+            if "textDocument" in change:
+                paths[self._checked_path(change["textDocument"]["uri"])] = False
+                continue
+            if change["kind"] == "rename":
+                source = self._checked_path(change["oldUri"])
+                moves.append((source, self._checked_path(change["newUri"])))
+            else:
+                source = self._checked_path(change["uri"])
+            paths[source] = False
+            if self._resource_allowed(source, directory=False) and source.is_dir():
+                self._collect_tree(source, paths)
+
+        # project each original entry through the ordered file and folder renames
+        excluded: set[Path] = set()
+        for path, directory in paths.items():
+            if not self._resource_allowed(path, directory=directory):
+                excluded.add(path)
+            for source, destination in moves:
+                if path.is_relative_to(source):
+                    path = destination / path.relative_to(source)
+                    if not self._resource_allowed(path, directory=directory):
+                        excluded.add(path)
+
+        if excluded:
+            raise ValueError(f"Mutation refused. Project rules exclude required paths (hidden={len(excluded)}).")
+
+    @staticmethod
+    def _collect_tree(root: Path, paths: dict[Path, bool]) -> None:
+        # include empty subdirectories, which have no entry in the file hash table
+        def fail(_error: OSError) -> None:
+            raise ValueError("Mutation refused. Cannot verify the complete directory tree.") from None
+
+        for parent, directories, files in os.walk(root, onerror=fail):
+            paths[Path(parent)] = True
+            for name in directories:
+                paths[Path(parent, name)] = True
+            for name in files:
+                paths[Path(parent, name)] = False
+
+    @staticmethod
+    def _payload(raw: object, method: str) -> dict[str, object]:
+        if not isinstance(raw, dict):
+            raise SolidLSPException(f"Invalid {method} response: expected an object.")
+        return cast(dict[str, object], raw)
+
+    def decode_freshness(self, raw: object, plan_id: str) -> SealedPlan | StalePlan:
+        """Accept a seal for the submitted plan or a structured stale result."""
+        response = self._payload(raw, self.FRESHNESS)
+        if response.get("outcome") == "fresh":
+            if set(response) != {"outcome", "sealedPlanId"} or response["sealedPlanId"] != plan_id:
+                raise SolidLSPException(f"Invalid {self.FRESHNESS} response: expected a seal for the submitted plan.")
+            return SealedPlan(sealed_plan_id=plan_id)
+        reason, paths, hidden = self._failure(response, self.FRESHNESS, "stale", self._STALE)
+        return StalePlan(reason=reason, affected_paths=tuple(paths.values()), hidden=hidden)
+
+    def decode_sync(self, raw: object) -> MutationSynced | MutationSyncFailure:
+        """Keep retry identities separate from the paths shown to the user."""
+        response = self._payload(raw, self.SYNC)
+        if response.get("outcome") == "synced":
+            workspace, path = response.get("workspaceEpoch"), response.get("pathEpoch")
+            if set(response) != {"outcome", "workspaceEpoch", "pathEpoch"} or type(workspace) is not int or type(path) is not int:
+                raise SolidLSPException(f"Invalid {self.SYNC} response: expected workspace and path epochs.")
+            return MutationSynced(workspace_epoch=workspace, path_epoch=path)
+        reason, paths, hidden = self._failure(response, self.SYNC, "failed", self._FAILED)
+        return MutationSyncFailure(reason=reason, affected_paths=tuple(paths.values()), failed_uris=tuple(paths), hidden=hidden)
+
+    def _failure(self, response: dict[str, object], method: str, outcome: str, reasons: dict[str, str]) -> tuple[str, dict[str, str], int]:
+        if set(response) != {"outcome", "reasonCode", "affectedUris"}:
+            raise SolidLSPException(f"Invalid {method} response: expected a structured {outcome} result.")
+        code, uris = response["reasonCode"], response["affectedUris"]
+        if response["outcome"] != outcome or not isinstance(code, str) or code not in reasons or not isinstance(uris, list):
+            raise SolidLSPException(f"Invalid {method} response: unexpected outcome, reason code or affected URIs.")
+
+        # check file identities before applying project rules
+        seen: dict[str, str] = {}
+        for uri in uris:
+            if not isinstance(uri, str):
+                raise SolidLSPException(f"Invalid {method} response: expected a file URI.")
+            try:
+                key = MatlabSourceTable.checked_file_key(uri)
+            except (ValueError, OSError) as exc:
+                raise SolidLSPException(f"Invalid {method} response: invalid affected URI.") from exc
+            if key in seen:
+                raise SolidLSPException(f"Invalid {method} response: duplicate affected file.")
+            seen[key] = uri
+
+        admitted: dict[str, str] = {}
+        for uri in seen.values():
+            path, rejection = self.diagnostic_path(uri, require_exists=False)
+            if rejection is None and path is not None:
+                admitted[uri] = path
+        return reasons[code], admitted, len(uris) - len(admitted)

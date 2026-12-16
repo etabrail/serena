@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import MagicMock
 
+import pathspec
 import pytest
 
 from serena.code_editor import LanguageServerCodeEditor
@@ -22,16 +23,19 @@ from solidlsp import SolidLanguageServer, ls_types
 from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabLanguageServer
 from solidlsp.ls import (
     CommittedSyncFailedError,
-    FreshnessResult,
     LSPFileBuffer,
     MutationPlan,
     MutationPlanToken,
-    MutationSyncResult,
+    MutationSynced,
+    MutationSyncFailure,
     PathReservedError,
     SafeDeleteRefusal,
+    SealedPlan,
+    StalePlan,
     WorkspaceEditPlan,
     WorkspaceEditRollbackError,
 )
+from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import InvalidTextLocationError, SolidLSPException
 from solidlsp.ls_utils import FileUtils, TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType
@@ -355,7 +359,7 @@ def test_transactional_applier_refuses_active_open_buffer_stale_plan_and_prewrit
     monkeypatch.setattr(
         ls,
         "validate_plan_freshness",
-        MagicMock(return_value=FreshnessResult(fresh=False, reason="new caller created", stale_uris=["file:///new.m"])),
+        MagicMock(return_value=StalePlan(reason="new caller created", affected_paths=("new.m",))),
     )
     with pytest.raises(ValueError, match="Mutation plan is stale"):
         editor._apply_workspace_edit_plan(ls, plan)
@@ -365,7 +369,7 @@ def test_transactional_applier_refuses_active_open_buffer_stale_plan_and_prewrit
     monkeypatch.setattr(
         ls,
         "validate_plan_freshness",
-        MagicMock(return_value=FreshnessResult(fresh=True, sealed_plan_id="plan-1")),
+        MagicMock(return_value=SealedPlan(sealed_plan_id="plan-1")),
     )
     target.write_text("function deadFn()\n    % edited in race window\nend\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Pre-write content hash mismatch"):
@@ -384,7 +388,7 @@ def test_transactional_applier_rollback_symmetry_and_committed_sync_failed_error
     f2.write_text("function extMethod()\nend\n", encoding="utf-8")
 
     ls, server = _make_dummy_ls(tmp_path)
-    sync_mock = MagicMock(return_value=MutationSyncResult(synced=True, workspace_epoch=2, path_epoch=2))
+    sync_mock = MagicMock(return_value=MutationSynced(workspace_epoch=2, path_epoch=2))
     ls.sync_after_workspace_mutation = sync_mock  # type: ignore[method-assign]
     editor, project = _make_code_editor(tmp_path, ls)
 
@@ -420,7 +424,7 @@ def test_transactional_applier_rollback_symmetry_and_committed_sync_failed_error
     project.language_server_manager.update_file_change_baseline.assert_called_once()
 
     # 2. If rollback sync itself fails, raises WorkspaceEditRollbackError (never disguises rollback failure!)
-    sync_mock.return_value = MutationSyncResult(synced=False, failed_uris=[f1.as_uri()], reason="MVM crashed during rollback sync")
+    sync_mock.return_value = MutationSyncFailure(failed_uris=(f1.as_uri(),), reason="MVM crashed during rollback sync")
     with pytest.raises(WorkspaceEditRollbackError) as rb_err:
         editor._apply_workspace_edit_plan(ls, plan)
     assert isinstance(rb_err.value.original_error, PermissionError)
@@ -428,7 +432,7 @@ def test_transactional_applier_rollback_symmetry_and_committed_sync_failed_error
 
     # 3. Post-commit sync failure raises CommittedSyncFailedError (never says "not applied" after disk commit!)
     monkeypatch.setattr(os, "unlink", real_unlink)
-    sync_mock.return_value = MutationSyncResult(synced=False, failed_uris=[f2.as_uri()], reason="rehash failed after disk commit")
+    sync_mock.return_value = MutationSyncFailure(failed_uris=(f2.as_uri(),), reason="rehash failed after disk commit")
     with pytest.raises(CommittedSyncFailedError) as sync_err:
         editor._apply_workspace_edit_plan(ls, plan)
     assert not f2.exists()
@@ -446,6 +450,7 @@ def _make_started_matlab_ls(
     tmp_path: pathlib.Path,
     *,
     index_workspace: bool = True,
+    ignored_paths: list[str] | None = None,
 ) -> tuple[MatlabLanguageServer, MagicMock]:
     from solidlsp.settings import SolidLSPSettings
 
@@ -466,8 +471,9 @@ def _make_started_matlab_ls(
     ls = object.__new__(MatlabLanguageServer)
     ls.repository_root_path = str(tmp_path)
     ls._abs_workspace_folders_all = [str(tmp_path.resolve())]
-    ls.config = MagicMock(is_project_trusted=False)
-    cast(Any, ls).is_ignored_path = MagicMock(return_value=False)
+    ls.ls_id = LanguageServerId.MATLAB
+    ls.config = LanguageServerConfig(ls_id=ls.ls_id, ignored_paths=ignored_paths or [], is_project_trusted=False)
+    ls._ignore_spec = pathspec.PathSpec.from_lines(pathspec.patterns.GitWildMatchPattern, ls.config.ignored_paths)
     ls._matlab_path = "matlab"
     ls._custom_settings = SolidLSPSettings.CustomLSSettings({"index_workspace": index_workspace})
     ls.server_started = True
@@ -489,6 +495,56 @@ def _matlab_plan(edit: ls_types.WorkspaceEdit, hashes: dict[str, str] | None = N
     return MutationPlan(workspace_edit=edit, plan_token=token)
 
 
+@pytest.mark.parametrize(
+    "excluded",
+    ["@Old/private/notes.txt", "@New/private/notes.txt", "@New/New.m", None],
+    ids=["original-sidecar", "moved-sidecar", "moved-class", "admitted"],
+)
+def test_matlab_class_rename_applies_project_rules_to_the_entire_move(tmp_path: Path, excluded: str | None) -> None:
+    """Check each affected path, including files moved only by the enclosing folder rename."""
+    source, destination = tmp_path / "@Old", tmp_path / "@New"
+    (source / "private").mkdir(parents=True)
+    class_file = source / "Old.m"
+    class_file.write_bytes(b"classdef Old\nend\n")
+    sidecar = source / "private" / "notes.txt"
+    sidecar.write_bytes(b"notes\n")
+    originals = {path: path.read_bytes() for path in (class_file, sidecar)}
+    ls, server = _make_started_matlab_ls(tmp_path, ignored_paths=[excluded] if excluded else [])
+    cast(Any, ls).invalidate_caches_for_paths = MagicMock()
+    editor, _ = _make_code_editor(tmp_path, ls)
+
+    # apply the inner file rename before the enclosing directory changes its name
+    edit: ls_types.WorkspaceEdit = {
+        "documentChanges": [
+            {
+                "textDocument": {"uri": class_file.as_uri(), "version": None},
+                "edits": [{"range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 12}}, "newText": "New"}],
+            },
+            {"kind": "rename", "oldUri": class_file.as_uri(), "newUri": (source / "New.m").as_uri()},
+            {"kind": "rename", "oldUri": source.as_uri(), "newUri": destination.as_uri()},
+        ]
+    }
+    plan = _matlab_plan(edit, {path.as_uri(): hashlib.sha256(data).hexdigest() for path, data in originals.items()})
+    if excluded is not None:
+        with pytest.raises(ValueError, match=r"Mutation refused.*hidden=1") as refusal:
+            editor._apply_workspace_edit_plan(ls, plan)
+        assert Path(excluded).name not in str(refusal.value)
+        assert {path: path.read_bytes() for path in originals} == originals
+        assert not destination.exists()
+        server.send_request.assert_not_called()
+        return
+
+    # preserve unignored non-MATLAB files in an admitted move
+    server.send_request.side_effect = [
+        {"outcome": "fresh", "sealedPlanId": "pid"},
+        {"outcome": "synced", "workspaceEpoch": 1, "pathEpoch": 2},
+    ]
+    editor._apply_workspace_edit_plan(ls, plan)
+    assert not source.exists()
+    assert (destination / "New.m").read_bytes() == b"classdef New\nend\n"
+    assert (destination / "private" / "notes.txt").read_bytes() == originals[sidecar]
+
+
 @pytest.mark.parametrize("when", ["before_seal", "during_seal"])
 def test_matlab_applies_only_the_edit_bound_to_the_plan(tmp_path: Path, when: str) -> None:
     target = tmp_path / "caller.m"
@@ -507,9 +563,9 @@ def test_matlab_applies_only_the_edit_bound_to_the_plan(tmp_path: Path, when: st
     def respond(method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "matlab/validatePlanFreshness":
             text_edit["newText"] = "wrong"
-            return {"fresh": True, "sealedPlanId": "pid"}
+            return {"outcome": "fresh", "sealedPlanId": "pid"}
         assert method == "matlab/syncAfterWorkspaceMutation"
-        return {"synced": True}
+        return {"outcome": "synced", "workspaceEpoch": 1, "pathEpoch": 1}
 
     server.send_request.side_effect = respond
     if when == "before_seal":
@@ -781,7 +837,7 @@ def test_review_r1_nested_root_strict_bools_case_only_rename_and_hash_coverage(t
 
     # High #5: incomplete touchedFileHashes MUST fail closed!
     token_missing_hash = MutationPlanToken(plan_id="p", edit_digest="b" * 64, touched_file_hashes={})
-    ls.validate_plan_freshness = MagicMock(return_value=FreshnessResult(fresh=True, sealed_plan_id="p"))  # type: ignore[method-assign]
+    ls.validate_plan_freshness = MagicMock(return_value=SealedPlan(sealed_plan_id="p"))  # type: ignore[method-assign]
     with pytest.raises(ValueError, match="missing 1 touched file"):
         editor._apply_workspace_edit_plan(
             ls,
@@ -899,19 +955,19 @@ def test_review_r1_matlab_freshness_and_sync_strict_validation_and_ignore_owner_
 
     # High #11 & Low #1: contradictory freshness / sync payloads rejected!
     plan = _matlab_plan({"documentChanges": [{"kind": "delete", "uri": f.as_uri()}]})
-    server.send_request.return_value = {"fresh": True, "sealedPlanId": "pid", "staleUris": [f.as_uri()]}
+    server.send_request.return_value = {"outcome": "fresh", "sealedPlanId": "pid", "affectedUris": [f.as_uri()]}
     with pytest.raises(SolidLSPException):
         ls.validate_plan_freshness(plan)
 
-    server.send_request.return_value = {"fresh": False, "sealedPlanId": "pid", "reason": "stale"}
+    server.send_request.return_value = {"outcome": "stale", "sealedPlanId": "pid", "reasonCode": "disk_content_changed", "affectedUris": []}
     with pytest.raises(SolidLSPException):
         ls.validate_plan_freshness(plan)
 
-    server.send_request.return_value = {"fresh": False}
+    server.send_request.return_value = {"outcome": "stale"}
     with pytest.raises(SolidLSPException):
         ls.validate_plan_freshness(plan)
 
-    server.send_request.return_value = {"synced": False}
+    server.send_request.return_value = {"outcome": "failed"}
     with pytest.raises(SolidLSPException):
         ls.sync_after_workspace_mutation([f.as_uri()])
 
@@ -997,8 +1053,8 @@ def test_review_r2_chained_dir_rename_reservations_and_token_identity_propagatio
     dst = tmp_path / "moved.m"
     src.write_text("function orig()\nend\n", encoding="utf-8")
     src_sha = hashlib.sha256(src.read_bytes()).hexdigest()
-    ls.validate_plan_freshness = MagicMock(return_value=FreshnessResult(fresh=True, sealed_plan_id="p_ren"))  # type: ignore[method-assign]
-    ls.sync_after_workspace_mutation = MagicMock(return_value=MutationSyncResult(synced=True))  # type: ignore[method-assign]
+    ls.validate_plan_freshness = MagicMock(return_value=SealedPlan(sealed_plan_id="p_ren"))  # type: ignore[method-assign]
+    ls.sync_after_workspace_mutation = MagicMock(return_value=MutationSynced(workspace_epoch=1, path_epoch=1))  # type: ignore[method-assign]
     token_edit: Any = {
         "documentChanges": [
             {"kind": "rename", "oldUri": src.as_uri(), "newUri": dst.as_uri()},
@@ -1139,16 +1195,16 @@ def test_review_r2_freshness_null_sealed_id_and_missing_reason_rejected(tmp_path
     f.write_text("function a()\nend\n", encoding="utf-8")
     plan = _matlab_plan({"documentChanges": [{"kind": "delete", "uri": f.as_uri()}]})
 
-    # Low #1: fresh=False with present `sealedPlanId: None` rejected; missing `reason` rejected!
+    # require a reason code and keep seals exclusive to successful validation
     for bad_fresh in [
-        {"fresh": False, "sealedPlanId": None, "reason": "stale"},
-        {"fresh": False, "staleUris": [f.as_uri()]},
+        {"outcome": "stale", "sealedPlanId": None, "reasonCode": "plan_inactive", "affectedUris": []},
+        {"outcome": "stale", "affectedUris": [f.as_uri()]},
     ]:
         server.send_request.return_value = bad_fresh
         with pytest.raises(SolidLSPException):
             ls.validate_plan_freshness(plan)
 
-    server.send_request.return_value = {"synced": False, "failedUris": [f.as_uri()]}
+    server.send_request.return_value = {"outcome": "failed", "affectedUris": [f.as_uri()]}
     with pytest.raises(SolidLSPException):
         ls.sync_after_workspace_mutation([f.as_uri()])
 
@@ -1230,7 +1286,7 @@ def test_review_r3_bom_coordinates_generic_vs_matlab_and_safedelete_op_whitelist
     ls_matlab._published_diagnostics_generation_by_uri = {}
     ls_matlab._published_diagnostics_generation = 0
     ls_matlab._published_diagnostics_condition = threading.Condition()
-    cast(Any, ls_matlab).sync_after_workspace_mutation = MagicMock(return_value=MutationSyncResult(synced=True))
+    cast(Any, ls_matlab).sync_after_workspace_mutation = MagicMock(return_value=MutationSynced(workspace_epoch=1, path_epoch=1))
 
     f_mat = tmp_path / "matlab_bom.m"
     f_mat.write_bytes(b"\xef\xbb\xbfabc\n")
@@ -1266,7 +1322,7 @@ def test_review_r3_hash_reverify_walk_errors_commit_events_preflight_and_state_a
 ) -> None:
     ls, server = _make_dummy_ls(tmp_path)
     editor, _ = _make_code_editor(tmp_path, ls)
-    ls.validate_plan_freshness = MagicMock(return_value=FreshnessResult(fresh=True, sealed_plan_id="p_r3"))  # type: ignore[method-assign]
+    ls.validate_plan_freshness = MagicMock(return_value=SealedPlan(sealed_plan_id="p_r3"))  # type: ignore[method-assign]
 
     # High #3a: _collect_descendant_file_paths_lexical raises on os.walk errors rather than silently omitting dirs
     d_err = tmp_path / "err_dir"
@@ -2205,7 +2261,6 @@ def test_review_r5_baseline_alias_retarget_order_and_windows_ancestor_case(tmp_p
     from serena.config.serena_config import ProjectConfig, SerenaConfig
     from serena.project import Project
     from serena.util.file_system import is_symlink_or_junction, walk_dir_entries
-    from solidlsp.ls_config import LanguageServerId
 
     walked_files = [Path(root, f.name) for root, _dirs, files in walk_dir_entries(str(untrusted_proj), followlinks=False) for f in files]
     assert real_x in walked_files
@@ -2271,7 +2326,7 @@ def test_wave6_class_folder_rename_ordering_case_only_and_rollback(tmp_path: pat
             caller.as_uri(): hashlib.sha256(caller.read_bytes()).hexdigest(),
         },
     )
-    ls.validate_plan_freshness = MagicMock(return_value=FreshnessResult(fresh=True, sealed_plan_id="rename-cls-1"))  # type: ignore[method-assign]
+    ls.validate_plan_freshness = MagicMock(return_value=SealedPlan(sealed_plan_id="rename-cls-1"))  # type: ignore[method-assign]
 
     new_inner_cls = old_dir / "RenamedClass.m"
     new_dir = tmp_path / "@RenamedClass"
@@ -2335,7 +2390,7 @@ def test_wave6_class_folder_rename_ordering_case_only_and_rollback(tmp_path: pat
             caller.as_uri(): hashlib.sha256(caller.read_bytes()).hexdigest(),
         },
     )
-    ls.validate_plan_freshness = MagicMock(return_value=FreshnessResult(fresh=True, sealed_plan_id="rename-case-2"))  # type: ignore[method-assign]
+    ls.validate_plan_freshness = MagicMock(return_value=SealedPlan(sealed_plan_id="rename-case-2"))  # type: ignore[method-assign]
     case_edit: Any = {
         "documentChanges": [
             {
@@ -2423,7 +2478,7 @@ def test_wave6_class_folder_rename_ordering_case_only_and_rollback(tmp_path: pat
             raise OSError("Simulated outer @Class dir rename failure")
         orig_rename_retry(src, dst)
 
-    sync_mock = MagicMock(return_value=MutationSyncResult(synced=True))
+    sync_mock = MagicMock(return_value=MutationSynced(workspace_epoch=1, path_epoch=1))
     ls.sync_after_workspace_mutation = sync_mock  # type: ignore[method-assign]
     server.notify.did_change_watched_files.reset_mock()
     editor._rename_with_retry = fail_on_outer_dir_rename  # type: ignore[method-assign]
