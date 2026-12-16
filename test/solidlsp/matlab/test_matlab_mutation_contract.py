@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 from pathlib import Path
@@ -9,7 +10,14 @@ from typing import Any
 
 import pytest
 
-from solidlsp.ls import CommittedSyncFailedError, MutationPlan, SealedPlan, StalePlan
+from solidlsp.language_servers.matlab_mutation import MatlabAuthoritativeMutations
+from solidlsp.ls import (
+    CommittedSyncFailedError,
+    DocumentTextEdit,
+    MutationPlan,
+    SealedPlan,
+    StalePlan,
+)
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
@@ -90,7 +98,7 @@ def test_runtime_matlab_mutation_planning(tmp_path: Path, operation: str) -> Non
         # recover from one dependency change and verify the actual edits
         selected = BoundNameTarget(source=snapshot, selector=nav.parse_named_selector("f2"))
         prepared = plan(selected)
-        assert list(prepared.plan_token.touched_file_hashes.values()) == [hashlib.sha256(current).hexdigest()]
+        assert list(prepared.plan_token.resources.file_hashes.values()) == [hashlib.sha256(current).hexdigest()]
         changes = prepared.workspace_edit["documentChanges"]
         assert len(changes) == 1 and "edits" in changes[0]
         edits = changes[0]["edits"]
@@ -465,14 +473,14 @@ def test_runtime_matlab_mutation_directories(tmp_path: Path, case: str) -> None:
             plan = mutations.plan_safe_delete(target)
             assert isinstance(plan, MutationPlan), plan
             expected_dirs = [cls_dir, private_dir, nested_dir]
-            assert [Path(PathUtils.uri_to_path(uri)) for uri in plan.plan_token.touched_directory_uris] == expected_dirs
+            assert [Path(PathUtils.uri_to_path(uri)) for uri in plan.plan_token.resources.directories] == expected_dirs
             message = editor.apply_safe_delete_plan(ls, class_name, plan)
             assert message.startswith("OK"), message
             assert not cls_dir.exists()
         elif case == "directory-stale":
             plan = mutations.plan_safe_delete(target)
             assert isinstance(plan, MutationPlan), plan
-            assert [Path(PathUtils.uri_to_path(uri)) for uri in plan.plan_token.touched_directory_uris] == [cls_dir, private_dir]
+            assert [Path(PathUtils.uri_to_path(uri)) for uri in plan.plan_token.resources.directories] == [cls_dir, private_dir]
             # add an unobserved empty directory after planning; freshness must catch the drift
             (cls_dir / "surprise").mkdir()
             with pytest.raises(ValueError, match="Mutation plan is stale") as stale:
@@ -483,7 +491,7 @@ def test_runtime_matlab_mutation_directories(tmp_path: Path, case: str) -> None:
         else:
             plan = mutations.plan_rename(target, "New")
             assert isinstance(plan, MutationPlan), plan
-            assert [Path(PathUtils.uri_to_path(uri)) for uri in plan.plan_token.touched_directory_uris] == [cls_dir, private_dir]
+            assert [Path(PathUtils.uri_to_path(uri)) for uri in plan.plan_token.resources.directories] == [cls_dir, private_dir]
             with pytest.raises(ValueError, match="Mutation refused") as refused:
                 editor._apply_workspace_edit_plan(ls, plan)
             if case == "ignored-empty-dir":
@@ -640,7 +648,7 @@ def test_runtime_matlab_mutation_sibling_workspace_root(tmp_path: Path) -> None:
             (cls_file, cls_dir / "New.m"),
             (cls_dir, root / "@New"),
         ]
-        assert [Path(PathUtils.uri_to_path(uri)) for uri in plan.plan_token.touched_directory_uris] == [cls_dir, priv_dir]
+        assert [Path(PathUtils.uri_to_path(uri)) for uri in plan.plan_token.resources.directories] == [cls_dir, priv_dir]
         assert cls_file.read_bytes() == source.encode()
         assert sibling_file.read_bytes() == sibling_source.encode()
         assert not (root / "@New").exists()
@@ -650,3 +658,101 @@ def test_runtime_matlab_mutation_sibling_workspace_root(tmp_path: Path) -> None:
     stats = json.loads(stats_path.read_text(encoding="utf-8"))
     assert stats["rpcCounts"] == {"matlab/planMutation": 1}
     assert stats["planningAttempts"] == [1]
+
+
+@pytest.mark.parametrize("case", ["rename", "safeDelete", "reject-legacy-token", "immutable-ops"])
+def test_runtime_matlab_mutation_inventory(tmp_path: Path, case: str) -> None:
+    """Exercise the v35 resource inventory and the single immutable execution plan end to end."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    root = tmp_path / "repo"
+    root.mkdir()
+    cls_dir = root / "@Solo"
+    private_dir = cls_dir / "private"
+    private_dir.mkdir(parents=True)
+    cls_file = cls_dir / "Solo.m"
+    cls_source = "classdef Solo\nend\n"
+    cls_file.write_bytes(cls_source.encode())
+    main_file = root / "main.m"
+    main_source = "function main()\nend\n\nfunction f0()\nend\n"
+    main_file.write_bytes(main_source.encode())
+
+    ls, stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload={
+            "workspaceRootUri": root.as_uri(),
+            "indexWorkspace": True,
+            "files": [
+                {
+                    "uri": cls_file.as_uri(),
+                    "source": cls_source,
+                    "classDefFolder": cls_dir.as_uri(),
+                    "lifecycleState": "closed",
+                },
+                {"uri": main_file.as_uri(), "source": main_source, "lifecycleState": "closed"},
+            ],
+            "pathMap": {"Solo": cls_file.as_uri()},
+        },
+        stdio_harness=harness,
+        server_package_json=package,
+    )
+    try:
+        ls.start()
+        api = _make_navigation_api(ls)
+        project = api._get_project()
+        project.language_server_manager = None
+        project.project_config.encoding = "utf-8"
+        editor = api._create_ls_code_editor()
+        mutations = ls.get_authoritative_mutations()
+
+        if case == "safeDelete":
+            plan = mutations.plan_safe_delete(editor._bind_mutation_target(ls, "@Solo/Solo.m", "Solo"))
+            assert isinstance(plan, MutationPlan), plan
+            inventory_hashes = {Path(PathUtils.uri_to_path(uri)): sha for uri, sha in plan.plan_token.resources.files}
+            assert inventory_hashes == {cls_file: hashlib.sha256(cls_source.encode()).hexdigest()}
+            assert [Path(PathUtils.uri_to_path(uri)) for uri in plan.plan_token.resources.directories] == [cls_dir, private_dir]
+            message = editor.apply_safe_delete_plan(ls, "Solo", plan)
+            assert message.startswith("OK"), message
+            assert not cls_dir.exists()
+        else:
+            plan = mutations.plan_rename(editor._bind_mutation_target(ls, "main.m", "f0"), "freshName")
+            assert isinstance(plan, MutationPlan), plan
+            inventory_hashes = {Path(PathUtils.uri_to_path(uri)): sha for uri, sha in plan.plan_token.resources.files}
+            assert inventory_hashes == {main_file: hashlib.sha256(main_source.encode()).hexdigest()}
+            assert plan.plan_token.resources.directories == ()
+            (operation,) = plan.operations
+            assert isinstance(operation, DocumentTextEdit)
+            assert Path(PathUtils.uri_to_path(operation.uri)) == main_file
+
+            if case == "rename":
+                apply_res = editor._apply_workspace_edit_plan(ls, plan)
+                assert len(apply_res.executed_operations) == 1
+                assert b"freshName" in main_file.read_bytes()
+            elif case == "reject-legacy-token":
+                legacy = {"planId": "p", "editDigest": "a" * 64, "touchedFileHashes": {}, "touchedDirectoryUris": []}
+                with pytest.raises(SolidLSPException, match="planToken requires exactly"):
+                    MatlabAuthoritativeMutations._parse_plan_token(legacy)
+                stranger = root / "stranger.m"
+                stranger.write_bytes(b"function stranger()\nend\n")
+                bad_operations = dataclasses.replace(plan.operations[0], uri=stranger.as_uri())
+                bad_plan = dataclasses.replace(plan, operations=(bad_operations,))
+                with pytest.raises(SolidLSPException, match="outside the plan inventory"):
+                    ls.admit_mutation_plan(bad_plan)
+            else:
+                # the decoded operations are immutable and isolated from the wire edit
+                with pytest.raises(dataclasses.FrozenInstanceError):
+                    operation.uri = (root / "other.m").as_uri()  # type: ignore[misc]
+                plan.workspace_edit["documentChanges"][0]["edits"][0]["newText"] = "tampered"
+                assert plan.operations[0].edits[0]["newText"] == "freshName"  # type: ignore[index]
+                with pytest.raises(SolidLSPException, match="does not match the plan's editDigest"):
+                    ls.validate_plan_freshness(plan)
+    finally:
+        ls.stop()
+
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    assert stats["planningAttempts"] == [1]
+    expected_calls = {"matlab/planMutation": 1}
+    if case in ("rename", "safeDelete"):
+        expected_calls["matlab/validatePlanFreshness"] = 1
+        expected_calls["matlab/syncAfterWorkspaceMutation"] = 1
+    assert stats["rpcCounts"] == expected_calls

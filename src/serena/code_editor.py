@@ -25,10 +25,15 @@ from serena.symbol import JetBrainsSymbol, LanguageServerSymbol, LanguageServerS
 from solidlsp import SolidLanguageServer, ls_types
 from solidlsp.ls import (
     CommittedSyncFailedError,
+    DocumentTextEdit,
     LSPFileBuffer,
+    MutationOperation,
     MutationPlan,
     MutationSyncFailure,
     RenameRefusal,
+    ResourceCreate,
+    ResourceDelete,
+    ResourceRename,
     SafeDeleteRefusal,
     StalePlan,
     WorkspaceEditPlan,
@@ -677,6 +682,59 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
 
         return ops
 
+    def _resolve_mutation_operations(
+        self,
+        operations: tuple[MutationOperation, ...],
+        allowed_roots: list[str],
+    ) -> list["_ParsedTextDocumentEdit | _ParsedDeleteFile | _ParsedRenameFile | _ParsedCreateFile"]:
+        """Bind the plan's immutable operations to absolute paths without re-interpreting the wire edit."""
+        ops: list[
+            LanguageServerCodeEditor._ParsedTextDocumentEdit
+            | LanguageServerCodeEditor._ParsedDeleteFile
+            | LanguageServerCodeEditor._ParsedRenameFile
+            | LanguageServerCodeEditor._ParsedCreateFile
+        ] = []
+        for operation in operations:
+            if isinstance(operation, DocumentTextEdit):
+                abs_path = self._validate_and_resolve_uri(operation.uri, allowed_roots, forbid_symlink=True)
+                ops.append(self._ParsedTextDocumentEdit(uri=operation.uri, abs_path=abs_path, edits=list(operation.edits)))
+            elif isinstance(operation, ResourceDelete):
+                abs_path = self._validate_and_resolve_uri(operation.uri, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
+                ops.append(
+                    self._ParsedDeleteFile(
+                        uri=operation.uri,
+                        abs_path=abs_path,
+                        recursive=operation.recursive,
+                        ignore_if_not_exists=operation.ignore_if_not_exists,
+                    )
+                )
+            elif isinstance(operation, ResourceRename):
+                old_abs = self._validate_and_resolve_uri(operation.old_uri, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
+                new_abs = self._validate_and_resolve_uri(operation.new_uri, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
+                ops.append(
+                    self._ParsedRenameFile(
+                        old_uri=operation.old_uri,
+                        old_abs_path=old_abs,
+                        new_uri=operation.new_uri,
+                        new_abs_path=new_abs,
+                        overwrite=operation.overwrite,
+                        ignore_if_exists=operation.ignore_if_exists,
+                    )
+                )
+            elif isinstance(operation, ResourceCreate):
+                abs_path = self._validate_and_resolve_uri(operation.uri, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
+                ops.append(
+                    self._ParsedCreateFile(
+                        uri=operation.uri,
+                        abs_path=abs_path,
+                        overwrite=operation.overwrite,
+                        ignore_if_exists=operation.ignore_if_exists,
+                    )
+                )
+            else:
+                raise ValueError(f"Unhandled mutation operation: {operation!r}")
+        return ops
+
     def _apply_text_edits_to_raw_bytes(
         self,
         orig_bytes: bytes,
@@ -942,7 +1000,10 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             plan = deepcopy(plan)
             lang_server.admit_mutation_plan(plan)
         allowed_roots = self._get_allowed_roots(lang_server)
-        ops = self._parse_workspace_edit_ops(plan.workspace_edit, allowed_roots)
+        if isinstance(plan, MutationPlan):
+            ops = self._resolve_mutation_operations(plan.operations, allowed_roots)
+        else:
+            ops = self._parse_workspace_edit_ops(plan.workspace_edit, allowed_roots)
         if not ops:
             return self.WorkspaceEditApplyResult()
 
@@ -983,7 +1044,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                     raise ValueError(f"Mutation plan is stale and was not applied: {freshness.describe()}")
 
                 expected_hashes_by_norm = {}
-                for touched_uri, expected_sha in plan.plan_token.touched_file_hashes.items():
+                for touched_uri, expected_sha in plan.plan_token.resources.file_hashes.items():
                     touched_abs = self._validate_and_resolve_uri(touched_uri, allowed_roots, forbid_symlink=True)
                     expected_hashes_by_norm[os.path.normcase(os.path.realpath(touched_abs))] = expected_sha
 
@@ -1233,12 +1294,12 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                     _sim_ensure_parent_dirs(op.abs_path)
                     sim_state[norm] = ("file", b"", False)
 
-            # Enforce complete touchedFileHashes coverage for every existing file touched by a token-bound plan
+            # Enforce complete resource-inventory coverage for every existing file touched by a token-bound plan
             if expected_hashes_by_norm is not None:
                 missing_hashes = required_existing_file_norms - set(expected_hashes_by_norm.keys())
                 if missing_hashes:
                     raise ValueError(
-                        f"Pre-write verification failed: planToken.touchedFileHashes is missing {len(missing_hashes)} touched file(s)."
+                        f"Pre-write verification failed: planToken.resources.files is missing {len(missing_hashes)} touched file(s)."
                     )
 
             # Active expected-current SHA-256 map: every mutation verifies against the current expected

@@ -10,7 +10,17 @@ from typing import TYPE_CHECKING, Any, Literal, cast, overload
 from solidlsp import ls_types
 from solidlsp.language_servers.matlab_refusal import MatlabMutationRefusal
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
-from solidlsp.ls import MutationPlan, MutationPlanToken, RenameRefusal, SafeDeleteRefusal
+from solidlsp.ls import (
+    DocumentTextEdit,
+    MutationOperation,
+    MutationPlan,
+    MutationPlanToken,
+    MutationResourceInventory,
+    RenameRefusal,
+    ResourceDelete,
+    ResourceRename,
+    SafeDeleteRefusal,
+)
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.navigation import AuthoritativeMutations, BoundSymbolTarget
 
@@ -95,22 +105,37 @@ class MatlabAuthoritativeMutations(AuthoritativeMutations):
 
     @classmethod
     def _parse_plan_token(cls, value: object) -> MutationPlanToken:
-        if not isinstance(value, dict) or set(value) != {"planId", "editDigest", "touchedFileHashes", "touchedDirectoryUris"}:
-            raise cls._invalid("planToken requires exactly planId, editDigest, touchedFileHashes and touchedDirectoryUris")
+        if not isinstance(value, dict) or set(value) != {"planId", "editDigest", "resources"}:
+            raise cls._invalid("planToken requires exactly planId, editDigest and resources")
         token = cast(dict[str, object], value)
-        hashes = token["touchedFileHashes"]
+        resources = token["resources"]
+        if not isinstance(resources, dict) or set(resources) != {"files", "directories"}:
+            raise cls._invalid("resources requires exactly files and directories")
+        entries = cast(dict[str, object], resources)
+
+        hashes = entries["files"]
         if not isinstance(hashes, dict):
-            raise cls._invalid("touchedFileHashes must be an object")
-        directories = token["touchedDirectoryUris"]
+            raise cls._invalid("resources.files must be an object")
+        files: list[tuple[str, str]] = []
+        seen_file_keys: set[str] = set()
+        for uri, digest in hashes.items():
+            uri = cls._non_blank(uri, "inventoried file URI")
+            try:
+                key = MatlabSourceTable.checked_file_key(uri)
+            except (ValueError, OSError) as exc:
+                raise cls._invalid("resources.files must map canonical file URIs to digests") from exc
+            if key in seen_file_keys:
+                raise cls._invalid("resources.files must not contain duplicate file identities")
+            seen_file_keys.add(key)
+            files.append((uri, cls._digest(digest, "inventoried file hash")))
+
+        directories = entries["directories"]
         if not isinstance(directories, list):
-            raise cls._invalid("touchedDirectoryUris must be an array")
+            raise cls._invalid("resources.directories must be an array")
         return MutationPlanToken(
             plan_id=cls._non_blank(token["planId"], "planId"),
             edit_digest=cls._digest(token["editDigest"], "editDigest"),
-            touched_file_hashes={
-                cls._non_blank(uri, "touched file URI"): cls._digest(digest, "touched file hash") for uri, digest in hashes.items()
-            },
-            touched_directory_uris=cls._parse_directory_uris(directories),
+            resources=MutationResourceInventory(files=tuple(files), directories=cls._parse_directory_uris(directories)),
         )
 
     @classmethod
@@ -122,9 +147,9 @@ class MatlabAuthoritativeMutations(AuthoritativeMutations):
             try:
                 key = MatlabSourceTable.checked_file_key(uri)
             except (ValueError, OSError) as exc:
-                raise cls._invalid("touchedDirectoryUris must contain canonical file URIs") from exc
+                raise cls._invalid("resources.directories must contain canonical file URIs") from exc
             if key in seen:
-                raise cls._invalid("touchedDirectoryUris must not contain duplicate directories")
+                raise cls._invalid("resources.directories must not contain duplicate directories")
             seen.add(key)
             uris.append(uri)
         return tuple(uris)
@@ -142,45 +167,72 @@ class MatlabAuthoritativeMutations(AuthoritativeMutations):
         if not isinstance(changes, list) or not changes:
             raise self._invalid("documentChanges must be a non-empty list")
 
-        # allow only text edits and the requested resource operation
+        # decode every entry once into the immutable execution plan shared by admission and execution
+        operations: list[MutationOperation] = []
         for change in changes:
             if not isinstance(change, dict):
                 raise self._invalid("documentChanges entries must be objects")
             if "kind" not in change:
-                self._validate_text_edits(change)
+                operations.append(self._parse_text_edits(change))
                 continue
             if change["kind"] != kind:
                 raise self._invalid(f"unexpected resource operation {change['kind']!r}")
             if kind == "rename":
                 self._require_allowed(change, {"kind", "oldUri", "newUri", "options"})
-                self._non_blank(change.get("oldUri"), "oldUri")
-                self._non_blank(change.get("newUri"), "newUri")
-                options = {"overwrite", "ignoreIfExists"}
+                source_uri = self._non_blank(change.get("oldUri"), "oldUri")
+                new_uri = self._non_blank(change.get("newUri"), "newUri")
+                option_names = {"overwrite", "ignoreIfExists"}
             else:
                 self._require_allowed(change, {"kind", "uri", "options"})
-                self._non_blank(change.get("uri"), "uri")
-                options = {"recursive", "ignoreIfNotExists"}
+                source_uri = self._non_blank(change.get("uri"), "uri")
+                new_uri = None
+                option_names = {"recursive", "ignoreIfNotExists"}
             values = change.get("options", {})
-            if not isinstance(values, dict) or any(k not in options or type(v) is not bool for k, v in values.items()):
+            if not isinstance(values, dict) or any(k not in option_names or type(v) is not bool for k, v in values.items()):
                 raise self._invalid(f"invalid {kind} options")
-        return MutationPlan(workspace_edit=cast(ls_types.WorkspaceEdit, edit), plan_token=token, summary=summary)
+            if kind == "rename":
+                operations.append(
+                    ResourceRename(
+                        old_uri=source_uri,
+                        new_uri=cast(str, new_uri),
+                        overwrite=cast(bool, values.get("overwrite", False)),
+                        ignore_if_exists=cast(bool, values.get("ignoreIfExists", False)),
+                    )
+                )
+            else:
+                operations.append(
+                    ResourceDelete(
+                        uri=source_uri,
+                        recursive=cast(bool, values.get("recursive", False)),
+                        ignore_if_not_exists=cast(bool, values.get("ignoreIfNotExists", False)),
+                    )
+                )
+        return MutationPlan(
+            workspace_edit=cast(ls_types.WorkspaceEdit, edit),
+            plan_token=token,
+            operations=tuple(operations),
+            summary=summary,
+        )
 
-    def _validate_text_edits(self, change: dict[str, Any]) -> None:
+    def _parse_text_edits(self, change: dict[str, Any]) -> DocumentTextEdit:
         if set(change) != {"textDocument", "edits"}:
             raise self._invalid("expected a TextDocumentEdit")
         doc = change["textDocument"]
         if not isinstance(doc, dict) or set(doc) != {"uri", "version"}:
             raise self._invalid("textDocument requires uri and version")
-        self._non_blank(doc["uri"], "textDocument.uri")
+        uri = self._non_blank(doc["uri"], "textDocument.uri")
         version = doc["version"]
         if version is not None and (type(version) is not int or not -(2**31) <= version < 2**31):
             raise self._invalid("version must be a signed 32-bit integer or null")
         edits = change["edits"]
         if not isinstance(edits, list) or not edits:
             raise self._invalid("edits must be a non-empty list")
+        decoded: list[ls_types.TextEdit] = []
         for edit in edits:
             if not isinstance(edit, dict) or set(edit) != {"range", "newText"} or not isinstance(edit["newText"], str):
                 raise self._invalid("expected a TextEdit with range and newText")
             self._ls._MatlabWireValidators._validate_lsp_range(
                 edit["range"], "documentChanges.edits", rpc_name=self._METHOD, exact_keys=True
             )
+            decoded.append(cast(ls_types.TextEdit, dict(edit)))
+        return DocumentTextEdit(uri=uri, version=cast(int | None, version), edits=tuple(decoded))

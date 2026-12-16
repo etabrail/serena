@@ -23,12 +23,17 @@ from solidlsp import SolidLanguageServer, ls_types
 from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabLanguageServer
 from solidlsp.ls import (
     CommittedSyncFailedError,
+    DocumentTextEdit,
     LSPFileBuffer,
     MutationPlan,
     MutationPlanToken,
+    MutationResourceInventory,
     MutationSynced,
     MutationSyncFailure,
     PathReservedError,
+    ResourceCreate,
+    ResourceDelete,
+    ResourceRename,
     SafeDeleteRefusal,
     SealedPlan,
     StalePlan,
@@ -40,6 +45,46 @@ from solidlsp.ls_exceptions import InvalidTextLocationError, SolidLSPException
 from solidlsp.ls_utils import FileUtils, TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType
 from solidlsp.navigation import BoundPositionTarget, NavigationPosition
+
+
+def _inventory(hashes: dict[str, str] | None = None, directories: list[str] | None = None) -> MutationResourceInventory:
+    return MutationResourceInventory(files=tuple((hashes or {}).items()), directories=tuple(directories or ()))
+
+
+def _decode_operations(edit: ls_types.WorkspaceEdit) -> tuple:
+    """Decode a wire edit into immutable operations the way the MATLAB plan decoder does."""
+    operations = []
+    for change in edit["documentChanges"]:  # type: ignore[index]
+        options = change.get("options", {})
+        if "kind" not in change:
+            doc = change["textDocument"]
+            operations.append(DocumentTextEdit(uri=doc["uri"], version=doc["version"], edits=tuple(dict(e) for e in change["edits"])))
+        elif change["kind"] == "delete":
+            operations.append(
+                ResourceDelete(
+                    uri=change["uri"],
+                    recursive=options.get("recursive", False),
+                    ignore_if_not_exists=options.get("ignoreIfNotExists", False),
+                )
+            )
+        elif change["kind"] == "rename":
+            operations.append(
+                ResourceRename(
+                    old_uri=change["oldUri"],
+                    new_uri=change["newUri"],
+                    overwrite=options.get("overwrite", False),
+                    ignore_if_exists=options.get("ignoreIfExists", False),
+                )
+            )
+        else:
+            operations.append(
+                ResourceCreate(
+                    uri=change["uri"],
+                    overwrite=options.get("overwrite", False),
+                    ignore_if_exists=options.get("ignoreIfExists", False),
+                )
+            )
+    return tuple(operations)
 
 
 class _DummyLS(SolidLanguageServer):
@@ -342,11 +387,13 @@ def test_transactional_applier_refuses_active_open_buffer_stale_plan_and_prewrit
     token = MutationPlanToken(
         plan_id="plan-1",
         edit_digest="a" * 64,
-        touched_file_hashes={target.as_uri(): target_sha},
+        resources=_inventory({target.as_uri(): target_sha}),
     )
+    dead_fn_edit: ls_types.WorkspaceEdit = {"documentChanges": [{"kind": "delete", "uri": target.as_uri()}]}
     plan = MutationPlan(
-        workspace_edit={"documentChanges": [{"kind": "delete", "uri": target.as_uri()}]},
+        workspace_edit=dead_fn_edit,
         plan_token=token,
+        operations=_decode_operations(dead_fn_edit),
     )
 
     # 1. Active open buffer (ref_count > 0) refuses before writing any byte
@@ -494,10 +541,9 @@ def _matlab_plan(edit: ls_types.WorkspaceEdit, hashes: dict[str, str] | None = N
     token = MutationPlanToken(
         plan_id="pid",
         edit_digest=hashlib.sha256(wire).hexdigest(),
-        touched_file_hashes=hashes or {},
-        touched_directory_uris=tuple(directories or ()),
+        resources=_inventory(hashes, directories),
     )
-    return MutationPlan(workspace_edit=edit, plan_token=token)
+    return MutationPlan(workspace_edit=edit, plan_token=token, operations=_decode_operations(edit))
 
 
 @pytest.mark.parametrize(
@@ -723,7 +769,7 @@ def test_matlab_safe_delete_capability_gate_and_strict_schema_validation(tmp_pat
     planned = {
         "outcome": "planned",
         "workspaceEdit": {"documentChanges": [{"kind": "delete", "uri": target.as_uri()}]},
-        "planToken": {"planId": "p", "editDigest": "a" * 64, "touchedFileHashes": {}, "touchedDirectoryUris": []},
+        "planToken": {"planId": "p", "editDigest": "a" * 64, "resources": {"files": {}, "directories": []}},
     }
     refused = {
         "outcome": "refused",
@@ -896,15 +942,17 @@ def test_review_r1_nested_root_strict_bools_case_only_rename_and_hash_coverage(t
             ),
         )
 
-    # High #5: incomplete touchedFileHashes MUST fail closed!
-    token_missing_hash = MutationPlanToken(plan_id="p", edit_digest="b" * 64, touched_file_hashes={})
+    # High #5: an incomplete resource inventory MUST fail closed!
+    token_missing_hash = MutationPlanToken(plan_id="p", edit_digest="b" * 64, resources=_inventory())
     ls.validate_plan_freshness = MagicMock(return_value=SealedPlan(sealed_plan_id="p"))  # type: ignore[method-assign]
+    missing_hash_edit: ls_types.WorkspaceEdit = {"documentChanges": [{"kind": "delete", "uri": foo.as_uri()}]}
     with pytest.raises(ValueError, match="missing 1 touched file"):
         editor._apply_workspace_edit_plan(
             ls,
             MutationPlan(
-                workspace_edit={"documentChanges": [{"kind": "delete", "uri": foo.as_uri()}]},
+                workspace_edit=missing_hash_edit,
                 plan_token=token_missing_hash,
+                operations=_decode_operations(missing_hash_edit),
             ),
         )
     assert foo.exists()
@@ -1036,7 +1084,7 @@ def test_review_r1_matlab_freshness_and_sync_strict_validation_and_ignore_owner_
     server.send_request.return_value = {
         "outcome": "planned",
         "workspaceEdit": {"documentChanges": [{"textDocument": {"uri": f.as_uri(), "version": None}, "edits": []}]},
-        "planToken": {"planId": "pid", "editDigest": "d" * 64, "touchedFileHashes": {}, "touchedDirectoryUris": []},
+        "planToken": {"planId": "pid", "editDigest": "d" * 64, "resources": {"files": {}, "directories": []}},
     }
     with pytest.raises(SolidLSPException, match="edits must be a non-empty list"):
         _safe_delete_at_declaration(ls, "own.m")
@@ -1132,7 +1180,8 @@ def test_review_r2_chained_dir_rename_reservations_and_token_identity_propagatio
     }
     plan = MutationPlan(
         workspace_edit=token_edit,
-        plan_token=MutationPlanToken(plan_id="p_ren", edit_digest="e" * 64, touched_file_hashes={src.as_uri(): src_sha}),
+        plan_token=MutationPlanToken(plan_id="p_ren", edit_digest="e" * 64, resources=_inventory({src.as_uri(): src_sha})),
+        operations=_decode_operations(token_edit),
     )
     res = editor._apply_workspace_edit_plan(ls, plan)
     assert len(res.executed_operations) == 2
@@ -1371,7 +1420,7 @@ def test_review_r3_bom_coordinates_generic_vs_matlab_and_safedelete_op_whitelist
         bad_payload = {
             "outcome": "planned",
             "workspaceEdit": {"documentChanges": [bad_op]},
-            "planToken": {"planId": "p1", "editDigest": "a" * 64, "touchedFileHashes": {}, "touchedDirectoryUris": []},
+            "planToken": {"planId": "p1", "editDigest": "a" * 64, "resources": {"files": {}, "directories": []}},
         }
         matlab_server.send_request.return_value = bad_payload
         with pytest.raises(SolidLSPException, match=f"unexpected resource operation '{bad_op['kind']}'"):
@@ -1424,7 +1473,8 @@ def test_review_r3_hash_reverify_walk_errors_commit_events_preflight_and_state_a
     }
     plan = MutationPlan(
         workspace_edit=tamper_edit,
-        plan_token=MutationPlanToken(plan_id="p_r3", edit_digest="b" * 64, touched_file_hashes={src.as_uri(): src_sha}),
+        plan_token=MutationPlanToken(plan_id="p_r3", edit_digest="b" * 64, resources=_inventory({src.as_uri(): src_sha})),
+        operations=_decode_operations(tamper_edit),
     )
     with pytest.raises(ValueError, match="Pre-write content hash mismatch"):
         editor._apply_workspace_edit_plan(ls, plan)
@@ -2377,15 +2427,17 @@ def test_wave6_class_folder_rename_ordering_case_only_and_rollback(tmp_path: pat
     old_helper.write_text("function y = extStatic(x)\n    y = x;\nend\n", encoding="utf-8")
     caller.write_text("function o = useCls()\n    o = MyClass();\nend\n", encoding="utf-8")
 
-    # 1. Full @MyClass -> @RenamedClass rename with token-bound touchedFileHashes (including untouched sibling extStatic.m!)
+    # 1. Full @MyClass -> @RenamedClass rename with a token-bound resource inventory (including untouched sibling extStatic.m!)
     token = MutationPlanToken(
         plan_id="rename-cls-1",
         edit_digest="d" * 64,
-        touched_file_hashes={
-            old_cls.as_uri(): hashlib.sha256(old_cls.read_bytes()).hexdigest(),
-            old_helper.as_uri(): hashlib.sha256(old_helper.read_bytes()).hexdigest(),
-            caller.as_uri(): hashlib.sha256(caller.read_bytes()).hexdigest(),
-        },
+        resources=_inventory(
+            {
+                old_cls.as_uri(): hashlib.sha256(old_cls.read_bytes()).hexdigest(),
+                old_helper.as_uri(): hashlib.sha256(old_helper.read_bytes()).hexdigest(),
+                caller.as_uri(): hashlib.sha256(caller.read_bytes()).hexdigest(),
+            }
+        ),
     )
     ls.validate_plan_freshness = MagicMock(return_value=SealedPlan(sealed_plan_id="rename-cls-1"))  # type: ignore[method-assign]
 
@@ -2421,7 +2473,7 @@ def test_wave6_class_folder_rename_ordering_case_only_and_rollback(tmp_path: pat
         ]
     }
 
-    res = editor._apply_workspace_edit_plan(ls, MutationPlan(workspace_edit=edit, plan_token=token))
+    res = editor._apply_workspace_edit_plan(ls, MutationPlan(workspace_edit=edit, plan_token=token, operations=_decode_operations(edit)))
     assert len(res.executed_operations) == 4
     assert not old_dir.exists()
     assert (new_dir / "RenamedClass.m").exists()
@@ -2445,11 +2497,13 @@ def test_wave6_class_folder_rename_ordering_case_only_and_rollback(tmp_path: pat
     case_token = MutationPlanToken(
         plan_id="rename-case-2",
         edit_digest="e" * 64,
-        touched_file_hashes={
-            cur_cls.as_uri(): hashlib.sha256(cur_cls.read_bytes()).hexdigest(),
-            cur_helper.as_uri(): hashlib.sha256(cur_helper.read_bytes()).hexdigest(),
-            caller.as_uri(): hashlib.sha256(caller.read_bytes()).hexdigest(),
-        },
+        resources=_inventory(
+            {
+                cur_cls.as_uri(): hashlib.sha256(cur_cls.read_bytes()).hexdigest(),
+                cur_helper.as_uri(): hashlib.sha256(cur_helper.read_bytes()).hexdigest(),
+                caller.as_uri(): hashlib.sha256(caller.read_bytes()).hexdigest(),
+            }
+        ),
     )
     ls.validate_plan_freshness = MagicMock(return_value=SealedPlan(sealed_plan_id="rename-case-2"))  # type: ignore[method-assign]
     case_edit: Any = {
@@ -2481,7 +2535,9 @@ def test_wave6_class_folder_rename_ordering_case_only_and_rollback(tmp_path: pat
             },
         ]
     }
-    editor._apply_workspace_edit_plan(ls, MutationPlan(workspace_edit=case_edit, plan_token=case_token))
+    editor._apply_workspace_edit_plan(
+        ls, MutationPlan(workspace_edit=case_edit, plan_token=case_token, operations=_decode_operations(case_edit))
+    )
     assert "@renamedClass" in os.listdir(tmp_path)
     assert "renamedClass.m" in os.listdir(case_dir)
     assert "extStatic.m" in os.listdir(case_dir)

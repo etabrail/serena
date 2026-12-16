@@ -348,7 +348,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 34}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 35}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -608,7 +608,7 @@ def test_matlab_stop_clears_protocol_session_and_blocks_custom_requests(tmp_path
 
     token_plan = MutationPlan(
         workspace_edit={"documentChanges": []},
-        plan_token=MutationPlanToken(plan_id="p1", edit_digest="a" * 64, touched_file_hashes={}),
+        plan_token=MutationPlanToken(plan_id="p1", edit_digest="a" * 64),
     )
     ws_query = SymbolQuery(scope_kind="workspace", selector=SymbolQueryAllSelector())
 
@@ -2276,8 +2276,7 @@ def test_matlab_plan_rename_valid_plan_and_freshness(tmp_path: pathlib.Path) -> 
         "planToken": {
             "planId": "rename-plan-1",
             "editDigest": digest,
-            "touchedFileHashes": {old_file.as_uri(): file_sha},
-            "touchedDirectoryUris": [],
+            "resources": {"files": {old_file.as_uri(): file_sha}, "directories": []},
         },
         "summary": "Rename oldFn to newFn",
     }
@@ -2406,8 +2405,7 @@ def test_matlab_plan_rejects_unknown_edit_coordinates(tmp_path: pathlib.Path, ex
         "planToken": {
             "planId": "p1",
             "editDigest": _workspace_edit_digest(edit),
-            "touchedFileHashes": {path.as_uri(): hashlib.sha256(path.read_bytes()).hexdigest()},
-            "touchedDirectoryUris": [],
+            "resources": {"files": {path.as_uri(): hashlib.sha256(path.read_bytes()).hexdigest()}, "directories": []},
         },
     }
     with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation response"):
@@ -2553,7 +2551,7 @@ def test_matlab_plan_rename_surfaces_collisions_and_rejects_malformed_payloads(t
     assert collision.range is not None and collision.range.start == NavigationPosition(line=0, character=9)
 
     # reject contradictory plans and incomplete refusals
-    valid_token = {"planId": "p1", "editDigest": "a" * 64, "touchedFileHashes": {}, "touchedDirectoryUris": []}
+    valid_token = {"planId": "p1", "editDigest": "a" * 64, "resources": {"files": {}, "directories": []}}
     valid_edit = {
         "documentChanges": [
             {

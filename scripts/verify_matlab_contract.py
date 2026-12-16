@@ -168,6 +168,11 @@ REQUIRED_TESTS += tuple(
 
 REQUIRED_TESTS += ("test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_mutation_sibling_workspace_root",)
 
+REQUIRED_TESTS += tuple(
+    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_mutation_inventory[{case}]"
+    for case in ("rename", "safeDelete", "reject-legacy-token", "immutable-ops")
+)
+
 REQUIRED_TEST_NAMES: frozenset[str] = frozenset(test_id.split("::")[-1] for test_id in REQUIRED_TESTS)
 
 

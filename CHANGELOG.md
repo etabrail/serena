@@ -50,6 +50,10 @@ Status of the `main` branch. Changes prior to the next official version change w
 
 * Language Servers:
   - Fix: avoid unsupported implementation and hover requests on language servers without those capabilities (#2335)
+  - MATLAB: bump the paired analysis protocol to version 35; the mutation plan token now carries a single
+    server-owned `resources` inventory instead of parallel touched-file and touched-directory lists, and
+    Serena decodes the ordered edit once into an immutable execution plan shared by project admission and
+    transactional execution
   - MATLAB: pass all configured workspace folders to the language server, use published diagnostics without an
     unsupported pull request, and select the newest valid installed VS Code extension deterministically (#2336, #2338, #2339)
   - Fix: `find_implementations` can now find TypeScript interface implementations in Vue projects (#2218)

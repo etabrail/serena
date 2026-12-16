@@ -606,13 +606,65 @@ class CommittedSyncFailedError(SolidLSPException):
 
 
 @dataclass(frozen=True)
+class MutationResourceInventory:
+    """The server-owned inventory of files and directories bound into a mutation plan."""
+
+    files: tuple[tuple[str, str], ...] = ()
+    directories: tuple[str, ...] = ()
+
+    @property
+    def file_hashes(self) -> dict[str, str]:
+        """The inventoried file URI mapped to its expected raw-byte SHA-256."""
+        return dict(self.files)
+
+
+@dataclass(frozen=True)
 class MutationPlanToken:
     """Opaque server-issued mutation plan binding for freshness sealing."""
 
     plan_id: str
     edit_digest: str
-    touched_file_hashes: dict[str, str] = dataclasses.field(default_factory=dict)
-    touched_directory_uris: tuple[str, ...] = ()
+    resources: MutationResourceInventory = dataclasses.field(default_factory=MutationResourceInventory)
+
+
+@dataclass(frozen=True)
+class DocumentTextEdit:
+    """Ordered text replacements applied to one bound document revision."""
+
+    uri: str
+    version: int | None
+    edits: tuple[ls_types.TextEdit, ...]
+
+
+@dataclass(frozen=True)
+class ResourceRename:
+    """A file or folder move from one canonical URI to another."""
+
+    old_uri: str
+    new_uri: str
+    overwrite: bool = False
+    ignore_if_exists: bool = False
+
+
+@dataclass(frozen=True)
+class ResourceDelete:
+    """Removal of one file or folder."""
+
+    uri: str
+    recursive: bool = False
+    ignore_if_not_exists: bool = False
+
+
+@dataclass(frozen=True)
+class ResourceCreate:
+    """Creation of one new file."""
+
+    uri: str
+    overwrite: bool = False
+    ignore_if_exists: bool = False
+
+
+MutationOperation = Union[DocumentTextEdit, ResourceRename, ResourceDelete, ResourceCreate]
 
 
 @dataclass(frozen=True)
@@ -624,9 +676,10 @@ class WorkspaceEditPlan:
 
 @dataclass(frozen=True)
 class MutationPlan(WorkspaceEditPlan):
-    """A server-issued workspace edit with a mandatory freshness token."""
+    """A server-issued workspace edit with a mandatory freshness token and one immutable decoding."""
 
     plan_token: MutationPlanToken
+    operations: tuple[MutationOperation, ...] = ()
     summary: str | None = None
 
 
