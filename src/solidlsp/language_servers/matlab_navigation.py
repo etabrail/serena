@@ -33,6 +33,7 @@ from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import (
+    AmbiguityCode,
     AuthoritativeDefinitionResult,
     AuthoritativeImplementationsResult,
     AuthoritativeImplementationTarget,
@@ -196,6 +197,40 @@ class _NavigationAnalysis:
             causes.add("skipped_files")
         causes.update(cause for cause, present in evidence.items() if present)
         return tuple(sorted(causes))
+
+
+@dataclass(frozen=True, kw_only=True)
+class _LocalCandidateSpec:
+    label: str
+    entity_id: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class _ExternalCandidateSpec:
+    label: str
+    target: ExternalNavigationTarget
+
+
+@dataclass(frozen=True, kw_only=True)
+class _LabelCandidateSpec:
+    label: str
+
+
+_CandidateSpec = _LocalCandidateSpec | _ExternalCandidateSpec | _LabelCandidateSpec
+
+
+@dataclass(frozen=True, kw_only=True)
+class _CandidateAdmission:
+    candidates: tuple[NavigationDefinitionCandidate, ...]
+    dropped: tuple[NavigationDroppedLocation, ...]
+
+
+_AMBIGUITY_EXPLANATIONS: dict[AmbiguityCode, str] = {
+    "import_scope": "The imports in this scope do not identify one declaration.",
+    "wildcard_import": "More than one wildcard import matches this name.",
+    "inherited_member": "More than one superclass defines this member.",
+    "inherited_property_type": "Superclasses specify different types for this property.",
+}
 
 
 class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
@@ -969,6 +1004,125 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         )
 
     # ------------------------------------------------------------------
+    # Ambiguity candidate decoding & admission
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def _parse_ambiguity_codes(cls, raw: object, method: str, context: str) -> tuple[AmbiguityCode, ...]:
+        if not isinstance(raw, list) or not raw:
+            raise cls._proto_err(method, f"{context} must be a non-empty list of ambiguity codes.")
+        codes: list[AmbiguityCode] = []
+        for index, code in enumerate(raw):
+            if not isinstance(code, str) or code not in _AMBIGUITY_EXPLANATIONS:
+                raise cls._proto_err(method, f"{context}[{index}] has invalid ambiguity code {code!r}.")
+            codes.append(cast(AmbiguityCode, code))
+        if codes != sorted(set(codes)):
+            raise cls._proto_err(method, f"{context} must contain distinct codes in lexical order.")
+        return tuple(codes)
+
+    @classmethod
+    def _parse_candidate_records(
+        cls,
+        raw_candidates: object,
+        *,
+        entities_by_id: dict[str, dict[str, Any]],
+        method: str,
+        context: str,
+        referenced_local_ids: set[str],
+    ) -> tuple[_CandidateSpec, ...]:
+        if not isinstance(raw_candidates, list):
+            raise cls._proto_err(method, f"{context} must be a list.")
+
+        specs: list[_CandidateSpec] = []
+        for index, raw_cand in enumerate(raw_candidates):
+            cand_context = f"{context}[{index}]"
+            if not isinstance(raw_cand, dict):
+                raise cls._proto_err(method, f"{cand_context} must be an object.")
+            cand = cast(dict[str, Any], raw_cand)
+            kind = cand.get("kind")
+            label = cand.get("label")
+            if not isinstance(label, str) or not label.strip():
+                raise cls._proto_err(method, f"{cand_context}.label must be a non-empty string.")
+
+            if kind == "local":
+                if set(cand.keys()) != {"kind", "label", "entityId"}:
+                    raise cls._proto_err(method, f"{cand_context} local candidate has invalid keys.")
+                entity_id = cand["entityId"]
+                if not isinstance(entity_id, str) or entity_id not in entities_by_id:
+                    raise cls._proto_err(method, f"{cand_context}.entityId {entity_id!r} not found in entities.")
+                referenced_local_ids.add(entity_id)
+                specs.append(_LocalCandidateSpec(label=label, entity_id=entity_id))
+            elif kind == "external":
+                if set(cand.keys()) != {"kind", "label", "externalTarget"}:
+                    raise cls._proto_err(method, f"{cand_context} external candidate has invalid keys.")
+                target = cls._parse_external_target(cand["externalTarget"], method, f"{cand_context}.externalTarget")
+                specs.append(_ExternalCandidateSpec(label=label, target=target))
+            elif kind == "label":
+                if set(cand.keys()) != {"kind", "label"}:
+                    raise cls._proto_err(method, f"{cand_context} label candidate has invalid keys.")
+                specs.append(_LabelCandidateSpec(label=label))
+            else:
+                raise cls._proto_err(method, f"{cand_context}.kind must be 'local', 'external', or 'label'.")
+        return tuple(specs)
+
+    @staticmethod
+    def _ambiguity_reason(codes: tuple[AmbiguityCode, ...]) -> str:
+        return " ".join(_AMBIGUITY_EXPLANATIONS[code] for code in codes)
+
+    def _admit_candidate_records(
+        self,
+        specs: tuple[_CandidateSpec, ...],
+        *,
+        entities_by_id: dict[str, dict[str, Any]],
+        admission: _SourceAdmission,
+        views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView],
+        method: str,
+        context: str,
+        verify_ranges: bool,
+    ) -> _CandidateAdmission:
+        candidates: list[NavigationDefinitionCandidate] = []
+        dropped: list[NavigationDroppedLocation] = []
+        materialized: dict[str, NavigationEntity] = {}
+
+        for index, spec in enumerate(specs):
+            cand_context = f"{context}[{index}]"
+            if isinstance(spec, _LocalCandidateSpec):
+                raw_ent = entities_by_id[spec.entity_id]
+                uri = raw_ent["uri"]
+                if uri not in admission.snapshots:
+                    dropped.append(NavigationDroppedLocation(uri="", path=None, reason=admission.rejected[uri]))
+                    continue
+                if spec.entity_id not in materialized:
+                    snapshot = admission.snapshots[uri]
+                    if verify_ranges:
+                        entity, _ = self._verify_and_materialize_outgoing_entity(
+                            raw_ent,
+                            snapshot,
+                            views_cache=views_cache,
+                            method=method,
+                            ctx=cand_context,
+                        )
+                    else:
+                        entity = self._materialize_entity(raw_ent, snapshot, include_body=False, views_cache=views_cache)
+                    materialized[spec.entity_id] = entity
+                candidates.append(LocalDefinitionCandidate(label=spec.label, entity=materialized[spec.entity_id]))
+            elif isinstance(spec, _ExternalCandidateSpec):
+                admitted, drop_reason = self._check_external_target_admission(
+                    spec.target,
+                    method,
+                    f"{cand_context}.externalTarget",
+                    refuse_selected=False,
+                )
+                if not admitted:
+                    dropped.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "ignored_path"))
+                    continue
+                candidates.append(ExternalDefinitionCandidate(label=spec.label, target=spec.target))
+            else:
+                candidates.append(LabelOnlyDefinitionCandidate(label=spec.label))
+
+        return _CandidateAdmission(candidates=tuple(candidates), dropped=tuple(dropped))
+
+    # ------------------------------------------------------------------
     # Definition response decoding & admission
     # ------------------------------------------------------------------
 
@@ -1059,45 +1213,17 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             return AuthoritativeDefinitionResult(status="not_found", reason=reason_nf)
 
         # status == "ambiguous"
-        if keys != {"status", "reason", "candidates", "entities", "sources"}:
+        if keys != {"status", "ambiguityCodes", "candidates", "entities", "sources"}:
             raise self._proto_err(method, f"ambiguous keys {sorted(keys)} do not match the response schema.")
-        reason = payload["reason"]
-        if not isinstance(reason, str) or not reason.strip():
-            raise self._proto_err(method, "ambiguous status requires a non-empty reason.")
-        raw_candidates = payload["candidates"]
-        if not isinstance(raw_candidates, list) or not raw_candidates:
-            raise self._proto_err(method, "ambiguous status requires a non-empty candidates list.")
-
+        ambiguity_codes = self._parse_ambiguity_codes(payload["ambiguityCodes"], method, "ambiguityCodes")
         referenced_local_ids: set[str] = set()
-        parsed_cand_specs: list[tuple[str, Any]] = []
-        for idx, raw_cand in enumerate(raw_candidates):
-            if not isinstance(raw_cand, dict):
-                raise self._proto_err(method, f"candidates[{idx}] must be an object.")
-            rc = cast(dict[str, Any], raw_cand)
-            ckind = rc.get("kind")
-            label = rc.get("label")
-            if not isinstance(label, str) or not label.strip():
-                raise self._proto_err(method, f"candidates[{idx}].label must be a non-empty string.")
-            if ckind == "local":
-                if set(rc.keys()) != {"kind", "label", "entityId"}:
-                    raise self._proto_err(method, f"candidates[{idx}] local candidate has invalid keys.")
-                eid = rc["entityId"]
-                if not isinstance(eid, str) or eid not in entities_by_id:
-                    raise self._proto_err(method, f"candidates[{idx}].entityId {eid!r} not found in entities.")
-                referenced_local_ids.add(eid)
-                parsed_cand_specs.append(("local", (label, eid)))
-            elif ckind == "external":
-                if set(rc.keys()) != {"kind", "label", "externalTarget"}:
-                    raise self._proto_err(method, f"candidates[{idx}] external candidate has invalid keys.")
-                ext = self._parse_external_target(rc["externalTarget"], method, f"candidates[{idx}].externalTarget")
-                self._check_external_target_admission(ext, method, f"candidates[{idx}].externalTarget", refuse_selected=True)
-                parsed_cand_specs.append(("external", (label, ext)))
-            elif ckind == "label":
-                if set(rc.keys()) != {"kind", "label"}:
-                    raise self._proto_err(method, f"candidates[{idx}] label candidate has invalid keys.")
-                parsed_cand_specs.append(("label", label))
-            else:
-                raise self._proto_err(method, f"candidates[{idx}].kind must be 'local', 'external', or 'label'.")
+        specs = self._parse_candidate_records(
+            payload["candidates"],
+            entities_by_id=entities_by_id,
+            method=method,
+            context="candidates",
+            referenced_local_ids=referenced_local_ids,
+        )
 
         if referenced_local_ids != set(entities_by_id.keys()):
             raise self._proto_err(method, "ambiguous entities table must match local candidate entityIds 1-to-1.")
@@ -1105,29 +1231,26 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if needed_uris != source_table.uris:
             raise self._proto_err(method, "ambiguous sources table must match local candidate entity URIs 1-to-1.")
 
-        admission = self._admit_sources(source_table, required_role="Ambiguous local candidate")
-        views_cache = {}
-        mat_by_id: dict[str, NavigationEntity] = {}
-        candidates_out: list[NavigationDefinitionCandidate] = []
-        for kind_tag, spec in parsed_cand_specs:
-            if kind_tag == "local":
-                label, eid = spec
-                if eid not in mat_by_id:
-                    raw_ent = entities_by_id[eid]
-                    mat_by_id[eid] = self._materialize_entity(
-                        raw_ent,
-                        admission.snapshots[raw_ent["uri"]],
-                        include_body=False,
-                        views_cache=views_cache,
-                    )
-                candidates_out.append(LocalDefinitionCandidate(label=label, entity=mat_by_id[eid]))
-            elif kind_tag == "external":
-                label, ext = spec
-                candidates_out.append(ExternalDefinitionCandidate(label=label, target=ext))
-            else:
-                candidates_out.append(LabelOnlyDefinitionCandidate(label=spec))
-
-        return AuthoritativeDefinitionResult(status="ambiguous", reason=reason, candidates=tuple(candidates_out))
+        admission = self._admit_sources(source_table)
+        admitted = self._admit_candidate_records(
+            specs,
+            entities_by_id=entities_by_id,
+            admission=admission,
+            views_cache={},
+            method=method,
+            context="candidates",
+            verify_ranges=False,
+        )
+        return AuthoritativeDefinitionResult(
+            status="ambiguous",
+            reason=self._ambiguity_reason(ambiguity_codes),
+            candidates=admitted.candidates,
+            ambiguity_codes=ambiguity_codes,
+            dropped_locations=tuple(
+                DroppedReferenceLocation(uri=drop.uri, reason=cast(DroppedLocationReason, drop.reason), path=drop.path)
+                for drop in admitted.dropped
+            ),
+        )
 
     # ------------------------------------------------------------------
     # References response decoding & admission
@@ -1715,49 +1838,28 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                         raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].target.kind invalid: {tkind!r}.")
                 parsed_sites.append({"kind": "resolved", "range": site_range, "expression": expr, "edges": parsed_edges})
             elif site_kind == "unresolved":
-                if set(site_obj.keys()) != {"range", "expression", "kind", "issue", "reason", "candidates"}:
-                    raise self._proto_err(method, f"sites[{idx}] unresolved keys {sorted(site_obj.keys())} are invalid.")
                 issue = site_obj["issue"]
                 if not isinstance(issue, str) or issue not in _VALID_WIRE_OUTGOING_UNRESOLVED_KINDS:
                     raise self._proto_err(method, f"sites[{idx}].issue invalid: {issue!r}.")
-                s_reason = site_obj["reason"]
-                if not isinstance(s_reason, str) or not s_reason.strip():
-                    raise self._proto_err(method, f"sites[{idx}].reason must be a non-blank string.")
-                raw_cands = site_obj["candidates"]
-                if not isinstance(raw_cands, list):
-                    raise self._proto_err(method, f"sites[{idx}].candidates must be a list.")
-                parsed_cands: list[dict[str, Any]] = []
-                for cidx, raw_cand in enumerate(raw_cands):
-                    if not isinstance(raw_cand, dict):
-                        raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}] must be an object.")
-                    cobj = cast(dict[str, Any], raw_cand)
-                    ckind = cobj.get("kind")
-                    clabel = cobj.get("label")
-                    if not isinstance(clabel, str) or not clabel.strip():
-                        raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}].label must be a non-blank string.")
-                    if ckind == "local":
-                        if set(cobj.keys()) != {"kind", "label", "entityId"}:
-                            raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}] local candidate has invalid keys.")
-                        ceid = cobj["entityId"]
-                        if not isinstance(ceid, str) or ceid not in entities_by_id:
-                            raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}].entityId {ceid!r} not found in entities.")
-                        referenced_ids.add(ceid)
-                        parsed_cands.append({"kind": "local", "label": clabel, "entityId": ceid})
-                    elif ckind == "external":
-                        if set(cobj.keys()) != {"kind", "label", "externalTarget"}:
-                            raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}] external candidate has invalid keys.")
-                        cext = self._parse_external_target(
-                            cobj["externalTarget"],
-                            method,
-                            f"sites[{idx}].candidates[{cidx}].externalTarget",
-                        )
-                        parsed_cands.append({"kind": "external", "label": clabel, "externalTarget": cext})
-                    elif ckind == "label":
-                        if set(cobj.keys()) != {"kind", "label"}:
-                            raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}] label candidate has invalid keys.")
-                        parsed_cands.append({"kind": "label", "label": clabel})
-                    else:
-                        raise self._proto_err(method, f"sites[{idx}].candidates[{cidx}].kind invalid: {ckind!r}.")
+                s_reason: str | None = None
+                ambiguity_codes: tuple[AmbiguityCode, ...] = ()
+                if issue == "ambiguous":
+                    if set(site_obj.keys()) != {"range", "expression", "kind", "issue", "ambiguityCodes", "candidates"}:
+                        raise self._proto_err(method, f"sites[{idx}] ambiguous keys {sorted(site_obj.keys())} are invalid.")
+                    ambiguity_codes = self._parse_ambiguity_codes(site_obj["ambiguityCodes"], method, f"sites[{idx}].ambiguityCodes")
+                else:
+                    if set(site_obj.keys()) != {"range", "expression", "kind", "issue", "reason", "candidates"}:
+                        raise self._proto_err(method, f"sites[{idx}] unresolved keys {sorted(site_obj.keys())} are invalid.")
+                    s_reason = site_obj["reason"]
+                    if not isinstance(s_reason, str) or not s_reason.strip():
+                        raise self._proto_err(method, f"sites[{idx}].reason must be a non-blank string.")
+                parsed_cands = self._parse_candidate_records(
+                    site_obj["candidates"],
+                    entities_by_id=entities_by_id,
+                    method=method,
+                    context=f"sites[{idx}].candidates",
+                    referenced_local_ids=referenced_ids,
+                )
                 parsed_sites.append(
                     {
                         "kind": "unresolved",
@@ -1765,6 +1867,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                         "expression": expr,
                         "issue": cast(OutgoingCallUnresolvedKind, issue),
                         "reason": s_reason,
+                        "ambiguity_codes": ambiguity_codes,
                         "candidates": parsed_cands,
                     }
                 )
@@ -1892,38 +1995,29 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                         )
                     )
             else:
-                kept_cands: list[NavigationDefinitionCandidate] = []
-                for cidx, pcand in enumerate(psite["candidates"]):
-                    if pcand["kind"] == "local":
-                        ceid = pcand["entityId"]
-                        cand_uri = entities_by_id[ceid]["uri"]
-                        if cand_uri not in admission.snapshots:
-                            reject_reason = admission.rejected[cand_uri]
-                            dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=reject_reason))
-                            continue
-                        cand_ent, _ = get_verified_entity(ceid, f"sites[{idx}].candidates[{cidx}]")
-                        kept_cands.append(LocalDefinitionCandidate(label=pcand["label"], entity=cand_ent))
-                    elif pcand["kind"] == "external":
-                        cext: ExternalNavigationTarget = pcand["externalTarget"]
-                        ok, drop_reason = self._check_external_target_admission(
-                            cext,
-                            method,
-                            f"sites[{idx}].candidates[{cidx}].externalTarget",
-                            refuse_selected=False,
-                        )
-                        if not ok:
-                            dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "ignored_path"))
-                            continue
-                        kept_cands.append(ExternalDefinitionCandidate(label=pcand["label"], target=cext))
-                    else:
-                        kept_cands.append(LabelOnlyDefinitionCandidate(label=pcand["label"]))
+                admitted = self._admit_candidate_records(
+                    psite["candidates"],
+                    entities_by_id=entities_by_id,
+                    admission=admission,
+                    views_cache=views_cache,
+                    method=method,
+                    context=f"sites[{idx}].candidates",
+                    verify_ranges=True,
+                )
+                dropped_locations.extend(admitted.dropped)
+                reason = (
+                    self._ambiguity_reason(psite["ambiguity_codes"])
+                    if psite["issue"] == "ambiguous"
+                    else self._ls._sanitize_reference_reason_text(psite["reason"])
+                )
                 sites_out.append(
                     UnresolvedCallSite(
                         range=site_range,
                         expression=psite["expression"],
                         issue=psite["issue"],
-                        reason=self._ls._sanitize_reference_reason_text(psite["reason"]),
-                        candidates=tuple(kept_cands),
+                        reason=reason,
+                        candidates=admitted.candidates,
+                        ambiguity_codes=psite["ambiguity_codes"],
                     )
                 )
 

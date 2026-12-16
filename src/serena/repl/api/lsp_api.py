@@ -1932,11 +1932,19 @@ class LspApi(FacadeApi):
             return f"Cannot resolve declaration at {loc} (unsupported): {reason}"
         if result.status == "ambiguous":
             reason = result.reason or "Multiple conflicting declarations match this target."
-            cand_suffix = ""
-            if result.candidates:
-                cand_labels = ", ".join(c.label for c in result.candidates[:5])
-                cand_suffix = f" Candidates: {cand_labels}."
-            return f"Cannot uniquely resolve declaration at {loc} (ambiguous): {reason}{cand_suffix}"
+            parts = [f"Cannot uniquely resolve declaration at {loc} (ambiguous): {reason}"]
+            visible = result.candidates[:5]
+            if len(visible) == 1:
+                parts.append(f"The visible candidate is `{visible[0].label}`.")
+            elif visible:
+                labels = ", ".join(f"`{candidate.label}`" for candidate in visible)
+                parts.append(f"Visible candidates: {labels}.")
+            hidden_count = len(result.dropped_locations)
+            if hidden_count == 1:
+                parts.append("Project rules hide one other candidate.")
+            elif hidden_count > 1:
+                parts.append(f"Project rules hide {hidden_count} other candidates.")
+            return " ".join(parts)
         reason_suffix = f" ({result.reason})" if result.reason else ""
         return f"No symbol declaration found at the location of the regex match. Location: {loc}.{reason_suffix}"
 

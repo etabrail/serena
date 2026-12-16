@@ -62,6 +62,10 @@ _MUTATION_TEST_NAMES = (
         for order in ("parent-first", "root-first")
     ),
     "test_runtime_matlab_mutation_sibling_workspace_root",
+    "test_runtime_matlab_mutation_inventory[rename]",
+    "test_runtime_matlab_mutation_inventory[safeDelete]",
+    "test_runtime_matlab_mutation_inventory[reject-legacy-token]",
+    "test_runtime_matlab_mutation_inventory[immutable-ops]",
 )
 
 _SHAPE_MODES = ("sampled", "counts")
@@ -109,6 +113,7 @@ _REVISION_TEST_NAMES = (
     ),
     *(f"test_runtime_matlab_outgoing_ambiguity[{case}]" for case in ("admitted", "ignored")),
     *(f"test_runtime_matlab_symbol_coverage[{case}]" for case in ("failed", "skipped", "mixed", "discovery")),
+    *(f"test_runtime_matlab_ambiguity[{case}]" for case in ("exact", "receiver-visible", "receiver-mixed", "receiver-hidden")),
 )
 
 _REQUIRED_NAMES = [

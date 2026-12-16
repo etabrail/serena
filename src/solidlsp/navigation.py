@@ -85,6 +85,7 @@ NavigationDeclarationRole = Literal["definition", "prototype", "implementation"]
 NamedNavigationMatchMode = Literal["exact", "suffix"]
 ReferenceOccurrenceSourceKind = Literal["identifier", "import", "metaclass", "string_dispatch", "run_script"]
 DefinitionStatus = Literal["resolved", "external", "ambiguous", "unsupported", "not_found"]
+AmbiguityCode = Literal["import_scope", "wildcard_import", "inherited_member", "inherited_property_type"]
 ReferenceCompletenessStatus = Literal["complete", "partial", "unsupported"]
 ImplementationCompletenessStatus = Literal["complete", "partial", "unsupported"]
 ReferenceSymbolScope = Literal["file", "class", "workspace"]
@@ -469,6 +470,20 @@ class AuthoritativeDefinitionResult:
     reason: str | None = None
     external_target: ExternalNavigationTarget | None = None
     candidates: tuple[NavigationDefinitionCandidate, ...] = ()
+    ambiguity_codes: tuple[AmbiguityCode, ...] = ()
+    dropped_locations: tuple[DroppedReferenceLocation, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.candidates, tuple):
+            raise TypeError("AuthoritativeDefinitionResult.candidates must be a tuple.")
+        if not isinstance(self.ambiguity_codes, tuple):
+            raise TypeError("AuthoritativeDefinitionResult.ambiguity_codes must be a tuple.")
+        if not isinstance(self.dropped_locations, tuple):
+            raise TypeError("AuthoritativeDefinitionResult.dropped_locations must be a tuple.")
+        if self.status == "ambiguous" and not self.ambiguity_codes:
+            raise ValueError("An ambiguous definition result requires at least one ambiguity code.")
+        if self.status != "ambiguous" and self.ambiguity_codes:
+            raise ValueError("Ambiguity codes are only valid for an ambiguous definition result.")
 
     @property
     def primary_declaration(self) -> NavigationEntity | None:
@@ -811,6 +826,7 @@ class ResolvedCallSite:
 class UnresolvedCallSite:
     """
     Immutable unresolved call-site occurrence carrying an explicit issue kind, reason, and optional candidates.
+    For an ambiguous site, ``reason`` is generated from ``ambiguity_codes`` after project admission.
     """
 
     range: NavigationRange
@@ -818,12 +834,19 @@ class UnresolvedCallSite:
     issue: OutgoingCallUnresolvedKind
     reason: str
     candidates: tuple[NavigationDefinitionCandidate, ...] = ()
+    ambiguity_codes: tuple[AmbiguityCode, ...] = ()
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.expression, "expression")
         _require_non_empty_str(self.reason, "reason")
         if not isinstance(self.candidates, tuple):
             raise TypeError("UnresolvedCallSite.candidates must be a tuple.")
+        if not isinstance(self.ambiguity_codes, tuple):
+            raise TypeError("UnresolvedCallSite.ambiguity_codes must be a tuple.")
+        if self.issue == "ambiguous" and not self.ambiguity_codes:
+            raise ValueError("An ambiguous call site requires at least one ambiguity code.")
+        if self.issue != "ambiguous" and self.ambiguity_codes:
+            raise ValueError("Ambiguity codes are only valid for an ambiguous call site.")
 
 
 OutgoingCallSite = ResolvedCallSite | UnresolvedCallSite

@@ -173,6 +173,11 @@ REQUIRED_TESTS += tuple(
     for case in ("rename", "safeDelete", "reject-legacy-token", "immutable-ops")
 )
 
+REQUIRED_TESTS += tuple(
+    f"test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_ambiguity[{case}]"
+    for case in ("exact", "receiver-visible", "receiver-mixed", "receiver-hidden")
+)
+
 REQUIRED_TEST_NAMES: frozenset[str] = frozenset(test_id.split("::")[-1] for test_id in REQUIRED_TESTS)
 
 

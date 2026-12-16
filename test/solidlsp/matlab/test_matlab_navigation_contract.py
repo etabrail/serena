@@ -2259,6 +2259,140 @@ def test_runtime_matlab_outgoing_ambiguity(tmp_path: pathlib.Path, ignored: bool
     assert detail["issue"] == "ambiguous" and detail["reason"] == site.reason
 
 
+@pytest.mark.parametrize("case", ["exact", "receiver-visible", "receiver-mixed", "receiver-hidden"])
+def test_runtime_matlab_ambiguity(tmp_path: pathlib.Path, case: str) -> None:
+    """Keep structured ambiguity and candidate-free evidence across definition and outgoing projections."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    root = tmp_path / "repo"
+
+    if case == "exact":
+        caller_name = "caller.m"
+        caller_path = root / caller_name
+        pkg_a = root / "+pkgA" / "x.m"
+        pkg_b = root / "+pkgB" / "x.m"
+        sources = {
+            caller_path: "function caller()\n    import pkgA.x\n    import pkgB.x\n    x();\nend\n",
+            pkg_a: "function x()\nend\n",
+            pkg_b: "function x()\nend\n",
+        }
+        path_map = {"pkgA.x": pkg_a, "pkgB.x": pkg_b}
+        ignored_paths: list[str] = []
+        regex = r"\b(x)\(\);"
+        expected_codes = ("import_scope",)
+        expected_labels: list[str] = []
+        expected_drops = 0
+        expected_outgoing_sites = 1
+    else:
+        caller_name = "main.m"
+        caller_path = root / caller_name
+        pkg_a = root / "+pkgA" / "Widget.m"
+        pkg_b = root / "+pkgB" / "Widget.m"
+        widget_source = "classdef Widget\n    methods\n        function run(obj)\n        end\n    end\nend\n"
+        sources = {
+            caller_path: "function main()\n    import pkgA.*\n    import pkgB.*\n    obj = Widget();\n    obj.run();\nend\n",
+            pkg_a: widget_source,
+            pkg_b: widget_source,
+        }
+        path_map = {"pkgA.Widget": pkg_a, "pkgB.Widget": pkg_b}
+        ignored_paths = ["+pkgA/**", "+pkgB/**"] if case == "receiver-hidden" else (["+pkgB/**"] if case == "receiver-mixed" else [])
+        regex = r"obj\.(run)\(\);"
+        expected_codes = ("wildcard_import",)
+        expected_labels = (
+            [] if case == "receiver-hidden" else (["pkgA.Widget"] if case == "receiver-mixed" else ["pkgA.Widget", "pkgB.Widget"])
+        )
+        expected_drops = 2 if case == "receiver-hidden" else (1 if case == "receiver-mixed" else 0)
+        expected_outgoing_sites = 2
+
+    for path, text in sources.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+
+    ls, stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload={
+            "workspaceRootUri": root.as_uri(),
+            "indexWorkspace": True,
+            "files": [{"uri": path.as_uri(), "source": text, "lifecycleState": "closed"} for path, text in sources.items()],
+            "pathMap": {name: path.as_uri() for name, path in path_map.items()},
+        },
+        stdio_harness=harness,
+        server_package_json=package,
+        ignored_paths=ignored_paths,
+    )
+
+    captured: list[Any] = []
+    try:
+        ls.start()
+        nav = ls.get_authoritative_navigation()
+        original_resolve = nav.resolve_definition
+
+        def capture_definition(target: BoundPositionTarget, *, include_body: bool = False) -> Any:
+            result = original_resolve(target, include_body=include_body)
+            captured.append(result)
+            return result
+
+        nav.resolve_definition = capture_definition  # type: ignore[method-assign]
+        api = _make_navigation_api(ls)
+        with pytest.raises(ValueError) as declaration_error:
+            api.find_declaration(caller_name, regex)
+
+        (definition,) = captured
+        assert definition.status == "ambiguous"
+        assert definition.ambiguity_codes == expected_codes
+        assert [candidate.label for candidate in definition.candidates] == expected_labels
+        assert [drop.reason for drop in definition.dropped_locations] == ["ignored_path"] * expected_drops
+        expected_reason = (
+            "The imports in this scope do not identify one declaration."
+            if case == "exact"
+            else "More than one wildcard import matches this name."
+        )
+        assert definition.reason == expected_reason
+        declaration_text = str(declaration_error.value)
+        assert expected_reason in declaration_text
+        for label in expected_labels:
+            assert label in declaration_text
+        if case == "receiver-mixed":
+            assert "The visible candidate is `pkgA.Widget`." in declaration_text
+            assert "Project rules hide one other candidate." in declaration_text
+        elif case == "receiver-hidden":
+            assert "visible candidate" not in declaration_text
+            assert "Project rules hide 2 other candidates." in declaration_text
+        elif case == "receiver-visible":
+            assert "Project rules hide" not in declaration_text
+        else:
+            assert "visible candidate" not in declaration_text
+            assert "Project rules hide" not in declaration_text
+
+        answer = api.find_outgoing_calls(caller_name, "name", f"/{caller_path.stem}")
+        assert answer.result.status == "partial"
+        assert len(answer.result.dropped_locations) == expected_drops * expected_outgoing_sites
+        unresolved = [site for site in answer.result.sites if isinstance(site, UnresolvedCallSite)]
+        assert len(unresolved) == expected_outgoing_sites
+        for site in unresolved:
+            assert site.issue == "ambiguous"
+            assert site.ambiguity_codes == expected_codes
+            assert site.reason == expected_reason
+            assert [candidate.label for candidate in site.candidates] == expected_labels
+
+        rendered = answer.represent()
+        warning = answer.completeness_warning
+        assert warning is not None and f"unresolved_sites={expected_outgoing_sites}" in warning
+        assert f"ambiguous={expected_outgoing_sites}" in warning
+        if expected_drops:
+            assert f"dropped_locations={expected_drops * expected_outgoing_sites}" in warning
+        for hidden_name in {"pkgA", "pkgB"} - {label.split(".")[0] for label in expected_labels}:
+            assert hidden_name not in declaration_text
+            assert hidden_name not in rendered
+            assert hidden_name not in warning
+    finally:
+        ls.stop()
+
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    assert stats["rpcCounts"] == {"matlab/definitionWithStatus": 1, "matlab/resolveOutgoingCalls": 1}
+    assert stats["totalCustomRpcCount"] == 2
+
+
 def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
     """
     Paired outgoing-calls contract over real framed stdio using the shared navigation vectors:

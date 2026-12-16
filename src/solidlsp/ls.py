@@ -4878,6 +4878,7 @@ class SolidLanguageServer(ABC):
             reason=auth_result.reason,
             external_target=ext,
             candidates=candidates,
+            dropped_locations=list(auth_result.dropped_locations),
         )
 
     def request_defining_symbol_with_status(

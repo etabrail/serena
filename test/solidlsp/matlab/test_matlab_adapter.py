@@ -348,7 +348,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 35}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 36}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -2697,6 +2697,9 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
     target_file.write_bytes(b"classdef validate\n    methods (Static)\n        function finiteRealScalar(x)\n        end\n    end\nend\n")
     caller_file = root / "caller.m"
     caller_file.write_bytes(b"validate.finiteRealScalar(1);\n")
+    ignored_file = root / "ignored" / "hidden.m"
+    ignored_file.parent.mkdir(parents=True, exist_ok=True)
+    ignored_file.write_bytes(b"function hidden()\nend\n")
 
     # 1. Resolved in-repo location (works even when index_workspace=False!)
     server.send_request.return_value = {
@@ -2787,7 +2790,7 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
     # 4. Ambiguous wildcard/superclass resolution (local + metadata external + label candidates through both projections)
     server.send_request.return_value = {
         "status": "ambiguous",
-        "reason": "Multiple wildcard imports match 'compute'.",
+        "ambiguityCodes": ["wildcard_import"],
         "candidates": [
             {"kind": "local", "label": "pkgA.compute", "entityId": "e0"},
             {
@@ -2796,9 +2799,13 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
                 "externalTarget": {"origin": "metadata", "qualifiedName": "MetaOnly", "kind": "class"},
             },
             {"kind": "label", "label": "pkgB.compute"},
+            {"kind": "local", "label": "hidden", "entityId": "e1"},
         ],
-        "entities": [_v6_symbol_entity("e0", target_file, "compute")],
-        "sources": [_v6_closed_source(target_file)],
+        "entities": [
+            _v6_symbol_entity("e0", target_file, "compute"),
+            _v6_symbol_entity("e1", ignored_file, "hidden"),
+        ],
+        "sources": [_v6_closed_source(target_file), _v6_closed_source(ignored_file)],
     }
     amb_res = ls.request_definition_with_status("caller.m", 0, 12)
     amb_sym_res = ls.request_defining_symbol_with_status("caller.m", 0, 12)
@@ -2813,6 +2820,22 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
         assert proj.candidates[1].external_target.qualified_name == "MetaOnly"
         assert proj.candidates[1].external_target.kind == "class"
         assert proj.candidates[2].uri is None and proj.candidates[2].range is None and proj.candidates[2].external_target is None
+        assert len(proj.dropped_locations) == 1
+        dropped = proj.dropped_locations[0]
+        assert dropped.uri == "" and dropped.path is None and dropped.reason == "ignored_path"
+
+    server.send_request.return_value = {
+        "status": "ambiguous",
+        "ambiguityCodes": ["import_scope"],
+        "candidates": [],
+        "entities": [],
+        "sources": [],
+    }
+    for proj in (ls.request_definition_with_status("caller.m", 0, 12), ls.request_defining_symbol_with_status("caller.m", 0, 12)):
+        assert proj.status == "ambiguous"
+        assert proj.reason == "The imports in this scope do not identify one declaration."
+        assert proj.candidates == []
+        assert proj.dropped_locations == []
 
     # 5. Resolved payload whose entity URI is outside repository is refused by project admission (ValueError, never not_found)
     outside_file = tmp_path / "outside_toolbox.m"
@@ -2855,7 +2878,18 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
             "sources": [],
         },
         {"status": "unsupported", "entities": [], "sources": []},
-        {"status": "ambiguous", "reason": "empty candidates", "candidates": [], "entities": [], "sources": []},
+        {
+            "status": "ambiguous",
+            "reason": "legacy free text",
+            "ambiguityCodes": ["wildcard_import"],
+            "candidates": [],
+            "entities": [],
+            "sources": [],
+        },
+        {"status": "ambiguous", "ambiguityCodes": [], "candidates": [], "entities": [], "sources": []},
+        {"status": "ambiguous", "ambiguityCodes": ["wildcard_import", "wildcard_import"], "candidates": [], "entities": [], "sources": []},
+        {"status": "ambiguous", "ambiguityCodes": ["wildcard_import", "import_scope"], "candidates": [], "entities": [], "sources": []},
+        {"status": "ambiguous", "ambiguityCodes": ["unknown"], "candidates": [], "entities": [], "sources": []},
         {"status": "not_found", "entities": [_v6_symbol_entity("e0", target_file, "x")], "sources": [_v6_closed_source(target_file)]},
         {
             "status": "not_found",
@@ -2922,18 +2956,24 @@ def test_matlab_definition_error_formatting(tmp_path: pathlib.Path) -> None:
     )
     assert "(unsupported)" in unsup_msg and "Dynamic receiver" in unsup_msg
 
+    from solidlsp.navigation import DroppedReferenceLocation
+
     amb_msg = LspApi._format_unresolved_declaration_error(
         DefiningLanguageServerSymbolResult(
             symbol=None,
             status="ambiguous",
-            reason="Multiple wildcard imports",
-            candidates=[DefinitionCandidate(label="pkgA.f"), DefinitionCandidate(label="pkgB.f")],
+            reason="More than one wildcard import matches this name.",
+            candidates=[DefinitionCandidate(label="pkgA.Widget")],
+            dropped_locations=[DroppedReferenceLocation(uri="", reason="ignored_path")],
         ),
-        "caller.m",
+        "main.m",
         4,
-        4,
+        9,
     )
-    assert "(ambiguous)" in amb_msg and "pkgA.f, pkgB.f" in amb_msg
+    assert "(ambiguous)" in amb_msg
+    assert "The visible candidate is `pkgA.Widget`." in amb_msg
+    assert "Project rules hide one other candidate." in amb_msg
+    assert "pkgB" not in amb_msg
 
     not_found_msg = LspApi._format_unresolved_declaration_error(
         DefiningLanguageServerSymbolResult(symbol=None, status="not_found"),
@@ -7907,7 +7947,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
     # Both candidate lists accept external + label candidates
     server.send_request.return_value = {
         "status": "ambiguous",
-        "reason": "Ambiguous symbol.",
+        "ambiguityCodes": ["wildcard_import"],
         "candidates": [
             {"kind": "label", "label": "pkgB.compute"},
             {
@@ -7935,7 +7975,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
                 "expression": "extFn",
                 "kind": "unresolved",
                 "issue": "ambiguous",
-                "reason": "Multiple candidates.",
+                "ambiguityCodes": ["wildcard_import"],
                 "candidates": [
                     {"kind": "label", "label": "pkgB.compute"},
                     {
@@ -8147,6 +8187,24 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
         nav.resolve_definition(bound_pos)
     assert "secret.m" not in str(exc_ign_def.value) and "ignored/" not in str(exc_ign_def.value)
 
+    # Ignored file-backed external ambiguity candidates are dropped without label conversion
+    server.send_request.return_value = {
+        "status": "ambiguous",
+        "ambiguityCodes": ["wildcard_import"],
+        "candidates": [
+            {"kind": "external", "label": "secret", "externalTarget": ignored_ext},
+            {"kind": "label", "label": "pkgB.compute"},
+        ],
+        "entities": [],
+        "sources": [],
+    }
+    ignored_ext_amb = nav.resolve_definition(bound_pos)
+    assert ignored_ext_amb.status == "ambiguous"
+    assert ignored_ext_amb.candidates == (LabelOnlyDefinitionCandidate(label="pkgB.compute"),)
+    assert len(ignored_ext_amb.dropped_locations) == 1
+    ignored_ext_drop = ignored_ext_amb.dropped_locations[0]
+    assert ignored_ext_drop.uri == "" and ignored_ext_drop.path is None and ignored_ext_drop.reason == "ignored_path"
+
     # 6. Blocked outgoing secondary external target retains verified sibling and redacts dropped target
     server.send_request.return_value = {
         "outcome": "analyzed",
@@ -8196,6 +8254,40 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
     assert isinstance(filtered_res.sites[1], UnresolvedCallSite) and filtered_res.sites[1].issue == "filtered_target"
     assert "secret.m" not in filtered_res.sites[1].reason
 
+    # Malformed v36 outgoing ambiguity fields fail closed before admission
+    valid_amb_site = {
+        "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
+        "expression": "extFn",
+        "kind": "unresolved",
+        "issue": "ambiguous",
+        "ambiguityCodes": ["wildcard_import"],
+        "candidates": [],
+    }
+    base_outgoing = {
+        "outcome": "analyzed",
+        "callerId": "e_caller",
+        "callerKind": "function",
+        "entities": [caller_ent],
+        "sources": [caller_src_rec],
+    }
+    bad_amb_sites = [
+        {**valid_amb_site, "reason": "legacy free text"},
+        {k: v for k, v in valid_amb_site.items() if k != "ambiguityCodes"} | {"reason": "legacy free text"},
+        {
+            **valid_amb_site,
+            "issue": "not_found",
+            "reason": "Not found.",
+        },
+        {**valid_amb_site, "ambiguityCodes": []},
+        {**valid_amb_site, "ambiguityCodes": ["wildcard_import", "wildcard_import"]},
+        {**valid_amb_site, "ambiguityCodes": ["wildcard_import", "import_scope"]},
+        {**valid_amb_site, "ambiguityCodes": ["unknown"]},
+    ]
+    for bad_site in bad_amb_sites:
+        server.send_request.return_value = {**base_outgoing, "sites": [bad_site]}
+        with pytest.raises(SolidLSPException, match="matlab/resolveOutgoingCalls"):
+            nav.resolve_outgoing_calls(named_caller)
+
     # 7. Whitespace-only outgoing external candidate label raises SolidLSPException (not ValueError)
     server.send_request.return_value = {
         "outcome": "analyzed",
@@ -8207,7 +8299,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
                 "expression": "extFn",
                 "kind": "unresolved",
                 "issue": "ambiguous",
-                "reason": "Multiple candidates.",
+                "ambiguityCodes": ["wildcard_import"],
                 "candidates": [
                     {
                         "kind": "external",

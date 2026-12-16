@@ -85,7 +85,7 @@ log = logging.getLogger(__name__)
 
 # Environment variable for MATLAB installation path
 MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
-MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 35
+MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 36
 
 
 class MatlabLanguageServer(SolidLanguageServer):
@@ -619,6 +619,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             reason=auth_result.reason,
             external_target=ext,
             candidates=candidates,
+            dropped_locations=list(auth_result.dropped_locations),
         )
 
     def request_references(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:

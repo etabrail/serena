@@ -50,6 +50,7 @@ Status of the `main` branch. Changes prior to the next official version change w
 
 * Language Servers:
   - Fix: avoid unsupported implementation and hover requests on language servers without those capabilities (#2335)
+  - MATLAB: bump the paired analysis protocol to version 36; ambiguous definitions and outgoing calls now carry structured ambiguity codes and optional candidate evidence, and Serena filters candidates before rendering explanations and hidden-candidate counts
   - MATLAB: bump the paired analysis protocol to version 35; the mutation plan token now carries a single
     server-owned `resources` inventory instead of parallel touched-file and touched-directory lists, and
     Serena decodes the ordered edit once into an immutable execution plan shared by project admission and
