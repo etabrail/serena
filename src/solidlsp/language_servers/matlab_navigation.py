@@ -19,6 +19,13 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 from urllib.parse import unquote, urlparse
 
 from solidlsp.language_servers.matlab_diagnostics import MatlabCandidateDiagnostics, MatlabFileDiagnostics
+from solidlsp.language_servers.matlab_navigation_files import (
+    MatlabNavigationEntity,
+    MatlabNavigationFiles,
+    MatlabUnresolvedOwner,
+    parse_position,
+    parse_range,
+)
 from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls import (
@@ -59,11 +66,9 @@ from solidlsp.navigation import (
     MetadataExternalTarget,
     NamedNavigationSelector,
     NavigationCoverageCause,
-    NavigationDeclarationRole,
     NavigationDefinitionCandidate,
     NavigationDroppedLocation,
     NavigationEntity,
-    NavigationEntityKind,
     NavigationHierarchyCycle,
     NavigationNamePathSelector,
     NavigationPathSegment,
@@ -79,7 +84,6 @@ from solidlsp.navigation import (
     OutgoingCallUnresolvedKind,
     OutgoingTarget,
     ReferenceCoverage,
-    ReferenceOccurrenceSourceKind,
     ReferenceSymbolScope,
     ResolvedCallSite,
     ScriptTarget,
@@ -100,10 +104,7 @@ _VALID_EXTERNAL_METADATA_KINDS = frozenset({"class", "method", "property"})
 _CALLABLE_EXTERNAL_KINDS = frozenset({"class", "function", "method", "builtin", "script", "unknown"})
 _FILE_EXTERNAL_TARGET_KEYS = frozenset({"origin", "qualifiedName", "kind", "uri"})
 _PATHLESS_EXTERNAL_TARGET_KEYS = frozenset({"origin", "qualifiedName", "kind"})
-_VALID_DECLARATION_ROLES = frozenset({"definition", "prototype", "implementation"})
-_VALID_OCCURRENCE_SOURCES = frozenset({"identifier", "import", "metaclass", "string_dispatch", "run_script"})
 _VALID_SYMBOL_SCOPES = frozenset({"file", "class", "workspace"})
-_VALID_SYMBOL_KIND_VALUES = frozenset(int(k) for k in SymbolKind)
 _VALID_OUTGOING_CALLER_KINDS = frozenset(
     {"function", "local_function", "nested_function", "method", "static_method", "constructor", "script"}
 )
@@ -142,14 +143,6 @@ _CALLABLE_CALLER_SYMBOL_KINDS = frozenset({SymbolKind.Function, SymbolKind.Metho
 _CALLABLE_TARGET_SYMBOL_KINDS = frozenset({SymbolKind.Function, SymbolKind.Method, SymbolKind.Constructor, SymbolKind.Class})
 _WINDOWS_ABS_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]|^\\\\")
 
-_COMMON_ENTITY_KEYS = frozenset({"id", "entityKind", "uri", "name", "namePath", "containerName", "symbolKind", "range", "selectionRange"})
-_OPTIONAL_ENTITY_KEYS_BY_KIND: dict[str, frozenset[str]] = {
-    "symbol": frozenset({"qualifiedName", "overloadIndex", "declarationRole"}),
-    "binding": frozenset(),
-    "file": frozenset({"qualifiedName"}),
-    "section": frozenset({"overloadIndex"}),
-}
-
 
 @dataclass(frozen=True, kw_only=True)
 class _SourceAdmission:
@@ -157,23 +150,6 @@ class _SourceAdmission:
 
     snapshots: dict[str, SymbolSourceSnapshot]
     rejected: dict[str, DroppedLocationReason]
-
-
-@dataclass(frozen=True, kw_only=True)
-class _UnresolvedOwner:
-    """Reason that a verified reference has no physical owner."""
-
-    reason: str
-
-
-@dataclass(frozen=True, kw_only=True)
-class _ReferenceSite:
-    """One reference within a file, with an owner entity ID or an unresolved owner."""
-
-    range: NavigationRange
-    source_kind: ReferenceOccurrenceSourceKind
-    is_declaration: bool
-    owner: str | _UnresolvedOwner
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -554,31 +530,13 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     def _proto_err(method: str, detail: str) -> SolidLSPException:
         return SolidLSPException(f"Invalid {method} response: {detail}")
 
-    @classmethod
-    def _parse_pos(cls, raw: object, method: str, ctx: str) -> NavigationPosition:
-        if not isinstance(raw, dict):
-            raise cls._proto_err(method, f"{ctx} must have exact keys ['character', 'line'].")
-        obj = cast(dict[str, Any], raw)
-        if set(obj.keys()) != {"line", "character"}:
-            raise cls._proto_err(method, f"{ctx} must have exact keys ['character', 'line'].")
-        line = obj["line"]
-        character = obj["character"]
-        if type(line) is not int or line < 0 or type(character) is not int or character < 0:
-            raise cls._proto_err(method, f"{ctx} coordinates must be non-negative integers.")
-        return NavigationPosition(line=line, character=character)
+    @staticmethod
+    def _parse_pos(raw: object, method: str, ctx: str) -> NavigationPosition:
+        return parse_position(raw, method, ctx)
 
-    @classmethod
-    def _parse_range(cls, raw: object, method: str, ctx: str) -> NavigationRange:
-        if not isinstance(raw, dict):
-            raise cls._proto_err(method, f"{ctx} must have exact keys ['end', 'start'].")
-        obj = cast(dict[str, Any], raw)
-        if set(obj.keys()) != {"start", "end"}:
-            raise cls._proto_err(method, f"{ctx} must have exact keys ['end', 'start'].")
-        start = cls._parse_pos(obj["start"], method, f"{ctx}.start")
-        end = cls._parse_pos(obj["end"], method, f"{ctx}.end")
-        if (start.line, start.character) > (end.line, end.character):
-            raise cls._proto_err(method, f"{ctx} is reversed.")
-        return NavigationRange(start=start, end=end)
+    @staticmethod
+    def _parse_range(raw: object, method: str, ctx: str) -> NavigationRange:
+        return parse_range(raw, method, ctx)
 
     @classmethod
     def _validate_named_target_uri(cls, method: str, submitted_target: BoundSymbolTarget, uri: str) -> None:
@@ -587,104 +545,6 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             submitted_target.source.uri
         ):
             raise cls._proto_err(method, "named target URI does not match the requested file.")
-
-    @classmethod
-    def _parse_entities_table(cls, raw_entities: object, method: str) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-        if not isinstance(raw_entities, list):
-            raise cls._proto_err(method, "'entities' must be a list.")
-        ordered: list[dict[str, Any]] = []
-        by_id: dict[str, dict[str, Any]] = {}
-        for idx, raw_item in enumerate(raw_entities):
-            if not isinstance(raw_item, dict):
-                raise cls._proto_err(method, f"entities[{idx}] must be an object.")
-            item = cast(dict[str, Any], raw_item)
-            kind = item.get("entityKind")
-            if not isinstance(kind, str) or kind not in _OPTIONAL_ENTITY_KEYS_BY_KIND:
-                raise cls._proto_err(method, f"entities[{idx}].entityKind invalid: {kind!r}.")
-
-            keys = set(item.keys())
-            missing = _COMMON_ENTITY_KEYS - keys
-            if missing:
-                raise cls._proto_err(method, f"entities[{idx}] missing required keys {sorted(missing)}.")
-            allowed = _COMMON_ENTITY_KEYS | _OPTIONAL_ENTITY_KEYS_BY_KIND[kind]
-            extra = keys - allowed
-            if extra:
-                raise cls._proto_err(method, f"entities[{idx}] ({kind}) has disallowed keys {sorted(extra)}.")
-
-            for k in keys:
-                if item[k] is None:
-                    raise cls._proto_err(method, f"entities[{idx}].{k} must not be null.")
-
-            eid = item["id"]
-            if not isinstance(eid, str) or not eid:
-                raise cls._proto_err(method, f"entities[{idx}].id must be a non-empty string.")
-            if eid in by_id:
-                raise cls._proto_err(method, f"duplicate entity id {eid!r}.")
-
-            uri = item["uri"]
-            if not isinstance(uri, str) or not uri.lower().startswith("file://"):
-                raise cls._proto_err(method, f"entities[{idx}].uri must be a file:// URI.")
-            name = item["name"]
-            name_path = item["namePath"]
-            container_name = item["containerName"]
-            if (
-                not isinstance(name, str)
-                or not name
-                or not isinstance(name_path, str)
-                or not name_path
-                or not isinstance(container_name, str)
-            ):
-                raise cls._proto_err(method, f"entities[{idx}] has invalid name/namePath/containerName.")
-
-            sym_kind = item["symbolKind"]
-            if type(sym_kind) is not int or sym_kind not in _VALID_SYMBOL_KIND_VALUES:
-                raise cls._proto_err(method, f"entities[{idx}].symbolKind invalid: {sym_kind!r}.")
-
-            ent_range = cls._parse_range(item["range"], method, f"entities[{idx}].range")
-            sel_range = cls._parse_range(item["selectionRange"], method, f"entities[{idx}].selectionRange")
-            if (ent_range.start.line, ent_range.start.character) > (sel_range.start.line, sel_range.start.character) or (
-                sel_range.end.line,
-                sel_range.end.character,
-            ) > (ent_range.end.line, ent_range.end.character):
-                raise cls._proto_err(method, f"entities[{idx}].selectionRange must lie within range.")
-
-            qual_name: str | None = None
-            if "qualifiedName" in item:
-                if not isinstance(item["qualifiedName"], str) or not item["qualifiedName"]:
-                    raise cls._proto_err(method, f"entities[{idx}].qualifiedName must be a non-empty string.")
-                qual_name = item["qualifiedName"]
-
-            overload_idx: int | None = None
-            if "overloadIndex" in item:
-                ov = item["overloadIndex"]
-                if type(ov) is not int or ov < 0:
-                    raise cls._proto_err(method, f"entities[{idx}].overloadIndex must be a non-negative int.")
-                overload_idx = ov
-
-            decl_role: NavigationDeclarationRole | None = None
-            if "declarationRole" in item:
-                dr = item["declarationRole"]
-                if not isinstance(dr, str) or dr not in _VALID_DECLARATION_ROLES:
-                    raise cls._proto_err(method, f"entities[{idx}].declarationRole invalid: {dr!r}.")
-                decl_role = cast(NavigationDeclarationRole, dr)
-
-            parsed_ent = {
-                "id": eid,
-                "entityKind": cast(NavigationEntityKind, kind),
-                "uri": uri,
-                "name": name,
-                "namePath": name_path,
-                "containerName": container_name,
-                "symbolKind": SymbolKind(sym_kind),
-                "range": ent_range,
-                "selectionRange": sel_range,
-                "qualifiedName": qual_name,
-                "overloadIndex": overload_idx,
-                "declarationRole": decl_role,
-            }
-            ordered.append(parsed_ent)
-            by_id[eid] = parsed_ent
-        return ordered, by_id
 
     @classmethod
     def _parse_external_target(cls, raw: object, method: str, ctx: str) -> ExternalNavigationTarget:
@@ -837,7 +697,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     def _parse_implementation_target(
         cls,
         raw: object,
-        entities_by_id: dict[str, dict[str, Any]],
+        files: MatlabNavigationFiles,
         method: str,
     ) -> tuple[str | None, ExternalNavigationTarget | None]:
         if not isinstance(raw, dict):
@@ -848,8 +708,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             if set(obj.keys()) != {"kind", "entityId"}:
                 raise cls._proto_err(method, f"entity target has invalid keys {sorted(obj.keys())}.")
             eid = obj["entityId"]
-            if not isinstance(eid, str) or eid not in entities_by_id:
-                raise cls._proto_err(method, f"target.entityId {eid!r} not found in entities.")
+            if not isinstance(eid, str) or eid not in files:
+                raise cls._proto_err(method, f"target.entityId {eid!r} not found in files.")
             return eid, None
         if kind == "external":
             if set(obj.keys()) != {"kind", "externalTarget"}:
@@ -916,7 +776,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             raise self._proto_err(method, f"expected object, got {type(response).__name__}.")
         payload = cast(dict[str, Any], response)
         outcome = payload.get("outcome")
-        keys = {"outcome", "entities", "failedFiles", "skippedFiles"}
+        keys = {"outcome", "failedFiles", "skippedFiles"}
         reason: str | None = None
         limitations: tuple[NavigationCoverageCause, ...] = ()
 
@@ -947,7 +807,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 if "symbolScope" in payload:
                     keys.add("symbolScope")
         else:
-            keys.update({"sources", "implementationIds", "unresolvedSuperclasses", "cycles"})
+            keys.update({"files", "implementationIds", "unresolvedSuperclasses", "cycles"})
             if "target" in payload:
                 keys.add("target")
         if payload.keys() != keys or any(value is None for value in payload.values()):
@@ -966,7 +826,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
     def _materialize_entity(
         self,
-        raw_ent: dict[str, Any],
+        entity: MatlabNavigationEntity,
         snapshot: SymbolSourceSnapshot,
         *,
         include_body: bool,
@@ -975,7 +835,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         body: SymbolBody | None = None
         if include_body:
             verified_view = self._ls._get_verified_source_view(snapshot, views_cache)
-            ent_range: NavigationRange = raw_ent["range"]
+            ent_range = entity.range
             start_line, start_col, end_line, end_col = verified_view.resolve_analysis_range(
                 ent_range.start.line,
                 ent_range.start.character,
@@ -985,21 +845,21 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             body = SymbolBody(verified_view.analysis_lines, start_line, start_col, end_line, end_col)
 
         return NavigationEntity(
-            id=raw_ent["id"],
-            entity_kind=raw_ent["entityKind"],
-            uri=raw_ent["uri"],
+            id=entity.id,
+            entity_kind=entity.entity_kind,
+            uri=snapshot.uri,
             relative_path=snapshot.relative_path,
             absolute_path=snapshot.absolute_path,
-            name=raw_ent["name"],
-            name_path=raw_ent["namePath"],
-            container_name=raw_ent["containerName"],
-            symbol_kind=raw_ent["symbolKind"],
-            range=raw_ent["range"],
-            selection_range=raw_ent["selectionRange"],
+            name=entity.name,
+            name_path=entity.name_path,
+            container_name=entity.container_name,
+            symbol_kind=entity.symbol_kind,
+            range=entity.range,
+            selection_range=entity.selection_range,
             source_snapshot=snapshot,
-            qualified_name=raw_ent["qualifiedName"],
-            overload_index=raw_ent["overloadIndex"],
-            declaration_role=raw_ent["declarationRole"],
+            qualified_name=entity.qualified_name,
+            overload_index=entity.overload_index,
+            declaration_role=entity.declaration_role,
             body=body,
         )
 
@@ -1025,7 +885,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         cls,
         raw_candidates: object,
         *,
-        entities_by_id: dict[str, dict[str, Any]],
+        files: MatlabNavigationFiles,
         method: str,
         context: str,
         referenced_local_ids: set[str],
@@ -1048,8 +908,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 if set(cand.keys()) != {"kind", "label", "entityId"}:
                     raise cls._proto_err(method, f"{cand_context} local candidate has invalid keys.")
                 entity_id = cand["entityId"]
-                if not isinstance(entity_id, str) or entity_id not in entities_by_id:
-                    raise cls._proto_err(method, f"{cand_context}.entityId {entity_id!r} not found in entities.")
+                if not isinstance(entity_id, str) or entity_id not in files:
+                    raise cls._proto_err(method, f"{cand_context}.entityId {entity_id!r} not found in files.")
                 referenced_local_ids.add(entity_id)
                 specs.append(_LocalCandidateSpec(label=label, entity_id=entity_id))
             elif kind == "external":
@@ -1073,7 +933,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         self,
         specs: tuple[_CandidateSpec, ...],
         *,
-        entities_by_id: dict[str, dict[str, Any]],
+        files: MatlabNavigationFiles,
         admission: _SourceAdmission,
         views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView],
         method: str,
@@ -1087,8 +947,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         for index, spec in enumerate(specs):
             cand_context = f"{context}[{index}]"
             if isinstance(spec, _LocalCandidateSpec):
-                raw_ent = entities_by_id[spec.entity_id]
-                uri = raw_ent["uri"]
+                wire_entity = files.entity(spec.entity_id)
+                uri = files.entity_uri(spec.entity_id)
                 if uri not in admission.snapshots:
                     dropped.append(NavigationDroppedLocation(uri="", path=None, reason=admission.rejected[uri]))
                     continue
@@ -1096,14 +956,14 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                     snapshot = admission.snapshots[uri]
                     if verify_ranges:
                         entity, _ = self._verify_and_materialize_outgoing_entity(
-                            raw_ent,
+                            wire_entity,
                             snapshot,
                             views_cache=views_cache,
                             method=method,
                             ctx=cand_context,
                         )
                     else:
-                        entity = self._materialize_entity(raw_ent, snapshot, include_body=False, views_cache=views_cache)
+                        entity = self._materialize_entity(wire_entity, snapshot, include_body=False, views_cache=views_cache)
                     materialized[spec.entity_id] = entity
                 candidates.append(LocalDefinitionCandidate(label=spec.label, entity=materialized[spec.entity_id]))
             elif isinstance(spec, _ExternalCandidateSpec):
@@ -1145,30 +1005,24 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             if payload[k] is None:
                 raise self._proto_err(method, f"field '{k}' must not be null.")
 
-        source_table = MatlabSourceTable(payload.get("sources"), method, source)
-        entities_ordered, entities_by_id = self._parse_entities_table(payload.get("entities"), method)
+        files = MatlabNavigationFiles(payload.get("files"), method, source)
 
         if status == "resolved":
-            if keys != {"status", "declarationIds", "entities", "sources"}:
+            if keys != {"status", "declarationIds", "files"}:
                 raise self._proto_err(method, f"resolved keys {sorted(keys)} do not match the response schema.")
             raw_decl_ids = payload["declarationIds"]
             if not isinstance(raw_decl_ids, list) or not raw_decl_ids or not all(isinstance(x, str) and x for x in raw_decl_ids):
                 raise self._proto_err(method, "'declarationIds' must be a non-empty list of entity IDs.")
             if len(set(raw_decl_ids)) != len(raw_decl_ids):
                 raise self._proto_err(method, "'declarationIds' contains duplicate entity IDs.")
-            referenced_ids = set(raw_decl_ids)
-            if referenced_ids != set(entities_by_id.keys()):
-                raise self._proto_err(method, "entity table must match referenced declarationIds 1-to-1.")
-            needed_uris = {entities_by_id[eid]["uri"] for eid in raw_decl_ids}
-            if needed_uris != source_table.uris:
-                raise self._proto_err(method, "sources table must cover all referenced entity URIs with no unused entries.")
+            files.require_exact_coverage(raw_decl_ids)
 
-            admission = self._admit_sources(source_table, required_role="Resolved declaration")
+            admission = self._admit_sources(files.sources, required_role="Resolved declaration")
             views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView] = {}
             declarations = tuple(
                 self._materialize_entity(
-                    entities_by_id[eid],
-                    admission.snapshots[entities_by_id[eid]["uri"]],
+                    files.entity(eid),
+                    admission.snapshots[files.entity_uri(eid)],
                     include_body=include_body,
                     views_cache=views_cache,
                 )
@@ -1177,10 +1031,10 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             return AuthoritativeDefinitionResult(status="resolved", declarations=declarations)
 
         if status == "external":
-            if keys != {"status", "externalTarget", "reason", "entities", "sources"}:
+            if keys != {"status", "externalTarget", "reason", "files"}:
                 raise self._proto_err(method, f"external keys {sorted(keys)} do not match the response schema.")
-            if entities_ordered or source_table.uris:
-                raise self._proto_err(method, "external status requires empty entities and sources.")
+            if files:
+                raise self._proto_err(method, "external status requires empty files.")
             reason = payload["reason"]
             if not isinstance(reason, str) or not reason.strip():
                 raise self._proto_err(method, "external status requires a non-empty reason.")
@@ -1189,21 +1043,21 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             return AuthoritativeDefinitionResult(status="external", reason=reason, external_target=ext_target)
 
         if status == "unsupported":
-            if keys != {"status", "reason", "entities", "sources"}:
+            if keys != {"status", "reason", "files"}:
                 raise self._proto_err(method, f"unsupported keys {sorted(keys)} do not match the response schema.")
-            if entities_ordered or source_table.uris:
-                raise self._proto_err(method, "unsupported status requires empty entities and sources.")
+            if files:
+                raise self._proto_err(method, "unsupported status requires empty files.")
             reason = payload["reason"]
             if not isinstance(reason, str) or not reason.strip():
                 raise self._proto_err(method, "unsupported status requires a non-empty reason.")
             return AuthoritativeDefinitionResult(status="unsupported", reason=reason)
 
         if status == "not_found":
-            allowed_nf = {"status", "entities", "sources", "reason"}
-            if not {"status", "entities", "sources"}.issubset(keys) or not keys.issubset(allowed_nf):
+            allowed_nf = {"status", "files", "reason"}
+            if not {"status", "files"}.issubset(keys) or not keys.issubset(allowed_nf):
                 raise self._proto_err(method, f"not_found keys {sorted(keys)} do not match the response schema.")
-            if entities_ordered or source_table.uris:
-                raise self._proto_err(method, "not_found status requires empty entities and sources.")
+            if files:
+                raise self._proto_err(method, "not_found status requires empty files.")
             reason_nf: str | None = None
             if "reason" in payload:
                 r = payload["reason"]
@@ -1213,28 +1067,23 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             return AuthoritativeDefinitionResult(status="not_found", reason=reason_nf)
 
         # status == "ambiguous"
-        if keys != {"status", "ambiguityCodes", "candidates", "entities", "sources"}:
+        if keys != {"status", "ambiguityCodes", "candidates", "files"}:
             raise self._proto_err(method, f"ambiguous keys {sorted(keys)} do not match the response schema.")
         ambiguity_codes = self._parse_ambiguity_codes(payload["ambiguityCodes"], method, "ambiguityCodes")
         referenced_local_ids: set[str] = set()
         specs = self._parse_candidate_records(
             payload["candidates"],
-            entities_by_id=entities_by_id,
+            files=files,
             method=method,
             context="candidates",
             referenced_local_ids=referenced_local_ids,
         )
+        files.require_exact_coverage(referenced_local_ids)
 
-        if referenced_local_ids != set(entities_by_id.keys()):
-            raise self._proto_err(method, "ambiguous entities table must match local candidate entityIds 1-to-1.")
-        needed_uris = {entities_by_id[eid]["uri"] for eid in referenced_local_ids}
-        if needed_uris != source_table.uris:
-            raise self._proto_err(method, "ambiguous sources table must match local candidate entity URIs 1-to-1.")
-
-        admission = self._admit_sources(source_table)
+        admission = self._admit_sources(files.sources)
         admitted = self._admit_candidate_records(
             specs,
-            entities_by_id=entities_by_id,
+            files=files,
             admission=admission,
             views_cache={},
             method=method,
@@ -1256,99 +1105,6 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     # References response decoding & admission
     # ------------------------------------------------------------------
 
-    @classmethod
-    def _parse_reference_site(cls, raw: object, context: str) -> _ReferenceSite:
-        """Decode one location in the coordinates of its enclosing revision."""
-        method = cls.METHOD_REFERENCES
-        if not isinstance(raw, dict) or raw.keys() != {"range", "source", "isDeclaration", "owner"}:
-            raise cls._proto_err(method, f"{context} does not match the expected site keys.")
-        item = cast(dict[str, object], raw)
-        source = item["source"]
-        if not isinstance(source, str) or source not in _VALID_OCCURRENCE_SOURCES:
-            raise cls._proto_err(method, f"{context}.source invalid: {source!r}.")
-        is_declaration = item["isDeclaration"]
-        if type(is_declaration) is not bool:
-            raise cls._proto_err(method, f"{context}.isDeclaration must be bool.")
-
-        # retain the distinction between entity IDs and unresolved ownership
-        raw_owner = item["owner"]
-        if not isinstance(raw_owner, dict):
-            raise cls._proto_err(method, f"{context}.owner must be an object.")
-        owner = cast(dict[str, object], raw_owner)
-        parsed_owner: str | _UnresolvedOwner
-        if owner.get("kind") == "entity" and owner.keys() == {"kind", "entityId"} and isinstance(owner["entityId"], str):
-            parsed_owner = owner["entityId"]
-        elif owner.get("kind") == "unresolved" and owner.keys() == {"kind", "reason"}:
-            reason = owner["reason"]
-            if not isinstance(reason, str) or not reason.strip():
-                raise cls._proto_err(method, f"{context}.owner.reason must be a non-empty string.")
-            parsed_owner = _UnresolvedOwner(reason=reason)
-        else:
-            raise cls._proto_err(method, f"{context}.owner must identify an entity or explain unresolved ownership.")
-
-        return _ReferenceSite(
-            range=cls._parse_range(item["range"], method, f"{context}.range"),
-            source_kind=cast(ReferenceOccurrenceSourceKind, source),
-            is_declaration=is_declaration,
-            owner=parsed_owner,
-        )
-
-    @classmethod
-    def _parse_reference_files(
-        cls,
-        raw_files: object,
-        submitted_target: BoundSymbolTarget,
-        unsupported: bool,
-        entities: dict[str, dict[str, Any]],
-        target_id: str | None,
-    ) -> tuple[MatlabSourceTable, dict[str, list[_ReferenceSite]]]:
-        """Check all file revisions and owner links before workspace filtering."""
-        method = cls.METHOD_REFERENCES
-        if not isinstance(raw_files, list):
-            raise cls._proto_err(method, "'files' must be a list.")
-        groups: list[dict[str, Any]] = []
-        for idx, raw_group in enumerate(raw_files):
-            if not isinstance(raw_group, dict) or raw_group.keys() != {"revision", "sites"}:
-                raise cls._proto_err(method, f"files[{idx}] must contain exactly revision and sites.")
-            group = cast(dict[str, Any], raw_group)
-            if not isinstance(group["sites"], list):
-                raise cls._proto_err(method, f"files[{idx}].sites must be a list.")
-            groups.append(group)
-        sources = MatlabSourceTable([group["revision"] for group in groups], method, submitted_target.source)
-
-        # require the target revision even when all declaration sites were excluded
-        target_uri: str | None = None
-        referenced_ids: set[str] = set()
-        if target_id is not None:
-            target_uri = entities[target_id]["uri"]
-            if target_uri not in sources.uris:
-                raise cls._proto_err(method, "reference target has no matching file revision.")
-            cls._validate_named_target_uri(method, submitted_target, target_uri)
-            referenced_ids.add(target_id)
-
-        # each verified owner belongs to the same file as its reference
-        sites_by_uri: dict[str, list[_ReferenceSite]] = {}
-        for idx, group in enumerate(groups):
-            uri = group["revision"]["uri"]
-            if not group["sites"] and uri != target_uri:
-                raise cls._proto_err(method, f"files[{idx}] has no sites and does not contain the target.")
-            if group["sites"] and unsupported:
-                raise cls._proto_err(method, "unsupported outcome forbids reference sites.")
-            sites: list[_ReferenceSite] = []
-            for site_idx, raw_site in enumerate(group["sites"]):
-                context = f"files[{idx}].sites[{site_idx}]"
-                site = cls._parse_reference_site(raw_site, context)
-                if isinstance(site.owner, str):
-                    if site.owner not in entities or entities[site.owner]["uri"] != uri:
-                        raise cls._proto_err(method, f"{context}.owner must identify an entity in the same file.")
-                    referenced_ids.add(site.owner)
-                sites.append(site)
-            sites_by_uri[uri] = sites
-
-        if referenced_ids != entities.keys():
-            raise cls._proto_err(method, "reference entities must match the target and owner IDs exactly.")
-        return sources, sites_by_uri
-
     def _decode_and_admit_references_response(
         self,
         response: object,
@@ -1359,7 +1115,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         method = self.METHOD_REFERENCES
         analysis = self._parse_navigation_analysis(response, method)
         payload = analysis.payload
-        _, entities_by_id = self._parse_entities_table(payload["entities"], method)
+        files = MatlabNavigationFiles(payload["files"], method, submitted_target.source, reference_mode=True)
         unresolved_candidates = self._parse_unresolved_candidates(payload["unresolvedCandidates"], method)
 
         # bind the response to the selected source before applying project rules
@@ -1367,29 +1123,39 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if symbol_scope is not None and (not isinstance(symbol_scope, str) or symbol_scope not in _VALID_SYMBOL_SCOPES):
             raise self._proto_err(method, f"invalid symbolScope {symbol_scope!r}.")
         target_entity_id = payload.get("targetEntityId")
-        if target_entity_id is not None and (not isinstance(target_entity_id, str) or target_entity_id not in entities_by_id):
-            raise self._proto_err(method, f"targetEntityId {target_entity_id!r} not found in entities.")
-        source_table, sites_by_uri = self._parse_reference_files(
-            payload["files"], submitted_target, analysis.unsupported_reason is not None, entities_by_id, target_entity_id
-        )
+        if target_entity_id is not None:
+            if not isinstance(target_entity_id, str) or target_entity_id not in files:
+                raise self._proto_err(method, f"targetEntityId {target_entity_id!r} not found in files.")
+            self._validate_named_target_uri(method, submitted_target, files.entity_uri(target_entity_id))
+
+        referenced_ids: set[str] = {target_entity_id} if target_entity_id is not None else set()
+        for idx, group in enumerate(files.groups):
+            if not group.sites and group.uri != (files.entity_uri(target_entity_id) if target_entity_id is not None else None):
+                raise self._proto_err(method, f"files[{idx}] has no sites and does not contain the target.")
+            if group.sites and analysis.unsupported_reason is not None:
+                raise self._proto_err(method, "unsupported outcome forbids reference sites.")
+            referenced_ids.update(site.owner for site in group.sites if isinstance(site.owner, str))
+        files.require_exact_coverage(referenced_ids)
+
         coverage_causes = analysis.causes(
             {
                 "unresolved_candidates": bool(unresolved_candidates),
-                "unresolved_owners": any(isinstance(site.owner, _UnresolvedOwner) for sites in sites_by_uri.values() for site in sites),
+                "unresolved_owners": any(isinstance(site.owner, MatlabUnresolvedOwner) for group in files.groups for site in group.sites),
             }
         )
 
         # refuse a rejected target and count other dropped references individually
-        admission = self._admit_sources(source_table)
+        admission = self._admit_sources(files.sources)
         target_entity: NavigationEntity | None = None
         if target_entity_id is not None:
-            target_raw = entities_by_id[target_entity_id]
-            target_uri = target_raw["uri"]
+            target_uri = files.entity_uri(target_entity_id)
             if target_uri not in admission.snapshots:
                 reject_reason = admission.rejected[target_uri]
                 label = self._format_admission_refusal_target(target_uri, reject_reason)
                 raise ValueError(f"Selected reference target at {label} was rejected by project admission policy ({reject_reason}).")
-            target_entity = self._materialize_entity(target_raw, admission.snapshots[target_uri], include_body=False, views_cache={})
+            target_entity = self._materialize_entity(
+                files.entity(target_entity_id), admission.snapshots[target_uri], include_body=False, views_cache={}
+            )
 
         occurrences_out: list[AuthoritativeReferenceOccurrence] = []
         dropped_locations: list[DroppedReferenceLocation] = []
@@ -1399,30 +1165,30 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         candidates = MatlabCandidateDiagnostics.admit(self._ls, unresolved_candidates)
 
         # share verified text and owner bodies within each admitted revision
-        for uri, sites in sites_by_uri.items():
-            snapshot = admission.snapshots.get(uri)
+        for group in files.groups:
+            snapshot = admission.snapshots.get(group.uri)
             if snapshot is None:
-                dropped_locations.extend(DroppedReferenceLocation(uri="", reason=admission.rejected[uri]) for _ in sites)
+                dropped_locations.extend(DroppedReferenceLocation(uri="", reason=admission.rejected[group.uri]) for _ in group.sites)
                 continue
 
             views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView] = {}
             owners: dict[str, NavigationEntity] = {}
-            if target_entity is not None and target_entity.uri == uri and not include_body:
+            if target_entity is not None and target_entity.uri == group.uri and not include_body:
                 owners[target_entity.id] = target_entity
-            for site in sites:
+            for site in group.sites:
                 owner: NavigationEntity | None = None
                 unresolved_reason: str | None = None
                 if isinstance(site.owner, str):
                     if site.owner not in owners:
                         owners[site.owner] = self._materialize_entity(
-                            entities_by_id[site.owner], snapshot, include_body=include_body, views_cache=views_cache
+                            files.entity(site.owner), snapshot, include_body=include_body, views_cache=views_cache
                         )
                     owner = owners[site.owner]
                 else:
                     unresolved_reason = self._ls._sanitize_reference_reason_text(site.owner.reason)
                 occurrences_out.append(
                     AuthoritativeReferenceOccurrence(
-                        uri=uri,
+                        uri=group.uri,
                         relative_path=snapshot.relative_path,
                         absolute_path=snapshot.absolute_path,
                         range=site.range,
@@ -1462,8 +1228,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         method = self.METHOD_IMPLEMENTATIONS
         analysis = self._parse_navigation_analysis(response, method)
         payload = analysis.payload
-        source_table = MatlabSourceTable(payload["sources"], method, submitted_target.source)
-        entities_ordered, entities_by_id = self._parse_entities_table(payload["entities"], method)
+        files = MatlabNavigationFiles(payload["files"], method, submitted_target.source)
         unresolved_superclasses = self._parse_unresolved_superclasses(payload.get("unresolvedSuperclasses"), method)
         cycles = self._parse_cycles(payload.get("cycles"), method)
 
@@ -1473,13 +1238,11 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if len(set(raw_impl_ids)) != len(raw_impl_ids):
             raise self._proto_err(method, "'implementationIds' contains duplicate entity IDs.")
         for eid in raw_impl_ids:
-            if eid not in entities_by_id:
-                raise self._proto_err(method, f"implementationId {eid!r} not found in entities.")
-            if entities_by_id[eid]["entityKind"] != "symbol":
-                raise self._proto_err(
-                    method,
-                    f"implementation entity {eid!r} must have entityKind 'symbol', got {entities_by_id[eid]['entityKind']!r}.",
-                )
+            if eid not in files:
+                raise self._proto_err(method, f"implementationId {eid!r} not found in files.")
+            kind = files.entity(eid).entity_kind
+            if kind != "symbol":
+                raise self._proto_err(method, f"implementation entity {eid!r} must have entityKind 'symbol', got {kind!r}.")
 
         target_entity_id: str | None = None
         target_external: ExternalNavigationTarget | None = None
@@ -1487,14 +1250,14 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if unsupported and raw_impl_ids:
             raise self._proto_err(method, "unsupported outcome forbids non-empty implementationIds.")
         if "target" in payload:
-            target_entity_id, target_external = self._parse_implementation_target(payload["target"], entities_by_id, method)
+            target_entity_id, target_external = self._parse_implementation_target(payload["target"], files, method)
             if target_entity_id is not None:
-                kind = entities_by_id[target_entity_id]["entityKind"]
+                kind = files.entity(target_entity_id).entity_kind
                 if kind not in (("symbol", "section", "file") if unsupported else ("symbol",)):
                     raise self._proto_err(method, f"invalid implementation target kind {kind!r} for {payload['outcome']}.")
         else:
-            if raw_impl_ids or entities_ordered or source_table.uris:
-                raise self._proto_err(method, "targetless outcome requires empty implementationIds, entities, and sources.")
+            if raw_impl_ids or files:
+                raise self._proto_err(method, "targetless outcome requires empty implementationIds and files.")
             if not unsupported and not unresolved_superclasses:
                 raise self._proto_err(method, "targetless analysis requires at least one unresolvedSuperclasses diagnostic.")
 
@@ -1505,33 +1268,28 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             }
         )
 
-        # verify exact 1-to-1 closure across entities and sources
-        referenced_entity_ids: set[str] = {cast(str, eid) for eid in raw_impl_ids}
+        # verify exact 1-to-1 closure across file groups before project admission
+        referenced_entity_ids: set[str] = set(cast(list[str], raw_impl_ids))
         if target_entity_id is not None:
-            self._validate_named_target_uri(method, submitted_target, entities_by_id[target_entity_id]["uri"])
+            self._validate_named_target_uri(method, submitted_target, files.entity_uri(target_entity_id))
             referenced_entity_ids.add(target_entity_id)
-        if referenced_entity_ids != set(entities_by_id.keys()):
-            raise self._proto_err(method, "implementations entity table must match referenced target/implementation IDs 1-to-1.")
-        referenced_uris = {entities_by_id[eid]["uri"] for eid in referenced_entity_ids}
-        if referenced_uris != source_table.uris:
-            raise self._proto_err(method, "implementations sources table must match referenced entity URIs 1-to-1.")
+        files.require_exact_coverage(referenced_entity_ids)
 
         # enforce project admission before reading any source file
-        admission = self._admit_sources(source_table)
+        admission = self._admit_sources(files.sources)
 
         views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView] = {}
         resolved_target: AuthoritativeImplementationTarget | None = target_external
         if target_external is not None:
             self._check_external_target_admission(target_external, method, "target.externalTarget", refuse_selected=True)
         if target_entity_id is not None:
-            target_raw = entities_by_id[target_entity_id]
-            target_uri = target_raw["uri"]
+            target_uri = files.entity_uri(target_entity_id)
             if target_uri not in admission.snapshots:
                 reject_reason = admission.rejected[target_uri]
                 label = self._format_admission_refusal_target(target_uri, reject_reason)
                 raise ValueError(f"Selected implementation target at {label} was rejected by project admission policy ({reject_reason}).")
             resolved_target = self._materialize_entity(
-                target_raw,
+                files.entity(target_entity_id),
                 admission.snapshots[target_uri],
                 include_body=False,
                 views_cache=views_cache,
@@ -1541,14 +1299,13 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         dropped_locations: list[DroppedReferenceLocation] = []
 
         for eid in raw_impl_ids:
-            ent_raw = entities_by_id[eid]
-            ent_uri = ent_raw["uri"]
+            ent_uri = files.entity_uri(eid)
             if ent_uri not in admission.snapshots:
                 dropped_locations.append(DroppedReferenceLocation(uri="", reason=admission.rejected[ent_uri]))
                 continue
             implementations_out.append(
                 self._materialize_entity(
-                    ent_raw,
+                    files.entity(eid),
                     admission.snapshots[ent_uri],
                     include_body=include_body,
                     views_cache=views_cache,
@@ -1640,7 +1397,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
     def _verify_and_materialize_outgoing_entity(
         self,
-        raw_ent: dict[str, Any],
+        wire_entity: MatlabNavigationEntity,
         snapshot: SymbolSourceSnapshot,
         *,
         views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView],
@@ -1649,9 +1406,9 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     ) -> tuple[NavigationEntity, VerifiedSourceView]:
         # verify local source bytes/buffer once per URI (preserving StaleSymbolSourceError on local drift)
         verified_view = self._ls._get_verified_source_view(snapshot, views_cache)
-        self._validate_range_utf16_bounds(verified_view, raw_ent["range"], method, f"{ctx}.range")
-        self._validate_range_utf16_bounds(verified_view, raw_ent["selectionRange"], method, f"{ctx}.selectionRange")
-        entity = self._materialize_entity(raw_ent, snapshot, include_body=False, views_cache=views_cache)
+        self._validate_range_utf16_bounds(verified_view, wire_entity.range, method, f"{ctx}.range")
+        self._validate_range_utf16_bounds(verified_view, wire_entity.selection_range, method, f"{ctx}.selectionRange")
+        entity = self._materialize_entity(wire_entity, snapshot, include_body=False, views_cache=views_cache)
         return entity, verified_view
 
     def _decode_and_admit_outgoing_response(
@@ -1671,32 +1428,31 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 raise self._proto_err(method, "unsupported outcome requires only a non-blank reason.")
             return AuthoritativeOutgoingResult(unsupported_reason=self._ls._sanitize_reference_reason_text(reason))
 
-        # validate the complete site and source tables before applying project rules
-        required = {"outcome", "callerId", "callerKind", "sites", "entities", "sources"}
+        # validate the complete site and file tables before applying project rules
+        required = {"outcome", "callerId", "callerKind", "sites", "files"}
         if outcome != "analyzed" or payload.keys() not in (required, required | {"prototypeId"}):
             raise self._proto_err(method, "invalid outcome or analyzed fields.")
-        source_table = MatlabSourceTable(payload["sources"], method, submitted_target.source)
-        _, entities_by_id = self._parse_entities_table(payload["entities"], method)
+        files = MatlabNavigationFiles(payload["files"], method, submitted_target.source)
         raw_sites = payload["sites"]
         if not isinstance(raw_sites, list):
             raise self._proto_err(method, "'sites' must be a list.")
 
         caller_id = payload["callerId"]
-        if not isinstance(caller_id, str) or caller_id not in entities_by_id:
-            raise self._proto_err(method, f"callerId {caller_id!r} not found in entities.")
+        if not isinstance(caller_id, str) or caller_id not in files:
+            raise self._proto_err(method, f"callerId {caller_id!r} not found in files.")
         caller_kind = payload["callerKind"]
         if not isinstance(caller_kind, str) or caller_kind not in _VALID_OUTGOING_CALLER_KINDS:
             raise self._proto_err(method, f"invalid callerKind {caller_kind!r}.")
 
-        caller_raw = entities_by_id[caller_id]
+        caller_wire = files.entity(caller_id)
         if caller_kind == "script":
-            if caller_raw["entityKind"] != "file":
-                raise self._proto_err(method, f"script caller must have entityKind 'file', got {caller_raw['entityKind']!r}.")
+            if caller_wire.entity_kind != "file":
+                raise self._proto_err(method, f"script caller must have entityKind 'file', got {caller_wire.entity_kind!r}.")
         else:
-            if caller_raw["entityKind"] != "symbol" or caller_raw["symbolKind"] not in _CALLABLE_CALLER_SYMBOL_KINDS:
+            if caller_wire.entity_kind != "symbol" or caller_wire.symbol_kind not in _CALLABLE_CALLER_SYMBOL_KINDS:
                 raise self._proto_err(
                     method,
-                    f"callable caller must be a function/method/constructor symbol, got {caller_raw['entityKind']!r}/{caller_raw['symbolKind']!r}.",
+                    f"callable caller must be a function/method/constructor symbol, got {caller_wire.entity_kind!r}/{caller_wire.symbol_kind!r}.",
                 )
         if isinstance(submitted_target, ScriptTarget) and caller_kind != "script":
             raise self._proto_err(method, f"script request must resolve to callerKind 'script', got {caller_kind!r}.")
@@ -1704,24 +1460,24 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             raise self._proto_err(method, "named outgoing request must not resolve to callerKind 'script'.")
 
         prototype_id: str | None = None
-        proto_raw: dict[str, Any] | None = None
+        proto_wire: MatlabNavigationEntity | None = None
         if "prototypeId" in payload:
             raw_proto_id = payload["prototypeId"]
-            if not isinstance(raw_proto_id, str) or raw_proto_id not in entities_by_id:
-                raise self._proto_err(method, f"prototypeId {raw_proto_id!r} not found in entities.")
+            if not isinstance(raw_proto_id, str) or raw_proto_id not in files:
+                raise self._proto_err(method, f"prototypeId {raw_proto_id!r} not found in files.")
             if raw_proto_id == caller_id:
                 raise self._proto_err(method, "prototypeId must be distinct from callerId.")
             if isinstance(submitted_target, ScriptTarget) or caller_kind not in ("method", "static_method", "constructor"):
                 raise self._proto_err(method, f"prototypeId is only valid for method/constructor callers, not {caller_kind!r}.")
-            proto_ent = entities_by_id[raw_proto_id]
+            proto_ent = files.entity(raw_proto_id)
             if (
-                proto_ent["entityKind"] != "symbol"
-                or proto_ent["declarationRole"] != "prototype"
-                or proto_ent["symbolKind"] not in _CALLABLE_CALLER_SYMBOL_KINDS
+                proto_ent.entity_kind != "symbol"
+                or proto_ent.declaration_role != "prototype"
+                or proto_ent.symbol_kind not in _CALLABLE_CALLER_SYMBOL_KINDS
             ):
                 raise self._proto_err(method, f"prototypeId {raw_proto_id!r} does not reference a valid method prototype entity.")
             prototype_id = raw_proto_id
-            proto_raw = proto_ent
+            proto_wire = proto_ent
 
         # parse sites strictly and collect all referenced entity IDs for pre-filter closure
         referenced_ids: set[str] = {caller_id}
@@ -1774,18 +1530,18 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                         if set(tobj.keys()) != {"kind", "entityId"}:
                             raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].target has invalid keys.")
                         eid = tobj["entityId"]
-                        if not isinstance(eid, str) or eid not in entities_by_id:
-                            raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].target.entityId {eid!r} not found in entities.")
-                        ent = entities_by_id[eid]
+                        if not isinstance(eid, str) or eid not in files:
+                            raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].target.entityId {eid!r} not found in files.")
+                        ent = files.entity(eid)
                         if target_kind == "unknown":
                             raise self._proto_err(
                                 method, f"sites[{idx}].edges[{eidx}] local entity target cannot have targetKind 'unknown'."
                             )
-                        if ent["entityKind"] == "file":
+                        if ent.entity_kind == "file":
                             if target_kind != "script":
                                 raise self._proto_err(method, f"sites[{idx}].edges[{eidx}] file target requires targetKind 'script'.")
-                        elif ent["entityKind"] == "symbol":
-                            if ent["symbolKind"] not in _CALLABLE_TARGET_SYMBOL_KINDS:
+                        elif ent.entity_kind == "symbol":
+                            if ent.symbol_kind not in _CALLABLE_TARGET_SYMBOL_KINDS:
                                 raise self._proto_err(method, f"sites[{idx}].edges[{eidx}] local symbol target must be callable.")
                             if target_kind in ("script", "builtin"):
                                 raise self._proto_err(
@@ -1795,7 +1551,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                         else:
                             raise self._proto_err(
                                 method,
-                                f"sites[{idx}].edges[{eidx}] local target cannot have entityKind {ent['entityKind']!r}.",
+                                f"sites[{idx}].edges[{eidx}] local target cannot have entityKind {ent.entity_kind!r}.",
                             )
                         referenced_ids.add(eid)
                         parsed_edges.append(
@@ -1855,7 +1611,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                         raise self._proto_err(method, f"sites[{idx}].reason must be a non-blank string.")
                 parsed_cands = self._parse_candidate_records(
                     site_obj["candidates"],
-                    entities_by_id=entities_by_id,
+                    files=files,
                     method=method,
                     context=f"sites[{idx}].candidates",
                     referenced_local_ids=referenced_ids,
@@ -1874,32 +1630,29 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             else:
                 raise self._proto_err(method, f"sites[{idx}].kind must be 'resolved' or 'unresolved', got {site_kind!r}.")
 
-        # validate exact table closure BEFORE any project-policy filtering
-        if referenced_ids != set(entities_by_id.keys()):
-            raise self._proto_err(method, "outgoing entity table must match referenced IDs 1-to-1.")
-        referenced_uris = {entities_by_id[eid]["uri"] for eid in referenced_ids}
-        if referenced_uris != source_table.uris:
-            raise self._proto_err(method, "outgoing sources table must match referenced entity URIs 1-to-1.")
+        # validate exact file-group closure BEFORE any project-policy filtering
+        files.require_exact_coverage(referenced_ids)
 
         # the submitted file can be the prototype of a method implemented in a separate file
         req_key = MatlabSourceTable.file_key(submitted_target.source.uri)
-        caller_key = MatlabSourceTable.file_key(caller_raw["uri"])
-        proto_key = MatlabSourceTable.file_key(proto_raw["uri"]) if proto_raw is not None else None
+        caller_key = MatlabSourceTable.file_key(files.entity_uri(caller_id))
+        proto_key = MatlabSourceTable.file_key(files.entity_uri(prototype_id)) if prototype_id is not None else None
         if req_key != caller_key and req_key != proto_key:
             raise self._proto_err(method, "outgoing response caller/prototype URI does not match the requested file URI.")
 
         # evaluate project admission on all local source URIs
-        admission = self._admit_sources(source_table)
+        admission = self._admit_sources(files.sources)
 
         # refuse disallowed caller or prototype
-        caller_uri = caller_raw["uri"]
+        caller_uri = files.entity_uri(caller_id)
         if caller_uri not in admission.snapshots:
             reject_reason = admission.rejected[caller_uri]
             label = self._format_admission_refusal_target(caller_uri, reject_reason)
             raise ValueError(f"Selected outgoing-calls caller at {label} was rejected by project admission policy ({reject_reason}).")
-        if proto_raw is not None and proto_raw["uri"] not in admission.snapshots:
-            reject_reason = admission.rejected[proto_raw["uri"]]
-            label = self._format_admission_refusal_target(proto_raw["uri"], reject_reason)
+        if prototype_id is not None and proto_wire is not None and files.entity_uri(prototype_id) not in admission.snapshots:
+            proto_uri = files.entity_uri(prototype_id)
+            reject_reason = admission.rejected[proto_uri]
+            label = self._format_admission_refusal_target(proto_uri, reject_reason)
             raise ValueError(f"Linked method prototype at {label} was rejected by project admission policy ({reject_reason}).")
 
         # verify retained sources once per URI via request-local cache
@@ -1907,13 +1660,12 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         materialized_entities: dict[str, NavigationEntity] = {}
 
         def get_verified_entity(eid: str, ctx_label: str) -> tuple[NavigationEntity, VerifiedSourceView]:
-            ent_raw = entities_by_id[eid]
-            snap = admission.snapshots[ent_raw["uri"]]
+            snap = admission.snapshots[files.entity_uri(eid)]
             if eid in materialized_entities:
                 view = self._ls._get_verified_source_view(snap, views_cache)
                 return materialized_entities[eid], view
             ent, view = self._verify_and_materialize_outgoing_entity(
-                ent_raw,
+                files.entity(eid),
                 snap,
                 views_cache=views_cache,
                 method=method,
@@ -1942,7 +1694,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 for eidx, pedge in enumerate(psite["edges"]):
                     if pedge["targetKindType"] == "entity":
                         eid = pedge["entityId"]
-                        ent_uri = entities_by_id[eid]["uri"]
+                        ent_uri = files.entity_uri(eid)
                         if ent_uri not in admission.snapshots:
                             reject_reason = admission.rejected[ent_uri]
                             dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=reject_reason))
@@ -1997,7 +1749,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             else:
                 admitted = self._admit_candidate_records(
                     psite["candidates"],
-                    entities_by_id=entities_by_id,
+                    files=files,
                     admission=admission,
                     views_cache=views_cache,
                     method=method,

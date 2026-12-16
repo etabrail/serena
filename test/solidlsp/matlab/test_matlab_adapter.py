@@ -348,7 +348,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 36}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 37}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -685,7 +685,6 @@ def _v6_symbol_entity(
     return {
         "id": eid,
         "entityKind": "symbol",
-        "uri": file_path.as_uri(),
         "name": name,
         "namePath": name,
         "containerName": "",
@@ -719,13 +718,17 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
         "limitations": [],
         "targetEntityId": "e0",
         "symbolScope": "workspace",
-        "entities": [
-            _v6_symbol_entity("e0", target, "foo"),
-            _v6_symbol_entity("e1", caller, "caller", rng={"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 6}}),
-        ],
         "files": [
-            {"revision": caller_src_rec, "sites": [_reference_site("e1", 0), _reference_site("e1", 1)]},
-            {"revision": target_src_rec, "sites": []},
+            {
+                "revision": caller_src_rec,
+                "entities": [
+                    _v6_symbol_entity(
+                        "e1", caller, "caller", rng={"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 6}}
+                    )
+                ],
+                "sites": [_reference_site("e1", 0), _reference_site("e1", 1)],
+            },
+            {"revision": target_src_rec, "entities": [_v6_symbol_entity("e0", target, "foo")], "sites": []},
         ],
         "failedFiles": [],
         "skippedFiles": [],
@@ -758,8 +761,7 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
         "limitations": [],
         "targetEntityId": "e0",
         "symbolScope": "workspace",
-        "entities": [_v6_symbol_entity("e0", target, "foo")],
-        "files": [{"revision": target_src_rec, "sites": []}],
+        "files": [{"revision": target_src_rec, "entities": [_v6_symbol_entity("e0", target, "foo")], "sites": []}],
         "failedFiles": [broken.as_uri()],
         "skippedFiles": [huge.as_uri()],
         "unresolvedCandidates": [
@@ -792,8 +794,7 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
         "targetEntityId": "e0",
         "symbolScope": "class",
         "reason": "Untyped instance member reference resolution is unsupported.",
-        "entities": [_v6_symbol_entity("e0", target, "foo")],
-        "files": [{"revision": target_src_rec, "sites": []}],
+        "files": [{"revision": target_src_rec, "entities": [_v6_symbol_entity("e0", target, "foo")], "sites": []}],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedCandidates": [],
@@ -807,7 +808,6 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
     server.send_request.return_value = {
         "outcome": "unsupported",
         "reason": "Cannot resolve target.",
-        "entities": [],
         "files": [],
         "failedFiles": [],
         "skippedFiles": [],
@@ -827,21 +827,24 @@ def test_matlab_reference_groups_require_exact_target_and_owner_coverage_before_
     caller.parent.mkdir()
     caller.write_bytes(b"foo();\n")
 
-    target_group = {"revision": _v6_closed_source(target), "sites": []}
-    caller_group = {"revision": _v6_closed_source(caller), "sites": [_reference_site("e1")]}
+    target_group = {"revision": _v6_closed_source(target), "entities": [_v6_symbol_entity("e0", target, "foo")], "sites": []}
+    caller_group = {
+        "revision": _v6_closed_source(caller),
+        "entities": [_v6_symbol_entity("e1", caller, "caller")],
+        "sites": [_reference_site("e1")],
+    }
     for files in (
         [caller_group],
         [target_group, caller_group, caller_group],
         [target_group, {**caller_group, "sites": [_reference_site("e0")]}],
         [target_group, {**caller_group, "sites": [{**_reference_site("e1"), "uri": caller.as_uri()}]}],
-        [target_group, caller_group, {"revision": _v6_closed_source(root / "unused.m"), "sites": []}],
+        [target_group, caller_group, {"revision": _v6_closed_source(root / "unused.m"), "entities": [], "sites": []}],
     ):
         server.send_request.return_value = {
             "outcome": "analyzed",
             "limitations": [],
             "targetEntityId": "e0",
             "symbolScope": "workspace",
-            "entities": [_v6_symbol_entity("e0", target, "foo"), _v6_symbol_entity("e1", caller, "caller")],
             "files": files,
             "failedFiles": [],
             "skippedFiles": [],
@@ -870,19 +873,24 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
         "limitations": [],
         "targetEntityId": "e0",
         "symbolScope": "workspace",
-        "entities": [
-            _v6_symbol_entity("e0", target, "foo"),
-            _v6_symbol_entity("e1", valid, "valid"),
-            _v6_symbol_entity("e2", ignored, "skip"),
-            _v6_symbol_entity("e3", outside, "outside"),
-            _v6_symbol_entity("e4", missing, "missing"),
-        ],
         "files": [
-            {"revision": _v6_closed_source(target), "sites": []},
-            {"revision": _v6_closed_source(valid), "sites": [_reference_site("e1")]},
-            {"revision": _v6_closed_source(ignored), "sites": [_reference_site("e2"), _reference_site("e2", 1)]},
-            {"revision": _v6_closed_source(outside), "sites": [_reference_site("e3")]},
-            {"revision": _v6_closed_source(missing), "sites": [_reference_site("e4")]},
+            {"revision": _v6_closed_source(target), "entities": [_v6_symbol_entity("e0", target, "foo")], "sites": []},
+            {"revision": _v6_closed_source(valid), "entities": [_v6_symbol_entity("e1", valid, "valid")], "sites": [_reference_site("e1")]},
+            {
+                "revision": _v6_closed_source(ignored),
+                "entities": [_v6_symbol_entity("e2", ignored, "skip")],
+                "sites": [_reference_site("e2"), _reference_site("e2", 1)],
+            },
+            {
+                "revision": _v6_closed_source(outside),
+                "entities": [_v6_symbol_entity("e3", outside, "outside")],
+                "sites": [_reference_site("e3")],
+            },
+            {
+                "revision": _v6_closed_source(missing),
+                "entities": [_v6_symbol_entity("e4", missing, "missing")],
+                "sites": [_reference_site("e4")],
+            },
         ],
         "failedFiles": [],
         "skippedFiles": [],
@@ -913,7 +921,6 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
         {
             "outcome": "unknown",
             "limitations": [],
-            "entities": [],
             "files": [],
             "failedFiles": [],
             "skippedFiles": [],
@@ -924,7 +931,6 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
             "limitations": [],
             "targetEntityId": "e0",
             "symbolScope": "invalid",
-            "entities": [],
             "files": [],
             "failedFiles": [],
             "skippedFiles": [],
@@ -935,7 +941,6 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
             "limitations": [],
             "targetEntityId": "e0",
             "symbolScope": "workspace",
-            "entities": [],
             "files": [],
             "failedFiles": [123],
             "skippedFiles": [],
@@ -946,7 +951,6 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
             "limitations": [],
             "targetEntityId": "e0",
             "symbolScope": "workspace",
-            "entities": [],
             "files": [],
             "failedFiles": [],
             "skippedFiles": [],
@@ -957,7 +961,6 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
             "limitations": [],
             "targetEntityId": "e0",
             "symbolScope": "workspace",
-            "entities": [],
             "files": [],
             "failedFiles": [],
             "skippedFiles": [],
@@ -974,8 +977,13 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
         {
             "outcome": "unsupported",
             "reason": "x",
-            "entities": [{"id": "e0"}],
-            "files": [],
+            "files": [
+                {
+                    "revision": {"uri": "file:///workspace/foo.m", "lifecycleState": "closed", "rawByteSha256": "0" * 64},
+                    "entities": [{"id": "e0"}],
+                    "sites": [],
+                }
+            ],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedCandidates": [],
@@ -986,8 +994,13 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
             "limitations": [],
             "targetEntityId": "e0",
             "symbolScope": "workspace",
-            "entities": [],
-            "files": [{"revision": {"uri": "untitled:Untitled-1.m", "lifecycleState": "closed", "rawByteSha256": "0" * 64}, "sites": []}],
+            "files": [
+                {
+                    "revision": {"uri": "untitled:Untitled-1.m", "lifecycleState": "closed", "rawByteSha256": "0" * 64},
+                    "entities": [],
+                    "sites": [],
+                }
+            ],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedCandidates": [],
@@ -1068,8 +1081,7 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
         "limitations": [],
         "targetEntityId": "e0",
         "symbolScope": "workspace",
-        "entities": [_v6_symbol_entity("e0", target, "foo")],
-        "files": [{"revision": _v6_closed_source(target), "sites": []}],
+        "files": [{"revision": _v6_closed_source(target), "entities": [_v6_symbol_entity("e0", target, "foo")], "sites": []}],
         "failedFiles": [
             broken_in_repo.as_uri(),
             ignored_missing.as_uri(),  # non-existent file inside ignored dir must still be ignored
@@ -1151,8 +1163,7 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
         "limitations": ["workspace_discovery"],
         "targetEntityId": "e0",
         "symbolScope": "workspace",
-        "entities": [_v6_symbol_entity("e0", target, "foo")],
-        "files": [{"revision": _v6_closed_source(target), "sites": []}],
+        "files": [{"revision": _v6_closed_source(target), "entities": [_v6_symbol_entity("e0", target, "foo")], "sites": []}],
         "failedFiles": [outside.as_uri()],
         "skippedFiles": [],
         "unresolvedCandidates": [
@@ -1187,13 +1198,13 @@ def test_matlab_request_references_delegates_to_references_with_status(tmp_path:
         "limitations": [],
         "targetEntityId": "e0",
         "symbolScope": "workspace",
-        "entities": [
-            _v6_symbol_entity("e0", target, "foo"),
-            _v6_symbol_entity("e1", caller, "caller"),
-        ],
         "files": [
-            {"revision": _v6_closed_source(caller), "sites": [_reference_site("e1")]},
-            {"revision": _v6_closed_source(target), "sites": []},
+            {
+                "revision": _v6_closed_source(caller),
+                "entities": [_v6_symbol_entity("e1", caller, "caller")],
+                "sites": [_reference_site("e1")],
+            },
+            {"revision": _v6_closed_source(target), "entities": [_v6_symbol_entity("e0", target, "foo")], "sites": []},
         ],
         "failedFiles": [],
         "skippedFiles": [],
@@ -1274,7 +1285,6 @@ def _make_v7_class_entity(
     return {
         "id": eid,
         "entityKind": "symbol",
-        "uri": file_path.as_uri(),
         "name": class_name,
         "namePath": class_name,
         "containerName": "",
@@ -1313,7 +1323,6 @@ def test_matlab_navigation_derives_coverage_before_filtering(tmp_path: pathlib.P
     response: dict[str, Any] = {
         "outcome": "analyzed",
         "limitations": ["release_unavailable"],
-        "entities": [_make_v7_class_entity("base", base, "Base")],
         "failedFiles": [],
         "skippedFiles": [ignored.as_uri()],
     }
@@ -1322,7 +1331,13 @@ def test_matlab_navigation_derives_coverage_before_filtering(tmp_path: pathlib.P
         response.update(
             targetEntityId="base",
             symbolScope="workspace",
-            files=[{"revision": _make_closed_source_record(base), "sites": []}],
+            files=[
+                {
+                    "revision": _make_closed_source_record(base),
+                    "entities": [_make_v7_class_entity("base", base, "Base")],
+                    "sites": [],
+                }
+            ],
             unresolvedCandidates=[],
         )
         invalid_limit = "unverified_implementation"
@@ -1331,7 +1346,7 @@ def test_matlab_navigation_derives_coverage_before_filtering(tmp_path: pathlib.P
         response.update(
             target={"kind": "entity", "entityId": "base"},
             implementationIds=[],
-            sources=[_make_closed_source_record(base)],
+            files=[{"revision": _make_closed_source_record(base), "entities": [_make_v7_class_entity("base", base, "Base")]}],
             unresolvedSuperclasses=[],
             cycles=[],
         )
@@ -1400,8 +1415,10 @@ def test_matlab_reference_owner_coverage_matches_sites(tmp_path: pathlib.Path) -
         "limitations": [],
         "targetEntityId": "e0",
         "symbolScope": "workspace",
-        "entities": [_v6_symbol_entity("e0", target, "foo")],
-        "files": [{"revision": _v6_closed_source(caller), "sites": [site]}, {"revision": _v6_closed_source(target), "sites": []}],
+        "files": [
+            {"revision": _v6_closed_source(caller), "entities": [], "sites": [site]},
+            {"revision": _v6_closed_source(target), "entities": [_v6_symbol_entity("e0", target, "foo")], "sites": []},
+        ],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedCandidates": [],
@@ -1424,7 +1441,10 @@ def test_matlab_reference_owner_coverage_matches_sites(tmp_path: pathlib.Path) -
     ignored.write_bytes(caller.read_bytes())
     server.send_request.return_value = {
         **response,
-        "files": [{"revision": _v6_closed_source(ignored), "sites": [site]}, {"revision": _v6_closed_source(target), "sites": []}],
+        "files": [
+            {"revision": _v6_closed_source(ignored), "entities": [], "sites": [site]},
+            {"revision": _v6_closed_source(target), "entities": [_v6_symbol_entity("e0", target, "foo")], "sites": []},
+        ],
     }
     filtered = ls.request_references_with_status("foo.m", 0, 9)
     assert filtered.coverage.status == "partial"
@@ -1456,12 +1476,12 @@ def test_matlab_named_local_target_matches_requested_file(tmp_path: pathlib.Path
         return nav.resolve_implementations(target).coverage.status
 
     def set_declaration(path: pathlib.Path) -> None:
-        payload["entities"] = [_make_v7_class_entity("base", path, "Base")]
+        entities = [_make_v7_class_entity("base", path, "Base")]
         revision = _make_closed_source_record(path)
         if operation == "references":
-            payload["files"] = [{"revision": revision, "sites": []}]
+            payload["files"] = [{"revision": revision, "entities": entities, "sites": []}]
         else:
-            payload["sources"] = [revision]
+            payload["files"] = [{"revision": revision, "entities": entities}]
 
     # a named selection identifies a physical declaration in the requested file
     server.send_request.return_value = payload
@@ -1503,8 +1523,7 @@ def test_matlab_implementations_with_status_complete_partial_unsupported_and_dro
         "limitations": [],
         "target": {"kind": "entity", "entityId": "ent_base"},
         "implementationIds": ["ent_sub"],
-        "entities": [base_ent, sub_ent],
-        "sources": [base_src, sub_src],
+        "files": [{"revision": base_src, "entities": [base_ent]}, {"revision": sub_src, "entities": [sub_ent]}],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedSuperclasses": [],
@@ -1543,8 +1562,7 @@ def test_matlab_implementations_with_status_complete_partial_unsupported_and_dro
         "limitations": [],
         "target": {"kind": "entity", "entityId": "ent_base"},
         "implementationIds": [],
-        "entities": [base_ent],
-        "sources": [base_src],
+        "files": [{"revision": base_src, "entities": [base_ent]}],
         "failedFiles": [broken_file.as_uri()],
         "skippedFiles": [huge_file.as_uri()],
         "unresolvedSuperclasses": [
@@ -1579,8 +1597,11 @@ def test_matlab_implementations_with_status_complete_partial_unsupported_and_dro
         "limitations": [],
         "target": {"kind": "entity", "entityId": "ent_base"},
         "implementationIds": ["ent_sub", "ent_ignored"],
-        "entities": [base_ent, sub_ent, ignored_ent],
-        "sources": [base_src, sub_src, ignored_src],
+        "files": [
+            {"revision": base_src, "entities": [base_ent]},
+            {"revision": sub_src, "entities": [sub_ent]},
+            {"revision": ignored_src, "entities": [ignored_ent]},
+        ],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedSuperclasses": [],
@@ -1604,8 +1625,7 @@ def test_matlab_implementations_with_status_complete_partial_unsupported_and_dro
         "limitations": [],
         "target": {"kind": "entity", "entityId": "ent_out"},
         "implementationIds": [],
-        "entities": [outside_ent],
-        "sources": [outside_src],
+        "files": [{"revision": outside_src, "entities": [outside_ent]}],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedSuperclasses": [],
@@ -1621,8 +1641,7 @@ def test_matlab_implementations_with_status_complete_partial_unsupported_and_dro
         "limitations": [],
         "target": {"kind": "external", "externalTarget": {"origin": "metadata", "qualifiedName": "CustomTestBase", "kind": "class"}},
         "implementationIds": ["ent_sub"],
-        "entities": [sub_ent],
-        "sources": [sub_src],
+        "files": [{"revision": sub_src, "entities": [sub_ent]}],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedSuperclasses": [],
@@ -1646,7 +1665,6 @@ def test_matlab_implementations_with_status_malformed_payload_raises(tmp_path: p
     binding_ent = {
         "id": "ent_bind",
         "entityKind": "binding",
-        "uri": sub_file.as_uri(),
         "name": "x",
         "namePath": "x",
         "containerName": "",
@@ -1657,13 +1675,15 @@ def test_matlab_implementations_with_status_malformed_payload_raises(tmp_path: p
     base_src = _make_closed_source_record(base_file)
     sub_src = _make_closed_source_record(sub_file)
 
+    base_group = {"revision": base_src, "entities": [base_ent]}
+    sub_group = {"revision": sub_src, "entities": [sub_ent]}
+    binding_group = {"revision": sub_src, "entities": [binding_ent]}
     valid_analyzed = {
         "outcome": "analyzed",
         "limitations": [],
         "target": {"kind": "entity", "entityId": "ent_base"},
         "implementationIds": ["ent_sub"],
-        "entities": [base_ent, sub_ent],
-        "sources": [base_src, sub_src],
+        "files": [base_group, sub_group],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedSuperclasses": [],
@@ -1683,37 +1703,34 @@ def test_matlab_implementations_with_status_malformed_payload_raises(tmp_path: p
         {**valid_analyzed, "implementationIds": ["ent_sub", "ent_sub"]},
         {**valid_analyzed, "implementationIds": ["missing_id"]},
         # Non-symbol implementation entity (binding forbidden)
-        {**valid_analyzed, "implementationIds": ["ent_bind"], "entities": [base_ent, binding_ent]},
+        {**valid_analyzed, "implementationIds": ["ent_bind"], "files": [base_group, {"revision": sub_src, "entities": [binding_ent]}]},
         # reject a binding as the target of an analyzed search
         {
             **valid_analyzed,
             "target": {"kind": "entity", "entityId": "ent_bind"},
             "implementationIds": [],
-            "entities": [binding_ent],
-            "sources": [sub_src],
+            "files": [binding_group],
         },
-        # Unreferenced entity / unreferenced source
-        {**valid_analyzed, "implementationIds": [], "entities": [base_ent, sub_ent], "sources": [base_src, sub_src]},
-        {**valid_analyzed, "implementationIds": [], "entities": [base_ent], "sources": [base_src, sub_src]},
+        # Unreferenced entity / unreferenced file group
+        {**valid_analyzed, "implementationIds": []},
+        {**valid_analyzed, "implementationIds": [], "files": [base_group, {"revision": sub_src, "entities": []}]},
         # Unsupported with non-empty implementationIds
         {
             "outcome": "unsupported",
             "reason": "unsupported target",
             "implementationIds": ["ent_sub"],
-            "entities": [sub_ent],
-            "sources": [sub_src],
+            "files": [sub_group],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedSuperclasses": [],
             "cycles": [],
         },
-        # Targetless unsupported with non-empty entities
+        # Targetless unsupported with non-empty files
         {
             "outcome": "unsupported",
             "reason": "unsupported target",
             "implementationIds": [],
-            "entities": [base_ent],
-            "sources": [base_src],
+            "files": [base_group],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedSuperclasses": [],
@@ -1725,8 +1742,7 @@ def test_matlab_implementations_with_status_malformed_payload_raises(tmp_path: p
             "limitations": [],
             "target": {"kind": "entity", "entityId": "ent_base"},
             "implementationIds": [],
-            "entities": [base_ent],
-            "sources": [base_src],
+            "files": [base_group],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedSuperclasses": [{"subclassUri": sub_file.as_uri()}],
@@ -1737,8 +1753,7 @@ def test_matlab_implementations_with_status_malformed_payload_raises(tmp_path: p
             "limitations": [],
             "target": {"kind": "entity", "entityId": "ent_base"},
             "implementationIds": [],
-            "entities": [base_ent],
-            "sources": [base_src],
+            "files": [base_group],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedSuperclasses": [],
@@ -1810,8 +1825,7 @@ def test_matlab_implementations_external_target_admission_and_coverage(tmp_path:
             "externalTarget": {"origin": "file", "qualifiedName": "SecretBase", "kind": "class", "uri": ignored_base.as_uri()},
         },
         "implementationIds": ["ent_sub"],
-        "entities": [sub_ent],
-        "sources": [sub_src],
+        "files": [{"revision": sub_src, "entities": [sub_ent]}],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedSuperclasses": [],
@@ -1829,8 +1843,7 @@ def test_matlab_implementations_external_target_admission_and_coverage(tmp_path:
             "externalTarget": {"origin": "file", "qualifiedName": "Base", "kind": "class", "uri": base_file.as_uri()},
         },
         "implementationIds": ["ent_sub"],
-        "entities": [sub_ent],
-        "sources": [sub_src],
+        "files": [{"revision": sub_src, "entities": [sub_ent]}],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedSuperclasses": [],
@@ -1848,8 +1861,7 @@ def test_matlab_implementations_external_target_admission_and_coverage(tmp_path:
             "externalTarget": {"origin": "file", "qualifiedName": "RealExtBase", "kind": "class", "uri": outside_base.as_uri()},
         },
         "implementationIds": ["ent_sub"],
-        "entities": [sub_ent],
-        "sources": [sub_src],
+        "files": [{"revision": sub_src, "entities": [sub_ent]}],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedSuperclasses": [],
@@ -1865,8 +1877,11 @@ def test_matlab_implementations_external_target_admission_and_coverage(tmp_path:
         "limitations": ["release_unavailable"],
         "target": {"kind": "entity", "entityId": "ent_base"},
         "implementationIds": ["ent_sub", "ent_ign_sub"],
-        "entities": [base_ent, sub_ent, ignored_sub_ent],
-        "sources": [base_src, sub_src, ignored_sub_src],
+        "files": [
+            {"revision": base_src, "entities": [base_ent]},
+            {"revision": sub_src, "entities": [sub_ent]},
+            {"revision": ignored_sub_src, "entities": [ignored_sub_ent]},
+        ],
         "failedFiles": [broken_file.as_uri()],
         "skippedFiles": [],
         "unresolvedSuperclasses": [],
@@ -1885,8 +1900,7 @@ def test_matlab_implementations_external_target_admission_and_coverage(tmp_path:
         "limitations": ["release_unavailable"],
         "target": {"kind": "entity", "entityId": "ent_base"},
         "implementationIds": ["ent_sub"],
-        "entities": [base_ent, sub_ent],
-        "sources": [base_src, sub_src],
+        "files": [{"revision": base_src, "entities": [base_ent]}, {"revision": sub_src, "entities": [sub_ent]}],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedSuperclasses": [
@@ -1920,8 +1934,7 @@ def test_matlab_implementation_cycle_with_an_ignored_member_is_one_hidden_diagno
         "limitations": [],
         "target": {"kind": "entity", "entityId": "base"},
         "implementationIds": [],
-        "entities": [_make_v7_class_entity("base", base, "Base")],
-        "sources": [_make_closed_source_record(base)],
+        "files": [{"revision": _make_closed_source_record(base), "entities": [_make_v7_class_entity("base", base, "Base")]}],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedSuperclasses": [],
@@ -2026,8 +2039,7 @@ def test_cross_drive_additional_workspace_implementation_is_preserved(tmp_path: 
         "limitations": [],
         "target": {"kind": "entity", "entityId": "ent_base"},
         "implementationIds": ["ent_ext"],
-        "entities": [base_ent, ext_ent],
-        "sources": [base_src, ext_src],
+        "files": [{"revision": base_src, "entities": [base_ent]}, {"revision": ext_src, "entities": [ext_ent]}],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedSuperclasses": [],
@@ -2070,8 +2082,11 @@ def test_cross_drive_additional_workspace_implementation_is_preserved(tmp_path: 
         "limitations": [],
         "target": {"kind": "entity", "entityId": "ent_base"},
         "implementationIds": ["ent_ext", "ent_gen"],
-        "entities": [base_ent, ext_ent, gen_ent],
-        "sources": [base_src, ext_src, gen_src],
+        "files": [
+            {"revision": base_src, "entities": [base_ent]},
+            {"revision": ext_src, "entities": [ext_ent]},
+            {"revision": gen_src, "entities": [gen_ent]},
+        ],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedSuperclasses": [],
@@ -2705,17 +2720,21 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
     server.send_request.return_value = {
         "status": "resolved",
         "declarationIds": ["e0"],
-        "entities": [
-            _v6_symbol_entity(
-                "e0",
-                target_file,
-                "finiteRealScalar",
-                kind=6,
-                rng={"start": {"line": 2, "character": 8}, "end": {"line": 3, "character": 11}},
-                sel_rng={"start": {"line": 2, "character": 17}, "end": {"line": 2, "character": 33}},
-            )
+        "files": [
+            {
+                "revision": _v6_closed_source(target_file),
+                "entities": [
+                    _v6_symbol_entity(
+                        "e0",
+                        target_file,
+                        "finiteRealScalar",
+                        kind=6,
+                        rng={"start": {"line": 2, "character": 8}, "end": {"line": 3, "character": 11}},
+                        sel_rng={"start": {"line": 2, "character": 17}, "end": {"line": 2, "character": 33}},
+                    )
+                ],
+            }
         ],
-        "sources": [_v6_closed_source(target_file)],
     }
     res = ls.request_definition_with_status("caller.m", 0, 12)
     assert res.status == "resolved"
@@ -2736,8 +2755,7 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
             "kind": "class",
         },
         "reason": "Superclass matlab.unittest.TestCase is declared outside the workspace.",
-        "entities": [],
-        "sources": [],
+        "files": [],
     }
     ext_res = ls.request_definition_with_status("caller.m", 0, 12)
     assert ext_res.status == "external"
@@ -2761,8 +2779,7 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
             "kind": "class",
         },
         "reason": "Class MetaOnly is an external MATLAB class.",
-        "entities": [],
-        "sources": [],
+        "files": [],
     }
     meta_res = ls.request_definition_with_status("caller.m", 0, 12)
     meta_sym_res = ls.request_defining_symbol_with_status("caller.m", 0, 12)
@@ -2779,8 +2796,7 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
     server.send_request.return_value = {
         "status": "unsupported",
         "reason": "Receiver 'u' has no statically known class type.",
-        "entities": [],
-        "sources": [],
+        "files": [],
     }
     unsup_res = ls.request_definition_with_status("caller.m", 0, 12)
     assert unsup_res.status == "unsupported"
@@ -2801,11 +2817,10 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
             {"kind": "label", "label": "pkgB.compute"},
             {"kind": "local", "label": "hidden", "entityId": "e1"},
         ],
-        "entities": [
-            _v6_symbol_entity("e0", target_file, "compute"),
-            _v6_symbol_entity("e1", ignored_file, "hidden"),
+        "files": [
+            {"revision": _v6_closed_source(target_file), "entities": [_v6_symbol_entity("e0", target_file, "compute")]},
+            {"revision": _v6_closed_source(ignored_file), "entities": [_v6_symbol_entity("e1", ignored_file, "hidden")]},
         ],
-        "sources": [_v6_closed_source(target_file), _v6_closed_source(ignored_file)],
     }
     amb_res = ls.request_definition_with_status("caller.m", 0, 12)
     amb_sym_res = ls.request_defining_symbol_with_status("caller.m", 0, 12)
@@ -2828,8 +2843,7 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
         "status": "ambiguous",
         "ambiguityCodes": ["import_scope"],
         "candidates": [],
-        "entities": [],
-        "sources": [],
+        "files": [],
     }
     for proj in (ls.request_definition_with_status("caller.m", 0, 12), ls.request_defining_symbol_with_status("caller.m", 0, 12)):
         assert proj.status == "ambiguous"
@@ -2843,8 +2857,7 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
     server.send_request.return_value = {
         "status": "resolved",
         "declarationIds": ["e0"],
-        "entities": [_v6_symbol_entity("e0", outside_file, "outside_toolbox")],
-        "sources": [_v6_closed_source(outside_file)],
+        "files": [{"revision": _v6_closed_source(outside_file), "entities": [_v6_symbol_entity("e0", outside_file, "outside_toolbox")]}],
     }
     with pytest.raises(ValueError, match="outside_repository"):
         ls.request_definition_with_status("caller.m", 0, 12)
@@ -2860,44 +2873,43 @@ def test_matlab_definition_with_status_parses_all_statuses_and_validates_invaria
                 {"uri": target_file.as_uri(), "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}
             ],
         },
-        {"status": "bogus", "entities": [], "sources": []},
-        {"status": "resolved", "declarationIds": [], "entities": [], "sources": []},
-        {"status": "external", "reason": "missing externalTarget", "entities": [], "sources": []},
+        {"status": "bogus", "files": []},
+        {"status": "resolved", "declarationIds": [], "files": []},
+        {"status": "external", "reason": "missing externalTarget", "files": []},
         # Reject an untagged externalTarget
         {
             "status": "external",
             "reason": "untagged v8 target",
             "externalTarget": {"qualifiedName": "foo", "kind": "class"},
-            "entities": [],
-            "sources": [],
+            "files": [],
         },
         {
             "status": "external",
             "externalTarget": {"origin": "metadata", "qualifiedName": "foo", "kind": "class"},
-            "entities": [],
-            "sources": [],
+            "files": [],
         },
-        {"status": "unsupported", "entities": [], "sources": []},
+        {"status": "unsupported", "files": []},
         {
             "status": "ambiguous",
             "reason": "legacy free text",
             "ambiguityCodes": ["wildcard_import"],
             "candidates": [],
-            "entities": [],
-            "sources": [],
+            "files": [],
         },
-        {"status": "ambiguous", "ambiguityCodes": [], "candidates": [], "entities": [], "sources": []},
-        {"status": "ambiguous", "ambiguityCodes": ["wildcard_import", "wildcard_import"], "candidates": [], "entities": [], "sources": []},
-        {"status": "ambiguous", "ambiguityCodes": ["wildcard_import", "import_scope"], "candidates": [], "entities": [], "sources": []},
-        {"status": "ambiguous", "ambiguityCodes": ["unknown"], "candidates": [], "entities": [], "sources": []},
-        {"status": "not_found", "entities": [_v6_symbol_entity("e0", target_file, "x")], "sources": [_v6_closed_source(target_file)]},
+        {"status": "ambiguous", "ambiguityCodes": [], "candidates": [], "files": []},
+        {"status": "ambiguous", "ambiguityCodes": ["wildcard_import", "wildcard_import"], "candidates": [], "files": []},
+        {"status": "ambiguous", "ambiguityCodes": ["wildcard_import", "import_scope"], "candidates": [], "files": []},
+        {"status": "ambiguous", "ambiguityCodes": ["unknown"], "candidates": [], "files": []},
         {
             "status": "not_found",
-            "entities": [],
-            "sources": [],
+            "files": [{"revision": _v6_closed_source(target_file), "entities": [_v6_symbol_entity("e0", target_file, "x")]}],
+        },
+        {
+            "status": "not_found",
+            "files": [],
             "externalTarget": {"origin": "builtin", "qualifiedName": "plot", "kind": "builtin"},
         },
-        {"status": "unsupported", "reason": "Dynamic receiver", "entities": [], "sources": [], "candidates": []},
+        {"status": "unsupported", "reason": "Dynamic receiver", "files": [], "candidates": []},
     ]
     for bad in bad_payloads:
         server.send_request.return_value = bad
@@ -3088,8 +3100,7 @@ def test_matlab_definition_symlink_or_junction_escape_rejected(tmp_path: pathlib
     server.send_request.return_value = {
         "status": "resolved",
         "declarationIds": ["e0"],
-        "entities": [_v6_symbol_entity("e0", escaped_path, "secret")],
-        "sources": [_v6_closed_source(escaped_path)],
+        "files": [{"revision": _v6_closed_source(escaped_path), "entities": [_v6_symbol_entity("e0", escaped_path, "secret")]}],
     }
 
     with pytest.raises(ValueError, match="outside_repository"):
@@ -3807,20 +3818,23 @@ def test_outgoing_calls_single_rpc_and_local_rejection(tmp_path: pathlib.Path, i
         "callerId": "e1",
         "callerKind": "function",
         "sites": [],
-        "entities": [
+        "files": [
             {
-                "id": "e1",
-                "entityKind": "symbol",
-                "uri": fn_file.as_uri(),
-                "name": "foo",
-                "namePath": "foo",
-                "containerName": "",
-                "symbolKind": int(SymbolKind.Function),
-                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 3}},
-                "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 12}},
+                "revision": {"uri": fn_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": fn_sha},
+                "entities": [
+                    {
+                        "id": "e1",
+                        "entityKind": "symbol",
+                        "name": "foo",
+                        "namePath": "foo",
+                        "containerName": "",
+                        "symbolKind": int(SymbolKind.Function),
+                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 3}},
+                        "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 12}},
+                    }
+                ],
             }
         ],
-        "sources": [{"uri": fn_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": fn_sha}],
     }
     named_target = nav.bind_name_target("foo.m", "/foo")
     res_named = nav.resolve_outgoing_calls(named_target)
@@ -3844,20 +3858,23 @@ def test_outgoing_calls_single_rpc_and_local_rejection(tmp_path: pathlib.Path, i
         "callerId": "e_script",
         "callerKind": "script",
         "sites": [],
-        "entities": [
+        "files": [
             {
-                "id": "e_script",
-                "entityKind": "file",
-                "uri": script_file.as_uri(),
-                "name": "run_demo",
-                "namePath": "run_demo",
-                "containerName": "",
-                "symbolKind": int(SymbolKind.File),
-                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
-                "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+                "revision": {"uri": script_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": script_sha},
+                "entities": [
+                    {
+                        "id": "e_script",
+                        "entityKind": "file",
+                        "name": "run_demo",
+                        "namePath": "run_demo",
+                        "containerName": "",
+                        "symbolKind": int(SymbolKind.File),
+                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+                        "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+                    }
+                ],
             }
         ],
-        "sources": [{"uri": script_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": script_sha}],
     }
     res_script = nav.resolve_outgoing_calls(ScriptTarget(source=snapshot))
     assert res_script.status == "complete"
@@ -3926,7 +3943,6 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
     caller_ent = {
         "id": "e_caller",
         "entityKind": "symbol",
-        "uri": caller_file.as_uri(),
         "name": "caller",
         "namePath": "caller",
         "containerName": "",
@@ -3937,7 +3953,6 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
     helper_ent = {
         "id": "e_helper",
         "entityKind": "symbol",
-        "uri": helper_file.as_uri(),
         "name": "helper",
         "namePath": "helper",
         "containerName": "",
@@ -3948,13 +3963,24 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
     other_ent = {
         "id": "e_other",
         "entityKind": "symbol",
-        "uri": other_file.as_uri(),
         "name": "other",
         "namePath": "other",
         "containerName": "",
         "symbolKind": int(SymbolKind.Function),
         "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 3}},
         "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 14}},
+    }
+    caller_group = {
+        "revision": {"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha},
+        "entities": [caller_ent],
+    }
+    helper_group = {
+        "revision": {"uri": helper_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": helper_sha},
+        "entities": [helper_ent],
+    }
+    other_group = {
+        "revision": {"uri": other_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": other_sha},
+        "entities": [other_ent],
     }
     valid_site = {
         "range": {"start": {"line": 1, "character": 14}, "end": {"line": 1, "character": 20}},
@@ -3974,18 +4000,17 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
         "callerId": "e_caller",
         "callerKind": "function",
         "sites": [valid_site],
-        "entities": [caller_ent, helper_ent],
-        "sources": [
-            {"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha},
-            {"uri": helper_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": helper_sha},
-        ],
+        "files": [caller_group, helper_group],
     }
 
     bad_payloads: list[tuple[str, Any]] = [
         ("null_response", None),
         ("extra_top_key", {**base_ok, "extra": 1}),
         ("null_field", {**base_ok, "prototypeId": None}),
-        ("duplicate_entity_id", {**base_ok, "entities": [caller_ent, helper_ent, helper_ent]}),
+        (
+            "duplicate_entity_id",
+            {**base_ok, "files": [{**caller_group, "entities": [caller_ent, caller_ent]}, helper_group]},
+        ),
         (
             "dangling_edge_id",
             {
@@ -4006,12 +4031,12 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
             },
         ),
         (
-            "unused_source",
+            "unused_file",
             {
                 **base_ok,
-                "sources": [
-                    *base_ok["sources"],
-                    {"uri": other_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": other_sha},
+                "files": [
+                    *base_ok["files"],
+                    {"revision": other_group["revision"], "entities": []},
                 ],
             },
         ),
@@ -4023,8 +4048,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
                 "callerId": "e_other",
                 "callerKind": "function",
                 "sites": [],
-                "entities": [other_ent],
-                "sources": [{"uri": other_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": other_sha}],
+                "files": [other_group],
             },
         ),
         (
@@ -4042,11 +4066,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
                 "callerKind": "method",
                 "prototypeId": "e_other",
                 "sites": [],
-                "entities": [caller_ent, other_ent],
-                "sources": [
-                    {"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha},
-                    {"uri": other_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": other_sha},
-                ],
+                "files": [caller_group, other_group],
             },
         ),
         (
@@ -4072,20 +4092,23 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
                 "callerId": "e_script",
                 "callerKind": "script",
                 "sites": [],
-                "entities": [
+                "files": [
                     {
-                        "id": "e_script",
-                        "entityKind": "file",
-                        "uri": caller_file.as_uri(),
-                        "name": "caller",
-                        "namePath": "caller",
-                        "containerName": "",
-                        "symbolKind": int(SymbolKind.File),
-                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
-                        "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+                        **caller_group,
+                        "entities": [
+                            {
+                                "id": "e_script",
+                                "entityKind": "file",
+                                "name": "caller",
+                                "namePath": "caller",
+                                "containerName": "",
+                                "symbolKind": int(SymbolKind.File),
+                                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+                                "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+                            }
+                        ],
                     }
                 ],
-                "sources": [{"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha}],
             },
         ),
         (
@@ -4153,8 +4176,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
                         ],
                     }
                 ],
-                "entities": [caller_ent],
-                "sources": [{"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha}],
+                "files": [caller_group],
             },
         ),
         (
@@ -4185,8 +4207,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
                         ],
                     }
                 ],
-                "entities": [caller_ent],
-                "sources": [{"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha}],
+                "files": [caller_group],
             },
         ),
         (
@@ -4216,8 +4237,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
                         ],
                     }
                 ],
-                "entities": [caller_ent],
-                "sources": [{"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha}],
+                "files": [caller_group],
             },
         ),
     ]
@@ -4239,8 +4259,16 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
         "callerId": "e_caller",
         "callerKind": "function",
         "sites": [],
-        "entities": [caller_ent],
-        "sources": [{"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": hashlib.sha256(replacement).hexdigest()}],
+        "files": [
+            {
+                "revision": {
+                    "uri": caller_file.as_uri(),
+                    "lifecycleState": "closed",
+                    "rawByteSha256": hashlib.sha256(replacement).hexdigest(),
+                },
+                "entities": [caller_ent],
+            }
+        ],
     }
     with pytest.raises(SolidLSPException, match="source evidence does not match the submitted revision"):
         nav.resolve_outgoing_calls(named_target)
@@ -4255,20 +4283,23 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
         "callerId": "e_s",
         "callerKind": "script",
         "sites": [],
-        "entities": [
+        "files": [
             {
-                "id": "e_s",
-                "entityKind": "file",
-                "uri": script_file.as_uri(),
-                "name": "s",
-                "namePath": "s",
-                "containerName": "",
-                "symbolKind": int(SymbolKind.File),
-                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
-                "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+                "revision": {"uri": script_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": "0" * 64},
+                "entities": [
+                    {
+                        "id": "e_s",
+                        "entityKind": "file",
+                        "name": "s",
+                        "namePath": "s",
+                        "containerName": "",
+                        "symbolKind": int(SymbolKind.File),
+                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+                        "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+                    }
+                ],
             }
         ],
-        "sources": [{"uri": script_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": "0" * 64}],
     }
     with pytest.raises(SolidLSPException) as exc_wrong_ev:
         nav.resolve_outgoing_calls(ScriptTarget(source=snap))
@@ -4325,7 +4356,6 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
     caller_ent = {
         "id": "e_caller",
         "entityKind": "symbol",
-        "uri": caller_file.as_uri(),
         "name": "caller",
         "namePath": "caller",
         "containerName": "",
@@ -4336,7 +4366,6 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
     helper_ent = {
         "id": "e_helper",
         "entityKind": "symbol",
-        "uri": helper_file.as_uri(),
         "name": "helper",
         "namePath": "helper",
         "containerName": "",
@@ -4347,13 +4376,16 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
     ignored_ent = {
         "id": "e_secret",
         "entityKind": "symbol",
-        "uri": ignored_file.as_uri(),
         "name": "secret",
         "namePath": "secret",
         "containerName": "",
         "symbolKind": int(SymbolKind.Function),
         "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 3}},
         "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}},
+    }
+    caller_group = {
+        "revision": {"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha},
+        "entities": [caller_ent],
     }
 
     # Count disk verifications to confirm each retained URI is verified once
@@ -4421,11 +4453,13 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
                 ],
             },
         ],
-        "entities": [caller_ent, helper_ent, ignored_ent],
-        "sources": [
-            {"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha},
-            {"uri": helper_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": helper_sha},
-            {"uri": ignored_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": ignored_sha},
+        "files": [
+            caller_group,
+            {"revision": {"uri": helper_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": helper_sha}, "entities": [helper_ent]},
+            {
+                "revision": {"uri": ignored_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": ignored_sha},
+                "entities": [ignored_ent],
+            },
         ],
     }
 
@@ -4484,8 +4518,7 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
                 ],
             }
         ],
-        "entities": [caller_ent],
-        "sources": [{"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha}],
+        "files": [caller_group],
     }
     res_ext_ignored = nav.resolve_outgoing_calls(named_target)
     assert res_ext_ignored.status == "partial"
@@ -4521,8 +4554,7 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
                 ],
             }
         ],
-        "entities": [caller_ent],
-        "sources": [{"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha}],
+        "files": [caller_group],
     }
     res_ext_ok = nav.resolve_outgoing_calls(named_target)
     assert res_ext_ok.status == "complete"
@@ -5744,20 +5776,23 @@ def test_outgoing_content_modified_is_terminal(
             "callerId": "e1",
             "callerKind": "function" if target_kind == "name" else "script",
             "sites": [],
-            "entities": [
+            "files": [
                 {
-                    "id": "e1",
-                    "entityKind": "symbol" if target_kind == "name" else "file",
-                    "uri": src_file.as_uri(),
-                    "name": src_file.stem,
-                    "namePath": src_file.stem,
-                    "containerName": "",
-                    "symbolKind": int(SymbolKind.Function if target_kind == "name" else SymbolKind.File),
-                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
-                    "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+                    "revision": {"uri": src_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": "0" * 64},
+                    "entities": [
+                        {
+                            "id": "e1",
+                            "entityKind": "symbol" if target_kind == "name" else "file",
+                            "name": src_file.stem,
+                            "namePath": src_file.stem,
+                            "containerName": "",
+                            "symbolKind": int(SymbolKind.Function if target_kind == "name" else SymbolKind.File),
+                            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+                            "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+                        }
+                    ],
                 }
             ],
-            "sources": [],
         }
     )
 
@@ -7843,7 +7878,6 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
     caller_ent = {
         "id": "e_caller",
         "entityKind": "symbol",
-        "uri": caller_file.as_uri(),
         "name": "caller",
         "namePath": "caller",
         "containerName": "",
@@ -7854,7 +7888,6 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
     helper_ent = {
         "id": "e_helper",
         "entityKind": "symbol",
-        "uri": helper_file.as_uri(),
         "name": "helper",
         "namePath": "helper",
         "containerName": "",
@@ -7864,6 +7897,8 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
     }
     caller_src_rec = {"uri": caller_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_sha}
     helper_src_rec = {"uri": helper_file.as_uri(), "lifecycleState": "closed", "rawByteSha256": helper_sha}
+    caller_group = {"revision": caller_src_rec, "entities": [caller_ent]}
+    helper_group = {"revision": helper_src_rec, "entities": [helper_ent]}
 
     snap, _ = nav.capture_source_view("caller.m")
     bound_pos = BoundPositionTarget(source=snap, position=NavigationPosition(line=2, character=4))
@@ -7893,8 +7928,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
             "status": "external",
             "externalTarget": raw_ext,
             "reason": "External symbol.",
-            "entities": [],
-            "sources": [],
+            "files": [],
         }
         def_res = nav.resolve_definition(bound_pos)
         assert def_res.status == "external"
@@ -7906,8 +7940,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
             "limitations": [],
             "target": {"kind": "external", "externalTarget": raw_ext},
             "implementationIds": [],
-            "entities": [],
-            "sources": [],
+            "files": [],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedSuperclasses": [],
@@ -7936,8 +7969,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
                     ],
                 }
             ],
-            "entities": [caller_ent],
-            "sources": [caller_src_rec],
+            "files": [caller_group],
         }
         out_res = nav.resolve_outgoing_calls(named_caller)
         assert out_res.status == "complete"
@@ -7956,8 +7988,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
                 "externalTarget": {"origin": "metadata", "qualifiedName": "MetaOnly", "kind": "class"},
             },
         ],
-        "entities": [],
-        "sources": [],
+        "files": [],
     }
     def_amb = nav.resolve_definition(bound_pos)
     assert def_amb.candidates == (
@@ -7986,8 +8017,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
                 ],
             }
         ],
-        "entities": [caller_ent],
-        "sources": [caller_src_rec],
+        "files": [caller_group],
     }
     out_amb = nav.resolve_outgoing_calls(named_caller)
     assert isinstance(out_amb.sites[0], UnresolvedCallSite)
@@ -8043,8 +8073,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
             "status": "external",
             "externalTarget": bad_ext,
             "reason": "External.",
-            "entities": [],
-            "sources": [],
+            "files": [],
         }
         with pytest.raises(SolidLSPException, match="matlab/definitionWithStatus.*externalTarget") as exc_def:
             nav.resolve_definition(bound_pos)
@@ -8055,8 +8084,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
             "limitations": [],
             "target": {"kind": "external", "externalTarget": bad_ext},
             "implementationIds": [],
-            "entities": [],
-            "sources": [],
+            "files": [],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedSuperclasses": [],
@@ -8084,8 +8112,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
                     ],
                 }
             ],
-            "entities": [caller_ent],
-            "sources": [caller_src_rec],
+            "files": [caller_group],
         }
         with pytest.raises(SolidLSPException, match="matlab/resolveOutgoingCalls.*sites\\[0\\]\\.edges\\[0\\]\\.target\\.externalTarget"):
             nav.resolve_outgoing_calls(named_caller)
@@ -8115,8 +8142,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
                     ],
                 }
             ],
-            "entities": [caller_ent],
-            "sources": [caller_src_rec],
+            "files": [caller_group],
         }
         with pytest.raises(SolidLSPException, match="matlab/resolveOutgoingCalls"):
             nav.resolve_outgoing_calls(named_caller)
@@ -8128,8 +8154,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
             "status": "external",
             "externalTarget": ws_ext,
             "reason": "Misclassified.",
-            "entities": [],
-            "sources": [],
+            "files": [],
         }
         with pytest.raises(SolidLSPException, match="matlab/definitionWithStatus"):
             nav.resolve_definition(bound_pos)
@@ -8139,8 +8164,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
             "limitations": [],
             "target": {"kind": "external", "externalTarget": ws_ext},
             "implementationIds": [],
-            "entities": [],
-            "sources": [],
+            "files": [],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedSuperclasses": [],
@@ -8168,8 +8192,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
                     ],
                 }
             ],
-            "entities": [caller_ent],
-            "sources": [caller_src_rec],
+            "files": [caller_group],
         }
         with pytest.raises(SolidLSPException, match="matlab/resolveOutgoingCalls"):
             nav.resolve_outgoing_calls(named_caller)
@@ -8180,8 +8203,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
         "status": "external",
         "externalTarget": ignored_ext,
         "reason": "Ignored target.",
-        "entities": [],
-        "sources": [],
+        "files": [],
     }
     with pytest.raises(ValueError, match="ignored_path") as exc_ign_def:
         nav.resolve_definition(bound_pos)
@@ -8195,8 +8217,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
             {"kind": "external", "label": "secret", "externalTarget": ignored_ext},
             {"kind": "label", "label": "pkgB.compute"},
         ],
-        "entities": [],
-        "sources": [],
+        "files": [],
     }
     ignored_ext_amb = nav.resolve_definition(bound_pos)
     assert ignored_ext_amb.status == "ambiguous"
@@ -8244,8 +8265,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
                 ],
             },
         ],
-        "entities": [caller_ent, helper_ent],
-        "sources": [caller_src_rec, helper_src_rec],
+        "files": [caller_group, helper_group],
     }
     filtered_res = nav.resolve_outgoing_calls(named_caller)
     assert filtered_res.status == "partial"
@@ -8254,7 +8274,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
     assert isinstance(filtered_res.sites[1], UnresolvedCallSite) and filtered_res.sites[1].issue == "filtered_target"
     assert "secret.m" not in filtered_res.sites[1].reason
 
-    # Malformed v36 outgoing ambiguity fields fail closed before admission
+    # Malformed outgoing ambiguity fields fail closed before admission
     valid_amb_site = {
         "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
         "expression": "extFn",
@@ -8267,8 +8287,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
         "outcome": "analyzed",
         "callerId": "e_caller",
         "callerKind": "function",
-        "entities": [caller_ent],
-        "sources": [caller_src_rec],
+        "files": [caller_group],
     }
     bad_amb_sites = [
         {**valid_amb_site, "reason": "legacy free text"},
@@ -8309,8 +8328,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
                 ],
             }
         ],
-        "entities": [caller_ent],
-        "sources": [caller_src_rec],
+        "files": [caller_group],
     }
     with pytest.raises(SolidLSPException, match="matlab/resolveOutgoingCalls.*candidates\\[0\\]\\.label"):
         nav.resolve_outgoing_calls(named_caller)
@@ -8336,8 +8354,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
                 "uri": "file://unconfigured-smb-host/share/dir/remoteFn.m",
             },
             "reason": "Remote toolbox function.",
-            "entities": [],
-            "sources": [],
+            "files": [],
         }
         unc_res = nav.resolve_definition(bound_pos)
         assert unc_res.status == "external"
@@ -8379,8 +8396,7 @@ def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
         "outcome": "analyzed",
         "limitations": [],
         "implementationIds": [],
-        "entities": [],
-        "sources": [],
+        "files": [],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedSuperclasses": [unresolved_diag],
@@ -8401,8 +8417,7 @@ def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
         "limitations": [],
         "target": {"kind": "external", "externalTarget": {"origin": "metadata", "qualifiedName": "VerifiedExt", "kind": "class"}},
         "implementationIds": ["ent_sub"],
-        "entities": [sub_ent],
-        "sources": [sub_src],
+        "files": [{"revision": sub_src, "entities": [sub_ent]}],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedSuperclasses": [unresolved_diag],
@@ -8418,8 +8433,7 @@ def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
         "outcome": "unsupported",
         "reason": "Not a class.",
         "implementationIds": [],
-        "entities": [],
-        "sources": [],
+        "files": [],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedSuperclasses": [],
@@ -8433,8 +8447,7 @@ def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
         "target": {"kind": "entity", "entityId": "ent_base"},
         "reason": "Private class.",
         "implementationIds": [],
-        "entities": [base_ent],
-        "sources": [base_src],
+        "files": [{"revision": base_src, "entities": [base_ent]}],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedSuperclasses": [],
@@ -8451,8 +8464,7 @@ def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
             "limitations": [],
             "target": None,
             "implementationIds": [],
-            "entities": [],
-            "sources": [],
+            "files": [],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedSuperclasses": [unresolved_diag],
@@ -8463,8 +8475,7 @@ def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
             "outcome": "analyzed",
             "limitations": [],
             "implementationIds": [],
-            "entities": [],
-            "sources": [],
+            "files": [],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedSuperclasses": [],
@@ -8475,8 +8486,7 @@ def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
             "outcome": "analyzed",
             "limitations": [],
             "implementationIds": ["ent_sub"],
-            "entities": [sub_ent],
-            "sources": [sub_src],
+            "files": [{"revision": sub_src, "entities": [sub_ent]}],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedSuperclasses": [unresolved_diag],
@@ -8487,8 +8497,7 @@ def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
             "outcome": "analyzed",
             "limitations": ["workspace_discovery"],
             "implementationIds": [],
-            "entities": [],
-            "sources": [],
+            "files": [],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedSuperclasses": [],

@@ -24,6 +24,7 @@ from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes, LSPErrorCodes, SymbolKind
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import (
+    BoundNameTarget,
     BoundPositionTarget,
     ExternalNavigationTarget,
     LocalDefinitionCandidate,
@@ -1471,9 +1472,13 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
         assert raw_direct_ext["cycles"] == []
         assert raw_direct_ext["target"]["kind"] == "external"
         assert raw_direct_ext["target"]["externalTarget"]["qualifiedName"] == "CustomExtBase"
-        assert len(raw_direct_ext["entities"]) == 1
-        assert raw_direct_ext["implementationIds"] == [raw_direct_ext["entities"][0]["id"]]
-        assert pathlib.Path(PathUtils.uri_to_path(raw_direct_ext["entities"][0]["uri"])).resolve() == ext_child.resolve()
+        assert "entities" not in raw_direct_ext and "sources" not in raw_direct_ext
+        assert len(raw_direct_ext["files"]) == 1
+        direct_group = raw_direct_ext["files"][0]
+        assert len(direct_group["entities"]) == 1
+        assert "uri" not in direct_group["entities"][0]
+        assert raw_direct_ext["implementationIds"] == [direct_group["entities"][0]["id"]]
+        assert pathlib.Path(PathUtils.uri_to_path(direct_group["revision"]["uri"])).resolve() == ext_child.resolve()
 
         # 8. Ignored workspace base referenced from admitted IgnoredSub.m -> server keeps local entity -> Serena refuses with ValueError
         ign_sub_snap, _ = nav_a.capture_source_view("IgnoredSub.m")
@@ -3362,3 +3367,240 @@ def test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget(tmp_path: 
     assert stats_err["outgoingAttempts"] == 1
     assert stats_err["mutationsApplied"] == ["resolvePath#1:path_error"]
     assert stats_err["didOpenUris"] == []
+
+
+@pytest.mark.parametrize(
+    ("method", "call"),
+    [
+        (
+            "matlab/definitionWithStatus",
+            lambda ls: ls.get_authoritative_navigation().resolve_definition(
+                BoundPositionTarget(
+                    source=ls.get_authoritative_navigation().capture_source_view("caller.m")[0],
+                    position=NavigationPosition(line=1, character=8),
+                )
+            ),
+        ),
+        (
+            "matlab/referencesWithStatus",
+            lambda ls: ls.get_authoritative_navigation().resolve_references(
+                BoundNameTarget(
+                    source=ls.get_authoritative_navigation().capture_source_view("callee.m")[0],
+                    selector=ls.get_authoritative_navigation().parse_named_selector("/callee"),
+                )
+            ),
+        ),
+        (
+            "matlab/resolveImplementations",
+            lambda ls: ls.get_authoritative_navigation().resolve_implementations(
+                BoundNameTarget(
+                    source=ls.get_authoritative_navigation().capture_source_view("Base.m")[0],
+                    selector=ls.get_authoritative_navigation().parse_named_selector("/Base"),
+                )
+            ),
+        ),
+        (
+            "matlab/resolveOutgoingCalls",
+            lambda ls: ls.get_authoritative_navigation().resolve_outgoing_calls(
+                BoundNameTarget(
+                    source=ls.get_authoritative_navigation().capture_source_view("caller.m")[0],
+                    selector=ls.get_authoritative_navigation().parse_named_selector("/caller"),
+                )
+            ),
+        ),
+    ],
+)
+def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: pathlib.Path, method: str, call: Any) -> None:
+    """Reject v36 handshakes, flat v36 entity/source tables, and URI-bearing v37 entities before admission."""
+    from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabLanguageServer
+    from test.solidlsp.matlab.test_matlab_adapter import (
+        _setup_refs_with_status_server,
+        _v6_closed_source,
+        _v6_symbol_entity,
+        _valid_protocol_capabilities,
+    )
+
+    ls, server, root = _setup_refs_with_status_server(tmp_path)
+    for name, text in (
+        ("callee.m", "function y = callee()\n    y = 1;\nend\n"),
+        ("caller.m", "function caller()\n    callee();\nend\n"),
+        ("Base.m", "classdef Base\nend\n"),
+    ):
+        (root / name).write_bytes(text.encode("utf-8"))
+
+    def_ent = _v6_symbol_entity("e_def", root / "callee.m", "callee")
+    caller_ent = _v6_symbol_entity(
+        "e_caller",
+        root / "caller.m",
+        "caller",
+        rng={"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+    )
+    base_ent = _v6_symbol_entity("e_base", root / "Base.m", "Base", kind=5)
+    base_ent["qualifiedName"] = "Base"
+    base_ent["declarationRole"] = "definition"
+
+    valid_files: dict[str, list[dict[str, Any]]] = {
+        "matlab/definitionWithStatus": [{"revision": _v6_closed_source(root / "callee.m"), "entities": [def_ent]}],
+        "matlab/referencesWithStatus": [
+            {"revision": _v6_closed_source(root / "callee.m"), "entities": [def_ent], "sites": []},
+            {
+                "revision": _v6_closed_source(root / "caller.m"),
+                "entities": [caller_ent],
+                "sites": [
+                    {
+                        "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}},
+                        "source": "identifier",
+                        "isDeclaration": False,
+                        "owner": {"kind": "entity", "entityId": "e_caller"},
+                    }
+                ],
+            },
+        ],
+        "matlab/resolveImplementations": [{"revision": _v6_closed_source(root / "Base.m"), "entities": [base_ent]}],
+        "matlab/resolveOutgoingCalls": [
+            {"revision": _v6_closed_source(root / "caller.m"), "entities": [caller_ent]},
+            {"revision": _v6_closed_source(root / "callee.m"), "entities": [def_ent]},
+        ],
+    }
+    valid_response: dict[str, dict[str, Any]] = {
+        "matlab/definitionWithStatus": {"status": "resolved", "declarationIds": ["e_def"]},
+        "matlab/referencesWithStatus": {
+            "outcome": "analyzed",
+            "limitations": [],
+            "targetEntityId": "e_def",
+            "symbolScope": "workspace",
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedCandidates": [],
+        },
+        "matlab/resolveImplementations": {
+            "outcome": "analyzed",
+            "limitations": [],
+            "target": {"kind": "entity", "entityId": "e_base"},
+            "implementationIds": [],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedSuperclasses": [],
+            "cycles": [],
+        },
+        "matlab/resolveOutgoingCalls": {
+            "outcome": "analyzed",
+            "callerId": "e_caller",
+            "callerKind": "function",
+            "sites": [
+                {
+                    "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}},
+                    "expression": "callee",
+                    "kind": "resolved",
+                    "edges": [
+                        {
+                            "target": {"kind": "entity", "entityId": "e_def"},
+                            "targetKind": "function",
+                            "edgeKind": "direct_call",
+                            "isVirtualDispatch": False,
+                        }
+                    ],
+                }
+            ],
+        },
+    }
+
+    files = valid_files[method]
+    server.send_request.return_value = {**valid_response[method], "files": files}
+    call(ls)
+
+    # 1. Exact v36 wire responses and hybrid v36/v37 responses are rejected.
+    flat_entities = [{**entity, "uri": group["revision"]["uri"]} for group in files for entity in group["entities"]]
+    if method == "matlab/referencesWithStatus":
+        v36_payload = {
+            **valid_response[method],
+            "entities": flat_entities,
+            "files": [{"revision": group["revision"], "sites": group["sites"]} for group in files],
+        }
+    else:
+        v36_payload = {
+            **valid_response[method],
+            "entities": flat_entities,
+            "sources": [group["revision"] for group in files],
+        }
+    for bad_payload in (v36_payload, {**v36_payload, "files": files}):
+        server.send_request.return_value = bad_payload
+        with pytest.raises(SolidLSPException, match=f"Invalid {method} response"):
+            call(ls)
+
+    # 2. A local entity repeating its owning group's URI is rejected under exact v37 keys.
+    tainted_files = [
+        {
+            **group,
+            "entities": [{**entity, "uri": group["revision"]["uri"]} for entity in group["entities"]],
+        }
+        for group in files
+    ]
+    server.send_request.return_value = {**valid_response[method], "files": tainted_files}
+    with pytest.raises(SolidLSPException, match=f"Invalid {method} response: .*disallowed keys \\['uri'\\]"):
+        call(ls)
+
+    # 3. A v36 peer cannot negotiate a v37 session.
+    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 37
+    with pytest.raises(SolidLSPException, match="expected exact version 37"):
+        MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 36}})},
+            index_workspace=True,
+        )
+
+
+def test_matlab_both_hidden_ambiguity_reports_two_hidden_candidates(tmp_path: pathlib.Path) -> None:
+    """Keep two excluded local candidates as dropped evidence without exposing their paths or labels."""
+    from serena.repl.api.lsp_api import LspApi
+    from serena.symbol import DefiningLanguageServerSymbolResult
+    from test.solidlsp.matlab.test_matlab_adapter import (
+        _start_mock_matlab_server,
+        _v6_closed_source,
+        _v6_symbol_entity,
+    )
+
+    ls, server, _handlers = _start_mock_matlab_server(tmp_path)
+    ls.is_ignored_path = lambda rel_path, **_kwargs: str(rel_path).replace("\\", "/").startswith("ignored/")  # type: ignore[method-assign]
+    root = tmp_path / "repo"
+    hidden_a = root / "ignored" / "pkgA" / "Widget.m"
+    hidden_b = root / "ignored" / "pkgB" / "Widget.m"
+    hidden_a.parent.mkdir(parents=True)
+    hidden_b.parent.mkdir(parents=True)
+    hidden_a.write_bytes(b"classdef Widget\nend\n")
+    hidden_b.write_bytes(b"classdef Widget\nend\n")
+    (root / "main.m").write_bytes(b"classdef main\nend\n")
+
+    server.send_request.return_value = {
+        "status": "ambiguous",
+        "ambiguityCodes": ["wildcard_import"],
+        "candidates": [
+            {"kind": "local", "label": "pkgA.Widget", "entityId": "e_a"},
+            {"kind": "local", "label": "pkgB.Widget", "entityId": "e_b"},
+        ],
+        "files": [
+            {"revision": _v6_closed_source(hidden_a), "entities": [_v6_symbol_entity("e_a", hidden_a, "Widget", kind=5)]},
+            {"revision": _v6_closed_source(hidden_b), "entities": [_v6_symbol_entity("e_b", hidden_b, "Widget", kind=5)]},
+        ],
+    }
+    nav = ls.get_authoritative_navigation()
+    snap, _ = nav.capture_source_view("main.m")
+    result = nav.resolve_definition(BoundPositionTarget(source=snap, position=NavigationPosition(line=0, character=9)))
+    assert result.status == "ambiguous"
+    assert result.candidates == ()
+    assert [drop.reason for drop in result.dropped_locations] == ["ignored_path", "ignored_path"]
+
+    message = LspApi._format_unresolved_declaration_error(
+        DefiningLanguageServerSymbolResult(
+            symbol=None,
+            status=result.status,
+            reason=result.reason,
+            candidates=[],
+            dropped_locations=list(result.dropped_locations),
+        ),
+        "main.m",
+        0,
+        9,
+    )
+    assert "Project rules hide 2 other candidates." in message
+    assert "visible candidate" not in message
+    assert "pkgA" not in message and "pkgB" not in message

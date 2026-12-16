@@ -1,0 +1,314 @@
+"""File-grouped local entity tables for MATLAB navigation responses (protocol v37)."""
+
+# SPDX-License-Identifier: MIT
+
+from __future__ import annotations
+
+from collections.abc import Collection
+from dataclasses import dataclass
+from typing import Any, cast
+
+from solidlsp.language_servers.matlab_sources import MatlabSourceTable
+from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.ls_types import SymbolKind
+from solidlsp.navigation import (
+    NavigationDeclarationRole,
+    NavigationEntityKind,
+    NavigationPosition,
+    NavigationRange,
+    ReferenceOccurrenceSourceKind,
+)
+from solidlsp.symbol_source import SymbolSourceSnapshot
+
+_VALID_DECLARATION_ROLES = frozenset({"definition", "prototype", "implementation"})
+_VALID_OCCURRENCE_SOURCES = frozenset({"identifier", "import", "metaclass", "string_dispatch", "run_script"})
+_VALID_SYMBOL_KIND_VALUES = frozenset(int(k) for k in SymbolKind)
+
+# Local navigation entities never repeat the URI of their enclosing file revision.
+_COMMON_ENTITY_KEYS = frozenset({"id", "entityKind", "name", "namePath", "containerName", "symbolKind", "range", "selectionRange"})
+_OPTIONAL_ENTITY_KEYS_BY_KIND: dict[str, frozenset[str]] = {
+    "symbol": frozenset({"qualifiedName", "overloadIndex", "declarationRole"}),
+    "binding": frozenset(),
+    "file": frozenset({"qualifiedName"}),
+    "section": frozenset({"overloadIndex"}),
+}
+
+
+def proto_err(method: str, detail: str) -> SolidLSPException:
+    return SolidLSPException(f"Invalid {method} response: {detail}")
+
+
+def parse_position(raw: object, method: str, ctx: str) -> NavigationPosition:
+    if not isinstance(raw, dict):
+        raise proto_err(method, f"{ctx} must have exact keys ['character', 'line'].")
+    obj = cast(dict[str, Any], raw)
+    if set(obj.keys()) != {"line", "character"}:
+        raise proto_err(method, f"{ctx} must have exact keys ['character', 'line'].")
+    line = obj["line"]
+    character = obj["character"]
+    if type(line) is not int or line < 0 or type(character) is not int or character < 0:
+        raise proto_err(method, f"{ctx} coordinates must be non-negative integers.")
+    return NavigationPosition(line=line, character=character)
+
+
+def parse_range(raw: object, method: str, ctx: str) -> NavigationRange:
+    if not isinstance(raw, dict):
+        raise proto_err(method, f"{ctx} must have exact keys ['end', 'start'].")
+    obj = cast(dict[str, Any], raw)
+    if set(obj.keys()) != {"start", "end"}:
+        raise proto_err(method, f"{ctx} must have exact keys ['end', 'start'].")
+    start = parse_position(obj["start"], method, f"{ctx}.start")
+    end = parse_position(obj["end"], method, f"{ctx}.end")
+    if (start.line, start.character) > (end.line, end.character):
+        raise proto_err(method, f"{ctx} is reversed.")
+    return NavigationRange(start=start, end=end)
+
+
+@dataclass(frozen=True, kw_only=True)
+class MatlabNavigationEntity:
+    """One local wire entity without a URI; its owning group supplies the revision URI."""
+
+    id: str
+    entity_kind: NavigationEntityKind
+    name: str
+    name_path: str
+    container_name: str
+    symbol_kind: SymbolKind
+    range: NavigationRange
+    selection_range: NavigationRange
+    qualified_name: str | None = None
+    overload_index: int | None = None
+    declaration_role: NavigationDeclarationRole | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class MatlabUnresolvedOwner:
+    """Reason that a verified reference has no physical owner."""
+
+    reason: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class MatlabReferenceSite:
+    """One reference within a file group, with an owner entity ID or an unresolved owner."""
+
+    range: NavigationRange
+    source_kind: ReferenceOccurrenceSourceKind
+    is_declaration: bool
+    owner: str | MatlabUnresolvedOwner
+
+
+@dataclass(frozen=True, kw_only=True)
+class MatlabNavigationFileGroup:
+    """One canonical file revision and the local entities/sites retained for it."""
+
+    uri: str
+    entities: tuple[MatlabNavigationEntity, ...]
+    sites: tuple[MatlabReferenceSite, ...]
+
+
+class MatlabNavigationFiles:
+    """Decode and validate the file-grouped local entity table of one navigation response."""
+
+    def __init__(
+        self,
+        raw_files: object,
+        method: str,
+        source: SymbolSourceSnapshot | None = None,
+        *,
+        reference_mode: bool = False,
+    ) -> None:
+        self._method = method
+        if not isinstance(raw_files, list):
+            raise proto_err(method, "'files' must be a list.")
+
+        raw_groups: list[dict[str, Any]] = []
+        expected_group_keys = {"revision", "entities", "sites"} if reference_mode else {"revision", "entities"}
+        for idx, raw_group in enumerate(raw_files):
+            if not isinstance(raw_group, dict):
+                raise proto_err(method, f"files[{idx}] must be an object.")
+            group = cast(dict[str, Any], raw_group)
+            if set(group.keys()) != expected_group_keys:
+                raise proto_err(method, f"files[{idx}] must contain exactly {sorted(expected_group_keys)}.")
+            if not isinstance(group["entities"], list):
+                raise proto_err(method, f"files[{idx}].entities must be a list.")
+            if reference_mode and not isinstance(group["sites"], list):
+                raise proto_err(method, f"files[{idx}].sites must be a list.")
+            raw_groups.append(group)
+
+        self._sources = MatlabSourceTable([group["revision"] for group in raw_groups], method, source)
+
+        self._entities_by_id: dict[str, MatlabNavigationEntity] = {}
+        self._group_uri_by_entity_id: dict[str, str] = {}
+        groups: list[MatlabNavigationFileGroup] = []
+        for idx, raw_group in enumerate(raw_groups):
+            uri = cast(str, raw_group["revision"]["uri"])
+            entities = tuple(
+                self._parse_entity(raw_ent, method, f"files[{idx}].entities[{eidx}]") for eidx, raw_ent in enumerate(raw_group["entities"])
+            )
+            if not entities and not reference_mode:
+                raise proto_err(method, f"files[{idx}].entities must not be empty.")
+            sites = (
+                tuple(
+                    self._parse_reference_site(raw_site, method, f"files[{idx}].sites[{sidx}]")
+                    for sidx, raw_site in enumerate(raw_group["sites"])
+                )
+                if reference_mode
+                else ()
+            )
+            if reference_mode and not entities and not sites:
+                raise proto_err(method, f"files[{idx}] has neither entities nor sites.")
+
+            group_entity_ids = {entity.id for entity in entities}
+            for entity in entities:
+                if entity.id in self._entities_by_id:
+                    raise proto_err(method, f"duplicate entity id {entity.id!r}.")
+                self._entities_by_id[entity.id] = entity
+                self._group_uri_by_entity_id[entity.id] = uri
+            for site in sites:
+                if isinstance(site.owner, str) and site.owner not in group_entity_ids:
+                    raise proto_err(method, f"reference owner {site.owner!r} must identify an entity in the same file group.")
+            groups.append(MatlabNavigationFileGroup(uri=uri, entities=entities, sites=sites))
+        self._groups = tuple(groups)
+
+    @property
+    def groups(self) -> tuple[MatlabNavigationFileGroup, ...]:
+        """File groups in wire order."""
+        return self._groups
+
+    @property
+    def sources(self) -> MatlabSourceTable:
+        """Revision table reused for workspace admission."""
+        return self._sources
+
+    def __bool__(self) -> bool:
+        return bool(self._groups)
+
+    def __contains__(self, entity_id: str) -> bool:
+        return entity_id in self._entities_by_id
+
+    def entity(self, entity_id: str, context: str = "entityId") -> MatlabNavigationEntity:
+        entity = self._entities_by_id.get(entity_id)
+        if entity is None:
+            raise proto_err(self._method, f"{context} {entity_id!r} not found in files.")
+        return entity
+
+    def entity_uri(self, entity_id: str) -> str:
+        """Return the exact revision URI of the group owning the entity."""
+        return self._group_uri_by_entity_id[entity_id]
+
+    def require_exact_coverage(self, referenced_ids: Collection[str]) -> None:
+        """Check before project filtering that emitted entities equal the referenced IDs exactly."""
+        if set(referenced_ids) != self._entities_by_id.keys():
+            raise proto_err(self._method, "file entities must match the referenced entity IDs 1-to-1.")
+
+    @staticmethod
+    def _parse_entity(raw_item: object, method: str, ctx: str) -> MatlabNavigationEntity:
+        if not isinstance(raw_item, dict):
+            raise proto_err(method, f"{ctx} must be an object.")
+        item = cast(dict[str, Any], raw_item)
+        kind = item.get("entityKind")
+        if not isinstance(kind, str) or kind not in _OPTIONAL_ENTITY_KEYS_BY_KIND:
+            raise proto_err(method, f"{ctx}.entityKind invalid: {kind!r}.")
+
+        keys = set(item.keys())
+        missing = _COMMON_ENTITY_KEYS - keys
+        if missing:
+            raise proto_err(method, f"{ctx} missing required keys {sorted(missing)}.")
+        allowed = _COMMON_ENTITY_KEYS | _OPTIONAL_ENTITY_KEYS_BY_KIND[kind]
+        extra = keys - allowed
+        if extra:
+            raise proto_err(method, f"{ctx} ({kind}) has disallowed keys {sorted(extra)}.")
+
+        for key in keys:
+            if item[key] is None:
+                raise proto_err(method, f"{ctx}.{key} must not be null.")
+
+        eid = item["id"]
+        if not isinstance(eid, str) or not eid:
+            raise proto_err(method, f"{ctx}.id must be a non-empty string.")
+        name = item["name"]
+        name_path = item["namePath"]
+        container_name = item["containerName"]
+        if not isinstance(name, str) or not name or not isinstance(name_path, str) or not name_path or not isinstance(container_name, str):
+            raise proto_err(method, f"{ctx} has invalid name/namePath/containerName.")
+
+        sym_kind = item["symbolKind"]
+        if type(sym_kind) is not int or sym_kind not in _VALID_SYMBOL_KIND_VALUES:
+            raise proto_err(method, f"{ctx}.symbolKind invalid: {sym_kind!r}.")
+
+        ent_range = parse_range(item["range"], method, f"{ctx}.range")
+        sel_range = parse_range(item["selectionRange"], method, f"{ctx}.selectionRange")
+        if (ent_range.start.line, ent_range.start.character) > (sel_range.start.line, sel_range.start.character) or (
+            sel_range.end.line,
+            sel_range.end.character,
+        ) > (ent_range.end.line, ent_range.end.character):
+            raise proto_err(method, f"{ctx}.selectionRange must lie within range.")
+
+        qual_name: str | None = None
+        if "qualifiedName" in item:
+            if not isinstance(item["qualifiedName"], str) or not item["qualifiedName"]:
+                raise proto_err(method, f"{ctx}.qualifiedName must be a non-empty string.")
+            qual_name = item["qualifiedName"]
+
+        overload_idx: int | None = None
+        if "overloadIndex" in item:
+            ov = item["overloadIndex"]
+            if type(ov) is not int or ov < 0:
+                raise proto_err(method, f"{ctx}.overloadIndex must be a non-negative int.")
+            overload_idx = ov
+
+        decl_role: NavigationDeclarationRole | None = None
+        if "declarationRole" in item:
+            dr = item["declarationRole"]
+            if not isinstance(dr, str) or dr not in _VALID_DECLARATION_ROLES:
+                raise proto_err(method, f"{ctx}.declarationRole invalid: {dr!r}.")
+            decl_role = cast(NavigationDeclarationRole, dr)
+
+        return MatlabNavigationEntity(
+            id=eid,
+            entity_kind=cast(NavigationEntityKind, kind),
+            name=name,
+            name_path=name_path,
+            container_name=container_name,
+            symbol_kind=SymbolKind(sym_kind),
+            range=ent_range,
+            selection_range=sel_range,
+            qualified_name=qual_name,
+            overload_index=overload_idx,
+            declaration_role=decl_role,
+        )
+
+    @staticmethod
+    def _parse_reference_site(raw_site: object, method: str, context: str) -> MatlabReferenceSite:
+        if not isinstance(raw_site, dict) or set(raw_site.keys()) != {"range", "source", "isDeclaration", "owner"}:
+            raise proto_err(method, f"{context} does not match the expected site keys.")
+        item = cast(dict[str, Any], raw_site)
+        source = item["source"]
+        if not isinstance(source, str) or source not in _VALID_OCCURRENCE_SOURCES:
+            raise proto_err(method, f"{context}.source invalid: {source!r}.")
+        is_declaration = item["isDeclaration"]
+        if type(is_declaration) is not bool:
+            raise proto_err(method, f"{context}.isDeclaration must be bool.")
+
+        raw_owner = item["owner"]
+        if not isinstance(raw_owner, dict):
+            raise proto_err(method, f"{context}.owner must be an object.")
+        owner = cast(dict[str, Any], raw_owner)
+        parsed_owner: str | MatlabUnresolvedOwner
+        if owner.get("kind") == "entity" and set(owner.keys()) == {"kind", "entityId"} and isinstance(owner["entityId"], str):
+            parsed_owner = owner["entityId"]
+        elif owner.get("kind") == "unresolved" and set(owner.keys()) == {"kind", "reason"}:
+            reason = owner["reason"]
+            if not isinstance(reason, str) or not reason.strip():
+                raise proto_err(method, f"{context}.owner.reason must be a non-empty string.")
+            parsed_owner = MatlabUnresolvedOwner(reason=reason)
+        else:
+            raise proto_err(method, f"{context}.owner must identify an entity or explain unresolved ownership.")
+
+        return MatlabReferenceSite(
+            range=parse_range(item["range"], method, f"{context}.range"),
+            source_kind=cast(ReferenceOccurrenceSourceKind, source),
+            is_declaration=is_declaration,
+            owner=parsed_owner,
+        )

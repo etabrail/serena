@@ -602,24 +602,25 @@ def test_matlab_navigation_rejects_unc_smb_without_probing_and_redacts_outside_r
     raw_def = {
         "status": "resolved",
         "declarationIds": ["e0"],
-        "entities": [
+        "files": [
             {
-                "id": "e0",
-                "entityKind": "symbol",
-                "uri": evil_uri,
-                "name": "secret",
-                "namePath": "secret",
-                "containerName": "",
-                "symbolKind": int(SymbolKind.Function),
-                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 10}},
-                "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
-            }
-        ],
-        "sources": [
-            {
-                "uri": evil_uri,
-                "lifecycleState": "closed",
-                "rawByteSha256": "a" * 64,
+                "revision": {
+                    "uri": evil_uri,
+                    "lifecycleState": "closed",
+                    "rawByteSha256": "a" * 64,
+                },
+                "entities": [
+                    {
+                        "id": "e0",
+                        "entityKind": "symbol",
+                        "name": "secret",
+                        "namePath": "secret",
+                        "containerName": "",
+                        "symbolKind": int(SymbolKind.Function),
+                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 10}},
+                        "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+                    }
+                ],
             }
         ],
     }
@@ -645,24 +646,25 @@ def test_matlab_navigation_rejects_selection_range_outside_entity_range(tmp_path
     bad_def = {
         "status": "resolved",
         "declarationIds": ["e0"],
-        "entities": [
+        "files": [
             {
-                "id": "e0",
-                "entityKind": "symbol",
-                "uri": f.as_uri(),
-                "name": "foo",
-                "namePath": "foo",
-                "containerName": "",
-                "symbolKind": int(SymbolKind.Function),
-                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 5}},
-                "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
-            }
-        ],
-        "sources": [
-            {
-                "uri": f.as_uri(),
-                "lifecycleState": "closed",
-                "rawByteSha256": snap.evidence.raw_byte_sha256,
+                "revision": {
+                    "uri": f.as_uri(),
+                    "lifecycleState": "closed",
+                    "rawByteSha256": snap.evidence.raw_byte_sha256,
+                },
+                "entities": [
+                    {
+                        "id": "e0",
+                        "entityKind": "symbol",
+                        "name": "foo",
+                        "namePath": "foo",
+                        "containerName": "",
+                        "symbolKind": int(SymbolKind.Function),
+                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 5}},
+                        "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+                    }
+                ],
             }
         ],
     }
@@ -694,26 +696,26 @@ def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dr
         "targetEntityId": "e0",
         "symbolScope": "workspace",
         "limitations": [],
-        "entities": [
-            {
-                "id": "e0",
-                "entityKind": "symbol",
-                "uri": target_f.as_uri(),
-                "name": "target",
-                "namePath": "target",
-                "containerName": "",
-                "symbolKind": int(SymbolKind.Function),
-                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
-                "selectionRange": {"start": {"line": 0, "character": 13}, "end": {"line": 0, "character": 19}},
-            }
-        ],
         "files": [
             {
                 "revision": {"uri": target_f.as_uri(), "lifecycleState": "closed", "rawByteSha256": target_snap.evidence.raw_byte_sha256},
+                "entities": [
+                    {
+                        "id": "e0",
+                        "entityKind": "symbol",
+                        "name": "target",
+                        "namePath": "target",
+                        "containerName": "",
+                        "symbolKind": int(SymbolKind.Function),
+                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+                        "selectionRange": {"start": {"line": 0, "character": 13}, "end": {"line": 0, "character": 19}},
+                    }
+                ],
                 "sites": [],
             },
             {
                 "revision": {"uri": caller_f.as_uri(), "lifecycleState": "closed", "rawByteSha256": caller_snap.evidence.raw_byte_sha256},
+                "entities": [],
                 "sites": [
                     {
                         "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 10}},
@@ -725,6 +727,7 @@ def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dr
             },
             {
                 "revision": {"uri": outside_uri, "lifecycleState": "closed", "rawByteSha256": "b" * 64},
+                "entities": [],
                 "sites": [
                     {
                         "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},

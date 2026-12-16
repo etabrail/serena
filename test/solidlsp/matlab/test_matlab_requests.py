@@ -271,8 +271,13 @@ def test_definition_rejects_conflicting_revisions_after_workspace_admission(tmp_
     server.send_request.return_value = {
         "status": "resolved",
         "declarationIds": [item["id"] for item in entities],
-        "entities": entities,
-        "sources": records,
+        "files": [
+            {
+                "revision": record,
+                "entities": [{k: v for k, v in item.items() if k != "uri"}],
+            }
+            for item, record in zip(entities, records, strict=True)
+        ],
     }
 
     with pytest.raises(SolidLSPException, match="Invalid matlab/definitionWithStatus response"):
