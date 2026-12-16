@@ -936,7 +936,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         reporting.
         """
         # isolate mutable edits and hashes so the transaction executes exactly what it validates
-        if plan.plan_token is not None:
+        if isinstance(plan, MutationPlan):
             plan = deepcopy(plan)
         allowed_roots = self._get_allowed_roots(lang_server)
         ops = self._parse_workspace_edit_ops(plan.workspace_edit, allowed_roots)
@@ -974,7 +974,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         with tx_lock, poll_lock_ctx, lang_server.reserve_paths(exact_paths, dir_prefixes, require_no_open_buffers=True) as tx_token:
             # 1. Server-side freshness check (`validate_plan_freshness`)
             expected_hashes_by_norm: dict[str, str] | None = None
-            if plan.plan_token is not None:
+            if isinstance(plan, MutationPlan):
                 freshness = lang_server.validate_plan_freshness(plan)
                 if not freshness.fresh:
                     stale_suffix = f" (stale: {', '.join(freshness.stale_uris)})" if freshness.stale_uris else ""
@@ -1845,7 +1845,11 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
     def _format_mutation_refusal(self, name_path: str, refusal: RenameRefusal | SafeDeleteRefusal) -> str:
         """Describe a refused mutation with confirmed conflicts and evidence of incomplete coverage."""
         action = "rename" if isinstance(refusal, RenameRefusal) else "delete"
-        details = [f"Cannot safely {action} {name_path} ({refusal.code}). {refusal.reason}"]
+        collisions = refusal.collisions[:5] if isinstance(refusal, RenameRefusal) else ()
+        heading = f"Cannot safely {action} {name_path} ({refusal.code})."
+        if all(collision.message != refusal.reason for collision in collisions):
+            heading += f" {refusal.reason}"
+        details = [heading]
 
         # identify confirmed conflicts even if other sites remain unresolved
         if isinstance(refusal, SafeDeleteRefusal) and refusal.blocking_references:
@@ -1857,12 +1861,12 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 f"Blocking references ({len(refusal.blocking_references)}) by zero-based line {json.dumps(dict(file_to_lines), ensure_ascii=False)}"
             )
         if isinstance(refusal, RenameRefusal) and refusal.collisions:
-            details.append(f"Collisions ({len(refusal.collisions)})")
-            for collision in refusal.collisions[:5]:
+            details.append(f"Collisions ({len(refusal.collisions)}) by zero-based line")
+            for collision in collisions:
                 absolute_path = PathUtils.uri_to_path(collision.uri)
                 location = PathUtils.get_relative_path(absolute_path, self.project_root) or absolute_path
                 if collision.range is not None:
-                    location += f":{collision.range['start']['line'] + 1}"
+                    location += f":{collision.range['start']['line']}"
                 details.append(f"[{collision.kind}] {location} {collision.message}")
 
         # show search limitations independently of the confirmed locations

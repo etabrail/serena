@@ -20,7 +20,6 @@ from solidlsp.ls import (
     RenameRefusal,
     SafeDeleteRefusal,
     UnresolvedSuperclassInfo,
-    WorkspaceEditPlan,
 )
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
@@ -605,7 +604,7 @@ def test_matlab_stop_clears_protocol_session_and_blocks_custom_requests(tmp_path
     assert ls.supports_struct_shape_for_server() is False
     assert ls.supports_authoritative_symbol_query() is False
 
-    token_plan = WorkspaceEditPlan(
+    token_plan = MutationPlan(
         workspace_edit={"documentChanges": []},
         plan_token=MutationPlanToken(plan_id="p1", edit_digest="a" * 64, touched_file_hashes={}),
     )
@@ -2322,7 +2321,7 @@ def test_matlab_plan_rename_valid_plan_and_freshness(tmp_path: pathlib.Path) -> 
 def test_matlab_freshness_requires_exact_result(tmp_path: pathlib.Path, response: dict[str, Any]) -> None:
     ls, server, root = _setup_mutation_server(tmp_path)
     edit: ls_types.WorkspaceEdit = {"documentChanges": [{"kind": "delete", "uri": (root / "demo.m").as_uri()}]}
-    plan = WorkspaceEditPlan(
+    plan = MutationPlan(
         workspace_edit=edit,
         plan_token=MutationPlanToken(plan_id="p1", edit_digest=_workspace_edit_digest(edit)),
     )
@@ -2334,7 +2333,7 @@ def test_matlab_freshness_requires_exact_result(tmp_path: pathlib.Path, response
 def test_matlab_seals_canonical_unicode_edit(tmp_path: pathlib.Path) -> None:
     """A digest from the TypeScript server covers UTF-8 text, options and ordered changes."""
     ls, server, _ = _setup_mutation_server(tmp_path)
-    plan = WorkspaceEditPlan(
+    plan = MutationPlan(
         workspace_edit={
             "documentChanges": [
                 {

@@ -684,18 +684,17 @@ class MutationPlanToken:
 
 @dataclass(frozen=True)
 class WorkspaceEditPlan:
-    """Typed plan carrying a WorkspaceEdit plus optional server-side freshness token."""
+    """An ordered workspace edit for transactional application."""
 
     workspace_edit: ls_types.WorkspaceEdit
-    plan_token: MutationPlanToken | None = None
-    summary: str | None = None
 
 
 @dataclass(frozen=True)
 class MutationPlan(WorkspaceEditPlan):
     """A server-issued workspace edit with a mandatory freshness token."""
 
-    plan_token: MutationPlanToken = dataclasses.field()
+    plan_token: MutationPlanToken
+    summary: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -5423,10 +5422,8 @@ class SolidLanguageServer(ABC):
         """Return a source-bound mutation planner for servers that support it."""
         return None
 
-    def validate_plan_freshness(self, plan: WorkspaceEditPlan) -> FreshnessResult:
+    def validate_plan_freshness(self, plan: MutationPlan) -> FreshnessResult:
         """Check the server's workspace evidence before applying a planned edit."""
-        if plan.plan_token is None:
-            return FreshnessResult(fresh=True)
         return FreshnessResult(
             fresh=False,
             reason=f"Language server {self.ls_id} issued a plan token without implementing validate_plan_freshness.",

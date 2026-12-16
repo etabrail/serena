@@ -213,7 +213,9 @@ def test_runtime_matlab_mutation_evidence(tmp_path: Path, operation: str, covera
         api = _make_navigation_api(ls)
         if operation == "rename":
             message = api.rename_symbol("sharedFn", "+pkgA/sharedFn.m", "movedFn")
-            assert "Collisions (1)" in message and "string_dispatch_reference" in message and "dynamicCaller.m" in message, message
+            assert "Collisions (1)" in message and "string_dispatch_reference" in message, message
+            assert message.count("Literal string-dispatch reference") == 1, message
+            assert "zero-based" in message and "dynamicCaller.m:1" in message, message
         else:
             message = api.safe_delete_symbol("sharedFn", "+pkgA/sharedFn.m")
             assert "Blocking references (2)" in message and "caller.m" in message and "dynamicCaller.m" in message, message

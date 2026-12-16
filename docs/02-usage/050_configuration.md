@@ -993,6 +993,7 @@ Filtering the referencing symbols by kind preserves the search coverage.
 
 A MATLAB rename or safe delete returns a summary of the changes or a reason for refusal.
 If the analysis is incomplete, the message includes known conflicts and unresolved candidates together.
+Rename collisions and blocking references use zero-based line numbers.
 The Python planning API returns a `MutationPlan` with a required freshness token, a `RenameRefusal`
 with `collisions`, or a `SafeDeleteRefusal` with `blocking_references`.
 Use `code`, `reason`, `failed_files`, `skipped_files` and `unresolved_candidates` to inspect a refusal.

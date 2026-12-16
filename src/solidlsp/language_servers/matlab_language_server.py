@@ -49,6 +49,7 @@ from solidlsp.ls import (
     ImplementationLocationsResult,
     LanguageServerDependencyProvider,
     LSPFileBuffer,
+    MutationPlan,
     MutationSyncResult,
     ReferenceLocationsResult,
     SolidLanguageServer,
@@ -64,7 +65,6 @@ from solidlsp.ls import (
     SymbolQueryResult,
     SymbolQuerySelector,
     UnresolvedSuperclassInfo,
-    WorkspaceEditPlan,
 )
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
@@ -1649,11 +1649,9 @@ class MatlabLanguageServer(SolidLanguageServer):
 
     def validate_plan_freshness(
         self,
-        plan: WorkspaceEditPlan,
+        plan: MutationPlan,
     ) -> FreshnessResult:
         """Seals a MATLAB mutation plan via ``matlab/validatePlanFreshness`` before writing."""
-        if plan.plan_token is None:
-            raise SolidLSPException("MATLAB freshness validation requires a plan token.")
         self._require_protocol_session()
 
         # bind the exact ordered edit to the server's canonical UTF-8 JSON digest

@@ -340,7 +340,7 @@ def test_transactional_applier_refuses_active_open_buffer_stale_plan_and_prewrit
         edit_digest="a" * 64,
         touched_file_hashes={target.as_uri(): target_sha},
     )
-    plan = WorkspaceEditPlan(
+    plan = MutationPlan(
         workspace_edit={"documentChanges": [{"kind": "delete", "uri": target.as_uri()}]},
         plan_token=token,
     )
@@ -483,10 +483,10 @@ def _make_started_matlab_ls(
     return ls, server
 
 
-def _matlab_plan(edit: ls_types.WorkspaceEdit, hashes: dict[str, str] | None = None) -> WorkspaceEditPlan:
+def _matlab_plan(edit: ls_types.WorkspaceEdit, hashes: dict[str, str] | None = None) -> MutationPlan:
     wire = json.dumps(edit, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     token = MutationPlanToken(plan_id="pid", edit_digest=hashlib.sha256(wire).hexdigest(), touched_file_hashes=hashes or {})
-    return WorkspaceEditPlan(workspace_edit=edit, plan_token=token)
+    return MutationPlan(workspace_edit=edit, plan_token=token)
 
 
 @pytest.mark.parametrize("when", ["before_seal", "during_seal"])
@@ -782,7 +782,7 @@ def test_review_r1_nested_root_strict_bools_case_only_rename_and_hash_coverage(t
     with pytest.raises(ValueError, match="missing 1 touched file"):
         editor._apply_workspace_edit_plan(
             ls,
-            WorkspaceEditPlan(
+            MutationPlan(
                 workspace_edit={"documentChanges": [{"kind": "delete", "uri": foo.as_uri()}]},
                 plan_token=token_missing_hash,
             ),
@@ -1010,7 +1010,7 @@ def test_review_r2_chained_dir_rename_reservations_and_token_identity_propagatio
             },
         ]
     }
-    plan = WorkspaceEditPlan(
+    plan = MutationPlan(
         workspace_edit=token_edit,
         plan_token=MutationPlanToken(plan_id="p_ren", edit_digest="e" * 64, touched_file_hashes={src.as_uri(): src_sha}),
     )
@@ -1302,7 +1302,7 @@ def test_review_r3_hash_reverify_walk_errors_commit_events_preflight_and_state_a
             },
         ]
     }
-    plan = WorkspaceEditPlan(
+    plan = MutationPlan(
         workspace_edit=tamper_edit,
         plan_token=MutationPlanToken(plan_id="p_r3", edit_digest="b" * 64, touched_file_hashes={src.as_uri(): src_sha}),
     )
@@ -2302,7 +2302,7 @@ def test_wave6_class_folder_rename_ordering_case_only_and_rollback(tmp_path: pat
         ]
     }
 
-    res = editor._apply_workspace_edit_plan(ls, WorkspaceEditPlan(workspace_edit=edit, plan_token=token))
+    res = editor._apply_workspace_edit_plan(ls, MutationPlan(workspace_edit=edit, plan_token=token))
     assert len(res.executed_operations) == 4
     assert not old_dir.exists()
     assert (new_dir / "RenamedClass.m").exists()
@@ -2362,7 +2362,7 @@ def test_wave6_class_folder_rename_ordering_case_only_and_rollback(tmp_path: pat
             },
         ]
     }
-    editor._apply_workspace_edit_plan(ls, WorkspaceEditPlan(workspace_edit=case_edit, plan_token=case_token))
+    editor._apply_workspace_edit_plan(ls, MutationPlan(workspace_edit=case_edit, plan_token=case_token))
     assert "@renamedClass" in os.listdir(tmp_path)
     assert "renamedClass.m" in os.listdir(case_dir)
     assert "extStatic.m" in os.listdir(case_dir)
