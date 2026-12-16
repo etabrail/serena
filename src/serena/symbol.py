@@ -22,8 +22,6 @@ from solidlsp.ls import (
     DefinitionResolutionStatus,
     ExternalDefinitionTarget,
     FieldPathUsagesResult,
-    HierarchyCycleInfo,
-    ImplementationCompletenessStatus,
     ImplementingSymbolsResult,
     LSPFileBuffer,
     ReferencingSymbolsResult,
@@ -33,7 +31,6 @@ from solidlsp.ls import (
     SymbolQueryAllSelector,
     SymbolQueryCoverage,
     SymbolQueryScopeKind,
-    UnresolvedSuperclassInfo,
 )
 from solidlsp.ls import ReferenceInSymbol as LSPReferenceInSymbol
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
@@ -45,9 +42,8 @@ from solidlsp.navigation import (
     AuthoritativeNavigation,
     AuthoritativeOutgoingResult,
     BoundPositionTarget,
-    DroppedNavigationDiagnostic,
     DroppedReferenceLocation,
-    NavigationCoverageCause,
+    ImplementationCoverage,
     NavigationPosition,
     ReferenceCoverage,
     ScriptTarget,
@@ -658,26 +654,17 @@ class ImplementingLanguageServerSymbolsResult:
     """Implementing symbols together with tri-state completeness metadata from the language server."""
 
     symbols: list[LanguageServerSymbol]
-    status: ImplementationCompletenessStatus = "complete"
-    reason: str | None = None
-    failed_files: list[str] = field(default_factory=list)
-    skipped_files: list[str] = field(default_factory=list)
-    unresolved_superclasses: list[UnresolvedSuperclassInfo] = field(default_factory=list)
-    cycles: list[HierarchyCycleInfo] = field(default_factory=list)
-    dropped_locations: list[DroppedReferenceLocation] = field(default_factory=list)
-    coverage_causes: tuple[NavigationCoverageCause, ...] = ()
-    dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
-    dropped_symbol_locations: list[str] = field(default_factory=list)
+    coverage: ImplementationCoverage = field(default_factory=ImplementationCoverage)
 
 
 def format_navigation_coverage(
-    result: ReferenceCoverage | ImplementingLanguageServerSymbolsResult,
+    result: ReferenceCoverage | ImplementationCoverage,
 ) -> str:
     """Format a coverage suffix for a search warning or a diagnostic refusal."""
     # count only evidence that passed project admission
     counts = {"failed_files": len(result.failed_files), "skipped_files": len(result.skipped_files)}
     details: list[str] = []
-    if isinstance(result, ImplementingLanguageServerSymbolsResult):
+    if isinstance(result, ImplementationCoverage):
         counts["unresolved_superclasses"] = len(result.unresolved_superclasses)
         counts["cycles"] = len(result.cycles)
         counts["dropped_symbols"] = len(result.dropped_symbol_locations)
@@ -1503,16 +1490,7 @@ class LanguageServerSymbolRetriever:
             implementing_symbols = [s for s in implementing_symbols if s["kind"] not in exclude_kinds]
         return ImplementingLanguageServerSymbolsResult(
             symbols=[LanguageServerSymbol(s) for s in implementing_symbols],
-            status=impl_result.status,
-            coverage_causes=impl_result.coverage_causes,
-            dropped_diagnostics=impl_result.dropped_diagnostics,
-            reason=impl_result.reason,
-            failed_files=list(impl_result.failed_files),
-            skipped_files=list(impl_result.skipped_files),
-            unresolved_superclasses=list(impl_result.unresolved_superclasses),
-            cycles=list(impl_result.cycles),
-            dropped_locations=list(impl_result.dropped_locations),
-            dropped_symbol_locations=list(impl_result.dropped_symbol_locations),
+            coverage=impl_result.coverage,
         )
 
     def find_implementing_symbols_with_status(
@@ -1531,8 +1509,7 @@ class LanguageServerSymbolRetriever:
         if not lang_server.supports_implementation_request_for_server():
             return ImplementingLanguageServerSymbolsResult(
                 symbols=[],
-                status="unsupported",
-                reason=lang_server.get_unsupported_implementation_reason(),
+                coverage=ImplementationCoverage(unsupported_reason=lang_server.get_unsupported_implementation_reason()),
             )
         nav = lang_server.get_authoritative_navigation()
         if isinstance(nav, AuthoritativeNavigation):
@@ -1600,8 +1577,7 @@ class LanguageServerSymbolRetriever:
         if not lang_server.supports_implementation_request_for_server():
             return ImplementingLanguageServerSymbolsResult(
                 symbols=[],
-                status="unsupported",
-                reason=lang_server.get_unsupported_implementation_reason(),
+                coverage=ImplementationCoverage(unsupported_reason=lang_server.get_unsupported_implementation_reason()),
             )
         impl_result = lang_server.request_implementing_symbols_with_status(
             relative_file_path=symbol_location.relative_path,

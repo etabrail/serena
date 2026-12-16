@@ -1804,12 +1804,8 @@ class LspApi(FacadeApi):
         result: ReferencingLanguageServerSymbolsResult | ImplementingLanguageServerSymbolsResult,
     ) -> str | None:
         """Describe retained evidence and independent analysis limits once per search."""
-        if isinstance(result, ReferencingLanguageServerSymbolsResult):
-            label = "Reference"
-            coverage = result.coverage
-        else:
-            label = "Implementation"
-            coverage = result
+        label = "Reference" if isinstance(result, ReferencingLanguageServerSymbolsResult) else "Implementation"
+        coverage = result.coverage
         if coverage.status == "complete":
             return None
         return f"WARNING: {label} results are {coverage.status}{format_navigation_coverage(coverage)}"

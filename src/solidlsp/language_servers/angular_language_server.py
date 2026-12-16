@@ -89,6 +89,7 @@ from solidlsp.ls_config import FilenameMatcher, LanguageServerConfig, LanguageSe
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, SymbolInformation
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
+from solidlsp.navigation import ImplementationCoverage
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
@@ -861,33 +862,17 @@ class AngularLanguageServer(SolidLanguageServer):
         return super().request_hover(relative_file_path, line, column, file_buffer=file_buffer)
 
     @override
-    def request_implementation(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
-        # ngserver does not advertise textDocument/implementation (returns -32601);
-        # the companion typescript-language-server (with the @angular/language-service
-        # plugin loaded) does, since the underlying tsserver implements it for
-        # interface→implementation, abstract→concrete, etc. Keep this routed even
-        # for .html paths because the LSP method is meaningless on plain HTML.
-        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._ts_server.open_file(relative_file_path):
-                return self._ts_server.request_implementation(relative_file_path, line, column)
-        log.debug(
-            "request_implementation called on non-TS path %s; ngserver does not advertise the LSP method "
-            "and the request is meaningless on plain HTML — returning []",
-            relative_file_path,
-        )
-        return []
-
-    @override
     def request_implementation_with_status(self, relative_file_path: str, line: int, column: int) -> ImplementationLocationsResult:
         if self._ts_server is not None and self._is_typescript_file(relative_file_path):
             with self._ts_server.open_file(relative_file_path):
                 return self._ts_server.request_implementation_with_status(relative_file_path, line, column)
         return ImplementationLocationsResult(
             locations=[],
-            status="unsupported",
-            reason=(
-                "Angular companion TypeScript server is unavailable or target path is not TypeScript; "
-                "ngserver does not support textDocument/implementation."
+            coverage=ImplementationCoverage(
+                unsupported_reason=(
+                    "Angular companion TypeScript server is unavailable or target path is not TypeScript. "
+                    "ngserver does not support textDocument/implementation."
+                )
             ),
         )
 

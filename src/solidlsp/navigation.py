@@ -698,26 +698,82 @@ class NavigationHierarchyCycle:
     uris: tuple[str, ...] = ()
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ImplementationCoverage:
+    """Completeness of an implementation search, independent of its presentation.
+
+    :ivar coverage_causes: Analysis limitations and causes identified before project admission.
+    :ivar dropped_locations: Implementation sites excluded by project policy.
+    :ivar dropped_diagnostics: Path-free evidence of excluded diagnostics.
+    :ivar dropped_symbol_locations: Admitted locations that could not be resolved to symbols.
+    """
+
+    unsupported_reason: str | None = None
+    partial_reason: str | None = None
+    failed_files: tuple[str, ...] = ()
+    skipped_files: tuple[str, ...] = ()
+    unresolved_superclasses: tuple[NavigationUnresolvedSuperclass, ...] = ()
+    cycles: tuple[NavigationHierarchyCycle, ...] = ()
+    dropped_locations: tuple[DroppedReferenceLocation, ...] = ()
+    coverage_causes: tuple[NavigationCoverageCause, ...] = ()
+    dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
+    dropped_symbol_locations: tuple[str, ...] = ()
+    status: ImplementationCompletenessStatus = dataclasses.field(init=False)
+
+    def __post_init__(self) -> None:
+        # preserve the original outcome even when an unsupported lookup carries diagnostics
+        evidence = (
+            self.failed_files,
+            self.skipped_files,
+            self.unresolved_superclasses,
+            self.cycles,
+            self.dropped_locations,
+            self.coverage_causes,
+            self.dropped_diagnostics,
+            self.dropped_symbol_locations,
+        )
+        if not all(isinstance(items, tuple) for items in evidence):
+            raise TypeError("Implementation evidence must use immutable tuples.")
+        if self.unsupported_reason is not None:
+            status = "unsupported"
+        elif self.partial_reason or any(evidence):
+            status = "partial"
+        else:
+            status = "complete"
+        object.__setattr__(self, "status", status)
+
+    @property
+    def reason(self) -> str | None:
+        """Explain unavailable searches and losses during generic symbol resolution."""
+        if self.unsupported_reason is not None:
+            return self.unsupported_reason
+        dropped = self.dropped_symbol_locations
+        if not dropped:
+            return self.partial_reason
+
+        # report a bounded sample of admitted locations
+        sample = ", ".join(dropped[:3])
+        suffix = "..." if len(dropped) > 3 else ""
+        summary = f"Failed to resolve implementing symbol for {len(dropped)} implementation location(s) ({sample}{suffix})."
+        return f"{self.partial_reason} {summary}" if self.partial_reason else summary
+
+    def with_dropped_symbols(self, locations: list[str]) -> ImplementationCoverage:
+        """Include only additional losses during location-to-symbol resolution."""
+        if not locations:
+            return self
+        return dataclasses.replace(self, dropped_symbol_locations=(*self.dropped_symbol_locations, *locations))
+
+
 AuthoritativeImplementationTarget = NavigationEntity | ExternalNavigationTarget
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class AuthoritativeImplementationsResult:
-    """
-    Immutable result of a source-backed authoritative implementation lookup.
-    """
+    """Source-backed implementations and coverage of the selected target."""
 
-    status: ImplementationCompletenessStatus
     target: AuthoritativeImplementationTarget | None
     implementations: tuple[NavigationEntity, ...] = ()
-    reason: str | None = None
-    failed_files: tuple[str, ...] = ()
-    skipped_files: tuple[str, ...] = ()
-    unresolved_superclasses: tuple[NavigationUnresolvedSuperclass, ...] = ()
-    cycles: tuple[NavigationHierarchyCycle, ...] = ()
-    dropped_locations: tuple[NavigationDroppedLocation, ...] = ()
-    coverage_causes: tuple[NavigationCoverageCause, ...] = ()
-    dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
+    coverage: ImplementationCoverage = dataclasses.field(default_factory=ImplementationCoverage)
 
 
 OutgoingCallTarget = NavigationEntity | ExternalNavigationTarget

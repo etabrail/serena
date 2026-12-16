@@ -75,9 +75,9 @@ from solidlsp.navigation import (
     ExternalNavigationTarget,
     ExternalTargetOrigin,
     FileExternalTarget,
+    ImplementationCoverage,
     LabelOnlyDefinitionCandidate,
     LocalDefinitionCandidate,
-    NavigationCoverageCause,
     NavigationDefinitionCandidate,
     NavigationPosition,
     NavigationUnresolvedCandidate,
@@ -123,7 +123,6 @@ class ReferenceInSymbol:
     source_snapshot: SymbolSourceSnapshot | None = None
 
 
-ImplementationCompletenessStatus = Literal["complete", "partial", "unsupported"]
 FieldPathCompletenessStatus = Literal["complete", "partial", "unsupported"]
 SymbolQueryScopeKind = Literal["workspace", "directory", "file"]
 SymbolQueryView = Literal["physical", "logical"]
@@ -158,55 +157,20 @@ class ReferencingSymbolsResult:
     coverage: ReferenceCoverage = dataclasses.field(default_factory=ReferenceCoverage)
 
 
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class UnresolvedSuperclassInfo:
-    """A superclass declaration that the language server could not resolve."""
-
-    subclass_uri: str
-    subclass_name: str
-    superclass_name: str
-    reason: str
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class HierarchyCycleInfo:
-    """An inheritance cycle detected during implementation lookup."""
-
-    classes: tuple[str, ...]
-    uris: tuple[str, ...] = ()
-
-
 @dataclasses.dataclass(kw_only=True)
 class ImplementationLocationsResult:
-    """Implementation locations together with tri-state completeness metadata."""
+    """Implementation locations and coverage of the search."""
 
     locations: list[ls_types.Location]
-    status: ImplementationCompletenessStatus = "complete"
-    reason: str | None = None
-    failed_files: list[str] = dataclasses.field(default_factory=list)
-    skipped_files: list[str] = dataclasses.field(default_factory=list)
-    unresolved_superclasses: list[UnresolvedSuperclassInfo] = dataclasses.field(default_factory=list)
-    cycles: list[HierarchyCycleInfo] = dataclasses.field(default_factory=list)
-    dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
-    coverage_causes: tuple[NavigationCoverageCause, ...] = ()
-    dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
+    coverage: ImplementationCoverage = dataclasses.field(default_factory=ImplementationCoverage)
 
 
 @dataclasses.dataclass(kw_only=True)
 class ImplementingSymbolsResult:
-    """Implementing symbols together with tri-state completeness metadata."""
+    """Implementing symbols and coverage after location-to-symbol resolution."""
 
     symbols: list[ls_types.UnifiedSymbolInformation]
-    status: ImplementationCompletenessStatus = "complete"
-    reason: str | None = None
-    failed_files: list[str] = dataclasses.field(default_factory=list)
-    skipped_files: list[str] = dataclasses.field(default_factory=list)
-    unresolved_superclasses: list[UnresolvedSuperclassInfo] = dataclasses.field(default_factory=list)
-    cycles: list[HierarchyCycleInfo] = dataclasses.field(default_factory=list)
-    dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
-    coverage_causes: tuple[NavigationCoverageCause, ...] = ()
-    dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
-    dropped_symbol_locations: list[str] = dataclasses.field(default_factory=list)
+    coverage: ImplementationCoverage = dataclasses.field(default_factory=ImplementationCoverage)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -2932,45 +2896,18 @@ class SolidLanguageServer(ABC):
         :param column: The column number of the symbol
         :return: the list of locations where the symbol is implemented
         """
-        request = self.ImplementationLocationRequest(self, relative_file_path, line, column)
-        return request.execute()
-
-    def _execute_implementation_request_with_status(self, relative_file_path: str, line: int, column: int) -> ImplementationLocationsResult:
-        request = self.ImplementationLocationRequest(self, relative_file_path, line, column)
-        locations = request.execute()
-        dropped = list(request.dropped_locations)
-        return ImplementationLocationsResult(
-            locations=locations,
-            status="partial" if dropped else "complete",
-            reason=self._summarize_dropped_locations(dropped, kind_label="implementation"),
-            dropped_locations=dropped,
-        )
+        return self.request_implementation_with_status(relative_file_path, line, column).locations
 
     def request_implementation_with_status(self, relative_file_path: str, line: int, column: int) -> ImplementationLocationsResult:
-        """
-        Like :meth:`request_implementation`, but returns an :class:`ImplementationLocationsResult`
-        carrying tri-state completeness status and dropped-location accounting.
-        """
-        if "request_implementation" in self.__dict__:
-            locations = self.request_implementation(relative_file_path, line, column)
-            return ImplementationLocationsResult(
-                locations=locations,
-                status="complete",
-            )
-
-        if (
-            type(self).request_implementation is SolidLanguageServer.request_implementation
-            or type(self).request_implementation_with_status is not SolidLanguageServer.request_implementation_with_status
-        ):
-            return self._execute_implementation_request_with_status(relative_file_path, line, column)
-
-        locations = self.request_implementation(relative_file_path, line, column)
+        """Request implementations and retain evidence of any excluded locations."""
+        request = self.ImplementationLocationRequest(self, relative_file_path, line, column)
+        locations = request.execute()
+        dropped = tuple(request.dropped_locations)
         return ImplementationLocationsResult(
             locations=locations,
-            status="partial",
-            reason=(
-                f"{type(self).__name__} overrides request_implementation() without implementing "
-                "request_implementation_with_status(); implementation completeness cannot be verified."
+            coverage=ImplementationCoverage(
+                partial_reason=self._summarize_dropped_locations(dropped, kind_label="implementation"),
+                dropped_locations=dropped,
             ),
         )
 
@@ -3396,33 +3333,6 @@ class SolidLanguageServer(ABC):
             counts_by_reason[dropped.reason] += 1
         breakdown = ", ".join(f"{drop_reason}={count}" for drop_reason, count in sorted(counts_by_reason.items()))
         return f"Dropped {len(dropped_locations)} {kind_label} location(s) during SolidLSP normalization ({breakdown})."
-
-    @staticmethod
-    def _downgrade_for_dropped_implementation_symbols(
-        status: ImplementationCompletenessStatus,
-        reason: str | None,
-        dropped_symbol_locations: Sequence[str],
-    ) -> tuple[ImplementationCompletenessStatus, str | None]:
-        """Downgrade a ``complete`` implementation result to ``partial`` when location->symbol resolution fails."""
-        if not dropped_symbol_locations:
-            return status, reason
-
-        sample = ", ".join(dropped_symbol_locations[:3])
-        suffix = "..." if len(dropped_symbol_locations) > 3 else ""
-        drop_summary = (
-            f"Failed to resolve implementing symbol for {len(dropped_symbol_locations)} implementation location(s) ({sample}{suffix})."
-        )
-
-        if status == "complete":
-            new_status: ImplementationCompletenessStatus = "partial"
-            new_reason = f"{reason}; {drop_summary}" if reason else drop_summary
-            return new_status, new_reason
-
-        if status == "partial":
-            new_reason = f"{reason}; {drop_summary}" if reason else drop_summary
-            return status, new_reason
-
-        return status, reason
 
     @classmethod
     def _merge_reference_results(
@@ -5043,31 +4953,7 @@ class SolidLanguageServer(ABC):
         """
         return ImplementingSymbolsResult(
             symbols=[ent.to_unified_symbol() for ent in auth_result.implementations],
-            status=auth_result.status,
-            coverage_causes=auth_result.coverage_causes,
-            dropped_diagnostics=auth_result.dropped_diagnostics,
-            reason=auth_result.reason,
-            failed_files=list(auth_result.failed_files),
-            skipped_files=list(auth_result.skipped_files),
-            unresolved_superclasses=[
-                UnresolvedSuperclassInfo(
-                    subclass_uri=u.subclass_uri,
-                    subclass_name=u.subclass_name,
-                    superclass_name=u.superclass_name,
-                    reason=u.reason,
-                )
-                for u in auth_result.unresolved_superclasses
-            ],
-            cycles=[HierarchyCycleInfo(classes=c.classes, uris=c.uris) for c in auth_result.cycles],
-            dropped_locations=[
-                DroppedReferenceLocation(
-                    uri=d.uri,
-                    reason=cast(DroppedLocationReason, d.reason),
-                    path=d.path,
-                )
-                for d in auth_result.dropped_locations
-            ],
-            dropped_symbol_locations=[],
+            coverage=auth_result.coverage,
         )
 
     def request_implementing_symbols_with_status(
@@ -5094,8 +4980,7 @@ class SolidLanguageServer(ABC):
             if not self.supports_implementation_request_for_server():
                 return ImplementingSymbolsResult(
                     symbols=[],
-                    status="unsupported",
-                    reason=self.get_unsupported_implementation_reason(),
+                    coverage=ImplementationCoverage(unsupported_reason=self.get_unsupported_implementation_reason()),
                 )
             snapshot, _view = nav.capture_source_view(relative_file_path)
             auth_result = nav.resolve_implementations(
@@ -5106,17 +4991,7 @@ class SolidLanguageServer(ABC):
 
         impl_result = self.request_implementation_with_status(relative_file_path, line, column)
         if not impl_result.locations:
-            return ImplementingSymbolsResult(
-                symbols=[],
-                status=impl_result.status,
-                reason=impl_result.reason,
-                failed_files=list(impl_result.failed_files),
-                skipped_files=list(impl_result.skipped_files),
-                unresolved_superclasses=list(impl_result.unresolved_superclasses),
-                cycles=list(impl_result.cycles),
-                dropped_locations=list(impl_result.dropped_locations),
-                dropped_symbol_locations=[],
-            )
+            return ImplementingSymbolsResult(symbols=[], coverage=impl_result.coverage)
 
         target_symbol = self._request_symbol_at_location(relative_file_path, line, column, include_body=False)
         result: list[ls_types.UnifiedSymbolInformation] = []
@@ -5156,21 +5031,9 @@ class SolidLanguageServer(ABC):
             seen_keys.add(symbol_key)
             result.append(implementing_symbol)
 
-        status, reason = self._downgrade_for_dropped_implementation_symbols(
-            impl_result.status,
-            impl_result.reason,
-            dropped_symbol_locations,
-        )
         return ImplementingSymbolsResult(
             symbols=result,
-            status=status,
-            reason=reason,
-            failed_files=list(impl_result.failed_files),
-            skipped_files=list(impl_result.skipped_files),
-            unresolved_superclasses=list(impl_result.unresolved_superclasses),
-            cycles=list(impl_result.cycles),
-            dropped_locations=list(impl_result.dropped_locations),
-            dropped_symbol_locations=dropped_symbol_locations,
+            coverage=impl_result.coverage.with_dropped_symbols(dropped_symbol_locations),
         )
 
     def request_implementing_symbols(

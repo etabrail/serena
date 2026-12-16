@@ -492,13 +492,6 @@ class VueLanguageServer(SolidLanguageServer):
             return self._ts_server.request_definition(relative_file_path, line, column)
 
     @override
-    def request_implementation(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
-        self._ensure_ls_operational()
-        assert self._ts_server is not None
-        with self._ts_server.open_file(relative_file_path):
-            return self._ts_server.request_implementation(relative_file_path, line, column)
-
-    @override
     def request_implementation_with_status(self, relative_file_path: str, line: int, column: int) -> ImplementationLocationsResult:
         self._ensure_ls_operational()
         assert self._ts_server is not None

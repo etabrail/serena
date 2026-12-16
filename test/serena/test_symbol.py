@@ -319,8 +319,8 @@ class TestUnsupportedLanguageServerRequests:
 
         assert result == []
         assert status_result.symbols == []
-        assert status_result.status == "unsupported"
-        assert status_result.reason == "Implementations unsupported."
+        assert status_result.coverage.status == "unsupported"
+        assert status_result.coverage.reason == "Implementations unsupported."
         language_server.request_implementing_symbols.assert_not_called()
         language_server.request_implementing_symbols_with_status.assert_not_called()
 
@@ -717,7 +717,7 @@ class TestImplementationCompletenessRendering:
         from serena.repl.api.lsp_api import LspApi
         from serena.symbol import ImplementingLanguageServerSymbolsResult
         from serena.tools.symbol_tools import FindImplementationsTool
-        from solidlsp.ls import HierarchyCycleInfo, UnresolvedSuperclassInfo
+        from solidlsp.navigation import ImplementationCoverage, NavigationHierarchyCycle, NavigationUnresolvedSuperclass
 
         agent = MagicMock()
         agent.serena_config.default_max_tool_answer_chars = 10_000
@@ -736,8 +736,9 @@ class TestImplementationCompletenessRendering:
         # 1. Unsupported result (e.g., stock MATLAB LS) -> identical warning across REPL and MCP
         retriever.find_implementing_symbols_with_status.return_value = ImplementingLanguageServerSymbolsResult(
             symbols=[],
-            status="unsupported",
-            reason="Connected MATLAB language server does not advertise implementation support.",
+            coverage=ImplementationCoverage(
+                unsupported_reason="Connected MATLAB language server does not advertise implementation support."
+            ),
         )
         repl_unsupported = api.find_implementations("Base", "Base.m")
         mcp_unsupported = tool.apply("Base", "Base.m")
@@ -750,18 +751,18 @@ class TestImplementationCompletenessRendering:
         sym = self._make_real_symbol()
         retriever.find_implementing_symbols_with_status.return_value = ImplementingLanguageServerSymbolsResult(
             symbols=[sym],
-            status="partial",
-            reason="1 inheritance cycle detected",
-            unresolved_superclasses=[
-                UnresolvedSuperclassInfo(
-                    subclass_uri="file:///repo/Sub.m",
-                    subclass_name="Sub",
-                    superclass_name="MissingBase",
-                    reason="not found",
-                )
-            ],
-            cycles=[HierarchyCycleInfo(classes=("A", "B", "A"))],
-            dropped_symbol_locations=["Broken.m:1"],
+            coverage=ImplementationCoverage(
+                unresolved_superclasses=(
+                    NavigationUnresolvedSuperclass(
+                        subclass_uri="file:///repo/Sub.m",
+                        subclass_name="Sub",
+                        superclass_name="MissingBase",
+                        reason="not found",
+                    ),
+                ),
+                cycles=(NavigationHierarchyCycle(classes=("A", "B", "A")),),
+                dropped_symbol_locations=("Broken.m:1",),
+            ),
         )
         repl_partial = api.find_implementations("Base", "Base.m")
         mcp_partial = tool.apply("Base", "Base.m")

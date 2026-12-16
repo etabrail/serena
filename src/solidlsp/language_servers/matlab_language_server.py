@@ -40,11 +40,8 @@ from solidlsp.language_servers.matlab_symbol_query import MatlabSymbolQuery
 from solidlsp.ls import (
     CatalogSymbolRecord,
     DefinitionLocationsResult,
-    DroppedLocationReason,
-    DroppedReferenceLocation,
     FieldPathUsagesResult,
     FreshnessResult,
-    HierarchyCycleInfo,
     ImplementationLocationsResult,
     LanguageServerDependencyProvider,
     LSPFileBuffer,
@@ -62,7 +59,6 @@ from solidlsp.ls import (
     SymbolQueryQualifiedNameSelector,
     SymbolQueryResult,
     SymbolQuerySelector,
-    UnresolvedSuperclassInfo,
 )
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
@@ -71,6 +67,7 @@ from solidlsp.navigation import (
     AuthoritativeMutations,
     AuthoritativeNavigation,
     BoundPositionTarget,
+    ImplementationCoverage,
     NavigationPosition,
     ReferenceCoverage,
 )
@@ -656,16 +653,12 @@ class MatlabLanguageServer(SolidLanguageServer):
         ]
         return ReferenceLocationsResult(locations=locations, coverage=auth_result.coverage)
 
-    def request_implementation(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
-        return self.request_implementation_with_status(relative_file_path, line, column).locations
-
     def request_implementation_with_status(self, relative_file_path: str, line: int, column: int) -> ImplementationLocationsResult:
         session = self._require_protocol_session()
         if not session.index_workspace:
             return ImplementationLocationsResult(
                 locations=[],
-                status="unsupported",
-                reason=self.get_unsupported_implementation_reason(),
+                coverage=ImplementationCoverage(unsupported_reason=self.get_unsupported_implementation_reason()),
             )
 
         nav = self.get_authoritative_navigation()
@@ -683,36 +676,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             )
             for ent in auth_result.implementations
         ]
-        unresolved_superclasses = [
-            UnresolvedSuperclassInfo(
-                subclass_uri=u.subclass_uri,
-                subclass_name=u.subclass_name,
-                superclass_name=u.superclass_name,
-                reason=u.reason,
-            )
-            for u in auth_result.unresolved_superclasses
-        ]
-        cycles = [HierarchyCycleInfo(classes=c.classes, uris=c.uris) for c in auth_result.cycles]
-        dropped_locations = [
-            DroppedReferenceLocation(
-                uri=d.uri,
-                reason=cast(DroppedLocationReason, d.reason),
-                path=d.path,
-            )
-            for d in auth_result.dropped_locations
-        ]
-        return ImplementationLocationsResult(
-            locations=locations,
-            status=auth_result.status,
-            coverage_causes=auth_result.coverage_causes,
-            dropped_diagnostics=auth_result.dropped_diagnostics,
-            reason=auth_result.reason,
-            failed_files=list(auth_result.failed_files),
-            skipped_files=list(auth_result.skipped_files),
-            unresolved_superclasses=unresolved_superclasses,
-            cycles=cycles,
-            dropped_locations=dropped_locations,
-        )
+        return ImplementationLocationsResult(locations=locations, coverage=auth_result.coverage)
 
     def _encode_field_target(self, target: BoundPositionTarget) -> dict[str, Any]:
         if not isinstance(target, BoundPositionTarget):

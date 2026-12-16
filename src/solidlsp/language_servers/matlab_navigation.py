@@ -52,6 +52,7 @@ from solidlsp.navigation import (
     ExternalMetadataTargetKind,
     ExternalNavigationTarget,
     FileExternalTarget,
+    ImplementationCoverage,
     LabelOnlyDefinitionCandidate,
     LocalDefinitionCandidate,
     MetadataExternalTarget,
@@ -316,9 +317,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         session = self._ls._require_protocol_session()
         if not session.index_workspace:
             return AuthoritativeImplementationsResult(
-                status="unsupported",
                 target=None,
-                reason=self._ls.get_unsupported_implementation_reason(),
+                coverage=ImplementationCoverage(unsupported_reason=self._ls.get_unsupported_implementation_reason()),
             )
 
         if not isinstance(target, BoundSymbolTarget):
@@ -1431,14 +1431,13 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             )
 
         implementations_out: list[NavigationEntity] = []
-        dropped_locations: list[NavigationDroppedLocation] = []
+        dropped_locations: list[DroppedReferenceLocation] = []
 
         for eid in raw_impl_ids:
             ent_raw = entities_by_id[eid]
             ent_uri = ent_raw["uri"]
             if ent_uri not in admission.snapshots:
-                reject_reason = admission.rejected[ent_uri]
-                dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=reject_reason))
+                dropped_locations.append(DroppedReferenceLocation(uri="", reason=admission.rejected[ent_uri]))
                 continue
             implementations_out.append(
                 self._materialize_entity(
@@ -1488,11 +1487,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             else:
                 normalized_cycles.append(NavigationHierarchyCycle(classes=cycle.classes, uris=tuple(admitted_cycle_uris)))
 
-        return AuthoritativeImplementationsResult(
-            status="unsupported" if unsupported else ("partial" if coverage_causes or dropped_locations else "complete"),
-            target=resolved_target,
-            implementations=tuple(implementations_out),
-            reason=analysis.unsupported_reason,
+        coverage = ImplementationCoverage(
+            unsupported_reason=analysis.unsupported_reason,
             coverage_causes=coverage_causes,
             dropped_diagnostics=tuple(dropped_diagnostics),
             failed_files=diagnostics.failed_files,
@@ -1501,6 +1497,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             cycles=tuple(normalized_cycles),
             dropped_locations=tuple(dropped_locations),
         )
+        return AuthoritativeImplementationsResult(target=resolved_target, implementations=tuple(implementations_out), coverage=coverage)
 
     # ------------------------------------------------------------------
     # Outgoing calls response decoding, verification & admission

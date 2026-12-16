@@ -13,25 +13,25 @@ from solidlsp import ls_types
 from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabLanguageServer
 from solidlsp.ls import (
     FieldCoverageCause,
-    HierarchyCycleInfo,
     ImplementationLocationsResult,
     MutationPlan,
     MutationPlanToken,
     RenameRefusal,
     SafeDeleteRefusal,
-    UnresolvedSuperclassInfo,
 )
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import (
-    AuthoritativeReferencesResult,
     BoundNameTarget,
     BoundPositionTarget,
+    ImplementationCoverage,
+    NavigationHierarchyCycle,
     NavigationPosition,
     NavigationRange,
     NavigationUnresolvedCandidate,
+    NavigationUnresolvedSuperclass,
 )
 from solidlsp.settings import SolidLSPSettings
 from test.solidlsp.matlab.contract_fixtures import MatlabContractFixture
@@ -1337,8 +1337,7 @@ def test_matlab_navigation_derives_coverage_before_filtering(tmp_path: pathlib.P
 
     # preserve the global warning even when the skipped file is hidden
     server.send_request.return_value = response
-    result = resolve(target)
-    coverage = result.coverage if isinstance(result, AuthoritativeReferencesResult) else result
+    coverage = resolve(target).coverage
     assert coverage.status == "partial"
     assert coverage.coverage_causes == ("release_unavailable", "skipped_files")
     assert coverage.skipped_files == ()
@@ -1363,8 +1362,7 @@ def test_matlab_navigation_derives_coverage_before_filtering(tmp_path: pathlib.P
     # preserve unsupported status and diagnostic counts when the same skipped file is hidden
     fields = {key: value for key, value in response.items() if key not in {"limitations", "outcome"}}
     server.send_request.return_value = {**fields, "outcome": "unsupported", "reason": "Unsupported target."}
-    unsupported = resolve(target)
-    details = unsupported.coverage if isinstance(unsupported, AuthoritativeReferencesResult) else unsupported
+    details = resolve(target).coverage
     assert details.status == "unsupported"
     assert details.reason == "Unsupported target."
     assert details.coverage_causes == ()
@@ -1453,7 +1451,7 @@ def test_matlab_named_local_target_matches_requested_file(tmp_path: pathlib.Path
     def resolve_status(target: BoundNameTarget | BoundPositionTarget) -> str:
         if operation == "references":
             return nav.resolve_references(target).coverage.status
-        return nav.resolve_implementations(target).status
+        return nav.resolve_implementations(target).coverage.status
 
     def set_declaration(path: pathlib.Path) -> None:
         payload["entities"] = [_make_v7_class_entity("base", path, "Base")]
@@ -1511,11 +1509,11 @@ def test_matlab_implementations_with_status_complete_partial_unsupported_and_dro
         "cycles": [],
     }
     res = language_server.request_implementation_with_status("Base.m", 0, 9)
-    assert res.status == "complete"
+    assert res.coverage.status == "complete"
     assert len(res.locations) == 1
     assert res.locations[0]["relativePath"] == "Sub.m"
     assert res.locations[0]["range"] == sub_ent["selectionRange"]
-    assert res.dropped_locations == []
+    assert res.coverage.dropped_locations == ()
     server.send_request.assert_called_once_with(
         "matlab/resolveImplementations",
         {
@@ -1533,8 +1531,8 @@ def test_matlab_implementations_with_status_complete_partial_unsupported_and_dro
         "limitations": ["workspace_discovery", "unverified_implementation"],
     }
     limited = language_server.request_implementation_with_status("Base.m", 0, 9)
-    assert limited.status == "partial"
-    assert limited.coverage_causes == ("unverified_implementation", "workspace_discovery")
+    assert limited.coverage.status == "partial"
+    assert limited.coverage.coverage_causes == ("unverified_implementation", "workspace_discovery")
     assert limited.locations == res.locations
 
     # combine unresolved superclasses, file diagnostics and an external cycle
@@ -1558,19 +1556,20 @@ def test_matlab_implementations_with_status_complete_partial_unsupported_and_dro
         "cycles": [{"classes": ["A", "ExtCycle", "A"], "uris": [base_file.as_uri()]}],
     }
     partial_res = language_server.request_implementation_with_status("Base.m", 0, 9)
-    assert partial_res.status == "partial"
-    assert partial_res.coverage_causes == ("failed_files", "inheritance_cycles", "skipped_files", "unresolved_superclasses")
-    assert partial_res.failed_files == ["broken.m"]
-    assert partial_res.skipped_files == ["huge.m"]
-    assert partial_res.unresolved_superclasses == [
-        UnresolvedSuperclassInfo(
+    assert partial_res.coverage.status == "partial"
+    assert partial_res.coverage.coverage_causes == ("failed_files", "inheritance_cycles", "skipped_files", "unresolved_superclasses")
+    assert partial_res.coverage.failed_files == ("broken.m",)
+    assert partial_res.coverage.skipped_files == ("huge.m",)
+    assert partial_res.coverage.unresolved_superclasses == (
+        NavigationUnresolvedSuperclass(
             subclass_uri=sub_file.as_uri(),
+            subclass_relative_path="Sub.m",
             subclass_name="Sub",
             superclass_name="MissingBase",
             reason="not found",
-        )
-    ]
-    assert partial_res.cycles == [HierarchyCycleInfo(classes=("A", "ExtCycle", "A"), uris=(base_file.as_uri(),))]
+        ),
+    )
+    assert partial_res.coverage.cycles == (NavigationHierarchyCycle(classes=("A", "ExtCycle", "A"), uris=(base_file.as_uri(),)),)
 
     # an ignored implementation makes the result partial
     server.send_request.return_value = {
@@ -1586,12 +1585,12 @@ def test_matlab_implementations_with_status_complete_partial_unsupported_and_dro
         "cycles": [],
     }
     dropped_res = language_server.request_implementation_with_status("Base.m", 0, 9)
-    assert dropped_res.status == "partial"
+    assert dropped_res.coverage.status == "partial"
     assert len(dropped_res.locations) == 1
     assert dropped_res.locations[0]["relativePath"] == "Sub.m"
-    assert len(dropped_res.dropped_locations) == 1
-    assert dropped_res.dropped_locations[0].reason == "ignored_path"
-    assert dropped_res.dropped_diagnostics == ()
+    assert len(dropped_res.coverage.dropped_locations) == 1
+    assert dropped_res.coverage.dropped_locations[0].reason == "ignored_path"
+    assert dropped_res.coverage.dropped_diagnostics == ()
 
     # 4. Rejected local target (ignored or outside repo) raises ValueError without disclosing outside path
     outside_file = tmp_path / "secret_outside.m"
@@ -1628,7 +1627,7 @@ def test_matlab_implementations_with_status_complete_partial_unsupported_and_dro
         "cycles": [],
     }
     ext_res = language_server.request_implementation_with_status("Base.m", 0, 9)
-    assert ext_res.status == "complete"
+    assert ext_res.coverage.status == "complete"
     assert len(ext_res.locations) == 1
     assert ext_res.locations[0]["relativePath"] == "Sub.m"
 
@@ -1756,9 +1755,9 @@ def test_matlab_implementations_with_status_fails_closed_when_index_workspace_di
     (root / "Base.m").write_text("classdef Base\nend\n", encoding="utf-8")
 
     res = language_server.request_implementation_with_status("Base.m", 0, 9)
-    assert res.status == "unsupported"
+    assert res.coverage.status == "unsupported"
     assert res.locations == []
-    assert "index_workspace" in (res.reason or "")
+    assert "index_workspace" in (res.coverage.reason or "")
     server.send_request.assert_not_called()
     server.send.implementation.assert_not_called()
 
@@ -1855,7 +1854,7 @@ def test_matlab_implementations_external_target_admission_and_coverage(tmp_path:
         "cycles": [],
     }
     ext_ok = language_server.request_implementation_with_status("Sub.m", 0, 15)
-    assert ext_ok.status == "complete"
+    assert ext_ok.coverage.status == "complete"
     assert len(ext_ok.locations) == 1
 
     # a rejected implementation leaves independent coverage evidence intact
@@ -1872,11 +1871,11 @@ def test_matlab_implementations_external_target_admission_and_coverage(tmp_path:
         "cycles": [],
     }
     res_preserved = language_server.request_implementation_with_status("Base.m", 0, 9)
-    assert res_preserved.status == "partial"
-    assert res_preserved.coverage_causes == ("failed_files", "release_unavailable")
-    assert [d.reason for d in res_preserved.dropped_locations] == ["ignored_path"]
-    assert res_preserved.dropped_diagnostics == ()
-    assert res_preserved.failed_files == ["Broken.m"]
+    assert res_preserved.coverage.status == "partial"
+    assert res_preserved.coverage.coverage_causes == ("failed_files", "release_unavailable")
+    assert [d.reason for d in res_preserved.coverage.dropped_locations] == ["ignored_path"]
+    assert res_preserved.coverage.dropped_diagnostics == ()
+    assert res_preserved.coverage.failed_files == ("Broken.m",)
 
     # a rejected diagnostic conveys only its kind and the reason for exclusion
     server.send_request.return_value = {
@@ -1899,11 +1898,11 @@ def test_matlab_implementations_external_target_admission_and_coverage(tmp_path:
         "cycles": [],
     }
     res_redacted = language_server.request_implementation_with_status("Base.m", 0, 9)
-    assert res_redacted.status == "partial"
-    assert res_redacted.coverage_causes == ("release_unavailable", "unresolved_superclasses")
-    assert res_redacted.dropped_locations == []
-    assert [(d.kind, d.reason) for d in res_redacted.dropped_diagnostics] == [("unresolved_superclasses", "ignored_path")]
-    assert res_redacted.unresolved_superclasses == []
+    assert res_redacted.coverage.status == "partial"
+    assert res_redacted.coverage.coverage_causes == ("release_unavailable", "unresolved_superclasses")
+    assert res_redacted.coverage.dropped_locations == ()
+    assert [(d.kind, d.reason) for d in res_redacted.coverage.dropped_diagnostics] == [("unresolved_superclasses", "ignored_path")]
+    assert res_redacted.coverage.unresolved_superclasses == ()
 
 
 def test_matlab_implementation_cycle_with_an_ignored_member_is_one_hidden_diagnostic(tmp_path: pathlib.Path) -> None:
@@ -1927,11 +1926,11 @@ def test_matlab_implementation_cycle_with_an_ignored_member_is_one_hidden_diagno
         "cycles": [{"classes": ["Base", "Hidden", "Base"], "uris": [base.as_uri(), hidden.as_uri()]}],
     }
     result = ls.request_implementation_with_status("Base.m", 0, 9)
-    assert result.status == "partial"
-    assert result.coverage_causes == ("inheritance_cycles",)
-    assert result.cycles == []
-    assert result.dropped_locations == []
-    assert [(d.kind, d.reason) for d in result.dropped_diagnostics] == [("inheritance_cycles", "ignored_path")]
+    assert result.coverage.status == "partial"
+    assert result.coverage.coverage_causes == ("inheritance_cycles",)
+    assert result.coverage.cycles == ()
+    assert result.coverage.dropped_locations == ()
+    assert [(d.kind, d.reason) for d in result.coverage.dropped_diagnostics] == [("inheritance_cycles", "ignored_path")]
 
 
 def test_request_implementing_symbols_downgrades_on_dropped_symbol_but_not_on_dedup(tmp_path: pathlib.Path) -> None:
@@ -1963,32 +1962,33 @@ def test_request_implementing_symbols_downgrades_on_dropped_symbol_but_not_on_de
     # Exercise generic non-authoritative SolidLanguageServer fallback behavior
     ls_any.get_authoritative_navigation = Mock(return_value=None)
     # 1. Duplicate locations resolving to same symbol -> intentional dedup stays complete
-    ls_any.request_implementation_with_status = Mock(
-        return_value=ImplementationLocationsResult(locations=[loc_a, loc_a], status="complete")
-    )
+    ls_any.request_implementation_with_status = Mock(return_value=ImplementationLocationsResult(locations=[loc_a, loc_a]))
     ls_any._request_symbol_at_location = Mock(side_effect=lambda path, *_args, **_kwargs: sym_a if path == "SubA.m" else None)
 
     dedup_res = language_server.request_implementing_symbols_with_status("Base.m", 0, 9)
-    assert dedup_res.status == "complete"
+    assert dedup_res.coverage.status == "complete"
     assert len(dedup_res.symbols) == 1
-    assert dedup_res.dropped_symbol_locations == []
+    assert dedup_res.coverage.dropped_symbol_locations == ()
 
     # 2. Location -> None downgrades complete -> partial
-    ls_any.request_implementation_with_status = Mock(
-        return_value=ImplementationLocationsResult(locations=[loc_a, loc_b], status="complete")
-    )
+    ls_any.request_implementation_with_status = Mock(return_value=ImplementationLocationsResult(locations=[loc_a, loc_b]))
     dropped_none_res = language_server.request_implementing_symbols_with_status("Base.m", 0, 9)
-    assert dropped_none_res.status == "partial"
+    assert dropped_none_res.coverage.status == "partial"
     assert len(dropped_none_res.symbols) == 1
-    assert dropped_none_res.dropped_symbol_locations == ["SubB.m:1"]
-    assert "Failed to resolve implementing symbol" in (dropped_none_res.reason or "")
+    assert dropped_none_res.coverage.dropped_symbol_locations == ("SubB.m:1",)
+    assert "Failed to resolve implementing symbol" in (dropped_none_res.coverage.reason or "")
 
-    # 3. Location -> symbol missing 'location' downgrades complete -> partial
+    # retain the provider's coverage when symbol resolution drops an additional match
+    ls_any.request_implementation_with_status.return_value = ImplementationLocationsResult(
+        locations=[loc_a, loc_b],
+        coverage=ImplementationCoverage(coverage_causes=("workspace_discovery",)),
+    )
     ls_any._request_symbol_at_location = Mock(side_effect=lambda path, *_args, **_kwargs: sym_a if path == "SubA.m" else sym_missing_loc)
     dropped_noloc_res = language_server.request_implementing_symbols_with_status("Base.m", 0, 9)
-    assert dropped_noloc_res.status == "partial"
+    assert dropped_noloc_res.coverage.status == "partial"
     assert len(dropped_noloc_res.symbols) == 1
-    assert dropped_noloc_res.dropped_symbol_locations == ["SubB.m:1"]
+    assert dropped_noloc_res.coverage.dropped_symbol_locations == ("SubB.m:1",)
+    assert dropped_noloc_res.coverage.coverage_causes == ("workspace_discovery",)
 
 
 def test_cross_drive_additional_workspace_implementation_is_preserved(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2033,9 +2033,9 @@ def test_cross_drive_additional_workspace_implementation_is_preserved(tmp_path: 
     }
 
     res = language_server.request_implementation_with_status("Base.m", 0, 9)
-    assert res.status == "complete"
+    assert res.coverage.status == "complete"
     assert len(res.locations) == 1
-    assert res.dropped_locations == []
+    assert res.coverage.dropped_locations == ()
     assert pathlib.Path(res.locations[0]["absolutePath"]).resolve() == ext_sub.resolve()
 
     # Cross-drive path matching configured ignored_paths (e.g., generated/**) MUST be dropped as ignored_path
@@ -2076,10 +2076,10 @@ def test_cross_drive_additional_workspace_implementation_is_preserved(tmp_path: 
         "cycles": [],
     }
     res_ignored = language_server.request_implementation_with_status("Base.m", 0, 9)
-    assert res_ignored.status == "partial"
+    assert res_ignored.coverage.status == "partial"
     assert len(res_ignored.locations) == 1
-    assert len(res_ignored.dropped_locations) == 1
-    assert res_ignored.dropped_locations[0].reason == "ignored_path"
+    assert len(res_ignored.coverage.dropped_locations) == 1
+    assert res_ignored.coverage.dropped_locations[0].reason == "ignored_path"
 
 
 def test_angular_request_implementation_with_status_reports_unsupported_for_non_ts() -> None:
@@ -2088,9 +2088,9 @@ def test_angular_request_implementation_with_status_reports_unsupported_for_non_
     angular_ls = object.__new__(AngularLanguageServer)
     angular_ls._ts_server = None
     res = angular_ls.request_implementation_with_status("app/template.html", 0, 0)
-    assert res.status == "unsupported"
+    assert res.coverage.status == "unsupported"
     assert res.locations == []
-    assert res.reason
+    assert res.coverage.reason
 
 
 def _setup_mutation_server(
@@ -7773,7 +7773,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
             "cycles": [],
         }
         impl_res = nav.resolve_implementations(bound_pos)
-        assert impl_res.status == "complete"
+        assert impl_res.coverage.status == "complete"
         assert impl_res.target == expected_ext
 
         server.send_request.return_value = {
@@ -8194,15 +8194,13 @@ def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
         "cycles": [],
     }
     res_targetless = nav.resolve_implementations(bound)
-    assert res_targetless.status == "partial"
-    assert res_targetless.coverage_causes == ("unresolved_superclasses",)
+    assert res_targetless.coverage.status == "partial"
+    assert res_targetless.coverage.coverage_causes == ("unresolved_superclasses",)
     assert res_targetless.target is None
     assert res_targetless.implementations == ()
-    assert len(res_targetless.unresolved_superclasses) == 1
-    assert (res_targetless.unresolved_superclasses[0].subclass_name, res_targetless.unresolved_superclasses[0].superclass_name) == (
-        "FlakySub",
-        "FlakyExt",
-    )
+    assert len(res_targetless.coverage.unresolved_superclasses) == 1
+    diagnostic = res_targetless.coverage.unresolved_superclasses[0]
+    assert (diagnostic.subclass_name, diagnostic.superclass_name) == ("FlakySub", "FlakyExt")
 
     # 2. Verified selected target preserved when only a dependency superclass failed
     server.send_request.return_value = {
@@ -8218,7 +8216,7 @@ def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
         "cycles": [],
     }
     res_with_target = nav.resolve_implementations(bound)
-    assert res_with_target.status == "partial"
+    assert res_with_target.coverage.status == "partial"
     assert res_with_target.target == MetadataExternalTarget(qualified_name="VerifiedExt", kind="class")
     assert len(res_with_target.implementations) == 1
 
@@ -8235,7 +8233,7 @@ def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
         "cycles": [],
     }
     res_unsup_none = nav.resolve_implementations(bound)
-    assert res_unsup_none.status == "unsupported" and res_unsup_none.target is None
+    assert res_unsup_none.coverage.status == "unsupported" and res_unsup_none.target is None
 
     server.send_request.return_value = {
         "outcome": "unsupported",
@@ -8250,7 +8248,7 @@ def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
         "cycles": [],
     }
     res_unsup_target = nav.resolve_implementations(bound)
-    assert res_unsup_target.status == "unsupported" and res_unsup_target.target is not None
+    assert res_unsup_target.coverage.status == "unsupported" and res_unsup_target.target is not None
 
     # 4. Invalid targetless shapes MUST raise SolidLSPException
     invalid_payloads: list[dict[str, Any]] = [

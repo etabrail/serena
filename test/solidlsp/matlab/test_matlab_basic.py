@@ -664,7 +664,7 @@ class TestMatlabLanguageServerImplementations:
 
             # H. External intermediary metadata (cursor on `CustomTestBase` in `classdef tCustomCheck < CustomTestBase`)
             ext_impl = ls.request_implementation_with_status("tCustomCheck.m", 0, 26)
-            assert ext_impl.status == "complete", ext_impl
+            assert ext_impl.coverage.status == "complete", ext_impl
             assert {Path(loc["relativePath"] or "").name for loc in ext_impl.locations} == {"tCustomCheck.m"}
 
             # I. Unsupported targets -> explicit warning on BOTH REPL & MCP

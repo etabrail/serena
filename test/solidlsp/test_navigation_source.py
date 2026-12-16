@@ -778,7 +778,6 @@ def test_implementation_symbol_snapshots_survive_filtering_pickling_and_verify_b
         declaration_role="definition",
     )
     auth_impl = AuthoritativeImplementationsResult(
-        status="complete",
         target=impl_entity,
         implementations=(impl_entity,),
     )

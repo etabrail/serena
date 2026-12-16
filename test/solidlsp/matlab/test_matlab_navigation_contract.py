@@ -383,6 +383,22 @@ def test_runtime_matlab_navigation_coverage(tmp_path: pathlib.Path, operation: s
             result = api.find_implementations(target.stem, target.name)
             assert [symbol.relative_path for symbol in result.symbols] == ["Child.m"]
 
+            # preserve the same evidence through selection, location projection and display filtering
+            retriever = _make_retriever_for_ls(ls)
+            named = retriever.find_implementing_symbols_with_status(target.stem, target.name)
+            positioned = ls.request_implementation_with_status(target.name, 0, 9)
+            filtered = retriever.find_implementing_symbols_by_location_with_status(
+                LanguageServerSymbolLocation(target.name, 0, 9), exclude_kinds=[SymbolKind.Class]
+            )
+            assert [loc["relativePath"] for loc in positioned.locations] == ["Child.m"]
+            assert filtered.symbols == []
+            assert named.coverage == positioned.coverage == filtered.coverage
+            assert named.coverage.status == "partial"
+            assert set(named.coverage.coverage_causes) == {"release_unavailable", "skipped_files"}
+            hidden = api.find_implementations(target.stem, target.name, exclude_kinds=[SymbolKind.Class])
+            assert hidden.symbols == []
+            assert hidden.completeness_warning == result.completeness_warning
+
         # distinguish dropped matches from rejected diagnostics without exposing their paths
         warning = result.completeness_warning
         assert warning is not None and "partial" in warning
@@ -1376,7 +1392,7 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
 
         # 1. Diamond Abstract method (many subclasses) -> single RPC, closed files stay closed, verified bodies
         run_res = retriever_a.find_implementing_symbols_with_status("Base/run", "Base.m", include_body=True)
-        assert run_res.status == "complete"
+        assert run_res.coverage.status == "complete"
         assert sorted(s.relative_path for s in run_res.symbols) == ["Diamond.m", "Left.m", "Right.m"]
         assert all(isinstance(s.source_snapshot, SymbolSourceSnapshot) for s in run_res.symbols)
         assert all(s.body is not None and "function y = run" in s.body for s in run_res.symbols)
@@ -1384,31 +1400,31 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
 
         # 2. Abstract property Base/Mode
         prop_res = retriever_a.find_implementing_symbols_with_status("Base/Mode", "Base.m")
-        assert prop_res.status == "complete"
+        assert prop_res.coverage.status == "complete"
         assert sorted(s.relative_path for s in prop_res.symbols) == ["Diamond.m", "FriendChild.m", "Left.m", "Right.m"]
         assert all(s.symbol_kind == SymbolKind.Property for s in prop_res.symbols)
 
         # 3. Access = {?FriendChild} excludes NonFriendChild
         helper_res = retriever_a.find_implementing_symbols_with_status("Base/helper", "Base.m")
-        assert helper_res.status == "complete"
+        assert helper_res.coverage.status == "complete"
         assert [s.relative_path for s in helper_res.symbols] == ["FriendChild.m"]
 
         # 4. Sealed method, Sealed class, and Constructor -> complete empty
         locked_res = retriever_a.find_implementing_symbols_with_status("Base/locked", "Base.m")
-        assert locked_res.status == "complete" and locked_res.symbols == []
+        assert locked_res.coverage.status == "complete" and locked_res.symbols == []
 
         sealed_res = retriever_a.find_implementing_symbols_with_status("SealedBase", "SealedBase.m")
-        assert sealed_res.status == "complete" and sealed_res.symbols == []
+        assert sealed_res.coverage.status == "complete" and sealed_res.symbols == []
 
         ctor_res = retriever_a.find_implementing_symbols_with_status("Base/Base", "Base.m")
-        assert ctor_res.status == "complete" and ctor_res.symbols == []
+        assert ctor_res.coverage.status == "complete" and ctor_res.symbols == []
 
         # 5. @ProtoBase prototype -> physical @ProtoBase/compute.m with declaration_role == "implementation"
         proto_auth = nav_a.resolve_implementations(
             nav_a.bind_name_target("@ProtoBase/ProtoBase.m", "ProtoBase/compute"),
             include_body=True,
         )
-        assert proto_auth.status == "complete"
+        assert proto_auth.coverage.status == "complete"
         assert isinstance(proto_auth.target, NavigationEntity)
         assert proto_auth.target.declaration_role == "prototype"
         assert len(proto_auth.implementations) == 1
@@ -1423,7 +1439,7 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
             BoundPositionTarget(source=ext_snap, position=NavigationPosition(line=0, character=20)),
             include_body=False,
         )
-        assert ext_res.status == "complete"
+        assert ext_res.coverage.status == "complete"
         assert isinstance(ext_res.target, ExternalNavigationTarget)
         assert ext_res.target.qualified_name == "CustomTestBase"
         assert [e.relative_path for e in ext_res.implementations] == ["ExtSub.m"]
@@ -1469,10 +1485,10 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
 
         # 9. retain SimpleChild when project rules exclude another implementation
         simple_res = retriever_a.find_implementing_symbols_with_status("SimpleBase/act", "SimpleBase.m")
-        assert simple_res.status == "partial"
+        assert simple_res.coverage.status == "partial"
         assert [s.relative_path for s in simple_res.symbols] == ["SimpleChild.m"]
-        assert len(simple_res.dropped_locations) == 1
-        assert simple_res.dropped_locations[0].reason == "ignored_path"
+        assert len(simple_res.coverage.dropped_locations) == 1
+        assert simple_res.coverage.dropped_locations[0].reason == "ignored_path"
 
         # 10. Structured target_not_found, target_ambiguous, target_incomplete -> ValueError
         with pytest.raises(ValueError, match="No matching symbol"):
@@ -1622,12 +1638,12 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
         flaky_res = nav_b.resolve_implementations(
             BoundPositionTarget(source=flaky_snap, position=NavigationPosition(line=0, character=22)),
         )
-        assert flaky_res.status == "partial"
-        assert "unresolved_superclasses" in flaky_res.coverage_causes
+        assert flaky_res.coverage.status == "partial"
+        assert "unresolved_superclasses" in flaky_res.coverage.coverage_causes
         assert flaky_res.target is None
         assert flaky_res.implementations == ()
-        assert len(flaky_res.unresolved_superclasses) == 1
-        diagnostic = flaky_res.unresolved_superclasses[0]
+        assert len(flaky_res.coverage.unresolved_superclasses) == 1
+        diagnostic = flaky_res.coverage.unresolved_superclasses[0]
         assert pathlib.Path(PathUtils.uri_to_path(diagnostic.subclass_uri)).resolve() == flaky_sub.resolve()
         assert (diagnostic.subclass_name, diagnostic.superclass_name) == ("FlakySub", "FlakyExt")
         assert diagnostic.reason.strip()
@@ -1636,17 +1652,17 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
         cycle_res = nav_b.resolve_implementations(
             nav_b.bind_name_target("CycleA.m", "CycleA"),
         )
-        assert cycle_res.status == "partial"
-        assert len(cycle_res.cycles) == 1
-        assert "CycleA" in cycle_res.cycles[0].classes and "CycleB" in cycle_res.cycles[0].classes
+        assert cycle_res.coverage.status == "partial"
+        assert len(cycle_res.coverage.cycles) == 1
+        assert "CycleA" in cycle_res.coverage.cycles[0].classes and "CycleB" in cycle_res.coverage.cycles[0].classes
 
         # 3. Cross-drive additional workspace root: ExtraChild preserved, generated/IgnoredExtra dropped as ignored_path
         cross_res = nav_b.resolve_implementations(
             nav_b.bind_name_target("BaseB.m", "BaseB"),
         )
-        assert cross_res.status == "partial"
+        assert cross_res.coverage.status == "partial"
         assert [pathlib.Path(e.absolute_path).resolve() for e in cross_res.implementations] == [extra_child.resolve()]
-        assert any(d.reason == "ignored_path" for d in cross_res.dropped_locations)
+        assert any(d.reason == "ignored_path" for d in cross_res.coverage.dropped_locations)
     finally:
         ls_b.stop()
 
@@ -1674,9 +1690,9 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
         ls_c.start()
         retriever_c = _make_retriever_for_ls(ls_c)
         disabled_res = retriever_c.find_implementing_symbols_with_status("Base/run", "Base.m")
-        assert disabled_res.status == "unsupported"
+        assert disabled_res.coverage.status == "unsupported"
         assert disabled_res.symbols == []
-        assert "index_workspace" in (disabled_res.reason or "")
+        assert "index_workspace" in (disabled_res.coverage.reason or "")
     finally:
         ls_c.stop()
 
@@ -1845,7 +1861,7 @@ def test_runtime_matlab_implementations_consistency_and_attempt_budget(tmp_path:
         ls_2a.start()
         retriever_2a = _make_retriever_for_ls(ls_2a)
         res_2a = retriever_2a.find_implementing_symbols_with_status("Base/run", "Base.m", include_body=True)
-        assert res_2a.status == "complete"
+        assert res_2a.coverage.status == "complete"
         assert [s.get_name_path() for s in res_2a.symbols] == ["Child/run"]
     finally:
         ls_2a.stop()
@@ -1932,7 +1948,7 @@ def test_runtime_matlab_implementations_consistency_and_attempt_budget(tmp_path:
         ls_3.start()
         retriever_3 = _make_retriever_for_ls(ls_3)
         res_3 = retriever_3.find_implementing_symbols_with_status("Base/run", "Base.m", include_body=False)
-        assert res_3.status == "complete"
+        assert res_3.coverage.status == "complete"
         by_file = {s.relative_path: s for s in res_3.symbols}
         child_sym = by_file["Child.m"]
         fresh_sym = by_file["FreshChild.m"]
