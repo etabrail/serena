@@ -96,7 +96,8 @@ def test_query_and_named_action_encode_the_same_selection(tmp_path: Path, patter
     server.send_request.return_value = {
         "outcome": "refused",
         "code": "unsupported",
-        "reason": "Unavailable",
+        "reasonCode": "unsupported_target",
+        "scan": "not_run",
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedCandidates": [],

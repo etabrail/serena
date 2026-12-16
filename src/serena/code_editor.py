@@ -1842,43 +1842,58 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         apply_res = self._apply_workspace_edit_plan(lang_server, WorkspaceEditPlan(workspace_edit=workspace_edit))
         return len(apply_res.executed_operations)
 
-    def _format_mutation_refusal(self, name_path: str, refusal: RenameRefusal | SafeDeleteRefusal) -> str:
-        """Describe a refused mutation with confirmed conflicts and evidence of incomplete coverage."""
+    @staticmethod
+    def _format_mutation_refusal(name_path: str, refusal: RenameRefusal | SafeDeleteRefusal) -> str:
+        """Report the decision and count all evidence before selecting admitted examples."""
         action = "rename" if isinstance(refusal, RenameRefusal) else "delete"
-        collisions = refusal.collisions[:5] if isinstance(refusal, RenameRefusal) else ()
-        heading = f"Cannot safely {action} {name_path} ({refusal.code})."
-        if all(collision.message != refusal.reason for collision in collisions):
-            heading += f" {refusal.reason}"
-        details = [heading]
+        details = [f"Cannot safely {action} {name_path} ({refusal.code}). {refusal.reason}"]
+        if refusal.scan == "not_run":
+            details.append("Reference scan did not run.")
+        elif refusal.scan == "partial" and refusal.reason_code != "references_incomplete":
+            details.append("Reference scan was partial.")
 
-        # identify confirmed conflicts even if other sites remain unresolved
-        if isinstance(refusal, SafeDeleteRefusal) and refusal.blocking_references:
+        def heading(label: str, count: int, hidden: int) -> str:
+            return f"{label} ({count + hidden})" + (f" hidden={hidden}" if hidden else "")
+
+        # preserve the refusal even when project rules withhold every blocker
+        hidden = len(refusal.dropped_conflicts)
+        if isinstance(refusal, SafeDeleteRefusal) and (refusal.blocking_references or hidden):
+            label = heading("Blocking references", len(refusal.blocking_references), hidden)
             file_to_lines: dict[str, list[int]] = defaultdict(list)
             for ref in refusal.blocking_references:
-                path = ref["relativePath"] or ref["absolutePath"]
-                file_to_lines[path].append(ref["range"]["start"]["line"])
-            details.append(
-                f"Blocking references ({len(refusal.blocking_references)}) by zero-based line {json.dumps(dict(file_to_lines), ensure_ascii=False)}"
-            )
-        if isinstance(refusal, RenameRefusal) and refusal.collisions:
-            details.append(f"Collisions ({len(refusal.collisions)}) by zero-based line")
-            for collision in collisions:
-                absolute_path = PathUtils.uri_to_path(collision.uri)
-                location = PathUtils.get_relative_path(absolute_path, self.project_root) or absolute_path
+                file_to_lines[ref.relative_path].append(ref.range.start.line)
+            if file_to_lines:
+                label += f" by zero-based line {json.dumps(file_to_lines, ensure_ascii=False)}"
+            details.append(label)
+        if isinstance(refusal, RenameRefusal) and (refusal.collisions or hidden):
+            label = heading("Collisions", len(refusal.collisions), hidden)
+            examples = refusal.collisions[:5]
+            if any(c.range is not None for c in examples):
+                label += " by zero-based line"
+            details.append(label)
+            for collision in examples:
+                location = collision.relative_path
                 if collision.range is not None:
-                    location += f":{collision.range['start']['line']}"
-                details.append(f"[{collision.kind}] {location} {collision.message}")
+                    location += f":{collision.range.start.line}"
+                if collision.related_path is not None:
+                    location += f" (also {collision.related_path})"
+                expression = f" ({collision.expression})" if collision.expression else ""
+                details.append(f"[{collision.kind}] {location} {collision.message}{expression}")
 
-        # show search limitations independently of the confirmed locations
-        if refusal.failed_files:
-            details.append(f"Failed files ({len(refusal.failed_files)}) {', '.join(refusal.failed_files[:5])}")
-        if refusal.skipped_files:
-            details.append(f"Skipped files ({len(refusal.skipped_files)}) {', '.join(refusal.skipped_files[:5])}")
-        if refusal.unresolved_candidates:
-            candidate = refusal.unresolved_candidates[0]
-            details.append(
-                f"Unresolved candidates ({len(refusal.unresolved_candidates)}) including {candidate.expression}. {candidate.reason}"
-            )
+        # keep diagnostic totals separate from confirmed conflicts
+        for label, paths, dropped in (
+            ("Failed files", refusal.failed_files, refusal.hidden_count("failed_files")),
+            ("Skipped files", refusal.skipped_files, refusal.hidden_count("skipped_files")),
+        ):
+            if paths or dropped:
+                details.append(heading(label, len(paths), dropped) + (f" {', '.join(paths[:5])}" if paths else ""))
+        hidden = refusal.hidden_count("unresolved_candidates")
+        if refusal.unresolved_candidates or hidden:
+            label = heading("Unresolved candidates", len(refusal.unresolved_candidates), hidden)
+            if refusal.unresolved_candidates:
+                candidate = refusal.unresolved_candidates[0]
+                label += f" including {candidate.expression}. {candidate.reason}"
+            details.append(label)
         return "\n".join(details)
 
     def apply_safe_delete_plan(

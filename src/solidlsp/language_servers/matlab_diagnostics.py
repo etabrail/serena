@@ -1,14 +1,15 @@
-"""Workspace file diagnostics from MATLAB analysis requests."""
+"""Admission of file and candidate diagnostics from MATLAB requests."""
 
 # SPDX-License-Identifier: MIT
 
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Protocol
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeVar
 
-from solidlsp.navigation import DroppedLocationReason, DroppedNavigationDiagnostic
+from solidlsp.navigation import DroppedLocationReason, DroppedNavigationDiagnostic, NavigationUnresolvedCandidate
 
 if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
@@ -58,3 +59,27 @@ class MatlabFileDiagnostics:
         failed = paths(failed_files, "failed_files")
         skipped = paths(skipped_files, "skipped_files")
         return cls(failed_files=failed, skipped_files=skipped, dropped=tuple(dropped))
+
+
+_Candidate = TypeVar("_Candidate", bound=NavigationUnresolvedCandidate)
+
+
+@dataclass(frozen=True, kw_only=True)
+class MatlabCandidateDiagnostics(Generic[_Candidate]):
+    """Possible references admitted by project rules and path-free rejection records."""
+
+    admitted: tuple[_Candidate, ...]
+    dropped: tuple[DroppedNavigationDiagnostic, ...]
+
+    @classmethod
+    def admit(cls, ls: MatlabLanguageServer, candidates: Sequence[_Candidate]) -> MatlabCandidateDiagnostics[_Candidate]:
+        """Apply project rules before retaining a candidate's expression and explanation."""
+        admitted: list[_Candidate] = []
+        dropped: list[DroppedNavigationDiagnostic] = []
+        for candidate in candidates:
+            _absolute, path, reason = ls._normalize_workspace_file_uri(candidate.uri, require_exists=True)
+            if reason is not None or path is None:
+                dropped.append(DroppedNavigationDiagnostic(kind="unresolved_candidates", reason=reason or "invalid_item"))
+                continue
+            admitted.append(replace(candidate, relative_path=path, reason=ls._sanitize_reference_reason_text(candidate.reason)))
+        return cls(admitted=tuple(admitted), dropped=tuple(dropped))

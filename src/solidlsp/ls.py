@@ -80,6 +80,7 @@ from solidlsp.navigation import (
     LocalDefinitionCandidate,
     NavigationDefinitionCandidate,
     NavigationPosition,
+    NavigationRange,
     NavigationUnresolvedCandidate,
     ReferenceCompletenessStatus,
     ReferenceCoverage,
@@ -128,17 +129,6 @@ SymbolQueryScopeKind = Literal["workspace", "directory", "file"]
 SymbolQueryView = Literal["physical", "logical"]
 SymbolMatchMode = Literal["exact", "suffix", "substring", "anchored_substring"]
 DefinitionResolutionStatus = Literal["resolved", "external", "ambiguous", "unsupported", "not_found"]
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class UnresolvedReferenceCandidate:
-    """A possible reference that the mutation planner could not resolve."""
-
-    uri: str
-    range: ls_types.Range
-    expression: str
-    reason: str
-    relative_path: str | None = None
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -639,25 +629,54 @@ class MutationPlan(WorkspaceEditPlan):
     summary: str | None = None
 
 
+MutationDecision = Literal["partial", "unsupported", "rejected"]
+ReferenceScan = Literal["not_run", "partial", "complete"]
+
+
+@dataclass(frozen=True, kw_only=True)
+class MutationCandidate(NavigationUnresolvedCandidate):
+    """A possible reference and its structured cause in a refused operation."""
+
+    cause: str
+
+
 @dataclass(frozen=True, kw_only=True)
 class MutationRefusal:
     """The decision and evidence for an operation that cannot proceed."""
 
-    code: Literal["partial", "unsupported", "rejected"]
+    code: MutationDecision
+    reason_code: str
     reason: str
+    scan: ReferenceScan
     failed_files: tuple[str, ...] = ()
     skipped_files: tuple[str, ...] = ()
-    unresolved_candidates: tuple[UnresolvedReferenceCandidate, ...] = ()
+    unresolved_candidates: tuple[MutationCandidate, ...] = ()
+    dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
+    dropped_conflicts: tuple[DroppedLocationReason, ...] = ()
+
+    def hidden_count(self, kind: Literal["failed_files", "skipped_files", "unresolved_candidates"]) -> int:
+        """Count withheld diagnostics independently of the examples selected for display."""
+        return sum(item.kind == kind for item in self.dropped_diagnostics)
+
+
+@dataclass(frozen=True, kw_only=True)
+class BlockingReference:
+    """A confirmed blocking site admitted by the project."""
+
+    relative_path: str
+    range: NavigationRange
 
 
 @dataclass(frozen=True, kw_only=True)
 class RenameCollision:
     """A confirmed conflict with a proposed rename."""
 
-    uri: str
+    relative_path: str
     kind: str
     message: str
-    range: ls_types.Range | None = None
+    range: NavigationRange | None = None
+    related_path: str | None = None
+    expression: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -671,7 +690,7 @@ class RenameRefusal(MutationRefusal):
 class SafeDeleteRefusal(MutationRefusal):
     """A refused deletion, including references that would survive the deletion."""
 
-    blocking_references: tuple[ls_types.Location, ...] = ()
+    blocking_references: tuple[BlockingReference, ...] = ()
 
 
 @dataclass(frozen=True)

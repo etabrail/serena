@@ -5,13 +5,12 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from solidlsp import ls_types
-from solidlsp.ls import MutationPlan, MutationPlanToken, RenameCollision, RenameRefusal, SafeDeleteRefusal, UnresolvedReferenceCandidate
+from solidlsp.language_servers.matlab_refusal import MatlabMutationRefusal
+from solidlsp.ls import MutationPlan, MutationPlanToken, RenameRefusal, SafeDeleteRefusal
 from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.ls_utils import PathUtils
 from solidlsp.navigation import AuthoritativeMutations, BoundSymbolTarget
 
 if TYPE_CHECKING:
@@ -23,26 +22,18 @@ class MatlabAuthoritativeMutations(AuthoritativeMutations):
     """Plans a mutation against a specific source revision in one server request."""
 
     _METHOD = "matlab/planMutation"
-    _REFUSAL_FIELDS = frozenset({"outcome", "code", "reason", "failedFiles", "skippedFiles", "unresolvedCandidates"})
 
     def __init__(self, language_server: MatlabLanguageServer, navigation: MatlabAuthoritativeNavigation) -> None:
         self._ls = language_server
         self._navigation = navigation
+        self._refusals = MatlabMutationRefusal(language_server, self._METHOD)
 
     def plan_rename(self, target: BoundSymbolTarget, new_name: str) -> MutationPlan | RenameRefusal:
-        if not self._ls._require_protocol_session().index_workspace:
-            return RenameRefusal(
-                code="unsupported", reason="MATLAB workspace indexing (index_workspace) is disabled. Rename is unavailable."
-            )
         if not isinstance(new_name, str) or not new_name.strip():
             raise ValueError("new_name must be a non-blank string.")
         return self._plan(target, "rename", new_name=new_name)
 
     def plan_safe_delete(self, target: BoundSymbolTarget) -> MutationPlan | SafeDeleteRefusal:
-        if not self._ls._require_protocol_session().index_workspace:
-            return SafeDeleteRefusal(
-                code="unsupported", reason="MATLAB workspace indexing (index_workspace) is disabled. Safe delete is unavailable."
-            )
         return self._plan(target, "safeDelete")
 
     @overload
@@ -54,6 +45,9 @@ class MatlabAuthoritativeMutations(AuthoritativeMutations):
     def _plan(
         self, target: BoundSymbolTarget, operation: Literal["rename", "safeDelete"], *, new_name: str | None = None
     ) -> MutationPlan | RenameRefusal | SafeDeleteRefusal:
+        if not self._ls._require_protocol_session().index_workspace:
+            return self._refusals.indexing_disabled(operation)
+
         # submit a single request against the selected revision
         if not isinstance(target, BoundSymbolTarget):
             raise TypeError("Expected a source-bound MATLAB symbol target.")
@@ -75,34 +69,7 @@ class MatlabAuthoritativeMutations(AuthoritativeMutations):
         if outcome != "refused":
             raise self._invalid(f"unknown outcome {outcome!r}")
 
-        # retain proven conflicts independently of incomplete analysis
-        evidence = "collisions" if operation == "rename" else "blockingReferences"
-        if payload.keys() != self._REFUSAL_FIELDS | {evidence}:
-            raise self._invalid(f"invalid fields for {operation} refusal")
-        code = payload["code"]
-        if code not in ("partial", "unsupported", "rejected"):
-            raise self._invalid(f"unknown refusal code {code!r}")
-        reason = self._non_blank(payload["reason"], "reason")
-        failed = self._paths(payload, "failedFiles")
-        skipped = self._paths(payload, "skippedFiles")
-        unresolved = self._parse_unresolved_candidates(payload["unresolvedCandidates"])
-        if operation == "rename":
-            return RenameRefusal(
-                code=code,
-                reason=reason,
-                failed_files=failed,
-                skipped_files=skipped,
-                unresolved_candidates=unresolved,
-                collisions=self._parse_rename_collisions(payload["collisions"]),
-            )
-        return SafeDeleteRefusal(
-            code=code,
-            reason=reason,
-            failed_files=failed,
-            skipped_files=skipped,
-            unresolved_candidates=unresolved,
-            blocking_references=self._parse_blocking_references(payload["blockingReferences"]),
-        )
+        return self._refusals.decode(payload, operation)
 
     @classmethod
     def _invalid(cls, detail: str) -> SolidLSPException:
@@ -118,9 +85,6 @@ class MatlabAuthoritativeMutations(AuthoritativeMutations):
     def _require_allowed(cls, payload: dict[str, Any], allowed: set[str] | frozenset[str]) -> None:
         if extra := payload.keys() - allowed:
             raise cls._invalid(f"unexpected fields {extra!r}")
-
-    def _paths(self, payload: dict[str, Any], name: str) -> tuple[str, ...]:
-        return tuple(self._ls._MatlabWireValidators._parse_string_list(payload[name], name, allow_none=False, rpc_name=self._METHOD))
 
     @classmethod
     def _digest(cls, value: object, name: str) -> str:
@@ -199,68 +163,3 @@ class MatlabAuthoritativeMutations(AuthoritativeMutations):
             self._ls._MatlabWireValidators._validate_lsp_range(
                 edit["range"], "documentChanges.edits", rpc_name=self._METHOD, exact_keys=True
             )
-
-    @classmethod
-    def _diagnostic_records(cls, value: object, name: str) -> Iterator[dict[str, object]]:
-        """Validate the container and object shape of a refusal evidence array."""
-        if not isinstance(value, list):
-            raise cls._invalid(f"{name} must be a list")
-        for item in value:
-            if not isinstance(item, dict):
-                raise cls._invalid(f"{name} must contain objects")
-            yield cast(dict[str, object], item)
-
-    def _parse_unresolved_candidates(self, value: object) -> tuple[UnresolvedReferenceCandidate, ...]:
-        parsed: list[UnresolvedReferenceCandidate] = []
-        for item in self._diagnostic_records(value, "unresolvedCandidates"):
-            if item.keys() != {"uri", "range", "expression", "reason"}:
-                raise self._invalid("malformed unresolved candidate")
-            parsed.append(
-                UnresolvedReferenceCandidate(
-                    uri=self._non_blank(item["uri"], "candidate URI"),
-                    expression=self._non_blank(item["expression"], "candidate expression"),
-                    reason=self._non_blank(item["reason"], "candidate reason"),
-                    range=self._ls._MatlabWireValidators._validate_lsp_range(
-                        item["range"], "unresolvedCandidates", rpc_name=self._METHOD, exact_keys=True
-                    ),
-                )
-            )
-        return tuple(parsed)
-
-    def _parse_blocking_references(self, value: object) -> tuple[ls_types.Location, ...]:
-        parsed: list[ls_types.Location] = []
-        for item in self._diagnostic_records(value, "blockingReferences"):
-            if item.keys() != {"uri", "range"}:
-                raise self._invalid("malformed blocking reference")
-            uri = self._non_blank(item["uri"], "blocking reference URI")
-            absolute_path = PathUtils.uri_to_path(uri)
-            parsed.append(
-                ls_types.Location(
-                    uri=uri,
-                    range=self._ls._MatlabWireValidators._validate_lsp_range(
-                        item["range"], "blockingReferences", rpc_name=self._METHOD, exact_keys=True
-                    ),
-                    absolutePath=absolute_path,
-                    relativePath=PathUtils.get_relative_path(absolute_path, self._ls.repository_root_path),
-                )
-            )
-        return tuple(parsed)
-
-    def _parse_rename_collisions(self, value: object) -> tuple[RenameCollision, ...]:
-        parsed: list[RenameCollision] = []
-        for item in self._diagnostic_records(value, "collisions"):
-            self._require_allowed(item, {"uri", "range", "kind", "message"})
-            location = None
-            if "range" in item:
-                location = self._ls._MatlabWireValidators._validate_lsp_range(
-                    item["range"], "collisions", rpc_name=self._METHOD, exact_keys=True
-                )
-            parsed.append(
-                RenameCollision(
-                    uri=self._non_blank(item.get("uri"), "collision URI"),
-                    kind=self._non_blank(item.get("kind"), "collision kind"),
-                    message=self._non_blank(item.get("message"), "collision message"),
-                    range=location,
-                )
-            )
-        return tuple(parsed)

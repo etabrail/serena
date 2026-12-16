@@ -346,7 +346,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 30}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 31}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -2175,7 +2175,9 @@ def test_matlab_mutation_rejects_inconsistent_source_identity(tmp_path: pathlib.
     server.send_request.assert_not_called()
 
 
-@pytest.mark.parametrize("field", ["code", "reason", "blockingReferences", "failedFiles", "skippedFiles", "unresolvedCandidates"])
+@pytest.mark.parametrize(
+    "field", ["code", "reasonCode", "scan", "blockingReferences", "failedFiles", "skippedFiles", "unresolvedCandidates"]
+)
 def test_matlab_safe_delete_requires_complete_refusal(tmp_path: pathlib.Path, field: str) -> None:
     """Each refusal identifies its cause and all available evidence, including empty collections."""
     ls, server, root = _setup_mutation_server(tmp_path)
@@ -2184,7 +2186,8 @@ def test_matlab_safe_delete_requires_complete_refusal(tmp_path: pathlib.Path, fi
     payload: dict[str, Any] = {
         "outcome": "refused",
         "code": "unsupported",
-        "reason": "Constructor deletion is forbidden.",
+        "reasonCode": "constructor_only_delete",
+        "scan": "complete",
         "blockingReferences": [],
         "failedFiles": [],
         "skippedFiles": [],
@@ -2397,15 +2400,16 @@ def test_matlab_plan_rejects_unknown_diagnostic_fields(tmp_path: pathlib.Path, f
         "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}},
     }
     if field == "collisions":
-        record.update(kind="builtin_shadowing", message="Name already in use")
+        record.update(kind="builtin_shadowing")
     elif field == "unresolvedCandidates":
-        record.update(expression="demo", reason="Unknown binding")
+        record.update(expression="demo", cause="unverified_reference")
     nested = record if extra_at == "record" else record["range"]["start"]
     nested["extra"] = True
     payload: dict[str, Any] = {
         "outcome": "refused",
         "code": "partial",
-        "reason": "Cannot verify target",
+        "reasonCode": "references_incomplete",
+        "scan": "partial",
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedCandidates": [],
@@ -2421,6 +2425,74 @@ def test_matlab_plan_rejects_unknown_diagnostic_fields(tmp_path: pathlib.Path, f
             ls.get_authoritative_mutations().plan_safe_delete(target)
 
 
+def test_matlab_rename_checks_both_paths_of_each_collision(tmp_path: pathlib.Path) -> None:
+    """A visible declaration can conflict with files in both admitted and ignored folders."""
+    ls, server, root = _setup_mutation_server(tmp_path)
+    target = root / "demo.m"
+    target.write_bytes(b"function demo()\nend\n")
+    cast(Any, ls).is_ignored_path = lambda path, **_kwargs: pathlib.Path(path).parts[0] == "ignored"
+    conflicts = [root / folder / "helper.m" for folder in ("ignored", "visible")]
+    for conflict in conflicts:
+        conflict.parent.mkdir()
+        conflict.write_bytes(b"function helper()\nend\n")
+
+    # report each competing path as a separate collision with no source range
+    server.send_request.return_value = {
+        "outcome": "refused",
+        "code": "rejected",
+        "reasonCode": "rename_collision",
+        "scan": "complete",
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+        "collisions": [{"uri": target.as_uri(), "kind": "path_shadowing", "relatedUri": conflict.as_uri()} for conflict in conflicts],
+    }
+    result = ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, target.name), "helper")
+    assert isinstance(result, RenameRefusal)
+    assert result.code == "rejected"
+    assert result.dropped_conflicts == ("ignored_path",)
+    (collision,) = result.collisions
+    assert collision.relative_path == target.name
+    assert collision.related_path == os.path.join("visible", "helper.m")
+
+
+def test_matlab_refusal_requires_a_known_candidate_cause(tmp_path: pathlib.Path) -> None:
+    """The client can explain a partial scan only with a recognized cause."""
+    ls, server, root = _setup_mutation_server(tmp_path)
+    target = root / "demo.m"
+    target.write_bytes(b"function demo()\nend\n")
+    caller = root / "caller.m"
+    caller.write_bytes(b"demo();\n")
+    candidate = {
+        "uri": caller.as_uri(),
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}},
+        "expression": "demo",
+    }
+    refusal = {
+        "outcome": "refused",
+        "code": "partial",
+        "reasonCode": "references_incomplete",
+        "scan": "partial",
+        "failedFiles": [],
+        "skippedFiles": [],
+        "blockingReferences": [],
+    }
+    planner = ls.get_authoritative_mutations()
+    position = _mutation_position(ls, target.name)
+    server.send_request.return_value = {**refusal, "unresolvedCandidates": [{**candidate, "cause": "unverified_reference"}]}
+    result = planner.plan_safe_delete(position)
+    assert isinstance(result, SafeDeleteRefusal)
+    assert result.scan == "partial"
+    (retained,) = result.unresolved_candidates
+    assert retained.relative_path == caller.name and retained.expression == "demo"
+    assert retained.cause == "unverified_reference"
+
+    for details in ({"cause": "unknown"}, {"reason": "Unknown binding"}):
+        server.send_request.return_value = {**refusal, "unresolvedCandidates": [{**candidate, **details}]}
+        with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation"):
+            planner.plan_safe_delete(position)
+
+
 def test_matlab_plan_rename_surfaces_collisions_and_rejects_malformed_payloads(tmp_path: pathlib.Path) -> None:
     ls, server, root = _setup_mutation_server(tmp_path)
     old_file = root / "oldFn.m"
@@ -2433,13 +2505,13 @@ def test_matlab_plan_rename_surfaces_collisions_and_rejects_malformed_payloads(t
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedCandidates": [],
-        "reason": 'Target name "disp" shadows a MATLAB built-in function.',
+        "reasonCode": "rename_collision",
+        "scan": "complete",
         "collisions": [
             {
                 "uri": old_file.as_uri(),
                 "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 14}},
                 "kind": "builtin_shadowing",
-                "message": "MATLAB built-in disp shadows rename destination.",
             }
         ],
     }
@@ -2447,11 +2519,12 @@ def test_matlab_plan_rename_surfaces_collisions_and_rejects_malformed_payloads(t
     result = ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, "oldFn.m"), "disp")
     assert isinstance(result, RenameRefusal)
     assert result.code == "rejected"
-    assert result.reason == refusal["reason"]
+    assert result.reason_code == "rename_collision"
+    assert result.scan == "complete"
     (collision,) = result.collisions
     assert collision.kind == "builtin_shadowing"
-    assert collision.uri == old_file.as_uri()
-    assert collision.range is not None and collision.range["start"] == {"line": 0, "character": 9}
+    assert collision.relative_path == old_file.name
+    assert collision.range is not None and collision.range.start == NavigationPosition(line=0, character=9)
 
     # reject contradictory plans and incomplete refusals
     valid_token = {"planId": "p1", "editDigest": "a" * 64, "touchedFileHashes": {}}
@@ -2477,7 +2550,7 @@ def test_matlab_plan_rename_surfaces_collisions_and_rejects_malformed_payloads(t
         {"outcome": "planned", "reason": "nope", "workspaceEdit": valid_edit, "planToken": valid_token},
         {
             "outcome": "planned",
-            "collisions": [{"uri": old_file.as_uri(), "kind": "x", "message": "y"}],
+            "collisions": refusal["collisions"],
             "workspaceEdit": valid_edit,
             "planToken": valid_token,
         },
@@ -2553,7 +2626,11 @@ def test_matlab_plan_rename_surfaces_collisions_and_rejects_malformed_payloads(t
         {**refusal, "summary": None},
         {**refusal, "summary": "unexpected"},
         {**refusal, "code": "complete"},
-        {**refusal, "reason": " "},
+        {**refusal, "reasonCode": "unknown"},
+        {**refusal, "scan": "unknown"},
+        {**refusal, "reason": "Unexpected free text"},
+        {**refusal, "collisions": [{"uri": old_file.as_uri(), "kind": "unknown"}]},
+        {**refusal, "collisions": [{"uri": old_file.as_uri(), "kind": "builtin_shadowing", "message": "Unexpected free text"}]},
         {**refusal, "failedFiles": None},
         {**refusal, "skippedFiles": None},
         {**refusal, "unresolvedCandidates": None},

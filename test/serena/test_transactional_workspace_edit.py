@@ -611,7 +611,8 @@ def test_matlab_safe_delete_capability_gate_and_strict_schema_validation(tmp_pat
     refused = {
         "outcome": "refused",
         "code": "unsupported",
-        "reason": "Constructor deletion is forbidden",
+        "reasonCode": "constructor_only_delete",
+        "scan": "complete",
         "blockingReferences": [],
         "failedFiles": [],
         "skippedFiles": [],
@@ -624,6 +625,7 @@ def test_matlab_safe_delete_capability_gate_and_strict_schema_validation(tmp_pat
         {**refused, "workspaceEdit": planned["workspaceEdit"]},
         {**refused, "planToken": planned["planToken"]},
         {**refused, "collisions": []},
+        {**{k: v for k, v in refused.items() if k not in ("reasonCode", "scan")}, "reason": "Constructor deletion is forbidden"},
     ):
         server.send_request.return_value = bad
         with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation"):
@@ -634,18 +636,19 @@ def test_matlab_safe_delete_capability_gate_and_strict_schema_validation(tmp_pat
     contract_refusal = _safe_delete_at_declaration(ls, "unused.m")
     assert isinstance(contract_refusal, SafeDeleteRefusal)
     assert contract_refusal.code == "unsupported"
-    assert contract_refusal.reason == "Constructor deletion is forbidden"
+    assert contract_refusal.reason_code == "constructor_only_delete"
+    assert contract_refusal.scan == "complete"
 
     server.send_request.return_value = {
         **refused,
         "code": "rejected",
-        "reason": "The symbol has references",
+        "reasonCode": "blocking_references",
         "blockingReferences": [blocker],
     }
     refused_with_references = _safe_delete_at_declaration(ls, "unused.m")
     assert isinstance(refused_with_references, SafeDeleteRefusal)
     assert refused_with_references.code == "rejected"
-    assert refused_with_references.reason == "The symbol has references"
+    assert refused_with_references.reason_code == "blocking_references"
     assert len(refused_with_references.blocking_references) == 1
 
     # InitializeParams advertises workspace.workspaceEdit documentChanges + delete + retryOnContentModified

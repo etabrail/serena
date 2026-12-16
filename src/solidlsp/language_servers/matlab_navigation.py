@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 from urllib.parse import unquote, urlparse
 
-from solidlsp.language_servers.matlab_diagnostics import MatlabFileDiagnostics
+from solidlsp.language_servers.matlab_diagnostics import MatlabCandidateDiagnostics, MatlabFileDiagnostics
 from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls import (
@@ -1273,23 +1273,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
         # admit diagnostic metadata separately from confirmed matches
         diagnostics = MatlabFileDiagnostics.admit(self._ls, analysis.failed_files, analysis.skipped_files)
-        dropped_diagnostics = list(diagnostics.dropped)
-
-        normalized_candidates: list[NavigationUnresolvedCandidate] = []
-        for cand in unresolved_candidates:
-            _abs, rel_path, drop_reason = self._ls._normalize_workspace_file_uri(cand.uri, require_exists=True)
-            if drop_reason is not None or rel_path is None:
-                dropped_diagnostics.append(DroppedNavigationDiagnostic(kind="unresolved_candidates", reason=drop_reason or "invalid_item"))
-                continue
-            normalized_candidates.append(
-                NavigationUnresolvedCandidate(
-                    uri=cand.uri,
-                    relative_path=rel_path,
-                    range=cand.range,
-                    expression=cand.expression,
-                    reason=self._ls._sanitize_reference_reason_text(cand.reason),
-                )
-            )
+        candidates = MatlabCandidateDiagnostics.admit(self._ls, unresolved_candidates)
 
         # share verified text and owner bodies within each admitted revision
         for uri, sites in sites_by_uri.items():
@@ -1332,10 +1316,10 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             symbol_scope=symbol_scope,
             reason=analysis.unsupported_reason,
             coverage_causes=coverage_causes,
-            dropped_diagnostics=tuple(dropped_diagnostics),
+            dropped_diagnostics=diagnostics.dropped + candidates.dropped,
             failed_files=diagnostics.failed_files,
             skipped_files=diagnostics.skipped_files,
-            unresolved_candidates=tuple(normalized_candidates),
+            unresolved_candidates=candidates.admitted,
             unresolved_owners=tuple(occ for occ in occurrences_out if occ.owner is None),
             dropped_locations=tuple(dropped_locations),
         )

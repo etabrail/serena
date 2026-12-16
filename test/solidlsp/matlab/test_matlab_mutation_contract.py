@@ -156,10 +156,8 @@ def _caller_code_info(name: str, end_line: int, references: list[dict[str, Any]]
     return info
 
 
-@pytest.mark.parametrize("coverage", ["complete", "partial"])
-@pytest.mark.parametrize("operation", ["rename", "safeDelete"])
-def test_runtime_matlab_mutation_evidence(tmp_path: Path, operation: str, coverage: str) -> None:
-    """A conditional import must preserve confirmed conflicts in the same planning response."""
+def _mutation_refusal(tmp_path: Path, operation: str, case: str) -> str:
+    """Request one mutation and verify that the refusal leaves the selected file unchanged."""
     _, harness, package = _resolve_server_repo_and_harness()
     root = tmp_path / "repo"
     target = root / "+pkgA" / "sharedFn.m"
@@ -170,15 +168,33 @@ def test_runtime_matlab_mutation_evidence(tmp_path: Path, operation: str, covera
         path.write_bytes(source.encode())
         files.append({"uri": path.as_uri(), "source": source, "lifecycleState": "closed", **details})
 
-    # distinguish direct calls from literal dispatch
+    def add_literal(path: Path) -> None:
+        add_file(
+            path,
+            f"function {path.stem}()\n    feval('pkgA.sharedFn');\nend\n",
+            codeInfo=_caller_code_info(path.stem, 2, [_make_raw_ident(1, 4, "feval")], []),
+        )
+
+    # keep the additional workspace in the analysis even when Serena excludes its callers
+    extra = tmp_path / "extra"
+    callers = root
+    folders = [root.as_uri()]
+    if case not in ("complete", "partial"):
+        callers = extra / "ignored"
+        callers.mkdir(parents=True)
+        folders.append(extra.as_uri())
     add_file(target, "function sharedFn()\nend\n", pkg="pkgA")
-    add_file(root / "caller.m", "function caller()\n    pkgA.sharedFn();\nend\n")
-    add_file(
-        root / "dynamicCaller.m",
-        "function dynamicCaller()\n    feval('pkgA.sharedFn');\nend\n",
-        codeInfo=_caller_code_info("dynamicCaller", 2, [_make_raw_ident(1, 4, "feval")], []),
-    )
-    if coverage == "partial":
+    if case == "limit":
+        for index in range(5):
+            add_literal(callers / f"dynamicCaller{index}.m")
+        add_literal(root / "visibleCaller.m")
+    else:
+        if case != "hidden-only":
+            add_file(root / "caller.m", "function caller()\n    pkgA.sharedFn();\nend\n")
+        add_literal(callers / "dynamicCaller.m")
+    if case == "skipped":
+        add_file(callers / "hiddenLarge.m", "x = 1;\n" * 100, markSkipped="File exceeds maxFileSizeForAnalysis.")
+    if case in ("partial", "conditional"):
         # the import and subsequent bare call both depend on the branch
         info = _caller_code_info("condCaller", 5, [_make_raw_ident(2, 8, "import"), _make_raw_ident(4, 4, "sharedFn")], ["flag"])
         info["conditionalBlocks"] = [
@@ -190,7 +206,7 @@ def test_runtime_matlab_mutation_evidence(tmp_path: Path, operation: str, covera
             }
         ]
         add_file(
-            root / "condCaller.m",
+            callers / "condCaller.m",
             "function condCaller(flag)\n    if flag\n        import pkgA.sharedFn\n    end\n    sharedFn();\nend\n",
             codeInfo=info,
         )
@@ -201,31 +217,80 @@ def test_runtime_matlab_mutation_evidence(tmp_path: Path, operation: str, covera
         repo_root=root,
         fixture_payload={
             "workspaceRootUri": root.as_uri(),
+            "workspaceFolderUris": folders,
             "indexWorkspace": True,
             "files": files,
             "pathMap": {"pkgA.sharedFn": target.as_uri()},
         },
         stdio_harness=harness,
         server_package_json=package,
+        ignored_paths=["ignored/**"] if case not in ("complete", "partial", "admitted") else [],
     )
     try:
         ls.start()
         api = _make_navigation_api(ls)
         if operation == "rename":
             message = api.rename_symbol("sharedFn", "+pkgA/sharedFn.m", "movedFn")
-            assert "Collisions (1)" in message and "string_dispatch_reference" in message, message
-            assert message.count("Literal string-dispatch reference") == 1, message
-            assert "zero-based" in message and "dynamicCaller.m:1" in message, message
         else:
             message = api.safe_delete_symbol("sharedFn", "+pkgA/sharedFn.m")
-            assert "Blocking references (2)" in message and "caller.m" in message and "dynamicCaller.m" in message, message
-        if coverage == "partial":
-            assert "partial" in message and "Unresolved candidates (2)" in message, message
-        else:
-            assert "rejected" in message, message
         assert target.read_bytes() == b"function sharedFn()\nend\n"
     finally:
         ls.stop()
     stats = json.loads(stats_path.read_text(encoding="utf-8"))
     assert stats["rpcCounts"] == {"matlab/planMutation": 1}
     assert stats["planningAttempts"] == [1]
+    return message
+
+
+@pytest.mark.parametrize("coverage", ["complete", "partial"])
+@pytest.mark.parametrize("operation", ["rename", "safeDelete"])
+def test_runtime_matlab_mutation_evidence(tmp_path: Path, operation: str, coverage: str) -> None:
+    """A conditional import must preserve confirmed conflicts in the same planning response."""
+    message = _mutation_refusal(tmp_path, operation, coverage)
+    if operation == "rename":
+        assert "Collisions (1)" in message and "string_dispatch_reference" in message, message
+        assert message.count("Literal string-dispatch reference") == 1, message
+        assert "zero-based" in message and "dynamicCaller.m:1" in message, message
+    else:
+        assert "Blocking references (2)" in message and "caller.m" in message and "dynamicCaller.m" in message, message
+    if coverage == "partial":
+        assert "partial" in message and "Unresolved candidates (2)" in message, message
+    else:
+        assert "rejected" in message, message
+
+
+@pytest.mark.parametrize("case", ["admitted", "mixed", "hidden-only", "conditional", "skipped", "limit"])
+@pytest.mark.parametrize("operation", ["rename", "safeDelete"])
+def test_runtime_matlab_mutation_admission(tmp_path: Path, operation: str, case: str) -> None:
+    """Project rules control which evidence the editor can show for a refused mutation."""
+    message = _mutation_refusal(tmp_path, operation, case)
+    conflicts = "Collisions" if operation == "rename" else "Blocking references"
+    if case == "admitted":
+        assert "rejected" in message and "dynamicCaller.m" in message, message
+        if operation == "rename":
+            assert "Collisions (1)" in message and "feval(" in message, message
+        else:
+            assert "Blocking references (2)" in message and "caller.m" in message, message
+        return
+
+    # check the entire response, including the heading and skipped-file diagnostics
+    assert all(name not in message for name in ("dynamicCaller", "condCaller", "hiddenLarge", "ignored/")), message
+    if case == "skipped":
+        assert "partial" in message and "Reference scan did not run." in message, message
+        assert "Skipped files (1)" in message and "hidden=1" in message, message
+        return
+    if case == "limit":
+        assert "rejected" in message and f"{conflicts} (6)" in message and "hidden=5" in message, message
+        assert "visibleCaller.m" in message, message
+        return
+
+    # the hidden literal still blocks the edit even when it is the only caller
+    count = 1 if operation == "rename" or case == "hidden-only" else 2
+    assert f"{conflicts} ({count})" in message and "hidden=1" in message, message
+    assert "feval(" not in message and "pkgA.sharedFn" not in message, message
+    if count == 2:
+        assert "caller.m" in message, message
+    if case == "conditional":
+        assert "partial" in message and "Unresolved candidates (2)" in message and "hidden=2" in message, message
+    else:
+        assert "rejected" in message, message

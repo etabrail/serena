@@ -34,6 +34,11 @@ _MUTATION_TEST_NAMES = (
         for operation in ("rename", "safeDelete")
         for coverage in ("complete", "partial")
     ),
+    *(
+        f"test_runtime_matlab_mutation_admission[{operation}-{case}]"
+        for operation in ("rename", "safeDelete")
+        for case in ("admitted", "mixed", "hidden-only", "conditional", "skipped", "limit")
+    ),
 )
 
 _SHAPE_MODES = ("sampled", "counts")
