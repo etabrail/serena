@@ -138,6 +138,11 @@ REQUIRED_TESTS += (
     ),
 )
 
+REQUIRED_TESTS += tuple(
+    f"test/solidlsp/matlab/test_matlab_symbol_coverage_contract.py::test_runtime_matlab_symbol_coverage[{case}]"
+    for case in ("failed", "skipped", "mixed", "discovery")
+)
+
 REQUIRED_TEST_NAMES: frozenset[str] = frozenset(test_id.split("::")[-1] for test_id in REQUIRED_TESTS)
 
 

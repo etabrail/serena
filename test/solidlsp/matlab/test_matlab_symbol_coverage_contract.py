@@ -1,0 +1,148 @@
+"""Paired MATLAB symbol queries with diagnostics in multiple workspace folders."""
+
+# SPDX-License-Identifier: MIT
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+from collections import Counter
+from pathlib import Path
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+
+from serena.repl.api.lsp_api import LspApi, LspSymbolCollection
+from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabLanguageServer
+from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
+from solidlsp.settings import SolidLSPSettings
+from test.solidlsp.matlab.test_matlab_navigation_contract import _make_script_code_info
+
+
+def _find_symbol(root: Path, extra: Path, fixture: dict[str, Any]) -> LspSymbolCollection:
+    """Run the workspace query through the server catalog and Serena's public symbol API."""
+    script = os.environ.get("SERENA_TEST_MATLAB_SERVER_SCRIPT")
+    if script is None:
+        pytest.skip("SERENA_TEST_MATLAB_SERVER_SCRIPT is not set")
+    server_repo = Path(script).resolve().parent.parent
+    harness = server_repo / "tests" / "helpers" / "querySymbolsHarness.ts"
+    tsx = server_repo / "node_modules" / "tsx" / "dist" / "cli.mjs"
+
+    # route the adapter's request to the catalog with a controlled workspace index
+    def send_request(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        assert method == "matlab/querySymbols"
+        query = {"op": "query", "params": params}
+        process = subprocess.run(
+            ["node", str(tsx), str(harness)],
+            input=f"{json.dumps(fixture)}\n{json.dumps(query)}\n",
+            cwd=server_repo,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=30,
+            check=True,
+        )
+        init, answer = map(json.loads, process.stdout.splitlines())
+        assert init["ok"], init
+        assert answer["ok"], answer
+        return answer["result"]
+
+    # the nested workspace shares the repository root for anchored ignore rules
+    ls = MatlabLanguageServer(
+        LanguageServerConfig(
+            ls_id=LanguageServerId.MATLAB,
+            workspace_folders=["src", "."],
+            ignored_paths=["/generated/**"],
+            additional_workspace_folders=[str(extra)],
+        ),
+        str(root),
+        SolidLSPSettings(
+            solidlsp_dir=str(root.parent / "solidlsp"),
+            project_data_path=str(root.parent / "data"),
+            ls_specific_settings={LanguageServerId.MATLAB: {"server_script": script, "matlab_path": str(root.parent)}},
+        ),
+    )
+    ls.server_started = True
+    ls._protocol_session = ls._MatlabAnalysisProtocolSession(version=MATLAB_ANALYSIS_PROTOCOL_VERSION, index_workspace=True)
+    ls.server = Mock()
+    ls.server.send_request.side_effect = send_request
+    agent = Mock()
+    project = agent.get_active_project_or_raise.return_value
+    project.project_root = str(root)
+    project.get_language_server_manager_or_raise.return_value.iter_language_servers.return_value = [ls]
+    agent.serena_config.default_max_tool_answer_chars = 10_000
+    return LspApi(agent).find_symbol("Healthy")
+
+
+@pytest.mark.parametrize(
+    ("failed", "skipped", "discovery"),
+    [
+        pytest.param(("deps/hiddenA.m", "deps/hiddenB.m"), (), False, id="failed"),
+        pytest.param((), ("deps/hiddenA.m", "deps/hiddenB.m"), False, id="skipped"),
+        pytest.param(
+            ("repo/local.m", "deps/hiddenA.m"), ("repo/src/generated/large.m", "deps/hiddenB.m", "deps/hiddenC.m"), True, id="mixed"
+        ),
+        pytest.param((), (), True, id="discovery"),
+    ],
+)
+def test_runtime_matlab_symbol_coverage(tmp_path: Path, failed: tuple[str, ...], skipped: tuple[str, ...], discovery: bool) -> None:
+    """Count all affected files once and retain a healthy match without disclosing rejected paths."""
+    # index one verified script section alongside the diagnostics
+    root = tmp_path / "repo"
+    extra = tmp_path / "deps"
+    (root / "src" / "generated").mkdir(parents=True)
+    extra.mkdir()
+    source = "%% Healthy\nx = 1;\n"
+    script = root / "example.m"
+    script.write_bytes(source.encode())
+    code_info = _make_script_code_info([])
+    code_info["sections"] = [{"name": "Healthy", "range": [0, 0, 1, 6], "isExplicit": True}]
+    for name in (*failed, *skipped):
+        (tmp_path / name).write_bytes(b"x = 1;\n")
+    fixture = {
+        "op": "init",
+        "workspaceFolderUris": [(root / "src").as_uri(), root.as_uri(), extra.as_uri()],
+        "files": [
+            {
+                "uri": script.as_uri(),
+                "codeInfo": code_info,
+                "normalizedSourceText": source,
+                "rawByteSha256": hashlib.sha256(source.encode()).hexdigest(),
+            }
+        ],
+        "failedFiles": [(tmp_path / name).as_uri() for name in failed],
+        "skippedFiles": [(tmp_path / name).as_uri() for name in skipped],
+    }
+    if discovery:
+        fixture["discoveryError"] = f"Skipped symbolic link {extra / 'hiddenLink'} during MATLAB workspace discovery"
+    result = _find_symbol(root, extra, fixture)
+
+    # check the admitted symbols, paths and path-free diagnostic counts after aggregation
+    assert [(symbol.name, symbol.relative_path) for symbol in result.symbols] == [("Healthy", "example.m")]
+    assert result.query_result is not None
+    coverage = result.query_result.coverage
+    assert coverage.status == "partial"
+    assert coverage.limitations == (("workspace_discovery",) if discovery else ())
+    assert (coverage.failed_count, coverage.skipped_count) == (len(failed), len(skipped))
+    assert coverage.failed_files == tuple(str(Path(name).relative_to("repo")) for name in failed if name.startswith("repo/"))
+    assert coverage.skipped_files == tuple(str(Path(name).relative_to("repo")) for name in skipped if name.startswith("repo/"))
+    excluded = Counter(
+        category for category, names in (("failed_files", failed), ("skipped_files", skipped)) for name in names if name.startswith("deps/")
+    )
+    assert Counter(item.kind for item in coverage.dropped_diagnostics) == excluded
+    assert all(item.reason == "outside_repository" for item in coverage.dropped_diagnostics)
+
+    # check the warning as displayed to the caller
+    rendered = result.represent()
+    assert "Healthy" in rendered
+    assert "hidden" not in rendered
+    assert rendered.count("WARNING: Symbol results are partial") == 1
+    assert rendered.count("Workspace discovery was incomplete.") == int(discovery)
+    assert rendered.lower().count("failed") == int(bool(failed))
+    assert rendered.lower().count("skipped") == int(bool(skipped))
+    for label, total in (("failed_files", len(failed)), ("skipped_files", len(skipped)), ("excluded_diagnostics", sum(excluded.values()))):
+        assert rendered.count(f"{label}=") == int(total > 0)
+        if total:
+            assert f"{label}={total}" in rendered

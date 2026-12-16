@@ -31,7 +31,7 @@ from solidlsp.ls import (
     StructShapeSiteMode,
     SymbolQuery,
     SymbolQueryAllSelector,
-    SymbolQueryCompletenessStatus,
+    SymbolQueryCoverage,
     SymbolQueryScopeKind,
     UnresolvedSuperclassInfo,
 )
@@ -722,15 +722,37 @@ class DefiningLanguageServerSymbolResult:
 
 @dataclass(kw_only=True)
 class LanguageServerSymbolQueryResult:
-    """Matched symbols together with tri-state completeness metadata from the language server."""
+    """Matched symbols and the coverage of the requested search scope."""
 
     symbols: list[LanguageServerSymbol]
-    status: SymbolQueryCompletenessStatus = "complete"
-    reason: str | None = None
     scope_kind: SymbolQueryScopeKind = "workspace"
-    failed_files: list[str] = field(default_factory=list)
-    skipped_files: list[str] = field(default_factory=list)
-    dropped_locations: list[DroppedReferenceLocation] = field(default_factory=list)
+    coverage: SymbolQueryCoverage = field(default_factory=SymbolQueryCoverage)
+
+    def coverage_details(self) -> str:
+        """Describe diagnostic totals and independent limitations without disclosing excluded paths."""
+        evidence = self.coverage
+        counts = {
+            "failed_files": evidence.failed_count,
+            "skipped_files": evidence.skipped_count,
+            "excluded_diagnostics": len(evidence.dropped_diagnostics),
+            "dropped_locations": len(evidence.dropped_locations),
+        }
+        details: list[str] = [f"scope: {self.scope_kind}"]
+        details.extend(f"{key}={count}" for key, count in counts.items() if count)
+        messages = {
+            "workspace_discovery": "Workspace discovery was incomplete.",
+            "indexing_failed": "Workspace indexing failed.",
+            "indexing_timeout": "Workspace indexing timed out.",
+            "content_modified": "Sources changed during the symbol query.",
+            "timeout": "The symbol query timed out.",
+            "matlab_unavailable": "MATLAB is unavailable.",
+            "indexing_disabled": "MATLAB workspace indexing is disabled.",
+            "outside_workspace": "The requested scope is outside the indexed workspace.",
+            "not_indexed": "The requested file is not in the index.",
+            "unsupported_provider": "The language server does not support symbol queries.",
+        }
+        codes = dict.fromkeys((*evidence.limitations, *evidence.unsupported_codes))
+        return " ".join([f"({', '.join(details)})", *(messages[code] for code in codes)])
 
 
 class LanguageServerSymbolRetriever:
@@ -1164,7 +1186,7 @@ class LanguageServerSymbolRetriever:
         Finds all symbols matching the given pattern together with tri-state completeness metadata.
 
         For language servers that own authoritative symbol queries, delegates matching, qualification,
-        logical class membership, and completeness reporting directly to the server. Other language
+        and logical class membership to the server. Each result carries its coverage evidence. Other language
         servers use the generic symbol-tree traversal.
         """
         symbols: list[LanguageServerSymbol] = []
@@ -1192,11 +1214,7 @@ class LanguageServerSymbolRetriever:
         else:
             lang_servers = self._ls_manager.iter_language_servers()
 
-        per_ls_statuses: list[SymbolQueryCompletenessStatus] = []
-        reasons: list[str] = []
-        failed_files: list[str] = []
-        skipped_files: list[str] = []
-        dropped_locations: list[DroppedReferenceLocation] = []
+        coverages: list[SymbolQueryCoverage] = []
 
         effective_depth = 0 if include_body else max(0, depth)
 
@@ -1218,12 +1236,7 @@ class LanguageServerSymbolRetriever:
                 query_res = lang_server.request_symbol_query(query, include_body=include_body)
                 unified_nodes = lang_server.materialize_symbol_query_result(query_res, include_body=include_body)
                 symbols.extend(LanguageServerSymbol(node) for node in unified_nodes)
-                per_ls_statuses.append(query_res.status)
-                if query_res.reason:
-                    reasons.append(query_res.reason)
-                failed_files.extend(query_res.failed_files)
-                skipped_files.extend(query_res.skipped_files)
-                dropped_locations.extend(query_res.dropped_locations)
+                coverages.append(query_res.coverage)
             else:
                 symbol_roots = lang_server.request_full_symbol_tree(within_relative_path=within_relative_path)
                 for root in symbol_roots:
@@ -1235,33 +1248,17 @@ class LanguageServerSymbolRetriever:
                             substring_matching=substring_matching,
                         )
                     )
-                per_ls_statuses.append("complete")
+                coverages.append(SymbolQueryCoverage())
 
         if within_is_file:
             assert within_relative_path is not None
             expected_norm_path = normalize_platform_path(within_relative_path)
             symbols = [s for s in symbols if s.relative_path is not None and normalize_platform_path(s.relative_path) == expected_norm_path]
 
-        agg_status: SymbolQueryCompletenessStatus
-        if not per_ls_statuses or (
-            all(st == "complete" for st in per_ls_statuses) and not failed_files and not skipped_files and not dropped_locations
-        ):
-            agg_status = "complete"
-        elif all(st == "unsupported" for st in per_ls_statuses):
-            agg_status = "unsupported"
-        else:
-            agg_status = "partial"
-
-        unique_reasons = list(dict.fromkeys(reasons))
-        combined_reason = "; ".join(unique_reasons) if unique_reasons else None
         return LanguageServerSymbolQueryResult(
             symbols=symbols,
-            status=agg_status,
-            reason=combined_reason,
             scope_kind=scope_kind,
-            failed_files=list(dict.fromkeys(failed_files)),
-            skipped_files=list(dict.fromkeys(skipped_files)),
-            dropped_locations=dropped_locations,
+            coverage=SymbolQueryCoverage.combine(coverages),
         )
 
     def find(
@@ -1301,11 +1298,10 @@ class LanguageServerSymbolRetriever:
             within_relative_path=within_relative_path,
             include_body=include_body,
         )
-        if query_result.status != "complete":
-            reason_suffix = f": {query_result.reason}" if query_result.reason else ""
+        if query_result.coverage.status != "complete":
             raise ValueError(
                 f"Cannot establish a unique symbol match for '{name_path_pattern}': "
-                f"symbol query for scope '{query_result.scope_kind}' returned '{query_result.status}'{reason_suffix}"
+                f"symbol query returned '{query_result.coverage.status}' {query_result.coverage_details()}"
             )
 
         symbol_candidates = query_result.symbols
@@ -2118,19 +2114,14 @@ class LanguageServerSymbolRetriever:
             unified_nodes = lang_server.materialize_symbol_query_result(query_res, include_body=False)
             return LanguageServerSymbolQueryResult(
                 symbols=[LanguageServerSymbol(node) for node in unified_nodes],
-                status=query_res.status,
-                reason=query_res.reason,
+                coverage=query_res.coverage,
                 scope_kind="file",
-                failed_files=list(query_res.failed_files),
-                skipped_files=list(query_res.skipped_files),
-                dropped_locations=list(query_res.dropped_locations),
             )
 
         path_to_unified_symbols = lang_server.request_overview(relative_path)
         symbols = [LanguageServerSymbol(us) for us in path_to_unified_symbols.get(relative_path, [])]
         return LanguageServerSymbolQueryResult(
             symbols=symbols,
-            status="complete",
             scope_kind="file",
         )
 

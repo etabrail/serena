@@ -346,7 +346,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 29}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 30}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -4392,7 +4392,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify matlab/querySymbols v3 selector grammar, session/index_workspace gating, strict forest
+    """Verify matlab/querySymbols selector grammar, session/index_workspace gating, strict forest
     and bidirectional childIds validation, partial-result preservation, scope-specific admission and
     depth-aware pruning, per-root depth-capped materialization, and revision-checked SymbolBody hydration.
     """
@@ -4494,8 +4494,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     proto_ver = MATLAB_ANALYSIS_PROTOCOL_VERSION
     ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(version=proto_ver, index_workspace=False)
     assert ls.supports_authoritative_symbol_query() is True
-    assert ls.request_symbol_query(ws_query).status == "unsupported"
-    assert ls.request_symbol_query(dir_query).status == "unsupported"
+    assert ls.request_symbol_query(ws_query).coverage.status == "unsupported"
+    assert ls.request_symbol_query(dir_query).coverage.status == "unsupported"
     mock_server.send_request.assert_not_called()
 
     r0 = {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}}
@@ -4548,7 +4548,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
 
     # File-scoped physical query succeeds even when index_workspace=False!
     mock_server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
+        "limitations": [],
         "scopeKind": "file",
         "view": "physical",
         "matchedRootIds": ["s1"],
@@ -4558,7 +4559,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "skippedFiles": [],
     }
     file_res_disabled = ls.request_symbol_query(file_query)
-    assert file_res_disabled.status == "complete"
+    assert file_res_disabled.coverage.status == "complete"
     assert len(file_res_disabled.symbols) == 1
 
     # 3. Revision-checked body hydration on BOM+CRLF file & StaleSymbolSourceError on drift
@@ -4597,7 +4598,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     fb.ensure_open_in_ls()
     ls.open_file_buffers = {"arbitrary_key": fb}
     mock_server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
+        "limitations": [],
         "scopeKind": "file",
         "view": "physical",
         "matchedRootIds": ["s1"],
@@ -4618,7 +4620,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     ls._protocol_session = MatlabLanguageServer._MatlabAnalysisProtocolSession(version=proto_ver, index_workspace=True)
     mock_server.send_request.side_effect = None
     mock_server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
+        "limitations": [],
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": ["s1", "s2"],
@@ -4631,8 +4634,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "skippedFiles": [],
     }
     res_ok = ls.request_symbol_query(ws_query)
-    assert res_ok.status == "complete"
-    assert res_ok.has_unexpected_drops is False
+    assert res_ok.coverage.status == "complete"
+    assert res_ok.coverage.dropped_locations == ()
     assert res_ok.matched_root_ids == ["s1"]
     assert len(res_ok.symbols) == 1
     assert res_ok.symbols[0].qualified_name == "aa.compile"
@@ -4641,7 +4644,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     add_dir_query = SymbolQuery(scope_kind="directory", scope_relative_path="extra", selector=SymbolQueryAllSelector())
     mock_server.send_request.side_effect = None
     mock_server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
+        "limitations": [],
         "scopeKind": "directory",
         "view": "logical",
         "matchedRootIds": ["s2"],
@@ -4651,14 +4655,15 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "skippedFiles": [],
     }
     res_add_dir = ls.request_symbol_query(add_dir_query)
-    assert res_add_dir.status == "complete"
+    assert res_add_dir.coverage.status == "complete"
     assert len(res_add_dir.symbols) == 1
 
     # 5. Outcome mapping: complete empty, partial with diagnostics, unsupported, single-send ContentModified,
     # direct/wrapped TimeoutError, and fail-closed propagation for other LSP errors (InvalidParams, RequestCancelled)
     mock_server.send_request.side_effect = None
     mock_server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
+        "limitations": [],
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": [],
@@ -4668,12 +4673,12 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "skippedFiles": [],
     }
     res_empty = ls.request_symbol_query(ws_query)
-    assert res_empty.status == "complete"
+    assert res_empty.coverage.status == "complete"
     assert res_empty.symbols == []
 
     mock_server.send_request.return_value = {
-        "status": "partial",
-        "reason": "One file failed to parse.",
+        "outcome": "analyzed",
+        "limitations": [],
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": [],
@@ -4683,24 +4688,18 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "skippedFiles": [],
     }
     res_partial_diag = ls.request_symbol_query(ws_query)
-    assert res_partial_diag.status == "partial"
-    assert res_partial_diag.reason == "One file failed to parse."
-    assert len(res_partial_diag.failed_files) == 1
+    assert res_partial_diag.coverage.status == "partial"
+    assert len(res_partial_diag.coverage.failed_files) == 1
 
     mock_server.send_request.return_value = {
-        "status": "unsupported",
-        "reason": "MATLAB is not connected.",
+        "outcome": "unsupported",
+        "code": "matlab_unavailable",
         "scopeKind": "workspace",
         "view": "logical",
-        "matchedRootIds": [],
-        "symbols": [],
-        "sources": [],
-        "failedFiles": [],
-        "skippedFiles": [],
     }
     res_unsup = ls.request_symbol_query(ws_query)
-    assert res_unsup.status == "unsupported"
-    assert res_unsup.reason == "MATLAB is not connected."
+    assert res_unsup.coverage.status == "unsupported"
+    assert res_unsup.coverage.unsupported_codes == ("matlab_unavailable",)
 
     cm_err = SolidLSPException("stale", cause=LSPError(LSPErrorCodes.ContentModified, "changed"))
     cm_query = SymbolQuery(scope_kind="workspace", selector=SymbolQueryAllSelector(), view="physical", depth=2)
@@ -4708,22 +4707,21 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     mock_server.send_request.side_effect = cm_err
     res_cm = ls.request_symbol_query(cm_query)
     assert mock_server.send_request.call_count == 1
-    assert res_cm.status == "partial"
+    assert res_cm.coverage.status == "partial"
     assert res_cm.scope_kind == "workspace"
     assert res_cm.view == "physical"
     assert res_cm.depth == 2
-    assert res_cm.reason is not None and "ContentModified" in res_cm.reason
-    assert "after ContentModified retry" not in res_cm.reason
+    assert res_cm.coverage.limitations == ("content_modified",)
 
     mock_server.send_request.side_effect = TimeoutError("timed out")
     res_timeout_direct = ls.request_symbol_query(ws_query)
-    assert res_timeout_direct.status == "partial"
-    assert res_timeout_direct.reason is not None and "timed out" in res_timeout_direct.reason
+    assert res_timeout_direct.coverage.status == "partial"
+    assert res_timeout_direct.coverage.limitations == ("timeout",)
 
     mock_server.send_request.side_effect = SolidLSPException("wrapped timeout", cause=TimeoutError("timed out"))
     res_timeout_wrapped = ls.request_symbol_query(ws_query)
-    assert res_timeout_wrapped.status == "partial"
-    assert res_timeout_wrapped.reason is not None and "timed out" in res_timeout_wrapped.reason
+    assert res_timeout_wrapped.coverage.status == "partial"
+    assert res_timeout_wrapped.coverage.limitations == ("timeout",)
 
     mock_server.send_request.side_effect = SolidLSPException("bad params", cause=LSPError(ErrorCodes.InvalidParams, "bad"))
     with pytest.raises(SolidLSPException):
@@ -4740,7 +4738,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         (
             ws_query,
             {
-                "status": "complete",
+                "outcome": "analyzed",
+                "limitations": [],
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["missing_id"],
@@ -4754,7 +4753,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         (
             ws_depth1_query,
             {
-                "status": "complete",
+                "outcome": "analyzed",
+                "limitations": [],
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["s1"],
@@ -4768,7 +4768,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         (
             ws_depth1_query,
             {
-                "status": "complete",
+                "outcome": "analyzed",
+                "limitations": [],
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["s1"],
@@ -4785,7 +4786,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         (
             ws_query,
             {
-                "status": "complete",
+                "outcome": "analyzed",
+                "limitations": [],
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["s1"],
@@ -4799,7 +4801,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         (
             ws_depth1_query,
             {
-                "status": "complete",
+                "outcome": "analyzed",
+                "limitations": [],
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["s1"],
@@ -4813,7 +4816,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         (
             ws_depth1_query,
             {
-                "status": "complete",
+                "outcome": "analyzed",
+                "limitations": [],
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["s1", "s2"],
@@ -4830,7 +4834,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         (
             ws_depth1_query,
             {
-                "status": "complete",
+                "outcome": "analyzed",
+                "limitations": [],
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["s1", "s2"],
@@ -4848,7 +4853,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         (
             ws_query,
             {
-                "status": "complete",
+                "outcome": "analyzed",
+                "limitations": [],
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["s1"],
@@ -4865,7 +4871,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         (
             ws_query,
             {
-                "status": "complete",
+                "outcome": "analyzed",
+                "limitations": [],
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["s1", "s2"],
@@ -4882,7 +4889,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         (
             ws_depth1_query,
             {
-                "status": "complete",
+                "outcome": "analyzed",
+                "limitations": [],
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["s1"],
@@ -4899,7 +4907,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         (
             ws_depth1_query,
             {
-                "status": "complete",
+                "outcome": "analyzed",
+                "limitations": [],
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["s1"],
@@ -4916,11 +4925,10 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         with pytest.raises(SolidLSPException, match=err_match):
             ls.request_symbol_query(q_case)
 
-    # 7. Partial server response preserves healthy symbols AND normalizes/redacts failedFiles;
-    #    combining server partial with further admission drop preserves both causes.
+    # 7. Retain independent limitations and count rejected diagnostics alongside valid symbols.
     mock_server.send_request.return_value = {
-        "status": "partial",
-        "reason": "1 file failed to parse",
+        "outcome": "analyzed",
+        "limitations": ["workspace_discovery"],
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": ["s1", "s_ign"],
@@ -4930,27 +4938,30 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         ],
         "sources": [make_src(valid_file, sha=valid_sha), make_src(ignored_file)],
         "failedFiles": [
-            valid_file.as_uri(),
+            (indexed_root / "broken.m").as_uri(),
             outside_file.as_uri(),
-            f"file:{outside_file}",
-            f"FILE://{outside_file.as_uri()[7:]}",
-            "untitled:scratch",
-            "../escape.m",
+            (outside_dir / "other.m").as_uri(),
+            (ignored_dir / "hidden.m").as_uri(),
         ],
         "skippedFiles": [],
     }
     res_partial = ls.request_symbol_query(ws_query)
-    assert res_partial.status == "partial"
-    assert res_partial.has_unexpected_drops is True
-    assert "1 file failed to parse" in (res_partial.reason or "")
-    assert "dropped during" in (res_partial.reason or "")
+    assert res_partial.coverage.status == "partial"
+    assert res_partial.coverage.dropped_locations
+    assert res_partial.coverage.limitations == ("workspace_discovery",)
+    assert res_partial.coverage.failed_count == 4
     assert len(res_partial.symbols) == 1
-    assert res_partial.failed_files[0].replace("\\", "/") == "src/+aa/compile.m"
-    assert res_partial.failed_files[1:] == ["<unresolved_path>"] * 5
+    assert res_partial.coverage.failed_files == (os.path.join("src", "broken.m"),)
+    assert sorted(d.reason for d in res_partial.coverage.dropped_diagnostics) == [
+        "ignored_path",
+        "outside_repository",
+        "outside_repository",
+    ]
 
     # 8. Overlapping prefix folder, ignored path, and untrusted symlink drop records -> partial (never empty complete)
     mock_server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
+        "limitations": [],
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": ["s1", "s_bad"],
@@ -4960,11 +4971,12 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "skippedFiles": [],
     }
     res_overlap = ls.request_symbol_query(ws_query)
-    assert res_overlap.status == "partial" and res_overlap.has_unexpected_drops is True
+    assert res_overlap.coverage.status == "partial" and res_overlap.coverage.dropped_locations
     assert res_overlap.matched_root_ids == ["s1"]
 
     mock_server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
+        "limitations": [],
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": ["s_ign"],
@@ -4974,11 +4986,12 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "skippedFiles": [],
     }
     res_ign = ls.request_symbol_query(ws_query)
-    assert res_ign.status == "partial" and res_ign.has_unexpected_drops is True and res_ign.symbols == [] and res_ign.sources == []
+    assert res_ign.coverage.status == "partial" and res_ign.coverage.dropped_locations and res_ign.symbols == [] and res_ign.sources == []
 
     monkeypatch.setattr(mls_mod, "is_symlink_or_junction", lambda p: str(p).endswith("linked.m"))
     mock_server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
+        "limitations": [],
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": ["s_link"],
@@ -4988,7 +5001,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "skippedFiles": [],
     }
     res_link = ls.request_symbol_query(ws_query)
-    assert res_link.status == "partial" and res_link.has_unexpected_drops is True and res_link.symbols == []
+    assert res_link.coverage.status == "partial" and res_link.coverage.dropped_locations and res_link.symbols == []
 
     # 9. Admission pruning matrix:
     #    (a) Rejected child of admitted expanded parent -> parent keeps child_ids == () (not None)
@@ -4997,7 +5010,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     #    (d) Projected-view completeness: unprojected peer does not affect depth=0 logical query completeness
     monkeypatch.setattr(mls_mod, "is_symlink_or_junction", lambda _p: False)
     mock_server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
+        "limitations": [],
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": ["cls"],
@@ -5010,14 +5024,15 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "skippedFiles": [],
     }
     res_dropped_child = ls.request_symbol_query(ws_depth1_query)
-    assert res_dropped_child.status == "partial" and res_dropped_child.has_unexpected_drops is True
+    assert res_dropped_child.coverage.status == "partial" and res_dropped_child.coverage.dropped_locations
     assert res_dropped_child.matched_root_ids == ["cls"]
     assert len(res_dropped_child.symbols) == 1
     assert res_dropped_child.symbols[0].child_ids == ()
     assert [s.uri for s in res_dropped_child.sources] == [widget_class_file.as_uri()]
 
     mock_server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
+        "limitations": [],
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": ["ign_parent"],
@@ -5030,13 +5045,14 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "skippedFiles": [],
     }
     res_orphan = ls.request_symbol_query(ws_depth1_query)
-    assert res_orphan.status == "partial" and res_orphan.has_unexpected_drops is True
+    assert res_orphan.coverage.status == "partial" and res_orphan.coverage.dropped_locations
     assert res_orphan.matched_root_ids == []
     assert res_orphan.symbols == []
     assert res_orphan.sources == []
 
     mock_server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
+        "limitations": [],
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": ["ign_parent", "ext_helper"],
@@ -5049,7 +5065,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "skippedFiles": [],
     }
     res_surviving_child = ls.request_symbol_query(ws_depth1_query)
-    assert res_surviving_child.status == "partial" and res_surviving_child.has_unexpected_drops is True
+    assert res_surviving_child.coverage.status == "partial" and res_surviving_child.coverage.dropped_locations
     assert res_surviving_child.matched_root_ids == ["ext_helper"]
     assert [s.id for s in res_surviving_child.symbols] == ["ext_helper"]
     assert res_surviving_child.symbols[0].child_ids == ()
@@ -5059,7 +5075,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     orig_ignore = ls.is_ignored_path
     ls.is_ignored_path = lambda rel, **kwargs: rel.replace("\\", "/").endswith("Widget.m") or orig_ignore(rel, **kwargs)
     mock_server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
+        "limitations": [],
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": ["ext_helper"],
@@ -5071,13 +5088,14 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "skippedFiles": [],
     }
     res_projected_complete = ls.request_symbol_query(ws_query)
-    assert res_projected_complete.status == "complete"
-    assert res_projected_complete.has_unexpected_drops is False
+    assert res_projected_complete.coverage.status == "complete"
+    assert res_projected_complete.coverage.dropped_locations == ()
     ls.is_ignored_path = orig_ignore
 
     # 10. Root-is-also-descendant at depth=1: materialization caps every root at depth 1 while preserving root count
     mock_server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
+        "limitations": [],
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": ["outer", "mid", "inner"],
@@ -5091,7 +5109,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "skippedFiles": [],
     }
     res_chain = ls.request_symbol_query(ws_depth1_query)
-    assert res_chain.status == "complete"
+    assert res_chain.coverage.status == "complete"
     assert res_chain.depth == 1
     chain_mat = ls.materialize_symbol_query_result(res_chain, include_body=False)
     assert [n["name"] for n in chain_mat] == ["outer", "mid", "inner"]
@@ -5105,7 +5123,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
 
     # 11. Materialization attaches parent ONLY for same-file lexical children, never for cross-file logical members
     mock_server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
+        "limitations": [],
         "scopeKind": "file",
         "view": "logical",
         "matchedRootIds": ["cls"],
@@ -5138,7 +5157,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         depth=1,
     )
     widget_res = ls.request_symbol_query(widget_query)
-    assert widget_res.status == "complete"
+    assert widget_res.coverage.status == "complete"
     widget_mat = ls.materialize_symbol_query_result(widget_res, include_body=False)
     assert len(widget_mat) == 1
     assert len(widget_mat[0]["children"]) == 1
@@ -5149,7 +5168,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
 
     # 12. File-scoped logical query rejects a misplaced sibling ID in matchedRootIds -> prunes over-depth descendants & downgrades to partial
     mock_server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
+        "limitations": [],
         "scopeKind": "file",
         "view": "logical",
         "matchedRootIds": ["cls", "ext_helper"],
@@ -5183,8 +5203,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "skippedFiles": [],
     }
     bad_root_res = ls.request_symbol_query(widget_query)
-    assert bad_root_res.status == "partial"
-    assert bad_root_res.has_unexpected_drops is True
+    assert bad_root_res.coverage.status == "partial"
+    assert bad_root_res.coverage.dropped_locations
     assert bad_root_res.matched_root_ids == ["cls"]
     assert [s.id for s in bad_root_res.symbols] == ["cls", "ext_helper"]
     assert bad_root_res.symbols[1].child_ids is None
@@ -5250,7 +5270,8 @@ def test_symbol_query_rejects_incomplete_source_revision(
             record[key] = valid_sha
 
     mock_server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
+        "limitations": [],
         "scopeKind": "file",
         "view": "physical",
         "matchedRootIds": ["s1"],
@@ -5309,7 +5330,6 @@ def test_symbol_body_requires_exact_admitted_revision(tmp_path: pathlib.Path) ->
         selection_range=location,
     )
     result = SymbolQueryResult(
-        status="complete",
         scope_kind="file",
         view="physical",
         depth=0,
@@ -5374,7 +5394,8 @@ def test_symbol_query_rejects_duplicate_file_identities(tmp_path: pathlib.Path) 
         }
 
     reply = {
-        "status": "complete",
+        "outcome": "analyzed",
+        "limitations": [],
         "scopeKind": "file",
         "view": "physical",
         "matchedRootIds": ["main", "local"],
@@ -5445,7 +5466,8 @@ def test_symbol_query_enforces_exact_source_shapes_and_version_bounds(tmp_path: 
 
     def payload_with_source(source_record: dict[str, Any]) -> dict[str, Any]:
         return {
-            "status": "complete",
+            "outcome": "analyzed",
+            "limitations": [],
             "scopeKind": "file",
             "view": "physical",
             "matchedRootIds": ["s1"],
@@ -6592,12 +6614,12 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
                 "depth": 0,
             },
         )
-        assert isinstance(query_res, dict)
-        assert query_res["status"] == "unsupported"
-        assert query_res["scopeKind"] == "workspace"
-        assert query_res["view"] == "logical"
-        assert query_res["symbols"] == []
-        assert query_res["sources"] == []
+        assert query_res == {
+            "outcome": "unsupported",
+            "code": "matlab_unavailable",
+            "scopeKind": "workspace",
+            "view": "logical",
+        }
 
         # reject invalid inputs before MATLAB acquisition
         for method, payload in invalid:
@@ -7073,7 +7095,7 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
                 depth=0,
             )
         )
-        assert phys_helper_res.status == "complete"
+        assert phys_helper_res.coverage.status == "complete"
         phys_helper_mat = ls.materialize_symbol_query_result(phys_helper_res, include_body=True)
         assert len(phys_helper_mat) == 1
         assert phys_helper_mat[0]["location"]["relativePath"].replace("\\", "/") == "src/+pkg/@Widget/Widget.m"
@@ -7087,7 +7109,7 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
                 depth=0,
             )
         )
-        assert log_helper_res.status == "complete"
+        assert log_helper_res.coverage.status == "complete"
         assert [(s.relative_path or "").replace("\\", "/") for s in log_helper_res.sources] == ["src/+pkg/@Widget/helper.m"]
         log_helper_mat = ls.materialize_symbol_query_result(log_helper_res, include_body=True)
         assert len(log_helper_mat) == 1
@@ -7104,7 +7126,7 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
                 depth=1,
             )
         )
-        assert overview_res.status == "complete"
+        assert overview_res.coverage.status == "complete"
         overview_mat = ls.materialize_symbol_query_result(overview_res, include_body=False)
         assert len(overview_mat) == 1
         children_by_name = {c["name"]: c for c in overview_mat[0]["children"]}
@@ -7125,7 +7147,7 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
                 depth=0,
             )
         )
-        assert get_prop_res.status == "complete"
+        assert get_prop_res.coverage.status == "complete"
         get_prop_mat = ls.materialize_symbol_query_result(get_prop_res, include_body=False)
         assert len(get_prop_mat) == 1
         assert get_prop_mat[0]["name_path"] == "Widget/get.Prop"
@@ -7164,7 +7186,7 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
                 depth=1,
             )
         )
-        assert nested_res.status == "complete"
+        assert nested_res.coverage.status == "complete"
         nested_mat = ls.materialize_symbol_query_result(nested_res, include_body=False)
         assert [n["name"] for n in nested_mat] == ["compile", "mid", "inner", "buildResult"]
         assert [c["name"] for c in nested_mat[0]["children"]] == ["mid"]
@@ -7183,9 +7205,8 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
                 depth=0,
             )
         )
-        assert ws_all_res.status == "partial"
-        assert ws_all_res.has_unexpected_drops is True
-        assert any(d.reason == "ignored_path" for d in ws_all_res.dropped_locations)
+        assert ws_all_res.coverage.status == "partial"
+        assert any(d.reason == "ignored_path" for d in ws_all_res.coverage.dropped_locations)
         assert all(s.name != "skip" for s in ws_all_res.symbols)
         assert any(s.name == "Widget" for s in ws_all_res.symbols)
 
@@ -7196,7 +7217,7 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         for trusted in (True, False):
             ls.config = replace(ls.config, is_project_trusted=trusted)
             rockets = ls.request_symbol_query(rocket_query)
-            assert rockets.status == "complete"
+            assert rockets.coverage.status == "complete"
             assert [symbol.name for symbol in rockets.symbols] == ["rocket"]
             assert [source.absolute_path for source in rockets.sources] == [str(utf16_file)]
 
@@ -7299,7 +7320,7 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
                 depth=0,
             )
         )
-        assert bom_res.status == "complete"
+        assert bom_res.coverage.status == "complete"
         assert len(bom_res.sources) == 1
         assert bom_res.sources[0].evidence == DiskSourceEvidence(raw_byte_sha256=bom_crlf_vec["rawByteSha256"])
         bom_mat = ls.materialize_symbol_query_result(bom_res, include_body=True)
@@ -7362,7 +7383,7 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
                 depth=0,
             )
         )
-        assert open_vec_res.status == "complete"
+        assert open_vec_res.coverage.status == "complete"
         assert open_vec_res.sources[0].evidence == OpenSourceEvidence(open_version=7, text_utf8_sha256=open_vec["textUtf8Sha256"])
         open_vec_mat = ls.materialize_symbol_query_result(open_vec_res, include_body=True)
         assert open_vec_mat[0]["body"].get_text() == open_vec["expectedBody"]
@@ -7389,8 +7410,8 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
                 depth=0,
             )
         )
-        assert partial_res.status == "partial"
-        assert any(p.replace("\\", "/") == "src/missingDigest.m" for p in partial_res.failed_files)
+        assert partial_res.coverage.status == "partial"
+        assert any(p.replace("\\", "/") == "src/missingDigest.m" for p in partial_res.coverage.failed_files)
         assert all(s.name != "omittedFn" for s in partial_res.symbols)
         assert all((src.relative_path or "").replace("\\", "/") != "src/missingDigest.m" for src in partial_res.sources)
         assert any(s.name == "Widget" for s in partial_res.symbols)
@@ -7589,12 +7610,13 @@ def test_runtime_matlab_query_symbols_attempt_budget(tmp_path: pathlib.Path) -> 
             assert stats["unexpectedMatlabConnectionRequests"] == 0, f"Unexpected MATLAB connection request; stats={stats_summary}"
             assert stats["unexpectedMatlabLaunchRequests"] == 0, f"Unexpected MATLAB launch request; stats={stats_summary}"
 
-            assert res.status == scenario["expected_status"]
+            assert res.coverage.status == scenario["expected_status"]
             assert res.scope_kind == "file"
             assert res.view == "physical"
             assert res.depth == 0
 
             if scenario["expected_status"] == "complete":
+                assert stats["outcomes"] == [{"kind": "result", "outcome": "analyzed"}]
                 assert [sym.name for sym in res.symbols] == ["freshTarget"]
                 assert len(res.sources) == 1
                 assert res.sources[0].evidence == DiskSourceEvidence(raw_byte_sha256=current_sha)
@@ -7610,8 +7632,7 @@ def test_runtime_matlab_query_symbols_attempt_budget(tmp_path: pathlib.Path) -> 
                         "message": stats["outcomes"][0]["message"],
                     }
                 ]
-                assert res.reason is not None and len(res.reason) > 0
-                assert "after ContentModified retry" not in res.reason
+                assert res.coverage.limitations == ("content_modified",)
                 assert res.symbols == []
                 assert res.sources == []
         finally:

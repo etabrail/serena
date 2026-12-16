@@ -547,6 +547,84 @@ class DroppedReferenceLocation:
     path: str | None = None
 
 
+SymbolQueryLimitation = Literal["workspace_discovery", "indexing_failed", "indexing_timeout", "content_modified", "timeout"]
+SymbolQueryUnsupportedCode = Literal["matlab_unavailable", "indexing_disabled", "outside_workspace", "not_indexed", "unsupported_provider"]
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class SymbolQueryCoverage:
+    """Evidence for one symbol query across all participating language servers.
+
+    :ivar failed_files: Admitted paths that could not be indexed.
+    :ivar skipped_files: Admitted paths excluded by the indexer's file size limit.
+    :ivar dropped_diagnostics: One path-free record per excluded diagnostic.
+    :ivar unsupported_codes: One code for each provider that could not run the query.
+    """
+
+    failed_files: tuple[str, ...] = ()
+    skipped_files: tuple[str, ...] = ()
+    dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
+    dropped_locations: tuple[DroppedReferenceLocation, ...] = ()
+    limitations: tuple[SymbolQueryLimitation, ...] = ()
+    unsupported_codes: tuple[SymbolQueryUnsupportedCode, ...] = ()
+    provider_count: int = 1
+
+    def __post_init__(self) -> None:
+        evidence = (
+            self.failed_files,
+            self.skipped_files,
+            self.dropped_diagnostics,
+            self.dropped_locations,
+            self.limitations,
+            self.unsupported_codes,
+        )
+        if not all(isinstance(items, tuple) for items in evidence):
+            raise TypeError("Symbol query evidence must use immutable tuples.")
+        if len(self.unsupported_codes) > self.provider_count:
+            raise ValueError("Each provider can report at most one unsupported code.")
+
+    @property
+    def status(self) -> Literal["complete", "partial", "unsupported"]:
+        """Determine completeness from all providers, including those with no matches."""
+        if self.unsupported_codes and len(self.unsupported_codes) == self.provider_count:
+            return "unsupported"
+        if (
+            self.failed_files
+            or self.skipped_files
+            or self.dropped_diagnostics
+            or self.dropped_locations
+            or self.limitations
+            or self.unsupported_codes
+        ):
+            return "partial"
+        return "complete"
+
+    @property
+    def failed_count(self) -> int:
+        """Total failed files, including those whose paths were withheld."""
+        return len(self.failed_files) + sum(item.kind == "failed_files" for item in self.dropped_diagnostics)
+
+    @property
+    def skipped_count(self) -> int:
+        """Total skipped files, including those whose paths were withheld."""
+        return len(self.skipped_files) + sum(item.kind == "skipped_files" for item in self.dropped_diagnostics)
+
+    @classmethod
+    def combine(cls, parts: list[SymbolQueryCoverage]) -> SymbolQueryCoverage:
+        """Merge admitted identities and keep each path-free exclusion separately."""
+        if len(parts) == 1:
+            return parts[0]
+        return cls(
+            failed_files=tuple(dict.fromkeys(path for part in parts for path in part.failed_files)),
+            skipped_files=tuple(dict.fromkeys(path for part in parts for path in part.skipped_files)),
+            dropped_diagnostics=tuple(item for part in parts for item in part.dropped_diagnostics),
+            dropped_locations=tuple(item for part in parts for item in part.dropped_locations),
+            limitations=tuple(dict.fromkeys(code for part in parts for code in part.limitations)),
+            unsupported_codes=tuple(code for part in parts for code in part.unsupported_codes),
+            provider_count=sum(part.provider_count for part in parts),
+        )
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class ReferenceCoverage:
     """Completeness of one reference search, independent of how its matches are displayed.

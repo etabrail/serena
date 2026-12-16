@@ -27,7 +27,7 @@ class MatlabSourceTable:
         return os.path.normcase(os.path.normpath(PathUtils.uri_to_path(uri)))
 
     @classmethod
-    def _checked_file_key(cls, uri: str) -> str:
+    def checked_file_key(cls, uri: str) -> str:
         """Reject paths that can change file identity during URI decoding."""
         if not uri.lower().startswith("file://"):
             raise ValueError("expected a file:// URI")
@@ -48,7 +48,7 @@ class MatlabSourceTable:
         seen: set[str] = set()
         for snapshot in snapshots:
             try:
-                key = cls._checked_file_key(snapshot.uri)
+                key = cls.checked_file_key(snapshot.uri)
                 if key != os.path.normcase(os.path.normpath(snapshot.absolute_path)):
                     raise ValueError("source path does not match the admitted URI")
                 key = cls._local_key(snapshot.absolute_path)
@@ -116,7 +116,7 @@ class MatlabSourceTable:
                 uri = item.get("uri")
                 if not isinstance(uri, str):
                     raise ValueError("expected a file:// URI")
-                key = cls._checked_file_key(uri)
+                key = cls.checked_file_key(uri)
                 if key in seen:
                     raise ValueError(f"duplicate source record for URI {uri!r}")
                 seen.add(key)

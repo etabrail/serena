@@ -85,6 +85,7 @@ from solidlsp.navigation import (
     ReferenceCoverage,
     ReferenceSymbolScope,
     SymbolBody,
+    SymbolQueryCoverage,
 )
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.symbol_source import SymbolSourceSnapshot
@@ -124,7 +125,6 @@ class ReferenceInSymbol:
 
 ImplementationCompletenessStatus = Literal["complete", "partial", "unsupported"]
 FieldPathCompletenessStatus = Literal["complete", "partial", "unsupported"]
-SymbolQueryCompletenessStatus = Literal["complete", "partial", "unsupported"]
 SymbolQueryScopeKind = Literal["workspace", "directory", "file"]
 SymbolQueryView = Literal["physical", "logical"]
 SymbolMatchMode = Literal["exact", "suffix", "substring", "anchored_substring"]
@@ -610,37 +610,15 @@ class CatalogSymbolRecord:
 
 @dataclasses.dataclass(kw_only=True)
 class SymbolQueryResult:
-    """Authoritative server-computed symbol catalog result with tri-state completeness metadata."""
+    """Admitted symbol catalog and evidence for the requested view."""
 
-    status: SymbolQueryCompletenessStatus = "unsupported"
-    reason: str | None = None
+    coverage: SymbolQueryCoverage = dataclasses.field(default_factory=SymbolQueryCoverage)
     scope_kind: SymbolQueryScopeKind = "workspace"
     view: SymbolQueryView = "logical"
     depth: int = 0
     matched_root_ids: list[str] = dataclasses.field(default_factory=list)
     symbols: list[CatalogSymbolRecord] = dataclasses.field(default_factory=list)
     sources: list[SymbolSourceSnapshot] = dataclasses.field(default_factory=list)
-    failed_files: list[str] = dataclasses.field(default_factory=list)
-    skipped_files: list[str] = dataclasses.field(default_factory=list)
-    dropped_locations: list[DroppedReferenceLocation] = dataclasses.field(default_factory=list)
-    has_unexpected_drops: bool = False
-
-    @classmethod
-    def unsupported(
-        cls,
-        reason: str,
-        *,
-        scope_kind: SymbolQueryScopeKind = "workspace",
-        view: SymbolQueryView = "logical",
-        dropped_locations: list[DroppedReferenceLocation] | None = None,
-    ) -> "SymbolQueryResult":
-        return cls(
-            status="unsupported",
-            reason=reason,
-            scope_kind=scope_kind,
-            view=view,
-            dropped_locations=list(dropped_locations or ()),
-        )
 
 
 _ACTIVE_TRANSACTION_TOKEN: contextvars.ContextVar[str | None] = contextvars.ContextVar("solidlsp_active_transaction_token", default=None)
@@ -4998,10 +4976,11 @@ class SolidLanguageServer(ABC):
         Execute an authoritative server-owned symbol catalog query with tri-state completeness metadata.
         Unsupported by default unless overridden by a language server implementation.
         """
-        return SymbolQueryResult.unsupported(
-            f"Authoritative symbol queries are not supported by {type(self).__name__}.",
+        return SymbolQueryResult(
+            coverage=SymbolQueryCoverage(unsupported_codes=("unsupported_provider",)),
             scope_kind=query.scope_kind,
             view=query.view,
+            depth=max(0, query.depth),
         )
 
     def materialize_symbol_query_result(

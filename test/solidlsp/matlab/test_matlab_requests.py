@@ -106,9 +106,10 @@ def test_query_and_named_action_encode_the_same_selection(tmp_path: Path, patter
     assert server.send_request.call_args.args[1]["target"]["selector"] == expected
 
 
-def _check_query_selector(ls: MatlabLanguageServer, server: Mock, selector: SymbolQuerySelector, expected: dict[str, Any]) -> None:
-    server.send_request.return_value = {
-        "status": "complete",
+def _empty_symbol_query() -> dict[str, Any]:
+    return {
+        "outcome": "analyzed",
+        "limitations": [],
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": [],
@@ -117,8 +118,74 @@ def _check_query_selector(ls: MatlabLanguageServer, server: Mock, selector: Symb
         "failedFiles": [],
         "skippedFiles": [],
     }
+
+
+def _check_query_selector(ls: MatlabLanguageServer, server: Mock, selector: SymbolQuerySelector, expected: dict[str, Any]) -> None:
+    server.send_request.return_value = _empty_symbol_query()
     ls.request_symbol_query(SymbolQuery(scope_kind="workspace", selector=selector))
     assert server.send_request.call_args.args[1]["selector"] == expected
+
+
+@pytest.mark.parametrize("limitation", ["workspace_discovery", "indexing_failed", "indexing_timeout"])
+def test_symbol_query_preserves_one_independent_limitation(tmp_path: Path, limitation: str) -> None:
+    """An incomplete search can have no matches and no file diagnostics."""
+    ls, server, _ = _setup_refs_with_status_server(tmp_path)
+    server.send_request.return_value = {**_empty_symbol_query(), "limitations": [limitation]}
+    result = ls.request_symbol_query(SymbolQuery(scope_kind="workspace", selector=SymbolQueryAllSelector()))
+    assert result.coverage.status == "partial"
+    assert result.coverage.limitations == (limitation,)
+    assert result.coverage.failed_count == result.coverage.skipped_count == 0
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"reason": "Workspace discovery failed"},
+        {"status": "complete"},
+        {"limitations": ["workspace_discovery", "workspace_discovery"]},
+        {"limitations": ["content_modified"]},
+        {"limitations": ["unknown"]},
+        {"failedFiles": ["../other.m"]},
+        {"skippedFiles": ["untitled:scratch"]},
+        {"skippedFiles": ["file:///workspace/main.m", "file:///workspace/%6Dain.m"]},
+        {"failedFiles": ["file:///workspace/main.m"], "skippedFiles": ["file:///workspace/%6Dain.m"]},
+        {"outcome": "unsupported", "code": "not_indexed"},
+    ],
+)
+def test_symbol_query_rejects_inconsistent_coverage(tmp_path: Path, overrides: dict[str, Any]) -> None:
+    """Reject unrecognized or conflicting server evidence before reporting coverage."""
+    ls, server, _ = _setup_refs_with_status_server(tmp_path)
+    server.send_request.return_value = {**_empty_symbol_query(), **overrides}
+    with pytest.raises(SolidLSPException):
+        ls.request_symbol_query(SymbolQuery(scope_kind="workspace", selector=SymbolQueryAllSelector()))
+
+
+def test_symbol_query_counts_diagnostics_outside_the_requested_view(tmp_path: Path) -> None:
+    """Report each diagnostic, exposing only paths in the selected view."""
+    ls, server, root = _setup_refs_with_status_server(tmp_path)
+    folder = root / "@Widget"
+    folder.mkdir()
+    declaration = folder / "Widget.m"
+    declaration.write_bytes(b"classdef Widget\nend\n")
+    method = folder / "helper.m"
+    nested = folder / "private" / "detail.m"
+    diagnostics = [path.as_uri() for path in (declaration, method, nested)]
+    physical = SymbolQuery(scope_kind="file", scope_relative_path="@Widget/Widget.m", view="physical", selector=SymbolQueryAllSelector())
+    logical = replace(physical, view="logical", depth=1)
+    directory = replace(logical, scope_kind="directory", scope_relative_path="@Widget")
+
+    for query, admitted in ((physical, [declaration]), (logical, [declaration, method]), (directory, [declaration, method, nested])):
+        server.send_request.return_value = {
+            **_empty_symbol_query(),
+            "scopeKind": query.scope_kind,
+            "view": query.view,
+            "failedFiles": diagnostics,
+        }
+        coverage = ls.request_symbol_query(query).coverage
+        assert coverage.status == "partial"
+        assert coverage.failed_count == 3
+        assert coverage.failed_files == tuple(str(path.relative_to(root)) for path in admitted)
+        assert len(coverage.dropped_diagnostics) == 3 - len(admitted)
 
 
 def _link_directory(alias: Path, root: Path) -> None:
@@ -142,7 +209,8 @@ def test_symbol_query_rejects_two_paths_to_one_admitted_file(tmp_path: Path) -> 
     records = [_make_closed_source_record(file), _make_closed_source_record(alias / "demo.m")]
     location = {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}}
     server.send_request.return_value = {
-        "status": "complete",
+        "outcome": "analyzed",
+        "limitations": [],
         "scopeKind": "workspace",
         "view": "physical",
         "matchedRootIds": ["0", "1"],

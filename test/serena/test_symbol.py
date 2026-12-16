@@ -20,7 +20,7 @@ from solidlsp.ls import ReferencingSymbolsResult
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes, SymbolKind
 from solidlsp.lsp_protocol_handler.server import LSPError
-from solidlsp.navigation import DroppedReferenceLocation, ReferenceCoverage
+from solidlsp.navigation import DroppedReferenceLocation, ReferenceCoverage, SymbolQueryCoverage
 from test.solidlsp.conftest import PYTHON_BACKEND_LANGUAGES
 
 
@@ -959,7 +959,6 @@ class TestWave8HoverCacheOverviewAndExternalDeclaration:
         retriever.can_analyze_file.return_value = True
         retriever.get_symbol_overview_with_status.return_value = LanguageServerSymbolQueryResult(
             symbols=[LanguageServerSymbol(cls_raw), LanguageServerSymbol(local_fn_raw)],
-            status="complete",
             scope_kind="file",
         )
 
@@ -1826,7 +1825,7 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
 
         def fake_request_query(query, *, include_body: bool = False):
             captured_queries.append((query, include_body))
-            return SymbolQueryResult(status="complete", scope_kind=query.scope_kind, view=query.view)
+            return SymbolQueryResult(scope_kind=query.scope_kind, view=query.view)
 
         def fake_materialize(res, *, include_body: bool = False):
             last_query, _ = captured_queries[-1]
@@ -1852,7 +1851,7 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
         # 1. Overview renders cross-file logical children with relative_path without reparenting
         overview_col = api.get_symbols_overview(class_rel)
         assert overview_col.completeness_warning is None
-        assert overview_col.query_result is not None and overview_col.query_result.status == "complete"
+        assert overview_col.query_result is not None and overview_col.query_result.coverage.status == "complete"
         overview = json.loads(overview_col.represent())
         widget_methods = overview["Class"][0]["Widget"]["Method"]
         assert "inlineMethod" in widget_methods
@@ -1890,6 +1889,39 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
         mock_ls.request_full_symbol_tree.assert_not_called()
         mock_ls.request_overview.assert_not_called()
 
+    def test_symbol_query_combines_independent_workspace_results(self, tmp_path: Path) -> None:
+        """A complete search in one server cannot resolve a gap in another."""
+        from solidlsp.ls import SymbolQueryResult
+
+        generic = MagicMock()
+        generic.supports_authoritative_symbol_query.return_value = False
+        generic.request_full_symbol_tree.return_value = []
+        matlab = MagicMock()
+        matlab.supports_authoritative_symbol_query.return_value = True
+        matlab.materialize_symbol_query_result.return_value = []
+        matlab.request_symbol_query.return_value = SymbolQueryResult(
+            coverage=SymbolQueryCoverage(unsupported_codes=("indexing_disabled",)),
+        )
+        project = MagicMock()
+        project.project_root = str(tmp_path)
+        manager = project.get_language_server_manager_or_raise.return_value
+        retriever = LanguageServerSymbolRetriever(project)
+
+        manager.iter_language_servers.return_value = [matlab]
+        assert retriever.find_with_status("helper").coverage.status == "unsupported"
+
+        manager.iter_language_servers.return_value = [generic, matlab]
+        mixed = retriever.find_with_status("helper")
+        assert mixed.coverage.status == "partial"
+        assert mixed.coverage.unsupported_codes == ("indexing_disabled",)
+
+        matlab.request_symbol_query.return_value = SymbolQueryResult(
+            coverage=SymbolQueryCoverage(limitations=("workspace_discovery",)),
+        )
+        limited = retriever.find_with_status("helper")
+        assert limited.coverage.status == "partial"
+        assert limited.coverage.limitations == ("workspace_discovery",)
+
     def test_find_unique_refuses_incomplete_scopes_and_tiebreaks_on_stored_qualified_name(self) -> None:
         from unittest.mock import patch
 
@@ -1925,10 +1957,8 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
             "find_with_status",
             return_value=LanguageServerSymbolQueryResult(
                 symbols=[concrete_a],
-                status="partial",
-                reason="broken.m failed to parse",
+                coverage=SymbolQueryCoverage(failed_files=("src/broken.m",)),
                 scope_kind="workspace",
-                failed_files=["src/broken.m"],
             ),
         ):
             with pytest.raises(ValueError, match="returned 'partial'"):
@@ -1939,8 +1969,7 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
             "find_with_status",
             return_value=LanguageServerSymbolQueryResult(
                 symbols=[],
-                status="unsupported",
-                reason="index_workspace is disabled",
+                coverage=SymbolQueryCoverage(unsupported_codes=("indexing_disabled",)),
                 scope_kind="workspace",
             ),
         ):
@@ -1953,7 +1982,6 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
             "find_with_status",
             return_value=LanguageServerSymbolQueryResult(
                 symbols=[concrete_a, concrete_b],
-                status="complete",
                 scope_kind="workspace",
             ),
         ):
@@ -1983,10 +2011,8 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
 
         qres = LanguageServerSymbolQueryResult(
             symbols=symbols,
-            status="partial",
-            reason="One sibling file failed to parse",
+            coverage=SymbolQueryCoverage(failed_files=("src/broken.m",)),
             scope_kind="file",
-            failed_files=["src/broken.m"],
         )
         warning = LspApi._format_symbol_query_completeness_warning(qres)
         assert warning is not None
@@ -2031,8 +2057,7 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
         )
         # Renderer holds agent (transient in REPL); test query_result + symbols pickleability directly
         restored_qres = pickle.loads(pickle.dumps(pickled_col.query_result))
-        assert restored_qres.status == "partial"
-        assert restored_qres.failed_files == ["src/broken.m"]
+        assert restored_qres.coverage == qres.coverage
         assert [s.get_name_path() for s in restored_qres.symbols] == ["Foo", "helper"]
 
     def test_code_editor_rejects_cross_file_and_stale_source_before_local_edits(self, tmp_path) -> None:
@@ -2231,7 +2256,8 @@ class TestMatlabSourceRevisionEdits:
         source_record: dict,
     ) -> dict:
         return {
-            "status": "complete",
+            "outcome": "analyzed",
+            "limitations": [],
             "scopeKind": "file",
             "view": "physical",
             "matchedRootIds": ["s1"],
@@ -2808,7 +2834,6 @@ class TestMatlabSourceRevisionEdits:
 
         # 1. Materialization refuses a SymbolQueryResult whose symbol has no admitted source snapshot
         incomplete_result = SymbolQueryResult(
-            status="complete",
             scope_kind="file",
             view="physical",
             depth=0,

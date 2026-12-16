@@ -1624,28 +1624,10 @@ class LspApi(FacadeApi):
 
     @staticmethod
     def _format_symbol_query_completeness_warning(query_result: LanguageServerSymbolQueryResult) -> str | None:
-        effective_status = query_result.status
-        if effective_status == "complete" and (query_result.failed_files or query_result.skipped_files or query_result.dropped_locations):
-            effective_status = "partial"
-        if effective_status == "complete":
+        status = query_result.coverage.status
+        if status == "complete":
             return None
-
-        details: list[str] = [f"scope: {query_result.scope_kind}"]
-        if query_result.failed_files:
-            details.append(f"failed_files={len(query_result.failed_files)}")
-        if query_result.skipped_files:
-            details.append(f"skipped_files={len(query_result.skipped_files)}")
-        if query_result.dropped_locations:
-            details.append(f"dropped_locations={len(query_result.dropped_locations)}")
-
-        detail_str = f" ({', '.join(details)})"
-        reason_str = ""
-        if query_result.reason:
-            compact_reason = " ".join(query_result.reason.split())
-            if len(compact_reason) > 240:
-                compact_reason = f"{compact_reason[:237]}..."
-            reason_str = f": {compact_reason}"
-        return f"WARNING: Symbol results are {effective_status}{detail_str}{reason_str}"
+        return f"WARNING: Symbol results are {status} {query_result.coverage_details()}"
 
     @facade_method(uses_project_server=True, corresponding_tool=GetSymbolsOverviewTool)
     def get_symbols_overview(self, relative_path: str, depth: int = -1, max_answer_chars: int = -1) -> LspSymbolCollection:

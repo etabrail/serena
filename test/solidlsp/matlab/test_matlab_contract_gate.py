@@ -80,6 +80,7 @@ _REVISION_TEST_NAMES = (
         for helper in ("admitted", "ignored")
     ),
     *(f"test_runtime_matlab_outgoing_ambiguity[{case}]" for case in ("admitted", "ignored")),
+    *(f"test_runtime_matlab_symbol_coverage[{case}]" for case in ("failed", "skipped", "mixed", "discovery")),
 )
 
 _REQUIRED_NAMES = [
@@ -156,6 +157,7 @@ def _create_fake_paired_repos(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pat
     ext_test.write_text("# test module resolved from node id\n", encoding="utf-8")
 
     adapter_test.with_name("test_matlab_target_revision_contract.py").touch()
+    adapter_test.with_name("test_matlab_symbol_coverage_contract.py").touch()
     mutation_test = adapter_test.with_name("test_matlab_mutation_contract.py")
     mutation_test.write_text("# test module resolved from node id\n", encoding="utf-8")
 

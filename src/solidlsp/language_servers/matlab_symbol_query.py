@@ -1,0 +1,551 @@
+"""Revision-backed symbol queries and scope admission for the MATLAB analysis protocol."""
+
+# SPDX-License-Identifier: MIT
+
+from __future__ import annotations
+
+import os
+import pathlib
+from collections import deque
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, cast
+
+from solidlsp import ls_types
+from solidlsp.language_servers.matlab_diagnostics import MatlabFileDiagnostics
+from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder
+from solidlsp.language_servers.matlab_sources import MatlabSourceTable
+from solidlsp.ls import CatalogSymbolRecord, SymbolQuery, SymbolQueryCoverage, SymbolQueryResult
+from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.ls_utils import PathUtils
+from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
+from solidlsp.lsp_protocol_handler.server import LSPError
+from solidlsp.navigation import DroppedLocationReason, DroppedReferenceLocation, SymbolQueryLimitation, SymbolQueryUnsupportedCode
+from solidlsp.symbol_source import SymbolSourceSnapshot
+
+if TYPE_CHECKING:
+    from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+
+
+@dataclass(frozen=True, kw_only=True)
+class _Catalog:
+    """Validated symbol forest before project admission."""
+
+    matched_root_ids: list[str]
+    symbols: list[CatalogSymbolRecord]
+    symbols_by_id: dict[str, CatalogSymbolRecord]
+    source_table: MatlabSourceTable
+
+
+class MatlabSymbolQuery:
+    """Execute one query and project its verified catalog into the requested workspace scope."""
+
+    _METHOD = "matlab/querySymbols"
+    _COMMON = frozenset({"outcome", "scopeKind", "view"})
+    _ANALYZED = _COMMON | {"matchedRootIds", "symbols", "sources", "failedFiles", "skippedFiles", "limitations"}
+    _UNSUPPORTED = _COMMON | {"code"}
+    _CODES = ("matlab_unavailable", "indexing_disabled", "outside_workspace", "not_indexed")
+    _LIMITATIONS = ("workspace_discovery", "indexing_failed", "indexing_timeout")
+
+    def __init__(self, ls: MatlabLanguageServer, query: SymbolQuery) -> None:
+        self._ls = ls
+        self._query = query
+        self._depth = max(0, int(query.depth))
+        self._all_folders = list(getattr(ls, "_abs_workspace_folders_all", None) or [ls.repository_root_path])
+        self._indexed_folders = list(getattr(ls, "_abs_workspace_folders_indexed", None) or [ls.repository_root_path])
+        self._additional_folders = list(getattr(ls, "_abs_workspace_folders_additional", None) or [])
+        self._trusted = bool(getattr(ls.config, "is_project_trusted", False))
+        self._scope, self._scope_path = self._validate_and_resolve_query_scope()
+
+    def execute(self, *, index_workspace: bool) -> SymbolQueryResult:
+        """Send one request and retain scope, view and depth even when analysis cannot complete."""
+        query = self._query
+        if query.scope_kind in ("workspace", "directory") and not index_workspace:
+            return self._empty(SymbolQueryCoverage(unsupported_codes=("indexing_disabled",)))
+
+        params: dict[str, Any] = {
+            "scope": self._scope,
+            "selector": MatlabSelectorEncoder.encode_query(query.selector),
+            "view": query.view,
+            "depth": self._depth,
+        }
+        if query.include_kinds is not None:
+            params["includeKinds"] = [int(k) for k in query.include_kinds]
+        if query.exclude_kinds is not None:
+            params["excludeKinds"] = [int(k) for k in query.exclude_kinds]
+
+        # keep transport errors separate from the server's indexing evidence
+        try:
+            response = self._ls.server.send_request(self._METHOD, params)
+        except SolidLSPException as exc:
+            if isinstance(exc.cause, LSPError) and exc.cause.code == LSPErrorCodes.ContentModified:
+                return self._empty(SymbolQueryCoverage(limitations=("content_modified",)))
+            if isinstance(exc.cause, TimeoutError):
+                return self._empty(SymbolQueryCoverage(limitations=("timeout",)))
+            raise
+        except TimeoutError:
+            return self._empty(SymbolQueryCoverage(limitations=("timeout",)))
+        return self._decode(response)
+
+    def _empty(self, coverage: SymbolQueryCoverage) -> SymbolQueryResult:
+        return SymbolQueryResult(coverage=coverage, scope_kind=self._query.scope_kind, view=self._query.view, depth=self._depth)
+
+    def _decode(self, response: object) -> SymbolQueryResult:
+        """Validate the complete wire evidence before applying any project filters."""
+        if not isinstance(response, dict):
+            raise SolidLSPException(f"Invalid matlab/querySymbols response: expected object, got {type(response).__name__}.")
+        payload = cast(dict[str, Any], response)
+        if payload.get("scopeKind") != self._query.scope_kind:
+            raise SolidLSPException("Invalid matlab/querySymbols response: scopeKind does not match request.")
+        if payload.get("view") != self._query.view:
+            raise SolidLSPException("Invalid matlab/querySymbols response: view does not match request.")
+
+        if payload.get("outcome") == "unsupported":
+            if payload.keys() != self._UNSUPPORTED or payload["code"] not in self._CODES:
+                raise SolidLSPException("Invalid matlab/querySymbols response: invalid unsupported response or code.")
+            code = cast(SymbolQueryUnsupportedCode, payload["code"])
+            return self._empty(SymbolQueryCoverage(unsupported_codes=(code,)))
+        if payload.get("outcome") != "analyzed" or payload.keys() != self._ANALYZED:
+            raise SolidLSPException("Invalid matlab/querySymbols response: invalid outcome or fields for analyzed response.")
+
+        raw = self._parse_string_list(payload["limitations"], "limitations")
+        if len(set(raw)) != len(raw) or any(item not in self._LIMITATIONS for item in raw):
+            raise SolidLSPException("Invalid matlab/querySymbols response: duplicate or unknown limitations.")
+        failed, skipped = self._diagnostic_uris(payload)
+        catalog = self._decode_catalog(payload)
+
+        # preserve exclusions independently of the available symbol paths
+        diagnostics = MatlabFileDiagnostics.admit(self._ls, failed, skipped, scope=self)
+        sources, dropped = self._admit_sources(catalog.source_table)
+        roots, symbols, snapshots = self._prune_view(catalog, sources, dropped)
+        coverage = SymbolQueryCoverage(
+            limitations=tuple(cast(list[SymbolQueryLimitation], raw)),
+            failed_files=diagnostics.failed_files,
+            skipped_files=diagnostics.skipped_files,
+            dropped_diagnostics=diagnostics.dropped,
+            dropped_locations=tuple(dropped),
+        )
+        return SymbolQueryResult(
+            coverage=coverage,
+            scope_kind=self._query.scope_kind,
+            view=self._query.view,
+            depth=self._depth,
+            matched_root_ids=roots,
+            symbols=symbols,
+            sources=snapshots,
+        )
+
+    @classmethod
+    def _diagnostic_uris(cls, payload: dict[str, Any]) -> tuple[list[str], list[str]]:
+        """Check each file identity once across both categories before filtering paths."""
+        seen: set[str] = set()
+
+        def parse(field_name: str) -> list[str]:
+            uris = cls._parse_string_list(payload[field_name], field_name)
+            for uri in uris:
+                try:
+                    key = MatlabSourceTable.checked_file_key(uri)
+                except (ValueError, OSError) as exc:
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: {field_name} requires absolute file URIs.") from exc
+                if key in seen:
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: duplicate file in {field_name}.")
+                seen.add(key)
+            return uris
+
+        return parse("failedFiles"), parse("skippedFiles")
+
+    @staticmethod
+    def _parse_string_list(raw: object, field_name: str) -> list[str]:
+        if not isinstance(raw, list):
+            raise SolidLSPException(f"Invalid matlab/querySymbols response: '{field_name}' must be a list.")
+        items: list[str] = []
+        for idx, item in enumerate(raw):
+            if not isinstance(item, str) or not item:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: '{field_name}[{idx}]' must be a non-empty string.")
+            items.append(item)
+        return items
+
+    def _validate_and_resolve_query_scope(self) -> tuple[dict[str, Any], str | None]:
+        """Validate the requested scope before any server request."""
+        query = self._query
+        ls = self._ls
+        if query.scope_kind == "workspace":
+            if query.scope_relative_path is not None:
+                raise ValueError("scope_relative_path must be None when scope_kind is 'workspace'.")
+            return ({"kind": "workspace"}, None)
+
+        if not query.scope_relative_path:
+            raise ValueError(f"scope_relative_path is required when scope_kind is {query.scope_kind!r}.")
+
+        scope_abs_path = os.path.normpath(os.path.join(ls.repository_root_path, query.scope_relative_path))
+        if not os.path.exists(scope_abs_path):
+            raise FileNotFoundError(f"Target path does not exist: {scope_abs_path}")
+
+        if query.scope_kind == "file" and not os.path.isfile(scope_abs_path):
+            raise ValueError(f"Expected file path for file-scoped symbol query, got: {query.scope_relative_path}")
+        if query.scope_kind == "directory" and not os.path.isdir(scope_abs_path):
+            raise ValueError(f"Expected directory path for directory-scoped symbol query, got: {query.scope_relative_path}")
+
+        matched_folder = next((folder for folder in self._all_folders if ls._is_path_within_folder(scope_abs_path, folder)), None)
+        if matched_folder is None:
+            matched_folder, scope_abs_path = ls._match_workspace_folder(scope_abs_path)
+        if not self._trusted:
+            if matched_folder is None or ls._has_symlink_or_junction_on_path(matched_folder, scope_abs_path, include_root=True):
+                raise ValueError(f"Path {scope_abs_path} is outside of configured workspaces or traverses a symlink/junction.")
+            ls.PathWorkspaceStatus.from_abs_resolved_path(pathlib.Path(scope_abs_path).resolve(), ls).check_within_workspace_or_raise()
+        else:
+            if query.scope_kind == "file":
+                if matched_folder is None:
+                    raise ValueError(f"Path {scope_abs_path} is outside of configured workspaces.")
+            else:
+                ls.PathWorkspaceStatus.from_abs_resolved_path(pathlib.Path(scope_abs_path).resolve(), ls).check_within_workspace_or_raise()
+
+        rel_check = query.scope_relative_path
+        if rel_check not in ("", "."):
+            if ls._is_path_within_folder(scope_abs_path, ls.repository_root_path):
+                try:
+                    repo_rel = os.path.relpath(scope_abs_path, ls.repository_root_path)
+                except ValueError:
+                    repo_rel = rel_check
+                if repo_rel != "." and ls.is_ignored_path(repo_rel, check_path_for_ignored_dirnames=True):
+                    raise ValueError(f"Path is ignored: {query.scope_relative_path}")
+            elif matched_folder is not None:
+                try:
+                    ws_rel = os.path.relpath(scope_abs_path, matched_folder)
+                except ValueError:
+                    ws_rel = ""
+                if ws_rel and ws_rel != "." and not PathUtils.has_parent_segment(ws_rel):
+                    if ls.is_ignored_path(ws_rel, check_path_for_ignored_dirnames=True, root_path=matched_folder):
+                        raise ValueError(f"Path is ignored: {query.scope_relative_path}")
+
+        scope_uri = pathlib.Path(scope_abs_path).as_uri()
+        return ({"kind": query.scope_kind, "uri": scope_uri}, scope_abs_path)
+
+    @staticmethod
+    def _compute_symbol_view_remaining_depths(
+        root_ids: list[str],
+        symbols_by_id: dict[str, CatalogSymbolRecord],
+        *,
+        max_depth: int,
+        allowed_ids: set[str] | None = None,
+    ) -> dict[str, int]:
+        """Compute maximum remaining traversal depth per reachable symbol ID via multi-source BFS."""
+        # seed multi-source frontier with every permitted matched root
+        max_remaining: dict[str, int] = {}
+        queue: deque[tuple[str, int]] = deque()
+        for root_id in root_ids:
+            if allowed_ids is not None and root_id not in allowed_ids:
+                continue
+            if root_id not in symbols_by_id or root_id in max_remaining:
+                continue
+            max_remaining[root_id] = max_depth
+            queue.append((root_id, max_depth))
+
+        # expand frontier in monotone non-increasing order of remaining depth
+        while queue:
+            current_id, rem = queue.popleft()
+            if rem <= 0:
+                continue
+            rec = symbols_by_id[current_id]
+            if rec.child_ids is None:
+                continue
+            next_rem = rem - 1
+            for child_id in rec.child_ids:
+                if allowed_ids is not None and child_id not in allowed_ids:
+                    continue
+                if child_id not in symbols_by_id or child_id in max_remaining:
+                    continue
+                max_remaining[child_id] = next_rem
+                queue.append((child_id, next_rem))
+
+        return max_remaining
+
+    def _decode_catalog(self, payload: dict[str, Any]) -> _Catalog:
+        """Verify identities, source coverage, forest structure and traversal depth."""
+        matched_root_ids = self._parse_string_list(payload.get("matchedRootIds"), "matchedRootIds")
+        if len(set(matched_root_ids)) != len(matched_root_ids):
+            raise SolidLSPException("Invalid matlab/querySymbols response: duplicate IDs in 'matchedRootIds'.")
+
+        raw_symbols = payload.get("symbols")
+        if not isinstance(raw_symbols, list):
+            raise SolidLSPException("Invalid matlab/querySymbols response: 'symbols' must be a list.")
+        source_table = MatlabSourceTable(payload.get("sources"), "matlab/querySymbols")
+
+        # decode and validate projected symbol records
+        parsed_symbols: list[CatalogSymbolRecord] = []
+        symbols_by_id: dict[str, CatalogSymbolRecord] = {}
+        symbol_uris: set[str] = set()
+        for idx, raw_sym in enumerate(raw_symbols):
+            if not isinstance(raw_sym, dict):
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}] must be an object.")
+            sym_dict = cast(dict[str, Any], raw_sym)
+            sym_id = sym_dict.get("id")
+            name = sym_dict.get("name")
+            raw_kind = sym_dict.get("kind")
+            sym_uri = sym_dict.get("uri")
+            name_path = sym_dict.get("namePath")
+            container_name = sym_dict.get("containerName")
+            if not isinstance(sym_id, str) or not sym_id:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].id must be a non-empty string.")
+            if sym_id in symbols_by_id:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: duplicate symbol id {sym_id!r}.")
+            if not isinstance(name, str) or not name:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].name must be a non-empty string.")
+            if type(raw_kind) is not int:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].kind must be an integer.")
+            try:
+                sym_kind = ls_types.SymbolKind(raw_kind)
+            except ValueError as exc:
+                raise SolidLSPException(
+                    f"Invalid matlab/querySymbols response: symbols[{idx}].kind={raw_kind!r} is not a valid SymbolKind."
+                ) from exc
+            if not isinstance(sym_uri, str) or not sym_uri:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].uri must be a non-empty string.")
+            if not isinstance(name_path, str) or not name_path:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].namePath must be a non-empty string.")
+            if not isinstance(container_name, str):
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].containerName must be a string.")
+
+            raw_overload = sym_dict.get("overloadIndex")
+            if raw_overload is not None and (type(raw_overload) is not int or raw_overload < 0):
+                raise SolidLSPException(
+                    f"Invalid matlab/querySymbols response: symbols[{idx}].overloadIndex must be a non-negative integer."
+                )
+
+            raw_qname = sym_dict.get("qualifiedName")
+            if raw_qname is not None and (not isinstance(raw_qname, str) or not raw_qname):
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].qualifiedName must be a non-empty string.")
+
+            child_ids: tuple[str, ...] | None = None
+            if "childIds" in sym_dict:
+                parsed_child_ids = self._parse_string_list(sym_dict["childIds"], f"symbols[{idx}].childIds")
+                if len(set(parsed_child_ids)) != len(parsed_child_ids):
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: duplicate IDs in symbols[{idx}].childIds.")
+                child_ids = tuple(parsed_child_ids)
+
+            sym_range = self._ls._MatlabWireValidators._validate_lsp_range(
+                sym_dict.get("range"), f"symbols[{idx}].range", rpc_name=self._METHOD
+            )
+            sel_range = self._ls._MatlabWireValidators._validate_lsp_range(
+                sym_dict.get("selectionRange"), f"symbols[{idx}].selectionRange", rpc_name=self._METHOD
+            )
+
+            rec = CatalogSymbolRecord(
+                id=sym_id,
+                name=name,
+                kind=sym_kind,
+                uri=sym_uri,
+                name_path=name_path,
+                qualified_name=raw_qname,
+                container_name=container_name,
+                range=sym_range,
+                selection_range=sel_range,
+                overload_index=raw_overload,
+                child_ids=child_ids,
+            )
+            parsed_symbols.append(rec)
+            symbols_by_id[sym_id] = rec
+            symbol_uris.add(sym_uri)
+
+        # verify 1-to-1 source URI coverage, root references, and strict forest structure
+        if source_table.uris != symbol_uris:
+            raise SolidLSPException("Invalid matlab/querySymbols response: 'sources' URIs do not match emitted 'symbols' URIs 1-to-1.")
+        for root_id in matched_root_ids:
+            if root_id not in symbols_by_id:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: matchedRootId {root_id!r} missing from 'symbols'.")
+
+        parent_by_id: dict[str, str] = {}
+        for rec in parsed_symbols:
+            if rec.child_ids is None:
+                continue
+            for ref_id in rec.child_ids:
+                if ref_id not in symbols_by_id:
+                    raise SolidLSPException(
+                        f"Invalid matlab/querySymbols response: dangling childIds entry {ref_id!r} on symbol {rec.id!r}."
+                    )
+                if ref_id == rec.id:
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: self-loop in childIds on symbol {rec.id!r}.")
+                if ref_id in parent_by_id:
+                    raise SolidLSPException(
+                        f"Invalid matlab/querySymbols response: symbol {ref_id!r} has multiple parents "
+                        f"({parent_by_id[ref_id]!r} and {rec.id!r})."
+                    )
+                parent_by_id[ref_id] = rec.id
+
+        verified_acyclic: set[str] = set()
+        for sym_id in symbols_by_id:
+            if sym_id in verified_acyclic:
+                continue
+            walk: set[str] = set()
+            curr: str | None = sym_id
+            while curr is not None and curr not in verified_acyclic:
+                if curr in walk:
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: cycle detected in 'childIds' involving {curr!r}.")
+                walk.add(curr)
+                curr = parent_by_id.get(curr)
+            verified_acyclic.update(walk)
+
+        # verify exact reachability within requested depth and bidirectional childIds presence
+        raw_max_rem = self._compute_symbol_view_remaining_depths(
+            matched_root_ids,
+            symbols_by_id,
+            max_depth=self._depth,
+        )
+        if set(raw_max_rem.keys()) != set(symbols_by_id.keys()):
+            raise SolidLSPException(
+                "Invalid matlab/querySymbols response: 'symbols' contains records unreachable from 'matchedRootIds' within requested depth."
+            )
+        for rec in parsed_symbols:
+            rem = raw_max_rem[rec.id]
+            if (rec.child_ids is None) != (rem == 0):
+                if rem == 0:
+                    raise SolidLSPException(
+                        f"Invalid matlab/querySymbols response: unexpanded boundary symbol {rec.id!r} must omit 'childIds'."
+                    )
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: expanded symbol {rec.id!r} is missing required 'childIds'.")
+
+        return _Catalog(
+            matched_root_ids=matched_root_ids,
+            symbols=parsed_symbols,
+            symbols_by_id=symbols_by_id,
+            source_table=source_table,
+        )
+
+    def _scope_folder(self, path: str) -> str | None:
+        """Find the configured folder that permits this file in the requested view."""
+        ls = self._ls
+        if self._query.scope_kind == "workspace":
+            return next((f for f in self._indexed_folders if ls._is_path_within_folder(path, f)), None)
+
+        scope = self._scope_path
+        assert scope is not None
+        if self._query.scope_kind == "directory":
+            if not ls._is_path_within_folder(path, scope):
+                return None
+        elif ls._norm_platform_path(path) != ls._norm_platform_path(scope):
+            if self._query.view != "logical" or ls._norm_platform_path(os.path.dirname(path)) != ls._norm_platform_path(
+                os.path.dirname(scope)
+            ):
+                return None
+        return next((f for f in self._all_folders if ls._is_path_within_folder(path, f)), None)
+
+    def diagnostic_rejection(self, absolute_path: str, relative_path: str) -> DroppedLocationReason | None:
+        """Apply ignore patterns from the repository root even when workspace folders overlap."""
+        folder = self._scope_folder(absolute_path)
+        if folder is None or not self._ls._is_path_within_folder(absolute_path, self._ls.repository_root_path):
+            return "outside_repository"
+        if not self._trusted and self._ls._has_symlink_or_junction_on_path(folder, absolute_path, include_root=True):
+            return "outside_repository"
+        if self._ls.is_ignored_path(relative_path):
+            return "ignored_path"
+        return None
+
+    def _admit_sources(self, source_table: MatlabSourceTable) -> tuple[dict[str, SymbolSourceSnapshot], list[DroppedReferenceLocation]]:
+        """Filter sources before projecting the retained symbols and child links."""
+        ls = self._ls
+        admitted_sources: dict[str, SymbolSourceSnapshot] = {}
+        dropped_locations: list[DroppedReferenceLocation] = []
+        for src_uri in source_table.uris:
+            abs_path = PathUtils.uri_to_path(src_uri)
+            matched_folder = self._scope_folder(abs_path)
+            if matched_folder is None:
+                # additional-only folders are outside a workspace search by design
+                if self._query.scope_kind == "workspace" and any(
+                    ls._is_path_within_folder(abs_path, folder) for folder in self._additional_folders
+                ):
+                    continue
+                dropped_locations.append(DroppedReferenceLocation(uri=src_uri, reason="outside_repository"))
+                continue
+
+            if not self._trusted:
+                if ls._has_symlink_or_junction_on_path(matched_folder, abs_path, include_root=True):
+                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
+                    continue
+                try:
+                    resolved_abs = str(pathlib.Path(abs_path).resolve())
+                    resolved_folder = str(pathlib.Path(matched_folder).resolve())
+                    if not ls._is_path_within_folder(resolved_abs, resolved_folder):
+                        dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
+                        continue
+                except OSError:
+                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="nonexistent_path"))
+                    continue
+
+            try:
+                rel_path = os.path.relpath(abs_path, ls.repository_root_path)
+            except ValueError:
+                dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
+                continue
+
+            outside_repository = PathUtils.has_parent_segment(rel_path)
+            if self._query.scope_kind == "workspace" and outside_repository:
+                dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
+                continue
+
+            if not outside_repository:
+                if ls.is_ignored_path(rel_path, check_path_for_ignored_dirnames=True):
+                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=rel_path, reason="ignored_path"))
+                    continue
+            elif matched_folder is not None:
+                try:
+                    ws_rel_path = os.path.relpath(abs_path, matched_folder)
+                except ValueError:
+                    ws_rel_path = ""
+                if ws_rel_path and not PathUtils.has_parent_segment(ws_rel_path):
+                    if ls.is_ignored_path(ws_rel_path, check_path_for_ignored_dirnames=True, root_path=matched_folder):
+                        dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=ws_rel_path, reason="ignored_path"))
+                        continue
+
+            admitted_sources[src_uri] = source_table.admit(src_uri, abs_path, rel_path)
+
+        return admitted_sources, dropped_locations
+
+    def _prune_view(
+        self,
+        decoded: _Catalog,
+        admitted_sources: dict[str, SymbolSourceSnapshot],
+        dropped_locations: list[DroppedReferenceLocation],
+    ) -> tuple[list[str], list[CatalogSymbolRecord], list[SymbolSourceSnapshot]]:
+        """Recompute reachable symbols and exact source coverage for the surviving roots."""
+        scope_abs_path = self._scope_path
+        # filter matched roots to admitted sources and enforce exact physical root for file queries
+        kept_ids = {rec.id for rec in decoded.symbols if rec.uri in admitted_sources}
+        norm_scope_abs = self._ls._norm_platform_path(scope_abs_path) if scope_abs_path is not None else None
+        pruned_matched_root_ids: list[str] = []
+        for rid in decoded.matched_root_ids:
+            if rid not in kept_ids:
+                continue
+            if self._query.scope_kind == "file" and norm_scope_abs is not None:
+                root_rec = decoded.symbols_by_id[rid]
+                root_abs = admitted_sources[root_rec.uri].absolute_path
+                if self._ls._norm_platform_path(root_abs) != norm_scope_abs:
+                    dropped_locations.append(DroppedReferenceLocation(uri=root_rec.uri, path=root_abs, reason="outside_repository"))
+                    continue
+            pruned_matched_root_ids.append(rid)
+
+        # recompute remaining depths strictly over surviving roots and admitted nodes
+        admitted_max_rem = self._compute_symbol_view_remaining_depths(
+            pruned_matched_root_ids,
+            decoded.symbols_by_id,
+            max_depth=self._depth,
+            allowed_ids=kept_ids,
+        )
+
+        # project surviving symbols and prune child lists while preserving None vs empty tuple
+        pruned_symbols: list[CatalogSymbolRecord] = []
+        used_uris: set[str] = set()
+        for rec in decoded.symbols:
+            rem = admitted_max_rem.get(rec.id)
+            if rem is None:
+                continue
+            snapshot = admitted_sources[rec.uri]
+            used_uris.add(rec.uri)
+            pruned_child_ids: tuple[str, ...] | None = (
+                tuple(cid for cid in (rec.child_ids or ()) if cid in admitted_max_rem) if rem > 0 else None
+            )
+            pruned_symbols.append(
+                replace(rec, relative_path=snapshot.relative_path, absolute_path=snapshot.absolute_path, child_ids=pruned_child_ids)
+            )
+
+        # retain exactly the snapshots used in the projected view
+        pruned_sources = [snapshot for uri, snapshot in admitted_sources.items() if uri in used_uris]
+        return pruned_matched_root_ids, pruned_symbols, pruned_sources
