@@ -73,6 +73,7 @@ class MatlabMutationRefusal:
         "blocking_references": "Active references remain.",
         "local_helpers": "Deleting this file would also remove local helper functions.",
         "symbolic_link": "The operation would affect a symbolic link.",
+        "workspace_root_conflict": "The operation would move or delete a workspace root.",
         "plan_unverified": "MATLAB could not verify all files required by the edit.",
         "abstract_member": "The selected member is abstract.",
         "abstract_superclass_contract": "The member implements an abstract superclass contract.",

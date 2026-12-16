@@ -55,6 +55,13 @@ _MUTATION_TEST_NAMES = (
         f"test_runtime_matlab_mutation_directories[{case}]"
         for case in ("nested-delete", "ignored-empty-dir", "intermediate-destination", "directory-stale")
     ),
+    *(
+        f"test_runtime_matlab_mutation_workspace_roots[{protected}-{operation}-{order}]"
+        for protected in ("@Solo", "@Solo/private")
+        for operation in ("rename", "safeDelete")
+        for order in ("parent-first", "root-first")
+    ),
+    "test_runtime_matlab_mutation_sibling_workspace_root",
 )
 
 _SHAPE_MODES = ("sampled", "counts")

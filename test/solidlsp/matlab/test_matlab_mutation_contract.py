@@ -408,7 +408,7 @@ def test_runtime_matlab_mutation_transaction(tmp_path: Path, case: str) -> None:
     ["nested-delete", "ignored-empty-dir", "intermediate-destination", "directory-stale"],
 )
 def test_runtime_matlab_mutation_directories(tmp_path: Path, case: str) -> None:
-    """Apply the server-owned v33 directory inventory to admission, freshness and commit."""
+    """Apply the server-owned v34 directory inventory to admission, freshness and commit."""
     _, harness, package = _resolve_server_repo_and_harness()
     root = tmp_path / "repo"
     root.mkdir()
@@ -507,3 +507,146 @@ def test_runtime_matlab_mutation_directories(tmp_path: Path, case: str) -> None:
         assert stats["rpcCounts"] == {"matlab/planMutation": 1, "matlab/validatePlanFreshness": 1}
     else:
         assert stats["rpcCounts"] == {"matlab/planMutation": 1}
+
+
+@pytest.mark.parametrize(
+    ("protected_subdir", "operation", "root_order"),
+    [
+        (protected, operation, order)
+        for protected in ("@Solo", "@Solo/private")
+        for operation in ("rename", "safeDelete")
+        for order in ("parent-first", "root-first")
+    ],
+    ids=[
+        f"{protected}-{operation}-{order}"
+        for protected in ("@Solo", "@Solo/private")
+        for operation in ("rename", "safeDelete")
+        for order in ("parent-first", "root-first")
+    ],
+)
+def test_runtime_matlab_mutation_workspace_roots(tmp_path: Path, protected_subdir: str, operation: str, root_order: str) -> None:
+    """Refuse moving or deleting an exact or containing workspace root regardless of folder order."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    root = tmp_path / "repo"
+    cls_dir = root / "@Solo"
+    priv_dir = cls_dir / "private"
+    priv_dir.mkdir(parents=True)
+    cls_file = cls_dir / "Solo.m"
+    source = "classdef Solo\nend\n"
+    cls_file.write_bytes(source.encode())
+
+    protected = root / protected_subdir
+    folders = [root.as_uri(), protected.as_uri()] if root_order == "parent-first" else [protected.as_uri(), root.as_uri()]
+    ls, stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload={
+            "workspaceRootUri": root.as_uri(),
+            "workspaceFolderUris": folders,
+            "indexWorkspace": True,
+            "files": [
+                {
+                    "uri": cls_file.as_uri(),
+                    "source": source,
+                    "classDefFolder": cls_dir.as_uri(),
+                    "lifecycleState": "closed",
+                }
+            ],
+            "pathMap": {"Solo": cls_file.as_uri()},
+        },
+        stdio_harness=harness,
+        server_package_json=package,
+    )
+    try:
+        ls.start()
+        api = _make_navigation_api(ls)
+        relative = f"@Solo/{cls_file.name}"
+        if operation == "rename":
+            message = api.rename_symbol("Solo", relative, "New")
+        else:
+            message = api.safe_delete_symbol("Solo", relative)
+
+        action = "rename" if operation == "rename" else "delete"
+        assert message == f"Cannot safely {action} Solo (unsupported). The operation would move or delete a workspace root.", message
+        assert str(tmp_path) not in message and "file://" not in message
+        assert cls_file.read_bytes() == source.encode()
+        assert priv_dir.is_dir()
+        assert not (root / "@New").exists()
+    finally:
+        ls.stop()
+
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    assert stats["rpcCounts"] == {"matlab/planMutation": 1}
+    assert stats["planningAttempts"] == [1]
+
+
+def test_runtime_matlab_mutation_sibling_workspace_root(tmp_path: Path) -> None:
+    """Plan a class rename when a sibling @Class folder sharing the name prefix is a workspace root."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    root = tmp_path / "repo"
+    cls_dir = root / "@Solo"
+    priv_dir = cls_dir / "private"
+    priv_dir.mkdir(parents=True)
+    cls_file = cls_dir / "Solo.m"
+    source = "classdef Solo\nend\n"
+    cls_file.write_bytes(source.encode())
+    sibling_dir = root / "@Solo2"
+    sibling_dir.mkdir()
+    sibling_file = sibling_dir / "Solo2.m"
+    sibling_source = "classdef Solo2\nend\n"
+    sibling_file.write_bytes(sibling_source.encode())
+
+    ls, stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload={
+            "workspaceRootUri": root.as_uri(),
+            "workspaceFolderUris": [root.as_uri(), sibling_dir.as_uri()],
+            "indexWorkspace": True,
+            "files": [
+                {
+                    "uri": cls_file.as_uri(),
+                    "source": source,
+                    "classDefFolder": cls_dir.as_uri(),
+                    "lifecycleState": "closed",
+                },
+                {
+                    "uri": sibling_file.as_uri(),
+                    "source": sibling_source,
+                    "classDefFolder": sibling_dir.as_uri(),
+                    "lifecycleState": "closed",
+                },
+            ],
+            "pathMap": {"Solo": cls_file.as_uri(), "Solo2": sibling_file.as_uri()},
+        },
+        stdio_harness=harness,
+        server_package_json=package,
+    )
+    try:
+        ls.start()
+        api = _make_navigation_api(ls)
+        project = api._get_project()
+        project.language_server_manager = None
+        project.project_config.encoding = "utf-8"
+        editor = api._create_ls_code_editor()
+        mutations = ls.get_authoritative_mutations()
+        target = editor._bind_mutation_target(ls, "@Solo/Solo.m", "Solo")
+        plan = mutations.plan_rename(target, "New")
+        assert isinstance(plan, MutationPlan), plan
+
+        changes = plan.workspace_edit["documentChanges"]
+        renames = [change for change in changes if "kind" in change and change["kind"] == "rename"]
+        assert [(Path(PathUtils.uri_to_path(change["oldUri"])), Path(PathUtils.uri_to_path(change["newUri"]))) for change in renames] == [
+            (cls_file, cls_dir / "New.m"),
+            (cls_dir, root / "@New"),
+        ]
+        assert [Path(PathUtils.uri_to_path(uri)) for uri in plan.plan_token.touched_directory_uris] == [cls_dir, priv_dir]
+        assert cls_file.read_bytes() == source.encode()
+        assert sibling_file.read_bytes() == sibling_source.encode()
+        assert not (root / "@New").exists()
+    finally:
+        ls.stop()
+
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    assert stats["rpcCounts"] == {"matlab/planMutation": 1}
+    assert stats["planningAttempts"] == [1]

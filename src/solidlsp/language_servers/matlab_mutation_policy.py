@@ -80,6 +80,12 @@ class MatlabMutationPolicy:
         """Check the ordered edit, including intermediate names and implicit folder moves."""
         paths = {self._checked_path(uri): False for uri in plan.plan_token.touched_file_hashes}
         paths.update({self._checked_path(uri): True for uri in plan.plan_token.touched_directory_uris})
+
+        # refuse moving or deleting any configured workspace root, including an implicitly moved nested root
+        resolved_roots = {os.path.normcase(os.path.realpath(folder)) for folder in self._ls._get_configured_workspace_folders()}
+        if any(directory and os.path.normcase(os.path.realpath(path)) in resolved_roots for path, directory in paths.items()):
+            raise ValueError("Mutation refused. The operation would move or delete a workspace root.")
+
         moves: list[tuple[Path, Path]] = []
         for change in plan.workspace_edit["documentChanges"]:
             if "textDocument" in change:

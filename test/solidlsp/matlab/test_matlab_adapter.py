@@ -348,7 +348,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 33}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 34}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,

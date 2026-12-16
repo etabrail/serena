@@ -159,6 +159,15 @@ REQUIRED_TESTS += tuple(
     for case in ("nested-delete", "ignored-empty-dir", "intermediate-destination", "directory-stale")
 )
 
+REQUIRED_TESTS += tuple(
+    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_mutation_workspace_roots[{protected}-{operation}-{order}]"
+    for protected in ("@Solo", "@Solo/private")
+    for operation in ("rename", "safeDelete")
+    for order in ("parent-first", "root-first")
+)
+
+REQUIRED_TESTS += ("test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_mutation_sibling_workspace_root",)
+
 REQUIRED_TEST_NAMES: frozenset[str] = frozenset(test_id.split("::")[-1] for test_id in REQUIRED_TESTS)
 
 

@@ -529,7 +529,7 @@ def test_matlab_class_rename_applies_project_rules_to_the_entire_move(tmp_path: 
             {"kind": "rename", "oldUri": source.as_uri(), "newUri": destination.as_uri()},
         ]
     }
-    # the v33 server inventories every touched directory, including the empty subtree
+    # the v34 server inventories every touched directory, including the empty subtree
     directories = sorted([source.as_uri(), (source / "private").as_uri()])
     plan = _matlab_plan(edit, {path.as_uri(): hashlib.sha256(data).hexdigest() for path, data in originals.items()}, directories)
     if excluded is not None:
@@ -550,6 +550,60 @@ def test_matlab_class_rename_applies_project_rules_to_the_entire_move(tmp_path: 
     assert not source.exists()
     assert (destination / "New.m").read_bytes() == b"classdef New\nend\n"
     assert (destination / "private" / "notes.txt").read_bytes() == originals[sidecar]
+
+
+def test_matlab_admission_refuses_implicit_move_of_local_project_root(tmp_path: Path) -> None:
+    """Refuse a server-approved folder move that implicitly moves the local project root."""
+    cls_dir = tmp_path / "@Solo"
+    local_root = cls_dir / "private"
+    local_root.mkdir(parents=True)
+    cls_file = cls_dir / "Solo.m"
+    original = b"classdef Solo\nend\n"
+    cls_file.write_bytes(original)
+    inner_file = local_root / "helper.m"
+    inner_original = b"function y = helper()\n    y = 1;\nend\n"
+    inner_file.write_bytes(inner_original)
+
+    ls, server = _make_started_matlab_ls(local_root)
+    ls._abs_workspace_folders_all = [str(tmp_path.resolve())]
+    cast(Any, ls).invalidate_caches_for_paths = MagicMock()
+    editor, _ = _make_code_editor(local_root, ls)
+
+    edit: ls_types.WorkspaceEdit = {
+        "documentChanges": [
+            {
+                "textDocument": {"uri": cls_file.as_uri(), "version": None},
+                "edits": [{"range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}}, "newText": "New"}],
+            },
+            {"kind": "rename", "oldUri": cls_file.as_uri(), "newUri": (cls_dir / "New.m").as_uri()},
+            {"kind": "rename", "oldUri": cls_dir.as_uri(), "newUri": (tmp_path / "@New").as_uri()},
+        ]
+    }
+    directories = sorted([cls_dir.as_uri(), local_root.as_uri()])
+    plan = _matlab_plan(edit, {cls_file.as_uri(): hashlib.sha256(original).hexdigest()}, directories)
+
+    with pytest.raises(ValueError, match="Mutation refused. The operation would move or delete a workspace root.") as refusal:
+        editor._apply_workspace_edit_plan(ls, plan)
+    assert str(tmp_path) not in str(refusal.value)
+    assert cls_file.read_bytes() == original
+    assert not (tmp_path / "@New").exists()
+    server.send_request.assert_not_called()
+
+    text_edit: ls_types.WorkspaceEdit = {
+        "documentChanges": [
+            {
+                "textDocument": {"uri": inner_file.as_uri(), "version": None},
+                "edits": [{"range": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 9}}, "newText": "2"}],
+            }
+        ]
+    }
+    inner_plan = _matlab_plan(text_edit, {inner_file.as_uri(): hashlib.sha256(inner_original).hexdigest()})
+    server.send_request.side_effect = [
+        {"outcome": "fresh", "sealedPlanId": "pid"},
+        {"outcome": "synced", "workspaceEpoch": 1, "pathEpoch": 2},
+    ]
+    editor._apply_workspace_edit_plan(ls, inner_plan)
+    assert inner_file.read_bytes() == b"function y = helper()\n    y = 2;\nend\n"
 
 
 @pytest.mark.parametrize("when", ["before_seal", "during_seal"])
