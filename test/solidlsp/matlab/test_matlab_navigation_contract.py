@@ -467,6 +467,10 @@ def test_runtime_matlab_reference_files(tmp_path: pathlib.Path) -> None:
         )
         assert result["outcome"] == "analyzed"
         assert result["limitations"] == []
+        assert result["failedFiles"] == []
+        assert result["skippedFiles"] == []
+        assert result["unresolvedCandidates"] == []
+        assert all(site["owner"]["kind"] == "entity" for group in result["files"] for site in group["sites"])
         assert [(PathUtils.uri_to_path(f["revision"]["uri"]), len(f["sites"])) for f in result["files"]] == [
             (str(root / "callee.m"), 0),
             (str(root / "caller.m"), 50),
@@ -1423,9 +1427,14 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
         assert isinstance(raw_direct_ext, dict)
         assert raw_direct_ext["outcome"] == "analyzed"
         assert raw_direct_ext["limitations"] == []
+        assert raw_direct_ext["failedFiles"] == []
+        assert raw_direct_ext["skippedFiles"] == []
+        assert raw_direct_ext["unresolvedSuperclasses"] == []
+        assert raw_direct_ext["cycles"] == []
         assert raw_direct_ext["target"]["kind"] == "external"
         assert raw_direct_ext["target"]["externalTarget"]["qualifiedName"] == "CustomExtBase"
         assert len(raw_direct_ext["entities"]) == 1
+        assert raw_direct_ext["implementationIds"] == [raw_direct_ext["entities"][0]["id"]]
         assert pathlib.Path(PathUtils.uri_to_path(raw_direct_ext["entities"][0]["uri"])).resolve() == ext_child.resolve()
 
         # 8. Ignored workspace base referenced from admitted IgnoredSub.m -> server keeps local entity -> Serena refuses with ValueError
