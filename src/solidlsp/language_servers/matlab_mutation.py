@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from solidlsp import ls_types
 from solidlsp.language_servers.matlab_refusal import MatlabMutationRefusal
+from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls import MutationPlan, MutationPlanToken, RenameRefusal, SafeDeleteRefusal
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.navigation import AuthoritativeMutations, BoundSymbolTarget
@@ -94,19 +95,39 @@ class MatlabAuthoritativeMutations(AuthoritativeMutations):
 
     @classmethod
     def _parse_plan_token(cls, value: object) -> MutationPlanToken:
-        if not isinstance(value, dict) or set(value) != {"planId", "editDigest", "touchedFileHashes"}:
-            raise cls._invalid("planToken requires exactly planId, editDigest and touchedFileHashes")
+        if not isinstance(value, dict) or set(value) != {"planId", "editDigest", "touchedFileHashes", "touchedDirectoryUris"}:
+            raise cls._invalid("planToken requires exactly planId, editDigest, touchedFileHashes and touchedDirectoryUris")
         token = cast(dict[str, object], value)
         hashes = token["touchedFileHashes"]
         if not isinstance(hashes, dict):
             raise cls._invalid("touchedFileHashes must be an object")
+        directories = token["touchedDirectoryUris"]
+        if not isinstance(directories, list):
+            raise cls._invalid("touchedDirectoryUris must be an array")
         return MutationPlanToken(
             plan_id=cls._non_blank(token["planId"], "planId"),
             edit_digest=cls._digest(token["editDigest"], "editDigest"),
             touched_file_hashes={
                 cls._non_blank(uri, "touched file URI"): cls._digest(digest, "touched file hash") for uri, digest in hashes.items()
             },
+            touched_directory_uris=cls._parse_directory_uris(directories),
         )
+
+    @classmethod
+    def _parse_directory_uris(cls, directories: list[object]) -> tuple[str, ...]:
+        seen: set[str] = set()
+        uris: list[str] = []
+        for entry in directories:
+            uri = cls._non_blank(entry, "touched directory URI")
+            try:
+                key = MatlabSourceTable.checked_file_key(uri)
+            except (ValueError, OSError) as exc:
+                raise cls._invalid("touchedDirectoryUris must contain canonical file URIs") from exc
+            if key in seen:
+                raise cls._invalid("touchedDirectoryUris must not contain duplicate directories")
+            seen.add(key)
+            uris.append(uri)
+        return tuple(uris)
 
     def _parse_plan(self, payload: dict[str, Any], kind: Literal["rename", "delete"]) -> MutationPlan:
         self._require_allowed(payload, {"outcome", "workspaceEdit", "planToken", "summary"})

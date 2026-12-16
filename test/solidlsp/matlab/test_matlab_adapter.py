@@ -348,7 +348,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 32}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 33}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -2277,6 +2277,7 @@ def test_matlab_plan_rename_valid_plan_and_freshness(tmp_path: pathlib.Path) -> 
             "planId": "rename-plan-1",
             "editDigest": digest,
             "touchedFileHashes": {old_file.as_uri(): file_sha},
+            "touchedDirectoryUris": [],
         },
         "summary": "Rename oldFn to newFn",
     }
@@ -2406,6 +2407,7 @@ def test_matlab_plan_rejects_unknown_edit_coordinates(tmp_path: pathlib.Path, ex
             "planId": "p1",
             "editDigest": _workspace_edit_digest(edit),
             "touchedFileHashes": {path.as_uri(): hashlib.sha256(path.read_bytes()).hexdigest()},
+            "touchedDirectoryUris": [],
         },
     }
     with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation response"):
@@ -2551,7 +2553,7 @@ def test_matlab_plan_rename_surfaces_collisions_and_rejects_malformed_payloads(t
     assert collision.range is not None and collision.range.start == NavigationPosition(line=0, character=9)
 
     # reject contradictory plans and incomplete refusals
-    valid_token = {"planId": "p1", "editDigest": "a" * 64, "touchedFileHashes": {}}
+    valid_token = {"planId": "p1", "editDigest": "a" * 64, "touchedFileHashes": {}, "touchedDirectoryUris": []}
     valid_edit = {
         "documentChanges": [
             {

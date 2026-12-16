@@ -612,6 +612,7 @@ class MutationPlanToken:
     plan_id: str
     edit_digest: str
     touched_file_hashes: dict[str, str] = dataclasses.field(default_factory=dict)
+    touched_directory_uris: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

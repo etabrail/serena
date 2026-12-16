@@ -154,6 +154,11 @@ REQUIRED_TESTS += tuple(
     for case in ("write-admitted", "write-hidden", "destination-hidden", "stale-admitted", "stale-hidden", "sync-admitted", "sync-hidden")
 )
 
+REQUIRED_TESTS += tuple(
+    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_mutation_directories[{case}]"
+    for case in ("nested-delete", "ignored-empty-dir", "intermediate-destination", "directory-stale")
+)
+
 REQUIRED_TEST_NAMES: frozenset[str] = frozenset(test_id.split("::")[-1] for test_id in REQUIRED_TESTS)
 
 

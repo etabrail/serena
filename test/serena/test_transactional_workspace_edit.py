@@ -489,9 +489,14 @@ def _make_started_matlab_ls(
     return ls, server
 
 
-def _matlab_plan(edit: ls_types.WorkspaceEdit, hashes: dict[str, str] | None = None) -> MutationPlan:
+def _matlab_plan(edit: ls_types.WorkspaceEdit, hashes: dict[str, str] | None = None, directories: list[str] | None = None) -> MutationPlan:
     wire = json.dumps(edit, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    token = MutationPlanToken(plan_id="pid", edit_digest=hashlib.sha256(wire).hexdigest(), touched_file_hashes=hashes or {})
+    token = MutationPlanToken(
+        plan_id="pid",
+        edit_digest=hashlib.sha256(wire).hexdigest(),
+        touched_file_hashes=hashes or {},
+        touched_directory_uris=tuple(directories or ()),
+    )
     return MutationPlan(workspace_edit=edit, plan_token=token)
 
 
@@ -524,7 +529,9 @@ def test_matlab_class_rename_applies_project_rules_to_the_entire_move(tmp_path: 
             {"kind": "rename", "oldUri": source.as_uri(), "newUri": destination.as_uri()},
         ]
     }
-    plan = _matlab_plan(edit, {path.as_uri(): hashlib.sha256(data).hexdigest() for path, data in originals.items()})
+    # the v33 server inventories every touched directory, including the empty subtree
+    directories = sorted([source.as_uri(), (source / "private").as_uri()])
+    plan = _matlab_plan(edit, {path.as_uri(): hashlib.sha256(data).hexdigest() for path, data in originals.items()}, directories)
     if excluded is not None:
         with pytest.raises(ValueError, match=r"Mutation refused.*hidden=1") as refusal:
             editor._apply_workspace_edit_plan(ls, plan)
@@ -662,7 +669,7 @@ def test_matlab_safe_delete_capability_gate_and_strict_schema_validation(tmp_pat
     planned = {
         "outcome": "planned",
         "workspaceEdit": {"documentChanges": [{"kind": "delete", "uri": target.as_uri()}]},
-        "planToken": {"planId": "p", "editDigest": "a" * 64, "touchedFileHashes": {}},
+        "planToken": {"planId": "p", "editDigest": "a" * 64, "touchedFileHashes": {}, "touchedDirectoryUris": []},
     }
     refused = {
         "outcome": "refused",
@@ -975,7 +982,7 @@ def test_review_r1_matlab_freshness_and_sync_strict_validation_and_ignore_owner_
     server.send_request.return_value = {
         "outcome": "planned",
         "workspaceEdit": {"documentChanges": [{"textDocument": {"uri": f.as_uri(), "version": None}, "edits": []}]},
-        "planToken": {"planId": "pid", "editDigest": "d" * 64, "touchedFileHashes": {}},
+        "planToken": {"planId": "pid", "editDigest": "d" * 64, "touchedFileHashes": {}, "touchedDirectoryUris": []},
     }
     with pytest.raises(SolidLSPException, match="edits must be a non-empty list"):
         _safe_delete_at_declaration(ls, "own.m")
@@ -1310,7 +1317,7 @@ def test_review_r3_bom_coordinates_generic_vs_matlab_and_safedelete_op_whitelist
         bad_payload = {
             "outcome": "planned",
             "workspaceEdit": {"documentChanges": [bad_op]},
-            "planToken": {"planId": "p1", "editDigest": "a" * 64, "touchedFileHashes": {}},
+            "planToken": {"planId": "p1", "editDigest": "a" * 64, "touchedFileHashes": {}, "touchedDirectoryUris": []},
         }
         matlab_server.send_request.return_value = bad_payload
         with pytest.raises(SolidLSPException, match=f"unexpected resource operation '{bad_op['kind']}'"):

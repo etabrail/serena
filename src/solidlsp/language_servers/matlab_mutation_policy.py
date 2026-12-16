@@ -79,19 +79,19 @@ class MatlabMutationPolicy:
     def admit_plan(self, plan: MutationPlan) -> None:
         """Check the ordered edit, including intermediate names and implicit folder moves."""
         paths = {self._checked_path(uri): False for uri in plan.plan_token.touched_file_hashes}
+        paths.update({self._checked_path(uri): True for uri in plan.plan_token.touched_directory_uris})
         moves: list[tuple[Path, Path]] = []
         for change in plan.workspace_edit["documentChanges"]:
             if "textDocument" in change:
-                paths[self._checked_path(change["textDocument"]["uri"])] = False
-                continue
-            if change["kind"] == "rename":
+                source = self._checked_path(change["textDocument"]["uri"])
+            elif change["kind"] == "rename":
                 source = self._checked_path(change["oldUri"])
                 moves.append((source, self._checked_path(change["newUri"])))
             else:
                 source = self._checked_path(change["uri"])
-            paths[source] = False
-            if self._resource_allowed(source, directory=False) and source.is_dir():
-                self._collect_tree(source, paths)
+            # every path the edit touches must come from the server's planned inventory
+            if source not in paths:
+                raise SolidLSPException("Invalid matlab/planMutation response: edit references a path outside the plan inventory.")
 
         # project each original entry through the ordered file and folder renames
         excluded: set[Path] = set()
@@ -106,19 +106,6 @@ class MatlabMutationPolicy:
 
         if excluded:
             raise ValueError(f"Mutation refused. Project rules exclude required paths (hidden={len(excluded)}).")
-
-    @staticmethod
-    def _collect_tree(root: Path, paths: dict[Path, bool]) -> None:
-        # include empty subdirectories, which have no entry in the file hash table
-        def fail(_error: OSError) -> None:
-            raise ValueError("Mutation refused. Cannot verify the complete directory tree.") from None
-
-        for parent, directories, files in os.walk(root, onerror=fail):
-            paths[Path(parent)] = True
-            for name in directories:
-                paths[Path(parent, name)] = True
-            for name in files:
-                paths[Path(parent, name)] = False
 
     @staticmethod
     def _payload(raw: object, method: str) -> dict[str, object]:

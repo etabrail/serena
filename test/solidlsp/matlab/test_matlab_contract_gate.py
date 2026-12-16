@@ -51,6 +51,10 @@ _MUTATION_TEST_NAMES = (
             "sync-hidden",
         )
     ),
+    *(
+        f"test_runtime_matlab_mutation_directories[{case}]"
+        for case in ("nested-delete", "ignored-empty-dir", "intermediate-destination", "directory-stale")
+    ),
 )
 
 _SHAPE_MODES = ("sampled", "counts")

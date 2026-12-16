@@ -401,3 +401,109 @@ def test_runtime_matlab_mutation_transaction(tmp_path: Path, case: str) -> None:
     assert dependency.read_bytes() == (changed if stage == "stale" else sources[dependency]).encode()
     stats = json.loads(stats_path.read_text(encoding="utf-8"))
     assert stats["rpcCounts"] == expected_calls
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["nested-delete", "ignored-empty-dir", "intermediate-destination", "directory-stale"],
+)
+def test_runtime_matlab_mutation_directories(tmp_path: Path, case: str) -> None:
+    """Apply the server-owned v33 directory inventory to admission, freshness and commit."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    root = tmp_path / "repo"
+    root.mkdir()
+
+    class_name = "Solo" if case in ("nested-delete", "directory-stale") else "Old"
+    cls_dir = root / f"@{class_name}"
+    private_dir = cls_dir / "private"
+    nested_dir = private_dir / "nested"
+    if case == "nested-delete":
+        nested_dir.mkdir(parents=True)
+    else:
+        private_dir.mkdir(parents=True)
+    cls_file = cls_dir / f"{class_name}.m"
+    cls_file.write_bytes(f"classdef {class_name}\nend\n".encode())
+    ignored_paths = []
+    if case == "ignored-empty-dir":
+        ignored_paths = ["@Old/private"]
+    elif case == "intermediate-destination":
+        ignored_paths = ["**/New.m"]
+
+    fixture: dict[str, Any] = {
+        "workspaceRootUri": root.as_uri(),
+        "indexWorkspace": True,
+        "files": [
+            {
+                "uri": cls_file.as_uri(),
+                "source": cls_file.read_text(encoding="utf-8"),
+                "classDefFolder": cls_dir.as_uri(),
+                "lifecycleState": "closed",
+            }
+        ],
+        "pathMap": {class_name: cls_file.as_uri()},
+    }
+    ls, stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload=fixture,
+        stdio_harness=harness,
+        server_package_json=package,
+        ignored_paths=ignored_paths,
+    )
+    try:
+        ls.start()
+        api = _make_navigation_api(ls)
+        project = api._get_project()
+        project.language_server_manager = None
+        project.project_config.encoding = "utf-8"
+        editor = api._create_ls_code_editor()
+        mutations = ls.get_authoritative_mutations()
+        relative = f"{cls_dir.name}/{cls_file.name}"
+        target = editor._bind_mutation_target(ls, relative, class_name)
+
+        if case == "nested-delete":
+            plan = mutations.plan_safe_delete(target)
+            assert isinstance(plan, MutationPlan), plan
+            expected_dirs = [cls_dir, private_dir, nested_dir]
+            assert [Path(PathUtils.uri_to_path(uri)) for uri in plan.plan_token.touched_directory_uris] == expected_dirs
+            message = editor.apply_safe_delete_plan(ls, class_name, plan)
+            assert message.startswith("OK"), message
+            assert not cls_dir.exists()
+        elif case == "directory-stale":
+            plan = mutations.plan_safe_delete(target)
+            assert isinstance(plan, MutationPlan), plan
+            assert [Path(PathUtils.uri_to_path(uri)) for uri in plan.plan_token.touched_directory_uris] == [cls_dir, private_dir]
+            # add an unobserved empty directory after planning; freshness must catch the drift
+            (cls_dir / "surprise").mkdir()
+            with pytest.raises(ValueError, match="Mutation plan is stale") as stale:
+                editor.apply_safe_delete_plan(ls, class_name, plan)
+            assert "A directory affected by the operation changed." in str(stale.value)
+            assert cls_file.read_bytes() == f"classdef {class_name}\nend\n".encode()
+            assert private_dir.is_dir()
+        else:
+            plan = mutations.plan_rename(target, "New")
+            assert isinstance(plan, MutationPlan), plan
+            assert [Path(PathUtils.uri_to_path(uri)) for uri in plan.plan_token.touched_directory_uris] == [cls_dir, private_dir]
+            with pytest.raises(ValueError, match="Mutation refused") as refused:
+                editor._apply_workspace_edit_plan(ls, plan)
+            if case == "ignored-empty-dir":
+                assert "hidden=1" in str(refused.value), str(refused.value)
+            else:
+                # both the intermediate file name and the final file name are excluded
+                assert "hidden=2" in str(refused.value), str(refused.value)
+            assert cls_dir.is_dir() and cls_file.exists() and not (root / "@New").exists()
+    finally:
+        ls.stop()
+
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    assert stats["planningAttempts"] == [1]
+    if case == "nested-delete":
+        assert stats["rpcCounts"] == {
+            "matlab/planMutation": 1,
+            "matlab/validatePlanFreshness": 1,
+            "matlab/syncAfterWorkspaceMutation": 1,
+        }
+    elif case == "directory-stale":
+        assert stats["rpcCounts"] == {"matlab/planMutation": 1, "matlab/validatePlanFreshness": 1}
+    else:
+        assert stats["rpcCounts"] == {"matlab/planMutation": 1}
