@@ -427,6 +427,7 @@ def test_runtime_matlab_reference_files(tmp_path: pathlib.Path) -> None:
         "callee.m": "function y = callee(x)\n    y = x + 1;\nend\n",
         "caller.m": "function z = caller(a)\n" + "\n".join(calls) + "\n    z = a;\nend\n",
         "run_demo.m": "top_val = callee(1);\n%% Analysis Section\nsec_val = callee(2);\n",
+        "unused.m": "function y = unused(x)\n    % Return the argument.\n    y = x;\nend\n",
     }
     for name, text in sources.items():
         (root / name).write_bytes(text.encode("utf-8"))
@@ -439,7 +440,7 @@ def test_runtime_matlab_reference_files(tmp_path: pathlib.Path) -> None:
             "workspaceRootUri": root.as_uri(),
             "indexWorkspace": True,
             "files": [{"uri": (root / name).as_uri(), "source": text, "lifecycleState": "closed"} for name, text in sources.items()],
-            "pathMap": {"callee": callee_uri},
+            "pathMap": {"callee": callee_uri, "unused": (root / "unused.m").as_uri()},
         },
         stdio_harness=harness,
         server_package_json=package,
@@ -497,12 +498,33 @@ def test_runtime_matlab_reference_files(tmp_path: pathlib.Path) -> None:
         sections = api.find_referencing_symbols("callee", "callee.m", include_kinds=[SymbolKind.Module])
         assert [r.symbol.name for r in sections.references] == ["Analysis Section"]
         assert sections.contents_around_references_ == all_refs.contents_around_references_[-1:]
+
+        # keep the selected declaration even when no calls refer to it
+        nav = ls.get_authoritative_navigation()
+        snapshot, _ = nav.capture_source_view("unused.m")
+        unused = nav.resolve_references(
+            BoundPositionTarget(source=snapshot, position=NavigationPosition(line=0, character=13)),
+            include_declaration=False,
+        )
+        assert unused.target is not None and unused.target.name == "unused"
+        assert unused.coverage.status == "complete"
+        assert unused.occurrences == ()
+
+        # reject positions inside the comment and the indentation before the assignment
+        for position in (NavigationPosition(line=1, character=8), NavigationPosition(line=2, character=2)):
+            with pytest.raises(ValueError) as not_found:
+                nav.resolve_references(BoundPositionTarget(source=snapshot, position=position))
+            assert isinstance(not_found.value.__cause__, SolidLSPException)
+            error = not_found.value.__cause__.cause
+            assert isinstance(error, LSPError)
+            assert error.code == LSPErrorCodes.RequestFailed
+            assert error.data["reason"] == "target_not_found"
     finally:
         ls.stop()
 
-    # one direct wire request and one request per facade call
+    # one direct request, two facade calls and three position lookups
     stats = json.loads(stats_path.read_text(encoding="utf-8"))
-    assert stats["rpcCounts"] == {"matlab/referencesWithStatus": 3}
+    assert stats["rpcCounts"] == {"matlab/referencesWithStatus": 6}
 
 
 def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> None:
