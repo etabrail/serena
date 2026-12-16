@@ -1648,6 +1648,12 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
         assert (diagnostic.subclass_name, diagnostic.superclass_name) == ("FlakySub", "FlakyExt")
         assert diagnostic.reason.strip()
 
+        # retain the admitted subclass path even when the lookup produces no symbols
+        flaky_symbols = ls_b.request_implementing_symbols_with_status("FlakySub.m", 0, 22)
+        assert flaky_symbols.symbols == []
+        assert flaky_symbols.coverage == flaky_res.coverage
+        assert flaky_symbols.coverage.unresolved_superclasses[0].subclass_relative_path == "FlakySub.m"
+
         # 2. Inheritance cycle reported cleanly
         cycle_res = nav_b.resolve_implementations(
             nav_b.bind_name_target("CycleA.m", "CycleA"),
