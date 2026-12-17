@@ -139,6 +139,65 @@ def test_matlab_dependency_provider_rejects_invalid_and_obsolete_settings(monkey
         ok_provider.create_launch_command()
 
 
+def test_matlab_find_installation_discovers_windows_and_path_installations(monkeypatch, tmp_path) -> None:
+    win_root = tmp_path / "MATLAB" / "R2026b"
+    (win_root / "bin").mkdir(parents=True)
+    matlab_exe = win_root / "bin" / "matlab.exe"
+    matlab_exe.touch()
+
+    monkeypatch.delenv("MATLAB_PATH", raising=False)
+    monkeypatch.setattr("solidlsp.language_servers.matlab_language_server.platform.system", lambda: "Windows")
+    monkeypatch.setattr(
+        "solidlsp.language_servers.matlab_language_server.glob.glob",
+        lambda pattern: [str(win_root)] if pattern == "C:\\Program Files\\MATLAB\\R*" else [],
+    )
+    monkeypatch.setattr("solidlsp.language_servers.matlab_language_server.shutil.which", lambda _name: None)
+    assert MatlabLanguageServer.DependencyProvider._find_matlab_installation() == str(win_root)
+
+    monkeypatch.setattr("solidlsp.language_servers.matlab_language_server.platform.system", lambda: "Linux")
+    monkeypatch.setattr("solidlsp.language_servers.matlab_language_server.glob.glob", lambda _pattern: [])
+    monkeypatch.setattr(
+        "solidlsp.language_servers.matlab_language_server.shutil.which", lambda name: str(matlab_exe) if name == "matlab" else None
+    )
+    assert MatlabLanguageServer.DependencyProvider._find_matlab_installation() == str(win_root)
+
+    # An empty or non-directory MATLAB_PATH falls through to PATH discovery.
+    monkeypatch.setenv("MATLAB_PATH", "")
+    assert MatlabLanguageServer.DependencyProvider._find_matlab_installation() == str(win_root)
+
+    monkeypatch.setattr("solidlsp.language_servers.matlab_language_server.shutil.which", lambda _name: None)
+    with pytest.raises(RuntimeError, match="MATLAB installation not found"):
+        MatlabLanguageServer.DependencyProvider._find_matlab_installation()
+
+
+def test_is_matlab_available_uses_server_discovery_and_requires_script_file(monkeypatch, tmp_path) -> None:
+    from test.conftest import _is_matlab_available
+
+    script = tmp_path / "out" / "index.js"
+    script.parent.mkdir()
+    script.write_text("// stub\n", encoding="utf-8")
+
+    monkeypatch.setenv("SERENA_TEST_MATLAB_SERVER_SCRIPT", str(script))
+    monkeypatch.setattr(MatlabLanguageServer.DependencyProvider, "_find_matlab_installation", staticmethod(lambda: "C:/MATLAB/R2026b"))
+    assert _is_matlab_available() is True
+
+    def _missing() -> str:
+        raise RuntimeError("MATLAB installation not found")
+
+    monkeypatch.setattr(MatlabLanguageServer.DependencyProvider, "_find_matlab_installation", staticmethod(_missing))
+    assert _is_matlab_available() is False
+
+    monkeypatch.setattr(MatlabLanguageServer.DependencyProvider, "_find_matlab_installation", staticmethod(lambda: "C:/MATLAB/R2026b"))
+    monkeypatch.setenv("SERENA_TEST_MATLAB_SERVER_SCRIPT", str(tmp_path / "missing.js"))
+    assert _is_matlab_available() is False
+
+    monkeypatch.setenv("SERENA_TEST_MATLAB_SERVER_SCRIPT", str(tmp_path / "out"))
+    assert _is_matlab_available() is False
+
+    monkeypatch.delenv("SERENA_TEST_MATLAB_SERVER_SCRIPT")
+    assert _is_matlab_available() is False
+
+
 def test_workspace_folders_request_returns_indexed_and_additional_roots(tmp_path) -> None:
     root = tmp_path / "repo"
     src = root / "matlab" / "src"

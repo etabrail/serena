@@ -305,7 +305,8 @@ class MatlabLanguageServer(SolidLanguageServer):
 
             Search order:
                 1. MATLAB_PATH environment variable
-                2. Common installation locations based on platform
+                2. ``matlab`` executable on PATH
+                3. Common installation locations based on platform
 
             Returns:
                 Path to MATLAB installation directory.
@@ -319,6 +320,13 @@ class MatlabLanguageServer(SolidLanguageServer):
             if matlab_path and os.path.isdir(matlab_path):
                 log.info(f"Using MATLAB from environment variable {MATLAB_PATH_ENV_VAR}: {matlab_path}")
                 return matlab_path
+
+            matlab_exe = shutil.which("matlab")
+            if matlab_exe is not None:
+                install_dir = os.path.dirname(os.path.dirname(os.path.realpath(matlab_exe)))
+                if os.path.isdir(install_dir):
+                    log.info(f"Found MATLAB installation via PATH: {install_dir}")
+                    return install_dir
 
             system = platform.system()
 

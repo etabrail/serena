@@ -405,19 +405,19 @@ def _get_test_matlab_server_script() -> str | None:
 
 def _is_matlab_available() -> bool:
     """Whether a MATLAB installation and test server script env var are configured."""
-    if _get_test_matlab_server_script() is None:
+    server_script = _get_test_matlab_server_script()
+    if not server_script or not os.path.isfile(server_script):
         return False
-    if os.environ.get("MATLAB_PATH") is not None:
-        return True
-    return any(
-        os.path.exists(p)
-        for p in (
-            "/Applications/MATLAB_R2024b.app",
-            "/Applications/MATLAB_R2025b.app",
-            "/Volumes/S1/Applications/MATLAB_R2024b.app",
-            "/Volumes/S1/Applications/MATLAB_R2025b.app",
-        )
-    )
+
+    # Disable MATLAB tests if MATLAB is not available (checked with the same
+    # discovery logic used by the language server itself).
+    from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+
+    try:
+        MatlabLanguageServer.DependencyProvider._find_matlab_installation()
+    except RuntimeError:
+        return False
+    return True
 
 
 def _is_r_language_server_available() -> bool:

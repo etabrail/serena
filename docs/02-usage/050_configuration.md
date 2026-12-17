@@ -1032,7 +1032,7 @@ rendered, with all causes shown on each resource conflict line.
 | Setting | Default | Description |
 |---|---|---|
 | `server_script` | **required** | Absolute path to the built maintained MATLAB Language Server entry script (for example `.../MATLAB-language-server/out/index.js`). A leading `~` is expanded. |
-| `matlab_path` | auto-detected | Path to the local MATLAB installation directory (overrides `MATLAB_PATH` and platform auto-detection). A leading `~` is expanded. |
+| `matlab_path` | auto-detected | Path to the local MATLAB installation directory (overrides `MATLAB_PATH`, `matlab` on `PATH`, and platform auto-detection). A leading `~` is expanded. |
 | `index_workspace` | `true` | Boolean controlling MATLAB workspace indexing. When `false`, on-demand operations (`find_declaration`, `find_outgoing_calls(relative_path=..., caller_kind="name", name_path=...)`, `find_outgoing_calls(relative_path=..., caller_kind="script")`) still work while workspace-dependent analysis and mutation operations report their documented limit. |
 
 Example (recommended in global `~/.serena/serena_config.yml` so it applies across all MATLAB projects and worktrees):
