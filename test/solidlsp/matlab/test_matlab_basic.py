@@ -399,6 +399,50 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
         finally:
             project.get_language_server_manager_or_raise().stop_all()
 
+    def test_script_variable_conflict_cause_and_refusal(self, tmp_path: Path) -> None:
+        """Live MATLAB check that a script-injected variable reports script_variable_conflict in search, rename and delete."""
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.repl.api.lsp_api import LspApi
+
+        repo_root = tmp_path / "matlab_script_cause_repo"
+        repo_root.mkdir()
+        (repo_root / "foo.m").write_text("function y = foo(x)\ny = x;\nend\n", encoding="utf-8")
+        (repo_root / "setup.m").write_text("foo = [10 20];\n", encoding="utf-8")
+        (repo_root / "useSetup.m").write_text("function useSetup()\n    run('setup.m');\n    y = foo(1);\nend\n", encoding="utf-8")
+
+        serena_config = create_default_serena_config()
+        serena_config.ls_specific_settings = _matlab_test_ls_settings()
+        project = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(project_name="matlab_script_cause_test", language_servers=[LanguageServerId.MATLAB]),
+            serena_config=serena_config,
+        )
+        serena_config.projects = [RegisteredProject.from_project_instance(project)]
+        agent = SerenaAgent(project="matlab_script_cause_test", serena_config=serena_config)
+        try:
+            agent.execute_task(lambda: None)
+            ls = project.get_language_server_manager_or_raise().get_language_server("foo.m")
+            assert isinstance(ls, MatlabLanguageServer)
+            refs = ls.request_references_with_status("foo.m", 0, 14)
+            assert refs.coverage.status == "partial", refs
+            assert len(refs.locations) == 0
+            assert len(refs.coverage.unresolved_candidates) == 1
+            cand = refs.coverage.unresolved_candidates[0]
+            assert cand.relative_path == "useSetup.m"
+            assert cand.expression == "run('setup.m')"
+            assert cand.cause_code == "script_variable_conflict"
+
+            api = LspApi(agent)
+            expected = (
+                "Unresolved candidates (1) including run('setup.m'). The script defines a variable that conflicts with the selected name."
+            )
+            assert expected in api.rename_symbol("foo", "foo.m", "renamedFoo")
+            assert expected in api.safe_delete_symbol("foo", "foo.m")
+            assert (repo_root / "foo.m").exists()
+        finally:
+            agent.on_shutdown()
+
 
 @pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.MATLAB), reason=_MATLAB_SKIP_REASON)
 class TestMatlabLanguageServerImplementations:

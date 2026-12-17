@@ -13,7 +13,6 @@ from solidlsp.language_servers.matlab_mutation_policy import MatlabMutationPolic
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls import (
     BlockingReference,
-    MutationCandidate,
     MutationDecision,
     ReferenceScan,
     RenameCollision,
@@ -108,14 +107,6 @@ class MatlabMutationRefusal:
         "unresolved_function_test_dispatch": "MATLAB could not resolve function-based test dispatch.",
         "unresolved_superclass": "MATLAB could not resolve a superclass.",
     }
-    _CAUSES = {
-        "conditional_import": "A conditional or loop-scoped import prevents verification.",
-        "dynamic_dispatch": "MATLAB could not verify a dynamic call.",
-        "inheritance": "MATLAB could not verify an inherited reference.",
-        "unverified_reference": "MATLAB could not verify the reference.",
-        "ambiguous_reference": "The reference is ambiguous.",
-        "script_execution": "MATLAB could not verify the script target.",
-    }
     _COLLISIONS = {
         "accessor_collision": "The name conflicts with a property accessor.",
         "builtin_shadowing": "The name conflicts with a MATLAB built-in.",
@@ -203,21 +194,6 @@ class MatlabMutationRefusal:
             raise self._invalid("expected a nonblank expression")
         return value
 
-    def _candidates(self, raw: object) -> Iterator[MutationCandidate]:
-        for item in self._records(raw, "unresolvedCandidates"):
-            if item.keys() != {"uri", "range", "expression", "cause"}:
-                raise self._invalid("malformed unresolved candidate")
-            cause = item["cause"]
-            if not isinstance(cause, str) or cause not in self._CAUSES:
-                raise self._invalid("unknown candidate cause")
-            yield MutationCandidate(
-                uri=self._uri(item["uri"]),
-                range=self._range(item["range"], "unresolvedCandidates"),
-                expression=self._expression(item["expression"]),
-                cause=cause,
-                reason=self._CAUSES[cause],
-            )
-
     def _blockers(self, raw: object) -> Iterator[_Blocker]:
         for item in self._records(raw, "blockingReferences"):
             if item.keys() != {"uri", "range"}:
@@ -261,7 +237,7 @@ class MatlabMutationRefusal:
         seen: set[str] = set()
         failed = self._files(payload["failedFiles"], seen)
         skipped = self._files(payload["skippedFiles"], seen)
-        unresolved = tuple(self._candidates(payload["unresolvedCandidates"]))
+        unresolved = tuple(MatlabCandidateDiagnostics.parse_refusal(payload["unresolvedCandidates"], self._method))
         conflicts = tuple(self._collisions(payload[evidence])) if operation == "rename" else tuple(self._blockers(payload[evidence]))
         if scan == "not_run" and (unresolved or conflicts):
             raise self._invalid("an unstarted scan cannot supply findings")

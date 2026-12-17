@@ -696,13 +696,6 @@ ReferenceScan = Literal["not_run", "partial", "complete"]
 
 
 @dataclass(frozen=True, kw_only=True)
-class MutationCandidate(NavigationUnresolvedCandidate):
-    """A possible reference and its structured cause in a refused operation."""
-
-    cause: str
-
-
-@dataclass(frozen=True, kw_only=True)
 class MutationRefusal:
     """The decision and evidence for an operation that cannot proceed."""
 
@@ -712,7 +705,7 @@ class MutationRefusal:
     scan: ReferenceScan
     failed_files: tuple[str, ...] = ()
     skipped_files: tuple[str, ...] = ()
-    unresolved_candidates: tuple[MutationCandidate, ...] = ()
+    unresolved_candidates: tuple[NavigationUnresolvedCandidate, ...] = ()
     dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
     dropped_conflicts: tuple[DroppedLocationReason, ...] = ()
 

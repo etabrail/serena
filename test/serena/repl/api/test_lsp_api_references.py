@@ -170,6 +170,7 @@ def _make_candidate(
             end=NavigationPosition(line=line, character=end_char),
         ),
         expression=expression,
+        cause_code="conditional_import",
         reason=reason,
     )
 

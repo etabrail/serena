@@ -3516,6 +3516,7 @@ def test_find_referencing_symbols_with_status_preserves_uncertainty_when_kind_fi
         relative_path="condCaller.m",
         range=NavigationRange(start=NavigationPosition(line=4, character=8), end=NavigationPosition(line=4, character=16)),
         expression="sharedFn",
+        cause_code="conditional_import",
         reason="Unresolved conditional import",
     )
     coverage = ReferenceCoverage(

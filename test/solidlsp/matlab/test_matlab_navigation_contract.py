@@ -3750,11 +3750,43 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
             with pytest.raises(SolidLSPException, match=f"Invalid {method} response"):
                 call(ls)
 
-    # 4. A v39 peer cannot negotiate a v40 session.
-    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 40
-    with pytest.raises(SolidLSPException, match="expected exact version 40"):
+    # 4. v40 candidate records (missing causeCode, legacy script_execution, or legacy cause) fail before admission.
+    if method == "matlab/referencesWithStatus":
+        ignored_caller = root / "ignored" / "candidate.m"
+        ignored_caller.parent.mkdir(exist_ok=True)
+        ignored_caller.write_bytes(b"function ignoredCandidate()\n    callee();\nend\n")
+        cand_range = {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}}
+        for bad_cand in (
+            {"uri": ignored_caller.as_uri(), "range": cand_range, "expression": "callee", "reason": "legacy v40"},
+            {
+                "uri": ignored_caller.as_uri(),
+                "range": cand_range,
+                "expression": "callee",
+                "causeCode": "script_execution",
+                "reason": "legacy script code",
+            },
+            {
+                "uri": ignored_caller.as_uri(),
+                "range": cand_range,
+                "expression": "callee",
+                "cause": "unverified_reference",
+                "causeCode": "unverified_reference",
+                "reason": "mixed fields",
+            },
+        ):
+            server.send_request.return_value = {
+                **valid_response[method],
+                "files": files,
+                "unresolvedCandidates": [bad_cand],
+            }
+            with pytest.raises(SolidLSPException, match=f"Invalid {method} response"):
+                call(ls)
+
+    # 5. A v40 peer cannot negotiate a v41 session.
+    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 41
+    with pytest.raises(SolidLSPException, match="expected exact version 41"):
         MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 39}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 40}})},
             index_workspace=True,
         )
 

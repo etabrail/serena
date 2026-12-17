@@ -348,7 +348,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 40}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 41}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -768,6 +768,7 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
                 "uri": caller.as_uri(),
                 "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
                 "expression": "foo",
+                "causeCode": "unverified_reference",
                 "reason": "unresolved",
             }
         ],
@@ -783,6 +784,7 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
             relative_path="caller.m",
             range=NavigationRange(start=NavigationPosition(line=0, character=0), end=NavigationPosition(line=0, character=3)),
             expression="foo",
+            cause_code="unverified_reference",
             reason="unresolved",
         ),
     )
@@ -986,6 +988,62 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
                     "uri": "file:///a.m",
                     "range": {"start": {"line": -1, "character": 0}, "end": {"line": 0, "character": 1}},
                     "expression": "foo",
+                    "causeCode": "unverified_reference",
+                    "reason": "unresolved",
+                }
+            ],
+        },
+        # v40 candidate without causeCode, replaced script_execution code, and mixed cause/causeCode are rejected
+        {
+            "outcome": "analyzed",
+            "limitations": [],
+            "targetEntityId": "e0",
+            "symbolScope": "workspace",
+            "files": [],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedCandidates": [
+                {
+                    "uri": "file:///a.m",
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
+                    "expression": "foo",
+                    "reason": "unresolved",
+                }
+            ],
+        },
+        {
+            "outcome": "analyzed",
+            "limitations": [],
+            "targetEntityId": "e0",
+            "symbolScope": "workspace",
+            "files": [],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedCandidates": [
+                {
+                    "uri": "file:///a.m",
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
+                    "expression": "foo",
+                    "causeCode": "script_execution",
+                    "reason": "unresolved",
+                }
+            ],
+        },
+        {
+            "outcome": "analyzed",
+            "limitations": [],
+            "targetEntityId": "e0",
+            "symbolScope": "workspace",
+            "files": [],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedCandidates": [
+                {
+                    "uri": "file:///a.m",
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
+                    "expression": "foo",
+                    "cause": "unverified_reference",
+                    "causeCode": "unverified_reference",
                     "reason": "unresolved",
                 }
             ],
@@ -1117,6 +1175,7 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
                 "uri": caller.as_uri(),
                 "range": rng,
                 "expression": "sharedFn",
+                "causeCode": "script_effects_unverified",
                 "reason": (
                     f'Resolved run(...) script "{helper.as_uri()}" and outside "{outside.as_uri()}" '
                     f'plus "{outside!s}" cannot be statically verified.'
@@ -1126,24 +1185,28 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
                 "uri": linked.as_uri(),
                 "range": rng,
                 "expression": "secretLinked",
+                "causeCode": "unverified_reference",
                 "reason": "untrusted symlink candidate",
             },
             {
                 "uri": ignored_existing.as_uri(),
                 "range": rng,
                 "expression": "secretIgnored",
+                "causeCode": "script_variable_conflict",
                 "reason": "ignored candidate",
             },
             {
                 "uri": outside.as_uri(),
                 "range": rng,
                 "expression": "secretOutside",
+                "causeCode": "unverified_reference",
                 "reason": "outside candidate",
             },
             {
                 "uri": "file://evil-host/share/unc.m",
                 "range": rng,
                 "expression": "secretUnc",
+                "causeCode": "unverified_reference",
                 "reason": "unc candidate",
             },
         ],
@@ -1157,6 +1220,7 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
     retained = res.coverage.unresolved_candidates[0]
     assert retained.relative_path == "condCaller.m"
     assert retained.expression == "sharedFn"
+    assert retained.cause_code == "script_effects_unverified"
     # In-repo URI rewritten to relative path; outside URI & absolute path redacted
     assert "helper.m" in retained.reason
     assert outside.as_uri() not in retained.reason
@@ -1188,6 +1252,7 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
                 "uri": ignored_existing.as_uri(),
                 "range": rng,
                 "expression": "hiddenExpr",
+                "causeCode": "conditional_import",
                 "reason": "hidden reason",
             }
         ],
@@ -2493,7 +2558,7 @@ def test_matlab_plan_rejects_unknown_diagnostic_fields(tmp_path: pathlib.Path, f
     if field == "collisions":
         record.update(kind="builtin_shadowing")
     elif field == "unresolvedCandidates":
-        record.update(expression="demo", cause="unverified_reference")
+        record.update(expression="demo", causeCode="unverified_reference")
     nested = record if extra_at == "record" else record["range"]["start"]
     nested["extra"] = True
     payload: dict[str, Any] = {
@@ -2570,15 +2635,21 @@ def test_matlab_refusal_requires_a_known_candidate_cause(tmp_path: pathlib.Path)
     }
     planner = ls.get_authoritative_mutations()
     position = _mutation_position(ls, target.name)
-    server.send_request.return_value = {**refusal, "unresolvedCandidates": [{**candidate, "cause": "unverified_reference"}]}
+    server.send_request.return_value = {**refusal, "unresolvedCandidates": [{**candidate, "causeCode": "unverified_reference"}]}
     result = planner.plan_safe_delete(position)
     assert isinstance(result, SafeDeleteRefusal)
     assert result.scan == "partial"
     (retained,) = result.unresolved_candidates
     assert retained.relative_path == caller.name and retained.expression == "demo"
-    assert retained.cause == "unverified_reference"
+    assert retained.cause_code == "unverified_reference"
+    assert retained.reason == "MATLAB could not verify the reference."
 
-    for details in ({"cause": "unknown"}, {"reason": "Unknown binding"}):
+    for details in (
+        {"causeCode": "unknown"},
+        {"causeCode": "script_execution"},
+        {"cause": "unverified_reference"},
+        {"reason": "Unknown binding"},
+    ):
         server.send_request.return_value = {**refusal, "unresolvedCandidates": [{**candidate, **details}]}
         with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation"):
             planner.plan_safe_delete(position)

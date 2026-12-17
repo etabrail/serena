@@ -526,6 +526,21 @@ class AuthoritativeReferenceOccurrence:
     unresolved_owner_reason: str | None = None
 
 
+ReferenceCandidateCause = Literal[
+    "conditional_import",
+    "dynamic_dispatch",
+    "inheritance",
+    "unverified_reference",
+    "ambiguous_reference",
+    "script_argument_uncertain",
+    "script_target_unresolved",
+    "script_effects_unverified",
+    "script_variable_conflict",
+    "caller_variable_conflict",
+    "script_scope_uncertain",
+]
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class NavigationUnresolvedCandidate:
     """
@@ -535,6 +550,7 @@ class NavigationUnresolvedCandidate:
     uri: str
     range: NavigationRange
     expression: str
+    cause_code: ReferenceCandidateCause
     reason: str
     relative_path: str | None = None
 

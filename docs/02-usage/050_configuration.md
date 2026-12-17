@@ -980,8 +980,8 @@ Supported settings:
 
 #### MATLAB
 
-Use a MATLAB Language Server build that implements exactly version 40 of `experimental.matlabAnalysisProtocol`.
-Both peers reject version 39.
+Use a MATLAB Language Server build that implements exactly version 41 of `experimental.matlabAnalysisProtocol`.
+Both peers reject version 40.
 Update both checkouts together and run `npm run package` in the server checkout.
 Set `server_script` to the absolute path of the resulting `out/index.js`.
 The command `serena project download-ls-dependencies matlab` checks the configuration and prerequisites.
@@ -998,6 +998,10 @@ A warning can report incomplete workspace discovery even when both file counts a
 The Python result for a reference search exposes the status, scope and evidence through `result.coverage`.
 Use `result.coverage.unresolved_candidates` for possible matches and `result.coverage.unresolved_owners`
 for confirmed references whose enclosing symbol could not be identified.
+Each unresolved candidate carries a closed `cause_code` (`conditional_import`, `dynamic_dispatch`,
+`inheritance`, `unverified_reference`, `ambiguous_reference`, `script_argument_uncertain`,
+`script_target_unresolved`, `script_effects_unverified`, `script_variable_conflict`,
+`caller_variable_conflict`, or `script_scope_uncertain`) alongside the sanitized navigation `reason`.
 Filtering the referencing symbols by kind preserves the search coverage.
 
 Each confirmed occurrence carries a single `AuthoritativeReferenceOccurrence.role` (`declaration`, `identifier`,
@@ -1010,6 +1014,8 @@ Rename collisions and blocking references use zero-based line numbers.
 The Python planning API returns a `MutationPlan` with a required freshness token, a `RenameRefusal`
 with `collisions`, or a `SafeDeleteRefusal` with `blocking_references`.
 Use `code`, `reason`, `failed_files`, `skipped_files` and `unresolved_candidates` to inspect a refusal.
+Refusal candidates use the same `NavigationUnresolvedCandidate` type; Serena generates each candidate's
+`reason` from its `cause_code` so detailed server paths are never exposed in refusal messages.
 
 | Setting | Default | Description |
 |---|---|---|

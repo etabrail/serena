@@ -7,14 +7,20 @@ import hashlib
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
+from solidlsp.language_servers.matlab_diagnostics import MatlabCandidateDiagnostics
 from solidlsp.language_servers.matlab_mutation import MatlabAuthoritativeMutations
+from solidlsp.language_servers.matlab_refusal import MatlabMutationRefusal
 from solidlsp.ls import (
     CommittedSyncFailedError,
     DocumentTextEdit,
     MutationPlan,
+    MutationRefusal,
+    RenameRefusal,
+    SafeDeleteRefusal,
     SealedPlan,
     StalePlan,
 )
@@ -141,24 +147,34 @@ def test_runtime_matlab_mutation_planning(tmp_path: Path, operation: str) -> Non
     ]
 
 
-def _caller_code_info(name: str, end_line: int, references: list[dict[str, Any]], inputs: list[str]) -> dict[str, Any]:
+def _caller_code_info(
+    name: str,
+    end_line: int,
+    references: list[dict[str, Any]],
+    inputs: list[str],
+    *,
+    decl_col: int = 9,
+    var_defs: list[dict[str, Any]] | None = None,
+    var_refs: list[dict[str, Any]] | None = None,
+    outputs: list[str] | None = None,
+) -> dict[str, Any]:
     """Describe a caller with the identifiers that MATLAB reports outside string literals."""
     info = _make_script_code_info([])
     info["globalScope"]["functionScopes"].append(
         {
-            "declarationNameId": {"name": name, "range": [0, 9, 0, 9 + len(name)]},
+            "declarationNameId": {"name": name, "range": [0, decl_col, 0, decl_col + len(name)]},
             "range": [0, 0, end_line, 3],
             "isPublic": True,
             "isPrototype": False,
             "isConstructor": False,
             "isStaticMethod": False,
-            "variableDefinitions": [],
-            "variableReferences": [],
+            "variableDefinitions": var_defs or [],
+            "variableReferences": var_refs or [],
             "functionOrUnboundReferences": references,
             "globals": [],
             "nestedScopes": [],
             "inputArgs": inputs,
-            "outputArgs": [],
+            "outputArgs": outputs or [],
             "argumentsBlocks": [],
         }
     )
@@ -756,3 +772,271 @@ def test_runtime_matlab_mutation_inventory(tmp_path: Path, case: str) -> None:
         expected_calls["matlab/validatePlanFreshness"] = 1
         expected_calls["matlab/syncAfterWorkspaceMutation"] = 1
     assert stats["rpcCounts"] == expected_calls
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["script", "caller", "missing", "effects", "changed", "local", "ignored", "unrelated"],
+)
+def test_runtime_matlab_reference_causes(tmp_path: Path, case: str) -> None:
+    """Unresolved script causes stay consistent across reference search, rename refusal and safe-delete refusal."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    root = tmp_path / "repo"
+    root.mkdir()
+
+    foo_source = "function y = foo(x)\ny = x;\nend\n"
+    caller_source = "function useSetup()\n    run('setup.m');\n    y = foo(1);\nend\n"
+    sources: dict[Path, str] = {}
+    files: list[dict[str, Any]] = []
+    path_map: dict[str, str] = {}
+
+    def add_file(name: str, source: str, code_info: dict[str, Any]) -> Path:
+        path = root / name
+        path.write_bytes(source.encode("utf-8"))
+        sources[path] = source
+        files.append({"uri": path.as_uri(), "source": source, "lifecycleState": "closed", "codeInfo": code_info})
+        return path
+
+    def add_script(name: str, var_name: str) -> Path:
+        source = f"{var_name} = [10 20];\n"
+        info = _make_script_code_info([], var_defs=[_make_raw_ident(0, 0, var_name)])
+        info["globalScope"]["variableReferences"] = [_make_raw_ident(0, 0, var_name)]
+        path = add_file(name, source, info)
+        path_map[Path(name).stem] = path.as_uri()
+        return path
+
+    target_rel, target_line, target_col = "foo.m", 0, 14
+    if case == "caller":
+        setup_info = _make_script_code_info([_make_raw_ident(0, 4, "foo")], var_defs=[_make_raw_ident(0, 0, "y")])
+        setup_info["globalScope"]["variableReferences"] = [_make_raw_ident(0, 0, "y")]
+        setup_path = add_file("setup.m", "y = foo(1);\n", setup_info)
+        path_map["setup"] = setup_path.as_uri()
+        caller_info = _caller_code_info(
+            "useSetup",
+            3,
+            [_make_raw_ident(2, 4, "run")],
+            [],
+            var_defs=[_make_raw_ident(1, 4, "foo")],
+            var_refs=[_make_raw_ident(1, 4, "foo")],
+        )
+        add_file("useSetup.m", "function useSetup()\n    foo = [10 20];\n    run('setup.m');\nend\n", caller_info)
+    elif case == "effects":
+        setup_path = add_file("setup.m", "clear foo;\n", _make_script_code_info([_make_raw_ident(0, 0, "clear")]))
+        path_map["setup"] = setup_path.as_uri()
+        add_file(
+            "useSetup.m",
+            caller_source,
+            _caller_code_info(
+                "useSetup",
+                3,
+                [_make_raw_ident(1, 4, "run"), _make_raw_ident(2, 8, "foo")],
+                [],
+                var_defs=[_make_raw_ident(2, 4, "y")],
+                outputs=["y"],
+            ),
+        )
+    elif case == "changed":
+        add_script("setup.m", "foo")
+        overwrite_info = _make_script_code_info([], var_defs=[_make_raw_ident(0, 0, "p")])
+        overwrite_info["globalScope"]["variableReferences"] = [_make_raw_ident(0, 0, "p")]
+        overwrite_path = add_file("overwrite.m", "p = 'other.m';\n", overwrite_info)
+        path_map["overwrite"] = overwrite_path.as_uri()
+        changed_info = _caller_code_info(
+            "useSetup",
+            5,
+            [_make_raw_ident(2, 4, "run"), _make_raw_ident(3, 4, "run"), _make_raw_ident(4, 8, "foo")],
+            [],
+            var_defs=[_make_raw_ident(1, 4, "p"), _make_raw_ident(4, 4, "y")],
+            var_refs=[_make_raw_ident(1, 4, "p"), _make_raw_ident(3, 8, "p")],
+            outputs=["y"],
+        )
+        add_file(
+            "useSetup.m",
+            "function useSetup()\n    p = 'setup.m';\n    run('overwrite.m');\n    run(p);\n    y = foo(1);\nend\n",
+            changed_info,
+        )
+    elif case == "local":
+        add_script("setup.m", "foo")
+        local_info = _caller_code_info("useSetup", 2, [_make_raw_ident(1, 4, "run")], [])
+        local_info["globalScope"]["functionScopes"].append(
+            {
+                "declarationNameId": {"name": "foo", "range": [4, 13, 4, 16]},
+                "range": [4, 0, 6, 3],
+                "isPublic": False,
+                "isPrototype": False,
+                "isConstructor": False,
+                "isStaticMethod": False,
+                "variableDefinitions": [],
+                "variableReferences": [],
+                "functionOrUnboundReferences": [],
+                "globals": [],
+                "nestedScopes": [],
+                "inputArgs": ["x"],
+                "outputArgs": ["y"],
+                "argumentsBlocks": [],
+            }
+        )
+        add_file("useSetup.m", "function useSetup()\n    run('setup.m');\nend\n\nfunction y = foo(x)\ny = x;\nend\n", local_info)
+        target_rel, target_line, target_col = "useSetup.m", 4, 14
+    else:
+        if case != "missing":
+            add_script("setup.m", "bar" if case == "unrelated" else "foo")
+        add_file(
+            "useSetup.m",
+            caller_source,
+            _caller_code_info(
+                "useSetup",
+                3,
+                [_make_raw_ident(1, 4, "run"), _make_raw_ident(2, 8, "foo")],
+                [],
+                var_defs=[_make_raw_ident(2, 4, "y")],
+                outputs=["y"],
+            ),
+        )
+
+    if case != "local":
+        foo_path = add_file("foo.m", foo_source, _caller_code_info("foo", 2, [], ["x"], decl_col=13, outputs=["y"]))
+        path_map["foo"] = foo_path.as_uri()
+
+    ls, stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload={
+            "workspaceRootUri": root.as_uri(),
+            "workingDirectory": str(root),
+            "indexWorkspace": True,
+            "files": files,
+            "pathMap": path_map,
+        },
+        stdio_harness=harness,
+        server_package_json=package,
+        ignored_paths=["useSetup.m"] if case == "ignored" else [],
+    )
+    refusals: list[MutationRefusal] = []
+    wire_causes: list[list[str]] = []
+    real_decode = MatlabMutationRefusal.decode
+    real_parse_navigation = MatlabCandidateDiagnostics.parse_navigation
+
+    def capture_decode(self: MatlabMutationRefusal, payload: dict[str, Any], operation: Any) -> MutationRefusal:
+        wire_causes.append([item["causeCode"] for item in payload["unresolvedCandidates"]])
+        decoded = real_decode(self, payload, operation)
+        refusals.append(decoded)
+        return decoded
+
+    def capture_navigation(raw: object, method: str) -> list[Any]:
+        assert isinstance(raw, list)
+        wire_causes.append([item["causeCode"] for item in raw])
+        return real_parse_navigation(raw, method)
+
+    try:
+        ls.start()
+        api = _make_navigation_api(ls)
+        project = api._get_project()
+        project.language_server_manager = None
+        project.project_config.encoding = "utf-8"
+        with (
+            patch.object(MatlabMutationRefusal, "decode", capture_decode),
+            patch.object(MatlabCandidateDiagnostics, "parse_navigation", side_effect=capture_navigation),
+        ):
+            refs = ls.request_references_with_status(target_rel, target_line, target_col)
+            # safe-delete first so an applied primary-function rename cannot move foo.m before deletion is checked
+            delete_message = api.safe_delete_symbol("foo", target_rel)
+            rename_message = api.rename_symbol("foo", target_rel, "renamedFoo")
+    finally:
+        ls.stop()
+
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    expected_rpcs = {"matlab/referencesWithStatus": 1, "matlab/planMutation": 2}
+    if case == "unrelated":
+        expected_rpcs.update({"matlab/validatePlanFreshness": 1, "matlab/syncAfterWorkspaceMutation": 1})
+    assert stats["rpcCounts"] == expected_rpcs
+    assert stats["planningAttempts"] == [1, 1]
+
+    if case == "unrelated":
+        assert refs.coverage.status == "complete"
+        assert len(refs.locations) == 1 and refs.locations[0]["relativePath"] == "useSetup.m"
+        assert refs.coverage.unresolved_candidates == ()
+        assert rename_message.startswith("Successfully renamed 'foo' to 'renamedFoo'"), rename_message
+        assert "Blocking references (1)" in delete_message and "useSetup.m" in delete_message, delete_message
+        assert refusals[0].unresolved_candidates == () and refusals[0].scan == "complete"
+        return
+
+    expected_cause = {
+        "script": "script_variable_conflict",
+        "caller": "caller_variable_conflict",
+        "missing": "script_target_unresolved",
+        "effects": "script_effects_unverified",
+        "changed": "script_argument_uncertain",
+        "local": "script_scope_uncertain",
+        "ignored": "script_variable_conflict",
+    }[case]
+    assert wire_causes == [[expected_cause], [expected_cause], [expected_cause]]
+    expected_explanation = {
+        "script": "The script defines a variable that conflicts with the selected name.",
+        "caller": "A caller variable can change how the script resolves the selected name.",
+        "missing": "MATLAB could not verify the script target.",
+        "effects": "MATLAB resolved the script but could not verify its effects.",
+        "changed": "An earlier script may have changed the value passed to 'run'.",
+        "local": "The script may affect references to the selected symbol in this scope.",
+        "ignored": "The script defines a variable that conflicts with the selected name.",
+    }[case]
+    run_line, run_end_col, run_expr = {
+        "caller": (2, 18, "run('setup.m')"),
+        "changed": (3, 10, "run(p)"),
+    }.get(case, (1, 18, "run('setup.m')"))
+    expected_uses = 1 if case in ("missing", "effects", "changed") else 0
+    assert len(refs.locations) == expected_uses
+    if expected_uses:
+        assert refs.locations[0]["relativePath"] == "useSetup.m"
+    assert refs.coverage.status == "partial"
+    assert len(refusals) == 2
+    delete_refusal, rename_refusal = refusals
+    assert isinstance(delete_refusal, SafeDeleteRefusal)
+    assert len(delete_refusal.blocking_references) == expected_uses
+    if expected_uses:
+        assert delete_refusal.blocking_references[0].relative_path == "useSetup.m"
+    assert isinstance(rename_refusal, RenameRefusal)
+    assert rename_refusal.collisions == ()
+
+    def assert_candidate(cand: Any, *, refusal: bool) -> None:
+        assert cand.relative_path == "useSetup.m"
+        assert (cand.range.start.line, cand.range.start.character, cand.range.end.line, cand.range.end.character) == (
+            run_line,
+            4,
+            run_line,
+            run_end_col,
+        )
+        assert cand.expression == run_expr
+        assert cand.cause_code == expected_cause
+        if refusal:
+            assert cand.reason == expected_explanation
+        else:
+            assert expected_explanation not in cand.reason
+
+    if case == "ignored":
+        assert refs.coverage.unresolved_candidates == ()
+        assert [d.kind for d in refs.coverage.dropped_diagnostics] == ["unresolved_candidates"]
+        for message in (rename_message, delete_message):
+            assert "Unresolved candidates (1) hidden=1" in message, message
+            assert "run(" not in message and "useSetup.m" not in message and "file://" not in message, message
+        for refusal in refusals:
+            assert refusal.code == "partial" and refusal.reason_code == "references_incomplete" and refusal.scan == "partial"
+            assert refusal.unresolved_candidates == ()
+            assert [d.kind for d in refusal.dropped_diagnostics] == ["unresolved_candidates"]
+    else:
+        assert len(refs.coverage.unresolved_candidates) == 1
+        assert_candidate(refs.coverage.unresolved_candidates[0], refusal=False)
+        for message in (rename_message, delete_message):
+            expected_line = (
+                f"Unresolved candidates (1) including {run_expr}. The script defines a variable that conflicts with the selected name."
+                if case == "script"
+                else f"Unresolved candidates (1) including {run_expr}. {expected_explanation}"
+            )
+            assert expected_line in message, message
+        for refusal in refusals:
+            assert refusal.code == "partial" and refusal.reason_code == "references_incomplete" and refusal.scan == "partial"
+            assert len(refusal.unresolved_candidates) == 1
+            assert_candidate(refusal.unresolved_candidates[0], refusal=True)
+
+    for path, source in sources.items():
+        assert path.read_bytes() == source.encode("utf-8")

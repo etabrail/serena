@@ -66,6 +66,10 @@ _MUTATION_TEST_NAMES = (
     "test_runtime_matlab_mutation_inventory[safeDelete]",
     "test_runtime_matlab_mutation_inventory[reject-legacy-token]",
     "test_runtime_matlab_mutation_inventory[immutable-ops]",
+    *(
+        f"test_runtime_matlab_reference_causes[{case}]"
+        for case in ("script", "caller", "missing", "effects", "changed", "local", "ignored", "unrelated")
+    ),
 )
 
 _SHAPE_MODES = ("sampled", "counts")

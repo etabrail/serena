@@ -75,7 +75,6 @@ from solidlsp.navigation import (
     NavigationPosition,
     NavigationQualifiedNameSelector,
     NavigationRange,
-    NavigationUnresolvedCandidate,
     NavigationUnresolvedSuperclass,
     OutgoingCallEdgeKind,
     OutgoingCallerKind,
@@ -650,26 +649,6 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         return [cast(str, x) for x in raw]
 
     @classmethod
-    def _parse_unresolved_candidates(cls, raw: object, method: str) -> list[NavigationUnresolvedCandidate]:
-        if not isinstance(raw, list):
-            raise cls._proto_err(method, "'unresolvedCandidates' must be a list.")
-        out: list[NavigationUnresolvedCandidate] = []
-        for idx, raw_item in enumerate(raw):
-            if not isinstance(raw_item, dict):
-                raise cls._proto_err(method, f"unresolvedCandidates[{idx}] has invalid keys.")
-            item = cast(dict[str, Any], raw_item)
-            if set(item.keys()) != {"uri", "range", "expression", "reason"}:
-                raise cls._proto_err(method, f"unresolvedCandidates[{idx}] has invalid keys.")
-            uri = item["uri"]
-            expr = item["expression"]
-            reason = item["reason"]
-            if not isinstance(uri, str) or not isinstance(expr, str) or not isinstance(reason, str):
-                raise cls._proto_err(method, f"unresolvedCandidates[{idx}] has non-string fields.")
-            rng = cls._parse_range(item["range"], method, f"unresolvedCandidates[{idx}].range")
-            out.append(NavigationUnresolvedCandidate(uri=uri, range=rng, expression=expr, reason=reason))
-        return out
-
-    @classmethod
     def _parse_unresolved_superclasses(cls, raw: object, method: str) -> list[NavigationUnresolvedSuperclass]:
         if not isinstance(raw, list):
             raise cls._proto_err(method, "'unresolvedSuperclasses' must be a list.")
@@ -1149,7 +1128,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         analysis = self._parse_navigation_analysis(response, method)
         payload = analysis.payload
         files = MatlabNavigationFiles(payload["files"], method, submitted_target.source, reference_mode=True)
-        unresolved_candidates = self._parse_unresolved_candidates(payload["unresolvedCandidates"], method)
+        unresolved_candidates = MatlabCandidateDiagnostics.parse_navigation(payload["unresolvedCandidates"], method)
 
         # bind the response to the selected source before applying project rules
         symbol_scope: ReferenceSymbolScope | None = payload.get("symbolScope")
