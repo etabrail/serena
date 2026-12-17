@@ -750,6 +750,19 @@ class RenameCollision:
 
 RenameResourceConflictCause = Literal["destination_exists", "filesystem_shadowing"]
 
+RenameBindingKind = Literal[
+    "variable",
+    "explicit_import",
+    "primary_function",
+    "local_function",
+    "nested_function",
+    "class_name",
+    "method",
+    "property",
+    "event",
+    "enumeration_member",
+]
+
 
 @dataclass(frozen=True, kw_only=True)
 class RenameResourceConflict:
@@ -776,10 +789,10 @@ class RenameResourceConflict:
 
 @dataclass(frozen=True, kw_only=True)
 class RenameBindingConflict:
-    """A confirmed conflict with a MATLAB variable, explicit import or function declaration."""
+    """A confirmed conflict with a MATLAB variable, import, function declaration or class member."""
 
     relative_path: str
-    binding_kind: Literal["variable", "explicit_import", "primary_function", "local_function", "nested_function"]
+    binding_kind: RenameBindingKind
     range: NavigationRange
     message: str
     kind: Literal["binding_conflict"] = "binding_conflict"
@@ -787,7 +800,7 @@ class RenameBindingConflict:
     def __post_init__(self) -> None:
         if self.kind != "binding_conflict":
             raise ValueError(f"Rename binding conflicts require kind 'binding_conflict', got {self.kind!r}.")
-        allowed = get_args(Literal["variable", "explicit_import", "primary_function", "local_function", "nested_function"])
+        allowed = get_args(RenameBindingKind)
         if self.binding_kind not in allowed:
             raise ValueError(f"Rename binding conflicts require binding_kind in {allowed!r}, got {self.binding_kind!r}.")
         if not isinstance(self.relative_path, str) or not self.relative_path.strip():

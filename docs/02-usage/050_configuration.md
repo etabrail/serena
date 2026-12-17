@@ -980,8 +980,8 @@ Supported settings:
 
 #### MATLAB
 
-Use a MATLAB Language Server build that implements exactly version 47 of `experimental.matlabAnalysisProtocol`.
-Both peers reject versions 45 and 46.
+Use a MATLAB Language Server build that implements exactly version 48 of `experimental.matlabAnalysisProtocol`.
+Both peers reject versions 45, 46 and 47.
 Update both checkouts together and run `npm run package` in the server checkout.
 Set `server_script` to the absolute path of the resulting `out/index.js`.
 The command `serena project download-ls-dependencies matlab` checks the configuration and prerequisites.
@@ -1011,7 +1011,7 @@ or legacy `source`/`isDeclaration` site records are rejected as protocol errors.
 A MATLAB rename or safe delete returns a summary of the changes or a reason for refusal.
 If the analysis is incomplete, the message includes known blockers, rename collisions and unresolved candidates together.
 Blocking references display zero-based line and UTF-16 column coordinates; ranged rename collisions (including
-variable, import and function binding conflicts) display zero-based line and UTF-16 column coordinates, while
+variable, import, function and class-member binding conflicts) display zero-based line and UTF-16 column coordinates, while
 unranged collisions display only the relative path.
 The Python planning API returns a `MutationPlan` with a required freshness token, or a `RenameRefusal`
 or `SafeDeleteRefusal` carrying confirmed `blocking_sites` (`BlockingSite` with `relative_path`, `range`,
@@ -1019,11 +1019,21 @@ non-declaration `role`, and an `expression` for `string_dispatch` and `run_scrip
 `RenameRefusal` additionally exposes proposed-name `collisions` as either `RenameCollision` values (without
 `string_dispatch`, `run_script`, `destination_exists`, `filesystem_shadowing`, `import_collision`,
 `local_scope_collision`, `primary_function_collision`, `local_function_collision`,
-`nested_function_collision`, `step2_exact_import_conflict`, `step2_exact_import_variable_conflict` or
-`step2_exact_import_nested_fn_conflict` collision kinds), `RenameBindingConflict` values reporting each conflicting
-variable/parameter, effective or disputed direct exact import or primary/local/nested function declaration once
-(`relative_path`, `binding_kind`, required `range` and `message`), or `RenameResourceConflict` values grouping
+`nested_function_collision`, `step2_exact_import_conflict`, `step2_exact_import_variable_conflict`,
+`step2_exact_import_nested_fn_conflict`, `class_member_collision`, `constructor_name_collision` or
+`accessor_collision` collision kinds), `RenameBindingConflict` values reporting each conflicting
+variable/parameter, effective or disputed direct exact import, primary/local/nested function declaration, or
+class name, method, property, event or enumeration member once (`relative_path`, `binding_kind` from
+`RenameBindingKind`, required `range` and `message`), or `RenameResourceConflict` values grouping
 the `destination_exists` and `filesystem_shadowing` causes for one conflicting file or folder path.
+For class-member renames, `class_name` points to the `classdef` identifier (an explicit constructor is not
+counted twice), `method` points to the external `@Class/method.m` implementation (or the prototype when
+abstract/prototype-only), and `property`, `event` and `enumeration_member` point to their owning declarations.
+When an inline `@Class` member rename has no indexed declaration owning the proposed name, the server checks
+`<@Class>/<newName>.m` directly: an existing excluded method file refuses as one hidden `filesystem_shadowing`
+collision, while an absent candidate path is verified again at seal time so creating `<@Class>/<newName>.m`
+after planning returns `StalePlan` (`rename_destination_changed`, counted as `hidden=1` when excluded, or
+`file_set_changed` with the admitted path when visible). Renames to an unused name still plan and seal.
 Use `code`, `reason`, `failed_files`, `skipped_files` and `unresolved_candidates` to inspect a refusal.
 Refusal candidates use the same `NavigationUnresolvedCandidate` type; Serena generates each candidate's
 `reason` from its `cause_code` so detailed server paths are never exposed in refusal messages.

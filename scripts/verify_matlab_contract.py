@@ -260,6 +260,30 @@ REQUIRED_TESTS += tuple(
     )
 )
 
+REQUIRED_TESTS += tuple(
+    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_rename_class_members[{case}]"
+    for case in (
+        "external",
+        "indexed_hidden",
+        "disk_only",
+        "private_static",
+        "private_method",
+        "private_property",
+        "late_hidden",
+        "late_visible",
+        "free",
+        "ordinary_folder",
+        "class_move",
+        "constructor",
+        "implicit",
+        "prototype",
+        "prototype_only",
+        "accessors",
+        "accessor_edits",
+        "retry",
+    )
+)
+
 REQUIRED_TEST_NAMES: frozenset[str] = frozenset(test_id.split("::")[-1] for test_id in REQUIRED_TESTS)
 
 

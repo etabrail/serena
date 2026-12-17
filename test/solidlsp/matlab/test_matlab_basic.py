@@ -24,7 +24,7 @@ from serena.project import Project
 from serena.symbol import LanguageServerSymbolLocation, LanguageServerSymbolRetriever
 from solidlsp import SolidLanguageServer
 from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
-from solidlsp.ls import MutationPlan
+from solidlsp.ls import MutationPlan, SealedPlan, StalePlan
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
 from solidlsp.navigation import BoundPositionTarget, NavigationPosition
@@ -744,6 +744,108 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
             assert (repo_root / "side.m").read_text(encoding="utf-8") == (
                 "function side(taken)\n    import pkg.freshFn\n    freshFn(); freshFn();\nend\n"
             )
+        finally:
+            agent.on_shutdown()
+
+    def test_rename_class_members_visible_and_late_file_live(self, tmp_path: Path) -> None:
+        """Live MATLAB check (v48): indexed external method refuses with its implementation range; late visible sibling goes stale."""
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.repl.api.lsp_api import LspApi
+
+        repo_root = tmp_path / "matlab_class_members_visible_repo"
+        (repo_root / "@Tray").mkdir(parents=True)
+        tray_source = "classdef Tray\n    methods (Static)\n        function work()\n        end\n    end\nend\n"
+        (repo_root / "@Tray" / "Tray.m").write_text(tray_source, encoding="utf-8")
+        (repo_root / "@Tray" / "holdItem.m").write_text("function holdItem(obj)\nend\n", encoding="utf-8")
+
+        serena_config = create_default_serena_config()
+        serena_config.ls_specific_settings = _matlab_test_ls_settings()
+        project = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(project_name="matlab_class_members_visible_test", language_servers=[LanguageServerId.MATLAB]),
+            serena_config=serena_config,
+        )
+        serena_config.projects = [RegisteredProject.from_project_instance(project)]
+        agent = SerenaAgent(project="matlab_class_members_visible_test", serena_config=serena_config)
+        try:
+            agent.execute_task(lambda: None)
+            api = LspApi(agent)
+            hold_disp = str(Path("@Tray/holdItem.m"))
+            message = api.rename_symbol("Tray/work", "@Tray/Tray.m", "holdItem")
+            assert message == (
+                "Cannot safely rename Tray/work (rejected). The proposed name conflicts with existing code.\n"
+                "Collisions (1) by zero-based line and UTF-16 column\n"
+                f"[method] {hold_disp}:0:9 A method uses this name."
+            ), message
+
+            ls = project.get_language_server_manager_or_raise().get_language_server("@Tray/Tray.m")
+            assert isinstance(ls, MatlabLanguageServer)
+            nav = ls.get_authoritative_navigation()
+            mutations = ls.get_authoritative_mutations()
+            plan = mutations.plan_rename(nav.bind_name_target("@Tray/Tray.m", "Tray/work"), "laterOp")
+            assert isinstance(plan, MutationPlan), plan
+            later_path = repo_root / "@Tray" / "laterOp.m"
+            later_path.write_text("function laterOp(obj)\nend\n", encoding="utf-8")
+            stale = ls.validate_plan_freshness(plan)
+            assert isinstance(stale, StalePlan), stale
+            assert stale.hidden == 0
+            assert [Path(p).name for p in stale.affected_paths] == ["laterOp.m"]
+            assert (repo_root / "@Tray" / "Tray.m").read_text(encoding="utf-8") == tray_source
+        finally:
+            agent.on_shutdown()
+
+    def test_rename_class_members_excluded_and_late_file_live(self, tmp_path: Path) -> None:
+        """Live MATLAB check (v48): excluded external method hides one conflict; late excluded sibling goes stale with hidden=1."""
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.repl.api.lsp_api import LspApi
+
+        repo_root = tmp_path / "matlab_class_members_hidden_repo"
+        (repo_root / "@Tray").mkdir(parents=True)
+        tray_source = "classdef Tray\n    methods (Static)\n        function work()\n        end\n    end\nend\n"
+        (repo_root / "@Tray" / "Tray.m").write_text(tray_source, encoding="utf-8")
+        (repo_root / "@Tray" / "holdItem.m").write_text("function holdItem(obj)\nend\n", encoding="utf-8")
+
+        serena_config = create_default_serena_config()
+        serena_config.ls_specific_settings = _matlab_test_ls_settings()
+        project = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(
+                project_name="matlab_class_members_hidden_test",
+                language_servers=[LanguageServerId.MATLAB],
+                ignored_paths=["@Tray/holdItem.m", "@Tray/laterOp.m"],
+            ),
+            serena_config=serena_config,
+        )
+        serena_config.projects = [RegisteredProject.from_project_instance(project)]
+        agent = SerenaAgent(project="matlab_class_members_hidden_test", serena_config=serena_config)
+        try:
+            agent.execute_task(lambda: None)
+            api = LspApi(agent)
+            message = api.rename_symbol("Tray/work", "@Tray/Tray.m", "holdItem")
+            assert message == (
+                "Cannot safely rename Tray/work (rejected). The proposed name conflicts with existing code.\nCollisions (1) hidden=1"
+            ), message
+            assert "holdItem.m" not in message
+
+            ls = project.get_language_server_manager_or_raise().get_language_server("@Tray/Tray.m")
+            assert isinstance(ls, MatlabLanguageServer)
+            nav = ls.get_authoritative_navigation()
+            mutations = ls.get_authoritative_mutations()
+            free_plan = mutations.plan_rename(nav.bind_name_target("@Tray/Tray.m", "Tray/work"), "freshOp")
+            assert isinstance(free_plan, MutationPlan), free_plan
+            assert isinstance(ls.validate_plan_freshness(free_plan), SealedPlan)
+
+            late_plan = mutations.plan_rename(nav.bind_name_target("@Tray/Tray.m", "Tray/work"), "laterOp")
+            assert isinstance(late_plan, MutationPlan), late_plan
+            (repo_root / "@Tray" / "laterOp.m").write_text("function laterOp(obj)\nend\n", encoding="utf-8")
+            stale = ls.validate_plan_freshness(late_plan)
+            assert isinstance(stale, StalePlan), stale
+            assert stale.affected_paths == ()
+            assert stale.hidden == 1
+            assert "laterOp.m" not in stale.describe()
+            assert (repo_root / "@Tray" / "Tray.m").read_text(encoding="utf-8") == tray_source
         finally:
             agent.on_shutdown()
 

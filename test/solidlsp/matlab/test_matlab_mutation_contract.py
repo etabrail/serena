@@ -3082,3 +3082,609 @@ def test_runtime_matlab_rename_exact_imports(tmp_path: Path, case: str) -> None:
         expected_move=expected_move,
         retry=retry,
     )
+
+
+_TRAY_STATIC_SOURCE = "classdef Tray\n    methods (Static)\n        function work()\n        end\n    end\nend\n"
+
+_HOLD_ITEM_SOURCE = "function holdItem(obj)\nend\n"
+
+
+def _tray_class_code_info(
+    class_folder: str,
+    *,
+    ctor: bool = False,
+    prototype: bool = False,
+    abstract_method: bool = False,
+    method_access: str = "public",
+    with_properties: bool = False,
+) -> dict[str, Any]:
+    """Build classdef CodeInfo with exact zero-based UTF-16 ranges matching the MATLAB source lines."""
+    lines = ["classdef (Abstract) Tray" if abstract_method else "classdef Tray"]
+    methods_blocks: list[dict[str, Any]] = []
+    properties_blocks: list[dict[str, Any]] = []
+    properties: list[dict[str, Any]] = []
+    nested: list[dict[str, Any]] = []
+
+    if ctor:
+        start = len(lines)
+        lines.extend(["    methods", "        function obj = Tray()", "        end", "    end"])
+        methods_blocks.append({"name": "methods", "range": [start, 4, start + 3, 7]})
+        nested.append(_make_fn_scope("Tray", start + 1, 23, 27, is_constructor=True, output_args=["obj"]))
+    if prototype or abstract_method:
+        start = len(lines)
+        name = "taken" if abstract_method else "holdItem"
+        lines.extend(["    methods (Abstract)" if abstract_method else "    methods", f"        {name}(obj)", "    end"])
+        methods_blocks.append({"name": "methods", "range": [start, 4, start + 2, 7]})
+        nested.append(_make_fn_scope(name, start + 1, 8, 8 + len(name), is_prototype=True, input_args=["obj"]))
+    if with_properties:
+        start = len(lines)
+        lines.extend(["    properties (Access = private)", "        secret = 1", "        hidden = 2", "    end"])
+        properties_blocks.append({"name": "properties", "range": [start, 4, start + 3, 7]})
+        properties.extend(
+            [
+                {"name": "secret", "range": [start + 1, 8, start + 1, 14], "isPublic": False},
+                {"name": "hidden", "range": [start + 2, 8, start + 2, 14], "isPublic": False},
+            ]
+        )
+        m_start = len(lines)
+        lines.extend(
+            [
+                "    methods",
+                "        function v = get.hidden(obj)",
+                "            v = obj.hidden;",
+                "        end",
+                "        function obj = set.hidden(obj, v)",
+                "            obj.hidden = v;",
+                "        end",
+                "    end",
+            ]
+        )
+        methods_blocks.append({"name": "methods", "range": [m_start, 4, m_start + 7, 7]})
+        nested.append(
+            _make_fn_scope(
+                "get.hidden",
+                m_start + 1,
+                21,
+                31,
+                output_args=["v"],
+                input_args=["obj"],
+                var_defs=[
+                    _make_raw_ident(m_start + 1, 17, "v"),
+                    _make_raw_ident(m_start + 1, 32, "obj"),
+                    _make_raw_ident(m_start + 2, 12, "v"),
+                ],
+                var_refs=[_make_raw_ident(m_start + 2, 16, "obj.hidden")],
+            )
+        )
+        nested.append(
+            _make_fn_scope(
+                "set.hidden",
+                m_start + 4,
+                23,
+                33,
+                output_args=["obj"],
+                input_args=["obj", "v"],
+                var_defs=[
+                    _make_raw_ident(m_start + 4, 17, "obj"),
+                    _make_raw_ident(m_start + 4, 34, "obj"),
+                    _make_raw_ident(m_start + 4, 39, "v"),
+                    _make_raw_ident(m_start + 5, 12, "obj.hidden"),
+                ],
+                var_refs=[
+                    _make_raw_ident(m_start + 4, 17, "obj"),
+                    _make_raw_ident(m_start + 4, 34, "obj"),
+                    _make_raw_ident(m_start + 4, 39, "v"),
+                    _make_raw_ident(m_start + 5, 12, "obj.hidden"),
+                    _make_raw_ident(m_start + 5, 25, "v"),
+                ],
+            )
+        )
+    else:
+        header = {
+            "public": "    methods (Static)",
+            "private_static": "    methods (Static, Access = private)",
+            "private_instance": "    methods (Access = private)",
+        }[method_access]
+        start = len(lines)
+        lines.extend(
+            [
+                header,
+                "        function work(obj)" if method_access == "private_instance" else "        function work()",
+                "        end",
+                "    end",
+            ]
+        )
+        methods_blocks.append({"name": "methods", "range": [start, 4, start + 3, 7]})
+        nested.append(
+            _make_fn_scope(
+                "work",
+                start + 1,
+                17,
+                21,
+                is_static=method_access != "private_instance",
+                input_args=["obj"] if method_access == "private_instance" else [],
+            )
+        )
+    lines.append("end")
+
+    info = _make_script_code_info([])
+    info["hasClassInfo"] = True
+    info["classDefFolder"] = class_folder
+    info["globalScope"]["classScope"] = {
+        "declarationNameId": _make_raw_ident(0, 20 if abstract_method else 9, "Tray"),
+        "range": [0, 0, len(lines) - 1, 3],
+        "isPublic": True,
+        "baseClasses": [],
+        "propertiesBlocks": properties_blocks,
+        "methodsBlocks": methods_blocks,
+        "eventsBlocks": [],
+        "enumerationsBlocks": [],
+        "properties": properties,
+        "enumerations": [],
+        "nestedScopes": nested,
+    }
+    return info
+
+
+def _make_fn_scope(
+    name: str,
+    line: int,
+    start_col: int,
+    end_col: int,
+    *,
+    is_static: bool = False,
+    is_constructor: bool = False,
+    is_prototype: bool = False,
+    input_args: list[str] | None = None,
+    output_args: list[str] | None = None,
+    var_defs: list[dict[str, Any]] | None = None,
+    var_refs: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return {
+        "declarationNameId": _make_raw_ident(line, start_col, name),
+        "range": [line, 8 if not is_prototype else start_col, line if is_prototype else line + 1, end_col if is_prototype else 11],
+        "isPublic": True,
+        "isConstructor": is_constructor,
+        "isStaticMethod": is_static,
+        "isPrototype": is_prototype,
+        "inputArgs": input_args or [],
+        "outputArgs": output_args or [],
+        "variableDefinitions": var_defs or [],
+        "variableReferences": var_refs or [],
+        "functionOrUnboundReferences": [],
+        "argumentsBlocks": [],
+        "globals": [],
+        "nestedScopes": [],
+    }
+
+
+def _run_paired_class_member_case(
+    tmp_path: Path,
+    *,
+    files: dict[str, str],
+    code_infos: dict[str, dict[str, Any]],
+    disk_only: dict[str, str],
+    target_rel: str,
+    target_selector: str,
+    new_name: str,
+    server_ignored: list[str] | None = None,
+    client_ignored: list[str] | None = None,
+    late_file: str | None = None,
+    retry: bool = False,
+    expected_wire: list[dict[str, Any]] | None = None,
+    expected_rendered: str | None = None,
+    expected_edits: list[tuple[tuple[int, int, int, int], str]] | None = None,
+    expected_stale: tuple[str, tuple[str, ...], int, str] | None = None,
+) -> None:
+    """Verify one v48 class-member refusal, late-file freshness result, or fresh plan across both peers."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    root = tmp_path / "repo"
+    root.mkdir()
+    class_folder_uri = (root / "@Tray").as_uri()
+
+    sources: dict[Path, bytes] = {}
+    fixture_files: list[dict[str, Any]] = []
+    path_map: dict[str, str] = {}
+    for rel_path, source in files.items():
+        path = root / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = source.encode("utf-8")
+        path.write_bytes(raw)
+        sources[path] = raw
+        spec: dict[str, Any] = {"uri": path.as_uri(), "source": source, "lifecycleState": "closed"}
+        if rel_path in code_infos:
+            spec["codeInfo"] = code_infos[rel_path]
+        if rel_path.startswith("@Tray/") and rel_path != "@Tray/Tray.m":
+            spec["classDefFolder"] = class_folder_uri
+            spec["isExternalClassMethod"] = True
+        fixture_files.append(spec)
+        path_map[Path(rel_path).stem] = path.as_uri()
+
+    for rel_path, source in disk_only.items():
+        path = root / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = source.encode("utf-8")
+        path.write_bytes(raw)
+        sources[path] = raw
+
+    mutations: list[dict[str, Any]] = []
+    if retry:
+        mutations.append({"trigger": "planMutation", "onRequest": 1, "onCall": 1, "kind": "resolver_cache_epoch"})
+    if late_file is not None:
+        mutations.append(
+            {
+                "trigger": "validatePlanFreshness",
+                "onCall": 1,
+                "kind": "bound_input_disk",
+                "uri": (root / late_file).as_uri(),
+                "source": f"function {Path(late_file).stem}(obj)\nend\n",
+            }
+        )
+
+    raw_payloads: list[dict[str, Any]] = []
+    decoded_refusals: list[RenameRefusal] = []
+    real_decode = MatlabMutationRefusal.decode
+
+    def capture_decode(self: MatlabMutationRefusal, payload: dict[str, Any], operation: Any) -> MutationRefusal:
+        raw_payloads.append(payload)
+        decoded = real_decode(self, payload, operation)
+        assert isinstance(decoded, RenameRefusal)
+        decoded_refusals.append(decoded)
+        return decoded
+
+    ls, stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload={
+            "workspaceRootUri": root.as_uri(),
+            "indexWorkspace": True,
+            "files": fixture_files,
+            "pathMap": path_map,
+            "ignoredPaths": server_ignored or [],
+            "ignoredPathsBaseUri": root.as_uri(),
+            "mutations": mutations,
+        },
+        stdio_harness=harness,
+        server_package_json=package,
+        ignored_paths=client_ignored,
+    )
+    try:
+        ls.start()
+        api = _make_navigation_api(ls)
+        project = api._get_project()
+        project.language_server_manager = None
+        project.project_config.encoding = "utf-8"
+        nav = ls.get_authoritative_navigation()
+        mutations_api = ls.get_authoritative_mutations()
+        with patch.object(MatlabMutationRefusal, "decode", capture_decode):
+            if expected_wire is not None:
+                rendered = api.rename_symbol(target_selector, target_rel, new_name)
+            else:
+                plan = mutations_api.plan_rename(nav.bind_name_target(target_rel, target_selector), new_name)
+                assert isinstance(plan, MutationPlan), plan
+                assert raw_payloads == [] and decoded_refusals == []
+                changes = plan.workspace_edit["documentChanges"]
+                assert changes is not None and len(changes) == 1 and "edits" in changes[0]
+                observed_edits = sorted(
+                    (
+                        (
+                            e["range"]["start"]["line"],
+                            e["range"]["start"]["character"],
+                            e["range"]["end"]["line"],
+                            e["range"]["end"]["character"],
+                        ),
+                        e["newText"],
+                    )
+                    for e in changes[0]["edits"]
+                )
+                assert observed_edits == sorted(expected_edits or [])
+                assert len(plan.plan_token.resources.file_hashes) == 1
+                touched_uri = next(iter(plan.plan_token.resources.file_hashes))
+                assert os.path.normcase(PathUtils.uri_to_path(touched_uri)) == os.path.normcase(str(root / target_rel))
+                assert plan.plan_token.resources.directories == ()
+                freshness = ls.validate_plan_freshness(plan)
+                if expected_stale is None:
+                    assert isinstance(freshness, SealedPlan)
+                else:
+                    assert isinstance(freshness, StalePlan)
+                    reason, paths, hidden, described = expected_stale
+                    assert (freshness.reason, freshness.affected_paths, freshness.hidden) == (reason, paths, hidden)
+                    assert freshness.describe() == described
+                    if hidden:
+                        assert "laterOp.m" not in described
+    finally:
+        ls.stop()
+
+    for path, raw in sources.items():
+        assert path.read_bytes() == raw
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    assert stats["planningAttempts"] == [2 if retry else 1]
+    assert stats["rpcCounts"]["matlab/planMutation"] == 1
+    assert stats["rpcCounts"].get("matlab/validatePlanFreshness", 0) == (0 if expected_wire is not None else 1)
+
+    if expected_wire is None:
+        return
+
+    (payload,) = raw_payloads
+    assert payload["outcome"] == "refused"
+    assert payload["code"] == "rejected"
+    assert payload["reasonCode"] == "rename_collision"
+    assert payload["scan"] == "complete"
+    assert payload["failedFiles"] == [] and payload["skippedFiles"] == []
+    assert payload["unresolvedCandidates"] == [] and payload["blockingSites"] == []
+
+    def norm(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{**c, "uri": os.path.normcase(PathUtils.uri_to_path(c["uri"]))} for c in records]
+
+    assert norm(payload["collisions"]) == norm(expected_wire)
+
+    (refusal,) = decoded_refusals
+    assert refusal.code == "rejected"
+    assert refusal.reason_code == "rename_collision"
+    assert refusal.scan == "complete"
+    assert rendered == expected_rendered
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "external",
+        "indexed_hidden",
+        "disk_only",
+        "private_static",
+        "private_method",
+        "private_property",
+        "late_hidden",
+        "late_visible",
+        "free",
+        "ordinary_folder",
+        "class_move",
+        "constructor",
+        "implicit",
+        "prototype",
+        "prototype_only",
+        "accessors",
+        "accessor_edits",
+        "retry",
+    ],
+)
+def test_runtime_matlab_rename_class_members(tmp_path: Path, case: str) -> None:
+    """Cases 255-272: class-member renames refuse indexed and excluded external methods, seal late files, and report exact declarations."""
+    hold_item_rel = "holdItem.m" if case == "ordinary_folder" else "@Tray/holdItem.m"
+    tray_rel = "Tray.m" if case == "ordinary_folder" else "@Tray/Tray.m"
+    tray_disp = str(Path(tray_rel))
+    hold_item_disp = str(Path(hold_item_rel))
+    later_disp = str(Path("@Tray/laterOp.m"))
+    tray_uri = (tmp_path / "repo" / tray_rel).as_uri()
+    hold_item_uri = (tmp_path / "repo" / hold_item_rel).as_uri()
+    target_selector = (
+        "Tray/Secret"
+        if case == "private_property"
+        else ("Tray" if case == "class_move" else ("Tray/secret" if case == "accessors" else "Tray/work"))
+    )
+    hidden_message = (
+        f"Cannot safely rename {target_selector} (rejected). The proposed name conflicts with existing code.\nCollisions (1) hidden=1"
+    )
+    method_wire = {
+        "kind": "binding_conflict",
+        "bindingKind": "method",
+        "uri": hold_item_uri,
+        "range": _fn_range(0, 9, 17),
+    }
+    disk_wire = {"kind": "resource_conflict", "uri": hold_item_uri, "causes": ["filesystem_shadowing"]}
+    both_wire = {"kind": "resource_conflict", "uri": hold_item_uri, "causes": ["destination_exists", "filesystem_shadowing"]}
+
+    files: dict[str, str] = {tray_rel: _TRAY_STATIC_SOURCE}
+    code_infos: dict[str, dict[str, Any]] = {}
+    disk_only: dict[str, str] = {}
+    server_ignored: list[str] = []
+    client_ignored: list[str] = []
+    late_file: str | None = None
+    retry = False
+    expected_wire: list[dict[str, Any]] | None = None
+    expected_rendered: str | None = None
+    expected_edits: list[tuple[tuple[int, int, int, int], str]] | None = None
+    expected_stale: tuple[str, tuple[str, ...], int, str] | None = None
+    target_rel = tray_rel
+    new_name = "holdItem"
+
+    if case in ("external", "indexed_hidden", "retry"):
+        files[hold_item_rel] = _HOLD_ITEM_SOURCE
+        if case == "indexed_hidden":
+            client_ignored = [hold_item_rel]
+            expected_rendered = hidden_message
+        else:
+            expected_rendered = (
+                "Cannot safely rename Tray/work (rejected). The proposed name conflicts with existing code.\n"
+                "Collisions (1) by zero-based line and UTF-16 column\n"
+                f"[method] {hold_item_disp}:0:9 A method uses this name."
+            )
+        expected_wire = [method_wire]
+        retry = case == "retry"
+    elif case in ("disk_only", "private_static", "private_method", "private_property"):
+        disk_only[hold_item_rel] = _HOLD_ITEM_SOURCE
+        server_ignored = [hold_item_rel]
+        client_ignored = [hold_item_rel]
+        if case == "private_static":
+            files[tray_rel] = _TRAY_STATIC_SOURCE.replace("methods (Static)", "methods (Static, Access = private)")
+            code_infos[tray_rel] = _tray_class_code_info((tmp_path / "repo" / "@Tray").as_uri(), method_access="private_static")
+        elif case == "private_method":
+            files[tray_rel] = _TRAY_STATIC_SOURCE.replace("methods (Static)", "methods (Access = private)").replace("work()", "work(obj)")
+            code_infos[tray_rel] = _tray_class_code_info((tmp_path / "repo" / "@Tray").as_uri(), method_access="private_instance")
+        elif case == "private_property":
+            files[tray_rel] = "classdef Tray\n    properties (Access = private)\n        Secret = 1\n    end\nend\n"
+            info = _make_script_code_info([])
+            info["hasClassInfo"] = True
+            info["classDefFolder"] = (tmp_path / "repo" / "@Tray").as_uri()
+            info["globalScope"]["classScope"] = {
+                "declarationNameId": _make_raw_ident(0, 9, "Tray"),
+                "range": [0, 0, 4, 3],
+                "isPublic": True,
+                "baseClasses": [],
+                "propertiesBlocks": [{"name": "properties", "range": [1, 4, 3, 7]}],
+                "methodsBlocks": [],
+                "eventsBlocks": [],
+                "enumerationsBlocks": [],
+                "properties": [{"name": "Secret", "range": [2, 8, 2, 14], "isPublic": False}],
+                "enumerations": [],
+                "nestedScopes": [],
+            }
+            code_infos[tray_rel] = info
+        expected_wire = [disk_wire]
+        expected_rendered = hidden_message
+    elif case in ("late_hidden", "late_visible"):
+        late_file = "@Tray/laterOp.m"
+        new_name = "laterOp"
+        expected_edits = [((2, 17, 2, 21), "laterOp")]
+        if case == "late_hidden":
+            server_ignored = [late_file]
+            client_ignored = [late_file]
+            expected_stale = (
+                "The source or destination of a rename changed.",
+                (),
+                1,
+                "The source or destination of a rename changed. hidden=1",
+            )
+        else:
+            expected_stale = (
+                "The set of MATLAB files changed.",
+                (later_disp,),
+                0,
+                f"The set of MATLAB files changed. Affected files: {later_disp}",
+            )
+    elif case == "free":
+        disk_only[hold_item_rel] = _HOLD_ITEM_SOURCE
+        server_ignored = [hold_item_rel]
+        client_ignored = [hold_item_rel]
+        new_name = "freshOp"
+        expected_edits = [((2, 17, 2, 21), "freshOp")]
+    elif case == "ordinary_folder":
+        disk_only[hold_item_rel] = _HOLD_ITEM_SOURCE
+        server_ignored = [hold_item_rel]
+        client_ignored = [hold_item_rel]
+        expected_edits = [((2, 17, 2, 21), "holdItem")]
+    elif case == "class_move":
+        files[hold_item_rel] = _HOLD_ITEM_SOURCE
+        expected_wire = [method_wire, both_wire]
+        expected_rendered = (
+            "Cannot safely rename Tray (rejected). The proposed name conflicts with existing code.\n"
+            "Collisions (2) by zero-based line and UTF-16 column\n"
+            f"[method] {hold_item_disp}:0:9 A method uses this name.\n"
+            f"[destination_exists, filesystem_shadowing] {hold_item_disp} The destination exists and shadows the proposed name."
+        )
+    elif case in ("constructor", "implicit"):
+        if case == "constructor":
+            files[tray_rel] = (
+                "classdef Tray\n"
+                "    methods\n"
+                "        function obj = Tray()\n"
+                "        end\n"
+                "    end\n"
+                "    methods (Static)\n"
+                "        function work()\n"
+                "        end\n"
+                "    end\n"
+                "end\n"
+            )
+            code_infos[tray_rel] = _tray_class_code_info((tmp_path / "repo" / "@Tray").as_uri(), ctor=True)
+        new_name = "Tray"
+        expected_wire = [{"kind": "binding_conflict", "bindingKind": "class_name", "uri": tray_uri, "range": _fn_range(0, 9, 13)}]
+        expected_rendered = (
+            "Cannot safely rename Tray/work (rejected). The proposed name conflicts with existing code.\n"
+            "Collisions (1) by zero-based line and UTF-16 column\n"
+            f"[class_name] {tray_disp}:0:9 The name conflicts with the class name."
+        )
+    elif case == "prototype":
+        files[tray_rel] = (
+            "classdef Tray\n"
+            "    methods\n"
+            "        holdItem(obj)\n"
+            "    end\n"
+            "    methods (Static)\n"
+            "        function work()\n"
+            "        end\n"
+            "    end\n"
+            "end\n"
+        )
+        files[hold_item_rel] = _HOLD_ITEM_SOURCE
+        code_infos[tray_rel] = _tray_class_code_info((tmp_path / "repo" / "@Tray").as_uri(), prototype=True)
+        expected_wire = [method_wire]
+        expected_rendered = (
+            "Cannot safely rename Tray/work (rejected). The proposed name conflicts with existing code.\n"
+            "Collisions (1) by zero-based line and UTF-16 column\n"
+            f"[method] {hold_item_disp}:0:9 A method uses this name."
+        )
+    elif case == "prototype_only":
+        files[tray_rel] = (
+            "classdef (Abstract) Tray\n"
+            "    methods (Abstract)\n"
+            "        taken(obj)\n"
+            "    end\n"
+            "    methods (Static)\n"
+            "        function work()\n"
+            "        end\n"
+            "    end\n"
+            "end\n"
+        )
+        code_infos[tray_rel] = _tray_class_code_info((tmp_path / "repo" / "@Tray").as_uri(), abstract_method=True)
+        new_name = "taken"
+        expected_wire = [{"kind": "binding_conflict", "bindingKind": "method", "uri": tray_uri, "range": _fn_range(2, 8, 13)}]
+        expected_rendered = (
+            "Cannot safely rename Tray/work (rejected). The proposed name conflicts with existing code.\n"
+            "Collisions (1) by zero-based line and UTF-16 column\n"
+            f"[method] {tray_disp}:2:8 A method uses this name."
+        )
+    elif case in ("accessors", "accessor_edits"):
+        files[tray_rel] = (
+            "classdef Tray\n"
+            "    properties (Access = private)\n"
+            "        secret = 1\n"
+            "        hidden = 2\n"
+            "    end\n"
+            "    methods\n"
+            "        function v = get.hidden(obj)\n"
+            "            v = obj.hidden;\n"
+            "        end\n"
+            "        function obj = set.hidden(obj, v)\n"
+            "            obj.hidden = v;\n"
+            "        end\n"
+            "    end\n"
+            "end\n"
+        )
+        code_infos[tray_rel] = _tray_class_code_info((tmp_path / "repo" / "@Tray").as_uri(), with_properties=True)
+        if case == "accessors":
+            new_name = "hidden"
+            expected_wire = [{"kind": "binding_conflict", "bindingKind": "property", "uri": tray_uri, "range": _fn_range(3, 8, 14)}]
+            expected_rendered = (
+                "Cannot safely rename Tray/secret (rejected). The proposed name conflicts with existing code.\n"
+                "Collisions (1) by zero-based line and UTF-16 column\n"
+                f"[property] {tray_disp}:3:8 A property uses this name."
+            )
+        else:
+            target_selector = "Tray/hidden"
+            new_name = "freshProp"
+            expected_edits = [
+                ((3, 8, 3, 14), "freshProp"),
+                ((6, 25, 6, 31), "freshProp"),
+                ((7, 20, 7, 26), "freshProp"),
+                ((9, 27, 9, 33), "freshProp"),
+                ((10, 16, 10, 22), "freshProp"),
+            ]
+
+    _run_paired_class_member_case(
+        tmp_path,
+        files=files,
+        code_infos=code_infos,
+        disk_only=disk_only,
+        target_rel=target_rel,
+        target_selector=target_selector,
+        new_name=new_name,
+        server_ignored=server_ignored,
+        client_ignored=client_ignored,
+        late_file=late_file,
+        retry=retry,
+        expected_wire=expected_wire,
+        expected_rendered=expected_rendered,
+        expected_edits=expected_edits,
+        expected_stale=expected_stale,
+    )

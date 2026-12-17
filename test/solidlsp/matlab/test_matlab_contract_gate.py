@@ -142,6 +142,29 @@ _MUTATION_TEST_NAMES = (
             "private_fresh",
         )
     ),
+    *(
+        f"test_runtime_matlab_rename_class_members[{case}]"
+        for case in (
+            "external",
+            "indexed_hidden",
+            "disk_only",
+            "private_static",
+            "private_method",
+            "private_property",
+            "late_hidden",
+            "late_visible",
+            "free",
+            "ordinary_folder",
+            "class_move",
+            "constructor",
+            "implicit",
+            "prototype",
+            "prototype_only",
+            "accessors",
+            "accessor_edits",
+            "retry",
+        )
+    ),
 )
 
 _SHAPE_MODES = ("sampled", "counts")

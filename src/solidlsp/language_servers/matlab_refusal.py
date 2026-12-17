@@ -16,6 +16,7 @@ from solidlsp.ls import (
     MutationDecision,
     ReferenceScan,
     RenameBindingConflict,
+    RenameBindingKind,
     RenameCollision,
     RenameRefusal,
     RenameResourceConflict,
@@ -52,7 +53,7 @@ class _BindingConflict:
     """A validated source binding conflict before admission of its location."""
 
     uri: str
-    binding_kind: Literal["variable", "explicit_import", "primary_function", "local_function", "nested_function"]
+    binding_kind: RenameBindingKind
     range: NavigationRange
 
 
@@ -129,10 +130,7 @@ class MatlabMutationRefusal:
         "unresolved_superclass": "MATLAB could not resolve a superclass.",
     }
     _COLLISIONS = {
-        "accessor_collision": "The name conflicts with a property accessor.",
         "builtin_shadowing": "The name conflicts with a MATLAB built-in.",
-        "class_member_collision": "The name conflicts with a class member.",
-        "constructor_name_collision": "The name conflicts with the constructor.",
         "namespace_or_path_shadowing": "The destination conflicts with a namespace or MATLAB path entry.",
         "namespace_precedence_shadowing": "A namespace member takes precedence.",
         "path_shadowing": "The destination conflicts with a symbol on the MATLAB path.",
@@ -158,12 +156,17 @@ class MatlabMutationRefusal:
         ("filesystem_shadowing",): "The destination conflicts with an existing file or folder.",
         ("destination_exists", "filesystem_shadowing"): "The destination exists and shadows the proposed name.",
     }
-    _BINDING_EXPLANATIONS: dict[Literal["variable", "explicit_import", "primary_function", "local_function", "nested_function"], str] = {
+    _BINDING_EXPLANATIONS: dict[RenameBindingKind, str] = {
         "variable": "A variable or parameter uses this name.",
         "explicit_import": "An explicit import uses this name.",
         "primary_function": "The name conflicts with the primary function.",
         "local_function": "A local function uses this name.",
         "nested_function": "A nested function uses this name.",
+        "class_name": "The name conflicts with the class name.",
+        "method": "A method uses this name.",
+        "property": "A property uses this name.",
+        "event": "An event uses this name.",
+        "enumeration_member": "An enumeration member uses this name.",
     }
     _BLOCKING_REFERENCE_REASONS = {
         "rename": "Some references cannot be updated automatically.",
@@ -258,10 +261,7 @@ class MatlabMutationRefusal:
                     raise self._invalid("malformed binding conflict kind")
                 yield _BindingConflict(
                     uri=self._uri(item["uri"]),
-                    binding_kind=cast(
-                        Literal["variable", "explicit_import", "primary_function", "local_function", "nested_function"],
-                        binding_kind,
-                    ),
+                    binding_kind=cast(RenameBindingKind, binding_kind),
                     range=self._range(item["range"], "collisions"),
                 )
                 continue

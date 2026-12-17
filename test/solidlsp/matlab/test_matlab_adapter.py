@@ -411,7 +411,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 47}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 48}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -2884,7 +2884,18 @@ def test_rename_binding_conflict_rejects_invalid_fields() -> None:
     }
     conflict = RenameBindingConflict(**valid)
     assert conflict.kind == "binding_conflict"
-    for binding_kind in ("variable", "explicit_import", "primary_function", "local_function", "nested_function"):
+    for binding_kind in (
+        "variable",
+        "explicit_import",
+        "primary_function",
+        "local_function",
+        "nested_function",
+        "class_name",
+        "method",
+        "property",
+        "event",
+        "enumeration_member",
+    ):
         assert RenameBindingConflict(**{**valid, "binding_kind": binding_kind}).binding_kind == binding_kind
 
     with pytest.raises(ValueError, match="kind 'binding_conflict'"):
@@ -2903,7 +2914,7 @@ def test_rename_binding_conflict_rejects_invalid_fields() -> None:
 
 
 def test_matlab_rename_binding_conflicts_reject_retired_and_malformed_records_before_admission(tmp_path: pathlib.Path) -> None:
-    """Retired v43/v44/v45/v46 kinds and malformed binding_conflict records fail even inside ignored folders."""
+    """Retired v43/v44/v45/v46/v47 kinds and malformed binding_conflict records fail even inside ignored folders."""
     ls, server, root = _setup_mutation_server(tmp_path)
     target = root / "demo.m"
     target.write_bytes(b"function demo()\nend\n")
@@ -2931,6 +2942,9 @@ def test_matlab_rename_binding_conflicts_reject_retired_and_malformed_records_be
         {"uri": ignored.as_uri(), "kind": "step2_exact_import_conflict"},
         {"uri": ignored.as_uri(), "kind": "step2_exact_import_variable_conflict", "range": valid_range},
         {"uri": ignored.as_uri(), "kind": "step2_exact_import_nested_fn_conflict", "range": valid_range},
+        {"uri": ignored.as_uri(), "kind": "class_member_collision", "range": valid_range},
+        {"uri": ignored.as_uri(), "kind": "constructor_name_collision", "range": valid_range},
+        {"uri": ignored.as_uri(), "kind": "accessor_collision", "range": valid_range},
         {"kind": "function_conflict", "uri": ignored.as_uri(), "functionKind": "local", "range": valid_range},
         {"kind": "binding_conflict", "uri": ignored.as_uri(), "bindingKind": "local_function"},
         {"kind": "binding_conflict", "uri": ignored.as_uri(), "range": valid_range},
@@ -3044,6 +3058,78 @@ def test_matlab_rename_binding_conflicts_admit_each_path_once(tmp_path: pathlib.
     assert "Collisions (6)\n" in limited_message
     assert "zero-based line" not in limited_message
     assert "demo.m:5:9" not in limited_message
+
+
+def test_matlab_rename_class_binding_conflicts_render_exact_ranges_and_hidden_counts(tmp_path: pathlib.Path) -> None:
+    """Class binding kinds render at declaration coordinates and count excluded class files once as hidden."""
+    from serena.code_editor import LanguageServerCodeEditor
+
+    ls, server, root = _setup_mutation_server(tmp_path)
+    target = root / "@Tray" / "Tray.m"
+    target.parent.mkdir()
+    target.write_bytes(b"classdef Tray\nend\n")
+    ignored = root / "@Tray" / "holdItem.m"
+    ignored.write_bytes(b"function holdItem(obj)\nend\n")
+    cast(Any, ls).is_ignored_path = lambda path, **_kwargs: pathlib.Path(path).name == "holdItem.m"
+
+    server.send_request.return_value = {
+        "outcome": "refused",
+        "code": "rejected",
+        "reasonCode": "rename_collision",
+        "scan": "complete",
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+        "blockingSites": [],
+        "collisions": [
+            {
+                "kind": "binding_conflict",
+                "bindingKind": "method",
+                "uri": ignored.as_uri(),
+                "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 17}},
+            }
+        ],
+    }
+    target_rel = target.relative_to(root).as_posix()
+    hidden_result = ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, target_rel), "holdItem")
+    assert isinstance(hidden_result, RenameRefusal)
+    assert hidden_result.collisions == ()
+    assert hidden_result.dropped_collisions == ("ignored_path",)
+    assert LanguageServerCodeEditor._format_mutation_refusal("work", hidden_result) == (
+        "Cannot safely rename work (rejected). The proposed name conflicts with existing code.\nCollisions (1) hidden=1"
+    )
+
+    class_cases = [
+        ("class_name", 0, 9, 13, "The name conflicts with the class name."),
+        ("method", 2, 19, 28, "A method uses this name."),
+        ("property", 3, 8, 14, "A property uses this name."),
+        ("event", 5, 4, 13, "An event uses this name."),
+        ("enumeration_member", 7, 4, 13, "An enumeration member uses this name."),
+    ]
+    server.send_request.return_value = {
+        **server.send_request.return_value,
+        "collisions": [
+            {
+                "kind": "binding_conflict",
+                "bindingKind": kind,
+                "uri": target.as_uri(),
+                "range": {"start": {"line": line, "character": start}, "end": {"line": line, "character": end}},
+            }
+            for kind, line, start, end, _ in class_cases
+        ],
+    }
+    result = ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, target_rel), "Tray")
+    assert isinstance(result, RenameRefusal)
+    assert result.dropped_collisions == ()
+    rendered = LanguageServerCodeEditor._format_mutation_refusal("work", result)
+    tray_disp = str(pathlib.Path(target_rel))
+    assert rendered == "\n".join(
+        [
+            "Cannot safely rename work (rejected). The proposed name conflicts with existing code.",
+            "Collisions (5) by zero-based line and UTF-16 column",
+            *(f"[{kind}] {tray_disp}:{line}:{start} {message}" for kind, line, start, _end, message in class_cases),
+        ]
+    )
 
 
 def test_matlab_rename_exact_import_mixed_hidden_import_counts_once(tmp_path: pathlib.Path) -> None:
