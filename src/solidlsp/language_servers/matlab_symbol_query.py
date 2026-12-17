@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import pathlib
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -38,10 +39,11 @@ class _CatalogGroup:
 class _Catalog:
     """Validated symbol forest before project admission."""
 
-    matched_root_ids: list[str]
+    matched_root_ids: Sequence[str]
     groups: tuple[_CatalogGroup, ...]
     symbols_by_id: dict[str, CatalogSymbolRecord]
     symbol_uri_by_id: dict[str, str]
+    remaining_depths: dict[str, int]
     source_table: MatlabSourceTable
 
 
@@ -130,7 +132,7 @@ class MatlabSymbolQuery:
         sources, dropped = self._admit_sources(catalog.source_table)
         roots, files = self._prune_view(catalog, sources, dropped)
         coverage = SymbolQueryCoverage(
-            limitations=tuple(cast(list[SymbolQueryLimitation], raw)),
+            limitations=cast(tuple[SymbolQueryLimitation, ...], tuple(raw)),
             failed_files=diagnostics.failed_files,
             skipped_files=diagnostics.skipped_files,
             dropped_diagnostics=diagnostics.dropped,
@@ -146,11 +148,11 @@ class MatlabSymbolQuery:
         )
 
     @classmethod
-    def _diagnostic_uris(cls, payload: dict[str, Any]) -> tuple[list[str], list[str]]:
+    def _diagnostic_uris(cls, payload: dict[str, Any]) -> tuple[Sequence[str], Sequence[str]]:
         """Check each file identity once across both categories before filtering paths."""
         seen: set[str] = set()
 
-        def parse(field_name: str) -> list[str]:
+        def parse(field_name: str) -> Sequence[str]:
             uris = cls._parse_string_list(payload[field_name], field_name)
             for uri in uris:
                 try:
@@ -165,15 +167,14 @@ class MatlabSymbolQuery:
         return parse("failedFiles"), parse("skippedFiles")
 
     @staticmethod
-    def _parse_string_list(raw: object, field_name: str) -> list[str]:
+    def _parse_string_list(raw: object, field_name: str) -> Sequence[str]:
+        """Return a read-only view of a validated wire string list."""
         if not isinstance(raw, list):
             raise SolidLSPException(f"Invalid matlab/querySymbols response: '{field_name}' must be a list.")
-        items: list[str] = []
         for idx, item in enumerate(raw):
             if not isinstance(item, str) or not item:
                 raise SolidLSPException(f"Invalid matlab/querySymbols response: '{field_name}[{idx}]' must be a non-empty string.")
-            items.append(item)
-        return items
+        return cast(list[str], raw)
 
     def _validate_and_resolve_query_scope(self) -> tuple[dict[str, Any], str | None]:
         """Validate the requested scope before any server request."""
@@ -233,7 +234,7 @@ class MatlabSymbolQuery:
 
     @staticmethod
     def _compute_symbol_view_remaining_depths(
-        root_ids: list[str],
+        root_ids: Sequence[str],
         symbols_by_id: dict[str, CatalogSymbolRecord],
         *,
         max_depth: int,
@@ -437,6 +438,7 @@ class MatlabSymbolQuery:
             groups=tuple(parsed_groups),
             symbols_by_id=symbols_by_id,
             symbol_uri_by_id=symbol_uri_by_id,
+            remaining_depths=raw_max_rem,
             source_table=source_table,
         )
 
@@ -552,13 +554,20 @@ class MatlabSymbolQuery:
                     continue
             pruned_matched_root_ids.append(rid)
 
-        # recompute remaining depths strictly over surviving roots and admitted nodes
-        admitted_max_rem = self._compute_symbol_view_remaining_depths(
-            pruned_matched_root_ids,
-            decoded.symbols_by_id,
-            max_depth=self._depth,
-            allowed_ids=kept_ids,
+        roots_unchanged = len(pruned_matched_root_ids) == len(decoded.matched_root_ids) and all(
+            pruned == original for pruned, original in zip(pruned_matched_root_ids, decoded.matched_root_ids, strict=False)
         )
+
+        # reuse verified depths only when admission preserved every root and node
+        if roots_unchanged and len(kept_ids) == len(decoded.symbols_by_id):
+            admitted_max_rem = decoded.remaining_depths
+        else:
+            admitted_max_rem = self._compute_symbol_view_remaining_depths(
+                pruned_matched_root_ids,
+                decoded.symbols_by_id,
+                max_depth=self._depth,
+                allowed_ids=kept_ids,
+            )
 
         # project surviving groups in wire order, pruning child lists while preserving None vs empty tuple
         pruned_files: list[SymbolQueryFile] = []

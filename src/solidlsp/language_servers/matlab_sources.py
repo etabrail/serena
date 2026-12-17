@@ -45,9 +45,8 @@ class MatlabSourceTable:
         return cls.file_key(uri)
 
     @classmethod
-    def index_files(cls, files: Iterable[SymbolQueryFile]) -> dict[str, SymbolSourceSnapshot]:
+    def validate_files(cls, files: Iterable[SymbolQueryFile]) -> None:
         """Check the file bindings of supplied query groups before displaying metadata or reading bodies."""
-        by_uri: dict[str, SymbolSourceSnapshot] = {}
         seen: set[str] = set()
         for group in files:
             snapshot = group.snapshot
@@ -58,11 +57,9 @@ class MatlabSourceTable:
                 key = cls._local_key(snapshot.absolute_path)
             except (ValueError, OSError) as exc:
                 raise StaleSymbolSourceError(f"Invalid source snapshot for {snapshot.uri!r}: {exc}") from exc
-            if key in seen or snapshot.uri in by_uri:
+            if key in seen:
                 raise StaleSymbolSourceError(f"Multiple source snapshots for the same file {snapshot.uri!r}.")
             seen.add(key)
-            by_uri[snapshot.uri] = snapshot
-        return by_uri
 
     def __init__(self, raw_sources: object, method: str, source: SymbolSourceSnapshot | None = None) -> None:
         self._method = method

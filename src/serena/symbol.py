@@ -1220,7 +1220,7 @@ class LanguageServerSymbolRetriever:
                     exclude_kinds=tuple(exclude_kinds) if exclude_kinds is not None else None,
                     depth=effective_depth,
                 )
-                query_res = lang_server.request_symbol_query(query, include_body=include_body)
+                query_res = lang_server.request_symbol_query(query)
                 unified_nodes = lang_server.materialize_symbol_query_result(query_res, include_body=include_body)
                 symbols.extend(LanguageServerSymbol(node) for node in unified_nodes)
                 coverages.append(query_res.coverage)
@@ -2086,7 +2086,7 @@ class LanguageServerSymbolRetriever:
                 view="logical" if effective_depth > 0 else "physical",
                 depth=effective_depth,
             )
-            query_res = lang_server.request_symbol_query(query, include_body=False)
+            query_res = lang_server.request_symbol_query(query)
             unified_nodes = lang_server.materialize_symbol_query_result(query_res, include_body=False)
             return LanguageServerSymbolQueryResult(
                 symbols=[LanguageServerSymbol(node) for node in unified_nodes],

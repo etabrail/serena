@@ -109,11 +109,11 @@ class VerifiedSourceView:
         object.__setattr__(self, "_analysis_lines", tuple(self.analysis_text.split("\n")))
 
     @property
-    def analysis_lines(self) -> list[str]:
+    def analysis_lines(self) -> tuple[str, ...]:
         """
-        :return: lines of the normalized analysis text as a list
+        :return: immutable lines of the normalized analysis text
         """
-        return list(self._analysis_lines)
+        return self._analysis_lines
 
     def resolve_analysis_range(
         self,
@@ -195,6 +195,12 @@ class VerifiedSourceView:
 
         return line, cp_col
 
+    def analysis_line(self, line: int) -> str:
+        """Return one normalized line after checking its zero-based index."""
+        if line < 0 or line >= len(self._analysis_lines):
+            raise StaleSymbolSourceError(f"Line {line} is out of bounds for verified source with {len(self._analysis_lines)} lines.")
+        return self._analysis_lines[line]
+
     def extract_line_window(
         self,
         line: int,
@@ -210,9 +216,8 @@ class VerifiedSourceView:
         :param context_lines_after: number of following lines to include
         :return: tuple ``(window_start_line, lines)``
         """
+        self.analysis_line(line)
         num_lines = len(self._analysis_lines)
-        if line < 0 or line >= num_lines:
-            raise StaleSymbolSourceError(f"Line {line} is out of bounds for verified source with {num_lines} lines.")
         start = max(0, line - max(0, context_lines_before))
         end = min(num_lines, line + max(0, context_lines_after) + 1)
         return start, list(self._analysis_lines[start:end])

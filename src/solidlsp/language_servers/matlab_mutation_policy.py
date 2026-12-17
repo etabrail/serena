@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -80,17 +81,18 @@ class MatlabMutationPolicy:
 
     def admit_plan(self, plan: MutationPlan) -> None:
         """Check the ordered edit, including intermediate names and implicit folder moves."""
-        paths = {self._checked_path(uri): False for uri, _ in plan.plan_token.resources.files}
-        paths.update({self._checked_path(uri): True for uri in plan.plan_token.resources.directories})
+        checked_path = cache(self._checked_path)
+        paths = {checked_path(uri): False for uri, _ in plan.plan_token.resources.files}
+        paths.update({checked_path(uri): True for uri in plan.plan_token.resources.directories})
         moves: list[tuple[Path, Path]] = []
         for operation in plan.operations:
             if isinstance(operation, DocumentTextEdit):
-                source = self._checked_path(operation.uri)
+                source = checked_path(operation.uri)
             elif isinstance(operation, ResourceRename):
-                source = self._checked_path(operation.old_uri)
-                moves.append((source, self._checked_path(operation.new_uri)))
+                source = checked_path(operation.old_uri)
+                moves.append((source, checked_path(operation.new_uri)))
             else:
-                source = self._checked_path(operation.uri)
+                source = checked_path(operation.uri)
             # every path the edit touches must come from the server's planned inventory
             if source not in paths:
                 raise SolidLSPException("Invalid matlab/planMutation response: edit references a path outside the plan inventory.")

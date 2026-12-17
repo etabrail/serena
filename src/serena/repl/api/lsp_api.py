@@ -1962,7 +1962,7 @@ class LspApi(FacadeApi):
             start_line, start_col, end_line, end_col = view.resolve_analysis_range(start.line, start.col, end.line, end.col)
             if (start_line, start_col) >= (end_line, end_col):
                 raise StaleSymbolSourceError(f"Invalid containing symbol range in '{relative_path}'.")
-            scoped_lines = lines[start_line : end_line + 1]
+            scoped_lines = list(lines[start_line : end_line + 1])
             if end_line < len(lines):
                 scoped_lines[-1] = scoped_lines[-1][:end_col]
             scoped_lines[0] = scoped_lines[0][start_col:]

@@ -5109,12 +5109,7 @@ class SolidLanguageServer(ABC):
         """Parse a user-supplied symbol pattern into a typed :data:`SymbolQuerySelector`."""
         raise NotImplementedError(f"Authoritative symbol query selector parsing is not supported by {type(self).__name__}.")
 
-    def request_symbol_query(
-        self,
-        query: SymbolQuery,
-        *,
-        include_body: bool = False,
-    ) -> SymbolQueryResult:
+    def request_symbol_query(self, query: SymbolQuery) -> SymbolQueryResult:
         """
         Execute an authoritative server-owned symbol catalog query with tri-state completeness metadata.
         Unsupported by default unless overridden by a language server implementation.

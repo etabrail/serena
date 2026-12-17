@@ -829,12 +829,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         segments = tuple(self._parse_selector_segment(p, full_pattern=name_path_pattern) for p in parts)
         return SymbolQueryNamePathSelector(segments=segments, match_mode=match_mode)
 
-    def request_symbol_query(
-        self,
-        query: SymbolQuery,
-        *,
-        include_body: bool = False,
-    ) -> SymbolQueryResult:
+    def request_symbol_query(self, query: SymbolQuery) -> SymbolQueryResult:
         """Execute the scoped query against the negotiated MATLAB analysis session."""
         session = self._require_protocol_session()
         return MatlabSymbolQuery(self, query).execute(index_workspace=session.index_workspace)
@@ -865,7 +860,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         server-supplied ``name_path`` and ``qualified_name``, immutable source snapshots,
         requested per-root depth bounds, and non-reparented external logical children.
         """
-        MatlabSourceTable.index_files(result.files)
+        MatlabSourceTable.validate_files(result.files)
         by_id: dict[str, tuple[CatalogSymbolRecord, SymbolSourceSnapshot]] = {}
         for group in result.files:
             for rec in group.symbols:

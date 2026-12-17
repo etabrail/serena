@@ -55,8 +55,7 @@ class _FieldFile:
                 try:
                     # A single struct constructor can have hundreds of sites on one line.
                     if line != cached_line:
-                        _, lines = view.extract_line_window(line, context_lines_before=0, context_lines_after=0)
-                        text = lines[0]
+                        text = view.analysis_line(line)
                         encoded = text.encode("utf-16-le")
                         cached_line = line
                     offset = 2 * col
