@@ -2460,3 +2460,625 @@ def test_runtime_matlab_rename_variable_conflicts(tmp_path: Path, case: str) -> 
         global_var_defs=global_var_defs,
         retry=case == "retry",
     )
+
+
+_EXACT_IMPORT_BINDING_KINDS = frozenset({"variable", "explicit_import", "primary_function", "local_function", "nested_function"})
+_EXACT_IMPORT_LABELS = {
+    **_BINDING_LABELS,
+    "step1_variable_capture": "A variable would take precedence.",
+    "step2_exact_import_capture": "An explicit import would take precedence.",
+    "step2_import_hijack": "The import would change an existing unqualified reference.",
+}
+
+_PRIV_CLS_SOURCE = (
+    "classdef PrivCls\n"
+    "    methods (Static, Access = private)\n"
+    "        function privFn()\n"
+    "        end\n"
+    "    end\n"
+    "    methods (Static)\n"
+    "        function run(taken)\n"
+    "            import PrivCls.privFn\n"
+    "            privFn();\n"
+    "        end\n"
+    "        function otherUse()\n"
+    "            import PrivCls.privFn\n"
+    "            import other.taken\n"
+    "            privFn(); taken();\n"
+    "        end\n"
+    "    end\n"
+    "end\n"
+)
+
+
+def _function_code_info(scopes: list[dict[str, Any]]) -> dict[str, Any]:
+    code_info = _make_script_code_info([])
+    code_info["globalScope"]["functionScopes"] = scopes
+    return code_info
+
+
+def _import_refs(line: int, indent: int, qualified: str) -> list[dict[str, Any]]:
+    return [_make_raw_ident(line, indent, "import"), _make_raw_ident(line, indent + 7, qualified)]
+
+
+def _run_paired_exact_import_case(
+    tmp_path: Path,
+    *,
+    files: dict[str, str],
+    code_infos: dict[str, dict[str, Any]],
+    target_rel: str,
+    target_selector: str,
+    new_name: str,
+    expected: list[tuple[str, str, int, int, int]] | None = None,
+    expected_message: str | None = None,
+    expected_edits: dict[str, list[tuple[tuple[int, int, int, int], str]]] | None = None,
+    expected_move: tuple[str, str] | None = None,
+    retry: bool = False,
+) -> None:
+    """Verify one v47 exact-import rename refusal or unapplied plan with package targets and per-record URIs."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    root = tmp_path / "repo"
+    root.mkdir()
+
+    sources: dict[Path, bytes] = {}
+    fixture_files: list[dict[str, Any]] = []
+    path_map: dict[str, str] = {}
+    for rel_path, source in files.items():
+        path = root / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = source.encode("utf-8")
+        path.write_bytes(raw)
+        sources[path] = raw
+        uri = path.as_uri()
+        spec: dict[str, Any] = {"uri": uri, "source": source, "lifecycleState": "closed"}
+        stem = Path(rel_path).stem
+        if rel_path in code_infos:
+            spec["codeInfo"] = code_infos[rel_path]
+        elif rel_path.startswith("+"):
+            pkg_name = rel_path.split("/", 1)[0][1:]
+            spec["pkg"] = pkg_name
+            path_map[f"{pkg_name}.{stem}"] = uri
+        else:
+            path_map[stem] = uri
+        path_map[stem] = uri
+        fixture_files.append(spec)
+
+    raw_payloads: list[dict[str, Any]] = []
+    decoded_refusals: list[RenameRefusal] = []
+    real_decode = MatlabMutationRefusal.decode
+
+    def capture_decode(self: MatlabMutationRefusal, payload: dict[str, Any], operation: Any) -> MutationRefusal:
+        raw_payloads.append(payload)
+        decoded = real_decode(self, payload, operation)
+        assert isinstance(decoded, RenameRefusal)
+        decoded_refusals.append(decoded)
+        return decoded
+
+    ls, stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload={
+            "workspaceRootUri": root.as_uri(),
+            "indexWorkspace": True,
+            "files": fixture_files,
+            "pathMap": path_map,
+            **({"mutations": [{"trigger": "planMutation", "onRequest": 1, "onCall": 1, "kind": "resolver_cache_epoch"}]} if retry else {}),
+        },
+        stdio_harness=harness,
+        server_package_json=package,
+    )
+    plan_result: MutationPlan | RenameRefusal | None = None
+    try:
+        ls.start()
+        api = _make_navigation_api(ls)
+        project = api._get_project()
+        project.language_server_manager = None
+        project.project_config.encoding = "utf-8"
+        with patch.object(MatlabMutationRefusal, "decode", capture_decode):
+            if expected_edits is not None:
+                nav = ls.get_authoritative_navigation()
+                plan_result = ls.get_authoritative_mutations().plan_rename(nav.bind_name_target(target_rel, target_selector), new_name)
+                assert isinstance(plan_result, MutationPlan), plan_result
+                assert raw_payloads == [] and decoded_refusals == []
+            else:
+                rendered = api.rename_symbol(target_selector, target_rel, new_name)
+    finally:
+        ls.stop()
+
+    for path, raw in sources.items():
+        assert path.read_bytes() == raw
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    assert stats["rpcCounts"] == {"matlab/planMutation": 1}
+    assert stats["planningAttempts"] == [2 if retry else 1]
+
+    if expected_edits is not None:
+        assert plan_result is not None
+        changes = plan_result.workspace_edit["documentChanges"]
+        text_changes = [c for c in changes if "edits" in c]
+        move_changes = [c for c in changes if c.get("kind") == "rename"]
+        assert len(text_changes) == len(expected_edits)
+        observed_edits: dict[str, list[tuple[tuple[int, int, int, int], str]]] = {}
+        for change in text_changes:
+            rel = Path(PathUtils.uri_to_path(change["textDocument"]["uri"])).relative_to(root).as_posix()
+            observed_edits[rel] = sorted(
+                (
+                    (
+                        e["range"]["start"]["line"],
+                        e["range"]["start"]["character"],
+                        e["range"]["end"]["line"],
+                        e["range"]["end"]["character"],
+                    ),
+                    e["newText"],
+                )
+                for e in change["edits"]
+            )
+        assert observed_edits == {rel: sorted(edits) for rel, edits in expected_edits.items()}
+        if expected_move is not None:
+            assert len(move_changes) == 1
+            old_rel = Path(PathUtils.uri_to_path(move_changes[0]["oldUri"])).relative_to(root).as_posix()
+            new_rel = Path(PathUtils.uri_to_path(move_changes[0]["newUri"])).relative_to(root).as_posix()
+            assert (old_rel, new_rel) == expected_move
+        else:
+            assert move_changes == []
+        return
+
+    assert expected is not None
+    expected_wire = [
+        {
+            "kind": "binding_conflict" if tag in _EXACT_IMPORT_BINDING_KINDS else tag,
+            **({"bindingKind": tag} if tag in _EXACT_IMPORT_BINDING_KINDS else {}),
+            "uri": (root / rel_path).as_uri(),
+            "range": _fn_range(sl, sc, ec),
+        }
+        for tag, rel_path, sl, sc, ec in expected
+    ]
+    (payload,) = raw_payloads
+    assert payload["outcome"] == "refused"
+    assert payload["code"] == "rejected"
+    assert payload["reasonCode"] == "rename_collision"
+    assert payload["scan"] == "complete"
+    assert payload["failedFiles"] == [] and payload["skippedFiles"] == []
+    assert payload["unresolvedCandidates"] == [] and payload["blockingSites"] == []
+    wire_collisions = [{**c, "uri": os.path.normcase(PathUtils.uri_to_path(c["uri"]))} for c in payload["collisions"]]
+    expected_collisions = [{**c, "uri": os.path.normcase(PathUtils.uri_to_path(c["uri"]))} for c in expected_wire]
+    assert wire_collisions == expected_collisions
+
+    (refusal,) = decoded_refusals
+    assert refusal.code == "rejected"
+    assert refusal.reason_code == "rename_collision"
+    assert refusal.scan == "complete"
+    assert refusal.dropped_collisions == ()
+    assert len(refusal.collisions) == len(expected)
+    for collision, (tag, rel_path, sl, sc, ec) in zip(refusal.collisions, expected, strict=True):
+        expected_range = NavigationRange(start=NavigationPosition(line=sl, character=sc), end=NavigationPosition(line=sl, character=ec))
+        assert collision.relative_path == rel_path
+        assert collision.range == expected_range
+        assert collision.message == _EXACT_IMPORT_LABELS[tag]
+        if tag in _EXACT_IMPORT_BINDING_KINDS:
+            assert isinstance(collision, RenameBindingConflict)
+            assert collision.kind == "binding_conflict"
+            assert collision.binding_kind == tag
+        else:
+            assert isinstance(collision, RenameCollision)
+            assert collision.kind == tag
+            assert collision.related_path is None
+
+    if expected_message is None:
+        expected_message = "\n".join(
+            [
+                f"Cannot safely rename {target_selector} (rejected). The proposed name conflicts with existing code.",
+                f"Collisions ({len(expected)}) by zero-based line and UTF-16 column",
+                *(f"[{tag}] {rel_path}:{sl}:{sc} {_EXACT_IMPORT_LABELS[tag]}" for tag, rel_path, sl, sc, _ in expected),
+            ]
+        )
+    assert rendered == expected_message
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "other_first",
+        "target_first",
+        "mixed",
+        "quoted",
+        "repeated",
+        "inherited",
+        "override",
+        "own_target",
+        "shield",
+        "script",
+        "nested",
+        "separate",
+        "private",
+        "retry",
+        "fresh",
+        "private_fresh",
+    ],
+)
+def test_runtime_matlab_rename_exact_imports(tmp_path: Path, case: str) -> None:
+    """Cases 239-254: exact-import rename validation is independent of import order and reports precise bindings."""
+    pkg_files = {
+        "+pkg/oldFn.m": "function oldFn()\nend\n",
+        "+other/taken.m": "function taken()\nend\n",
+    }
+    other_first_lines = [
+        "function demo()",
+        "    import other.taken",
+        "    import pkg.oldFn",
+        "    oldFn(); taken(); taken();",
+        "end",
+    ]
+    target_first_lines = [
+        "function demo()",
+        "    import pkg.oldFn",
+        "    import other.taken",
+        "    oldFn(); taken(); taken();",
+        "end",
+    ]
+
+    def simple_demo(lines: list[str], imports: list[tuple[int, str]]) -> dict[str, Any]:
+        refs = [ref for line, qualified in imports for ref in _import_refs(line, 4, qualified)]
+        call_line = lines.index("    oldFn(); taken(); taken();")
+        refs.extend(
+            [_make_raw_ident(call_line, 4, "oldFn"), _make_raw_ident(call_line, 13, "taken"), _make_raw_ident(call_line, 22, "taken")]
+        )
+        return _function_code_info([_fn_scope("demo", 0, len(lines) - 1, public=True, refs=refs)])
+
+    files: dict[str, str] = dict(pkg_files)
+    code_infos: dict[str, dict[str, Any]] = {}
+    target_rel = "+pkg/oldFn.m"
+    target_selector = "oldFn"
+    new_name = "taken"
+    expected: list[tuple[str, str, int, int, int]] | None
+    expected_message: str | None = None
+    expected_edits: dict[str, list[tuple[tuple[int, int, int, int], str]]] | None = None
+    expected_move: tuple[str, str] | None = None
+    retry = False
+
+    if case in ("other_first", "retry"):
+        files["demo.m"] = "\n".join(other_first_lines) + "\n"
+        code_infos["demo.m"] = simple_demo(other_first_lines, [(1, "other.taken"), (2, "pkg.oldFn")])
+        expected = [("explicit_import", "demo.m", 1, 17, 22)]
+        retry = case == "retry"
+    elif case == "target_first":
+        files["demo.m"] = "\n".join(target_first_lines) + "\n"
+        code_infos["demo.m"] = simple_demo(target_first_lines, [(1, "pkg.oldFn"), (2, "other.taken")])
+        expected = [("explicit_import", "demo.m", 2, 17, 22)]
+    elif case == "mixed":
+        side_lines = [
+            "function side(taken)",
+            "    import pkg.oldFn",
+            "    oldFn(); oldFn();",
+            "end",
+        ]
+        files["demo.m"] = "\n".join(other_first_lines) + "\n"
+        files["side.m"] = "\n".join(side_lines) + "\n"
+        code_infos["demo.m"] = simple_demo(other_first_lines, [(1, "other.taken"), (2, "pkg.oldFn")])
+        code_infos["side.m"] = _function_code_info(
+            [
+                _fn_scope(
+                    "side",
+                    0,
+                    3,
+                    public=True,
+                    inputs=["taken"],
+                    var_defs=[_make_raw_ident(0, 14, "taken")],
+                    refs=[*_import_refs(1, 4, "pkg.oldFn"), _make_raw_ident(2, 4, "oldFn"), _make_raw_ident(2, 13, "oldFn")],
+                )
+            ]
+        )
+        expected = [
+            ("explicit_import", "demo.m", 1, 17, 22),
+            ("variable", "side.m", 0, 14, 19),
+            ("step1_variable_capture", "side.m", 2, 4, 9),
+            ("step1_variable_capture", "side.m", 2, 13, 18),
+        ]
+        expected_message = (
+            "Cannot safely rename oldFn (rejected). The proposed name conflicts with existing code.\n"
+            "Collisions (4) by zero-based line and UTF-16 column\n"
+            "[explicit_import] demo.m:1:17 An explicit import uses this name.\n"
+            "[variable] side.m:0:14 A variable or parameter uses this name.\n"
+            "[step1_variable_capture] side.m:2:4 A variable would take precedence.\n"
+            "[step1_variable_capture] side.m:2:13 A variable would take precedence."
+        )
+    elif case == "quoted":
+        lines = [
+            "function demo()",
+            "    import pkg.oldFn",
+            "    import('other.taken');",
+            "    oldFn(); taken(); taken();",
+            "end",
+        ]
+        files["demo.m"] = "\n".join(lines) + "\n"
+        code_infos["demo.m"] = _function_code_info(
+            [
+                _fn_scope(
+                    "demo",
+                    0,
+                    4,
+                    public=True,
+                    refs=[
+                        *_import_refs(1, 4, "pkg.oldFn"),
+                        _make_raw_ident(2, 4, "import"),
+                        _make_raw_ident(3, 4, "oldFn"),
+                        _make_raw_ident(3, 13, "taken"),
+                        _make_raw_ident(3, 22, "taken"),
+                    ],
+                )
+            ]
+        )
+        expected = [("explicit_import", "demo.m", 2, 18, 23)]
+    elif case == "repeated":
+        lines = [
+            "function demo()",
+            "    import pkg.oldFn",
+            "    import other.taken",
+            "    import other.taken",
+            "    oldFn(); taken(); taken();",
+            "end",
+        ]
+        files["demo.m"] = "\n".join(lines) + "\n"
+        code_infos["demo.m"] = _function_code_info(
+            [
+                _fn_scope(
+                    "demo",
+                    0,
+                    5,
+                    public=True,
+                    refs=[
+                        *_import_refs(1, 4, "pkg.oldFn"),
+                        *_import_refs(2, 4, "other.taken"),
+                        *_import_refs(3, 4, "other.taken"),
+                        _make_raw_ident(4, 4, "oldFn"),
+                        _make_raw_ident(4, 13, "taken"),
+                        _make_raw_ident(4, 22, "taken"),
+                    ],
+                )
+            ]
+        )
+        expected = [("explicit_import", "demo.m", 2, 17, 22)]
+    elif case in ("inherited", "override", "own_target", "shield"):
+        if case == "inherited":
+            lines = [
+                "function demo()",
+                "    import pkg.oldFn",
+                "    import other.taken",
+                "    function child()",
+                "        oldFn(); taken(); taken();",
+                "    end",
+                "end",
+            ]
+            demo_scope = _fn_scope(
+                "demo",
+                0,
+                6,
+                public=True,
+                refs=[*_import_refs(1, 4, "pkg.oldFn"), *_import_refs(2, 4, "other.taken")],
+                nested=[
+                    _fn_scope(
+                        "child",
+                        3,
+                        5,
+                        indent=4,
+                        refs=[_make_raw_ident(4, 8, "oldFn"), _make_raw_ident(4, 17, "taken"), _make_raw_ident(4, 26, "taken")],
+                    )
+                ],
+            )
+            expected = [("explicit_import", "demo.m", 2, 17, 22)]
+        elif case == "override":
+            lines = [
+                "function demo()",
+                "    import pkg.oldFn",
+                "    function child()",
+                "        import other.taken",
+                "        oldFn(); taken(); taken();",
+                "    end",
+                "end",
+            ]
+            demo_scope = _fn_scope(
+                "demo",
+                0,
+                6,
+                public=True,
+                refs=_import_refs(1, 4, "pkg.oldFn"),
+                nested=[
+                    _fn_scope(
+                        "child",
+                        2,
+                        5,
+                        indent=4,
+                        refs=[
+                            *_import_refs(3, 8, "other.taken"),
+                            _make_raw_ident(4, 8, "oldFn"),
+                            _make_raw_ident(4, 17, "taken"),
+                            _make_raw_ident(4, 26, "taken"),
+                        ],
+                    )
+                ],
+            )
+            expected = [("step2_exact_import_capture", "demo.m", 4, 8, 13)]
+        elif case == "own_target":
+            lines = [
+                "function demo()",
+                "    import other.taken",
+                "    function child()",
+                "        import pkg.oldFn",
+                "        oldFn(); taken(); taken();",
+                "    end",
+                "end",
+            ]
+            demo_scope = _fn_scope(
+                "demo",
+                0,
+                6,
+                public=True,
+                refs=_import_refs(1, 4, "other.taken"),
+                nested=[
+                    _fn_scope(
+                        "child",
+                        2,
+                        5,
+                        indent=4,
+                        refs=[
+                            *_import_refs(3, 8, "pkg.oldFn"),
+                            _make_raw_ident(4, 8, "oldFn"),
+                            _make_raw_ident(4, 17, "taken"),
+                            _make_raw_ident(4, 26, "taken"),
+                        ],
+                    )
+                ],
+            )
+            expected = [("step2_import_hijack", "demo.m", 4, 17, 22), ("step2_import_hijack", "demo.m", 4, 26, 31)]
+        else:  # shield
+            lines = [
+                "function demo()",
+                "    import pkg.oldFn",
+                "    import other.taken",
+                "    function child()",
+                "        import other.taken",
+                "        oldFn(); taken(); taken();",
+                "    end",
+                "end",
+            ]
+            demo_scope = _fn_scope(
+                "demo",
+                0,
+                7,
+                public=True,
+                refs=[*_import_refs(1, 4, "pkg.oldFn"), *_import_refs(2, 4, "other.taken")],
+                nested=[
+                    _fn_scope(
+                        "child",
+                        3,
+                        6,
+                        indent=4,
+                        refs=[
+                            *_import_refs(4, 8, "other.taken"),
+                            _make_raw_ident(5, 8, "oldFn"),
+                            _make_raw_ident(5, 17, "taken"),
+                            _make_raw_ident(5, 26, "taken"),
+                        ],
+                    )
+                ],
+            )
+            expected = [("explicit_import", "demo.m", 2, 17, 22), ("step2_exact_import_capture", "demo.m", 5, 8, 13)]
+        files["demo.m"] = "\n".join(lines) + "\n"
+        code_infos["demo.m"] = _function_code_info([demo_scope])
+    elif case == "script":
+        lines = [
+            "import pkg.oldFn",
+            "taken = 1;",
+            "oldFn(); oldFn();",
+        ]
+        files["demo.m"] = "\n".join(lines) + "\n"
+        code_infos["demo.m"] = _make_script_code_info(
+            [*_import_refs(0, 0, "pkg.oldFn"), _make_raw_ident(2, 0, "oldFn"), _make_raw_ident(2, 9, "oldFn")],
+            var_defs=[_make_raw_ident(1, 0, "taken")],
+        )
+        expected = [
+            ("variable", "demo.m", 1, 0, 5),
+            ("step1_variable_capture", "demo.m", 2, 0, 5),
+            ("step1_variable_capture", "demo.m", 2, 9, 14),
+        ]
+    elif case == "nested":
+        lines = [
+            "function demo()",
+            "    import pkg.oldFn",
+            "    oldFn();",
+            "    function taken()",
+            "    end",
+            "end",
+        ]
+        files["demo.m"] = "\n".join(lines) + "\n"
+        code_infos["demo.m"] = _function_code_info(
+            [
+                _fn_scope(
+                    "demo",
+                    0,
+                    5,
+                    public=True,
+                    refs=[*_import_refs(1, 4, "pkg.oldFn"), _make_raw_ident(2, 4, "oldFn")],
+                    nested=[_fn_scope("taken", 3, 4, indent=4)],
+                )
+            ]
+        )
+        expected = [("nested_function", "demo.m", 3, 13, 18)]
+    elif case == "separate":
+        side_lines = [
+            "function side()",
+            "    import pkg.oldFn",
+            "    oldFn(); taken(); taken();",
+            "end",
+        ]
+        files["demo.m"] = "\n".join(target_first_lines) + "\n"
+        files["side.m"] = "\n".join(side_lines) + "\n"
+        code_infos["demo.m"] = simple_demo(target_first_lines, [(1, "pkg.oldFn"), (2, "other.taken")])
+        code_infos["side.m"] = _function_code_info(
+            [
+                _fn_scope(
+                    "side",
+                    0,
+                    3,
+                    public=True,
+                    refs=[
+                        *_import_refs(1, 4, "pkg.oldFn"),
+                        _make_raw_ident(2, 4, "oldFn"),
+                        _make_raw_ident(2, 13, "taken"),
+                        _make_raw_ident(2, 22, "taken"),
+                    ],
+                )
+            ]
+        )
+        expected = [
+            ("explicit_import", "demo.m", 2, 17, 22),
+            ("step2_import_hijack", "side.m", 2, 13, 18),
+            ("step2_import_hijack", "side.m", 2, 22, 27),
+        ]
+    elif case == "private":
+        files["PrivCls.m"] = _PRIV_CLS_SOURCE
+        target_rel = "PrivCls.m"
+        target_selector = "PrivCls/privFn"
+        expected = [
+            ("explicit_import", "PrivCls.m", 12, 25, 30),
+            ("variable", "PrivCls.m", 6, 21, 26),
+            ("step1_variable_capture", "PrivCls.m", 8, 12, 18),
+        ]
+    elif case == "fresh":
+        files["demo.m"] = "\n".join(target_first_lines) + "\n"
+        code_infos["demo.m"] = simple_demo(target_first_lines, [(1, "pkg.oldFn"), (2, "other.taken")])
+        new_name = "freshFn"
+        expected = None
+        expected_edits = {
+            "+pkg/oldFn.m": [((0, 9, 0, 14), "freshFn")],
+            "demo.m": [((3, 4, 3, 9), "freshFn"), ((1, 15, 1, 20), "freshFn")],
+        }
+        expected_move = ("+pkg/oldFn.m", "+pkg/freshFn.m")
+    else:  # private_fresh
+        files["PrivCls.m"] = _PRIV_CLS_SOURCE
+        target_rel = "PrivCls.m"
+        target_selector = "PrivCls/privFn"
+        new_name = "freshFn"
+        expected = None
+        expected_edits = {
+            "PrivCls.m": [
+                ((13, 12, 13, 18), "freshFn"),
+                ((11, 27, 11, 33), "freshFn"),
+                ((8, 12, 8, 18), "freshFn"),
+                ((7, 27, 7, 33), "freshFn"),
+                ((2, 17, 2, 23), "freshFn"),
+            ]
+        }
+
+    _run_paired_exact_import_case(
+        tmp_path,
+        files=files,
+        code_infos=code_infos,
+        target_rel=target_rel,
+        target_selector=target_selector,
+        new_name=new_name,
+        expected=expected,
+        expected_message=expected_message,
+        expected_edits=expected_edits,
+        expected_move=expected_move,
+        retry=retry,
+    )

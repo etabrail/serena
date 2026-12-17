@@ -675,6 +675,78 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
         finally:
             agent.on_shutdown()
 
+    def test_rename_exact_import_conflicts_mixed_live(self, tmp_path: Path) -> None:
+        """Live MATLAB check (case 241): import-order-independent refusal, then six freshFn replacements and one move."""
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.repl.api.lsp_api import LspApi
+        from solidlsp.ls_utils import PathUtils
+
+        repo_root = tmp_path / "matlab_exact_import_conflicts_repo"
+        (repo_root / "+pkg").mkdir(parents=True)
+        (repo_root / "+other").mkdir()
+        (repo_root / "+pkg" / "oldFn.m").write_text("function oldFn()\nend\n", encoding="utf-8")
+        (repo_root / "+other" / "taken.m").write_text("function taken()\nend\n", encoding="utf-8")
+        demo_source = "function demo()\n    import other.taken\n    import pkg.oldFn\n    oldFn(); taken(); taken();\nend\n"
+        side_source = "function side(taken)\n    import pkg.oldFn\n    oldFn(); oldFn();\nend\n"
+        (repo_root / "demo.m").write_text(demo_source, encoding="utf-8")
+        (repo_root / "side.m").write_text(side_source, encoding="utf-8")
+
+        serena_config = create_default_serena_config()
+        serena_config.ls_specific_settings = _matlab_test_ls_settings()
+        project = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(project_name="matlab_exact_import_conflicts_test", language_servers=[LanguageServerId.MATLAB]),
+            serena_config=serena_config,
+        )
+        serena_config.projects = [RegisteredProject.from_project_instance(project)]
+        agent = SerenaAgent(project="matlab_exact_import_conflicts_test", serena_config=serena_config)
+        try:
+            agent.execute_task(lambda: None)
+            api = LspApi(agent)
+            message = api.rename_symbol("oldFn", "+pkg/oldFn.m", "taken")
+            assert message == (
+                "Cannot safely rename oldFn (rejected). The proposed name conflicts with existing code.\n"
+                "Collisions (4) by zero-based line and UTF-16 column\n"
+                "[explicit_import] demo.m:1:17 An explicit import uses this name.\n"
+                "[variable] side.m:0:14 A variable or parameter uses this name.\n"
+                "[step1_variable_capture] side.m:2:4 A variable would take precedence.\n"
+                "[step1_variable_capture] side.m:2:13 A variable would take precedence."
+            ), message
+            assert (repo_root / "+pkg" / "oldFn.m").read_text(encoding="utf-8") == "function oldFn()\nend\n"
+            assert (repo_root / "demo.m").read_text(encoding="utf-8") == demo_source
+            assert (repo_root / "side.m").read_text(encoding="utf-8") == side_source
+
+            ls = project.get_language_server_manager_or_raise().get_language_server("+pkg/oldFn.m")
+            assert isinstance(ls, MatlabLanguageServer)
+            nav = ls.get_authoritative_navigation()
+            plan = ls.get_authoritative_mutations().plan_rename(nav.bind_name_target("+pkg/oldFn.m", "oldFn"), "freshFn")
+            assert isinstance(plan, MutationPlan), plan
+            changes = plan.workspace_edit["documentChanges"]
+            assert changes is not None
+            text_edit_counts = sorted(
+                (Path(PathUtils.uri_to_path(ch["textDocument"]["uri"])).name, len(ch["edits"])) for ch in changes if "edits" in ch
+            )
+            assert text_edit_counts == [("demo.m", 2), ("oldFn.m", 1), ("side.m", 3)]
+            moves = [ch for ch in changes if ch.get("kind") == "rename"]
+            assert len(moves) == 1
+            old_move = Path(PathUtils.uri_to_path(moves[0]["oldUri"]))
+            new_move = Path(PathUtils.uri_to_path(moves[0]["newUri"]))
+            assert (old_move.parent.name, old_move.name) == ("+pkg", "oldFn.m")
+            assert (new_move.parent.name, new_move.name) == ("+pkg", "freshFn.m")
+
+            api._create_ls_code_editor()._apply_workspace_edit_plan(ls, plan)
+            assert not (repo_root / "+pkg" / "oldFn.m").exists()
+            assert (repo_root / "+pkg" / "freshFn.m").read_text(encoding="utf-8") == "function freshFn()\nend\n"
+            assert (repo_root / "demo.m").read_text(encoding="utf-8") == (
+                "function demo()\n    import other.taken\n    import pkg.freshFn\n    freshFn(); taken(); taken();\nend\n"
+            )
+            assert (repo_root / "side.m").read_text(encoding="utf-8") == (
+                "function side(taken)\n    import pkg.freshFn\n    freshFn(); freshFn();\nend\n"
+            )
+        finally:
+            agent.on_shutdown()
+
 
 @pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.MATLAB), reason=_MATLAB_SKIP_REASON)
 class TestMatlabLanguageServerImplementations:

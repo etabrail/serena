@@ -411,7 +411,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 46}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 47}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -2903,7 +2903,7 @@ def test_rename_binding_conflict_rejects_invalid_fields() -> None:
 
 
 def test_matlab_rename_binding_conflicts_reject_retired_and_malformed_records_before_admission(tmp_path: pathlib.Path) -> None:
-    """Retired v43/v44/v45 kinds and malformed binding_conflict records fail even inside ignored folders."""
+    """Retired v43/v44/v45/v46 kinds and malformed binding_conflict records fail even inside ignored folders."""
     ls, server, root = _setup_mutation_server(tmp_path)
     target = root / "demo.m"
     target.write_bytes(b"function demo()\nend\n")
@@ -2928,6 +2928,9 @@ def test_matlab_rename_binding_conflicts_reject_retired_and_malformed_records_be
         {"uri": ignored.as_uri(), "kind": "nested_function_collision"},
         {"uri": ignored.as_uri(), "kind": "import_collision"},
         {"uri": ignored.as_uri(), "kind": "local_scope_collision", "range": valid_range},
+        {"uri": ignored.as_uri(), "kind": "step2_exact_import_conflict"},
+        {"uri": ignored.as_uri(), "kind": "step2_exact_import_variable_conflict", "range": valid_range},
+        {"uri": ignored.as_uri(), "kind": "step2_exact_import_nested_fn_conflict", "range": valid_range},
         {"kind": "function_conflict", "uri": ignored.as_uri(), "functionKind": "local", "range": valid_range},
         {"kind": "binding_conflict", "uri": ignored.as_uri(), "bindingKind": "local_function"},
         {"kind": "binding_conflict", "uri": ignored.as_uri(), "range": valid_range},
@@ -3041,6 +3044,64 @@ def test_matlab_rename_binding_conflicts_admit_each_path_once(tmp_path: pathlib.
     assert "Collisions (6)\n" in limited_message
     assert "zero-based line" not in limited_message
     assert "demo.m:5:9" not in limited_message
+
+
+def test_matlab_rename_exact_import_mixed_hidden_import_counts_once(tmp_path: pathlib.Path) -> None:
+    """Case 241 with demo.m excluded keeps four total collisions, hides one import, and shows three side.m findings."""
+    from serena.code_editor import LanguageServerCodeEditor
+
+    ls, server, root = _setup_mutation_server(tmp_path)
+    for rel_path, source in {
+        "+pkg/oldFn.m": "function oldFn()\nend\n",
+        "+other/taken.m": "function taken()\nend\n",
+        "demo.m": "function demo()\n    import other.taken\n    import pkg.oldFn\n    oldFn(); taken(); taken();\nend\n",
+        "side.m": "function side(taken)\n    import pkg.oldFn\n    oldFn(); oldFn();\nend\n",
+    }.items():
+        path = root / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+    cast(Any, ls).is_ignored_path = lambda path, **_kwargs: pathlib.Path(path).name == "demo.m"
+
+    def collision(kind: str, rel_path: str, line: int, start_col: int, end_col: int, binding_kind: str | None = None) -> dict[str, Any]:
+        record: dict[str, Any] = {
+            "kind": kind,
+            "uri": (root / rel_path).as_uri(),
+            "range": {"start": {"line": line, "character": start_col}, "end": {"line": line, "character": end_col}},
+        }
+        if binding_kind is not None:
+            record["bindingKind"] = binding_kind
+        return record
+
+    server.send_request.return_value = {
+        "outcome": "refused",
+        "code": "rejected",
+        "reasonCode": "rename_collision",
+        "scan": "complete",
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+        "blockingSites": [],
+        "collisions": [
+            collision("binding_conflict", "demo.m", 1, 17, 22, "explicit_import"),
+            collision("binding_conflict", "side.m", 0, 14, 19, "variable"),
+            collision("step1_variable_capture", "side.m", 2, 4, 9),
+            collision("step1_variable_capture", "side.m", 2, 13, 18),
+        ],
+    }
+    result = ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, "side.m"), "taken")
+    assert isinstance(result, RenameRefusal)
+    assert result.dropped_collisions == ("ignored_path",)
+    assert len(result.collisions) == 3
+
+    rendered = LanguageServerCodeEditor._format_mutation_refusal("oldFn", result)
+    assert rendered == (
+        "Cannot safely rename oldFn (rejected). The proposed name conflicts with existing code.\n"
+        "Collisions (4) hidden=1 by zero-based line and UTF-16 column\n"
+        "[variable] side.m:0:14 A variable or parameter uses this name.\n"
+        "[step1_variable_capture] side.m:2:4 A variable would take precedence.\n"
+        "[step1_variable_capture] side.m:2:13 A variable would take precedence."
+    )
+    assert "demo.m" not in rendered and "explicit_import" not in rendered and "file://" not in rendered
 
 
 def test_matlab_rename_resource_conflicts_reject_malformed_records_before_admission(tmp_path: pathlib.Path) -> None:

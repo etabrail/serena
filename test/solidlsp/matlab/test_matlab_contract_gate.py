@@ -19,6 +19,7 @@ from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PRO
 _FIXTURE_NAMES = ("matlab-source-revision.json", "matlab-navigation.json")
 
 _GATE_SCRIPT = pathlib.Path(__file__).resolve().parents[3] / "scripts" / "verify_matlab_contract.py"
+_REAL_SUBPROCESS_RUN = subprocess.run
 
 _EXTERNAL_TARGET_TEST_NAMES = tuple(
     f"test_runtime_matlab_external_target[{case}-{mode}]"
@@ -118,6 +119,27 @@ _MUTATION_TEST_NAMES = (
             "shield",
             "retry",
             "fresh",
+        )
+    ),
+    *(
+        f"test_runtime_matlab_rename_exact_imports[{case}]"
+        for case in (
+            "other_first",
+            "target_first",
+            "mixed",
+            "quoted",
+            "repeated",
+            "inherited",
+            "override",
+            "own_target",
+            "shield",
+            "script",
+            "nested",
+            "separate",
+            "private",
+            "retry",
+            "fresh",
+            "private_fresh",
         )
     ),
 )
@@ -307,13 +329,11 @@ def _install_fake_process_boundary(
     build_handler: Callable[[list[str]], subprocess.CompletedProcess[str]],
     pytest_handler: Callable[[list[str], pathlib.Path, dict[str, str]], subprocess.CompletedProcess[str]],
 ) -> None:
-    real_run = subprocess.run
-
     def fake_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
         cmd_list = [str(c) for c in cmd]
         exe_name = pathlib.Path(cmd_list[0]).name.lower()
         if exe_name == "git":
-            return real_run(cmd, *args, **kwargs)
+            return _REAL_SUBPROCESS_RUN(cmd, *args, **kwargs)
         if exe_name in ("node", "node.exe") and "--version" in cmd_list:
             return subprocess.CompletedProcess(cmd_list, 0, stdout="v22.12.0\n", stderr="")
         if exe_name in ("npm", "npm.cmd") and "package" in cmd_list:
@@ -323,7 +343,7 @@ def _install_fake_process_boundary(
             junit_arg = next(a for a in cmd_list if a.startswith("--junitxml="))
             junit_path = pathlib.Path(junit_arg.split("=", 1)[1])
             return pytest_handler(cmd_list, junit_path, kwargs.get("env", {}))
-        return real_run(cmd, *args, **kwargs)
+        return _REAL_SUBPROCESS_RUN(cmd, *args, **kwargs)
 
     monkeypatch.setattr(gate.subprocess, "run", fake_run)
 

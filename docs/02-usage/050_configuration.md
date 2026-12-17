@@ -980,8 +980,8 @@ Supported settings:
 
 #### MATLAB
 
-Use a MATLAB Language Server build that implements exactly version 46 of `experimental.matlabAnalysisProtocol`.
-Both peers reject versions 44 and 45.
+Use a MATLAB Language Server build that implements exactly version 47 of `experimental.matlabAnalysisProtocol`.
+Both peers reject versions 45 and 46.
 Update both checkouts together and run `npm run package` in the server checkout.
 Set `server_script` to the absolute path of the resulting `out/index.js`.
 The command `serena project download-ls-dependencies matlab` checks the configuration and prerequisites.
@@ -1018,9 +1018,10 @@ or `SafeDeleteRefusal` carrying confirmed `blocking_sites` (`BlockingSite` with 
 non-declaration `role`, and an `expression` for `string_dispatch` and `run_script` roles).
 `RenameRefusal` additionally exposes proposed-name `collisions` as either `RenameCollision` values (without
 `string_dispatch`, `run_script`, `destination_exists`, `filesystem_shadowing`, `import_collision`,
-`local_scope_collision`, `primary_function_collision`, `local_function_collision` or
-`nested_function_collision` collision kinds), `RenameBindingConflict` values reporting each conflicting
-variable/parameter, effective exact import or primary/local/nested function declaration once
+`local_scope_collision`, `primary_function_collision`, `local_function_collision`,
+`nested_function_collision`, `step2_exact_import_conflict`, `step2_exact_import_variable_conflict` or
+`step2_exact_import_nested_fn_conflict` collision kinds), `RenameBindingConflict` values reporting each conflicting
+variable/parameter, effective or disputed direct exact import or primary/local/nested function declaration once
 (`relative_path`, `binding_kind`, required `range` and `message`), or `RenameResourceConflict` values grouping
 the `destination_exists` and `filesystem_shadowing` causes for one conflicting file or folder path.
 Use `code`, `reason`, `failed_files`, `skipped_files` and `unresolved_candidates` to inspect a refusal.
