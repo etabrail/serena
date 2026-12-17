@@ -32,276 +32,7 @@ if __name__ == "__main__":
 from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION as PROTOCOL_VERSION
 from test.solidlsp.matlab.contract_fixtures import MatlabContractFixture
 
-_SHAPE_MODES = ("sampled", "counts")
-
-REQUIRED_TESTS: tuple[str, ...] = (
-    "test/solidlsp/matlab/test_matlab_adapter.py::test_runtime_matlab_server_bundle_protocol_handshake_and_teardown",
-    "test/solidlsp/matlab/test_matlab_adapter.py::test_runtime_matlab_real_catalog_producer_through_python_adapter",
-    "test/solidlsp/matlab/test_matlab_adapter.py::test_runtime_matlab_query_symbols_attempt_budget",
-    "test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_field_path_attempt_budget",
-    *(
-        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_attempt_budget[{mode}]"
-        for mode in _SHAPE_MODES
-    ),
-    "test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_declaration_contract",
-    "test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_referencing_symbols_contract",
-    "test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_navigation_input_revision",
-    "test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_navigation_attempt_budget",
-    "test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_implementations_contract",
-    "test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_implementations_consistency_and_attempt_budget",
-    "test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_outgoing_calls_contract",
-    "test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget",
-)
-REQUIRED_TESTS += tuple(
-    f"test/solidlsp/matlab/test_matlab_external_targets.py::test_runtime_matlab_external_target[{case}-{mode}]"
-    for case in ("metadata", "workspace_mex", "builtin", "external_mex", "missing")
-    for mode in ("on", "off")
-)
-
-REQUIRED_TESTS += tuple(
-    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_mutation_planning[{operation}]"
-    for operation in ("rename", "safeDelete")
-)
-
-REQUIRED_TESTS += (
-    "test/solidlsp/matlab/test_matlab_adapter.py::test_symbol_query_rejects_duplicate_file_identities",
-    "test/solidlsp/matlab/test_matlab_adapter.py::test_symbol_body_requires_exact_admitted_revision",
-    "test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_field_path_target_revision",
-    *(
-        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_target_revision[{mode}]"
-        for mode in _SHAPE_MODES
-    ),
-    *(
-        f"test/solidlsp/matlab/test_matlab_target_revision_contract.py::test_runtime_matlab_target_lifecycle[{method}]"
-        for method in ("definition", "references", "implementations", "outgoing")
-    ),
-    *(
-        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_field_result_revision[{operation}]"
-        for operation in ("field_path", *_SHAPE_MODES)
-    ),
-    "test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_verified_field_snippets",
-    "test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_reference_files",
-    *(
-        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_field_path_coverage[{size}]"
-        for size in (39, 40, 41, 80)
-    ),
-    *(
-        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_coverage[{mode}-{size}]"
-        for mode in _SHAPE_MODES
-        for size in (39, 40, 41, 80, 500, 501)
-    ),
-    *(
-        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_sites[{mode}-{case}]"
-        for mode in _SHAPE_MODES
-        for case in ("flat500", "flat501", "assignments420", "assignments", "excluded_helper", "nested_prefix")
-    ),
-    *(
-        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_counts[{mode}-{kind}-{case}]"
-        for mode in _SHAPE_MODES
-        for kind in ("read", "check")
-        for case in ("beyond", "admitted", "first", "within", "only", "many", "mixed")
-    ),
-    *(
-        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_counts[{mode}-{case}]"
-        for mode in _SHAPE_MODES
-        for case in ("producer", "nested", "stale")
-    ),
-    *(
-        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_field_coverage[{operation}-{read}-{cause}]"
-        for operation in ("field_path", *_SHAPE_MODES)
-        for read in ("dynamic", "literal")
-        for cause in ("workspace_discovery", "release_unavailable")
-    ),
-    *(
-        f"test/solidlsp/matlab/test_matlab_field_analysis_contract.py::test_runtime_matlab_struct_shape_counts[{mode}-{case}]"
-        for mode in _SHAPE_MODES
-        for case in ("dot-admitted", "dot-ignored")
-    ),
-    *(
-        f"test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_navigation_coverage[{operation}-{case}]"
-        for operation in ("references", "implementations")
-        for case in ("ignored-match", "ignored-diagnostic")
-    ),
-    *(
-        f"test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_outgoing_coverage[{calls}-{helper}]"
-        for calls in ("resolved", "missing")
-        for helper in ("admitted", "ignored")
-    ),
-    *(
-        f"test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_outgoing_ambiguity[{case}]"
-        for case in ("admitted", "ignored")
-    ),
-    *(
-        f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_mutation_evidence[{operation}-{coverage}]"
-        for operation in ("rename", "safeDelete")
-        for coverage in ("complete", "partial")
-    ),
-)
-
-REQUIRED_TESTS += tuple(
-    f"test/solidlsp/matlab/test_matlab_symbol_coverage_contract.py::test_runtime_matlab_symbol_coverage[{case}]"
-    for case in ("failed", "skipped", "mixed", "discovery")
-)
-
-REQUIRED_TESTS += tuple(
-    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_mutation_admission[{operation}-{case}]"
-    for operation in ("rename", "safeDelete")
-    for case in ("admitted", "mixed", "hidden-only", "conditional", "skipped", "limit")
-)
-
-REQUIRED_TESTS += tuple(
-    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_mutation_transaction[{case}]"
-    for case in ("write-admitted", "write-hidden", "destination-hidden", "stale-admitted", "stale-hidden", "sync-admitted", "sync-hidden")
-)
-
-REQUIRED_TESTS += tuple(
-    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_mutation_directories[{case}]"
-    for case in ("nested-delete", "ignored-empty-dir", "intermediate-destination", "directory-stale")
-)
-
-REQUIRED_TESTS += tuple(
-    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_mutation_workspace_roots[{protected}-{operation}-{order}]"
-    for protected in ("@Solo", "@Solo/private")
-    for operation in ("rename", "safeDelete")
-    for order in ("parent-first", "root-first")
-)
-
-REQUIRED_TESTS += ("test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_mutation_sibling_workspace_root",)
-
-REQUIRED_TESTS += tuple(
-    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_mutation_inventory[{case}]"
-    for case in ("rename", "safeDelete", "reject-legacy-token", "immutable-ops")
-)
-
-REQUIRED_TESTS += tuple(
-    f"test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_ambiguity[{case}]"
-    for case in ("exact", "receiver-visible", "receiver-mixed", "receiver-hidden")
-)
-
-REQUIRED_TESTS += tuple(
-    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_reference_causes[{case}]"
-    for case in ("script", "caller", "missing", "effects", "changed", "local", "ignored", "unrelated")
-)
-
-REQUIRED_TESTS += tuple(
-    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_mutation_blockers[{case}]"
-    for case in ("mixed", "two-literals", "hidden", "partial", "direct", "collision", "imports", "metaclass")
-)
-
-REQUIRED_TESTS += tuple(
-    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_rename_resource_conflicts[{case}]"
-    for case in ("folders", "ignored-package", "ignored-both", "all-three", "ignored-file", "class-move", "retry", "case-only")
-)
-
-REQUIRED_TESTS += tuple(
-    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_rename_function_conflicts[{case}]"
-    for case in ("local", "extra", "primary", "mixed", "nested-target", "two-parents", "parameter", "unrelated", "retry", "fresh")
-)
-
-REQUIRED_TESTS += tuple(
-    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_rename_import_conflicts[{case}]"
-    for case in (
-        "single",
-        "inherited",
-        "mixed",
-        "siblings",
-        "override",
-        "parameter",
-        "quoted",
-        "multi",
-        "both",
-        "wildcard",
-        "retry",
-        "fresh",
-    )
-)
-
-REQUIRED_TESTS += tuple(
-    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_rename_variable_conflicts[{case}]"
-    for case in (
-        "single",
-        "inherited",
-        "shadow",
-        "mixed",
-        "siblings",
-        "write",
-        "shared",
-        "parameter",
-        "persistent",
-        "global",
-        "output",
-        "field",
-        "script",
-        "shield",
-        "retry",
-        "fresh",
-    )
-)
-
-REQUIRED_TESTS += tuple(
-    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_rename_exact_imports[{case}]"
-    for case in (
-        "other_first",
-        "target_first",
-        "mixed",
-        "quoted",
-        "repeated",
-        "inherited",
-        "override",
-        "own_target",
-        "shield",
-        "script",
-        "nested",
-        "separate",
-        "private",
-        "retry",
-        "fresh",
-        "private_fresh",
-    )
-)
-
-REQUIRED_TESTS += tuple(
-    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_rename_class_members[{case}]"
-    for case in (
-        "external",
-        "indexed_hidden",
-        "disk_only",
-        "private_static",
-        "private_method",
-        "private_property",
-        "late_hidden",
-        "late_visible",
-        "free",
-        "ordinary_folder",
-        "class_move",
-        "constructor",
-        "implicit",
-        "prototype",
-        "prototype_only",
-        "accessors",
-        "accessor_edits",
-        "retry",
-    )
-)
-
-REQUIRED_TESTS += tuple(
-    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_rename_counted_conflicts[{case}]"
-    for case in (
-        "builtin",
-        "model",
-        "repeated_path",
-        "distinct_paths",
-        "exact_then_wildcard",
-        "wildcard_then_exact",
-        "two_calls",
-        "hidden_caller",
-        "retry",
-        "fresh",
-        "scoped",
-    )
-)
-
-REQUIRED_TEST_NAMES: frozenset[str] = frozenset(test_id.split("::")[-1] for test_id in REQUIRED_TESTS)
+_PAIRED_CASES_REL_PATH = "test/solidlsp/matlab/paired_cases.txt"
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -313,17 +44,130 @@ class _RepoSnapshot:
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class _JUnitSummary:
-    executed_names: tuple[str, ...]
+class MatlabContractResult:
+    """Complete release assessment for one paired-case JUnit report."""
+
+    required_count: int
+    executed_node_ids: tuple[str, ...]
+    missing_node_ids: tuple[str, ...]
+    repeated_node_ids: tuple[str, ...]
+    unexpected_node_ids: tuple[str, ...]
+    skipped_node_ids: tuple[str, ...]
+    failed_node_ids: tuple[str, ...]
+    error_node_ids: tuple[str, ...]
     passed_count: int
     failed_count: int
     error_count: int
     skipped_count: int
     total_count: int
-    missing_required: tuple[str, ...]
-    skipped_names: tuple[str, ...]
-    failed_names: tuple[str, ...]
-    error_names: tuple[str, ...]
+
+    @property
+    def failure_reason(self) -> str | None:
+        """First release-blocking outcome in the assessed report, if any."""
+        if self.missing_node_ids:
+            return f"Required paired contract tests did not execute: {list(self.missing_node_ids)}"
+        if self.skipped_node_ids:
+            return f"Required paired contract tests were skipped (forbidden): {list(self.skipped_node_ids)}"
+        if self.failed_node_ids:
+            return f"Required paired contract tests failed: {list(self.failed_node_ids)}"
+        if self.error_node_ids:
+            return f"Required paired contract tests errored: {list(self.error_node_ids)}"
+        if self.unexpected_node_ids:
+            return f"Unexpected paired contract tests executed: {list(self.unexpected_node_ids)}"
+        if self.repeated_node_ids:
+            return f"Required paired contract tests executed more than once: {list(self.repeated_node_ids)}"
+        if self.total_count != self.required_count or self.passed_count != self.required_count:
+            return (
+                f"Paired contract test count mismatch: expected total={self.required_count} and passed={self.required_count}, "
+                f"got total={self.total_count}, passed={self.passed_count}."
+            )
+        return None
+
+
+class MatlabContractSuite:
+    """Ordered paired-case selection and full-node-ID JUnit evaluation."""
+
+    @dataclasses.dataclass(frozen=True)
+    class _CaseKey:
+        classname: str
+        name: str
+
+    def __init__(self, case_file: pathlib.Path) -> None:
+        # load the authoritative selection in manifest order
+        self.node_ids = tuple(line.strip() for line in case_file.read_text(encoding="utf-8").splitlines() if line.strip())
+        self._node_ids_by_case: dict[MatlabContractSuite._CaseKey, str] = {}
+
+        # enforce unambiguous JUnit identities
+        for node_id in self.node_ids:
+            case = self._case_from_node_id(node_id)
+            if case in self._node_ids_by_case:
+                raise ValueError(f"Paired case manifest contains a duplicate JUnit identity: {node_id}")
+            self._node_ids_by_case[case] = node_id
+
+    @staticmethod
+    def _case_from_node_id(node_id: str) -> _CaseKey:
+        module_path, separator, name = node_id.partition("::")
+        if not separator or not module_path.endswith(".py") or not name:
+            raise ValueError(f"Invalid paired pytest node ID: {node_id}")
+        return MatlabContractSuite._CaseKey(classname=module_path.removesuffix(".py").replace("/", "."), name=name)
+
+    def _node_id_for_case(self, case: _CaseKey) -> str:
+        unexpected_node_id = f"{case.classname.replace('.', '/')}.py::{case.name}"
+        return self._node_ids_by_case.get(case, unexpected_node_id)
+
+    def assess_junit(self, junit_path: pathlib.Path) -> MatlabContractResult:
+        """Assess every JUnit occurrence against the selected cases without running processes."""
+        if not junit_path.is_file():
+            raise RuntimeError(f"Pytest did not produce JUnit XML report at {junit_path}.")
+
+        # retain occurrence counts and outcomes until the complete report is assessed
+        root = ET.parse(junit_path).getroot()
+        occurrences: dict[MatlabContractSuite._CaseKey, int] = {}
+        skipped_cases: list[MatlabContractSuite._CaseKey] = []
+        failed_cases: list[MatlabContractSuite._CaseKey] = []
+        error_cases: list[MatlabContractSuite._CaseKey] = []
+        passed_count = 0
+        total_count = 0
+        for testcase in root.iter("testcase"):
+            case = MatlabContractSuite._CaseKey(
+                classname=testcase.attrib.get("classname", ""),
+                name=testcase.attrib.get("name", ""),
+            )
+            occurrences[case] = occurrences.get(case, 0) + 1
+            total_count += 1
+            is_skipped = testcase.find("skipped") is not None
+            is_failure = testcase.find("failure") is not None
+            is_error = testcase.find("error") is not None
+            if is_skipped:
+                skipped_cases.append(case)
+            if is_failure:
+                failed_cases.append(case)
+            if is_error:
+                error_cases.append(case)
+            if not is_skipped and not is_failure and not is_error:
+                passed_count += 1
+
+        # expose full selected identities and every release-blocking category
+        required_cases = tuple(self._node_ids_by_case)
+        missing_node_ids = tuple(self._node_ids_by_case[case] for case in required_cases if case not in occurrences)
+        repeated_node_ids = tuple(self._node_ids_by_case[case] for case in required_cases if occurrences.get(case, 0) > 1)
+        unexpected_node_ids = tuple(sorted(self._node_id_for_case(case) for case in occurrences if case not in self._node_ids_by_case))
+        executed_node_ids = tuple(sorted({self._node_id_for_case(case) for case in occurrences}))
+        return MatlabContractResult(
+            required_count=len(self.node_ids),
+            executed_node_ids=executed_node_ids,
+            missing_node_ids=missing_node_ids,
+            repeated_node_ids=repeated_node_ids,
+            unexpected_node_ids=unexpected_node_ids,
+            skipped_node_ids=tuple(sorted({self._node_id_for_case(case) for case in skipped_cases})),
+            failed_node_ids=tuple(sorted({self._node_id_for_case(case) for case in failed_cases})),
+            error_node_ids=tuple(sorted({self._node_id_for_case(case) for case in error_cases})),
+            passed_count=passed_count,
+            failed_count=len(failed_cases),
+            error_count=len(error_cases),
+            skipped_count=len(skipped_cases),
+            total_count=total_count,
+        )
 
 
 def _sha256_file(path: pathlib.Path) -> str:
@@ -377,7 +221,7 @@ def _resolve_npm_executable() -> str:
     raise RuntimeError(f"Required npm executable ({', '.join(candidates)}) not found on PATH.")
 
 
-def _validate_prerequisites(serena_root: pathlib.Path, server_repo: pathlib.Path) -> tuple[str, str, str]:
+def _validate_prerequisites(serena_root: pathlib.Path, server_repo: pathlib.Path, suite: MatlabContractSuite) -> tuple[str, str, str]:
     if not serena_root.is_dir():
         raise RuntimeError(f"Serena repository root does not exist: {serena_root}")
     if not server_repo.is_dir():
@@ -409,7 +253,7 @@ def _validate_prerequisites(serena_root: pathlib.Path, server_repo: pathlib.Path
 
     # Resolve each required test module path directly from its node ID.
     seen_test_files: set[pathlib.Path] = set()
-    for node_id in REQUIRED_TESTS:
+    for node_id in suite.node_ids:
         rel_test_file = node_id.split("::", 1)[0]
         test_file = serena_root / rel_test_file
         if test_file not in seen_test_files:
@@ -418,49 +262,6 @@ def _validate_prerequisites(serena_root: pathlib.Path, server_repo: pathlib.Path
                 raise RuntimeError(f"Required Serena test module missing at {test_file} (for {node_id}).")
 
     return node_path, node_version, npm_path
-
-
-def _parse_junit_report(junit_path: pathlib.Path) -> _JUnitSummary:
-    if not junit_path.is_file():
-        raise RuntimeError(f"Pytest did not produce JUnit XML report at {junit_path}.")
-    tree = ET.parse(junit_path)
-    root = tree.getroot()
-    testcases = list(root.iter("testcase"))
-
-    executed_names: list[str] = []
-    skipped_names: list[str] = []
-    failed_names: list[str] = []
-    error_names: list[str] = []
-    passed_count = 0
-
-    for tc in testcases:
-        name = tc.attrib.get("name", "")
-        executed_names.append(name)
-        is_skipped = tc.find("skipped") is not None
-        is_failure = tc.find("failure") is not None
-        is_error = tc.find("error") is not None
-        if is_skipped:
-            skipped_names.append(name)
-        if is_failure:
-            failed_names.append(name)
-        if is_error:
-            error_names.append(name)
-        if not is_skipped and not is_failure and not is_error:
-            passed_count += 1
-
-    missing_required = tuple(sorted(REQUIRED_TEST_NAMES - set(executed_names)))
-    return _JUnitSummary(
-        executed_names=tuple(sorted(set(executed_names))),
-        passed_count=passed_count,
-        failed_count=len(failed_names),
-        error_count=len(error_names),
-        skipped_count=len(skipped_names),
-        total_count=len(testcases),
-        missing_required=missing_required,
-        skipped_names=tuple(skipped_names),
-        failed_names=tuple(failed_names),
-        error_names=tuple(error_names),
-    )
 
 
 def _write_receipt(receipt_path: pathlib.Path | None, record: dict[str, Any]) -> None:
@@ -523,10 +324,9 @@ def main(argv: list[str] | None = None) -> int:
         "unchanged": False,
     }
     tests_record: dict[str, Any] = {
-        "required_node_ids": list(REQUIRED_TESTS),
-        "required_names": sorted(REQUIRED_TEST_NAMES),
-        "executed_names": [],
-        "missing_required": [],
+        "required_node_ids": [],
+        "executed_node_ids": [],
+        "missing_node_ids": [],
         "passed_count": 0,
         "failed_count": 0,
         "error_count": 0,
@@ -555,7 +355,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         # 1. Validate tools, files, and initial clean committed state.
-        _node_path, node_version, npm_path = _validate_prerequisites(serena_root, server_repo)
+        suite = MatlabContractSuite(serena_root / _PAIRED_CASES_REL_PATH)
+        tests_record["required_node_ids"] = list(suite.node_ids)
+        _node_path, node_version, npm_path = _validate_prerequisites(serena_root, server_repo, suite)
         record["node_version"] = node_version
 
         serena_before = _capture_repo_snapshot(serena_root, "uv.lock")
@@ -610,48 +412,28 @@ def main(argv: list[str] | None = None) -> int:
                 "addopts=",
                 "-v",
                 f"--junitxml={junit_path}",
-                *REQUIRED_TESTS,
+                f"@{_PAIRED_CASES_REL_PATH}",
             ]
             test_proc = subprocess.run(cmd, cwd=str(serena_root), env=env, check=False)
 
-            junit_summary: _JUnitSummary | None = None
+            junit_result: MatlabContractResult | None = None
             if junit_path.is_file():
-                junit_summary = _parse_junit_report(junit_path)
-                record["tests"]["executed_names"] = list(junit_summary.executed_names)
-                record["tests"]["missing_required"] = list(junit_summary.missing_required)
-                record["tests"]["passed_count"] = junit_summary.passed_count
-                record["tests"]["failed_count"] = junit_summary.failed_count
-                record["tests"]["error_count"] = junit_summary.error_count
-                record["tests"]["skipped_count"] = junit_summary.skipped_count
-                record["tests"]["total_count"] = junit_summary.total_count
+                junit_result = suite.assess_junit(junit_path)
+                record["tests"]["executed_node_ids"] = list(junit_result.executed_node_ids)
+                record["tests"]["missing_node_ids"] = list(junit_result.missing_node_ids)
+                record["tests"]["passed_count"] = junit_result.passed_count
+                record["tests"]["failed_count"] = junit_result.failed_count
+                record["tests"]["error_count"] = junit_result.error_count
+                record["tests"]["skipped_count"] = junit_result.skipped_count
+                record["tests"]["total_count"] = junit_result.total_count
 
             if test_proc.returncode != 0:
                 return fail(f"Pytest exited with code {test_proc.returncode}.", test_proc.returncode)
 
-            if junit_summary is None:
+            if junit_result is None:
                 return fail(f"Pytest did not produce JUnit XML report at {junit_path}.")
-            if junit_summary.missing_required:
-                return fail(f"Required paired contract tests did not execute: {list(junit_summary.missing_required)}")
-            if junit_summary.skipped_names:
-                return fail(f"Required paired contract tests were skipped (forbidden): {list(junit_summary.skipped_names)}")
-            if junit_summary.failed_names:
-                return fail(f"Required paired contract tests failed: {list(junit_summary.failed_names)}")
-            if junit_summary.error_names:
-                return fail(f"Required paired contract tests errored: {list(junit_summary.error_names)}")
-            expected_count = len(REQUIRED_TESTS)
-            executed_set = set(junit_summary.executed_names)
-            unexpected_names = sorted(executed_set - REQUIRED_TEST_NAMES)
-            if unexpected_names:
-                return fail(f"Unexpected paired contract test names executed: {unexpected_names}")
-            if executed_set != REQUIRED_TEST_NAMES:
-                return fail(
-                    f"Executed test name set does not match required set (expected {len(REQUIRED_TEST_NAMES)}, got {len(executed_set)})."
-                )
-            if junit_summary.total_count != expected_count or junit_summary.passed_count != expected_count:
-                return fail(
-                    f"Paired contract test count mismatch: expected total={expected_count} and passed={expected_count}, "
-                    f"got total={junit_summary.total_count}, passed={junit_summary.passed_count}."
-                )
+            if junit_result.failure_reason is not None:
+                return fail(junit_result.failure_reason)
 
         # 5. Re-verify source trees, lockfiles, and built bundle remained unchanged throughout test execution.
         serena_after = _capture_repo_snapshot(serena_root, "uv.lock")
@@ -695,7 +477,7 @@ def main(argv: list[str] | None = None) -> int:
     _write_receipt(receipt_path, record)
     print(
         f"Paired MATLAB analysis protocol v{PROTOCOL_VERSION} release gate PASSED "
-        f"(all {len(REQUIRED_TESTS)} required tests executed with 0 skips)."
+        f"(all {len(suite.node_ids)} required tests executed with 0 skips)."
     )
     return 0
 

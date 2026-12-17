@@ -8,7 +8,8 @@ import json
 import pathlib
 import subprocess
 import sys
-from collections.abc import Callable
+import xml.etree.ElementTree as ET
+from collections.abc import Callable, Iterable
 from types import ModuleType
 from typing import Any
 
@@ -17,246 +18,16 @@ import pytest
 from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION
 
 _FIXTURE_NAMES = ("matlab-source-revision.json", "matlab-navigation.json")
-
+_CASE_FILE_REL_PATH = pathlib.Path("test/solidlsp/matlab/paired_cases.txt")
 _GATE_SCRIPT = pathlib.Path(__file__).resolve().parents[3] / "scripts" / "verify_matlab_contract.py"
 _REAL_SUBPROCESS_RUN = subprocess.run
 
-_EXTERNAL_TARGET_TEST_NAMES = tuple(
-    f"test_runtime_matlab_external_target[{case}-{mode}]"
-    for case in ("metadata", "workspace_mex", "builtin", "external_mex", "missing")
-    for mode in ("on", "off")
+_EXAMPLE_NODE_IDS = (
+    "test/solidlsp/matlab/test_alpha.py::test_shared_name",
+    "test/solidlsp/matlab/test_beta.py::test_shared_name",
+    "test/solidlsp/matlab/test_beta.py::test_parameterized[one]",
 )
-
-_MUTATION_TEST_NAMES = (
-    "test_runtime_matlab_mutation_planning[rename]",
-    "test_runtime_matlab_mutation_planning[safeDelete]",
-    *(
-        f"test_runtime_matlab_mutation_evidence[{operation}-{coverage}]"
-        for operation in ("rename", "safeDelete")
-        for coverage in ("complete", "partial")
-    ),
-    *(
-        f"test_runtime_matlab_mutation_admission[{operation}-{case}]"
-        for operation in ("rename", "safeDelete")
-        for case in ("admitted", "mixed", "hidden-only", "conditional", "skipped", "limit")
-    ),
-    *(
-        f"test_runtime_matlab_mutation_transaction[{case}]"
-        for case in (
-            "write-admitted",
-            "write-hidden",
-            "destination-hidden",
-            "stale-admitted",
-            "stale-hidden",
-            "sync-admitted",
-            "sync-hidden",
-        )
-    ),
-    *(
-        f"test_runtime_matlab_mutation_directories[{case}]"
-        for case in ("nested-delete", "ignored-empty-dir", "intermediate-destination", "directory-stale")
-    ),
-    *(
-        f"test_runtime_matlab_mutation_workspace_roots[{protected}-{operation}-{order}]"
-        for protected in ("@Solo", "@Solo/private")
-        for operation in ("rename", "safeDelete")
-        for order in ("parent-first", "root-first")
-    ),
-    "test_runtime_matlab_mutation_sibling_workspace_root",
-    "test_runtime_matlab_mutation_inventory[rename]",
-    "test_runtime_matlab_mutation_inventory[safeDelete]",
-    "test_runtime_matlab_mutation_inventory[reject-legacy-token]",
-    "test_runtime_matlab_mutation_inventory[immutable-ops]",
-    *(
-        f"test_runtime_matlab_reference_causes[{case}]"
-        for case in ("script", "caller", "missing", "effects", "changed", "local", "ignored", "unrelated")
-    ),
-    *(
-        f"test_runtime_matlab_mutation_blockers[{case}]"
-        for case in ("mixed", "two-literals", "hidden", "partial", "direct", "collision", "imports", "metaclass")
-    ),
-    *(
-        f"test_runtime_matlab_rename_resource_conflicts[{case}]"
-        for case in ("folders", "ignored-package", "ignored-both", "all-three", "ignored-file", "class-move", "retry", "case-only")
-    ),
-    *(
-        f"test_runtime_matlab_rename_function_conflicts[{case}]"
-        for case in ("local", "extra", "primary", "mixed", "nested-target", "two-parents", "parameter", "unrelated", "retry", "fresh")
-    ),
-    *(
-        f"test_runtime_matlab_rename_import_conflicts[{case}]"
-        for case in (
-            "single",
-            "inherited",
-            "mixed",
-            "siblings",
-            "override",
-            "parameter",
-            "quoted",
-            "multi",
-            "both",
-            "wildcard",
-            "retry",
-            "fresh",
-        )
-    ),
-    *(
-        f"test_runtime_matlab_rename_variable_conflicts[{case}]"
-        for case in (
-            "single",
-            "inherited",
-            "shadow",
-            "mixed",
-            "siblings",
-            "write",
-            "shared",
-            "parameter",
-            "persistent",
-            "global",
-            "output",
-            "field",
-            "script",
-            "shield",
-            "retry",
-            "fresh",
-        )
-    ),
-    *(
-        f"test_runtime_matlab_rename_exact_imports[{case}]"
-        for case in (
-            "other_first",
-            "target_first",
-            "mixed",
-            "quoted",
-            "repeated",
-            "inherited",
-            "override",
-            "own_target",
-            "shield",
-            "script",
-            "nested",
-            "separate",
-            "private",
-            "retry",
-            "fresh",
-            "private_fresh",
-        )
-    ),
-    *(
-        f"test_runtime_matlab_rename_class_members[{case}]"
-        for case in (
-            "external",
-            "indexed_hidden",
-            "disk_only",
-            "private_static",
-            "private_method",
-            "private_property",
-            "late_hidden",
-            "late_visible",
-            "free",
-            "ordinary_folder",
-            "class_move",
-            "constructor",
-            "implicit",
-            "prototype",
-            "prototype_only",
-            "accessors",
-            "accessor_edits",
-            "retry",
-        )
-    ),
-    *(
-        f"test_runtime_matlab_rename_counted_conflicts[{case}]"
-        for case in (
-            "builtin",
-            "model",
-            "repeated_path",
-            "distinct_paths",
-            "exact_then_wildcard",
-            "wildcard_then_exact",
-            "two_calls",
-            "hidden_caller",
-            "retry",
-            "fresh",
-            "scoped",
-        )
-    ),
-)
-
-_SHAPE_MODES = ("sampled", "counts")
-
-_REVISION_TEST_NAMES = (
-    "test_symbol_query_rejects_duplicate_file_identities",
-    "test_symbol_body_requires_exact_admitted_revision",
-    "test_runtime_matlab_field_path_target_revision",
-    *(f"test_runtime_matlab_struct_shape_target_revision[{mode}]" for mode in _SHAPE_MODES),
-    *(f"test_runtime_matlab_target_lifecycle[{method}]" for method in ("definition", "references", "implementations", "outgoing")),
-    "test_runtime_matlab_field_result_revision[field_path]",
-    *(f"test_runtime_matlab_field_result_revision[{mode}]" for mode in _SHAPE_MODES),
-    "test_runtime_matlab_verified_field_snippets",
-    "test_runtime_matlab_reference_files",
-    *(f"test_runtime_matlab_field_path_coverage[{size}]" for size in (39, 40, 41, 80)),
-    *(f"test_runtime_matlab_struct_shape_coverage[{mode}-{size}]" for mode in _SHAPE_MODES for size in (39, 40, 41, 80, 500, 501)),
-    *(
-        f"test_runtime_matlab_struct_shape_sites[{mode}-{case}]"
-        for mode in _SHAPE_MODES
-        for case in ("flat500", "flat501", "assignments420", "assignments", "excluded_helper", "nested_prefix")
-    ),
-    *(
-        f"test_runtime_matlab_struct_shape_counts[{mode}-{kind}-{case}]"
-        for mode in _SHAPE_MODES
-        for kind in ("read", "check")
-        for case in ("beyond", "admitted", "first", "within", "only", "many", "mixed")
-    ),
-    *(f"test_runtime_matlab_struct_shape_counts[{mode}-{case}]" for mode in _SHAPE_MODES for case in ("producer", "nested", "stale")),
-    *(
-        f"test_runtime_matlab_field_coverage[{operation}-{read}-{cause}]"
-        for operation in ("field_path", *_SHAPE_MODES)
-        for read in ("dynamic", "literal")
-        for cause in ("workspace_discovery", "release_unavailable")
-    ),
-    *(f"test_runtime_matlab_struct_shape_counts[{mode}-{case}]" for mode in _SHAPE_MODES for case in ("dot-admitted", "dot-ignored")),
-    *(
-        f"test_runtime_matlab_navigation_coverage[{operation}-{case}]"
-        for operation in ("references", "implementations")
-        for case in ("ignored-match", "ignored-diagnostic")
-    ),
-    *(
-        f"test_runtime_matlab_outgoing_coverage[{calls}-{helper}]"
-        for calls in ("resolved", "missing")
-        for helper in ("admitted", "ignored")
-    ),
-    *(f"test_runtime_matlab_outgoing_ambiguity[{case}]" for case in ("admitted", "ignored")),
-    *(f"test_runtime_matlab_symbol_coverage[{case}]" for case in ("failed", "skipped", "mixed", "discovery")),
-    *(f"test_runtime_matlab_ambiguity[{case}]" for case in ("exact", "receiver-visible", "receiver-mixed", "receiver-hidden")),
-)
-
-_REQUIRED_NAMES = [
-    "test_runtime_matlab_server_bundle_protocol_handshake_and_teardown",
-    "test_runtime_matlab_real_catalog_producer_through_python_adapter",
-    "test_runtime_matlab_query_symbols_attempt_budget",
-    "test_runtime_matlab_field_path_attempt_budget",
-    *(f"test_runtime_matlab_struct_shape_attempt_budget[{mode}]" for mode in _SHAPE_MODES),
-    "test_runtime_matlab_declaration_contract",
-    "test_runtime_matlab_referencing_symbols_contract",
-    "test_runtime_matlab_navigation_input_revision",
-    "test_runtime_matlab_navigation_attempt_budget",
-    "test_runtime_matlab_implementations_contract",
-    "test_runtime_matlab_implementations_consistency_and_attempt_budget",
-    "test_runtime_matlab_outgoing_calls_contract",
-    "test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget",
-    *_EXTERNAL_TARGET_TEST_NAMES,
-    *_MUTATION_TEST_NAMES,
-    *_REVISION_TEST_NAMES,
-]
-
-_REQUIRED_VARIANT_NAMES = (
-    "test_runtime_matlab_outgoing_calls_contract",
-    "test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget",
-    *_EXTERNAL_TARGET_TEST_NAMES,
-    *_MUTATION_TEST_NAMES,
-    *_REVISION_TEST_NAMES,
-)
+_EXTRA_NODE_ID = "test/solidlsp/matlab/test_beta.py::test_unexpected"
 
 
 def _load_gate_module() -> ModuleType:
@@ -294,20 +65,12 @@ def _create_fake_paired_repos(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pat
     client_package = serena_repo / "src" / "solidlsp"
     client_package.mkdir(parents=True)
     (client_package / "__init__.py").touch()
-    adapter_test = serena_repo / "test" / "solidlsp" / "matlab" / "test_matlab_adapter.py"
-    adapter_test.parent.mkdir(parents=True)
-    adapter_test.write_text("# test module resolved from node id\n", encoding="utf-8")
-    field_test = serena_repo / "test" / "solidlsp" / "matlab" / "test_matlab_field_analysis_contract.py"
-    field_test.write_text("# test module resolved from node id\n", encoding="utf-8")
-    nav_test = serena_repo / "test" / "solidlsp" / "matlab" / "test_matlab_navigation_contract.py"
-    nav_test.write_text("# test module resolved from node id\n", encoding="utf-8")
-    ext_test = serena_repo / "test" / "solidlsp" / "matlab" / "test_matlab_external_targets.py"
-    ext_test.write_text("# test module resolved from node id\n", encoding="utf-8")
 
-    adapter_test.with_name("test_matlab_target_revision_contract.py").touch()
-    adapter_test.with_name("test_matlab_symbol_coverage_contract.py").touch()
-    mutation_test = adapter_test.with_name("test_matlab_mutation_contract.py")
-    mutation_test.write_text("# test module resolved from node id\n", encoding="utf-8")
+    case_file = serena_repo / _CASE_FILE_REL_PATH
+    case_file.parent.mkdir(parents=True)
+    case_file.write_text("\n".join(_EXAMPLE_NODE_IDS) + "\n", encoding="utf-8")
+    for module_name in ("test_alpha.py", "test_beta.py"):
+        (case_file.parent / module_name).write_text("# test module resolved from node id\n", encoding="utf-8")
 
     server_repo.mkdir(parents=True)
     (server_repo / ".gitignore").write_text("out\nnode_modules\n", encoding="utf-8")
@@ -324,7 +87,6 @@ def _create_fake_paired_repos(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pat
             json.dumps({"protocolVersion": MATLAB_ANALYSIS_PROTOCOL_VERSION}), encoding="utf-8"
         )
 
-    # Ignored build output (stale pre-existing bundle) and installed tsx CLI
     (server_repo / "out").mkdir(parents=True)
     (server_repo / "out" / "index.js").write_text("// pre-existing stale bundle\n", encoding="utf-8")
     (server_repo / "node_modules" / "tsx" / "dist").mkdir(parents=True)
@@ -337,27 +99,29 @@ def _create_fake_paired_repos(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pat
 
 def _write_junit(
     junit_path: pathlib.Path,
-    test_names: list[str],
+    node_ids: Iterable[str],
     *,
-    skipped: set[str] | None = None,
-    failed: set[str] | None = None,
-    errored: set[str] | None = None,
+    skipped: frozenset[str] = frozenset(),
+    failed: frozenset[str] = frozenset(),
+    errored: frozenset[str] = frozenset(),
 ) -> None:
-    skipped = skipped or set()
-    failed = failed or set()
-    errored = errored or set()
-    lines = ['<?xml version="1.0" encoding="utf-8"?>', f'<testsuite name="pytest" tests="{len(test_names)}">']
-    for name in test_names:
-        if name in skipped:
-            lines.append(f'  <testcase classname="matlab" name="{name}"><skipped message="skipped"/></testcase>')
-        elif name in failed:
-            lines.append(f'  <testcase classname="matlab" name="{name}"><failure message="failed"/></testcase>')
-        elif name in errored:
-            lines.append(f'  <testcase classname="matlab" name="{name}"><error message="errored"/></testcase>')
-        else:
-            lines.append(f'  <testcase classname="matlab" name="{name}"/>')
-    lines.append("</testsuite>")
-    junit_path.write_text("\n".join(lines), encoding="utf-8")
+    selected_ids = tuple(node_ids)
+    testsuite = ET.Element("testsuite", name="pytest", tests=str(len(selected_ids)))
+    for node_id in selected_ids:
+        module_path, name = node_id.split("::", 1)
+        testcase = ET.SubElement(
+            testsuite,
+            "testcase",
+            classname=module_path.removesuffix(".py").replace("/", "."),
+            name=name,
+        )
+        if node_id in skipped:
+            ET.SubElement(testcase, "skipped", message="skipped")
+        elif node_id in failed:
+            ET.SubElement(testcase, "failure", message="failed")
+        elif node_id in errored:
+            ET.SubElement(testcase, "error", message="errored")
+    ET.ElementTree(testsuite).write(junit_path, encoding="utf-8", xml_declaration=True)
 
 
 def _install_fake_process_boundary(
@@ -395,13 +159,149 @@ def _assert_not_passing_receipt(receipt_path: pathlib.Path) -> dict[str, Any]:
     return receipt
 
 
+@pytest.mark.parametrize(
+    ("node_ids", "skipped", "failed", "errored", "identity_field", "expected_node_id"),
+    (
+        pytest.param(_EXAMPLE_NODE_IDS[:2], frozenset(), frozenset(), frozenset(), "missing_node_ids", _EXAMPLE_NODE_IDS[2], id="missing"),
+        pytest.param(
+            (*_EXAMPLE_NODE_IDS, _EXTRA_NODE_ID),
+            frozenset(),
+            frozenset(),
+            frozenset(),
+            "unexpected_node_ids",
+            _EXTRA_NODE_ID,
+            id="extra",
+        ),
+        pytest.param(
+            (*_EXAMPLE_NODE_IDS, _EXAMPLE_NODE_IDS[0]),
+            frozenset(),
+            frozenset(),
+            frozenset(),
+            "repeated_node_ids",
+            _EXAMPLE_NODE_IDS[0],
+            id="repeated",
+        ),
+        pytest.param(
+            _EXAMPLE_NODE_IDS,
+            frozenset({_EXAMPLE_NODE_IDS[1]}),
+            frozenset(),
+            frozenset(),
+            "skipped_node_ids",
+            _EXAMPLE_NODE_IDS[1],
+            id="skipped",
+        ),
+        pytest.param(
+            _EXAMPLE_NODE_IDS,
+            frozenset(),
+            frozenset({_EXAMPLE_NODE_IDS[2]}),
+            frozenset(),
+            "failed_node_ids",
+            _EXAMPLE_NODE_IDS[2],
+            id="failed",
+        ),
+        pytest.param(
+            _EXAMPLE_NODE_IDS,
+            frozenset(),
+            frozenset(),
+            frozenset({_EXAMPLE_NODE_IDS[0]}),
+            "error_node_ids",
+            _EXAMPLE_NODE_IDS[0],
+            id="errored",
+        ),
+    ),
+)
+def test_matlab_contract_suite_rejects_invalid_junit_results(
+    tmp_path: pathlib.Path,
+    node_ids: tuple[str, ...],
+    skipped: frozenset[str],
+    failed: frozenset[str],
+    errored: frozenset[str],
+    identity_field: str,
+    expected_node_id: str,
+) -> None:
+    gate = _load_gate_module()
+    case_file = tmp_path / "paired_cases.txt"
+    case_file.write_text("\n".join(_EXAMPLE_NODE_IDS) + "\n", encoding="utf-8")
+    junit_path = tmp_path / "junit.xml"
+    _write_junit(junit_path, node_ids, skipped=skipped, failed=failed, errored=errored)
+
+    result = gate.MatlabContractSuite(case_file).assess_junit(junit_path)
+
+    assert result.failure_reason is not None
+    assert getattr(result, identity_field) == (expected_node_id,)
+    assert result.total_count == len(node_ids)
+    assert result.skipped_count == len(skipped)
+    assert result.failed_count == len(failed)
+    assert result.error_count == len(errored)
+    assert result.passed_count == len(node_ids) - len(skipped | failed | errored)
+
+
+def test_matlab_contract_suite_repeated_case_cannot_compensate_for_omission(tmp_path: pathlib.Path) -> None:
+    gate = _load_gate_module()
+    case_file = tmp_path / "paired_cases.txt"
+    case_file.write_text("\n".join(_EXAMPLE_NODE_IDS) + "\n", encoding="utf-8")
+    junit_path = tmp_path / "junit.xml"
+    repeated_without_middle_case = (_EXAMPLE_NODE_IDS[0], _EXAMPLE_NODE_IDS[0], _EXAMPLE_NODE_IDS[2])
+    _write_junit(junit_path, repeated_without_middle_case)
+
+    result = gate.MatlabContractSuite(case_file).assess_junit(junit_path)
+
+    assert result.failure_reason is not None
+    assert result.missing_node_ids == (_EXAMPLE_NODE_IDS[1],)
+    assert result.repeated_node_ids == (_EXAMPLE_NODE_IDS[0],)
+    assert result.passed_count == result.total_count == result.required_count
+
+
+def test_matlab_contract_suite_accepts_one_pass_per_full_node_id(tmp_path: pathlib.Path) -> None:
+    gate = _load_gate_module()
+    case_file = tmp_path / "paired_cases.txt"
+    case_file.write_text("\n".join(_EXAMPLE_NODE_IDS) + "\n", encoding="utf-8")
+    junit_path = tmp_path / "junit.xml"
+    _write_junit(junit_path, _EXAMPLE_NODE_IDS)
+
+    result = gate.MatlabContractSuite(case_file).assess_junit(junit_path)
+
+    assert result.failure_reason is None
+    assert result.executed_node_ids == tuple(sorted(_EXAMPLE_NODE_IDS))
+    assert result.missing_node_ids == ()
+    assert result.passed_count == result.total_count == result.required_count == len(_EXAMPLE_NODE_IDS)
+    assert result.failed_count == result.error_count == result.skipped_count == 0
+
+
+def test_paired_cases_file_collects_exact_selection() -> None:
+    gate = _load_gate_module()
+    serena_root = _GATE_SCRIPT.parents[1]
+    case_file = serena_root / _CASE_FILE_REL_PATH
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "pytest",
+            "-p",
+            "no:cacheprovider",
+            "-o",
+            "addopts=",
+            "--collect-only",
+            "-q",
+            f"@{_CASE_FILE_REL_PATH.as_posix()}",
+        ],
+        cwd=serena_root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    collected = tuple(line for line in proc.stdout.splitlines() if line.startswith("test/") and "::" in line)
+    assert collected == gate.MatlabContractSuite(case_file).node_ids
+
+
 def test_matlab_contract_gate_fails_when_build_fails(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Gate must build the selected server checkout and fail nonzero without a passing receipt if build fails."""
     serena_repo, server_repo, _, _ = _create_fake_paired_repos(tmp_path)
     gate = _load_gate_module()
     monkeypatch.setattr(gate, "__file__", str(serena_repo / "scripts" / "verify_matlab_contract.py"))
     receipt_path = tmp_path / "receipt-build-fail.json"
-
     pytest_invoked = False
 
     def build_fails(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -410,7 +310,6 @@ def test_matlab_contract_gate_fails_when_build_fails(tmp_path: pathlib.Path, mon
     def unexpected_pytest(cmd: list[str], junit_path: pathlib.Path, _env: dict[str, str]) -> subprocess.CompletedProcess[str]:
         nonlocal pytest_invoked
         pytest_invoked = True
-        _write_junit(junit_path, _REQUIRED_NAMES)
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     _install_fake_process_boundary(
@@ -435,7 +334,6 @@ def test_matlab_contract_gate_rejects_artifact_change_during_tests(tmp_path: pat
     monkeypatch.setattr(gate, "__file__", str(serena_repo / "scripts" / "verify_matlab_contract.py"))
     receipt_path = tmp_path / "receipt-artifact-mutated.json"
     bundle_path = server_repo / "out" / "index.js"
-
     fresh_bundle = b"// freshly built bundle\n"
     mutated_bundle = b"// overwritten during tests\n"
 
@@ -445,8 +343,7 @@ def test_matlab_contract_gate_rejects_artifact_change_during_tests(tmp_path: pat
 
     def pytest_mutates_bundle(cmd: list[str], junit_path: pathlib.Path, _env: dict[str, str]) -> subprocess.CompletedProcess[str]:
         bundle_path.write_bytes(mutated_bundle)
-        node_ids = [a for a in cmd if "::" in a]
-        _write_junit(junit_path, [nid.split("::")[-1] for nid in node_ids])
+        _write_junit(junit_path, _EXAMPLE_NODE_IDS)
         return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
 
     _install_fake_process_boundary(
@@ -479,8 +376,7 @@ def test_matlab_contract_gate_rejects_source_change_during_tests(tmp_path: pathl
 
     def pytest_dirties_server_source(cmd: list[str], junit_path: pathlib.Path, _env: dict[str, str]) -> subprocess.CompletedProcess[str]:
         (server_repo / "package.json").write_text('{"name": "mutated-during-test"}\n', encoding="utf-8")
-        node_ids = [a for a in cmd if "::" in a]
-        _write_junit(junit_path, [nid.split("::")[-1] for nid in node_ids])
+        _write_junit(junit_path, _EXAMPLE_NODE_IDS)
         return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
 
     _install_fake_process_boundary(
@@ -515,7 +411,7 @@ def test_matlab_contract_gate_uses_selected_checkout(tmp_path: pathlib.Path, mon
             check=True,
         )
         assert pathlib.Path(probe.stdout.strip()).samefile(serena_repo / "src" / "solidlsp" / "__init__.py")
-        _write_junit(junit_path, _REQUIRED_NAMES)
+        _write_junit(junit_path, _EXAMPLE_NODE_IDS)
         return subprocess.CompletedProcess(cmd, 0)
 
     _install_fake_process_boundary(
@@ -528,129 +424,27 @@ def test_matlab_contract_gate_uses_selected_checkout(tmp_path: pathlib.Path, mon
     assert gate.main(["--server-repo", str(server_repo)]) == 0
 
 
-def test_matlab_contract_gate_requires_all_tests_without_skips(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Gate must reject missing, skipped, failed, errored, or duplicate tests and emit a passing receipt only when all required cases pass."""
+def test_matlab_contract_gate_writes_full_node_id_receipt(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A clean run uses the manifest for selection and records full executed node IDs."""
     serena_repo, server_repo, serena_head, server_head = _create_fake_paired_repos(tmp_path)
     gate = _load_gate_module()
     monkeypatch.setattr(gate, "__file__", str(serena_repo / "scripts" / "verify_matlab_contract.py"))
+    receipt_path = tmp_path / "receipt-pass.json"
     bundle_path = server_repo / "out" / "index.js"
     fresh_bundle = b"// built artifact for paired check\n"
     expected_bundle_sha = hashlib.sha256(fresh_bundle).hexdigest()
+    observed_env_bundle: list[str] = []
 
     def build_writes_fresh(cmd: list[str]) -> subprocess.CompletedProcess[str]:
         bundle_path.write_bytes(fresh_bundle)
         return subprocess.CompletedProcess(cmd, 0, stdout="built\n", stderr="")
 
-    # 1. Each required test must fail the gate when missing, skipped, failed, or errored (even if pytest exits 0)
-    for new_test in _REQUIRED_VARIANT_NAMES:
-        safe_tag = new_test.replace("[", "_").replace("]", "_")
-        # Missing
-        missing_receipt = tmp_path / f"receipt-missing-{safe_tag}.json"
-        _install_fake_process_boundary(
-            gate,
-            monkeypatch,
-            server_repo=server_repo,
-            build_handler=build_writes_fresh,
-            pytest_handler=lambda cmd, junit_path, _env, omit=new_test: (
-                _write_junit(junit_path, [n for n in _REQUIRED_NAMES if n != omit]),
-                subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
-            )[1],
-        )
-        assert gate.main(["--server-repo", str(server_repo), "--receipt", str(missing_receipt)]) != 0
-        _assert_not_passing_receipt(missing_receipt)
-
-        # Skipped
-        skipped_receipt = tmp_path / f"receipt-skipped-{safe_tag}.json"
-        _install_fake_process_boundary(
-            gate,
-            monkeypatch,
-            server_repo=server_repo,
-            build_handler=build_writes_fresh,
-            pytest_handler=lambda cmd, junit_path, _env, skip_name=new_test: (
-                _write_junit(junit_path, _REQUIRED_NAMES, skipped={skip_name}),
-                subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
-            )[1],
-        )
-        assert gate.main(["--server-repo", str(server_repo), "--receipt", str(skipped_receipt)]) != 0
-        skip_data = _assert_not_passing_receipt(skipped_receipt)
-        assert skip_data["tests"]["skipped_count"] == 1
-
-        # Failed (even when simulated pytest exits 0)
-        failed_receipt = tmp_path / f"receipt-failed-{safe_tag}.json"
-        _install_fake_process_boundary(
-            gate,
-            monkeypatch,
-            server_repo=server_repo,
-            build_handler=build_writes_fresh,
-            pytest_handler=lambda cmd, junit_path, _env, fail_name=new_test: (
-                _write_junit(junit_path, _REQUIRED_NAMES, failed={fail_name}),
-                subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
-            )[1],
-        )
-        assert gate.main(["--server-repo", str(server_repo), "--receipt", str(failed_receipt)]) != 0
-        fail_data = _assert_not_passing_receipt(failed_receipt)
-        assert fail_data["tests"]["failed_count"] == 1
-
-        # Errored (even when simulated pytest exits 0)
-        errored_receipt = tmp_path / f"receipt-errored-{safe_tag}.json"
-        _install_fake_process_boundary(
-            gate,
-            monkeypatch,
-            server_repo=server_repo,
-            build_handler=build_writes_fresh,
-            pytest_handler=lambda cmd, junit_path, _env, err_name=new_test: (
-                _write_junit(junit_path, _REQUIRED_NAMES, errored={err_name}),
-                subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
-            )[1],
-        )
-        assert gate.main(["--server-repo", str(server_repo), "--receipt", str(errored_receipt)]) != 0
-        err_data = _assert_not_passing_receipt(errored_receipt)
-        assert err_data["tests"]["error_count"] == 1
-
-    # 2. Duplicate result or extra unexpected test must fail even when simulated pytest exits 0
-    dup_receipt = tmp_path / "receipt-duplicate.json"
-    _install_fake_process_boundary(
-        gate,
-        monkeypatch,
-        server_repo=server_repo,
-        build_handler=build_writes_fresh,
-        pytest_handler=lambda cmd, junit_path, _env: (
-            _write_junit(junit_path, [*_REQUIRED_NAMES, _REQUIRED_NAMES[0]]),
-            subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
-        )[1],
-    )
-    assert gate.main(["--server-repo", str(server_repo), "--receipt", str(dup_receipt)]) != 0
-    _assert_not_passing_receipt(dup_receipt)
-
-    extra_receipt = tmp_path / "receipt-extra.json"
-    _install_fake_process_boundary(
-        gate,
-        monkeypatch,
-        server_repo=server_repo,
-        build_handler=build_writes_fresh,
-        pytest_handler=lambda cmd, junit_path, _env: (
-            _write_junit(junit_path, [*_REQUIRED_NAMES, "test_unexpected_extra"]),
-            subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
-        )[1],
-    )
-    assert gate.main(["--server-repo", str(server_repo), "--receipt", str(extra_receipt)]) != 0
-    _assert_not_passing_receipt(extra_receipt)
-
-    # 3. All required tests pass with clean unchanged repos and built artifact -> exit 0 + truthful passing receipt
-    pass_receipt = tmp_path / "receipt-pass.json"
-    observed_env_bundle: list[str] = []
-
     def pytest_all_pass(cmd: list[str], junit_path: pathlib.Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
         observed_env_bundle.append(env["SERENA_TEST_MATLAB_SERVER_SCRIPT"])
-        node_ids = [a for a in cmd if "::" in a]
-        assert len(node_ids) == len(_REQUIRED_NAMES)
-        for case in _MUTATION_TEST_NAMES:
-            assert f"test/solidlsp/matlab/test_matlab_mutation_contract.py::{case}" in node_ids
-        _write_junit(junit_path, [nid.split("::")[-1] for nid in node_ids])
-        return subprocess.CompletedProcess(cmd, 0, stdout=f"{len(node_ids)} passed\n", stderr="")
+        assert cmd[-1] == "@test/solidlsp/matlab/paired_cases.txt"
+        assert not any("::" in argument for argument in cmd)
+        _write_junit(junit_path, _EXAMPLE_NODE_IDS)
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"{len(_EXAMPLE_NODE_IDS)} passed\n", stderr="")
 
     _install_fake_process_boundary(
         gate,
@@ -659,9 +453,11 @@ def test_matlab_contract_gate_requires_all_tests_without_skips(
         build_handler=build_writes_fresh,
         pytest_handler=pytest_all_pass,
     )
-    assert gate.main(["--server-repo", str(server_repo), "--receipt", str(pass_receipt)]) == 0
+
+    assert gate.main(["--server-repo", str(server_repo), "--receipt", str(receipt_path)]) == 0
+
     assert observed_env_bundle == [str(bundle_path.resolve())]
-    receipt = json.loads(pass_receipt.read_text(encoding="utf-8"))
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     assert receipt["protocol_version"] == MATLAB_ANALYSIS_PROTOCOL_VERSION
     assert receipt["status"] == "passed"
     assert receipt["failure_reason"] is None
@@ -677,12 +473,14 @@ def test_matlab_contract_gate_requires_all_tests_without_skips(
     assert receipt["bundle"]["sha256_before"] == expected_bundle_sha
     assert receipt["bundle"]["sha256_after"] == expected_bundle_sha
     assert receipt["bundle"]["unchanged"] is True
-    assert receipt["tests"]["passed_count"] == len(_REQUIRED_NAMES)
-    assert receipt["tests"]["total_count"] == len(_REQUIRED_NAMES)
+    assert receipt["tests"]["required_node_ids"] == list(_EXAMPLE_NODE_IDS)
+    assert receipt["tests"]["executed_node_ids"] == sorted(_EXAMPLE_NODE_IDS)
+    assert receipt["tests"]["missing_node_ids"] == []
+    assert receipt["tests"]["passed_count"] == len(_EXAMPLE_NODE_IDS)
+    assert receipt["tests"]["total_count"] == len(_EXAMPLE_NODE_IDS)
     assert receipt["tests"]["failed_count"] == 0
     assert receipt["tests"]["error_count"] == 0
     assert receipt["tests"]["skipped_count"] == 0
-    assert set(receipt["tests"]["executed_names"]) == set(_REQUIRED_NAMES)
 
 
 def test_matlab_contract_gate_requires_shared_fixtures_and_exact_version(
