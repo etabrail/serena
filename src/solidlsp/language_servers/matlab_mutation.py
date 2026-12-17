@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from solidlsp import ls_types
@@ -139,7 +140,7 @@ class MatlabAuthoritativeMutations(AuthoritativeMutations):
         )
 
     @classmethod
-    def _parse_directory_uris(cls, directories: list[object]) -> tuple[str, ...]:
+    def _parse_directory_uris(cls, directories: Sequence[object]) -> tuple[str, ...]:
         seen: set[str] = set()
         uris: list[str] = []
         for entry in directories:

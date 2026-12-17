@@ -54,7 +54,7 @@ def _inventory(hashes: dict[str, str] | None = None, directories: list[str] | No
 def _decode_operations(edit: ls_types.WorkspaceEdit) -> tuple:
     """Decode a wire edit into immutable operations the way the MATLAB plan decoder does."""
     operations = []
-    for change in edit["documentChanges"]:  # type: ignore[index]
+    for change in edit["documentChanges"]:
         options = change.get("options", {})
         if "kind" not in change:
             doc = change["textDocument"]
