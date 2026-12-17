@@ -62,6 +62,7 @@ from solidlsp.lsp_protocol_handler.server import (
     StringDict,
 )
 from solidlsp.navigation import (
+    NON_DECLARATION_REFERENCE_ROLES,
     AuthoritativeDefinitionResult,
     AuthoritativeImplementationsResult,
     AuthoritativeMutations,
@@ -84,6 +85,7 @@ from solidlsp.navigation import (
     NavigationUnresolvedCandidate,
     ReferenceCompletenessStatus,
     ReferenceCoverage,
+    ReferenceRole,
     ReferenceSymbolScope,
     SymbolBody,
     SymbolQueryCoverage,
@@ -696,6 +698,26 @@ ReferenceScan = Literal["not_run", "partial", "complete"]
 
 
 @dataclass(frozen=True, kw_only=True)
+class BlockingSite:
+    """A confirmed non-declaration reference site admitted by the project."""
+
+    relative_path: str
+    range: NavigationRange
+    role: ReferenceRole
+    expression: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.role not in NON_DECLARATION_REFERENCE_ROLES:
+            raise ValueError(f"Blocking sites require a non-declaration role, got {self.role!r}.")
+        requires_expression = self.role in ("string_dispatch", "run_script")
+        if requires_expression:
+            if not isinstance(self.expression, str) or not self.expression.strip():
+                raise ValueError(f"Blocking site role {self.role!r} requires a non-blank expression.")
+        elif self.expression is not None:
+            raise ValueError(f"Blocking site role {self.role!r} forbids an expression.")
+
+
+@dataclass(frozen=True, kw_only=True)
 class MutationRefusal:
     """The decision and evidence for an operation that cannot proceed."""
 
@@ -706,20 +728,13 @@ class MutationRefusal:
     failed_files: tuple[str, ...] = ()
     skipped_files: tuple[str, ...] = ()
     unresolved_candidates: tuple[NavigationUnresolvedCandidate, ...] = ()
+    blocking_sites: tuple[BlockingSite, ...] = ()
     dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
-    dropped_conflicts: tuple[DroppedLocationReason, ...] = ()
+    dropped_sites: tuple[DroppedLocationReason, ...] = ()
 
     def hidden_count(self, kind: Literal["failed_files", "skipped_files", "unresolved_candidates"]) -> int:
         """Count withheld diagnostics independently of the examples selected for display."""
         return sum(item.kind == kind for item in self.dropped_diagnostics)
-
-
-@dataclass(frozen=True, kw_only=True)
-class BlockingReference:
-    """A confirmed blocking site admitted by the project."""
-
-    relative_path: str
-    range: NavigationRange
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -731,21 +746,19 @@ class RenameCollision:
     message: str
     range: NavigationRange | None = None
     related_path: str | None = None
-    expression: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
 class RenameRefusal(MutationRefusal):
-    """A refused rename, including conflicts known even with incomplete coverage."""
+    """A refused rename, including collisions known even with incomplete coverage."""
 
     collisions: tuple[RenameCollision, ...] = ()
+    dropped_collisions: tuple[DroppedLocationReason, ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
 class SafeDeleteRefusal(MutationRefusal):
     """A refused deletion, including references that would survive the deletion."""
-
-    blocking_references: tuple[BlockingReference, ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)

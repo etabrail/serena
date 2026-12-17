@@ -443,6 +443,44 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
         finally:
             agent.on_shutdown()
 
+    def test_mutation_blockers_render_role_and_column(self, tmp_path: Path) -> None:
+        """Live MATLAB check that literal dispatch blocks rename while direct calls block only delete."""
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.repl.api.lsp_api import LspApi
+
+        repo_root = tmp_path / "matlab_mutation_blockers_repo"
+        repo_root.mkdir()
+        (repo_root / "foo.m").write_text("function foo()\nend\n", encoding="utf-8")
+        (repo_root / "caller.m").write_text("function caller()\n    foo(); feval('foo');\nend\n", encoding="utf-8")
+
+        serena_config = create_default_serena_config()
+        serena_config.ls_specific_settings = _matlab_test_ls_settings()
+        project = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(project_name="matlab_mutation_blockers_test", language_servers=[LanguageServerId.MATLAB]),
+            serena_config=serena_config,
+        )
+        serena_config.projects = [RegisteredProject.from_project_instance(project)]
+        agent = SerenaAgent(project="matlab_mutation_blockers_test", serena_config=serena_config)
+        try:
+            agent.execute_task(lambda: None)
+            api = LspApi(agent)
+            delete_message = api.safe_delete_symbol("foo", "foo.m")
+            assert "Active references remain." in delete_message
+            assert "Blocking references (2) by zero-based line and UTF-16 column" in delete_message
+            assert "[identifier] caller.m:1:4" in delete_message
+            assert "[string_dispatch] caller.m:1:18 feval('foo')" in delete_message
+
+            rename_message = api.rename_symbol("foo", "foo.m", "freshName")
+            assert "Some references cannot be updated automatically." in rename_message
+            assert "Blocking references (1) by zero-based line and UTF-16 column" in rename_message
+            assert "[string_dispatch] caller.m:1:18 feval('foo')" in rename_message
+            assert "[identifier]" not in rename_message
+            assert (repo_root / "foo.m").exists()
+        finally:
+            agent.on_shutdown()
+
 
 @pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.MATLAB), reason=_MATLAB_SKIP_REASON)
 class TestMatlabLanguageServerImplementations:

@@ -29,6 +29,7 @@ from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import BoundNameTarget, BoundPositionTarget, NavigationPosition
+from test.solidlsp.matlab.contract_fixtures import MatlabContractFixture
 from test.solidlsp.matlab.test_matlab_navigation_contract import (
     _launch_paired_navigation_server,
     _make_navigation_api,
@@ -273,11 +274,12 @@ def test_runtime_matlab_mutation_evidence(tmp_path: Path, operation: str, covera
     """A conditional import must preserve confirmed conflicts in the same planning response."""
     message = _mutation_refusal(tmp_path, operation, coverage)
     if operation == "rename":
-        assert "Collisions (1)" in message and "string_dispatch_reference" in message, message
-        assert message.count("Literal string-dispatch reference") == 1, message
-        assert "zero-based" in message and "dynamicCaller.m:1" in message, message
+        assert "Blocking references (1) by zero-based line and UTF-16 column" in message, message
+        assert "Collisions" not in message, message
+        assert "[string_dispatch] dynamicCaller.m:1:16 feval('pkgA.sharedFn')" in message, message
     else:
-        assert "Blocking references (2)" in message and "caller.m" in message and "dynamicCaller.m" in message, message
+        assert "Blocking references (2) by zero-based line and UTF-16 column" in message, message
+        assert "[identifier] caller.m:1:9" in message and "[string_dispatch] dynamicCaller.m:1:16" in message, message
     if coverage == "partial":
         assert "partial" in message and "Unresolved candidates (2)" in message, message
     else:
@@ -289,11 +291,11 @@ def test_runtime_matlab_mutation_evidence(tmp_path: Path, operation: str, covera
 def test_runtime_matlab_mutation_admission(tmp_path: Path, operation: str, case: str) -> None:
     """Project rules control which evidence the editor can show for a refused mutation."""
     message = _mutation_refusal(tmp_path, operation, case)
-    conflicts = "Collisions" if operation == "rename" else "Blocking references"
+    conflicts = "Blocking references"
     if case == "admitted":
         assert "rejected" in message and "dynamicCaller.m" in message, message
         if operation == "rename":
-            assert "Collisions (1)" in message and "feval(" in message, message
+            assert "Blocking references (1)" in message and "feval('pkgA.sharedFn')" in message, message
         else:
             assert "Blocking references (2)" in message and "caller.m" in message, message
         return
@@ -992,10 +994,13 @@ def test_runtime_matlab_reference_causes(tmp_path: Path, case: str) -> None:
     assert len(refusals) == 2
     delete_refusal, rename_refusal = refusals
     assert isinstance(delete_refusal, SafeDeleteRefusal)
-    assert len(delete_refusal.blocking_references) == expected_uses
+    assert len(delete_refusal.blocking_sites) == expected_uses
     if expected_uses:
-        assert delete_refusal.blocking_references[0].relative_path == "useSetup.m"
+        assert delete_refusal.blocking_sites[0].relative_path == "useSetup.m"
+        assert delete_refusal.blocking_sites[0].role == "identifier"
     assert isinstance(rename_refusal, RenameRefusal)
+    # confirmed identifier sites block deletion only; literal string/script dispatch blocks both
+    assert rename_refusal.blocking_sites == ()
     assert rename_refusal.collisions == ()
 
     def assert_candidate(cand: Any, *, refusal: bool) -> None:
@@ -1040,3 +1045,228 @@ def test_runtime_matlab_reference_causes(tmp_path: Path, case: str) -> None:
 
     for path, source in sources.items():
         assert path.read_bytes() == source.encode("utf-8")
+
+
+@pytest.mark.parametrize("case", ["mixed", "two-literals", "hidden", "partial", "direct", "collision", "imports", "metaclass"])
+def test_runtime_matlab_mutation_blockers(tmp_path: Path, case: str) -> None:
+    """Render confirmed blocking sites with role and column separately from rename collisions."""
+    server_repo, harness, package = _resolve_server_repo_and_harness()
+    root = tmp_path / "repo"
+    root.mkdir()
+
+    files: list[dict[str, Any]] = []
+    path_map: dict[str, str] = {}
+    target_rel, target_col, target_name, new_name = "foo.m", 9, "foo", "freshName"
+
+    def add_file(name: str, source: str, code_info: dict[str, Any] | None = None, **extra: Any) -> Path:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(source.encode("utf-8"))
+        spec: dict[str, Any] = {"uri": path.as_uri(), "source": source, "lifecycleState": "closed", **extra}
+        if code_info is not None:
+            spec["codeInfo"] = code_info
+        files.append(spec)
+        return path
+
+    def add_caller(source: str, refs: list[tuple[int, int, str]]) -> Path:
+        return add_file(
+            "caller.m",
+            source,
+            _caller_code_info("caller", 2, [_make_raw_ident(line, col, name) for line, col, name in refs], []),
+        )
+
+    if case in ("mixed", "hidden", "partial"):
+        foo_path = add_file("foo.m", "function foo()\nend\n", _caller_code_info("foo", 2, [], []))
+        path_map["foo"] = foo_path.as_uri()
+        add_caller("function caller()\n    foo(); feval('foo');\nend\n", [(1, 4, "foo"), (1, 11, "feval")])
+        if case == "partial":
+            add_file(
+                "uncertain.m",
+                "function uncertain(f)\n    feval(f);\nend\n",
+                _caller_code_info("uncertain", 2, [_make_raw_ident(1, 4, "feval")], ["f"]),
+            )
+    elif case == "two-literals":
+        foo_path = add_file("foo.m", "function foo()\nend\n", _caller_code_info("foo", 2, [], []))
+        path_map["foo"] = foo_path.as_uri()
+        add_caller("function caller()\n    feval('foo'); feval('foo');\nend\n", [(1, 4, "feval"), (1, 18, "feval")])
+    elif case in ("direct", "collision"):
+        foo_path = add_file("foo.m", "function foo()\nend\n", _caller_code_info("foo", 2, [], []))
+        path_map["foo"] = foo_path.as_uri()
+        add_caller("function caller()\n    foo();\nend\n", [(1, 4, "foo")])
+        if case == "collision":
+            add_file("freshName.m", "function freshName()\nend\n", _caller_code_info("freshName", 2, [], []))
+    elif case == "imports":
+        fixture = MatlabContractFixture.NAVIGATION.load(server_repo)["fixtures"]["recursive_and_imports"]
+        target_rel, target_col, target_name, new_name = "+pkg/target.m", 13, "target", "renamedTarget"
+        pkg_spec = fixture["pkgTarget"]
+        add_file(target_rel, pkg_spec["source"], pkg="pkg")
+        user_spec = fixture["usesPkg"]
+        add_file(
+            user_spec["relativePath"],
+            user_spec["source"],
+            _caller_code_info(
+                "uses_pkg",
+                3,
+                [_make_raw_ident(1, 4, "import"), _make_raw_ident(1, 11, "pkg.target"), _make_raw_ident(2, 8, "target")],
+                [],
+                decl_col=13,
+                outputs=["y"],
+            ),
+        )
+        path_map["pkg.target"] = (root / target_rel).as_uri()
+    else:  # metaclass
+        target_rel, target_col, target_name, new_name = "Widget.m", 9, "Widget", "FreshWidget"
+        widget_path = add_file("Widget.m", "classdef Widget\nend\n")
+        add_file("caller.m", "function caller()\n    m = ?Widget;\nend\n", _caller_code_info("caller", 2, [], []))
+        path_map["Widget"] = widget_path.as_uri()
+
+    ls, stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload={
+            "workspaceRootUri": root.as_uri(),
+            "indexWorkspace": True,
+            "files": files,
+            "pathMap": path_map,
+        },
+        stdio_harness=harness,
+        server_package_json=package,
+        ignored_paths=["caller.m"] if case == "hidden" else [],
+    )
+    refusals: list[MutationRefusal] = []
+    real_decode = MatlabMutationRefusal.decode
+
+    def capture_decode(self: MatlabMutationRefusal, payload: dict[str, Any], operation: Any) -> MutationRefusal:
+        decoded = real_decode(self, payload, operation)
+        refusals.append(decoded)
+        return decoded
+
+    try:
+        ls.start()
+        api = _make_navigation_api(ls)
+        project = api._get_project()
+        project.language_server_manager = None
+        project.project_config.encoding = "utf-8"
+        with patch.object(MatlabMutationRefusal, "decode", capture_decode):
+            nav = ls.get_authoritative_navigation()
+            snapshot, _ = nav.capture_source_view(target_rel)
+            refs = nav.resolve_references(
+                BoundPositionTarget(source=snapshot, position=NavigationPosition(line=0, character=target_col)),
+                include_declaration=False,
+                include_imports=True,
+            )
+            delete_message = api.safe_delete_symbol(target_name, target_rel)
+            rename_message = api.rename_symbol(target_name, target_rel, new_name)
+    finally:
+        ls.stop()
+
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    expected_rpcs: dict[str, int] = {"matlab/referencesWithStatus": 1, "matlab/planMutation": 2}
+    if case in ("direct", "imports", "metaclass"):
+        expected_rpcs.update({"matlab/validatePlanFreshness": 1, "matlab/syncAfterWorkspaceMutation": 1})
+    assert stats["rpcCounts"] == expected_rpcs
+    assert stats["planningAttempts"] == [1, 1]
+    assert len(refusals) == (1 if case in ("direct", "imports", "metaclass") else 2)
+    delete_refusal = refusals[0]
+    assert isinstance(delete_refusal, SafeDeleteRefusal)
+    rename_refusal = refusals[1] if len(refusals) > 1 else None
+
+    def site_coords(refusal: MutationRefusal) -> list[tuple[str, int, int, str, str | None]]:
+        return [
+            (s.relative_path.replace("\\", "/"), s.range.start.line, s.range.start.character, s.role, s.expression)
+            for s in refusal.blocking_sites
+        ]
+
+    if case == "mixed":
+        expected = [
+            ("caller.m", 1, 4, "identifier", None),
+            ("caller.m", 1, 18, "string_dispatch", "feval('foo')"),
+        ]
+        assert refs.coverage.status == "complete"
+        assert site_coords(delete_refusal) == expected
+        assert delete_message == (
+            "Cannot safely delete foo (rejected). Active references remain.\n"
+            "Blocking references (2) by zero-based line and UTF-16 column\n"
+            "[identifier] caller.m:1:4\n"
+            "[string_dispatch] caller.m:1:18 feval('foo')"
+        )
+        assert rename_refusal is not None and site_coords(rename_refusal) == expected[1:]
+        assert rename_message == (
+            "Cannot safely rename foo (rejected). Some references cannot be updated automatically.\n"
+            "Blocking references (1) by zero-based line and UTF-16 column\n"
+            "[string_dispatch] caller.m:1:18 feval('foo')"
+        )
+    elif case == "two-literals":
+        expected = [
+            ("caller.m", 1, 11, "string_dispatch", "feval('foo')"),
+            ("caller.m", 1, 25, "string_dispatch", "feval('foo')"),
+        ]
+        assert site_coords(delete_refusal) == expected
+        assert rename_refusal is not None
+        assert site_coords(rename_refusal) == expected
+        for message in (delete_message, rename_message):
+            assert "Blocking references (2) by zero-based line and UTF-16 column" in message
+            assert "[string_dispatch] caller.m:1:11 feval('foo')" in message
+            assert "[string_dispatch] caller.m:1:25 feval('foo')" in message
+    elif case == "hidden":
+        assert refs.coverage.status == "partial"
+        assert delete_refusal.scan == "complete" and rename_refusal is not None and rename_refusal.scan == "complete"
+        assert site_coords(delete_refusal) == []
+        assert site_coords(rename_refusal) == []
+        assert delete_refusal.dropped_sites == ("ignored_path", "ignored_path")
+        assert rename_refusal.dropped_sites == ("ignored_path",)
+        assert "Blocking references (2) hidden=2" in delete_message
+        assert "Blocking references (1) hidden=1" in rename_message
+        for message in (delete_message, rename_message):
+            assert all(token not in message for token in ("caller", "1:18", "feval", "file://", str(tmp_path)))
+    elif case == "partial":
+        assert refs.coverage.status == "partial"
+        assert len(refs.coverage.unresolved_candidates) == 1
+        assert refs.coverage.unresolved_candidates[0].cause_code == "dynamic_dispatch"
+        assert delete_refusal.code == "partial" and delete_refusal.reason_code == "references_incomplete"
+        assert rename_refusal is not None and rename_refusal.code == "partial" and rename_refusal.reason_code == "references_incomplete"
+        expected_partial = [
+            ("caller.m", 1, 4, "identifier", None),
+            ("caller.m", 1, 18, "string_dispatch", "feval('foo')"),
+        ]
+        assert site_coords(delete_refusal) == expected_partial
+        assert site_coords(rename_refusal) == expected_partial[1:]
+        for message, count in ((delete_message, 2), (rename_message, 1)):
+            assert "Reference scan was partial." in message
+            assert f"Blocking references ({count}) by zero-based line and UTF-16 column" in message
+            assert "Unresolved candidates (1) including feval(f)." in message
+    elif case == "direct":
+        assert refs.coverage.status == "complete"
+        assert site_coords(delete_refusal) == [("caller.m", 1, 4, "identifier", None)]
+        assert "[identifier] caller.m:1:4" in delete_message
+        assert rename_message.startswith("Successfully renamed 'foo' to 'freshName'"), rename_message
+    elif case == "collision":
+        assert refs.coverage.status == "complete"
+        assert site_coords(delete_refusal) == [("caller.m", 1, 4, "identifier", None)]
+        assert isinstance(rename_refusal, RenameRefusal)
+        assert rename_refusal.reason_code == "rename_collision"
+        assert rename_refusal.blocking_sites == ()
+        assert {c.kind for c in rename_refusal.collisions} >= {"destination_exists", "filesystem_shadowing"}
+        assert "Blocking references" not in rename_message and "Collisions (2)" in rename_message
+    elif case == "imports":
+        assert refs.coverage.status == "complete"
+        assert site_coords(delete_refusal) == [
+            ("+pkg/target.m", 2, 12, "identifier", None),
+            ("uses_pkg.m", 1, 15, "import", None),
+            ("uses_pkg.m", 2, 8, "identifier", None),
+        ]
+        assert "[import] uses_pkg.m:1:15" in delete_message
+        assert rename_message.startswith("Successfully renamed 'target' to 'renamedTarget'"), rename_message
+    else:  # metaclass
+        assert refs.coverage.status == "complete"
+        assert site_coords(delete_refusal) == [("caller.m", 1, 9, "metaclass", None)]
+        assert "[metaclass] caller.m:1:9" in delete_message
+        assert rename_message.startswith("Successfully renamed 'Widget' to 'FreshWidget'"), rename_message
+
+    if case != "hidden":
+        nav_sites = [(occ.relative_path.replace("\\", "/"), occ.range, occ.role) for occ in refs.occurrences]
+        delete_sites = [(s.relative_path.replace("\\", "/"), s.range, s.role) for s in delete_refusal.blocking_sites]
+        assert delete_sites == nav_sites
+        if rename_refusal is not None:
+            rename_sites = [(s.relative_path.replace("\\", "/"), s.range, s.role) for s in rename_refusal.blocking_sites]
+            assert rename_sites == [site for site in nav_sites if site[2] in ("string_dispatch", "run_script")]

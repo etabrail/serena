@@ -12,7 +12,7 @@ from solidlsp.language_servers.matlab_diagnostics import MatlabCandidateDiagnost
 from solidlsp.language_servers.matlab_mutation_policy import MatlabMutationPolicy
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls import (
-    BlockingReference,
+    BlockingSite,
     MutationDecision,
     ReferenceScan,
     RenameCollision,
@@ -20,7 +20,7 @@ from solidlsp.ls import (
     SafeDeleteRefusal,
 )
 from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.navigation import DroppedLocationReason, NavigationPosition, NavigationRange
+from solidlsp.navigation import NON_DECLARATION_REFERENCE_ROLES, DroppedLocationReason, NavigationPosition, NavigationRange, ReferenceRole
 
 if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
@@ -34,13 +34,14 @@ class _Collision:
     kind: str
     range: NavigationRange | None
     related_uri: str | None
-    expression: str | None
 
 
 @dataclass(frozen=True, kw_only=True)
 class _Blocker:
     uri: str
     range: NavigationRange
+    role: ReferenceRole
+    expression: str | None
 
 
 class MatlabMutationRefusal:
@@ -58,6 +59,7 @@ class MatlabMutationRefusal:
         "global_variable": "MATLAB global variables can be shared across files.",
         "unsupported_target": "MATLAB cannot perform this operation on the selected target.",
         "references_incomplete": "Reference scan was partial.",
+        "blocking_references": "Active references remain.",
         "rename_collision": "The proposed name conflicts with existing code.",
         "same_name": "The proposed name is identical to the current name.",
         "invalid_identifier": "The proposed name is not a valid MATLAB identifier.",
@@ -69,7 +71,6 @@ class MatlabMutationRefusal:
         "edit_unverified": "MATLAB could not verify the proposed text edits.",
         "validation_incomplete": "MATLAB could not verify that the new name is safe.",
         "variable_delete": "Safe delete does not support variables.",
-        "blocking_references": "Active references remain.",
         "local_helpers": "Deleting this file would also remove local helper functions.",
         "symbolic_link": "The operation would affect a symbolic link.",
         "workspace_root_conflict": "The operation would move or delete a workspace root.",
@@ -141,8 +142,10 @@ class MatlabMutationRefusal:
         "step7_object_function_capture": "The rename could change method dispatch.",
         "step8_simulink_model_capture": "A Simulink model would take precedence.",
         "step9_current_folder_capture": "A file in the current folder would take precedence.",
-        "string_dispatch_reference": "Literal string-dispatch reference",
-        "run_script_reference": "Script execution by path",
+    }
+    _BLOCKING_REFERENCE_REASONS = {
+        "rename": "Some references cannot be updated automatically.",
+        "safeDelete": "Active references remain.",
     }
 
     def __init__(self, ls: MatlabLanguageServer, method: str) -> None:
@@ -195,18 +198,28 @@ class MatlabMutationRefusal:
         return value
 
     def _blockers(self, raw: object) -> Iterator[_Blocker]:
-        for item in self._records(raw, "blockingReferences"):
-            if item.keys() != {"uri", "range"}:
-                raise self._invalid("malformed blocking reference")
-            yield _Blocker(uri=self._uri(item["uri"]), range=self._range(item["range"], "blockingReferences"))
+        for item in self._records(raw, "blockingSites"):
+            role = item.get("role")
+            if not isinstance(role, str) or role not in NON_DECLARATION_REFERENCE_ROLES:
+                raise self._invalid("malformed blocking site role")
+            cast_role = cast(ReferenceRole, role)
+            has_expression = cast_role in ("string_dispatch", "run_script")
+            expected_keys = {"uri", "range", "role", "expression"} if has_expression else {"uri", "range", "role"}
+            if item.keys() != expected_keys:
+                raise self._invalid("malformed blocking site")
+            yield _Blocker(
+                uri=self._uri(item["uri"]),
+                range=self._range(item["range"], "blockingSites"),
+                role=cast_role,
+                expression=self._expression(item["expression"]) if has_expression else None,
+            )
 
     def _collisions(self, raw: object) -> Iterator[_Collision]:
         for item in self._records(raw, "collisions"):
             kind = item.get("kind")
             if not isinstance(kind, str) or kind not in self._COLLISIONS:
                 raise self._invalid("unknown collision kind")
-            literal = kind in ("string_dispatch_reference", "run_script_reference")
-            required = {"uri", "kind", "range", "expression"} if literal else {"uri", "kind"}
+            required = {"uri", "kind"}
             if not required <= item.keys() <= required | {"range", "relatedUri"}:
                 raise self._invalid("malformed collision")
             yield _Collision(
@@ -214,13 +227,12 @@ class MatlabMutationRefusal:
                 kind=kind,
                 range=self._range(item["range"], "collisions") if "range" in item else None,
                 related_uri=self._uri(item["relatedUri"]) if "relatedUri" in item else None,
-                expression=self._expression(item["expression"]) if literal else None,
             )
 
     def decode(self, payload: dict[str, object], operation: Literal["rename", "safeDelete"]) -> RenameRefusal | SafeDeleteRefusal:
         """Validate the entire response before applying project filters or example limits."""
-        evidence = "collisions" if operation == "rename" else "blockingReferences"
-        if payload.keys() != self._FIELDS | {evidence}:
+        expected = self._FIELDS | {"blockingSites", "collisions"} if operation == "rename" else self._FIELDS | {"blockingSites"}
+        if payload.keys() != expected:
             raise self._invalid(f"incorrect fields for {operation} refusal")
         code, reason, scan = payload["code"], payload["reasonCode"], payload["scan"]
         if code not in get_args(MutationDecision):
@@ -238,35 +250,40 @@ class MatlabMutationRefusal:
         failed = self._files(payload["failedFiles"], seen)
         skipped = self._files(payload["skippedFiles"], seen)
         unresolved = tuple(MatlabCandidateDiagnostics.parse_refusal(payload["unresolvedCandidates"], self._method))
-        conflicts = tuple(self._collisions(payload[evidence])) if operation == "rename" else tuple(self._blockers(payload[evidence]))
-        if scan == "not_run" and (unresolved or conflicts):
+        sites = tuple(self._blockers(payload["blockingSites"]))
+        conflicts = tuple(self._collisions(payload["collisions"])) if operation == "rename" else ()
+        if scan == "not_run" and (unresolved or sites or conflicts):
             raise self._invalid("an unstarted scan cannot supply findings")
         if scan == "complete" and (failed or skipped or unresolved):
             raise self._invalid("a complete scan cannot have unresolved or missing files")
         if reason == "references_incomplete" and scan != "partial":
             raise self._invalid("incomplete references require a partial scan")
-        if (reason == "blocking_references" and operation != "safeDelete") or (reason == "rename_collision" and operation != "rename"):
+        if reason == "rename_collision" and operation != "rename":
             raise self._invalid("conflict does not apply to this operation")
 
-        # count an excluded conflict once even when it names two files
+        # count an excluded collision once even when it names two files
         files = MatlabFileDiagnostics.admit(self._ls, failed, skipped)
         candidates = MatlabCandidateDiagnostics.admit(self._ls, unresolved)
-        dropped: list[DroppedLocationReason] = []
-        blockers: list[BlockingReference] = []
+        dropped_sites: list[DroppedLocationReason] = []
+        dropped_collisions: list[DroppedLocationReason] = []
+        blockers: list[BlockingSite] = []
         collisions: list[RenameCollision] = []
+        for site in sites:
+            path, rejection = self._policy.diagnostic_path(site.uri, require_exists=True)
+            if rejection is not None or path is None:
+                dropped_sites.append(rejection or "invalid_item")
+                continue
+            blockers.append(BlockingSite(relative_path=path, range=site.range, role=site.role, expression=site.expression))
         for conflict in conflicts:
             path, rejection = self._policy.diagnostic_path(conflict.uri, require_exists=True)
             if rejection is not None or path is None:
-                dropped.append(rejection or "invalid_item")
-                continue
-            if isinstance(conflict, _Blocker):
-                blockers.append(BlockingReference(relative_path=path, range=conflict.range))
+                dropped_collisions.append(rejection or "invalid_item")
                 continue
             related = None
             if conflict.related_uri is not None:
                 related, rejection = self._policy.diagnostic_path(conflict.related_uri, require_exists=True)
                 if rejection is not None or related is None:
-                    dropped.append(rejection or "invalid_item")
+                    dropped_collisions.append(rejection or "invalid_item")
                     continue
             collisions.append(
                 RenameCollision(
@@ -275,33 +292,35 @@ class MatlabMutationRefusal:
                     message=self._COLLISIONS[conflict.kind],
                     range=conflict.range,
                     related_path=related,
-                    expression=conflict.expression,
                 )
             )
 
         # preserve the server's decision independently of admitted counts
+        reason_text = self._BLOCKING_REFERENCE_REASONS[operation] if reason == "blocking_references" else self._REASONS[reason]
         if operation == "rename":
             return RenameRefusal(
                 code=code,
                 reason_code=reason,
-                reason=self._REASONS[reason],
+                reason=reason_text,
                 scan=scan,
                 failed_files=files.failed_files,
                 skipped_files=files.skipped_files,
                 unresolved_candidates=candidates.admitted,
+                blocking_sites=tuple(blockers),
                 dropped_diagnostics=files.dropped + candidates.dropped,
-                dropped_conflicts=tuple(dropped),
+                dropped_sites=tuple(dropped_sites),
                 collisions=tuple(collisions),
+                dropped_collisions=tuple(dropped_collisions),
             )
         return SafeDeleteRefusal(
             code=code,
             reason_code=reason,
-            reason=self._REASONS[reason],
+            reason=reason_text,
             scan=scan,
             failed_files=files.failed_files,
             skipped_files=files.skipped_files,
             unresolved_candidates=candidates.admitted,
+            blocking_sites=tuple(blockers),
             dropped_diagnostics=files.dropped + candidates.dropped,
-            dropped_conflicts=tuple(dropped),
-            blocking_references=tuple(blockers),
+            dropped_sites=tuple(dropped_sites),
         )

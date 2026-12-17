@@ -101,7 +101,7 @@ def test_query_and_named_action_encode_the_same_selection(tmp_path: Path, patter
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedCandidates": [],
-        "blockingReferences": [],
+        "blockingSites": [],
     }
     ls.get_authoritative_mutations().plan_safe_delete(target)
     assert server.send_request.call_args.args[1]["target"]["selector"] == expected

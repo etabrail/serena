@@ -70,6 +70,10 @@ _MUTATION_TEST_NAMES = (
         f"test_runtime_matlab_reference_causes[{case}]"
         for case in ("script", "caller", "missing", "effects", "changed", "local", "ignored", "unrelated")
     ),
+    *(
+        f"test_runtime_matlab_mutation_blockers[{case}]"
+        for case in ("mixed", "two-literals", "hidden", "partial", "direct", "collision", "imports", "metaclass")
+    ),
 )
 
 _SHAPE_MODES = ("sampled", "counts")

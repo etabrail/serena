@@ -85,7 +85,7 @@ log = logging.getLogger(__name__)
 
 # Environment variable for MATLAB installation path
 MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
-MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 41
+MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 42
 
 
 class MatlabLanguageServer(SolidLanguageServer):

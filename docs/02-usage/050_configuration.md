@@ -980,8 +980,8 @@ Supported settings:
 
 #### MATLAB
 
-Use a MATLAB Language Server build that implements exactly version 41 of `experimental.matlabAnalysisProtocol`.
-Both peers reject version 40.
+Use a MATLAB Language Server build that implements exactly version 42 of `experimental.matlabAnalysisProtocol`.
+Both peers reject version 41.
 Update both checkouts together and run `npm run package` in the server checkout.
 Set `server_script` to the absolute path of the resulting `out/index.js`.
 The command `serena project download-ls-dependencies matlab` checks the configuration and prerequisites.
@@ -1009,13 +1009,16 @@ Each confirmed occurrence carries a single `AuthoritativeReferenceOccurrence.rol
 or legacy `source`/`isDeclaration` site records are rejected as protocol errors.
 
 A MATLAB rename or safe delete returns a summary of the changes or a reason for refusal.
-If the analysis is incomplete, the message includes known conflicts and unresolved candidates together.
-Rename collisions and blocking references use zero-based line numbers.
-The Python planning API returns a `MutationPlan` with a required freshness token, a `RenameRefusal`
-with `collisions`, or a `SafeDeleteRefusal` with `blocking_references`.
+If the analysis is incomplete, the message includes known blockers, rename collisions and unresolved candidates together.
+Blocking references display zero-based line and UTF-16 column coordinates; rename collisions display zero-based line numbers.
+The Python planning API returns a `MutationPlan` with a required freshness token, or a `RenameRefusal`
+or `SafeDeleteRefusal` carrying confirmed `blocking_sites` (`BlockingSite` with `relative_path`, `range`,
+non-declaration `role`, and an `expression` for `string_dispatch` and `run_script` roles).
+`RenameRefusal` additionally exposes proposed-name `collisions` (without `string_dispatch` or `run_script` collision kinds).
 Use `code`, `reason`, `failed_files`, `skipped_files` and `unresolved_candidates` to inspect a refusal.
 Refusal candidates use the same `NavigationUnresolvedCandidate` type; Serena generates each candidate's
 `reason` from its `cause_code` so detailed server paths are never exposed in refusal messages.
+Hidden blocking sites and collisions are counted separately without exposing their paths, roles or expressions.
 
 | Setting | Default | Description |
 |---|---|---|

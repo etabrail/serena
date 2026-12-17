@@ -348,7 +348,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 41}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 42}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -2309,9 +2309,7 @@ def test_matlab_mutation_rejects_inconsistent_source_identity(tmp_path: pathlib.
     server.send_request.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "field", ["code", "reasonCode", "scan", "blockingReferences", "failedFiles", "skippedFiles", "unresolvedCandidates"]
-)
+@pytest.mark.parametrize("field", ["code", "reasonCode", "scan", "blockingSites", "failedFiles", "skippedFiles", "unresolvedCandidates"])
 def test_matlab_safe_delete_requires_complete_refusal(tmp_path: pathlib.Path, field: str) -> None:
     """Each refusal identifies its cause and all available evidence, including empty collections."""
     ls, server, root = _setup_mutation_server(tmp_path)
@@ -2322,7 +2320,7 @@ def test_matlab_safe_delete_requires_complete_refusal(tmp_path: pathlib.Path, fi
         "code": "unsupported",
         "reasonCode": "constructor_only_delete",
         "scan": "complete",
-        "blockingReferences": [],
+        "blockingSites": [],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedCandidates": [],
@@ -2544,10 +2542,13 @@ def test_matlab_plan_rejects_unknown_edit_coordinates(tmp_path: pathlib.Path, ex
         ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, path.name), "renamed")
 
 
-@pytest.mark.parametrize("field", ["blockingReferences", "collisions", "unresolvedCandidates"])
+@pytest.mark.parametrize("field", ["blockingSites", "collisions", "unresolvedCandidates"])
 @pytest.mark.parametrize("extra_at", ["record", "position"])
-def test_matlab_plan_rejects_unknown_diagnostic_fields(tmp_path: pathlib.Path, field: str, extra_at: str) -> None:
+@pytest.mark.parametrize("operation", ["rename", "safeDelete"])
+def test_matlab_plan_rejects_unknown_diagnostic_fields(tmp_path: pathlib.Path, field: str, extra_at: str, operation: str) -> None:
     """A refusal with unexpected fields must surface a protocol error."""
+    if field == "collisions" and operation == "safeDelete":
+        pytest.skip("Safe delete refusals never carry collisions.")
     ls, server, root = _setup_mutation_server(tmp_path)
     path = root / "demo.m"
     path.write_bytes(b"function demo()\nend\n")
@@ -2555,7 +2556,9 @@ def test_matlab_plan_rejects_unknown_diagnostic_fields(tmp_path: pathlib.Path, f
         "uri": path.as_uri(),
         "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}},
     }
-    if field == "collisions":
+    if field == "blockingSites":
+        record["role"] = "identifier"
+    elif field == "collisions":
         record.update(kind="builtin_shadowing")
     elif field == "unresolvedCandidates":
         record.update(expression="demo", causeCode="unverified_reference")
@@ -2569,13 +2572,15 @@ def test_matlab_plan_rejects_unknown_diagnostic_fields(tmp_path: pathlib.Path, f
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedCandidates": [],
-        "collisions" if field == "collisions" else "blockingReferences": [],
+        "blockingSites": [],
     }
+    if operation == "rename":
+        payload["collisions"] = []
     payload[field] = [record]
     server.send_request.return_value = payload
     target = _mutation_position(ls, path.name)
     with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation response"):
-        if field == "collisions":
+        if operation == "rename":
             ls.get_authoritative_mutations().plan_rename(target, "disp")
         else:
             ls.get_authoritative_mutations().plan_safe_delete(target)
@@ -2601,15 +2606,187 @@ def test_matlab_rename_checks_both_paths_of_each_collision(tmp_path: pathlib.Pat
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedCandidates": [],
+        "blockingSites": [],
         "collisions": [{"uri": target.as_uri(), "kind": "path_shadowing", "relatedUri": conflict.as_uri()} for conflict in conflicts],
     }
     result = ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, target.name), "helper")
     assert isinstance(result, RenameRefusal)
     assert result.code == "rejected"
-    assert result.dropped_conflicts == ("ignored_path",)
+    assert result.dropped_collisions == ("ignored_path",)
+    assert result.dropped_sites == ()
     (collision,) = result.collisions
     assert collision.relative_path == target.name
     assert collision.related_path == os.path.join("visible", "helper.m")
+
+
+@pytest.mark.parametrize("operation", ["rename", "safeDelete"])
+def test_matlab_refusal_admits_blocking_sites_and_counts_hidden_sites_separately(tmp_path: pathlib.Path, operation: str) -> None:
+    """Blocking sites carry role and expression; hidden sites never leak details and still refuse the edit."""
+    from serena.code_editor import LanguageServerCodeEditor
+
+    ls, server, root = _setup_mutation_server(tmp_path)
+    target = root / "demo.m"
+    target.write_bytes(b"function demo()\nend\n")
+    cast(Any, ls).is_ignored_path = lambda path, **_kwargs: pathlib.Path(path).parts[0] == "ignored"
+    visible = root / "visible.m"
+    hidden = root / "ignored" / "hidden.m"
+    hidden.parent.mkdir()
+    for path in (visible, hidden):
+        path.write_bytes(b"demo();\n")
+
+    def site(uri: pathlib.Path, role: str, col: int, expression: str | None = None) -> dict[str, Any]:
+        record: dict[str, Any] = {
+            "uri": uri.as_uri(),
+            "range": {"start": {"line": 0, "character": col}, "end": {"line": 0, "character": col + 4}},
+            "role": role,
+        }
+        if expression is not None:
+            record["expression"] = expression
+        return record
+
+    sites = [
+        site(visible, "identifier", 0),
+        site(visible, "string_dispatch", 5, "feval('demo')"),
+        site(visible, "run_script", 12, "run('demo.m')"),
+        site(hidden, "identifier", 0),
+        site(hidden, "string_dispatch", 5, "feval('secret')"),
+    ]
+    payload: dict[str, Any] = {
+        "outcome": "refused",
+        "code": "rejected",
+        "reasonCode": "blocking_references",
+        "scan": "complete",
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+        "blockingSites": sites,
+    }
+    if operation == "rename":
+        payload["collisions"] = []
+    server.send_request.return_value = payload
+    planner = ls.get_authoritative_mutations()
+    target_pos = _mutation_position(ls, target.name)
+    result = planner.plan_rename(target_pos, "freshName") if operation == "rename" else planner.plan_safe_delete(target_pos)
+    assert isinstance(result, RenameRefusal if operation == "rename" else SafeDeleteRefusal)
+    assert result.reason == ("Some references cannot be updated automatically." if operation == "rename" else "Active references remain.")
+    assert len(result.blocking_sites) == 3
+    assert result.dropped_sites == ("ignored_path", "ignored_path")
+    assert [s.role for s in result.blocking_sites] == ["identifier", "string_dispatch", "run_script"]
+    assert [s.expression for s in result.blocking_sites] == [None, "feval('demo')", "run('demo.m')"]
+
+    message = LanguageServerCodeEditor._format_mutation_refusal("demo", result)
+    assert "Blocking references (5) hidden=2 by zero-based line and UTF-16 column" in message
+    assert "[identifier] visible.m:0:0" in message
+    assert "[string_dispatch] visible.m:0:5 feval('demo')" in message
+    assert "[run_script] visible.m:0:12 run('demo.m')" in message
+    assert "hidden.m" not in message and "ignored" not in message and "secret" not in message and "file://" not in message
+
+    # rename renders at most five admitted site examples while retaining the full count
+    if operation == "rename":
+        many = [site(visible, "identifier", col) for col in range(6)]
+        server.send_request.return_value = {**payload, "blockingSites": many}
+        limited = planner.plan_rename(target_pos, "freshName")
+        assert isinstance(limited, RenameRefusal)
+        rendered = LanguageServerCodeEditor._format_mutation_refusal("demo", limited)
+        assert "Blocking references (6) by zero-based line and UTF-16 column" in rendered
+        assert rendered.count("[identifier] visible.m:0:") == 5
+
+
+@pytest.mark.parametrize(
+    "bad_sites",
+    [
+        [
+            {
+                "uri": "file:///demo.m",
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}},
+                "role": "declaration",
+            }
+        ],
+        [{"uri": "file:///demo.m", "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}}, "role": "unknown"}],
+        [
+            {
+                "uri": "file:///demo.m",
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}},
+                "role": "identifier",
+                "expression": "demo",
+            }
+        ],
+        [
+            {
+                "uri": "file:///demo.m",
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}},
+                "role": "string_dispatch",
+            }
+        ],
+        [
+            {
+                "uri": "file:///demo.m",
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}},
+                "role": "run_script",
+                "expression": "  ",
+            }
+        ],
+    ],
+)
+def test_matlab_refusal_rejects_malformed_blocking_sites_before_admission(tmp_path: pathlib.Path, bad_sites: list[dict[str, Any]]) -> None:
+    """Malformed v42 blocking sites fail closed even when the file is ignored."""
+    ls, server, root = _setup_mutation_server(tmp_path)
+    target = root / "demo.m"
+    target.write_bytes(b"function demo()\nend\n")
+    ignored = root / "ignored" / "caller.m"
+    ignored.parent.mkdir()
+    ignored.write_bytes(b"demo();\n")
+    cast(Any, ls).is_ignored_path = lambda path, **_kwargs: pathlib.Path(path).parts[0] == "ignored"
+    for bad in bad_sites:
+        bad["uri"] = ignored.as_uri()
+    server.send_request.return_value = {
+        "outcome": "refused",
+        "code": "rejected",
+        "reasonCode": "blocking_references",
+        "scan": "complete",
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+        "blockingSites": bad_sites,
+        "collisions": [],
+    }
+    with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation"):
+        ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, target.name), "freshName")
+
+
+def test_matlab_rename_refusal_rejects_retired_literal_collisions_and_expressions(tmp_path: pathlib.Path) -> None:
+    """Retired v41 literal collision kinds and collision expressions are protocol errors."""
+    ls, server, root = _setup_mutation_server(tmp_path)
+    target = root / "demo.m"
+    target.write_bytes(b"function demo()\nend\n")
+    base = {
+        "outcome": "refused",
+        "code": "rejected",
+        "reasonCode": "rename_collision",
+        "scan": "complete",
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+        "blockingSites": [],
+    }
+    for collision in (
+        {
+            "uri": target.as_uri(),
+            "kind": "string_dispatch_reference",
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}},
+            "expression": "feval('demo')",
+        },
+        {
+            "uri": target.as_uri(),
+            "kind": "run_script_reference",
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}},
+            "expression": "run('demo.m')",
+        },
+        {"uri": target.as_uri(), "kind": "builtin_shadowing", "expression": "demo"},
+    ):
+        server.send_request.return_value = {**base, "collisions": [collision]}
+        with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation"):
+            ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, target.name), "freshName")
 
 
 def test_matlab_refusal_requires_a_known_candidate_cause(tmp_path: pathlib.Path) -> None:
@@ -2631,7 +2808,7 @@ def test_matlab_refusal_requires_a_known_candidate_cause(tmp_path: pathlib.Path)
         "scan": "partial",
         "failedFiles": [],
         "skippedFiles": [],
-        "blockingReferences": [],
+        "blockingSites": [],
     }
     planner = ls.get_authoritative_mutations()
     position = _mutation_position(ls, target.name)
@@ -2669,6 +2846,7 @@ def test_matlab_plan_rename_surfaces_collisions_and_rejects_malformed_payloads(t
         "unresolvedCandidates": [],
         "reasonCode": "rename_collision",
         "scan": "complete",
+        "blockingSites": [],
         "collisions": [
             {
                 "uri": old_file.as_uri(),
@@ -2799,7 +2977,8 @@ def test_matlab_plan_rename_surfaces_collisions_and_rejects_malformed_payloads(t
         {**refusal, "unresolvedCandidates": [{}]},
         {**refusal, "collisions": None},
         {k: v for k, v in refusal.items() if k != "collisions"},
-        {**refusal, "blockingReferences": []},
+        {k: v for k, v in refusal.items() if k != "blockingSites"},
+        {**refusal, "collisions": [{"uri": old_file.as_uri(), "kind": "string_dispatch_reference"}]},
     ]
     for bad_payload in bad_payloads:
         server.send_request.return_value = bad_payload

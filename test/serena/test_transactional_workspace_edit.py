@@ -776,15 +776,19 @@ def test_matlab_safe_delete_capability_gate_and_strict_schema_validation(tmp_pat
         "code": "unsupported",
         "reasonCode": "constructor_only_delete",
         "scan": "complete",
-        "blockingReferences": [],
+        "blockingSites": [],
         "failedFiles": [],
         "skippedFiles": [],
         "unresolvedCandidates": [],
     }
-    blocker = {"uri": target.as_uri(), "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}
+    blocker = {
+        "uri": target.as_uri(),
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+        "role": "identifier",
+    }
     for bad in (
         {**planned, "code": "partial"},
-        {**planned, "blockingReferences": [blocker]},
+        {**planned, "blockingSites": [blocker]},
         {**refused, "workspaceEdit": planned["workspaceEdit"]},
         {**refused, "planToken": planned["planToken"]},
         {**refused, "collisions": []},
@@ -806,13 +810,14 @@ def test_matlab_safe_delete_capability_gate_and_strict_schema_validation(tmp_pat
         **refused,
         "code": "rejected",
         "reasonCode": "blocking_references",
-        "blockingReferences": [blocker],
+        "blockingSites": [blocker],
     }
     refused_with_references = _safe_delete_at_declaration(ls, "unused.m")
     assert isinstance(refused_with_references, SafeDeleteRefusal)
     assert refused_with_references.code == "rejected"
     assert refused_with_references.reason_code == "blocking_references"
-    assert len(refused_with_references.blocking_references) == 1
+    assert len(refused_with_references.blocking_sites) == 1
+    assert refused_with_references.blocking_sites[0].role == "identifier"
 
     # InitializeParams advertises workspace.workspaceEdit documentChanges + delete + retryOnContentModified
     init_params = ls._create_base_initialize_params()

@@ -84,6 +84,10 @@ NavigationEntityKind = Literal["symbol", "binding", "file", "section"]
 NavigationDeclarationRole = Literal["definition", "prototype", "implementation"]
 NamedNavigationMatchMode = Literal["exact", "suffix"]
 ReferenceRole = Literal["declaration", "identifier", "import", "metaclass", "string_dispatch", "run_script"]
+NON_DECLARATION_REFERENCE_ROLES: frozenset[ReferenceRole] = frozenset(
+    {"identifier", "import", "metaclass", "string_dispatch", "run_script"}
+)
+REFERENCE_ROLES: frozenset[ReferenceRole] = NON_DECLARATION_REFERENCE_ROLES | frozenset[ReferenceRole]({"declaration"})
 DefinitionStatus = Literal["resolved", "external", "ambiguous", "unsupported", "not_found"]
 AmbiguityCode = Literal["import_scope", "wildcard_import", "inherited_member", "inherited_property_type"]
 ReferenceCompletenessStatus = Literal["complete", "partial", "unsupported"]

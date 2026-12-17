@@ -1917,29 +1917,32 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             return f"{label} ({count + hidden})" + (f" hidden={hidden}" if hidden else "")
 
         # preserve the refusal even when project rules withhold every blocker
-        hidden = len(refusal.dropped_conflicts)
-        if isinstance(refusal, SafeDeleteRefusal) and (refusal.blocking_references or hidden):
-            label = heading("Blocking references", len(refusal.blocking_references), hidden)
-            file_to_lines: dict[str, list[int]] = defaultdict(list)
-            for ref in refusal.blocking_references:
-                file_to_lines[ref.relative_path].append(ref.range.start.line)
-            if file_to_lines:
-                label += f" by zero-based line {json.dumps(file_to_lines, ensure_ascii=False)}"
+        hidden_sites = len(refusal.dropped_sites)
+        if refusal.blocking_sites or hidden_sites:
+            label = heading("Blocking references", len(refusal.blocking_sites), hidden_sites)
+            examples = refusal.blocking_sites if isinstance(refusal, SafeDeleteRefusal) else refusal.blocking_sites[:5]
+            if examples:
+                label += " by zero-based line and UTF-16 column"
             details.append(label)
-        if isinstance(refusal, RenameRefusal) and (refusal.collisions or hidden):
-            label = heading("Collisions", len(refusal.collisions), hidden)
-            examples = refusal.collisions[:5]
-            if any(c.range is not None for c in examples):
-                label += " by zero-based line"
-            details.append(label)
-            for collision in examples:
-                location = collision.relative_path
-                if collision.range is not None:
-                    location += f":{collision.range.start.line}"
-                if collision.related_path is not None:
-                    location += f" (also {collision.related_path})"
-                expression = f" ({collision.expression})" if collision.expression else ""
-                details.append(f"[{collision.kind}] {location} {collision.message}{expression}")
+            for site in examples:
+                location = f"{site.relative_path}:{site.range.start.line}:{site.range.start.character}"
+                expression = f" {site.expression}" if site.expression is not None else ""
+                details.append(f"[{site.role}] {location}{expression}")
+        if isinstance(refusal, RenameRefusal):
+            hidden_collisions = len(refusal.dropped_collisions)
+            if refusal.collisions or hidden_collisions:
+                label = heading("Collisions", len(refusal.collisions), hidden_collisions)
+                examples = refusal.collisions[:5]
+                if any(c.range is not None for c in examples):
+                    label += " by zero-based line"
+                details.append(label)
+                for collision in examples:
+                    location = collision.relative_path
+                    if collision.range is not None:
+                        location += f":{collision.range.start.line}"
+                    if collision.related_path is not None:
+                        location += f" (also {collision.related_path})"
+                    details.append(f"[{collision.kind}] {location} {collision.message}")
 
         # keep diagnostic totals separate from confirmed conflicts
         for label, paths, dropped in (

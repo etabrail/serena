@@ -183,6 +183,11 @@ REQUIRED_TESTS += tuple(
     for case in ("script", "caller", "missing", "effects", "changed", "local", "ignored", "unrelated")
 )
 
+REQUIRED_TESTS += tuple(
+    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_mutation_blockers[{case}]"
+    for case in ("mixed", "two-literals", "hidden", "partial", "direct", "collision", "imports", "metaclass")
+)
+
 REQUIRED_TEST_NAMES: frozenset[str] = frozenset(test_id.split("::")[-1] for test_id in REQUIRED_TESTS)
 
 

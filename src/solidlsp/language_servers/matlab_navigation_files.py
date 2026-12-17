@@ -12,6 +12,7 @@ from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_types import SymbolKind
 from solidlsp.navigation import (
+    REFERENCE_ROLES,
     NavigationDeclarationRole,
     NavigationEntityKind,
     NavigationPosition,
@@ -21,7 +22,7 @@ from solidlsp.navigation import (
 from solidlsp.symbol_source import SymbolSourceSnapshot
 
 _VALID_DECLARATION_ROLES = frozenset({"definition", "prototype", "implementation"})
-_VALID_OCCURRENCE_ROLES = frozenset({"declaration", "identifier", "import", "metaclass", "string_dispatch", "run_script"})
+_VALID_OCCURRENCE_ROLES = REFERENCE_ROLES
 _VALID_SYMBOL_KIND_VALUES = frozenset(int(k) for k in SymbolKind)
 
 # Local navigation entities never repeat the URI of their enclosing file revision.
