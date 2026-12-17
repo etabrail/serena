@@ -3750,20 +3750,26 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
             with pytest.raises(SolidLSPException, match=f"Invalid {method} response"):
                 call(ls)
 
-    # 4. v40 candidate records (missing causeCode, legacy script_execution, or legacy cause) fail before admission.
+    # 4. Legacy candidate records and v50 server prose fail before admission, even for an ignored caller.
     if method == "matlab/referencesWithStatus":
         ignored_caller = root / "ignored" / "candidate.m"
         ignored_caller.parent.mkdir(exist_ok=True)
         ignored_caller.write_bytes(b"function ignoredCandidate()\n    callee();\nend\n")
         cand_range = {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}}
         for bad_cand in (
-            {"uri": ignored_caller.as_uri(), "range": cand_range, "expression": "callee", "reason": "legacy v40"},
+            {
+                "uri": ignored_caller.as_uri(),
+                "range": cand_range,
+                "expression": "callee",
+                "causeCode": "unverified_reference",
+                "reason": "server prose retired in v51",
+            },
+            {"uri": ignored_caller.as_uri(), "range": cand_range, "expression": "callee"},
             {
                 "uri": ignored_caller.as_uri(),
                 "range": cand_range,
                 "expression": "callee",
                 "causeCode": "script_execution",
-                "reason": "legacy script code",
             },
             {
                 "uri": ignored_caller.as_uri(),
@@ -3771,7 +3777,6 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
                 "expression": "callee",
                 "cause": "unverified_reference",
                 "causeCode": "unverified_reference",
-                "reason": "mixed fields",
             },
         ):
             server.send_request.return_value = {
@@ -3782,21 +3787,21 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
             with pytest.raises(SolidLSPException, match=f"Invalid {method} response"):
                 call(ls)
 
-    # 5. v45 through v49 peers are rejected in both directions; only exact v50 is accepted.
-    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 50
+    # 5. v45 through v50 peers are rejected in both directions; only exact v51 is accepted.
+    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 51
     client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
-    assert client_caps["experimental"] == {"matlabAnalysisProtocol": {"version": 50}}
-    for retired_version in (45, 46, 47, 48, 49):
-        with pytest.raises(SolidLSPException, match="expected exact version 50"):
+    assert client_caps["experimental"] == {"matlabAnalysisProtocol": {"version": 51}}
+    for retired_version in (45, 46, 47, 48, 49, 50):
+        with pytest.raises(SolidLSPException, match="expected exact version 51"):
             MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(
                 {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": retired_version}})},
                 index_workspace=True,
             )
     session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(
-        {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 50}})},
+        {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 51}})},
         index_workspace=True,
     )
-    assert session.version == 50
+    assert session.version == 51
 
 
 def test_matlab_both_hidden_ambiguity_reports_two_hidden_candidates(tmp_path: pathlib.Path) -> None:

@@ -452,7 +452,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 50}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 51}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -873,7 +873,6 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
                 "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
                 "expression": "foo",
                 "causeCode": "unverified_reference",
-                "reason": "unresolved",
             }
         ],
     }
@@ -889,9 +888,31 @@ def test_matlab_references_with_status_complete_partial_and_unsupported(tmp_path
             range=NavigationRange(start=NavigationPosition(line=0, character=0), end=NavigationPosition(line=0, character=3)),
             expression="foo",
             cause_code="unverified_reference",
-            reason="unresolved",
+            reason="MATLAB could not verify the reference.",
         ),
     )
+
+    server.send_request.return_value = {
+        "outcome": "analyzed",
+        "limitations": [],
+        "targetEntityId": "e0",
+        "symbolScope": "workspace",
+        "files": [{"revision": target_src_rec, "entities": [_v6_symbol_entity("e0", target, "foo")], "sites": []}],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [
+            {
+                "uri": caller.as_uri(),
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
+                "expression": "foo",
+                "causeCode": "inheritance",
+            }
+        ],
+    }
+    inheritance_res = language_server.request_references_with_status("foo.m", 0, 9)
+    (inheritance_candidate,) = inheritance_res.coverage.unresolved_candidates
+    assert inheritance_candidate.cause_code == "inheritance"
+    assert inheritance_candidate.reason == "MATLAB could not verify an inherited reference."
 
     # Unsupported response (target-verified)
     server.send_request.return_value = {
@@ -1093,7 +1114,6 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
                     "range": {"start": {"line": -1, "character": 0}, "end": {"line": 0, "character": 1}},
                     "expression": "foo",
                     "causeCode": "unverified_reference",
-                    "reason": "unresolved",
                 }
             ],
         },
@@ -1111,7 +1131,6 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
                     "uri": "file:///a.m",
                     "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
                     "expression": "foo",
-                    "reason": "unresolved",
                 }
             ],
         },
@@ -1129,7 +1148,6 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
                     "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
                     "expression": "foo",
                     "causeCode": "script_execution",
-                    "reason": "unresolved",
                 }
             ],
         },
@@ -1148,7 +1166,6 @@ def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_p
                     "expression": "foo",
                     "cause": "unverified_reference",
                     "causeCode": "unverified_reference",
-                    "reason": "unresolved",
                 }
             ],
         },
@@ -1237,8 +1254,6 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
     target.write_bytes(b"function foo()\nend\n")
     caller = root / "condCaller.m"
     caller.write_bytes(b"sharedFn();\n")
-    helper = root / "helper.m"
-    helper.write_bytes(b"x = 1;\n")
     linked = root / "linked_caller.m"
     linked.write_bytes(b"sharedFn();\n")
     ignored_existing = root / "ignored" / "hidden.m"
@@ -1254,7 +1269,7 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
 
     rng = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 8}}
 
-    # 1. Mixed allowed + disallowed candidates, failed/skipped files, UNC/opaque/untitled URIs, and embedded reason paths
+    # 1. Mixed allowed + disallowed candidates, failed/skipped files, and UNC/opaque/untitled URIs
     server.send_request.return_value = {
         "outcome": "analyzed",
         "limitations": [],
@@ -1280,38 +1295,30 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
                 "range": rng,
                 "expression": "sharedFn",
                 "causeCode": "script_effects_unverified",
-                "reason": (
-                    f'Resolved run(...) script "{helper.as_uri()}" and outside "{outside.as_uri()}" '
-                    f'plus "{outside!s}" cannot be statically verified.'
-                ),
             },
             {
                 "uri": linked.as_uri(),
                 "range": rng,
                 "expression": "secretLinked",
                 "causeCode": "unverified_reference",
-                "reason": "untrusted symlink candidate",
             },
             {
                 "uri": ignored_existing.as_uri(),
                 "range": rng,
                 "expression": "secretIgnored",
                 "causeCode": "script_variable_conflict",
-                "reason": "ignored candidate",
             },
             {
                 "uri": outside.as_uri(),
                 "range": rng,
                 "expression": "secretOutside",
                 "causeCode": "unverified_reference",
-                "reason": "outside candidate",
             },
             {
                 "uri": "file://evil-host/share/unc.m",
                 "range": rng,
                 "expression": "secretUnc",
                 "causeCode": "unverified_reference",
-                "reason": "unc candidate",
             },
         ],
     }
@@ -1325,11 +1332,7 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
     assert retained.relative_path == "condCaller.m"
     assert retained.expression == "sharedFn"
     assert retained.cause_code == "script_effects_unverified"
-    # In-repo URI rewritten to relative path; outside URI & absolute path redacted
-    assert "helper.m" in retained.reason
-    assert outside.as_uri() not in retained.reason
-    assert str(outside) not in retained.reason
-    assert "<redacted_path>" in retained.reason
+    assert retained.reason == "MATLAB resolved the script but could not verify its effects."
 
     # report rejected diagnostics separately from reference occurrences
     assert res.coverage.coverage_causes == ("failed_files", "skipped_files", "unresolved_candidates")
@@ -1357,7 +1360,6 @@ def test_matlab_references_with_status_enforces_path_policy_and_sanitizes_reason
                 "range": rng,
                 "expression": "hiddenExpr",
                 "causeCode": "conditional_import",
-                "reason": "hidden reason",
             }
         ],
     }

@@ -1128,7 +1128,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         analysis = self._parse_navigation_analysis(response, method)
         payload = analysis.payload
         files = MatlabNavigationFiles(payload["files"], method, submitted_target.source, reference_mode=True)
-        unresolved_candidates = MatlabCandidateDiagnostics.parse_navigation(payload["unresolvedCandidates"], method)
+        unresolved_candidates = MatlabCandidateDiagnostics.parse(payload["unresolvedCandidates"], method)
 
         # bind the response to the selected source before applying project rules
         symbol_scope: ReferenceSymbolScope | None = payload.get("symbolScope")

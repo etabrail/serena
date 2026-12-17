@@ -91,33 +91,8 @@ class MatlabCandidateDiagnostics:
     dropped: tuple[DroppedNavigationDiagnostic, ...]
 
     @classmethod
-    def parse_navigation(cls, raw: object, method: str) -> list[NavigationUnresolvedCandidate]:
-        """Decode navigation candidates with detailed analysis reasons."""
-        if not isinstance(raw, list):
-            raise SolidLSPException(f"Invalid {method} response: 'unresolvedCandidates' must be a list.")
-        candidates: list[NavigationUnresolvedCandidate] = []
-        for idx, raw_item in enumerate(raw):
-            ctx = f"unresolvedCandidates[{idx}]"
-            if not isinstance(raw_item, dict) or set(raw_item) != {"uri", "range", "expression", "causeCode", "reason"}:
-                raise SolidLSPException(f"Invalid {method} response: {ctx} has invalid keys.")
-            item = cast(dict[str, Any], raw_item)
-            uri, expr, reason, cause_code = item["uri"], item["expression"], item["reason"], item["causeCode"]
-            if not isinstance(uri, str) or not isinstance(expr, str) or not isinstance(reason, str):
-                raise SolidLSPException(f"Invalid {method} response: {ctx} has non-string fields.")
-            candidates.append(
-                NavigationUnresolvedCandidate(
-                    uri=uri,
-                    range=parse_range(item["range"], method, f"{ctx}.range"),
-                    expression=expr,
-                    cause_code=cls._parse_cause(cause_code, method, ctx),
-                    reason=reason,
-                )
-            )
-        return candidates
-
-    @classmethod
-    def parse_refusal(cls, raw: object, method: str) -> list[NavigationUnresolvedCandidate]:
-        """Decode mutation-refusal candidates and derive their display reason from the closed cause code."""
+    def parse(cls, raw: object, method: str) -> list[NavigationUnresolvedCandidate]:
+        """Decode the shared four-field candidate and derive its display reason from its cause."""
         if not isinstance(raw, list):
             raise SolidLSPException(f"Invalid {method} response: unresolvedCandidates must be a list")
         candidates: list[NavigationUnresolvedCandidate] = []
@@ -163,5 +138,5 @@ class MatlabCandidateDiagnostics:
             if reason is not None or path is None:
                 dropped.append(DroppedNavigationDiagnostic(kind="unresolved_candidates", reason=reason or "invalid_item"))
                 continue
-            admitted.append(replace(candidate, relative_path=path, reason=ls._sanitize_reference_reason_text(candidate.reason)))
+            admitted.append(replace(candidate, relative_path=path))
         return cls(admitted=tuple(admitted), dropped=tuple(dropped))

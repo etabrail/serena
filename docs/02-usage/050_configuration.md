@@ -980,8 +980,8 @@ Supported settings:
 
 #### MATLAB
 
-Use a MATLAB Language Server build that implements exactly version 50 of `experimental.matlabAnalysisProtocol`.
-Both peers reject versions 45, 46, 47, 48 and 49.
+Use a MATLAB Language Server build that implements exactly version 51 of `experimental.matlabAnalysisProtocol`.
+Both peers reject versions 45, 46, 47, 48, 49 and 50.
 Rename refusals report caller-site captures as `RenameSiteConflict` (`site_conflict` with an exact range and `cause`) and destination shadowing as `RenameDestinationConflict` (`destination_conflict` with a `cause` and no range), counting each physical call site and destination once per rename attempt. Exact and wildcard import precedence is resolved once per scope; independent scopes in the same file keep their own findings in server emission order.
 Both peers require Node.js `>=26.0.0`; Serena verifies `node --version` before launching the server and rejects older releases.
 Update both checkouts together and run `npm run package` in the server checkout.
@@ -1003,7 +1003,8 @@ for confirmed references whose enclosing symbol could not be identified.
 Each unresolved candidate carries a closed `cause_code` (`conditional_import`, `dynamic_dispatch`,
 `inheritance`, `unverified_reference`, `ambiguous_reference`, `script_argument_uncertain`,
 `script_target_unresolved`, `script_effects_unverified`, `script_variable_conflict`,
-`caller_variable_conflict`, or `script_scope_uncertain`) alongside the sanitized navigation `reason`.
+`caller_variable_conflict`, or `script_scope_uncertain`) alongside a `reason` Serena derives from that code.
+Reference searches, rename refusals and safe-delete refusals use the same explanation for each cause; candidate-level server prose is rejected.
 Filtering the referencing symbols by kind preserves the search coverage.
 
 Each confirmed occurrence carries a single `AuthoritativeReferenceOccurrence.role` (`declaration`, `identifier`,
@@ -1037,8 +1038,8 @@ collision, while an absent candidate path is verified again at seal time so crea
 after planning returns `StalePlan` (`rename_destination_changed`, counted as `hidden=1` when excluded, or
 `file_set_changed` with the admitted path when visible). Renames to an unused name still plan and seal.
 Use `code`, `reason`, `failed_files`, `skipped_files` and `unresolved_candidates` to inspect a refusal.
-Refusal candidates use the same `NavigationUnresolvedCandidate` type; Serena generates each candidate's
-`reason` from its `cause_code` so detailed server paths are never exposed in refusal messages.
+Refusal candidates use the same `NavigationUnresolvedCandidate` type and four-field wire record as reference searches;
+Serena generates each candidate's `reason` from its `cause_code`, so server-generated candidate prose and paths are never exposed.
 Hidden blocking sites and collisions are counted separately (one count per conflicting resource or source
 binding) without exposing their paths, roles or expressions; the first five admitted collisions are
 rendered, with all causes shown on each resource conflict line.

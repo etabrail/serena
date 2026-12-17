@@ -13,7 +13,6 @@ from unittest.mock import patch
 import pytest
 
 from serena.code_editor import LanguageServerCodeEditor
-from solidlsp.language_servers.matlab_diagnostics import MatlabCandidateDiagnostics
 from solidlsp.language_servers.matlab_mutation import MatlabAuthoritativeMutations
 from solidlsp.language_servers.matlab_refusal import MatlabMutationRefusal
 from solidlsp.ls import (
@@ -921,30 +920,32 @@ def test_runtime_matlab_reference_causes(tmp_path: Path, case: str) -> None:
         ignored_paths=["useSetup.m"] if case == "ignored" else [],
     )
     refusals: list[MutationRefusal] = []
-    wire_causes: list[list[str]] = []
+    wire_candidates: list[tuple[str, object]] = []
     real_decode = MatlabMutationRefusal.decode
-    real_parse_navigation = MatlabCandidateDiagnostics.parse_navigation
 
     def capture_decode(self: MatlabMutationRefusal, payload: dict[str, Any], operation: Any) -> MutationRefusal:
-        wire_causes.append([item["causeCode"] for item in payload["unresolvedCandidates"]])
         decoded = real_decode(self, payload, operation)
         refusals.append(decoded)
         return decoded
 
-    def capture_navigation(raw: object, method: str) -> list[Any]:
-        assert isinstance(raw, list)
-        wire_causes.append([item["causeCode"] for item in raw])
-        return real_parse_navigation(raw, method)
-
     try:
         ls.start()
+        real_send_request = ls.server.send_request
+
+        def capture_send_request(method: str, params: dict[str, Any] | None = None) -> Any:
+            result = real_send_request(method, params)
+            if method in {"matlab/referencesWithStatus", "matlab/planMutation"}:
+                assert isinstance(result, dict)
+                wire_candidates.append((method, result.get("unresolvedCandidates")))
+            return result
+
         api = _make_navigation_api(ls)
         project = api._get_project()
         project.language_server_manager = None
         project.project_config.encoding = "utf-8"
         with (
             patch.object(MatlabMutationRefusal, "decode", capture_decode),
-            patch.object(MatlabCandidateDiagnostics, "parse_navigation", side_effect=capture_navigation),
+            patch.object(ls.server, "send_request", side_effect=capture_send_request),
         ):
             refs = ls.request_references_with_status(target_rel, target_line, target_col)
             # safe-delete first so an applied primary-function rename cannot move foo.m before deletion is checked
@@ -961,6 +962,11 @@ def test_runtime_matlab_reference_causes(tmp_path: Path, case: str) -> None:
     assert stats["planningAttempts"] == [1, 1]
 
     if case == "unrelated":
+        assert wire_candidates == [
+            ("matlab/referencesWithStatus", []),
+            ("matlab/planMutation", []),
+            ("matlab/planMutation", None),
+        ]
         assert refs.coverage.status == "complete"
         assert len(refs.locations) == 1 and refs.locations[0]["relativePath"] == "useSetup.m"
         assert refs.coverage.unresolved_candidates == ()
@@ -978,7 +984,6 @@ def test_runtime_matlab_reference_causes(tmp_path: Path, case: str) -> None:
         "local": "script_scope_uncertain",
         "ignored": "script_variable_conflict",
     }[case]
-    assert wire_causes == [[expected_cause], [expected_cause], [expected_cause]]
     expected_explanation = {
         "script": "The script defines a variable that conflicts with the selected name.",
         "caller": "A caller variable can change how the script resolves the selected name.",
@@ -992,6 +997,24 @@ def test_runtime_matlab_reference_causes(tmp_path: Path, case: str) -> None:
         "caller": (2, 18, "run('setup.m')"),
         "changed": (3, 10, "run(p)"),
     }.get(case, (1, 18, "run('setup.m')"))
+    search_candidates = wire_candidates[0][1]
+    assert isinstance(search_candidates, list) and len(search_candidates) == 1
+    search_candidate = search_candidates[0]
+    assert isinstance(search_candidate, dict) and isinstance(search_candidate["uri"], str)
+    expected_wire_candidate = {
+        "uri": search_candidate["uri"],
+        "range": {
+            "start": {"line": run_line, "character": 4},
+            "end": {"line": run_line, "character": run_end_col},
+        },
+        "expression": run_expr,
+        "causeCode": expected_cause,
+    }
+    assert wire_candidates == [
+        ("matlab/referencesWithStatus", [expected_wire_candidate]),
+        ("matlab/planMutation", [expected_wire_candidate]),
+        ("matlab/planMutation", [expected_wire_candidate]),
+    ]
     expected_uses = 1 if case in ("missing", "effects", "changed") else 0
     assert len(refs.locations) == expected_uses
     if expected_uses:
@@ -1009,7 +1032,7 @@ def test_runtime_matlab_reference_causes(tmp_path: Path, case: str) -> None:
     assert rename_refusal.blocking_sites == ()
     assert rename_refusal.collisions == ()
 
-    def assert_candidate(cand: Any, *, refusal: bool) -> None:
+    def assert_candidate(cand: Any) -> None:
         assert cand.relative_path == "useSetup.m"
         assert (cand.range.start.line, cand.range.start.character, cand.range.end.line, cand.range.end.character) == (
             run_line,
@@ -1019,10 +1042,7 @@ def test_runtime_matlab_reference_causes(tmp_path: Path, case: str) -> None:
         )
         assert cand.expression == run_expr
         assert cand.cause_code == expected_cause
-        if refusal:
-            assert cand.reason == expected_explanation
-        else:
-            assert expected_explanation not in cand.reason
+        assert cand.reason == expected_explanation
 
     if case == "ignored":
         assert refs.coverage.unresolved_candidates == ()
@@ -1036,7 +1056,7 @@ def test_runtime_matlab_reference_causes(tmp_path: Path, case: str) -> None:
             assert [d.kind for d in refusal.dropped_diagnostics] == ["unresolved_candidates"]
     else:
         assert len(refs.coverage.unresolved_candidates) == 1
-        assert_candidate(refs.coverage.unresolved_candidates[0], refusal=False)
+        assert_candidate(refs.coverage.unresolved_candidates[0])
         for message in (rename_message, delete_message):
             expected_line = (
                 f"Unresolved candidates (1) including {run_expr}. The script defines a variable that conflicts with the selected name."
@@ -1047,7 +1067,7 @@ def test_runtime_matlab_reference_causes(tmp_path: Path, case: str) -> None:
         for refusal in refusals:
             assert refusal.code == "partial" and refusal.reason_code == "references_incomplete" and refusal.scan == "partial"
             assert len(refusal.unresolved_candidates) == 1
-            assert_candidate(refusal.unresolved_candidates[0], refusal=True)
+            assert_candidate(refusal.unresolved_candidates[0])
 
     for path, source in sources.items():
         assert path.read_bytes() == source.encode("utf-8")
