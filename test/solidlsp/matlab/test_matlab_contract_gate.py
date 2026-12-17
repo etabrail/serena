@@ -78,6 +78,10 @@ _MUTATION_TEST_NAMES = (
         f"test_runtime_matlab_rename_resource_conflicts[{case}]"
         for case in ("folders", "ignored-package", "ignored-both", "all-three", "ignored-file", "class-move", "retry", "case-only")
     ),
+    *(
+        f"test_runtime_matlab_rename_function_conflicts[{case}]"
+        for case in ("local", "extra", "primary", "mixed", "nested-target", "two-parents", "parameter", "unrelated", "retry", "fresh")
+    ),
 )
 
 _SHAPE_MODES = ("sampled", "counts")

@@ -3782,11 +3782,11 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
             with pytest.raises(SolidLSPException, match=f"Invalid {method} response"):
                 call(ls)
 
-    # 5. A v42 peer cannot negotiate a v43 session.
-    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 43
-    with pytest.raises(SolidLSPException, match="expected exact version 43"):
+    # 5. A v43 peer cannot negotiate a v44 session.
+    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 44
+    with pytest.raises(SolidLSPException, match="expected exact version 44"):
         MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 42}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 43}})},
             index_workspace=True,
         )
 

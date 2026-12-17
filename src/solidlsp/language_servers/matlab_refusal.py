@@ -16,6 +16,7 @@ from solidlsp.ls import (
     MutationDecision,
     ReferenceScan,
     RenameCollision,
+    RenameFunctionConflict,
     RenameRefusal,
     RenameResourceConflict,
     RenameResourceConflictCause,
@@ -44,6 +45,15 @@ class _ResourceConflict:
 
     uri: str
     causes: tuple[RenameResourceConflictCause, ...]
+
+
+@dataclass(frozen=True, kw_only=True)
+class _FunctionConflict:
+    """A validated function declaration conflict before admission of its location."""
+
+    uri: str
+    function_kind: Literal["primary", "local", "nested"]
+    range: NavigationRange
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -124,14 +134,11 @@ class MatlabMutationRefusal:
         "class_member_collision": "The name conflicts with a class member.",
         "constructor_name_collision": "The name conflicts with the constructor.",
         "import_collision": "An explicit import uses this name.",
-        "local_function_collision": "A local function uses this name.",
         "local_scope_collision": "A local variable or parameter uses this name.",
         "namespace_or_path_shadowing": "The destination conflicts with a namespace or MATLAB path entry.",
         "namespace_precedence_shadowing": "A namespace member takes precedence.",
-        "nested_function_collision": "A nested function uses this name.",
         "path_shadowing": "The destination conflicts with a symbol on the MATLAB path.",
         "pre_r2026a_class_precedence": "A class folder takes precedence in this MATLAB release.",
-        "primary_function_collision": "The name conflicts with the primary function.",
         "shadows_bare_reference": "The rename would change an existing unqualified reference.",
         "simulink_model_shadowing": "The name conflicts with a Simulink model.",
         "step1_variable_capture": "A variable would take precedence.",
@@ -155,6 +162,11 @@ class MatlabMutationRefusal:
         ("destination_exists",): "The destination already exists.",
         ("filesystem_shadowing",): "The destination conflicts with an existing file or folder.",
         ("destination_exists", "filesystem_shadowing"): "The destination exists and shadows the proposed name.",
+    }
+    _FUNCTION_EXPLANATIONS: dict[Literal["primary", "local", "nested"], str] = {
+        "primary": "The name conflicts with the primary function.",
+        "local": "A local function uses this name.",
+        "nested": "A nested function uses this name.",
     }
     _BLOCKING_REFERENCE_REASONS = {
         "rename": "Some references cannot be updated automatically.",
@@ -227,7 +239,7 @@ class MatlabMutationRefusal:
                 expression=self._expression(item["expression"]) if has_expression else None,
             )
 
-    def _collisions(self, raw: object) -> Iterator[_Collision | _ResourceConflict]:
+    def _collisions(self, raw: object) -> Iterator[_Collision | _ResourceConflict | _FunctionConflict]:
         for item in self._records(raw, "collisions"):
             kind = item.get("kind")
             if kind == "resource_conflict":
@@ -240,6 +252,18 @@ class MatlabMutationRefusal:
                 if causes not in self._RESOURCE_EXPLANATIONS:
                     raise self._invalid("malformed resource conflict causes")
                 yield _ResourceConflict(uri=self._uri(item["uri"]), causes=causes)
+                continue
+            if kind == "function_conflict":
+                if item.keys() != {"kind", "functionKind", "uri", "range"}:
+                    raise self._invalid("malformed function conflict")
+                function_kind = item["functionKind"]
+                if not isinstance(function_kind, str) or function_kind not in self._FUNCTION_EXPLANATIONS:
+                    raise self._invalid("malformed function conflict kind")
+                yield _FunctionConflict(
+                    uri=self._uri(item["uri"]),
+                    function_kind=cast(Literal["primary", "local", "nested"], function_kind),
+                    range=self._range(item["range"], "collisions"),
+                )
                 continue
             if not isinstance(kind, str) or kind not in self._COLLISIONS:
                 raise self._invalid("unknown collision kind")
@@ -291,13 +315,14 @@ class MatlabMutationRefusal:
         dropped_sites: list[DroppedLocationReason] = []
         dropped_collisions: list[DroppedLocationReason] = []
         blockers: list[BlockingSite] = []
-        collisions: list[RenameCollision | RenameResourceConflict] = []
+        collisions: list[RenameCollision | RenameResourceConflict | RenameFunctionConflict] = []
         for site in sites:
             path, rejection = self._policy.diagnostic_path(site.uri, require_exists=True)
             if rejection is not None or path is None:
                 dropped_sites.append(rejection or "invalid_item")
                 continue
             blockers.append(BlockingSite(relative_path=path, range=site.range, role=site.role, expression=site.expression))
+
         for conflict in conflicts:
             path, rejection = self._policy.diagnostic_path(conflict.uri, require_exists=True)
             if rejection is not None or path is None:
@@ -309,6 +334,16 @@ class MatlabMutationRefusal:
                         relative_path=path,
                         causes=conflict.causes,
                         message=self._RESOURCE_EXPLANATIONS[conflict.causes],
+                    )
+                )
+                continue
+            if isinstance(conflict, _FunctionConflict):
+                collisions.append(
+                    RenameFunctionConflict(
+                        relative_path=path,
+                        function_kind=conflict.function_kind,
+                        range=conflict.range,
+                        message=self._FUNCTION_EXPLANATIONS[conflict.function_kind],
                     )
                 )
                 continue

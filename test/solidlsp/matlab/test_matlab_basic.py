@@ -522,6 +522,54 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
         finally:
             agent.on_shutdown()
 
+    def test_rename_function_conflicts_mixed_live(self, tmp_path: Path) -> None:
+        """Live MATLAB check that a conflicting local function is reported once alongside each shadowed bare call."""
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.repl.api.lsp_api import LspApi
+
+        repo_root = tmp_path / "matlab_function_conflicts_repo"
+        repo_root.mkdir()
+        source = (
+            "function demo()\n"
+            "    helper();\n"
+            "end\n"
+            "function helper()\n"
+            "end\n"
+            "function taken()\n"
+            "end\n"
+            "function extra()\n"
+            "end\n"
+            "function other()\n"
+            "    taken(); taken();\n"
+            "end\n"
+        )
+        (repo_root / "demo.m").write_text(source, encoding="utf-8")
+
+        serena_config = create_default_serena_config()
+        serena_config.ls_specific_settings = _matlab_test_ls_settings()
+        project = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(project_name="matlab_function_conflicts_test", language_servers=[LanguageServerId.MATLAB]),
+            serena_config=serena_config,
+        )
+        serena_config.projects = [RegisteredProject.from_project_instance(project)]
+        agent = SerenaAgent(project="matlab_function_conflicts_test", serena_config=serena_config)
+        try:
+            agent.execute_task(lambda: None)
+            api = LspApi(agent)
+            message = api.rename_symbol("helper", "demo.m", "taken")
+            assert message == (
+                "Cannot safely rename helper (rejected). The proposed name conflicts with existing code.\n"
+                "Collisions (3) by zero-based line and UTF-16 column\n"
+                "[local_function] demo.m:5:9 A local function uses this name.\n"
+                "[shadows_bare_reference] demo.m:10:4 The rename would change an existing unqualified reference.\n"
+                "[shadows_bare_reference] demo.m:10:13 The rename would change an existing unqualified reference."
+            ), message
+            assert (repo_root / "demo.m").read_text(encoding="utf-8") == source
+        finally:
+            agent.on_shutdown()
+
 
 @pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.MATLAB), reason=_MATLAB_SKIP_REASON)
 class TestMatlabLanguageServerImplementations:

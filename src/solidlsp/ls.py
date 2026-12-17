@@ -775,10 +775,33 @@ class RenameResourceConflict:
 
 
 @dataclass(frozen=True, kw_only=True)
+class RenameFunctionConflict:
+    """A confirmed conflict with a physical MATLAB function declaration."""
+
+    relative_path: str
+    function_kind: Literal["primary", "local", "nested"]
+    range: NavigationRange
+    message: str
+    kind: Literal["function_conflict"] = "function_conflict"
+
+    def __post_init__(self) -> None:
+        if self.kind != "function_conflict":
+            raise ValueError(f"Rename function conflicts require kind 'function_conflict', got {self.kind!r}.")
+        if self.function_kind not in get_args(Literal["primary", "local", "nested"]):
+            raise ValueError(f"Rename function conflicts require function_kind 'primary', 'local' or 'nested', got {self.function_kind!r}.")
+        if not isinstance(self.relative_path, str) or not self.relative_path.strip():
+            raise ValueError("Rename function conflicts require a non-blank relative path.")
+        if not isinstance(self.message, str) or not self.message.strip():
+            raise ValueError("Rename function conflicts require a non-blank message.")
+        if not isinstance(self.range, NavigationRange):
+            raise ValueError("Rename function conflicts require a NavigationRange.")
+
+
+@dataclass(frozen=True, kw_only=True)
 class RenameRefusal(MutationRefusal):
     """A refused rename, including collisions known even with incomplete coverage."""
 
-    collisions: tuple[RenameCollision | RenameResourceConflict, ...] = ()
+    collisions: tuple[RenameCollision | RenameResourceConflict | RenameFunctionConflict, ...] = ()
     dropped_collisions: tuple[DroppedLocationReason, ...] = ()
 
 

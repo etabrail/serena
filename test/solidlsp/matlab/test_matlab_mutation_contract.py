@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
+from serena.code_editor import LanguageServerCodeEditor
 from solidlsp.language_servers.matlab_diagnostics import MatlabCandidateDiagnostics
 from solidlsp.language_servers.matlab_mutation import MatlabAuthoritativeMutations
 from solidlsp.language_servers.matlab_refusal import MatlabMutationRefusal
@@ -20,6 +21,8 @@ from solidlsp.ls import (
     DocumentTextEdit,
     MutationPlan,
     MutationRefusal,
+    RenameCollision,
+    RenameFunctionConflict,
     RenameRefusal,
     RenameResourceConflict,
     SafeDeleteRefusal,
@@ -30,7 +33,7 @@ from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
-from solidlsp.navigation import BoundNameTarget, BoundPositionTarget, NavigationPosition
+from solidlsp.navigation import BoundNameTarget, BoundPositionTarget, NavigationPosition, NavigationRange
 from test.solidlsp.matlab.contract_fixtures import MatlabContractFixture
 from test.solidlsp.matlab.test_matlab_navigation_contract import (
     _launch_paired_navigation_server,
@@ -1469,3 +1472,370 @@ def test_runtime_matlab_rename_resource_conflicts(tmp_path: Path, case: str) -> 
             assert token not in message
     for path, raw in sources.items():
         assert path.read_bytes() == raw
+
+
+def _fn_scope(
+    name: str,
+    line: int,
+    end_line: int,
+    *,
+    public: bool = False,
+    indent: int = 0,
+    refs: list[dict[str, Any]] | None = None,
+    nested: list[dict[str, Any]] | None = None,
+    inputs: list[str] | None = None,
+    var_defs: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Describe one MATLAB function scope with its physical declaration identifier range."""
+    col = indent + len("function ")
+    return {
+        "declarationNameId": {"name": name, "range": [line, col, line, col + len(name)]},
+        "range": [line, indent, end_line, indent + 3],
+        "isPublic": public,
+        "isPrototype": False,
+        "isConstructor": False,
+        "isStaticMethod": False,
+        "variableDefinitions": var_defs or [],
+        "variableReferences": [],
+        "functionOrUnboundReferences": refs or [],
+        "globals": [],
+        "nestedScopes": nested or [],
+        "inputArgs": inputs or [],
+        "outputArgs": [],
+        "argumentsBlocks": [],
+    }
+
+
+def _fn_range(start_line: int, start_col: int, end_col: int) -> dict[str, Any]:
+    return {"start": {"line": start_line, "character": start_col}, "end": {"line": start_line, "character": end_col}}
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["local", "extra", "primary", "mixed", "nested-target", "two-parents", "parameter", "unrelated", "retry", "fresh"],
+)
+def test_runtime_matlab_rename_function_conflicts(tmp_path: Path, case: str) -> None:
+    """Report each conflicting v44 function declaration once at its physical name range and keep bare-reference findings separate."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    root = tmp_path / "repo"
+    root.mkdir()
+    target = root / "demo.m"
+    target_uri = target.as_uri()
+
+    base_lines = [
+        "function demo()",
+        "    helper();",
+        "end",
+        "function helper()",
+        "end",
+        "function taken()",
+        "end",
+    ]
+    demo_refs = [_make_raw_ident(1, 4, "helper")]
+    other_taken_refs = [_make_raw_ident(10, 4, "taken"), _make_raw_ident(10, 13, "taken")]
+    expected_edits: list[tuple[tuple[int, int, int, int], str]] = []
+    if case in ("local", "retry"):
+        lines = base_lines
+        scopes = [
+            _fn_scope("demo", 0, 2, public=True, refs=demo_refs),
+            _fn_scope("helper", 3, 4),
+            _fn_scope("taken", 5, 6),
+        ]
+        expected_wire = [{"kind": "function_conflict", "functionKind": "local", "uri": target_uri, "range": _fn_range(5, 9, 14)}]
+        expected_decoded: list[tuple[str, tuple[int, int, int, int]]] = [("local", (5, 9, 5, 14))]
+        expected_message = (
+            "Cannot safely rename helper (rejected). The proposed name conflicts with existing code.\n"
+            "Collisions (1) by zero-based line and UTF-16 column\n"
+            "[local_function] demo.m:5:9 A local function uses this name."
+        )
+    elif case == "extra":
+        lines = [*base_lines, "function extra()", "end"]
+        scopes = [
+            _fn_scope("demo", 0, 2, public=True, refs=demo_refs),
+            _fn_scope("helper", 3, 4),
+            _fn_scope("taken", 5, 6),
+            _fn_scope("extra", 7, 8),
+        ]
+        expected_wire = [{"kind": "function_conflict", "functionKind": "local", "uri": target_uri, "range": _fn_range(5, 9, 14)}]
+        expected_decoded = [("local", (5, 9, 5, 14))]
+        expected_message = (
+            "Cannot safely rename helper (rejected). The proposed name conflicts with existing code.\n"
+            "Collisions (1) by zero-based line and UTF-16 column\n"
+            "[local_function] demo.m:5:9 A local function uses this name."
+        )
+    elif case == "primary":
+        lines = base_lines[:5]
+        scopes = [
+            _fn_scope("demo", 0, 2, public=True, refs=demo_refs),
+            _fn_scope("helper", 3, 4),
+        ]
+        expected_wire = [{"kind": "function_conflict", "functionKind": "primary", "uri": target_uri, "range": _fn_range(0, 9, 13)}]
+        expected_decoded = [("primary", (0, 9, 0, 13))]
+        expected_message = (
+            "Cannot safely rename helper (rejected). The proposed name conflicts with existing code.\n"
+            "Collisions (1) by zero-based line and UTF-16 column\n"
+            "[primary_function] demo.m:0:9 The name conflicts with the primary function."
+        )
+    elif case == "mixed":
+        lines = [
+            *base_lines,
+            "function extra()",
+            "end",
+            "function other()",
+            "    taken(); taken();",
+            "end",
+        ]
+        scopes = [
+            _fn_scope("demo", 0, 2, public=True, refs=demo_refs),
+            _fn_scope("helper", 3, 4),
+            _fn_scope("taken", 5, 6),
+            _fn_scope("extra", 7, 8),
+            _fn_scope("other", 9, 11, refs=other_taken_refs),
+        ]
+        expected_wire = [
+            {"kind": "function_conflict", "functionKind": "local", "uri": target_uri, "range": _fn_range(5, 9, 14)},
+            {"kind": "shadows_bare_reference", "uri": target_uri, "range": _fn_range(10, 4, 9)},
+            {"kind": "shadows_bare_reference", "uri": target_uri, "range": _fn_range(10, 13, 18)},
+        ]
+        expected_decoded = [("local", (5, 9, 5, 14)), ("bare", (10, 4, 10, 9)), ("bare", (10, 13, 10, 18))]
+        expected_message = (
+            "Cannot safely rename helper (rejected). The proposed name conflicts with existing code.\n"
+            "Collisions (3) by zero-based line and UTF-16 column\n"
+            "[local_function] demo.m:5:9 A local function uses this name.\n"
+            "[shadows_bare_reference] demo.m:10:4 The rename would change an existing unqualified reference.\n"
+            "[shadows_bare_reference] demo.m:10:13 The rename would change an existing unqualified reference."
+        )
+    elif case == "nested-target":
+        lines = [
+            "function demo()",
+            "    helper();",
+            "    function helper()",
+            "    end",
+            "    function taken()",
+            "    end",
+            "end",
+            "function other()",
+            "    function taken()",
+            "    end",
+            "end",
+        ]
+        scopes = [
+            _fn_scope(
+                "demo",
+                0,
+                6,
+                public=True,
+                refs=demo_refs,
+                nested=[_fn_scope("helper", 2, 3, indent=4), _fn_scope("taken", 4, 5, indent=4)],
+            ),
+            _fn_scope("other", 7, 10, nested=[_fn_scope("taken", 8, 9, indent=4)]),
+        ]
+        expected_wire = [{"kind": "function_conflict", "functionKind": "nested", "uri": target_uri, "range": _fn_range(4, 13, 18)}]
+        expected_decoded = [("nested", (4, 13, 4, 18))]
+        expected_message = (
+            "Cannot safely rename helper (rejected). The proposed name conflicts with existing code.\n"
+            "Collisions (1) by zero-based line and UTF-16 column\n"
+            "[nested_function] demo.m:4:13 A nested function uses this name."
+        )
+    elif case == "two-parents":
+        lines = [
+            "function demo()",
+            "    helper();",
+            "    function taken()",
+            "    end",
+            "end",
+            "function helper()",
+            "end",
+            "function other()",
+            "    function taken()",
+            "    end",
+            "end",
+        ]
+        scopes = [
+            _fn_scope("demo", 0, 4, public=True, refs=demo_refs, nested=[_fn_scope("taken", 2, 3, indent=4)]),
+            _fn_scope("helper", 5, 6),
+            _fn_scope("other", 7, 10, nested=[_fn_scope("taken", 8, 9, indent=4)]),
+        ]
+        expected_wire = [
+            {"kind": "function_conflict", "functionKind": "nested", "uri": target_uri, "range": _fn_range(2, 13, 18)},
+            {"kind": "function_conflict", "functionKind": "nested", "uri": target_uri, "range": _fn_range(8, 13, 18)},
+        ]
+        expected_decoded = [("nested", (2, 13, 2, 18)), ("nested", (8, 13, 8, 18))]
+        expected_message = (
+            "Cannot safely rename helper (rejected). The proposed name conflicts with existing code.\n"
+            "Collisions (2) by zero-based line and UTF-16 column\n"
+            "[nested_function] demo.m:2:13 A nested function uses this name.\n"
+            "[nested_function] demo.m:8:13 A nested function uses this name."
+        )
+    elif case == "parameter":
+        lines = [
+            "function demo()",
+            "    function taken()",
+            "    end",
+            "    function worker(x)",
+            "    end",
+            "end",
+        ]
+        scopes = [
+            _fn_scope(
+                "demo",
+                0,
+                5,
+                public=True,
+                nested=[
+                    _fn_scope("taken", 1, 2, indent=4),
+                    _fn_scope("worker", 3, 4, indent=4, inputs=["x"], var_defs=[_make_raw_ident(3, 20, "x")]),
+                ],
+            )
+        ]
+        expected_wire = [{"kind": "function_conflict", "functionKind": "nested", "uri": target_uri, "range": _fn_range(1, 13, 18)}]
+        expected_decoded = [("nested", (1, 13, 1, 18))]
+        expected_message = (
+            "Cannot safely rename x (rejected). The proposed name conflicts with existing code.\n"
+            "Collisions (1) by zero-based line and UTF-16 column\n"
+            "[nested_function] demo.m:1:13 A nested function uses this name."
+        )
+    elif case == "unrelated":
+        lines = [
+            "function demo()",
+            "    helper();",
+            "    function helper()",
+            "    end",
+            "end",
+            "function other()",
+            "    function taken()",
+            "    end",
+            "end",
+        ]
+        scopes = [
+            _fn_scope("demo", 0, 4, public=True, refs=demo_refs, nested=[_fn_scope("helper", 2, 3, indent=4)]),
+            _fn_scope("other", 5, 8, nested=[_fn_scope("taken", 6, 7, indent=4)]),
+        ]
+        expected_edits = [((1, 4, 1, 10), "taken"), ((2, 13, 2, 19), "taken")]
+    else:  # fresh
+        lines = base_lines
+        scopes = [
+            _fn_scope("demo", 0, 2, public=True, refs=demo_refs),
+            _fn_scope("helper", 3, 4),
+            _fn_scope("taken", 5, 6),
+        ]
+        expected_edits = [((1, 4, 1, 10), "freshName"), ((3, 9, 3, 15), "freshName")]
+
+    original = ("\n".join(lines) + "\n").encode("utf-8")
+    target.write_bytes(original)
+    code_info = _make_script_code_info([])
+    code_info["globalScope"]["functionScopes"] = scopes
+
+    raw_payloads: list[dict[str, Any]] = []
+    decoded_refusals: list[RenameRefusal] = []
+    real_decode = MatlabMutationRefusal.decode
+
+    def capture_decode(self: MatlabMutationRefusal, payload: dict[str, Any], operation: Any) -> MutationRefusal:
+        raw_payloads.append(payload)
+        decoded = real_decode(self, payload, operation)
+        assert isinstance(decoded, RenameRefusal)
+        decoded_refusals.append(decoded)
+        return decoded
+
+    ls, stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload={
+            "workspaceRootUri": root.as_uri(),
+            "indexWorkspace": True,
+            "files": [{"uri": target_uri, "source": original.decode("utf-8"), "lifecycleState": "closed", "codeInfo": code_info}],
+            "pathMap": {"demo": target_uri},
+            **(
+                {"mutations": [{"trigger": "planMutation", "onRequest": 1, "onCall": 1, "kind": "resolver_cache_epoch"}]}
+                if case == "retry"
+                else {}
+            ),
+        },
+        stdio_harness=harness,
+        server_package_json=package,
+    )
+    try:
+        ls.start()
+        api = _make_navigation_api(ls)
+        project = api._get_project()
+        project.language_server_manager = None
+        project.project_config.encoding = "utf-8"
+        new_name = "freshName" if case == "fresh" else "demo" if case == "primary" else "taken"
+        rendered = ""
+        with patch.object(MatlabMutationRefusal, "decode", capture_decode):
+            if case in ("unrelated", "fresh", "parameter"):
+                nav = ls.get_authoritative_navigation()
+                snapshot, _ = nav.capture_source_view("demo.m")
+                if case == "parameter":
+                    selection = BoundPositionTarget(source=snapshot, position=NavigationPosition(line=3, character=20))
+                    refusal_result = ls.get_authoritative_mutations().plan_rename(selection, new_name)
+                    assert isinstance(refusal_result, RenameRefusal), refusal_result
+                    rendered = LanguageServerCodeEditor._format_mutation_refusal("x", refusal_result)
+                else:
+                    line, char = (2, 13) if case == "unrelated" else (3, 9)
+                    selection = BoundPositionTarget(source=snapshot, position=NavigationPosition(line=line, character=char))
+                    plan_result = ls.get_authoritative_mutations().plan_rename(selection, new_name)
+                    assert isinstance(plan_result, MutationPlan), plan_result
+                    assert raw_payloads == [] and decoded_refusals == []
+            else:
+                rendered = api.rename_symbol("helper", "demo.m", new_name)
+    finally:
+        ls.stop()
+
+    assert target.read_bytes() == original
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    assert stats["rpcCounts"] == {"matlab/planMutation": 1}
+    assert stats["planningAttempts"] == [2 if case == "retry" else 1]
+
+    if case in ("unrelated", "fresh"):
+        changes = plan_result.workspace_edit["documentChanges"]
+        assert len(changes) == 1
+        change = changes[0]
+        assert "edits" in change and PathUtils.uri_to_path(change["textDocument"]["uri"]) == str(target)
+        edits = sorted(
+            (
+                (e["range"]["start"]["line"], e["range"]["start"]["character"], e["range"]["end"]["line"], e["range"]["end"]["character"]),
+                e["newText"],
+            )
+            for e in change["edits"]
+        )
+        assert edits == expected_edits
+        return
+
+    (payload,) = raw_payloads
+    assert payload["outcome"] == "refused"
+    assert payload["code"] == "rejected"
+    assert payload["reasonCode"] == "rename_collision"
+    assert payload["scan"] == "complete"
+    wire_collisions = [{**c, "uri": os.path.normcase(PathUtils.uri_to_path(c["uri"]))} for c in payload["collisions"]]
+    expected_collisions = [{**c, "uri": os.path.normcase(str(target))} for c in expected_wire]
+    assert wire_collisions == expected_collisions
+
+    (refusal,) = decoded_refusals
+    assert refusal.code == "rejected"
+    assert refusal.reason_code == "rename_collision"
+    assert refusal.scan == "complete"
+    assert refusal.dropped_collisions == ()
+    assert len(refusal.collisions) == len(expected_decoded)
+    for collision, (tag, coords) in zip(refusal.collisions, expected_decoded, strict=True):
+        start_line, start_col, end_line, end_col = coords
+        expected_range = NavigationRange(
+            start=NavigationPosition(line=start_line, character=start_col),
+            end=NavigationPosition(line=end_line, character=end_col),
+        )
+        if tag == "bare":
+            assert isinstance(collision, RenameCollision)
+            assert collision.kind == "shadows_bare_reference"
+            assert collision.relative_path == "demo.m"
+            assert collision.range == expected_range
+            assert collision.related_path is None
+            assert collision.message == "The rename would change an existing unqualified reference."
+        else:
+            assert isinstance(collision, RenameFunctionConflict)
+            assert collision.kind == "function_conflict"
+            assert collision.function_kind == tag
+            assert collision.relative_path == "demo.m"
+            assert collision.range == expected_range
+            assert collision.message == MatlabMutationRefusal._FUNCTION_EXPLANATIONS[tag]
+
+    assert rendered == expected_message

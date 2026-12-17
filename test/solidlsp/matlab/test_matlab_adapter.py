@@ -18,6 +18,7 @@ from solidlsp.ls import (
     MutationPlanToken,
     MutationSynced,
     RenameCollision,
+    RenameFunctionConflict,
     RenameRefusal,
     RenameResourceConflict,
     SafeDeleteRefusal,
@@ -350,7 +351,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 43}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 44}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -2813,6 +2814,162 @@ def test_rename_resource_conflict_rejects_invalid_fields() -> None:
         RenameResourceConflict(relative_path="freshName.m", causes=cast(Any, ["destination_exists"]), message="Conflict.")
 
 
+def test_rename_function_conflict_rejects_invalid_fields() -> None:
+    """Function conflict values require a valid kind, function kind, non-blank path/message and range."""
+    valid = {
+        "relative_path": "demo.m",
+        "function_kind": "local",
+        "range": NavigationRange(start=NavigationPosition(line=5, character=9), end=NavigationPosition(line=5, character=14)),
+        "message": "A local function uses this name.",
+    }
+    conflict = RenameFunctionConflict(**valid)
+    assert conflict.kind == "function_conflict"
+
+    with pytest.raises(ValueError, match="kind 'function_conflict'"):
+        RenameFunctionConflict(**valid, kind="other")
+    for bad_function_kind in ("unknown", "", None):
+        with pytest.raises(ValueError, match="function_kind 'primary', 'local' or 'nested'"):
+            RenameFunctionConflict(**{**valid, "function_kind": bad_function_kind})
+    with pytest.raises(ValueError, match="non-blank relative path"):
+        RenameFunctionConflict(**{**valid, "relative_path": "  "})
+    with pytest.raises(ValueError, match="non-blank message"):
+        RenameFunctionConflict(**{**valid, "message": " "})
+    with pytest.raises(ValueError, match="NavigationRange"):
+        RenameFunctionConflict(**{**valid, "range": None})
+    with pytest.raises(ValueError, match="cannot follow end"):
+        NavigationRange(start=NavigationPosition(line=5, character=14), end=NavigationPosition(line=5, character=9))
+
+
+def test_matlab_rename_function_conflicts_reject_retired_and_malformed_records_before_admission(tmp_path: pathlib.Path) -> None:
+    """Retired v43 function kinds and malformed function_conflict records fail even inside ignored folders."""
+    ls, server, root = _setup_mutation_server(tmp_path)
+    target = root / "demo.m"
+    target.write_bytes(b"function demo()\nend\n")
+    ignored = root / "ignored" / "taken.m"
+    ignored.parent.mkdir()
+    ignored.write_bytes(b"function taken()\nend\n")
+    cast(Any, ls).is_ignored_path = lambda path, **_kwargs: pathlib.Path(path).parts[0] == "ignored"
+    base: dict[str, Any] = {
+        "outcome": "refused",
+        "code": "rejected",
+        "reasonCode": "rename_collision",
+        "scan": "complete",
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+        "blockingSites": [],
+    }
+    valid_range = {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 14}}
+    malformed: list[dict[str, Any]] = [
+        {"uri": ignored.as_uri(), "kind": "primary_function_collision", "range": valid_range},
+        {"uri": ignored.as_uri(), "kind": "local_function_collision"},
+        {"uri": ignored.as_uri(), "kind": "nested_function_collision"},
+        {"kind": "function_conflict", "uri": ignored.as_uri(), "functionKind": "local"},
+        {"kind": "function_conflict", "uri": ignored.as_uri(), "range": valid_range},
+        {"kind": "function_conflict", "uri": ignored.as_uri(), "functionKind": "unknown", "range": valid_range},
+        {"kind": "function_conflict", "uri": ignored.as_uri(), "functionKind": "local", "range": valid_range, "message": "Extra"},
+        {
+            "kind": "function_conflict",
+            "uri": ignored.as_uri(),
+            "functionKind": "local",
+            "range": {"start": {"line": 0, "character": 14}, "end": {"line": 0, "character": 9}},
+        },
+    ]
+    for collision in malformed:
+        server.send_request.return_value = {**base, "collisions": [collision]}
+        with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation response"):
+            ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, target.name), "taken")
+
+
+def test_matlab_rename_function_conflicts_admit_each_path_once(tmp_path: pathlib.Path) -> None:
+    """Function conflicts admit one path per record and only add coordinate headings when a shown example is ranged."""
+    from serena.code_editor import LanguageServerCodeEditor
+
+    ls, server, root = _setup_mutation_server(tmp_path)
+    target = root / "demo.m"
+    target.write_bytes(b"function demo()\nend\n")
+    ignored = root / "ignored" / "taken.m"
+    ignored.parent.mkdir()
+    ignored.write_bytes(b"function taken()\nend\n")
+    cast(Any, ls).is_ignored_path = lambda path, **_kwargs: pathlib.Path(path).parts[0] == "ignored"
+    for index in range(5):
+        (root / f"+pkg{index}").mkdir()
+
+    records: list[dict[str, Any]] = [
+        {
+            "kind": "function_conflict",
+            "functionKind": "local",
+            "uri": target.as_uri(),
+            "range": {"start": {"line": 5, "character": 9}, "end": {"line": 5, "character": 14}},
+        },
+        {
+            "kind": "function_conflict",
+            "functionKind": "nested",
+            "uri": target.as_uri(),
+            "range": {"start": {"line": 4, "character": 13}, "end": {"line": 4, "character": 18}},
+        },
+        {
+            "kind": "function_conflict",
+            "functionKind": "local",
+            "uri": ignored.as_uri(),
+            "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 14}},
+        },
+    ]
+    server.send_request.return_value = {
+        "outcome": "refused",
+        "code": "rejected",
+        "reasonCode": "rename_collision",
+        "scan": "complete",
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+        "blockingSites": [],
+        "collisions": records,
+    }
+    result = ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, target.name), "taken")
+    assert isinstance(result, RenameRefusal)
+    assert result.dropped_collisions == ("ignored_path",)
+    assert len(result.collisions) == 2
+    for collision, function_kind, line, char, end_char, message in zip(
+        result.collisions,
+        ("local", "nested"),
+        (5, 4),
+        (9, 13),
+        (14, 18),
+        ("A local function uses this name.", "A nested function uses this name."),
+        strict=True,
+    ):
+        assert isinstance(collision, RenameFunctionConflict)
+        assert collision.kind == "function_conflict"
+        assert collision.function_kind == function_kind
+        assert collision.relative_path == "demo.m"
+        assert collision.range == NavigationRange(
+            start=NavigationPosition(line=line, character=char),
+            end=NavigationPosition(line=line, character=end_char),
+        )
+        assert collision.message == message
+
+    rendered = LanguageServerCodeEditor._format_mutation_refusal("helper", result)
+    assert rendered == (
+        "Cannot safely rename helper (rejected). The proposed name conflicts with existing code.\n"
+        "Collisions (3) hidden=1 by zero-based line and UTF-16 column\n"
+        "[local_function] demo.m:5:9 A local function uses this name.\n"
+        "[nested_function] demo.m:4:13 A nested function uses this name."
+    )
+
+    # a ranged record outside the first five displayed examples does not add the coordinate heading
+    resource_records = [
+        {"kind": "resource_conflict", "uri": (root / f"+pkg{index}").as_uri(), "causes": ["destination_exists"]} for index in range(5)
+    ]
+    server.send_request.return_value = {**server.send_request.return_value, "collisions": [*resource_records, records[0]]}
+    limited = ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, target.name), "taken")
+    assert isinstance(limited, RenameRefusal)
+    limited_message = LanguageServerCodeEditor._format_mutation_refusal("helper", limited)
+    assert "Collisions (6)\n" in limited_message
+    assert "zero-based line" not in limited_message
+    assert "demo.m:5:9" not in limited_message
+
+
 def test_matlab_rename_resource_conflicts_reject_malformed_records_before_admission(tmp_path: pathlib.Path) -> None:
     """Standalone v42 filesystem kinds and malformed resource records fail even inside ignored folders."""
     ls, server, root = _setup_mutation_server(tmp_path)
@@ -2883,7 +3040,7 @@ def test_matlab_rename_resource_conflicts_admit_each_path_once_and_limit_visible
     records.append(
         {
             "uri": (root / "competitor.m").as_uri(),
-            "kind": "primary_function_collision",
+            "kind": "import_collision",
             "range": {"start": {"line": 3, "character": 9}, "end": {"line": 3, "character": 18}},
             "relatedUri": (root / "+pkg5").as_uri(),
         }
@@ -2917,13 +3074,13 @@ def test_matlab_rename_resource_conflicts_admit_each_path_once_and_limit_visible
     assert ordinary.related_path == "+pkg5"
 
     rendered = LanguageServerCodeEditor._format_mutation_refusal("demo", result)
-    assert "Collisions (8) hidden=1 by zero-based line" in rendered
+    assert "Collisions (8) hidden=1 by zero-based line and UTF-16 column" in rendered
     lines = rendered.splitlines()[2:]
     assert len(lines) == 5
     assert lines[0] == "[destination_exists] +pkg0 The destination already exists."
     assert lines[1] == "[filesystem_shadowing] +pkg1 The destination conflicts with an existing file or folder."
     assert lines[2] == "[destination_exists, filesystem_shadowing] +pkg2 The destination exists and shadows the proposed name."
-    assert lines[3] == "[primary_function_collision] competitor.m:3 (also +pkg5) The name conflicts with the primary function."
+    assert lines[3] == "[import_collision] competitor.m:3:9 (also +pkg5) An explicit import uses this name."
     assert lines[4] == "[destination_exists] +pkg3 The destination already exists."
     assert "freshName" not in rendered and "file://" not in rendered
 
