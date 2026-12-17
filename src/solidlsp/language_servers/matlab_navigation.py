@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, get_args
 from urllib.parse import unquote, urlparse
 
-from solidlsp.language_servers.matlab_diagnostics import MatlabCandidateDiagnostics, MatlabFileDiagnostics
+from solidlsp.language_servers.matlab_diagnostics import MatlabCandidateDiagnostics, MatlabEvidencePaths, MatlabFileDiagnostics
 from solidlsp.language_servers.matlab_navigation_files import (
     MatlabNavigationEntity,
     MatlabNavigationFiles,
@@ -1191,7 +1191,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
         # admit diagnostic metadata separately from confirmed matches
         diagnostics = MatlabFileDiagnostics.admit(self._ls, analysis.failed_files, analysis.skipped_files)
-        candidates = MatlabCandidateDiagnostics.admit(self._ls, unresolved_candidates)
+        paths = MatlabEvidencePaths(self._ls, snapshots=admission.snapshots, rejected=admission.rejected)
+        candidates = MatlabCandidateDiagnostics.admit(paths=paths, candidates=unresolved_candidates)
 
         # share verified text and owner bodies within each admitted revision
         for group in files.groups:

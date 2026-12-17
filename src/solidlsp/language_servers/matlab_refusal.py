@@ -8,8 +8,12 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast, get_args
 
-from solidlsp.language_servers.matlab_diagnostics import MatlabCandidateDiagnostics, MatlabFileDiagnostics
-from solidlsp.language_servers.matlab_mutation_policy import MatlabMutationPolicy
+from solidlsp.language_servers.matlab_diagnostics import (
+    MatlabCandidateDiagnostics,
+    MatlabEvidencePath,
+    MatlabEvidencePaths,
+    MatlabFileDiagnostics,
+)
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls import (
     BlockingSite,
@@ -191,7 +195,6 @@ class MatlabMutationRefusal:
     def __init__(self, ls: MatlabLanguageServer, method: str) -> None:
         self._ls = ls
         self._method = method
-        self._policy = MatlabMutationPolicy(ls)
 
     @classmethod
     def indexing_disabled(cls, operation: Literal["rename", "safeDelete"]) -> RenameRefusal | SafeDeleteRefusal:
@@ -342,24 +345,28 @@ class MatlabMutationRefusal:
             raise self._invalid("conflict does not apply to this operation")
 
         # count an excluded collision once even when it names two files
+        paths = MatlabEvidencePaths(self._ls)
         files = MatlabFileDiagnostics.admit(self._ls, failed, skipped)
-        candidates = MatlabCandidateDiagnostics.admit(self._ls, unresolved)
+        candidates = MatlabCandidateDiagnostics.admit(paths=paths, candidates=unresolved)
         dropped_sites: list[DroppedLocationReason] = []
         dropped_collisions: list[DroppedLocationReason] = []
         blockers: list[BlockingSite] = []
         collisions: list[RenameSiteConflict | RenameDestinationConflict | RenameResourceConflict | RenameBindingConflict] = []
         for site in sites:
-            path, rejection = self._policy.diagnostic_path(site.uri, require_exists=True)
-            if rejection is not None or path is None:
-                dropped_sites.append(rejection or "invalid_item")
+            decision = paths.resolve(site.uri)
+            if not isinstance(decision, MatlabEvidencePath):
+                dropped_sites.append(decision)
                 continue
-            blockers.append(BlockingSite(relative_path=path, range=site.range, role=site.role, expression=site.expression))
+            blockers.append(
+                BlockingSite(relative_path=decision.relative_path, range=site.range, role=site.role, expression=site.expression)
+            )
 
         for conflict in conflicts:
-            path, rejection = self._policy.diagnostic_path(conflict.uri, require_exists=True)
-            if rejection is not None or path is None:
-                dropped_collisions.append(rejection or "invalid_item")
+            decision = paths.resolve(conflict.uri)
+            if not isinstance(decision, MatlabEvidencePath):
+                dropped_collisions.append(decision)
                 continue
+            path = decision.relative_path
             if isinstance(conflict, _ResourceConflict):
                 collisions.append(
                     RenameResourceConflict(
@@ -381,10 +388,11 @@ class MatlabMutationRefusal:
                 continue
             related = None
             if conflict.related_uri is not None:
-                related, rejection = self._policy.diagnostic_path(conflict.related_uri, require_exists=True)
-                if rejection is not None or related is None:
-                    dropped_collisions.append(rejection or "invalid_item")
+                related_decision = paths.resolve(conflict.related_uri)
+                if not isinstance(related_decision, MatlabEvidencePath):
+                    dropped_collisions.append(related_decision)
                     continue
+                related = related_decision.relative_path
             if isinstance(conflict, _SiteConflict):
                 collisions.append(
                     RenameSiteConflict(

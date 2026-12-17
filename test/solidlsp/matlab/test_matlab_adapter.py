@@ -2803,6 +2803,82 @@ def test_matlab_refusal_admits_blocking_sites_and_counts_hidden_sites_separately
         assert rendered.count("[identifier] visible.m:0:") == 5
 
 
+def test_matlab_refusal_rechecks_visibility_between_requests(tmp_path: pathlib.Path) -> None:
+    """Apply the current project visibility rules to every consecutive refusal."""
+    from serena.code_editor import LanguageServerCodeEditor
+
+    ls, server, root = _setup_mutation_server(tmp_path)
+    target = root / "foo.m"
+    target.write_bytes(b"function foo()\nend\n")
+    caller = root / "useSetup.m"
+    caller.write_bytes(b"run('setup.m')\nfoo(1)\n")
+    ignored = False
+    cast(Any, ls).is_ignored_path = lambda path, **_kwargs: ignored and str(path).replace("\\", "/") == caller.name
+
+    candidate_range = {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 10}}
+    blocker_range = {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 3}}
+    server.send_request.return_value = {
+        "outcome": "refused",
+        "code": "partial",
+        "reasonCode": "references_incomplete",
+        "scan": "partial",
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [
+            {
+                "uri": caller.as_uri(),
+                "range": candidate_range,
+                "expression": "setup.m",
+                "causeCode": "script_target_unresolved",
+            }
+        ],
+        "blockingSites": [{"uri": caller.as_uri(), "range": blocker_range, "role": "identifier"}],
+    }
+    planner = ls.get_authoritative_mutations()
+    target_position = _mutation_position(ls, target.name)
+
+    def request_refusal() -> SafeDeleteRefusal:
+        result = planner.plan_safe_delete(target_position)
+        assert isinstance(result, SafeDeleteRefusal)
+        assert result.code == "partial"
+        assert result.reason_code == "references_incomplete"
+        assert result.scan == "partial"
+        return result
+
+    visible = request_refusal()
+    (visible_candidate,) = visible.unresolved_candidates
+    (visible_blocker,) = visible.blocking_sites
+    expected_candidate_range = NavigationRange(start=NavigationPosition(line=0, character=4), end=NavigationPosition(line=0, character=10))
+    expected_blocker_range = NavigationRange(start=NavigationPosition(line=1, character=0), end=NavigationPosition(line=1, character=3))
+    assert visible_candidate.relative_path == caller.name
+    assert visible_candidate.cause_code == "script_target_unresolved"
+    assert visible_candidate.expression == "setup.m"
+    assert visible_candidate.range == expected_candidate_range
+    assert visible_blocker.relative_path == caller.name
+    assert visible_blocker.range == expected_blocker_range
+
+    ignored = True
+    hidden = request_refusal()
+    assert hidden.unresolved_candidates == ()
+    assert hidden.blocking_sites == ()
+    assert [(drop.kind, drop.reason) for drop in hidden.dropped_diagnostics] == [("unresolved_candidates", "ignored_path")]
+    assert hidden.dropped_sites == ("ignored_path",)
+    message = LanguageServerCodeEditor._format_mutation_refusal("foo", hidden)
+    assert "Unresolved candidates (1) hidden=1" in message
+    assert "Blocking references (1) hidden=1" in message
+    assert caller.name not in message
+    assert "setup.m" not in message
+
+    ignored = False
+    restored = request_refusal()
+    (restored_candidate,) = restored.unresolved_candidates
+    (restored_blocker,) = restored.blocking_sites
+    assert restored_candidate.relative_path == caller.name
+    assert restored_candidate.range == expected_candidate_range
+    assert restored_blocker.relative_path == caller.name
+    assert restored_blocker.range == expected_blocker_range
+
+
 @pytest.mark.parametrize(
     "bad_sites",
     [

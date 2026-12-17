@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, cast
 
@@ -21,6 +21,7 @@ from solidlsp.navigation import (
 
 if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+    from solidlsp.symbol_source import SymbolSourceSnapshot
 
 
 class MatlabDiagnosticScope(Protocol):
@@ -29,6 +30,50 @@ class MatlabDiagnosticScope(Protocol):
     def diagnostic_rejection(self, absolute_path: str, relative_path: str) -> DroppedLocationReason | None:
         """Apply scope and project rules to a normalized diagnostic path."""
         ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class MatlabEvidencePath:
+    """An admitted relative path in one response."""
+
+    relative_path: str
+
+
+_EvidencePathDecision = MatlabEvidencePath | DroppedLocationReason
+
+
+class MatlabEvidencePaths:
+    """Own exact-URI project admission decisions for one response."""
+
+    def __init__(
+        self,
+        ls: MatlabLanguageServer,
+        *,
+        snapshots: Mapping[str, SymbolSourceSnapshot] | None = None,
+        rejected: Mapping[str, DroppedLocationReason] | None = None,
+    ) -> None:
+        self._ls = ls
+        self._snapshots = snapshots if snapshots is not None else {}
+        self._rejected = rejected if rejected is not None else {}
+        self._decisions: dict[str, _EvidencePathDecision] = {}
+
+    def resolve(self, uri: str) -> _EvidencePathDecision:
+        """Return the response-local admission decision for an exact file URI."""
+        if (cached := self._decisions.get(uri)) is not None:
+            return cached
+
+        # borrow decisions already made during source admission
+        if (snapshot := self._snapshots.get(uri)) is not None:
+            decision: _EvidencePathDecision = MatlabEvidencePath(relative_path=snapshot.relative_path)
+        elif (rejection := self._rejected.get(uri)) is not None:
+            decision = rejection
+        else:
+            # decide previously unseen evidence through the existing project rules
+            _, path, reason = self._ls._normalize_workspace_file_uri(uri, require_exists=True)
+            decision = MatlabEvidencePath(relative_path=path) if reason is None and path is not None else reason or "invalid_item"
+
+        self._decisions[uri] = decision
+        return decision
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -129,14 +174,14 @@ class MatlabCandidateDiagnostics:
         return cast(ReferenceCandidateCause, raw)
 
     @classmethod
-    def admit(cls, ls: MatlabLanguageServer, candidates: Sequence[NavigationUnresolvedCandidate]) -> MatlabCandidateDiagnostics:
+    def admit(cls, *, paths: MatlabEvidencePaths, candidates: Sequence[NavigationUnresolvedCandidate]) -> MatlabCandidateDiagnostics:
         """Apply project rules before retaining a candidate's expression and explanation."""
         admitted: list[NavigationUnresolvedCandidate] = []
         dropped: list[DroppedNavigationDiagnostic] = []
         for candidate in candidates:
-            _absolute, path, reason = ls._normalize_workspace_file_uri(candidate.uri, require_exists=True)
-            if reason is not None or path is None:
-                dropped.append(DroppedNavigationDiagnostic(kind="unresolved_candidates", reason=reason or "invalid_item"))
+            decision = paths.resolve(candidate.uri)
+            if not isinstance(decision, MatlabEvidencePath):
+                dropped.append(DroppedNavigationDiagnostic(kind="unresolved_candidates", reason=decision))
                 continue
-            admitted.append(replace(candidate, relative_path=path))
+            admitted.append(replace(candidate, relative_path=decision.relative_path))
         return cls(admitted=tuple(admitted), dropped=tuple(dropped))

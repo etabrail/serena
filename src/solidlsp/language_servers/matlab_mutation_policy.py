@@ -20,7 +20,6 @@ from solidlsp.ls import (
 )
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import PathUtils
-from solidlsp.navigation import DroppedLocationReason
 
 if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
@@ -55,11 +54,6 @@ class MatlabMutationPolicy:
 
     def __init__(self, ls: MatlabLanguageServer) -> None:
         self._ls = ls
-
-    def diagnostic_path(self, uri: str, *, require_exists: bool) -> tuple[str | None, DroppedLocationReason | None]:
-        """Admit a diagnostic using the rules of the workspace folder that contains it."""
-        _, path, reason = self._ls._normalize_workspace_file_uri(uri, require_exists=require_exists)
-        return path, reason
 
     def _resource_allowed(self, path: Path, *, directory: bool) -> bool:
         # apply project trust before checking lexical ignore patterns
@@ -169,7 +163,7 @@ class MatlabMutationPolicy:
 
         admitted: dict[str, str] = {}
         for uri in seen.values():
-            path, rejection = self.diagnostic_path(uri, require_exists=False)
+            _, path, rejection = self._ls._normalize_workspace_file_uri(uri, require_exists=False)
             if rejection is None and path is not None:
                 admitted[uri] = path
         return reasons[code], admitted, len(uris) - len(admitted)
