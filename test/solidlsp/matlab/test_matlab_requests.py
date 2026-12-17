@@ -114,8 +114,7 @@ def _empty_symbol_query() -> dict[str, Any]:
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": [],
-        "symbols": [],
-        "sources": [],
+        "files": [],
         "failedFiles": [],
         "skippedFiles": [],
     }
@@ -151,12 +150,46 @@ def test_symbol_query_preserves_one_independent_limitation(tmp_path: Path, limit
         {"skippedFiles": ["file:///workspace/main.m", "file:///workspace/%6Dain.m"]},
         {"failedFiles": ["file:///workspace/main.m"], "skippedFiles": ["file:///workspace/%6Dain.m"]},
         {"outcome": "unsupported", "code": "not_indexed"},
+        # v37 flat payloads, hybrid v37/v38 payloads and URI-bearing v38 symbols are rejected before admission
+        {"symbols": [], "sources": []},
+        {"files": [], "sources": []},
+        {
+            "files": [
+                {"revision": {"uri": "file:///workspace/main.m", "lifecycleState": "closed", "rawByteSha256": "0" * 64}, "symbols": []}
+            ]
+        },
+        {
+            "matchedRootIds": ["s1"],
+            "files": [
+                {
+                    "revision": {"uri": "file:///workspace/main.m", "lifecycleState": "closed", "rawByteSha256": "0" * 64},
+                    "symbols": [
+                        {
+                            "id": "s1",
+                            "name": "main",
+                            "kind": 12,
+                            "uri": "file:///workspace/main.m",
+                            "namePath": "main",
+                            "containerName": "",
+                            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 9}},
+                            "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}},
+                        }
+                    ],
+                }
+            ],
+        },
     ],
 )
 def test_symbol_query_rejects_inconsistent_coverage(tmp_path: Path, overrides: dict[str, Any]) -> None:
     """Reject unrecognized or conflicting server evidence before reporting coverage."""
     ls, server, _ = _setup_refs_with_status_server(tmp_path)
-    server.send_request.return_value = {**_empty_symbol_query(), **overrides}
+    (tmp_path / "main.m").write_bytes(b"function main()\nend\n")
+    if "symbols" in overrides and "files" not in overrides:
+        # a flat v37 response has neither top-level field in v38
+        payload = {k: v for k, v in _empty_symbol_query().items() if k != "files"} | overrides
+    else:
+        payload = {**_empty_symbol_query(), **overrides}
+    server.send_request.return_value = payload
     with pytest.raises(SolidLSPException):
         ls.request_symbol_query(SymbolQuery(scope_kind="workspace", selector=SymbolQueryAllSelector()))
 
@@ -209,45 +242,48 @@ def test_symbol_query_rejects_two_paths_to_one_admitted_file(tmp_path: Path) -> 
     _link_directory(alias, src)
     records = [_make_closed_source_record(file), _make_closed_source_record(alias / "demo.m")]
     location = {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}}
-    server.send_request.return_value = {
+    groups = [
+        {
+            "revision": record,
+            "symbols": [
+                {
+                    "id": str(index),
+                    "kind": 12,
+                    "name": "demo",
+                    "namePath": "demo",
+                    "containerName": "",
+                    "range": location,
+                    "selectionRange": location,
+                }
+            ],
+        }
+        for index, record in enumerate(records)
+    ]
+    response: dict[str, Any] = {
         "outcome": "analyzed",
         "limitations": [],
         "scopeKind": "workspace",
         "view": "physical",
         "matchedRootIds": ["0", "1"],
-        "symbols": [
-            {
-                "id": str(index),
-                "uri": record["uri"],
-                "kind": 12,
-                "name": "demo",
-                "namePath": "demo",
-                "containerName": "",
-                "range": location,
-                "selectionRange": location,
-            }
-            for index, record in enumerate(records)
-        ],
-        "sources": records,
+        "files": groups,
         "failedFiles": [],
         "skippedFiles": [],
     }
+    server.send_request.return_value = response
     query = SymbolQuery(scope_kind="workspace", selector=SymbolQueryAllSelector(), view="physical")
     with pytest.raises(SolidLSPException, match="duplicate source"):
         ls.request_symbol_query(query)
 
     # Each file is admissible on its own. Combining the two results must still reject the alias.
-    response = server.send_request.return_value
     results = []
-    for symbol, record in zip(response["symbols"], records, strict=True):
-        server.send_request.return_value = {**response, "matchedRootIds": [symbol["id"]], "symbols": [symbol], "sources": [record]}
+    for group in groups:
+        server.send_request.return_value = {**response, "matchedRootIds": [group["symbols"][0]["id"]], "files": [group]}
         results.append(ls.request_symbol_query(query))
     first, second = results
     combined = replace(
         first,
         matched_root_ids=first.matched_root_ids + second.matched_root_ids,
-        symbols=first.symbols + second.symbols,
-        sources=first.sources + second.sources,
+        files=first.files + second.files,
     )
     with pytest.raises(StaleSymbolSourceError):
         ls.materialize_symbol_query_result(combined, include_body=False)

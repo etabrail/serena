@@ -85,7 +85,7 @@ log = logging.getLogger(__name__)
 
 # Environment variable for MATLAB installation path
 MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
-MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 37
+MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 38
 
 
 class MatlabLanguageServer(SolidLanguageServer):
@@ -832,29 +832,25 @@ class MatlabLanguageServer(SolidLanguageServer):
         server-supplied ``name_path`` and ``qualified_name``, immutable source snapshots,
         requested per-root depth bounds, and non-reparented external logical children.
         """
-        by_id: dict[str, CatalogSymbolRecord] = {rec.id: rec for rec in result.symbols}
-        sources_by_uri = MatlabSourceTable.index_snapshots(result.sources)
+        MatlabSourceTable.index_files(result.files)
+        by_id: dict[str, tuple[CatalogSymbolRecord, SymbolSourceSnapshot]] = {}
+        for group in result.files:
+            for rec in group.symbols:
+                if rec.id in by_id:
+                    raise StaleSymbolSourceError(f"Duplicate catalog symbol id {rec.id!r}.")
+                by_id[rec.id] = (rec, group.snapshot)
         views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView] = {}
         max_depth = max(0, int(result.depth))
 
-        def _require_source(rec: CatalogSymbolRecord) -> SymbolSourceSnapshot:
-            src = sources_by_uri.get(rec.uri)
-            if src is None:
-                raise StaleSymbolSourceError(f"Missing admitted source snapshot for symbol {rec.name_path!r} ({rec.uri}).")
-            if src.absolute_path != rec.absolute_path or src.relative_path != rec.relative_path:
-                raise StaleSymbolSourceError(f"Source path does not match symbol {rec.name_path!r} ({rec.uri}).")
-            return src
-
         def _build_node(rec_id: str, visited: frozenset[str], remaining_depth: int) -> ls_types.UnifiedSymbolInformation:
-            rec = by_id[rec_id]
-            src = _require_source(rec)
+            rec, src = by_id[rec_id]
             node = ls_types.UnifiedSymbolInformation(
                 name=rec.name,
                 kind=rec.kind,
                 range=rec.range,
                 selectionRange=rec.selection_range,
                 location=ls_types.Location(
-                    uri=rec.uri,
+                    uri=src.uri,
                     range=rec.range,
                     absolutePath=src.absolute_path,
                     relativePath=src.relative_path,
@@ -881,21 +877,24 @@ class MatlabLanguageServer(SolidLanguageServer):
             if remaining_depth <= 0 or rec.child_ids is None:
                 return node
 
-            rec_norm_path = self._norm_platform_path(rec.absolute_path) if rec.absolute_path else None
             for cid in rec.child_ids:
                 if cid not in by_id or cid in visited:
                     continue
-                child_rec = by_id[cid]
+                _, child_src = by_id[cid]
                 child_node = _build_node(cid, visited | {cid}, remaining_depth - 1)
-                child_norm_path = self._norm_platform_path(child_rec.absolute_path) if child_rec.absolute_path else None
                 # attach parent links only within the same physical file so external logical members keep their physical identity
-                if rec_norm_path is not None and child_norm_path == rec_norm_path:
+                if child_src is src:
                     child_node["parent"] = node
                 node["children"].append(child_node)
 
             return node
 
-        return [_build_node(rid, frozenset({rid}), max_depth) for rid in result.matched_root_ids if rid in by_id]
+        nodes: list[ls_types.UnifiedSymbolInformation] = []
+        for rid in result.matched_root_ids:
+            if rid not in by_id:
+                raise StaleSymbolSourceError(f"Missing admitted source snapshot for matched root {rid!r}.")
+            nodes.append(_build_node(rid, frozenset({rid}), max_depth))
+        return nodes
 
     def request_rename_symbol_edit(
         self,

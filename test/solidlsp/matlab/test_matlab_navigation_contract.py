@@ -3540,11 +3540,11 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
     with pytest.raises(SolidLSPException, match=f"Invalid {method} response: .*disallowed keys \\['uri'\\]"):
         call(ls)
 
-    # 3. A v36 peer cannot negotiate a v37 session.
-    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 37
-    with pytest.raises(SolidLSPException, match="expected exact version 37"):
+    # 3. A v36 peer cannot negotiate a v38 session.
+    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 38
+    with pytest.raises(SolidLSPException, match="expected exact version 38"):
         MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 36}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 37}})},
             index_workspace=True,
         )
 

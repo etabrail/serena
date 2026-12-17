@@ -7,12 +7,15 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Iterable, KeysView
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import unquote, urlsplit
 
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
 from solidlsp.ls_utils import PathUtils
 from solidlsp.symbol_source import DiskSourceEvidence, OpenSourceEvidence, SymbolSourceEvidence, SymbolSourceSnapshot
+
+if TYPE_CHECKING:
+    from solidlsp.ls import SymbolQueryFile
 
 
 class MatlabSourceTable:
@@ -42,11 +45,12 @@ class MatlabSourceTable:
         return cls.file_key(uri)
 
     @classmethod
-    def index_snapshots(cls, snapshots: Iterable[SymbolSourceSnapshot]) -> dict[str, SymbolSourceSnapshot]:
-        """Check the file bindings of a supplied result before displaying metadata or reading bodies."""
+    def index_files(cls, files: Iterable[SymbolQueryFile]) -> dict[str, SymbolSourceSnapshot]:
+        """Check the file bindings of supplied query groups before displaying metadata or reading bodies."""
         by_uri: dict[str, SymbolSourceSnapshot] = {}
         seen: set[str] = set()
-        for snapshot in snapshots:
+        for group in files:
+            snapshot = group.snapshot
             try:
                 key = cls.checked_file_key(snapshot.uri)
                 if key != os.path.normcase(os.path.normpath(snapshot.absolute_path)):
@@ -54,7 +58,7 @@ class MatlabSourceTable:
                 key = cls._local_key(snapshot.absolute_path)
             except (ValueError, OSError) as exc:
                 raise StaleSymbolSourceError(f"Invalid source snapshot for {snapshot.uri!r}: {exc}") from exc
-            if key in seen:
+            if key in seen or snapshot.uri in by_uri:
                 raise StaleSymbolSourceError(f"Multiple source snapshots for the same file {snapshot.uri!r}.")
             seen.add(key)
             by_uri[snapshot.uri] = snapshot

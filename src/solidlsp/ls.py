@@ -545,34 +545,42 @@ class SymbolQuery:
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class CatalogSymbolRecord:
-    """A projected symbol declaration returned by an authoritative server-owned symbol query."""
+    """A projected symbol declaration physically owned by its enclosing :class:`SymbolQueryFile`."""
 
     id: str
     name: str
     kind: ls_types.SymbolKind
-    uri: str
     name_path: str
     range: ls_types.Range
     selection_range: ls_types.Range
-    relative_path: str | None = None
-    absolute_path: str | None = None
     qualified_name: str | None = None
     container_name: str = ""
     overload_index: int | None = None
     child_ids: tuple[str, ...] | None = None
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class SymbolQueryFile:
+    """A canonical file revision and the non-empty symbols physically owned by that file."""
+
+    snapshot: SymbolSourceSnapshot
+    symbols: tuple[CatalogSymbolRecord, ...]
+
+    def __post_init__(self) -> None:
+        if not self.symbols:
+            raise ValueError("SymbolQueryFile requires a non-empty symbols tuple.")
+
+
 @dataclasses.dataclass(kw_only=True)
 class SymbolQueryResult:
-    """Admitted symbol catalog and evidence for the requested view."""
+    """Admitted file-grouped symbol catalog and evidence for the requested view."""
 
     coverage: SymbolQueryCoverage = dataclasses.field(default_factory=SymbolQueryCoverage)
     scope_kind: SymbolQueryScopeKind = "workspace"
     view: SymbolQueryView = "logical"
     depth: int = 0
     matched_root_ids: list[str] = dataclasses.field(default_factory=list)
-    symbols: list[CatalogSymbolRecord] = dataclasses.field(default_factory=list)
-    sources: list[SymbolSourceSnapshot] = dataclasses.field(default_factory=list)
+    files: tuple[SymbolQueryFile, ...] = ()
 
 
 _ACTIVE_TRANSACTION_TOKEN: contextvars.ContextVar[str | None] = contextvars.ContextVar("solidlsp_active_transaction_token", default=None)

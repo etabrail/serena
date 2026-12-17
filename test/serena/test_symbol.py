@@ -2262,25 +2262,28 @@ class TestMatlabSourceRevisionEdits:
             "scopeKind": "file",
             "view": "physical",
             "matchedRootIds": ["s1"],
-            "symbols": [
+            "files": [
                 {
-                    "id": "s1",
-                    "name": name,
-                    "kind": int(SymbolKind.Function),
-                    "uri": file_path.as_uri(),
-                    "namePath": name,
-                    "containerName": "",
-                    "range": {
-                        "start": {"line": start_line, "character": start_col},
-                        "end": {"line": end_line, "character": end_col},
-                    },
-                    "selectionRange": {
-                        "start": {"line": start_line, "character": sel_start_col},
-                        "end": {"line": start_line, "character": sel_start_col + len(name)},
-                    },
+                    "revision": source_record,
+                    "symbols": [
+                        {
+                            "id": "s1",
+                            "name": name,
+                            "kind": int(SymbolKind.Function),
+                            "namePath": name,
+                            "containerName": "",
+                            "range": {
+                                "start": {"line": start_line, "character": start_col},
+                                "end": {"line": end_line, "character": end_col},
+                            },
+                            "selectionRange": {
+                                "start": {"line": start_line, "character": sel_start_col},
+                                "end": {"line": start_line, "character": sel_start_col + len(name)},
+                            },
+                        }
+                    ],
                 }
             ],
-            "sources": [source_record],
             "failedFiles": [],
             "skippedFiles": [],
         }
@@ -2824,7 +2827,7 @@ class TestMatlabSourceRevisionEdits:
         assert target_file.read_bytes() == expected_bytes
 
     def test_authoritative_symbol_missing_source_snapshot_fails_closed(self, tmp_path) -> None:
-        from solidlsp.ls import CatalogSymbolRecord, SymbolQueryResult
+        from solidlsp.ls import SymbolQueryResult
         from solidlsp.ls_exceptions import StaleSymbolSourceError
 
         target_file = tmp_path / "demo.m"
@@ -2833,26 +2836,13 @@ class TestMatlabSourceRevisionEdits:
 
         ls, _fake_transport, retriever, editor = self._build_matlab_edit_harness(tmp_path)
 
-        # 1. Materialization refuses a SymbolQueryResult whose symbol has no admitted source snapshot
+        # 1. Materialization refuses a SymbolQueryResult whose matched root has no admitted file group
         incomplete_result = SymbolQueryResult(
             scope_kind="file",
             view="physical",
             depth=0,
             matched_root_ids=["s1"],
-            symbols=[
-                CatalogSymbolRecord(
-                    id="s1",
-                    name="demo",
-                    kind=SymbolKind.Function,
-                    uri=target_file.as_uri(),
-                    relative_path="demo.m",
-                    absolute_path=str(target_file),
-                    name_path="demo",
-                    range={"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
-                    selection_range={"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}},
-                )
-            ],
-            sources=[],
+            files=(),
         )
         with pytest.raises(StaleSymbolSourceError, match="Missing admitted source snapshot"):
             ls.materialize_symbol_query_result(incomplete_result, include_body=False)

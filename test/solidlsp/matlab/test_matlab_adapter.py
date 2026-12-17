@@ -348,7 +348,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 37}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 38}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -4676,7 +4676,6 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
 
     def make_sym(
         sym_id: str,
-        p: pathlib.Path,
         name: str,
         *,
         kind: int = int(ls_types.SymbolKind.Function),
@@ -4689,7 +4688,6 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
             "id": sym_id,
             "name": name,
             "kind": kind,
-            "uri": p.as_uri(),
             "namePath": np,
             "containerName": "",
             "range": r0,
@@ -4719,6 +4717,19 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
             }
         return {"uri": p.as_uri(), "lifecycleState": "closed", "rawByteSha256": resolved_sha}
 
+    def make_file(
+        p: pathlib.Path,
+        symbols: list[dict[str, Any]],
+        *,
+        lifecycle_state: str = "closed",
+        open_version: int | None = None,
+        sha: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "revision": make_src(p, lifecycle_state=lifecycle_state, open_version=open_version, sha=sha),
+            "symbols": symbols,
+        }
+
     # File-scoped physical query succeeds even when index_workspace=False!
     mock_server.send_request.return_value = {
         "outcome": "analyzed",
@@ -4726,14 +4737,13 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "scopeKind": "file",
         "view": "physical",
         "matchedRootIds": ["s1"],
-        "symbols": [make_sym("s1", valid_file, "compile", qname="aa.compile")],
-        "sources": [make_src(valid_file, sha=valid_sha)],
+        "files": [make_file(valid_file, [make_sym("s1", "compile", qname="aa.compile")], sha=valid_sha)],
         "failedFiles": [],
         "skippedFiles": [],
     }
     file_res_disabled = ls.request_symbol_query(file_query)
     assert file_res_disabled.coverage.status == "complete"
-    assert len(file_res_disabled.symbols) == 1
+    assert [rec.name for group in file_res_disabled.files for rec in group.symbols] == ["compile"]
 
     # 3. Revision-checked body hydration on BOM+CRLF file & StaleSymbolSourceError on drift
     from solidlsp.symbol_source import DiskSourceEvidence, SymbolSourceSnapshot
@@ -4776,8 +4786,9 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "scopeKind": "file",
         "view": "physical",
         "matchedRootIds": ["s1"],
-        "symbols": [make_sym("s1", valid_file, "compile", qname="aa.compile")],
-        "sources": [make_src(valid_file, lifecycle_state="open", open_version=5, sha=open_sha)],
+        "files": [
+            make_file(valid_file, [make_sym("s1", "compile", qname="aa.compile")], lifecycle_state="open", open_version=5, sha=open_sha)
+        ],
         "failedFiles": [],
         "skippedFiles": [],
     }
@@ -4798,11 +4809,10 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": ["s1", "s2"],
-        "symbols": [
-            make_sym("s1", valid_file, "compile", qname="aa.compile"),
-            make_sym("s2", additional_file, "helper"),
+        "files": [
+            make_file(valid_file, [make_sym("s1", "compile", qname="aa.compile")], sha=valid_sha),
+            make_file(additional_file, [make_sym("s2", "helper")]),
         ],
-        "sources": [make_src(valid_file, sha=valid_sha), make_src(additional_file)],
         "failedFiles": [],
         "skippedFiles": [],
     }
@@ -4810,8 +4820,8 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     assert res_ok.coverage.status == "complete"
     assert res_ok.coverage.dropped_locations == ()
     assert res_ok.matched_root_ids == ["s1"]
-    assert len(res_ok.symbols) == 1
-    assert res_ok.symbols[0].qualified_name == "aa.compile"
+    assert len(res_ok.files) == 1
+    assert [rec.qualified_name for rec in res_ok.files[0].symbols] == ["aa.compile"]
 
     # Explicit directory scope inside additional_root IS admitted!
     add_dir_query = SymbolQuery(scope_kind="directory", scope_relative_path="extra", selector=SymbolQueryAllSelector())
@@ -4822,14 +4832,13 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "scopeKind": "directory",
         "view": "logical",
         "matchedRootIds": ["s2"],
-        "symbols": [make_sym("s2", additional_file, "helper")],
-        "sources": [make_src(additional_file)],
+        "files": [make_file(additional_file, [make_sym("s2", "helper")])],
         "failedFiles": [],
         "skippedFiles": [],
     }
     res_add_dir = ls.request_symbol_query(add_dir_query)
     assert res_add_dir.coverage.status == "complete"
-    assert len(res_add_dir.symbols) == 1
+    assert [rec.name for group in res_add_dir.files for rec in group.symbols] == ["helper"]
 
     # 5. Outcome mapping: complete empty, partial with diagnostics, unsupported, single-send ContentModified,
     # direct/wrapped TimeoutError, and fail-closed propagation for other LSP errors (InvalidParams, RequestCancelled)
@@ -4840,14 +4849,13 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": [],
-        "symbols": [],
-        "sources": [],
+        "files": [],
         "failedFiles": [],
         "skippedFiles": [],
     }
     res_empty = ls.request_symbol_query(ws_query)
     assert res_empty.coverage.status == "complete"
-    assert res_empty.symbols == []
+    assert res_empty.files == ()
 
     mock_server.send_request.return_value = {
         "outcome": "analyzed",
@@ -4855,8 +4863,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": [],
-        "symbols": [],
-        "sources": [],
+        "files": [],
         "failedFiles": [valid_file.as_uri()],
         "skippedFiles": [],
     }
@@ -4916,8 +4923,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["missing_id"],
-                "symbols": [],
-                "sources": [],
+                "files": [],
                 "failedFiles": [],
                 "skippedFiles": [],
             },
@@ -4931,8 +4937,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["s1"],
-                "symbols": [make_sym("s1", valid_file, "compile", child_ids=["dangling"])],
-                "sources": [make_src(valid_file)],
+                "files": [make_file(valid_file, [make_sym("s1", "compile", child_ids=["dangling"])])],
                 "failedFiles": [],
                 "skippedFiles": [],
             },
@@ -4946,11 +4951,15 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["s1"],
-                "symbols": [
-                    make_sym("s1", valid_file, "compile", child_ids=["s2", "s2"]),
-                    make_sym("s2", valid_file, "inner"),
+                "files": [
+                    make_file(
+                        valid_file,
+                        [
+                            make_sym("s1", "compile", child_ids=["s2", "s2"]),
+                            make_sym("s2", "inner"),
+                        ],
+                    )
                 ],
-                "sources": [make_src(valid_file)],
                 "failedFiles": [],
                 "skippedFiles": [],
             },
@@ -4964,8 +4973,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["s1"],
-                "symbols": [{**make_sym("s1", valid_file, "compile"), "childIds": None}],
-                "sources": [make_src(valid_file)],
+                "files": [make_file(valid_file, [{**make_sym("s1", "compile"), "childIds": None}])],
                 "failedFiles": [],
                 "skippedFiles": [],
             },
@@ -4979,8 +4987,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["s1"],
-                "symbols": [make_sym("s1", valid_file, "compile", child_ids=["s1"])],
-                "sources": [make_src(valid_file)],
+                "files": [make_file(valid_file, [make_sym("s1", "compile", child_ids=["s1"])])],
                 "failedFiles": [],
                 "skippedFiles": [],
             },
@@ -4994,11 +5001,15 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["s1", "s2"],
-                "symbols": [
-                    make_sym("s1", valid_file, "a", child_ids=["s2"]),
-                    make_sym("s2", valid_file, "b", child_ids=["s1"]),
+                "files": [
+                    make_file(
+                        valid_file,
+                        [
+                            make_sym("s1", "a", child_ids=["s2"]),
+                            make_sym("s2", "b", child_ids=["s1"]),
+                        ],
+                    )
                 ],
-                "sources": [make_src(valid_file)],
                 "failedFiles": [],
                 "skippedFiles": [],
             },
@@ -5012,12 +5023,16 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["s1", "s2"],
-                "symbols": [
-                    make_sym("s1", valid_file, "a", child_ids=["s3"]),
-                    make_sym("s2", valid_file, "b", child_ids=["s3"]),
-                    make_sym("s3", valid_file, "c"),
+                "files": [
+                    make_file(
+                        valid_file,
+                        [
+                            make_sym("s1", "a", child_ids=["s3"]),
+                            make_sym("s2", "b", child_ids=["s3"]),
+                            make_sym("s3", "c"),
+                        ],
+                    )
                 ],
-                "sources": [make_src(valid_file)],
                 "failedFiles": [],
                 "skippedFiles": [],
             },
@@ -5031,11 +5046,15 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["s1"],
-                "symbols": [
-                    make_sym("s1", valid_file, "compile"),
-                    make_sym("s_extra", valid_file, "unreachable"),
+                "files": [
+                    make_file(
+                        valid_file,
+                        [
+                            make_sym("s1", "compile"),
+                            make_sym("s_extra", "unreachable"),
+                        ],
+                    )
                 ],
-                "sources": [make_src(valid_file)],
                 "failedFiles": [],
                 "skippedFiles": [],
             },
@@ -5049,11 +5068,15 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["s1", "s2"],
-                "symbols": [
-                    make_sym("s1", valid_file, "compile", child_ids=["s2"]),
-                    make_sym("s2", valid_file, "inner"),
+                "files": [
+                    make_file(
+                        valid_file,
+                        [
+                            make_sym("s1", "compile", child_ids=["s2"]),
+                            make_sym("s2", "inner"),
+                        ],
+                    )
                 ],
-                "sources": [make_src(valid_file)],
                 "failedFiles": [],
                 "skippedFiles": [],
             },
@@ -5067,11 +5090,15 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["s1"],
-                "symbols": [
-                    make_sym("s1", valid_file, "compile", child_ids=["s2"]),
-                    make_sym("s2", valid_file, "inner", child_ids=[]),
+                "files": [
+                    make_file(
+                        valid_file,
+                        [
+                            make_sym("s1", "compile", child_ids=["s2"]),
+                            make_sym("s2", "inner", child_ids=[]),
+                        ],
+                    )
                 ],
-                "sources": [make_src(valid_file)],
                 "failedFiles": [],
                 "skippedFiles": [],
             },
@@ -5085,8 +5112,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
                 "scopeKind": "workspace",
                 "view": "logical",
                 "matchedRootIds": ["s1"],
-                "symbols": [make_sym("s1", valid_file, "compile")],
-                "sources": [make_src(valid_file)],
+                "files": [make_file(valid_file, [make_sym("s1", "compile")])],
                 "failedFiles": [],
                 "skippedFiles": [],
             },
@@ -5105,11 +5131,10 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": ["s1", "s_ign"],
-        "symbols": [
-            make_sym("s1", valid_file, "compile", qname="aa.compile"),
-            make_sym("s_ign", ignored_file, "skip"),
+        "files": [
+            make_file(valid_file, [make_sym("s1", "compile", qname="aa.compile")], sha=valid_sha),
+            make_file(ignored_file, [make_sym("s_ign", "skip")]),
         ],
-        "sources": [make_src(valid_file, sha=valid_sha), make_src(ignored_file)],
         "failedFiles": [
             (indexed_root / "broken.m").as_uri(),
             outside_file.as_uri(),
@@ -5123,7 +5148,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     assert res_partial.coverage.dropped_locations
     assert res_partial.coverage.limitations == ("workspace_discovery",)
     assert res_partial.coverage.failed_count == 4
-    assert len(res_partial.symbols) == 1
+    assert [rec.name for group in res_partial.files for rec in group.symbols] == ["compile"]
     assert res_partial.coverage.failed_files == (os.path.join("src", "broken.m"),)
     assert sorted(d.reason for d in res_partial.coverage.dropped_diagnostics) == [
         "ignored_path",
@@ -5138,8 +5163,10 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": ["s1", "s_bad"],
-        "symbols": [make_sym("s1", valid_file, "compile"), make_sym("s_bad", sibling_file, "shadow")],
-        "sources": [make_src(valid_file), make_src(sibling_file)],
+        "files": [
+            make_file(valid_file, [make_sym("s1", "compile")]),
+            make_file(sibling_file, [make_sym("s_bad", "shadow")]),
+        ],
         "failedFiles": [],
         "skippedFiles": [],
     }
@@ -5153,13 +5180,12 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": ["s_ign"],
-        "symbols": [make_sym("s_ign", ignored_file, "skip")],
-        "sources": [make_src(ignored_file)],
+        "files": [make_file(ignored_file, [make_sym("s_ign", "skip")])],
         "failedFiles": [],
         "skippedFiles": [],
     }
     res_ign = ls.request_symbol_query(ws_query)
-    assert res_ign.coverage.status == "partial" and res_ign.coverage.dropped_locations and res_ign.symbols == [] and res_ign.sources == []
+    assert res_ign.coverage.status == "partial" and res_ign.coverage.dropped_locations and res_ign.files == ()
 
     monkeypatch.setattr(mls_mod, "is_symlink_or_junction", lambda p: str(p).endswith("linked.m"))
     mock_server.send_request.return_value = {
@@ -5168,17 +5194,16 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": ["s_link"],
-        "symbols": [make_sym("s_link", symlink_file, "linked")],
-        "sources": [make_src(symlink_file)],
+        "files": [make_file(symlink_file, [make_sym("s_link", "linked")])],
         "failedFiles": [],
         "skippedFiles": [],
     }
     res_link = ls.request_symbol_query(ws_query)
-    assert res_link.coverage.status == "partial" and res_link.coverage.dropped_locations and res_link.symbols == []
+    assert res_link.coverage.status == "partial" and res_link.coverage.dropped_locations and res_link.files == ()
 
     # 9. Admission pruning matrix:
     #    (a) Rejected child of admitted expanded parent -> parent keeps child_ids == () (not None)
-    #    (b) Rejected parent, child not independently matched -> both pruned (no orphan symbols/sources)
+    #    (b) Rejected parent, child not independently matched -> both pruned (no orphan files)
     #    (c) Rejected parent, independently matched admitted child -> child survives as root, status == partial
     #    (d) Projected-view completeness: unprojected peer does not affect depth=0 logical query completeness
     monkeypatch.setattr(mls_mod, "is_symlink_or_junction", lambda _p: False)
@@ -5188,20 +5213,20 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": ["cls"],
-        "symbols": [
-            make_sym("cls", widget_class_file, "Widget", kind=int(ls_types.SymbolKind.Class), child_ids=["ign_child"]),
-            make_sym("ign_child", ignored_file, "skip"),
+        "files": [
+            make_file(widget_class_file, [make_sym("cls", "Widget", kind=int(ls_types.SymbolKind.Class), child_ids=["ign_child"])]),
+            make_file(ignored_file, [make_sym("ign_child", "skip")]),
         ],
-        "sources": [make_src(widget_class_file), make_src(ignored_file)],
         "failedFiles": [],
         "skippedFiles": [],
     }
     res_dropped_child = ls.request_symbol_query(ws_depth1_query)
     assert res_dropped_child.coverage.status == "partial" and res_dropped_child.coverage.dropped_locations
     assert res_dropped_child.matched_root_ids == ["cls"]
-    assert len(res_dropped_child.symbols) == 1
-    assert res_dropped_child.symbols[0].child_ids == ()
-    assert [s.uri for s in res_dropped_child.sources] == [widget_class_file.as_uri()]
+    assert len(res_dropped_child.files) == 1
+    assert len(res_dropped_child.files[0].symbols) == 1
+    assert res_dropped_child.files[0].symbols[0].child_ids == ()
+    assert [group.snapshot.uri for group in res_dropped_child.files] == [widget_class_file.as_uri()]
 
     mock_server.send_request.return_value = {
         "outcome": "analyzed",
@@ -5209,19 +5234,17 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": ["ign_parent"],
-        "symbols": [
-            make_sym("ign_parent", ignored_file, "IgnoredCls", kind=int(ls_types.SymbolKind.Class), child_ids=["ext_helper"]),
-            make_sym("ext_helper", widget_helper_file, "helper", kind=int(ls_types.SymbolKind.Method)),
+        "files": [
+            make_file(ignored_file, [make_sym("ign_parent", "IgnoredCls", kind=int(ls_types.SymbolKind.Class), child_ids=["ext_helper"])]),
+            make_file(widget_helper_file, [make_sym("ext_helper", "helper", kind=int(ls_types.SymbolKind.Method))]),
         ],
-        "sources": [make_src(ignored_file), make_src(widget_helper_file)],
         "failedFiles": [],
         "skippedFiles": [],
     }
     res_orphan = ls.request_symbol_query(ws_depth1_query)
     assert res_orphan.coverage.status == "partial" and res_orphan.coverage.dropped_locations
     assert res_orphan.matched_root_ids == []
-    assert res_orphan.symbols == []
-    assert res_orphan.sources == []
+    assert res_orphan.files == ()
 
     mock_server.send_request.return_value = {
         "outcome": "analyzed",
@@ -5229,20 +5252,20 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": ["ign_parent", "ext_helper"],
-        "symbols": [
-            make_sym("ign_parent", ignored_file, "IgnoredCls", kind=int(ls_types.SymbolKind.Class), child_ids=["ext_helper"]),
-            make_sym("ext_helper", widget_helper_file, "helper", kind=int(ls_types.SymbolKind.Method), child_ids=[]),
+        "files": [
+            make_file(ignored_file, [make_sym("ign_parent", "IgnoredCls", kind=int(ls_types.SymbolKind.Class), child_ids=["ext_helper"])]),
+            make_file(widget_helper_file, [make_sym("ext_helper", "helper", kind=int(ls_types.SymbolKind.Method), child_ids=[])]),
         ],
-        "sources": [make_src(ignored_file), make_src(widget_helper_file)],
         "failedFiles": [],
         "skippedFiles": [],
     }
     res_surviving_child = ls.request_symbol_query(ws_depth1_query)
     assert res_surviving_child.coverage.status == "partial" and res_surviving_child.coverage.dropped_locations
     assert res_surviving_child.matched_root_ids == ["ext_helper"]
-    assert [s.id for s in res_surviving_child.symbols] == ["ext_helper"]
-    assert res_surviving_child.symbols[0].child_ids == ()
-    assert [s.uri for s in res_surviving_child.sources] == [widget_helper_file.as_uri()]
+    assert len(res_surviving_child.files) == 1
+    assert [s.id for s in res_surviving_child.files[0].symbols] == ["ext_helper"]
+    assert res_surviving_child.files[0].symbols[0].child_ids == ()
+    assert [group.snapshot.uri for group in res_surviving_child.files] == [widget_helper_file.as_uri()]
 
     # Projected-view completeness: depth=0 query returning only helper.m stays complete even when Widget.m is ignored
     orig_ignore = ls.is_ignored_path
@@ -5253,10 +5276,11 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": ["ext_helper"],
-        "symbols": [
-            make_sym("ext_helper", widget_helper_file, "helper", kind=int(ls_types.SymbolKind.Method), qname="pkg.Widget.helper"),
+        "files": [
+            make_file(
+                widget_helper_file, [make_sym("ext_helper", "helper", kind=int(ls_types.SymbolKind.Method), qname="pkg.Widget.helper")]
+            )
         ],
-        "sources": [make_src(widget_helper_file)],
         "failedFiles": [],
         "skippedFiles": [],
     }
@@ -5272,12 +5296,16 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "scopeKind": "workspace",
         "view": "logical",
         "matchedRootIds": ["outer", "mid", "inner"],
-        "symbols": [
-            make_sym("outer", valid_file, "outer", name_path="outer", child_ids=["mid"]),
-            make_sym("mid", valid_file, "mid", name_path="outer/mid", child_ids=["inner"]),
-            make_sym("inner", valid_file, "inner", name_path="outer/mid/inner", child_ids=[]),
+        "files": [
+            make_file(
+                valid_file,
+                [
+                    make_sym("outer", "outer", name_path="outer", child_ids=["mid"]),
+                    make_sym("mid", "mid", name_path="outer/mid", child_ids=["inner"]),
+                    make_sym("inner", "inner", name_path="outer/mid/inner", child_ids=[]),
+                ],
+            )
         ],
-        "sources": [make_src(valid_file)],
         "failedFiles": [],
         "skippedFiles": [],
     }
@@ -5301,24 +5329,31 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "scopeKind": "file",
         "view": "logical",
         "matchedRootIds": ["cls"],
-        "symbols": [
-            make_sym(
-                "cls",
+        "files": [
+            make_file(
                 widget_class_file,
-                "Widget",
-                kind=int(ls_types.SymbolKind.Class),
-                qname="pkg.Widget",
-                child_ids=["ext_helper"],
+                [
+                    make_sym(
+                        "cls",
+                        "Widget",
+                        kind=int(ls_types.SymbolKind.Class),
+                        qname="pkg.Widget",
+                        child_ids=["ext_helper"],
+                    )
+                ],
             ),
-            make_sym(
-                "ext_helper",
+            make_file(
                 widget_helper_file,
-                "helper",
-                kind=int(ls_types.SymbolKind.Method),
-                qname="pkg.Widget.helper",
+                [
+                    make_sym(
+                        "ext_helper",
+                        "helper",
+                        kind=int(ls_types.SymbolKind.Method),
+                        qname="pkg.Widget.helper",
+                    )
+                ],
             ),
         ],
-        "sources": [make_src(widget_class_file), make_src(widget_helper_file)],
         "failedFiles": [],
         "skippedFiles": [],
     }
@@ -5331,6 +5366,7 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     )
     widget_res = ls.request_symbol_query(widget_query)
     assert widget_res.coverage.status == "complete"
+    assert [group.snapshot.uri for group in widget_res.files] == [widget_class_file.as_uri(), widget_helper_file.as_uri()]
     widget_mat = ls.materialize_symbol_query_result(widget_res, include_body=False)
     assert len(widget_mat) == 1
     assert len(widget_mat[0]["children"]) == 1
@@ -5346,32 +5382,38 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
         "scopeKind": "file",
         "view": "logical",
         "matchedRootIds": ["cls", "ext_helper"],
-        "symbols": [
-            make_sym(
-                "cls",
+        "files": [
+            make_file(
                 widget_class_file,
-                "Widget",
-                kind=int(ls_types.SymbolKind.Class),
-                qname="pkg.Widget",
-                child_ids=["ext_helper"],
+                [
+                    make_sym(
+                        "cls",
+                        "Widget",
+                        kind=int(ls_types.SymbolKind.Class),
+                        qname="pkg.Widget",
+                        child_ids=["ext_helper"],
+                    )
+                ],
             ),
-            make_sym(
-                "ext_helper",
+            make_file(
                 widget_helper_file,
-                "helper",
-                kind=int(ls_types.SymbolKind.Method),
-                qname="pkg.Widget.helper",
-                child_ids=["nested_in_helper"],
-            ),
-            make_sym(
-                "nested_in_helper",
-                widget_helper_file,
-                "nestedInHelper",
-                kind=int(ls_types.SymbolKind.Function),
-                name_path="helper/nestedInHelper",
+                [
+                    make_sym(
+                        "ext_helper",
+                        "helper",
+                        kind=int(ls_types.SymbolKind.Method),
+                        qname="pkg.Widget.helper",
+                        child_ids=["nested_in_helper"],
+                    ),
+                    make_sym(
+                        "nested_in_helper",
+                        "nestedInHelper",
+                        kind=int(ls_types.SymbolKind.Function),
+                        name_path="helper/nestedInHelper",
+                    ),
+                ],
             ),
         ],
-        "sources": [make_src(widget_class_file), make_src(widget_helper_file)],
         "failedFiles": [],
         "skippedFiles": [],
     }
@@ -5379,8 +5421,10 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     assert bad_root_res.coverage.status == "partial"
     assert bad_root_res.coverage.dropped_locations
     assert bad_root_res.matched_root_ids == ["cls"]
-    assert [s.id for s in bad_root_res.symbols] == ["cls", "ext_helper"]
-    assert bad_root_res.symbols[1].child_ids is None
+    assert [group.snapshot.uri for group in bad_root_res.files] == [widget_class_file.as_uri(), widget_helper_file.as_uri()]
+    assert [s.id for s in bad_root_res.files[0].symbols] == ["cls"]
+    assert [s.id for s in bad_root_res.files[1].symbols] == ["ext_helper"]
+    assert bad_root_res.files[1].symbols[0].child_ids is None
     bad_root_mat = ls.materialize_symbol_query_result(bad_root_res, include_body=False)
     assert [n["name"] for n in bad_root_mat] == ["Widget"]
     assert [c["name"] for c in bad_root_mat[0]["children"]] == ["helper"]
@@ -5448,19 +5492,22 @@ def test_symbol_query_rejects_incomplete_source_revision(
         "scopeKind": "file",
         "view": "physical",
         "matchedRootIds": ["s1"],
-        "symbols": [
+        "files": [
             {
-                "id": "s1",
-                "name": "demo",
-                "kind": int(ls_types.SymbolKind.Function),
-                "uri": target_file.as_uri(),
-                "namePath": "demo",
-                "containerName": "",
-                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
-                "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}},
+                "revision": record,
+                "symbols": [
+                    {
+                        "id": "s1",
+                        "name": "demo",
+                        "kind": int(ls_types.SymbolKind.Function),
+                        "namePath": "demo",
+                        "containerName": "",
+                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+                        "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}},
+                    }
+                ],
             }
         ],
-        "sources": [record],
         "failedFiles": [],
         "skippedFiles": [],
     }
@@ -5474,7 +5521,7 @@ def test_symbol_body_requires_exact_admitted_revision(tmp_path: pathlib.Path) ->
     """A result cannot borrow a snapshot through a matching path or a previous revision."""
     from dataclasses import replace
 
-    from solidlsp.ls import CatalogSymbolRecord, SymbolQueryResult
+    from solidlsp.ls import CatalogSymbolRecord, SymbolQueryFile, SymbolQueryResult
     from solidlsp.ls_exceptions import StaleSymbolSourceError
     from solidlsp.symbol_source import DiskSourceEvidence, SymbolSourceSnapshot
 
@@ -5494,37 +5541,58 @@ def test_symbol_body_requires_exact_admitted_revision(tmp_path: pathlib.Path) ->
         id="one",
         name="main",
         kind=ls_types.SymbolKind.Function,
-        uri=uri,
         name_path="main",
         container_name="",
-        absolute_path=str(file),
-        relative_path=file.name,
         range=location,
         selection_range=location,
     )
+    with pytest.raises(ValueError, match="non-empty"):
+        SymbolQueryFile(snapshot=snapshot, symbols=())
+
     result = SymbolQueryResult(
         scope_kind="file",
         view="physical",
         depth=0,
         matched_root_ids=["one"],
-        symbols=[symbol],
-        sources=[replace(snapshot, uri=alias)],
+        files=(SymbolQueryFile(snapshot=snapshot, symbols=(symbol,)),),
     )
     with pytest.raises(StaleSymbolSourceError):
-        ls.materialize_symbol_query_result(result, include_body=True)
+        ls.materialize_symbol_query_result(
+            replace(
+                result,
+                files=(
+                    SymbolQueryFile(
+                        snapshot=replace(snapshot, uri=alias, evidence=DiskSourceEvidence(raw_byte_sha256="0" * 64)), symbols=(symbol,)
+                    ),
+                ),
+            ),
+            include_body=True,
+        )
+    with pytest.raises(StaleSymbolSourceError):
+        ls.materialize_symbol_query_result(
+            replace(result, files=(SymbolQueryFile(snapshot=replace(snapshot, absolute_path=str(root / "other.m")), symbols=(symbol,)),)),
+            include_body=False,
+        )
 
     stale = replace(snapshot, uri=alias, evidence=DiskSourceEvidence(raw_byte_sha256="0" * 64))
-    other = replace(symbol, id="two", uri=alias)
-    conflicting = replace(result, matched_root_ids=["one", "two"], symbols=[symbol, other], sources=[snapshot, stale])
+    other = replace(symbol, id="two")
+    conflicting = replace(
+        result,
+        matched_root_ids=["one", "two"],
+        files=(SymbolQueryFile(snapshot=snapshot, symbols=(symbol,)), SymbolQueryFile(snapshot=stale, symbols=(other,))),
+    )
     for include_body in (False, True):
         with pytest.raises(StaleSymbolSourceError):
             ls.materialize_symbol_query_result(conflicting, include_body=include_body)
 
     # materialization must also reject inconsistent results supplied directly by callers
     duplicate = replace(snapshot, evidence=stale.evidence)
-    for sources in ([duplicate, snapshot], [snapshot, duplicate]):
+    for snapshots in ((duplicate, snapshot), (snapshot, duplicate)):
         with pytest.raises(StaleSymbolSourceError):
-            ls.materialize_symbol_query_result(replace(result, sources=sources), include_body=False)
+            ls.materialize_symbol_query_result(
+                replace(result, files=tuple(SymbolQueryFile(snapshot=snap, symbols=(symbol,)) for snap in snapshots)),
+                include_body=False,
+            )
 
     wrong_file = root / "other.m"
     wrong_file.write_bytes(b"function test()\nend\n")
@@ -5535,12 +5603,15 @@ def test_symbol_body_requires_exact_admitted_revision(tmp_path: pathlib.Path) ->
         evidence=DiskSourceEvidence(raw_byte_sha256=_make_closed_source_record(wrong_file)["rawByteSha256"]),
     )
     with pytest.raises(StaleSymbolSourceError):
-        ls.materialize_symbol_query_result(replace(result, sources=[misplaced]), include_body=True)
-    misplaced_symbol = replace(symbol, absolute_path=str(wrong_file), relative_path=wrong_file.name)
-    with pytest.raises(StaleSymbolSourceError, match="Source path does not match symbol"):
-        ls.materialize_symbol_query_result(replace(result, symbols=[misplaced_symbol], sources=[snapshot]), include_body=False)
+        ls.materialize_symbol_query_result(
+            replace(result, files=(SymbolQueryFile(snapshot=misplaced, symbols=(symbol,)),)), include_body=True
+        )
+    # ownership comes from the enclosing file group, never from a symbol-supplied path
     with pytest.raises(StaleSymbolSourceError):
-        ls.materialize_symbol_query_result(replace(result, symbols=[misplaced_symbol], sources=[misplaced]), include_body=True)
+        ls.materialize_symbol_query_result(
+            replace(result, files=(SymbolQueryFile(snapshot=replace(snapshot, absolute_path=str(wrong_file)), symbols=(symbol,)),)),
+            include_body=False,
+        )
 
 
 def test_symbol_query_rejects_duplicate_file_identities(tmp_path: pathlib.Path) -> None:
@@ -5554,14 +5625,13 @@ def test_symbol_query_rejects_duplicate_file_identities(tmp_path: pathlib.Path) 
     uri = file.as_uri()
     query = SymbolQuery(scope_kind="file", scope_relative_path=file.name, selector=SymbolQueryAllSelector(), view="physical")
 
-    def symbol(name: str, line: int, location: str) -> dict[str, Any]:
+    def symbol(name: str, line: int) -> dict[str, Any]:
         return {
             "id": name,
             "name": name,
             "namePath": name,
             "containerName": "",
             "kind": int(ls_types.SymbolKind.Function),
-            "uri": location,
             "range": {"start": {"line": line, "character": 0}, "end": {"line": line + 1, "character": 3}},
             "selectionRange": {"start": {"line": line, "character": 9}, "end": {"line": line, "character": 9 + len(name)}},
         }
@@ -5572,17 +5642,16 @@ def test_symbol_query_rejects_duplicate_file_identities(tmp_path: pathlib.Path) 
         "scopeKind": "file",
         "view": "physical",
         "matchedRootIds": ["main", "local"],
-        "symbols": [symbol("main", 0, uri), symbol("local", 2, uri)],
-        "sources": [source],
+        "files": [{"revision": source, "symbols": [symbol("main", 0), symbol("local", 2)]}],
         "failedFiles": [],
         "skippedFiles": [],
     }
     server.send_request.return_value = reply
     result = ls.request_symbol_query(query)
-    assert len(result.sources) == 1
+    assert len(result.files) == 1
     nodes = ls.materialize_symbol_query_result(result, include_body=True)
     assert [node["name"] for node in nodes] == ["main", "local"]
-    assert all(node["source_snapshot"] == result.sources[0] for node in nodes)
+    assert all(node["source_snapshot"] == result.files[0].snapshot for node in nodes)
 
     aliases = [uri.replace("main.m", "%6Dain.m")]
     if os.name == "nt":
@@ -5593,8 +5662,10 @@ def test_symbol_query_rejects_duplicate_file_identities(tmp_path: pathlib.Path) 
                 server.send_request.return_value = {
                     **reply,
                     "matchedRootIds": order,
-                    "symbols": [symbol("main", 0, uri), symbol("local", 2, alias)],
-                    "sources": [source, {**source, "uri": alias, "rawByteSha256": digest}],
+                    "files": [
+                        {"revision": source, "symbols": [symbol("main", 0)]},
+                        {"revision": {**source, "uri": alias, "rawByteSha256": digest}, "symbols": [symbol("local", 2)]},
+                    ],
                 }
                 with pytest.raises(SolidLSPException, match="duplicate source"):
                     ls.request_symbol_query(query)
@@ -5644,19 +5715,22 @@ def test_symbol_query_enforces_exact_source_shapes_and_version_bounds(tmp_path: 
             "scopeKind": "file",
             "view": "physical",
             "matchedRootIds": ["s1"],
-            "symbols": [
+            "files": [
                 {
-                    "id": "s1",
-                    "name": "demo",
-                    "kind": int(ls_types.SymbolKind.Function),
-                    "uri": target_file.as_uri(),
-                    "namePath": "demo",
-                    "containerName": "",
-                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
-                    "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}},
+                    "revision": {"uri": target_file.as_uri(), **source_record},
+                    "symbols": [
+                        {
+                            "id": "s1",
+                            "name": "demo",
+                            "kind": int(ls_types.SymbolKind.Function),
+                            "namePath": "demo",
+                            "containerName": "",
+                            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}},
+                            "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}},
+                        }
+                    ],
                 }
             ],
-            "sources": [{"uri": target_file.as_uri(), **source_record}],
             "failedFiles": [],
             "skippedFiles": [],
         }
@@ -5664,26 +5738,26 @@ def test_symbol_query_enforces_exact_source_shapes_and_version_bounds(tmp_path: 
     # 1. Valid closed and open records (including zero and the int32 limits)
     mock_server.send_request.return_value = payload_with_source({"lifecycleState": "closed", "rawByteSha256": closed_sha})
     closed_res = ls.request_symbol_query(query)
-    assert len(closed_res.sources) == 1
-    assert isinstance(closed_res.sources[0], SymbolSourceSnapshot)
-    assert closed_res.sources[0].evidence == DiskSourceEvidence(raw_byte_sha256=closed_sha)
+    assert len(closed_res.files) == 1
+    assert isinstance(closed_res.files[0].snapshot, SymbolSourceSnapshot)
+    assert closed_res.files[0].snapshot.evidence == DiskSourceEvidence(raw_byte_sha256=closed_sha)
 
     for raw_ver, expected_ver in ((0, 0), (-2147483648, -2147483648), (2147483647, 2147483647)):
         mock_server.send_request.return_value = payload_with_source(
             {"lifecycleState": "open", "openVersion": raw_ver, "textUtf8Sha256": open_sha}
         )
         open_res = ls.request_symbol_query(query)
-        assert len(open_res.sources) == 1
-        assert open_res.sources[0].evidence == OpenSourceEvidence(open_version=expected_ver, text_utf8_sha256=open_sha)
-        assert type(open_res.sources[0].evidence.open_version) is int
+        assert len(open_res.files) == 1
+        assert open_res.files[0].snapshot.evidence == OpenSourceEvidence(open_version=expected_ver, text_utf8_sha256=open_sha)
+        assert type(open_res.files[0].snapshot.evidence.open_version) is int
 
-    # reject invalid file identities even when the source and symbol agree on the URI
+    # reject invalid file identities in the owning revision
     invalid_names = ("%0Ademo.m", "demo.m?x", "demo.m#L1", "%2e%2e/demo.m", "%ZZdemo.m", "%2Fdemo.m")
     invalid_uris = [target_file.as_uri().replace("/demo.m", "/" + name) for name in invalid_names]
     invalid_uris.extend(["file:////demo.m", "file://%2fsrv/share/demo.m"])
     for invalid_uri in invalid_uris:
         malformed = payload_with_source({"lifecycleState": "closed", "rawByteSha256": closed_sha})
-        malformed["sources"][0]["uri"] = malformed["symbols"][0]["uri"] = invalid_uri
+        malformed["files"][0]["revision"]["uri"] = invalid_uri
         mock_server.send_request.return_value = malformed
         with pytest.raises(SolidLSPException, match=r"sources\[0\]"):
             ls.request_symbol_query(query)
@@ -7286,23 +7360,27 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
             )
         )
         assert log_helper_res.coverage.status == "complete"
-        assert [(s.relative_path or "").replace("\\", "/") for s in log_helper_res.sources] == ["src/+pkg/@Widget/helper.m"]
+        assert [f.snapshot.relative_path.replace("\\", "/") for f in log_helper_res.files] == ["src/+pkg/@Widget/helper.m"]
         log_helper_mat = ls.materialize_symbol_query_result(log_helper_res, include_body=True)
         assert len(log_helper_mat) == 1
         assert log_helper_mat[0]["location"]["relativePath"].replace("\\", "/") == "src/+pkg/@Widget/helper.m"
         assert "out = obj.Prop + 1;" in log_helper_mat[0]["body"].get_text()
 
-        # 2. Logical @Widget overview preserves physical paths and keeps cross-file members un-reparented
-        overview_res = ls.request_symbol_query(
-            SymbolQuery(
-                scope_kind="file",
-                scope_relative_path="src/+pkg/@Widget/Widget.m",
-                selector=SymbolQueryAllSelector(top_level_only=True),
-                view="logical",
-                depth=1,
-            )
+        # 2. Logical @Widget overview groups symbols by owning file and keeps cross-file members un-reparented
+        overview_query = SymbolQuery(
+            scope_kind="file",
+            scope_relative_path="src/+pkg/@Widget/Widget.m",
+            selector=SymbolQueryAllSelector(top_level_only=True),
+            view="logical",
+            depth=1,
         )
+        overview_res = ls.request_symbol_query(overview_query)
         assert overview_res.coverage.status == "complete"
+        overview_paths = [f.snapshot.relative_path.replace("\\", "/") for f in overview_res.files]
+        assert overview_paths == sorted(["src/+pkg/@Widget/Widget.m", "src/+pkg/@Widget/helper.m", "src/+pkg/@Widget/unprototyped.m"])
+        widget_group = overview_res.files[overview_paths.index("src/+pkg/@Widget/Widget.m")]
+        assert [rec.name for rec in widget_group.symbols] == ["Widget", "Prop", "get.Prop", "inlineOp"]
+        assert widget_group.symbols[0].child_ids is not None and len(widget_group.symbols[0].child_ids) == 5
         overview_mat = ls.materialize_symbol_query_result(overview_res, include_body=False)
         assert len(overview_mat) == 1
         children_by_name = {c["name"]: c for c in overview_mat[0]["children"]}
@@ -7313,6 +7391,21 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         assert children_by_name["helper"]["location"]["relativePath"].replace("\\", "/") == "src/+pkg/@Widget/helper.m"
         assert "parent" not in children_by_name["unprototyped"]
         assert children_by_name["unprototyped"]["location"]["relativePath"].replace("\\", "/") == "src/+pkg/@Widget/unprototyped.m"
+
+        # Ignoring the external implementation files retains only Widget.m's physical members with partial coverage
+        orig_is_ignored = ls.is_ignored_path
+        ls.is_ignored_path = lambda rel, **kwargs: (
+            rel.replace("\\", "/").endswith(("/helper.m", "/unprototyped.m")) or orig_is_ignored(rel, **kwargs)
+        )
+        try:
+            pruned_overview = ls.request_symbol_query(overview_query)
+            assert pruned_overview.coverage.status == "partial"
+            assert len(pruned_overview.files) == 1
+            assert pruned_overview.files[0].snapshot.relative_path.replace("\\", "/") == "src/+pkg/@Widget/Widget.m"
+            pruned_mat = ls.materialize_symbol_query_result(pruned_overview, include_body=False)
+            assert {c["name"] for c in pruned_mat[0]["children"]} == {"Prop", "get.Prop", "inlineOp"}
+        finally:
+            ls.is_ignored_path = orig_is_ignored
 
         # 3. Nested functions & get.Prop matching
         get_prop_res = ls.request_symbol_query(
@@ -7383,8 +7476,8 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         )
         assert ws_all_res.coverage.status == "partial"
         assert any(d.reason == "ignored_path" for d in ws_all_res.coverage.dropped_locations)
-        assert all(s.name != "skip" for s in ws_all_res.symbols)
-        assert any(s.name == "Widget" for s in ws_all_res.symbols)
+        assert all(s.name != "skip" for f in ws_all_res.files for s in f.symbols)
+        assert any(s.name == "Widget" for f in ws_all_res.files for s in f.symbols)
 
         # preserve a literal two-dot prefix in both trusted and untrusted workspace queries
         from dataclasses import replace
@@ -7394,8 +7487,8 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
             ls.config = replace(ls.config, is_project_trusted=trusted)
             rockets = ls.request_symbol_query(rocket_query)
             assert rockets.coverage.status == "complete"
-            assert [symbol.name for symbol in rockets.symbols] == ["rocket"]
-            assert [source.absolute_path for source in rockets.sources] == [str(utf16_file)]
+            assert [s.name for f in rockets.files for s in f.symbols] == ["rocket"]
+            assert [f.snapshot.absolute_path for f in rockets.files] == [str(utf16_file)]
 
         # 7. BOM + CRLF + same-line non-BMP UTF-16 body hydration and closed/open staleness checks
         utf16_res = ls.request_symbol_query(
@@ -7497,8 +7590,8 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
             )
         )
         assert bom_res.coverage.status == "complete"
-        assert len(bom_res.sources) == 1
-        assert bom_res.sources[0].evidence == DiskSourceEvidence(raw_byte_sha256=bom_crlf_vec["rawByteSha256"])
+        assert len(bom_res.files) == 1
+        assert bom_res.files[0].snapshot.evidence == DiskSourceEvidence(raw_byte_sha256=bom_crlf_vec["rawByteSha256"])
         bom_mat = ls.materialize_symbol_query_result(bom_res, include_body=True)
         assert bom_mat[0]["body"].get_text() == bom_crlf_vec["expectedBody"]
         assert isinstance(bom_mat[0]["source_snapshot"], SymbolSourceSnapshot)
@@ -7560,7 +7653,8 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
             )
         )
         assert open_vec_res.coverage.status == "complete"
-        assert open_vec_res.sources[0].evidence == OpenSourceEvidence(open_version=7, text_utf8_sha256=open_vec["textUtf8Sha256"])
+        assert len(open_vec_res.files) == 1
+        assert open_vec_res.files[0].snapshot.evidence == OpenSourceEvidence(open_version=7, text_utf8_sha256=open_vec["textUtf8Sha256"])
         open_vec_mat = ls.materialize_symbol_query_result(open_vec_res, include_body=True)
         assert open_vec_mat[0]["body"].get_text() == open_vec["expectedBody"]
 
@@ -7588,9 +7682,9 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
         )
         assert partial_res.coverage.status == "partial"
         assert any(p.replace("\\", "/") == "src/missingDigest.m" for p in partial_res.coverage.failed_files)
-        assert all(s.name != "omittedFn" for s in partial_res.symbols)
-        assert all((src.relative_path or "").replace("\\", "/") != "src/missingDigest.m" for src in partial_res.sources)
-        assert any(s.name == "Widget" for s in partial_res.symbols)
+        assert all(s.name != "omittedFn" for f in partial_res.files for s in f.symbols)
+        assert all(f.snapshot.relative_path.replace("\\", "/") != "src/missingDigest.m" for f in partial_res.files)
+        assert any(s.name == "Widget" for f in partial_res.files for s in f.symbols)
     finally:
         if proc.stdin is not None and not proc.stdin.closed:
             proc.stdin.close()
@@ -7793,9 +7887,9 @@ def test_runtime_matlab_query_symbols_attempt_budget(tmp_path: pathlib.Path) -> 
 
             if scenario["expected_status"] == "complete":
                 assert stats["outcomes"] == [{"kind": "result", "outcome": "analyzed"}]
-                assert [sym.name for sym in res.symbols] == ["freshTarget"]
-                assert len(res.sources) == 1
-                assert res.sources[0].evidence == DiskSourceEvidence(raw_byte_sha256=current_sha)
+                assert len(res.files) == 1
+                assert [sym.name for sym in res.files[0].symbols] == ["freshTarget"]
+                assert res.files[0].snapshot.evidence == DiskSourceEvidence(raw_byte_sha256=current_sha)
                 materialized = ls.materialize_symbol_query_result(res, include_body=True)
                 assert len(materialized) == 1
                 assert materialized[0]["name"] == "freshTarget"
@@ -7809,8 +7903,7 @@ def test_runtime_matlab_query_symbols_attempt_budget(tmp_path: pathlib.Path) -> 
                     }
                 ]
                 assert res.coverage.limitations == ("content_modified",)
-                assert res.symbols == []
-                assert res.sources == []
+                assert res.files == ()
         finally:
             ls.stop()
 

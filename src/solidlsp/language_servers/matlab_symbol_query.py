@@ -14,7 +14,7 @@ from solidlsp import ls_types
 from solidlsp.language_servers.matlab_diagnostics import MatlabFileDiagnostics
 from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
-from solidlsp.ls import CatalogSymbolRecord, SymbolQuery, SymbolQueryCoverage, SymbolQueryResult
+from solidlsp.ls import CatalogSymbolRecord, SymbolQuery, SymbolQueryCoverage, SymbolQueryFile, SymbolQueryResult
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
@@ -27,12 +27,21 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, kw_only=True)
+class _CatalogGroup:
+    """One validated wire file group before project admission."""
+
+    uri: str
+    symbols: tuple[CatalogSymbolRecord, ...]
+
+
+@dataclass(frozen=True, kw_only=True)
 class _Catalog:
     """Validated symbol forest before project admission."""
 
     matched_root_ids: list[str]
-    symbols: list[CatalogSymbolRecord]
+    groups: tuple[_CatalogGroup, ...]
     symbols_by_id: dict[str, CatalogSymbolRecord]
+    symbol_uri_by_id: dict[str, str]
     source_table: MatlabSourceTable
 
 
@@ -41,8 +50,11 @@ class MatlabSymbolQuery:
 
     _METHOD = "matlab/querySymbols"
     _COMMON = frozenset({"outcome", "scopeKind", "view"})
-    _ANALYZED = _COMMON | {"matchedRootIds", "symbols", "sources", "failedFiles", "skippedFiles", "limitations"}
+    _ANALYZED = _COMMON | {"matchedRootIds", "files", "failedFiles", "skippedFiles", "limitations"}
     _UNSUPPORTED = _COMMON | {"code"}
+    _FILE_GROUP_KEYS = frozenset({"revision", "symbols"})
+    _SYMBOL_REQUIRED_KEYS = frozenset({"id", "name", "kind", "namePath", "containerName", "range", "selectionRange"})
+    _SYMBOL_OPTIONAL_KEYS = frozenset({"qualifiedName", "overloadIndex", "childIds"})
     _CODES = ("matlab_unavailable", "indexing_disabled", "outside_workspace", "not_indexed")
     _LIMITATIONS = ("workspace_discovery", "indexing_failed", "indexing_timeout")
 
@@ -116,7 +128,7 @@ class MatlabSymbolQuery:
         # preserve exclusions independently of the available symbol paths
         diagnostics = MatlabFileDiagnostics.admit(self._ls, failed, skipped, scope=self)
         sources, dropped = self._admit_sources(catalog.source_table)
-        roots, symbols, snapshots = self._prune_view(catalog, sources, dropped)
+        roots, files = self._prune_view(catalog, sources, dropped)
         coverage = SymbolQueryCoverage(
             limitations=tuple(cast(list[SymbolQueryLimitation], raw)),
             failed_files=diagnostics.failed_files,
@@ -130,8 +142,7 @@ class MatlabSymbolQuery:
             view=self._query.view,
             depth=self._depth,
             matched_root_ids=roots,
-            symbols=symbols,
-            sources=snapshots,
+            files=files,
         )
 
     @classmethod
@@ -260,101 +271,119 @@ class MatlabSymbolQuery:
         return max_remaining
 
     def _decode_catalog(self, payload: dict[str, Any]) -> _Catalog:
-        """Verify identities, source coverage, forest structure and traversal depth."""
+        """Verify file groups, symbol identities, forest structure and traversal depth before admission."""
         matched_root_ids = self._parse_string_list(payload.get("matchedRootIds"), "matchedRootIds")
         if len(set(matched_root_ids)) != len(matched_root_ids):
             raise SolidLSPException("Invalid matlab/querySymbols response: duplicate IDs in 'matchedRootIds'.")
 
-        raw_symbols = payload.get("symbols")
-        if not isinstance(raw_symbols, list):
-            raise SolidLSPException("Invalid matlab/querySymbols response: 'symbols' must be a list.")
-        source_table = MatlabSourceTable(payload.get("sources"), "matlab/querySymbols")
+        raw_files = payload.get("files")
+        if not isinstance(raw_files, list):
+            raise SolidLSPException("Invalid matlab/querySymbols response: 'files' must be a list.")
 
-        # decode and validate projected symbol records
-        parsed_symbols: list[CatalogSymbolRecord] = []
+        raw_groups: list[dict[str, Any]] = []
+        for idx, raw_group in enumerate(raw_files):
+            if not isinstance(raw_group, dict):
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: files[{idx}] must be an object.")
+            group = cast(dict[str, Any], raw_group)
+            if set(group.keys()) != self._FILE_GROUP_KEYS:
+                raise SolidLSPException(
+                    f"Invalid matlab/querySymbols response: files[{idx}] must contain exactly {sorted(self._FILE_GROUP_KEYS)}."
+                )
+            raw_group_symbols = group["symbols"]
+            if not isinstance(raw_group_symbols, list) or not raw_group_symbols:
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: files[{idx}].symbols must be a non-empty list.")
+            raw_groups.append(group)
+
+        # decode all group revisions once before indexing the cross-file forest
+        source_table = MatlabSourceTable([group["revision"] for group in raw_groups], "matlab/querySymbols")
+
+        parsed_groups: list[_CatalogGroup] = []
         symbols_by_id: dict[str, CatalogSymbolRecord] = {}
-        symbol_uris: set[str] = set()
-        for idx, raw_sym in enumerate(raw_symbols):
-            if not isinstance(raw_sym, dict):
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}] must be an object.")
-            sym_dict = cast(dict[str, Any], raw_sym)
-            sym_id = sym_dict.get("id")
-            name = sym_dict.get("name")
-            raw_kind = sym_dict.get("kind")
-            sym_uri = sym_dict.get("uri")
-            name_path = sym_dict.get("namePath")
-            container_name = sym_dict.get("containerName")
-            if not isinstance(sym_id, str) or not sym_id:
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].id must be a non-empty string.")
-            if sym_id in symbols_by_id:
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: duplicate symbol id {sym_id!r}.")
-            if not isinstance(name, str) or not name:
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].name must be a non-empty string.")
-            if type(raw_kind) is not int:
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].kind must be an integer.")
-            try:
-                sym_kind = ls_types.SymbolKind(raw_kind)
-            except ValueError as exc:
-                raise SolidLSPException(
-                    f"Invalid matlab/querySymbols response: symbols[{idx}].kind={raw_kind!r} is not a valid SymbolKind."
-                ) from exc
-            if not isinstance(sym_uri, str) or not sym_uri:
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].uri must be a non-empty string.")
-            if not isinstance(name_path, str) or not name_path:
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].namePath must be a non-empty string.")
-            if not isinstance(container_name, str):
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].containerName must be a string.")
+        symbol_uri_by_id: dict[str, str] = {}
+        for gidx, group in enumerate(raw_groups):
+            group_uri = cast(str, cast(dict[str, Any], group["revision"])["uri"])
+            group_symbols: list[CatalogSymbolRecord] = []
+            for idx, raw_sym in enumerate(cast(list[object], group["symbols"])):
+                ctx = f"files[{gidx}].symbols[{idx}]"
+                if not isinstance(raw_sym, dict):
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: {ctx} must be an object.")
+                sym_dict = cast(dict[str, Any], raw_sym)
+                keys = set(sym_dict.keys())
+                missing = self._SYMBOL_REQUIRED_KEYS - keys
+                if missing:
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: {ctx} missing required keys {sorted(missing)}.")
+                extra = keys - self._SYMBOL_REQUIRED_KEYS - self._SYMBOL_OPTIONAL_KEYS
+                if extra:
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: {ctx} has disallowed keys {sorted(extra)}.")
 
-            raw_overload = sym_dict.get("overloadIndex")
-            if raw_overload is not None and (type(raw_overload) is not int or raw_overload < 0):
-                raise SolidLSPException(
-                    f"Invalid matlab/querySymbols response: symbols[{idx}].overloadIndex must be a non-negative integer."
+                sym_id = sym_dict.get("id")
+                name = sym_dict.get("name")
+                raw_kind = sym_dict.get("kind")
+                name_path = sym_dict.get("namePath")
+                container_name = sym_dict.get("containerName")
+                if not isinstance(sym_id, str) or not sym_id:
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: {ctx}.id must be a non-empty string.")
+                if sym_id in symbols_by_id:
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: duplicate symbol id {sym_id!r}.")
+                if not isinstance(name, str) or not name:
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: {ctx}.name must be a non-empty string.")
+                if type(raw_kind) is not int:
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: {ctx}.kind must be an integer.")
+                try:
+                    sym_kind = ls_types.SymbolKind(raw_kind)
+                except ValueError as exc:
+                    raise SolidLSPException(
+                        f"Invalid matlab/querySymbols response: {ctx}.kind={raw_kind!r} is not a valid SymbolKind."
+                    ) from exc
+                if not isinstance(name_path, str) or not name_path:
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: {ctx}.namePath must be a non-empty string.")
+                if not isinstance(container_name, str):
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: {ctx}.containerName must be a string.")
+
+                raw_overload = sym_dict.get("overloadIndex")
+                if raw_overload is not None and (type(raw_overload) is not int or raw_overload < 0):
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: {ctx}.overloadIndex must be a non-negative integer.")
+
+                raw_qname = sym_dict.get("qualifiedName")
+                if raw_qname is not None and (not isinstance(raw_qname, str) or not raw_qname):
+                    raise SolidLSPException(f"Invalid matlab/querySymbols response: {ctx}.qualifiedName must be a non-empty string.")
+
+                child_ids: tuple[str, ...] | None = None
+                if "childIds" in sym_dict:
+                    parsed_child_ids = self._parse_string_list(sym_dict["childIds"], f"{ctx}.childIds")
+                    if len(set(parsed_child_ids)) != len(parsed_child_ids):
+                        raise SolidLSPException(f"Invalid matlab/querySymbols response: duplicate IDs in {ctx}.childIds.")
+                    child_ids = tuple(parsed_child_ids)
+
+                sym_range = self._ls._MatlabWireValidators._validate_lsp_range(sym_dict.get("range"), f"{ctx}.range", rpc_name=self._METHOD)
+                sel_range = self._ls._MatlabWireValidators._validate_lsp_range(
+                    sym_dict.get("selectionRange"), f"{ctx}.selectionRange", rpc_name=self._METHOD
                 )
 
-            raw_qname = sym_dict.get("qualifiedName")
-            if raw_qname is not None and (not isinstance(raw_qname, str) or not raw_qname):
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: symbols[{idx}].qualifiedName must be a non-empty string.")
+                rec = CatalogSymbolRecord(
+                    id=sym_id,
+                    name=name,
+                    kind=sym_kind,
+                    name_path=name_path,
+                    qualified_name=raw_qname,
+                    container_name=container_name,
+                    range=sym_range,
+                    selection_range=sel_range,
+                    overload_index=raw_overload,
+                    child_ids=child_ids,
+                )
+                group_symbols.append(rec)
+                symbols_by_id[sym_id] = rec
+                symbol_uri_by_id[sym_id] = group_uri
+            parsed_groups.append(_CatalogGroup(uri=group_uri, symbols=tuple(group_symbols)))
 
-            child_ids: tuple[str, ...] | None = None
-            if "childIds" in sym_dict:
-                parsed_child_ids = self._parse_string_list(sym_dict["childIds"], f"symbols[{idx}].childIds")
-                if len(set(parsed_child_ids)) != len(parsed_child_ids):
-                    raise SolidLSPException(f"Invalid matlab/querySymbols response: duplicate IDs in symbols[{idx}].childIds.")
-                child_ids = tuple(parsed_child_ids)
-
-            sym_range = self._ls._MatlabWireValidators._validate_lsp_range(
-                sym_dict.get("range"), f"symbols[{idx}].range", rpc_name=self._METHOD
-            )
-            sel_range = self._ls._MatlabWireValidators._validate_lsp_range(
-                sym_dict.get("selectionRange"), f"symbols[{idx}].selectionRange", rpc_name=self._METHOD
-            )
-
-            rec = CatalogSymbolRecord(
-                id=sym_id,
-                name=name,
-                kind=sym_kind,
-                uri=sym_uri,
-                name_path=name_path,
-                qualified_name=raw_qname,
-                container_name=container_name,
-                range=sym_range,
-                selection_range=sel_range,
-                overload_index=raw_overload,
-                child_ids=child_ids,
-            )
-            parsed_symbols.append(rec)
-            symbols_by_id[sym_id] = rec
-            symbol_uris.add(sym_uri)
-
-        # verify 1-to-1 source URI coverage, root references, and strict forest structure
-        if source_table.uris != symbol_uris:
-            raise SolidLSPException("Invalid matlab/querySymbols response: 'sources' URIs do not match emitted 'symbols' URIs 1-to-1.")
+        # verify root references and strict forest structure
         for root_id in matched_root_ids:
             if root_id not in symbols_by_id:
-                raise SolidLSPException(f"Invalid matlab/querySymbols response: matchedRootId {root_id!r} missing from 'symbols'.")
+                raise SolidLSPException(f"Invalid matlab/querySymbols response: matchedRootId {root_id!r} missing from 'files'.")
 
         parent_by_id: dict[str, str] = {}
-        for rec in parsed_symbols:
+        for rec in symbols_by_id.values():
             if rec.child_ids is None:
                 continue
             for ref_id in rec.child_ids:
@@ -392,9 +421,9 @@ class MatlabSymbolQuery:
         )
         if set(raw_max_rem.keys()) != set(symbols_by_id.keys()):
             raise SolidLSPException(
-                "Invalid matlab/querySymbols response: 'symbols' contains records unreachable from 'matchedRootIds' within requested depth."
+                "Invalid matlab/querySymbols response: 'files' contains records unreachable from 'matchedRootIds' within requested depth."
             )
-        for rec in parsed_symbols:
+        for rec in symbols_by_id.values():
             rem = raw_max_rem[rec.id]
             if (rec.child_ids is None) != (rem == 0):
                 if rem == 0:
@@ -405,8 +434,9 @@ class MatlabSymbolQuery:
 
         return _Catalog(
             matched_root_ids=matched_root_ids,
-            symbols=parsed_symbols,
+            groups=tuple(parsed_groups),
             symbols_by_id=symbols_by_id,
+            symbol_uri_by_id=symbol_uri_by_id,
             source_table=source_table,
         )
 
@@ -504,21 +534,21 @@ class MatlabSymbolQuery:
         decoded: _Catalog,
         admitted_sources: dict[str, SymbolSourceSnapshot],
         dropped_locations: list[DroppedReferenceLocation],
-    ) -> tuple[list[str], list[CatalogSymbolRecord], list[SymbolSourceSnapshot]]:
-        """Recompute reachable symbols and exact source coverage for the surviving roots."""
+    ) -> tuple[list[str], tuple[SymbolQueryFile, ...]]:
+        """Recompute reachable symbols and emit non-empty file groups for the surviving roots."""
         scope_abs_path = self._scope_path
         # filter matched roots to admitted sources and enforce exact physical root for file queries
-        kept_ids = {rec.id for rec in decoded.symbols if rec.uri in admitted_sources}
+        kept_ids = {rec_id for rec_id, uri in decoded.symbol_uri_by_id.items() if uri in admitted_sources}
         norm_scope_abs = self._ls._norm_platform_path(scope_abs_path) if scope_abs_path is not None else None
         pruned_matched_root_ids: list[str] = []
         for rid in decoded.matched_root_ids:
             if rid not in kept_ids:
                 continue
             if self._query.scope_kind == "file" and norm_scope_abs is not None:
-                root_rec = decoded.symbols_by_id[rid]
-                root_abs = admitted_sources[root_rec.uri].absolute_path
+                root_uri = decoded.symbol_uri_by_id[rid]
+                root_abs = admitted_sources[root_uri].absolute_path
                 if self._ls._norm_platform_path(root_abs) != norm_scope_abs:
-                    dropped_locations.append(DroppedReferenceLocation(uri=root_rec.uri, path=root_abs, reason="outside_repository"))
+                    dropped_locations.append(DroppedReferenceLocation(uri=root_uri, path=root_abs, reason="outside_repository"))
                     continue
             pruned_matched_root_ids.append(rid)
 
@@ -530,22 +560,22 @@ class MatlabSymbolQuery:
             allowed_ids=kept_ids,
         )
 
-        # project surviving symbols and prune child lists while preserving None vs empty tuple
-        pruned_symbols: list[CatalogSymbolRecord] = []
-        used_uris: set[str] = set()
-        for rec in decoded.symbols:
-            rem = admitted_max_rem.get(rec.id)
-            if rem is None:
+        # project surviving groups in wire order, pruning child lists while preserving None vs empty tuple
+        pruned_files: list[SymbolQueryFile] = []
+        for group in decoded.groups:
+            snapshot = admitted_sources.get(group.uri)
+            if snapshot is None:
                 continue
-            snapshot = admitted_sources[rec.uri]
-            used_uris.add(rec.uri)
-            pruned_child_ids: tuple[str, ...] | None = (
-                tuple(cid for cid in (rec.child_ids or ()) if cid in admitted_max_rem) if rem > 0 else None
-            )
-            pruned_symbols.append(
-                replace(rec, relative_path=snapshot.relative_path, absolute_path=snapshot.absolute_path, child_ids=pruned_child_ids)
-            )
+            surviving_symbols: list[CatalogSymbolRecord] = []
+            for rec in group.symbols:
+                rem = admitted_max_rem.get(rec.id)
+                if rem is None:
+                    continue
+                pruned_child_ids: tuple[str, ...] | None = (
+                    tuple(cid for cid in (rec.child_ids or ()) if cid in admitted_max_rem) if rem > 0 else None
+                )
+                surviving_symbols.append(replace(rec, child_ids=pruned_child_ids))
+            if surviving_symbols:
+                pruned_files.append(SymbolQueryFile(snapshot=snapshot, symbols=tuple(surviving_symbols)))
 
-        # retain exactly the snapshots used in the projected view
-        pruned_sources = [snapshot for uri, snapshot in admitted_sources.items() if uri in used_uris]
-        return pruned_matched_root_ids, pruned_symbols, pruned_sources
+        return pruned_matched_root_ids, tuple(pruned_files)
