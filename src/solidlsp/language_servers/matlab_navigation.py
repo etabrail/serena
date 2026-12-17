@@ -217,9 +217,42 @@ class _ParsedCallEdge:
 
 
 @dataclass(frozen=True, kw_only=True)
+class _ParsedOutgoingIssue:
+    issue: OutgoingCallUnresolvedKind
+    reason: str | None
+    ambiguity_codes: tuple[AmbiguityCode, ...]
+    candidates: tuple[_CandidateSpec, ...]
+
+
+@dataclass(frozen=True, kw_only=True)
+class _ParsedResolvedCallSite:
+    range: NavigationRange
+    expression: str
+    edges: tuple[_ParsedCallEdge, ...]
+
+
+@dataclass(frozen=True, kw_only=True)
+class _ParsedUnresolvedCallSite:
+    range: NavigationRange
+    expression: str
+    issue_id: int
+
+
+_ParsedOutgoingCallSite = _ParsedResolvedCallSite | _ParsedUnresolvedCallSite
+
+
+@dataclass(frozen=True, kw_only=True)
 class _CandidateAdmission:
     candidates: tuple[NavigationDefinitionCandidate, ...]
     dropped: tuple[NavigationDroppedLocation, ...]
+
+
+@dataclass(frozen=True, kw_only=True)
+class _AdmittedOutgoingIssue:
+    issue: OutgoingCallUnresolvedKind
+    reason: str
+    ambiguity_codes: tuple[AmbiguityCode, ...]
+    admission: _CandidateAdmission
 
 
 _AMBIGUITY_EXPLANATIONS: dict[AmbiguityCode, str] = {
@@ -1440,13 +1473,16 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             return AuthoritativeOutgoingResult(unsupported_reason=self._ls._sanitize_reference_reason_text(reason))
 
         # validate the complete callee, site and file tables before applying project rules
-        required = {"outcome", "callerId", "callerKind", "callees", "sites", "files"}
+        required = {"outcome", "callerId", "callerKind", "callees", "issues", "sites", "files"}
         if outcome != "analyzed" or payload.keys() not in (required, required | {"prototypeId"}):
             raise self._proto_err(method, "invalid outcome or analyzed fields.")
         files = MatlabNavigationFiles(payload["files"], method, submitted_target.source)
         raw_callees = payload["callees"]
         if not isinstance(raw_callees, list):
             raise self._proto_err(method, "'callees' must be a list.")
+        raw_issues = payload["issues"]
+        if not isinstance(raw_issues, list):
+            raise self._proto_err(method, "'issues' must be a list.")
         raw_sites = payload["sites"]
         if not isinstance(raw_sites, list):
             raise self._proto_err(method, "'sites' must be a list.")
@@ -1548,24 +1584,65 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             else:
                 raise self._proto_err(method, f"{ctx}.kind must be 'entity' or 'external', got {ckind!r}.")
 
+        issue_specs: list[_ParsedOutgoingIssue] = []
+        for idx, raw_issue in enumerate(raw_issues):
+            ctx = f"issues[{idx}]"
+            if not isinstance(raw_issue, dict):
+                raise self._proto_err(method, f"{ctx} must be an object.")
+            issue_obj = cast(dict[str, Any], raw_issue)
+            if any(value is None for value in issue_obj.values()):
+                raise self._proto_err(method, f"{ctx} fields must not be null.")
+            issue = issue_obj.get("issue")
+            if not isinstance(issue, str) or issue not in _VALID_WIRE_OUTGOING_UNRESOLVED_KINDS:
+                raise self._proto_err(method, f"{ctx}.issue invalid: {issue!r}.")
+
+            reason: str | None = None
+            ambiguity_codes: tuple[AmbiguityCode, ...] = ()
+            if issue == "ambiguous":
+                if set(issue_obj.keys()) != {"issue", "ambiguityCodes", "candidates"}:
+                    raise self._proto_err(method, f"{ctx} ambiguous keys {sorted(issue_obj.keys())} are invalid.")
+                ambiguity_codes = self._parse_ambiguity_codes(issue_obj["ambiguityCodes"], method, f"{ctx}.ambiguityCodes")
+            else:
+                if set(issue_obj.keys()) != {"issue", "reason", "candidates"}:
+                    raise self._proto_err(method, f"{ctx} unresolved keys {sorted(issue_obj.keys())} are invalid.")
+                reason = issue_obj["reason"]
+                if not isinstance(reason, str) or not reason.strip():
+                    raise self._proto_err(method, f"{ctx}.reason must be a non-blank string.")
+            candidates = self._parse_candidate_records(
+                issue_obj["candidates"],
+                files=files,
+                method=method,
+                context=f"{ctx}.candidates",
+                referenced_local_ids=referenced_ids,
+            )
+            issue_specs.append(
+                _ParsedOutgoingIssue(
+                    issue=cast(OutgoingCallUnresolvedKind, issue),
+                    reason=reason,
+                    ambiguity_codes=ambiguity_codes,
+                    candidates=candidates,
+                )
+            )
+
         used_callee_ids: list[int] = []
         seen_callee_ids: set[int] = set()
-        parsed_sites: list[dict[str, Any]] = []
+        used_issue_ids: list[int] = []
+        seen_issue_ids: set[int] = set()
+        parsed_sites: list[_ParsedOutgoingCallSite] = []
         for idx, raw_site in enumerate(raw_sites):
             if not isinstance(raw_site, dict):
                 raise self._proto_err(method, f"sites[{idx}] must be an object.")
             site_obj = cast(dict[str, Any], raw_site)
-            for k in site_obj:
-                if site_obj[k] is None:
-                    raise self._proto_err(method, f"sites[{idx}].{k} must not be null.")
-            site_kind = site_obj.get("kind")
+            for key in site_obj:
+                if site_obj[key] is None:
+                    raise self._proto_err(method, f"sites[{idx}].{key} must not be null.")
             site_range = self._parse_range(site_obj.get("range"), method, f"sites[{idx}].range")
             expr = site_obj.get("expression")
             if not isinstance(expr, str) or not expr:
                 raise self._proto_err(method, f"sites[{idx}].expression must be a non-empty string.")
 
-            if site_kind == "resolved":
-                if set(site_obj.keys()) != {"range", "expression", "kind", "edges"}:
+            if "edges" in site_obj:
+                if set(site_obj.keys()) != {"range", "expression", "edges"}:
                     raise self._proto_err(method, f"sites[{idx}] resolved keys {sorted(site_obj.keys())} are invalid.")
                 raw_edges = site_obj["edges"]
                 if not isinstance(raw_edges, list) or not raw_edges:
@@ -1598,48 +1675,28 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                             is_virtual_dispatch=is_virtual,
                         )
                     )
-                parsed_sites.append({"kind": "resolved", "range": site_range, "expression": expr, "edges": parsed_edges})
-            elif site_kind == "unresolved":
-                issue = site_obj["issue"]
-                if not isinstance(issue, str) or issue not in _VALID_WIRE_OUTGOING_UNRESOLVED_KINDS:
-                    raise self._proto_err(method, f"sites[{idx}].issue invalid: {issue!r}.")
-                s_reason: str | None = None
-                ambiguity_codes: tuple[AmbiguityCode, ...] = ()
-                if issue == "ambiguous":
-                    if set(site_obj.keys()) != {"range", "expression", "kind", "issue", "ambiguityCodes", "candidates"}:
-                        raise self._proto_err(method, f"sites[{idx}] ambiguous keys {sorted(site_obj.keys())} are invalid.")
-                    ambiguity_codes = self._parse_ambiguity_codes(site_obj["ambiguityCodes"], method, f"sites[{idx}].ambiguityCodes")
-                else:
-                    if set(site_obj.keys()) != {"range", "expression", "kind", "issue", "reason", "candidates"}:
-                        raise self._proto_err(method, f"sites[{idx}] unresolved keys {sorted(site_obj.keys())} are invalid.")
-                    s_reason = site_obj["reason"]
-                    if not isinstance(s_reason, str) or not s_reason.strip():
-                        raise self._proto_err(method, f"sites[{idx}].reason must be a non-blank string.")
-                parsed_cands = self._parse_candidate_records(
-                    site_obj["candidates"],
-                    files=files,
-                    method=method,
-                    context=f"sites[{idx}].candidates",
-                    referenced_local_ids=referenced_ids,
-                )
-                parsed_sites.append(
-                    {
-                        "kind": "unresolved",
-                        "range": site_range,
-                        "expression": expr,
-                        "issue": cast(OutgoingCallUnresolvedKind, issue),
-                        "reason": s_reason,
-                        "ambiguity_codes": ambiguity_codes,
-                        "candidates": parsed_cands,
-                    }
-                )
+                parsed_sites.append(_ParsedResolvedCallSite(range=site_range, expression=expr, edges=tuple(parsed_edges)))
+            elif "issueId" in site_obj:
+                if set(site_obj.keys()) != {"range", "expression", "issueId"}:
+                    raise self._proto_err(method, f"sites[{idx}] unresolved keys {sorted(site_obj.keys())} are invalid.")
+                issue_id = site_obj["issueId"]
+                if type(issue_id) is not int or not (0 <= issue_id < len(issue_specs)):
+                    raise self._proto_err(method, f"sites[{idx}].issueId out of bounds: {issue_id!r}.")
+                if issue_id not in seen_issue_ids:
+                    seen_issue_ids.add(issue_id)
+                    used_issue_ids.append(issue_id)
+                parsed_sites.append(_ParsedUnresolvedCallSite(range=site_range, expression=expr, issue_id=issue_id))
             else:
-                raise self._proto_err(method, f"sites[{idx}].kind must be 'resolved' or 'unresolved', got {site_kind!r}.")
+                raise self._proto_err(method, f"sites[{idx}] must contain exactly one of 'edges' or 'issueId'.")
 
         if len(seen_callee_ids) != len(callee_specs):
             raise self._proto_err(method, "every callee row must have at least one referring edge.")
         if used_callee_ids != sorted(seen_callee_ids):
             raise self._proto_err(method, "calleeIds must be assigned in first-use order.")
+        if len(seen_issue_ids) != len(issue_specs):
+            raise self._proto_err(method, "every issue row must have at least one referring site.")
+        if used_issue_ids != sorted(seen_issue_ids):
+            raise self._proto_err(method, "issueIds must be assigned in first-use order.")
 
         # validate exact file-group closure BEFORE any project-policy filtering
         files.require_exact_coverage(referenced_ids)
@@ -1709,19 +1766,44 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 )
                 admitted_callees.append(spec.target if ok else (drop_reason or "ignored_path"))
 
+        # admit each issue once and replay its evidence at every referring site
+        admitted_issues: list[_AdmittedOutgoingIssue] = []
+        for idx, issue in enumerate(issue_specs):
+            candidate_admission = self._admit_candidate_records(
+                issue.candidates,
+                files=files,
+                admission=admission,
+                views_cache=views_cache,
+                method=method,
+                context=f"issues[{idx}].candidates",
+                verify_ranges=True,
+            )
+            reason = (
+                self._ambiguity_reason(issue.ambiguity_codes)
+                if issue.issue == "ambiguous"
+                else self._ls._sanitize_reference_reason_text(cast(str, issue.reason))
+            )
+            admitted_issues.append(
+                _AdmittedOutgoingIssue(
+                    issue=issue.issue,
+                    reason=reason,
+                    ambiguity_codes=issue.ambiguity_codes,
+                    admission=candidate_admission,
+                )
+            )
+
         # validate every site range against physical caller and project per-edge admission outcomes
         sites_out: list[OutgoingCallSite] = []
         dropped_locations: list[NavigationDroppedLocation] = []
 
         for idx, psite in enumerate(parsed_sites):
-            site_range: NavigationRange = psite["range"]
-            self._validate_range_utf16_bounds(caller_view, site_range, method, f"sites[{idx}].range")
-            if not self._range_within(site_range, caller_entity.range):
+            self._validate_range_utf16_bounds(caller_view, psite.range, method, f"sites[{idx}].range")
+            if not self._range_within(psite.range, caller_entity.range):
                 raise self._proto_err(method, f"sites[{idx}].range lies outside the physical caller range.")
 
-            if psite["kind"] == "resolved":
+            if isinstance(psite, _ParsedResolvedCallSite):
                 kept_edges: list[CallEdge] = []
-                for pedge in psite["edges"]:
+                for pedge in psite.edges:
                     admitted_callee = admitted_callees[pedge.callee_id]
                     if isinstance(admitted_callee, str):
                         dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=admitted_callee))
@@ -1735,47 +1817,28 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                     )
 
                 if kept_edges:
-                    sites_out.append(
-                        ResolvedCallSite(
-                            range=site_range,
-                            expression=psite["expression"],
-                            edges=tuple(kept_edges),
-                        )
-                    )
+                    sites_out.append(ResolvedCallSite(range=psite.range, expression=psite.expression, edges=tuple(kept_edges)))
                 else:
                     sites_out.append(
                         UnresolvedCallSite(
-                            range=site_range,
-                            expression=psite["expression"],
+                            range=psite.range,
+                            expression=psite.expression,
                             issue="filtered_target",
                             reason="Call target was omitted by project access policy.",
                             candidates=(),
                         )
                     )
             else:
-                admitted = self._admit_candidate_records(
-                    psite["candidates"],
-                    files=files,
-                    admission=admission,
-                    views_cache=views_cache,
-                    method=method,
-                    context=f"sites[{idx}].candidates",
-                    verify_ranges=True,
-                )
-                dropped_locations.extend(admitted.dropped)
-                reason = (
-                    self._ambiguity_reason(psite["ambiguity_codes"])
-                    if psite["issue"] == "ambiguous"
-                    else self._ls._sanitize_reference_reason_text(psite["reason"])
-                )
+                admitted_issue = admitted_issues[psite.issue_id]
+                dropped_locations.extend(admitted_issue.admission.dropped)
                 sites_out.append(
                     UnresolvedCallSite(
-                        range=site_range,
-                        expression=psite["expression"],
-                        issue=psite["issue"],
-                        reason=reason,
-                        candidates=admitted.candidates,
-                        ambiguity_codes=psite["ambiguity_codes"],
+                        range=psite.range,
+                        expression=psite.expression,
+                        issue=admitted_issue.issue,
+                        reason=admitted_issue.reason,
+                        candidates=admitted_issue.admission.candidates,
+                        ambiguity_codes=admitted_issue.ambiguity_codes,
                     )
                 )
 

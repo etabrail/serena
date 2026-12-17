@@ -452,7 +452,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 51}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 52}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -4826,6 +4826,7 @@ def test_outgoing_calls_single_rpc_and_local_rejection(tmp_path: pathlib.Path, i
         "outcome": "analyzed",
         "callerId": "e1",
         "callerKind": "function",
+        "issues": [],
         "callees": [],
         "sites": [],
         "files": [
@@ -4867,6 +4868,7 @@ def test_outgoing_calls_single_rpc_and_local_rejection(tmp_path: pathlib.Path, i
         "outcome": "analyzed",
         "callerId": "e_script",
         "callerKind": "script",
+        "issues": [],
         "callees": [],
         "sites": [],
         "files": [
@@ -4997,7 +4999,6 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
     valid_site = {
         "range": {"start": {"line": 1, "character": 14}, "end": {"line": 1, "character": 20}},
         "expression": "helper",
-        "kind": "resolved",
         "edges": [
             {
                 "calleeId": 0,
@@ -5010,9 +5011,23 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
         "outcome": "analyzed",
         "callerId": "e_caller",
         "callerKind": "function",
+        "issues": [],
         "callees": [valid_callee],
         "sites": [valid_site],
         "files": [caller_group, helper_group],
+    }
+    valid_issue = {"issue": "not_found", "reason": "Not found.", "candidates": []}
+    valid_unresolved_site = {
+        "range": {"start": {"line": 1, "character": 14}, "end": {"line": 1, "character": 20}},
+        "expression": "missing",
+        "issueId": 0,
+    }
+    issue_base = {
+        **base_ok,
+        "callees": [],
+        "issues": [valid_issue],
+        "sites": [valid_unresolved_site],
+        "files": [caller_group],
     }
 
     bad_payloads: list[tuple[str, Any]] = [
@@ -5027,12 +5042,48 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
             "dangling_callee_entity_id",
             {
                 **base_ok,
+                "issues": [],
                 "callees": [{"kind": "entity", "entityId": "e_missing", "targetKind": "function"}],
             },
         ),
         (
             "missing_callees_table",
             {k: v for k, v in base_ok.items() if k != "callees"},
+        ),
+        (
+            "missing_issues_table",
+            {k: v for k, v in base_ok.items() if k != "issues"},
+        ),
+        ("unreferenced_issue_row", {**base_ok, "issues": [valid_issue]}),
+        ("out_of_bounds_issue_id", {**issue_base, "sites": [{**valid_unresolved_site, "issueId": 1}]}),
+        ("bool_issue_id", {**issue_base, "sites": [{**valid_unresolved_site, "issueId": False}]}),
+        (
+            "non_first_use_issue_order",
+            {
+                **issue_base,
+                "issues": [valid_issue, {"issue": "unsupported", "reason": "Unsupported.", "candidates": []}],
+                "sites": [{**valid_unresolved_site, "issueId": 1}, valid_unresolved_site],
+            },
+        ),
+        ("legacy_v51_resolved_site", {**base_ok, "sites": [{**valid_site, "kind": "resolved"}]}),
+        (
+            "legacy_v51_unresolved_site",
+            {
+                **issue_base,
+                "issues": [],
+                "sites": [
+                    {
+                        "range": valid_unresolved_site["range"],
+                        "expression": "missing",
+                        "kind": "unresolved",
+                        **valid_issue,
+                    }
+                ],
+            },
+        ),
+        (
+            "mixed_v52_site_form",
+            {**issue_base, "sites": [{**valid_unresolved_site, "edges": []}]},
         ),
         (
             "out_of_bounds_callee_id",
@@ -5052,6 +5103,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
             "unreferenced_callee_row",
             {
                 **base_ok,
+                "issues": [],
                 "callees": [
                     valid_callee,
                     {"kind": "external", "externalTarget": {"origin": "builtin", "qualifiedName": "nargin", "kind": "builtin"}},
@@ -5062,6 +5114,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
             "non_first_use_callee_order",
             {
                 **base_ok,
+                "issues": [],
                 "callees": [
                     valid_callee,
                     {"kind": "external", "externalTarget": {"origin": "builtin", "qualifiedName": "nargin", "kind": "builtin"}},
@@ -5082,6 +5135,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
             "duplicate_local_callee_identity",
             {
                 **base_ok,
+                "issues": [],
                 "callees": [valid_callee, {"kind": "entity", "entityId": "e_helper", "targetKind": "function"}],
             },
         ),
@@ -5089,6 +5143,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
             "duplicate_external_callee_identity",
             {
                 **base_ok,
+                "issues": [],
                 "callees": [
                     valid_callee,
                     {
@@ -5169,6 +5224,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
                 "outcome": "analyzed",
                 "callerId": "e_other",
                 "callerKind": "function",
+                "issues": [],
                 "callees": [],
                 "sites": [],
                 "files": [other_group],
@@ -5188,6 +5244,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
                 "callerId": "e_caller",
                 "callerKind": "method",
                 "prototypeId": "e_other",
+                "issues": [],
                 "callees": [],
                 "sites": [],
                 "files": [caller_group, other_group],
@@ -5215,6 +5272,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
                 "outcome": "analyzed",
                 "callerId": "e_script",
                 "callerKind": "script",
+                "issues": [],
                 "callees": [],
                 "sites": [],
                 "files": [
@@ -5240,6 +5298,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
             "local_symbol_edge_with_script_target_kind",
             {
                 **base_ok,
+                "issues": [],
                 "callees": [{"kind": "entity", "entityId": "e_helper", "targetKind": "script"}],
             },
         ),
@@ -5247,6 +5306,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
             "local_symbol_edge_with_builtin_target_kind",
             {
                 **base_ok,
+                "issues": [],
                 "callees": [{"kind": "entity", "entityId": "e_helper", "targetKind": "builtin"}],
             },
         ),
@@ -5256,6 +5316,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
                 "outcome": "analyzed",
                 "callerId": "e_caller",
                 "callerKind": "function",
+                "issues": [],
                 "callees": [
                     {
                         "kind": "external",
@@ -5277,6 +5338,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
                 "outcome": "analyzed",
                 "callerId": "e_caller",
                 "callerKind": "function",
+                "issues": [],
                 "callees": [
                     {
                         "kind": "external",
@@ -5299,6 +5361,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
                 "outcome": "analyzed",
                 "callerId": "e_caller",
                 "callerKind": "function",
+                "issues": [],
                 "callees": [
                     {
                         "kind": "external",
@@ -5323,6 +5386,14 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
         "duplicate_entity_id": "duplicate entity id",
         "dangling_callee_entity_id": "not found in files",
         "missing_callees_table": "invalid outcome or analyzed fields",
+        "missing_issues_table": "invalid outcome or analyzed fields",
+        "unreferenced_issue_row": "every issue row",
+        "out_of_bounds_issue_id": "issueId out of bounds",
+        "bool_issue_id": "issueId out of bounds",
+        "non_first_use_issue_order": "issueIds must be assigned in first-use order",
+        "legacy_v51_resolved_site": "resolved keys",
+        "legacy_v51_unresolved_site": "exactly one of 'edges' or 'issueId'",
+        "mixed_v52_site_form": "resolved keys",
         "out_of_bounds_callee_id": "calleeId out of bounds",
         "bool_callee_id": "calleeId out of bounds",
         "unreferenced_callee_row": "at least one referring edge",
@@ -5366,6 +5437,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
         "outcome": "analyzed",
         "callerId": "e_caller",
         "callerKind": "function",
+        "issues": [],
         "callees": [],
         "sites": [],
         "files": [
@@ -5391,6 +5463,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
         "outcome": "analyzed",
         "callerId": "e_s",
         "callerKind": "script",
+        "issues": [],
         "callees": [],
         "sites": [],
         "files": [
@@ -5514,6 +5587,7 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
         "outcome": "analyzed",
         "callerId": "e_caller",
         "callerKind": "function",
+        "issues": [],
         "callees": [
             {"kind": "entity", "entityId": "e_helper", "targetKind": "function"},
             {"kind": "entity", "entityId": "e_secret", "targetKind": "function"},
@@ -5526,7 +5600,6 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
             {
                 "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}},
                 "expression": "helper",
-                "kind": "resolved",
                 "edges": [
                     {
                         "calleeId": 0,
@@ -5543,7 +5616,6 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
             {
                 "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 10}},
                 "expression": "secret",
-                "kind": "resolved",
                 "edges": [
                     {
                         "calleeId": 1,
@@ -5555,7 +5627,6 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
             {
                 "range": {"start": {"line": 3, "character": 4}, "end": {"line": 3, "character": 10}},
                 "expression": "nargin",
-                "kind": "resolved",
                 "edges": [
                     {
                         "calleeId": 2,
@@ -5602,6 +5673,7 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
     }
     server.send_request.return_value = {
         **response,
+        "issues": [],
         "callees": response["callees"][:2],
         "sites": [response["sites"][0], second_helper_site],
     }
@@ -5620,6 +5692,7 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
         "outcome": "analyzed",
         "callerId": "e_caller",
         "callerKind": "function",
+        "issues": [],
         "callees": [
             {
                 "kind": "external",
@@ -5635,7 +5708,6 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
             {
                 "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 10}},
                 "expression": "secret",
-                "kind": "resolved",
                 "edges": [
                     {
                         "calleeId": 0,
@@ -5658,6 +5730,7 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
         "outcome": "analyzed",
         "callerId": "e_caller",
         "callerKind": "function",
+        "issues": [],
         "callees": [
             {
                 "kind": "external",
@@ -5673,7 +5746,6 @@ def test_outgoing_calls_admission_filtering_and_redaction(tmp_path: pathlib.Path
             {
                 "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}},
                 "expression": "ext",
-                "kind": "resolved",
                 "edges": [
                     {
                         "calleeId": 0,
@@ -6978,6 +7050,7 @@ def test_outgoing_content_modified_is_terminal(
             "outcome": "analyzed",
             "callerId": "e1",
             "callerKind": "function" if target_kind == "name" else "script",
+            "issues": [],
             "callees": [],
             "sites": [],
             "files": [
@@ -9177,12 +9250,12 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
             "outcome": "analyzed",
             "callerId": "e_caller",
             "callerKind": "function",
+            "issues": [],
             "callees": [{"kind": "external", "externalTarget": raw_ext}],
             "sites": [
                 {
                     "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
                     "expression": "extFn",
-                    "kind": "resolved",
                     "edges": [
                         {
                             "calleeId": 0,
@@ -9223,12 +9296,8 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
         "outcome": "analyzed",
         "callerId": "e_caller",
         "callerKind": "function",
-        "callees": [],
-        "sites": [
+        "issues": [
             {
-                "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
-                "expression": "extFn",
-                "kind": "unresolved",
                 "issue": "ambiguous",
                 "ambiguityCodes": ["wildcard_import"],
                 "candidates": [
@@ -9239,6 +9308,14 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
                         "externalTarget": {"origin": "metadata", "qualifiedName": "MetaOnly", "kind": "class"},
                     },
                 ],
+            }
+        ],
+        "callees": [],
+        "sites": [
+            {
+                "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
+                "expression": "extFn",
+                "issueId": 0,
             }
         ],
         "files": [caller_group],
@@ -9321,12 +9398,12 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
             "outcome": "analyzed",
             "callerId": "e_caller",
             "callerKind": "function",
+            "issues": [],
             "callees": [{"kind": "external", "externalTarget": bad_ext}],
             "sites": [
                 {
                     "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
                     "expression": "extFn",
-                    "kind": "resolved",
                     "edges": [
                         {
                             "calleeId": 0,
@@ -9354,12 +9431,12 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
             "outcome": "analyzed",
             "callerId": "e_caller",
             "callerKind": "function",
+            "issues": [],
             "callees": [bad_callee],
             "sites": [
                 {
                     "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
                     "expression": "extFn",
-                    "kind": "resolved",
                     "edges": [
                         {
                             "calleeId": 0,
@@ -9404,12 +9481,12 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
             "outcome": "analyzed",
             "callerId": "e_caller",
             "callerKind": "function",
+            "issues": [],
             "callees": [{"kind": "external", "externalTarget": ws_ext}],
             "sites": [
                 {
                     "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
                     "expression": "shared",
-                    "kind": "resolved",
                     "edges": [
                         {
                             "calleeId": 0,
@@ -9458,6 +9535,7 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
         "outcome": "analyzed",
         "callerId": "e_caller",
         "callerKind": "function",
+        "issues": [],
         "callees": [
             {"kind": "entity", "entityId": "e_helper", "targetKind": "function"},
             {"kind": "external", "externalTarget": ignored_ext},
@@ -9466,7 +9544,6 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
             {
                 "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}},
                 "expression": "helper",
-                "kind": "resolved",
                 "edges": [
                     {
                         "calleeId": 0,
@@ -9483,7 +9560,6 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
             {
                 "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
                 "expression": "extFn",
-                "kind": "resolved",
                 "edges": [
                     {
                         "calleeId": 1,
@@ -9503,36 +9579,39 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
     assert "secret.m" not in filtered_res.sites[1].reason
 
     # Malformed outgoing ambiguity fields fail closed before admission
-    valid_amb_site = {
-        "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
-        "expression": "extFn",
-        "kind": "unresolved",
+    valid_amb_issue = {
         "issue": "ambiguous",
         "ambiguityCodes": ["wildcard_import"],
         "candidates": [],
+    }
+    valid_amb_site = {
+        "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
+        "expression": "extFn",
+        "issueId": 0,
     }
     base_outgoing = {
         "outcome": "analyzed",
         "callerId": "e_caller",
         "callerKind": "function",
+        "issues": [valid_amb_issue],
         "callees": [],
         "files": [caller_group],
     }
-    bad_amb_sites = [
-        {**valid_amb_site, "reason": "legacy free text"},
-        {k: v for k, v in valid_amb_site.items() if k != "ambiguityCodes"} | {"reason": "legacy free text"},
+    bad_amb_issues = [
+        {**valid_amb_issue, "reason": "legacy free text"},
+        {k: v for k, v in valid_amb_issue.items() if k != "ambiguityCodes"} | {"reason": "legacy free text"},
         {
-            **valid_amb_site,
+            **valid_amb_issue,
             "issue": "not_found",
             "reason": "Not found.",
         },
-        {**valid_amb_site, "ambiguityCodes": []},
-        {**valid_amb_site, "ambiguityCodes": ["wildcard_import", "wildcard_import"]},
-        {**valid_amb_site, "ambiguityCodes": ["wildcard_import", "import_scope"]},
-        {**valid_amb_site, "ambiguityCodes": ["unknown"]},
+        {**valid_amb_issue, "ambiguityCodes": []},
+        {**valid_amb_issue, "ambiguityCodes": ["wildcard_import", "wildcard_import"]},
+        {**valid_amb_issue, "ambiguityCodes": ["wildcard_import", "import_scope"]},
+        {**valid_amb_issue, "ambiguityCodes": ["unknown"]},
     ]
-    for bad_site in bad_amb_sites:
-        server.send_request.return_value = {**base_outgoing, "sites": [bad_site]}
+    for bad_issue in bad_amb_issues:
+        server.send_request.return_value = {**base_outgoing, "issues": [bad_issue], "sites": [valid_amb_site]}
         with pytest.raises(SolidLSPException, match="matlab/resolveOutgoingCalls"):
             nav.resolve_outgoing_calls(named_caller)
 
@@ -9541,12 +9620,8 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
         "outcome": "analyzed",
         "callerId": "e_caller",
         "callerKind": "function",
-        "callees": [],
-        "sites": [
+        "issues": [
             {
-                "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
-                "expression": "extFn",
-                "kind": "unresolved",
                 "issue": "ambiguous",
                 "ambiguityCodes": ["wildcard_import"],
                 "candidates": [
@@ -9556,6 +9631,14 @@ def test_matlab_external_target_contract(tmp_path: pathlib.Path) -> None:
                         "externalTarget": {"origin": "metadata", "qualifiedName": "MetaOnly", "kind": "class"},
                     }
                 ],
+            }
+        ],
+        "callees": [],
+        "sites": [
+            {
+                "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
+                "expression": "extFn",
+                "issueId": 0,
             }
         ],
         "files": [caller_group],

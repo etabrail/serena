@@ -2359,6 +2359,73 @@ def test_runtime_matlab_outgoing_ambiguity(tmp_path: pathlib.Path, ignored: bool
     assert detail["issue"] == "ambiguous" and detail["reason"] == site.reason
 
 
+def test_runtime_matlab_outgoing_shared_issues(tmp_path: pathlib.Path) -> None:
+    """Share each wire issue across physical calls while preserving public per-site evidence."""
+    root = tmp_path / "repo"
+    extra = tmp_path / "extra"
+    first = root / "+pkgA" / "helper.m"
+    second = extra / "+pkgB" / "helper.m"
+    plain = root / "plain.m"
+    sources = {
+        root / "main.m": (
+            "function y = main(x)\n"
+            "    import pkgA.*\n"
+            "    import pkgB.*\n"
+            "    y = helper(x);\n"
+            "    y = plain(y);\n"
+            "    z = MetaOnly();\n"
+            "    y = helper(y);\n"
+            "end\n"
+        ),
+        first: "function y = helper(x)\n    y = x + 1;\nend\n",
+        second: "function y = helper(x)\n    y = x + 2;\nend\n",
+        plain: "function y = plain(x)\n    y = x;\nend\n",
+    }
+    answer = _query_outgoing_calls(
+        tmp_path,
+        sources,
+        {"pkgA.helper": first, "pkgB.helper": second, "plain": plain},
+        ["+pkgB/**"],
+        budget=10_000,
+    )
+
+    stats = json.loads((tmp_path / "stats.json").read_text(encoding="utf-8"))
+    (wire,) = stats["outgoingResults"]
+    assert len(wire["issues"]) == 2
+    assert [site.get("issueId") for site in wire["sites"]] == [0, None, 1, 0]
+    assert all("kind" not in site for site in wire["sites"])
+    assert wire["issues"][0]["issue"] == "ambiguous"
+    assert wire["issues"][0]["ambiguityCodes"] == ["wildcard_import"]
+    assert [candidate["label"] for candidate in wire["issues"][0]["candidates"]] == ["pkgA.helper", "pkgB.helper"]
+    assert wire["issues"][1]["issue"] == "not_found"
+    assert wire["issues"][1]["reason"]
+    assert wire["issues"][1]["candidates"] == []
+    assert len(wire["callees"]) == 1
+    assert wire["sites"][1]["edges"] == [{"calleeId": 0, "edgeKind": "direct_call", "isVirtualDispatch": False}]
+
+    result = answer.result
+    assert result.status == "partial"
+    assert len(result.sites) == 4
+    assert [drop.reason for drop in result.dropped_locations] == ["ignored_path", "ignored_path"]
+    unresolved = [site for site in result.sites if isinstance(site, UnresolvedCallSite)]
+    assert [site.issue for site in unresolved] == ["ambiguous", "not_found", "ambiguous"]
+    assert [site.expression for site in unresolved] == ["helper", "MetaOnly", "helper"]
+    assert unresolved[0].candidates and unresolved[0].candidates == unresolved[2].candidates
+    assert [candidate.label for candidate in unresolved[0].candidates] == ["pkgA.helper"]
+    assert unresolved[1].candidates == ()
+    assert unresolved[1].reason == wire["issues"][1]["reason"]
+    resolved = [site for site in result.sites if isinstance(site, ResolvedCallSite)]
+    assert len(resolved) == 1 and resolved[0].expression == "plain"
+
+    warning = answer.completeness_warning
+    assert warning is not None
+    assert "unresolved_sites=3" in warning
+    assert "ambiguous=2" in warning and "not_found=1" in warning
+    assert "dropped_locations=2" in warning
+    rendered = answer.represent()
+    assert "pkgB" not in rendered and "pkgB" not in warning
+
+
 @pytest.mark.parametrize("case", ["exact", "receiver-visible", "receiver-mixed", "receiver-hidden"])
 def test_runtime_matlab_ambiguity(tmp_path: pathlib.Path, case: str) -> None:
     """Keep structured ambiguity and candidate-free evidence across definition and outgoing projections."""
@@ -3671,12 +3738,12 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
             "outcome": "analyzed",
             "callerId": "e_caller",
             "callerKind": "function",
+            "issues": [],
             "callees": [{"kind": "entity", "entityId": "e_def", "targetKind": "function"}],
             "sites": [
                 {
                     "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}},
                     "expression": "callee",
-                    "kind": "resolved",
                     "edges": [
                         {
                             "calleeId": 0,
@@ -3787,21 +3854,21 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
             with pytest.raises(SolidLSPException, match=f"Invalid {method} response"):
                 call(ls)
 
-    # 5. v45 through v50 peers are rejected in both directions; only exact v51 is accepted.
-    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 51
+    # 5. v45 through v51 peers are rejected in both directions; only exact v52 is accepted.
+    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 52
     client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
-    assert client_caps["experimental"] == {"matlabAnalysisProtocol": {"version": 51}}
-    for retired_version in (45, 46, 47, 48, 49, 50):
-        with pytest.raises(SolidLSPException, match="expected exact version 51"):
+    assert client_caps["experimental"] == {"matlabAnalysisProtocol": {"version": 52}}
+    for retired_version in (45, 46, 47, 48, 49, 50, 51):
+        with pytest.raises(SolidLSPException, match="expected exact version 52"):
             MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(
                 {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": retired_version}})},
                 index_workspace=True,
             )
     session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(
-        {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 51}})},
+        {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 52}})},
         index_workspace=True,
     )
-    assert session.version == 51
+    assert session.version == 52
 
 
 def test_matlab_both_hidden_ambiguity_reports_two_hidden_candidates(tmp_path: pathlib.Path) -> None:
