@@ -12,7 +12,7 @@ Architecture:
 
 Requirements:
     - MATLAB R2021b or later installed and licensed (``MATLAB_PATH`` or ``matlab_path``)
-    - Node.js installed on PATH
+    - Node.js 26.0.0 or later installed on PATH
     - ``ls_specific_settings.matlab.server_script`` pointing to the built maintained server entry script
 """
 # SPDX-License-Identifier: MIT
@@ -26,6 +26,7 @@ import pathlib
 import platform
 import re
 import shutil
+import subprocess
 import threading
 from dataclasses import dataclass
 from typing import Any, ClassVar, Final, cast
@@ -86,6 +87,7 @@ log = logging.getLogger(__name__)
 # Environment variable for MATLAB installation path
 MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
 MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 48
+MINIMUM_NODE_MAJOR: Final = 26
 
 
 class MatlabLanguageServer(SolidLanguageServer):
@@ -95,7 +97,7 @@ class MatlabLanguageServer(SolidLanguageServer):
 
     Requirements:
         - MATLAB R2021b or later installed on the system
-        - Node.js installed on PATH
+        - Node.js 26.0.0 or later installed on PATH
         - ``ls_specific_settings["matlab"]["server_script"]`` configured to the built server entry script
 
     Supported entries in ``ls_specific_settings["matlab"]``:
@@ -403,12 +405,35 @@ class MatlabLanguageServer(SolidLanguageServer):
             # validate server configuration before checking external runtime binaries
             server_script = self._validate_and_resolve_server_script()
 
-            # verify node is installed
+            # verify node is installed and meets the minimum supported runtime
             node_path = shutil.which("node")
             if node_path is None:
                 raise RuntimeError("Node.js is not installed or isn't in PATH. Please install Node.js and try again.")
+            self._check_node_version(node_path)
 
             return [node_path, server_script, "--stdio"]
+
+        @staticmethod
+        def _check_node_version(node_path: str) -> None:
+            """Fail fast before spawning the language server if Node.js is older than the supported floor."""
+            try:
+                result = subprocess.run(
+                    [node_path, "--version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=True,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise RuntimeError(f"Failed to determine Node.js version from '{node_path}': {exc}") from exc
+
+            version_text = result.stdout.strip()
+            match = re.fullmatch(r"v?(\d+)\.\d+\.\d+(?:[-+].*)?", version_text)
+            if match is None or int(match.group(1)) < MINIMUM_NODE_MAJOR:
+                raise RuntimeError(
+                    f"MATLAB language server requires Node.js >= {MINIMUM_NODE_MAJOR}.0.0 "
+                    f"(found '{version_text or 'unknown'}' at {node_path}). Please upgrade Node.js."
+                )
 
         def create_launch_command_env(self) -> dict[str, str]:
             return {

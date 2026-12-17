@@ -62,6 +62,7 @@ def test_matlab_dependency_provider_resolves_explicit_server_script(monkeypatch,
 
     monkeypatch.delenv("MATLAB_EXTENSION_PATH", raising=False)
     monkeypatch.setattr("solidlsp.language_servers.matlab_language_server.shutil.which", lambda name: "/usr/bin/node")
+    monkeypatch.setattr(MatlabLanguageServer.DependencyProvider, "_check_node_version", staticmethod(lambda _path: None))
 
     provider = MatlabLanguageServer.DependencyProvider(
         SolidLSPSettings.CustomLSSettings({"server_script": str(script)}),
@@ -82,6 +83,43 @@ def test_matlab_dependency_provider_resolves_explicit_server_script(monkeypatch,
         str(tmp_path / "ls-resources"),
     )
     assert tilde_provider.create_launch_command() == ["/usr/bin/node", os.path.normpath(str(tilde_script)), "--stdio"]
+
+
+def test_matlab_dependency_provider_enforces_minimum_node_version(monkeypatch, tmp_path) -> None:
+    import subprocess
+    from types import SimpleNamespace
+
+    script = tmp_path / "out" / "index.js"
+    script.parent.mkdir(parents=True)
+    script.write_text("// stub\n", encoding="utf-8")
+    monkeypatch.setattr("solidlsp.language_servers.matlab_language_server.shutil.which", lambda name: "/usr/bin/node")
+
+    provider = MatlabLanguageServer.DependencyProvider(
+        SolidLSPSettings.CustomLSSettings({"server_script": str(script)}),
+        str(tmp_path / "ls-resources"),
+    )
+
+    for accepted in ("v26.0.0\n", "26.13.1\n", "v28.1.0-rc.1\n"):
+        monkeypatch.setattr(
+            "solidlsp.language_servers.matlab_language_server.subprocess.run",
+            lambda *args, _out=accepted, **kwargs: SimpleNamespace(stdout=_out),
+        )
+        assert provider.create_launch_command() == ["/usr/bin/node", os.path.normpath(str(script)), "--stdio"]
+
+    for rejected in ("v22.12.0\n", "v25.99.99\n", "v18.20.8\n", "not-a-version\n", ""):
+        monkeypatch.setattr(
+            "solidlsp.language_servers.matlab_language_server.subprocess.run",
+            lambda *args, _out=rejected, **kwargs: SimpleNamespace(stdout=_out),
+        )
+        with pytest.raises(RuntimeError, match=r"requires Node\.js >= 26\.0\.0"):
+            provider.create_launch_command()
+
+    def _failing_run(*args: Any, **kwargs: Any) -> Any:
+        raise subprocess.CalledProcessError(returncode=1, cmd=args[0])
+
+    monkeypatch.setattr("solidlsp.language_servers.matlab_language_server.subprocess.run", _failing_run)
+    with pytest.raises(RuntimeError, match="Failed to determine Node.js version"):
+        provider.create_launch_command()
 
 
 def test_matlab_dependency_provider_rejects_invalid_and_obsolete_settings(monkeypatch, tmp_path) -> None:

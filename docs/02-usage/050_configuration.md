@@ -982,6 +982,7 @@ Supported settings:
 
 Use a MATLAB Language Server build that implements exactly version 48 of `experimental.matlabAnalysisProtocol`.
 Both peers reject versions 45, 46 and 47.
+Both peers require Node.js `>=26.0.0`; Serena verifies `node --version` before launching the server and rejects older releases.
 Update both checkouts together and run `npm run package` in the server checkout.
 Set `server_script` to the absolute path of the resulting `out/index.js`.
 The command `serena project download-ls-dependencies matlab` checks the configuration and prerequisites.
