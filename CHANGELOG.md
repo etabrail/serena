@@ -50,6 +50,7 @@ Status of the `main` branch. Changes prior to the next official version change w
 
 * Language Servers:
   - Fix: avoid unsupported implementation and hover requests on language servers without those capabilities (#2335)
+  - MATLAB: bump the paired analysis protocol to version 39; `matlab/resolveOutgoingCalls` stores resolved callees once per response in a `callees` table referenced by indexed `calleeId` edges, and Serena's low-level `CallEdge` exposes the admitted `WorkspaceCallee` or external target via `CallEdge.callee`
   - MATLAB: bump the paired analysis protocol to version 38; symbol query results are now grouped by owning file revision without per-symbol URIs, and Serena's low-level `SymbolQueryResult` exposes `SymbolQueryFile` groups instead of flat symbol and source lists
   - MATLAB: bump the paired analysis protocol to version 37; local navigation entities for definitions, references, implementations, and outgoing calls are now grouped by file revision without per-entity URIs, and Serena validates file-grouped closure before project filtering
   - MATLAB: bump the paired analysis protocol to version 36; ambiguous definitions and outgoing calls now carry structured ambiguity codes and optional candidate evidence, and Serena filters candidates before rendering explanations and hidden-candidate counts

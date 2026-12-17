@@ -88,6 +88,7 @@ from solidlsp.navigation import (
     ResolvedCallSite,
     ScriptTarget,
     UnresolvedCallSite,
+    WorkspaceCallee,
 )
 from solidlsp.symbol_source import (
     OpenSourceEvidence,
@@ -193,6 +194,27 @@ class _LabelCandidateSpec:
 
 
 _CandidateSpec = _LocalCandidateSpec | _ExternalCandidateSpec | _LabelCandidateSpec
+
+
+@dataclass(frozen=True, kw_only=True)
+class _LocalCalleeSpec:
+    entity_id: str
+    target_kind: OutgoingCallTargetKind
+
+
+@dataclass(frozen=True, kw_only=True)
+class _ExternalCalleeSpec:
+    target: ExternalNavigationTarget
+
+
+_CalleeSpec = _LocalCalleeSpec | _ExternalCalleeSpec
+
+
+@dataclass(frozen=True, kw_only=True)
+class _ParsedCallEdge:
+    callee_id: int
+    edge_kind: OutgoingCallEdgeKind
+    is_virtual_dispatch: bool
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -609,6 +631,17 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if kind != "builtin":
             raise cls._proto_err(method, f"{ctx}.kind must be 'builtin' for origin 'builtin', got {kind!r}.")
         return BuiltinExternalTarget(qualified_name=qname)
+
+    @staticmethod
+    def _external_callee_identity(target: ExternalNavigationTarget) -> tuple[str, str, str, str | None]:
+        """Canonical identity of an external callee, keeping the first URI spelling for display."""
+        file_key: str | None = None
+        if isinstance(target, FileExternalTarget):
+            try:
+                file_key = os.path.normcase(os.path.normpath(PathUtils.uri_to_path(target.uri)))
+            except (ValueError, OSError):
+                file_key = target.uri.lower()
+        return (target.origin, target.qualified_name, target.kind, file_key)
 
     @classmethod
     def _parse_string_list(cls, raw: object, method: str, field_name: str) -> list[str]:
@@ -1428,11 +1461,14 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 raise self._proto_err(method, "unsupported outcome requires only a non-blank reason.")
             return AuthoritativeOutgoingResult(unsupported_reason=self._ls._sanitize_reference_reason_text(reason))
 
-        # validate the complete site and file tables before applying project rules
-        required = {"outcome", "callerId", "callerKind", "sites", "files"}
+        # validate the complete callee, site and file tables before applying project rules
+        required = {"outcome", "callerId", "callerKind", "callees", "sites", "files"}
         if outcome != "analyzed" or payload.keys() not in (required, required | {"prototypeId"}):
             raise self._proto_err(method, "invalid outcome or analyzed fields.")
         files = MatlabNavigationFiles(payload["files"], method, submitted_target.source)
+        raw_callees = payload["callees"]
+        if not isinstance(raw_callees, list):
+            raise self._proto_err(method, "'callees' must be a list.")
         raw_sites = payload["sites"]
         if not isinstance(raw_sites, list):
             raise self._proto_err(method, "'sites' must be a list.")
@@ -1479,11 +1515,63 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             prototype_id = raw_proto_id
             proto_wire = proto_ent
 
-        # parse sites strictly and collect all referenced entity IDs for pre-filter closure
+        # decode the response-level callee table once and collect all referenced entity IDs for pre-filter closure
         referenced_ids: set[str] = {caller_id}
         if prototype_id is not None:
             referenced_ids.add(prototype_id)
 
+        callee_specs: list[_CalleeSpec] = []
+        seen_callee_identities: set[tuple[str | None, ...]] = set()
+        for cidx, raw_callee in enumerate(raw_callees):
+            ctx = f"callees[{cidx}]"
+            if not isinstance(raw_callee, dict):
+                raise self._proto_err(method, f"{ctx} must be an object.")
+            cobj = cast(dict[str, Any], raw_callee)
+            if any(v is None for v in cobj.values()):
+                raise self._proto_err(method, f"{ctx} fields must not be null.")
+            ckind = cobj.get("kind")
+            if ckind == "entity":
+                if set(cobj.keys()) != {"kind", "entityId", "targetKind"}:
+                    raise self._proto_err(method, f"{ctx} entity callee has invalid keys {sorted(cobj.keys())}.")
+                eid = cobj["entityId"]
+                if not isinstance(eid, str) or eid not in files:
+                    raise self._proto_err(method, f"{ctx}.entityId {eid!r} not found in files.")
+                target_kind = cobj["targetKind"]
+                if not isinstance(target_kind, str) or target_kind not in _VALID_OUTGOING_TARGET_KINDS or target_kind == "unknown":
+                    raise self._proto_err(method, f"{ctx}.targetKind invalid for a local entity: {target_kind!r}.")
+                ent = files.entity(eid)
+                if ent.entity_kind == "file":
+                    if target_kind != "script":
+                        raise self._proto_err(method, f"{ctx} file target requires targetKind 'script'.")
+                elif ent.entity_kind == "symbol":
+                    if ent.symbol_kind not in _CALLABLE_TARGET_SYMBOL_KINDS:
+                        raise self._proto_err(method, f"{ctx} local symbol target must be callable.")
+                    if target_kind in ("script", "builtin"):
+                        raise self._proto_err(method, f"{ctx} local symbol target cannot have targetKind {target_kind!r}.")
+                else:
+                    raise self._proto_err(method, f"{ctx} local target cannot have entityKind {ent.entity_kind!r}.")
+                identity: tuple[str | None, ...] = ("entity", eid)
+                if identity in seen_callee_identities:
+                    raise self._proto_err(method, f"{ctx} duplicates local callee entity {eid!r}.")
+                seen_callee_identities.add(identity)
+                referenced_ids.add(eid)
+                callee_specs.append(_LocalCalleeSpec(entity_id=eid, target_kind=cast(OutgoingCallTargetKind, target_kind)))
+            elif ckind == "external":
+                if set(cobj.keys()) != {"kind", "externalTarget"}:
+                    raise self._proto_err(method, f"{ctx} external callee has invalid keys {sorted(cobj.keys())}.")
+                ext = self._parse_external_target(cobj["externalTarget"], method, f"{ctx}.externalTarget")
+                if ext.kind not in _CALLABLE_EXTERNAL_KINDS:
+                    raise self._proto_err(method, f"{ctx}.externalTarget.kind {ext.kind!r} is not callable.")
+                ext_identity = self._external_callee_identity(ext)
+                if ext_identity in seen_callee_identities:
+                    raise self._proto_err(method, f"{ctx} duplicates an earlier external callee identity.")
+                seen_callee_identities.add(ext_identity)
+                callee_specs.append(_ExternalCalleeSpec(target=ext))
+            else:
+                raise self._proto_err(method, f"{ctx}.kind must be 'entity' or 'external', got {ckind!r}.")
+
+        used_callee_ids: list[int] = []
+        seen_callee_ids: set[int] = set()
         parsed_sites: list[dict[str, Any]] = []
         for idx, raw_site in enumerate(raw_sites):
             if not isinstance(raw_site, dict):
@@ -1504,94 +1592,34 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 raw_edges = site_obj["edges"]
                 if not isinstance(raw_edges, list) or not raw_edges:
                     raise self._proto_err(method, f"sites[{idx}].edges must be a non-empty list.")
-                parsed_edges: list[dict[str, Any]] = []
+                parsed_edges: list[_ParsedCallEdge] = []
                 for eidx, raw_edge in enumerate(raw_edges):
+                    ectx = f"sites[{idx}].edges[{eidx}]"
                     if not isinstance(raw_edge, dict):
-                        raise self._proto_err(method, f"sites[{idx}].edges[{eidx}] must be an object.")
+                        raise self._proto_err(method, f"{ectx} must be an object.")
                     eobj = cast(dict[str, Any], raw_edge)
-                    if set(eobj.keys()) != {"target", "targetKind", "edgeKind", "isVirtualDispatch"}:
-                        raise self._proto_err(method, f"sites[{idx}].edges[{eidx}] has invalid keys {sorted(eobj.keys())}.")
-                    target_kind = eobj["targetKind"]
+                    if set(eobj.keys()) != {"calleeId", "edgeKind", "isVirtualDispatch"}:
+                        raise self._proto_err(method, f"{ectx} has invalid keys {sorted(eobj.keys())}.")
+                    callee_id = eobj["calleeId"]
                     edge_kind = eobj["edgeKind"]
                     is_virtual = eobj["isVirtualDispatch"]
-                    if not isinstance(target_kind, str) or target_kind not in _VALID_OUTGOING_TARGET_KINDS:
-                        raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].targetKind invalid: {target_kind!r}.")
+                    if type(callee_id) is not int or not (0 <= callee_id < len(callee_specs)):
+                        raise self._proto_err(method, f"{ectx}.calleeId out of bounds: {callee_id!r}.")
                     if not isinstance(edge_kind, str) or edge_kind not in _VALID_OUTGOING_EDGE_KINDS:
-                        raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].edgeKind invalid: {edge_kind!r}.")
+                        raise self._proto_err(method, f"{ectx}.edgeKind invalid: {edge_kind!r}.")
                     if type(is_virtual) is not bool:
-                        raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].isVirtualDispatch must be bool.")
+                        raise self._proto_err(method, f"{ectx}.isVirtualDispatch must be bool.")
 
-                    raw_target = eobj["target"]
-                    if not isinstance(raw_target, dict):
-                        raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].target must be an object.")
-                    tobj = cast(dict[str, Any], raw_target)
-                    tkind = tobj.get("kind")
-                    if tkind == "entity":
-                        if set(tobj.keys()) != {"kind", "entityId"}:
-                            raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].target has invalid keys.")
-                        eid = tobj["entityId"]
-                        if not isinstance(eid, str) or eid not in files:
-                            raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].target.entityId {eid!r} not found in files.")
-                        ent = files.entity(eid)
-                        if target_kind == "unknown":
-                            raise self._proto_err(
-                                method, f"sites[{idx}].edges[{eidx}] local entity target cannot have targetKind 'unknown'."
-                            )
-                        if ent.entity_kind == "file":
-                            if target_kind != "script":
-                                raise self._proto_err(method, f"sites[{idx}].edges[{eidx}] file target requires targetKind 'script'.")
-                        elif ent.entity_kind == "symbol":
-                            if ent.symbol_kind not in _CALLABLE_TARGET_SYMBOL_KINDS:
-                                raise self._proto_err(method, f"sites[{idx}].edges[{eidx}] local symbol target must be callable.")
-                            if target_kind in ("script", "builtin"):
-                                raise self._proto_err(
-                                    method,
-                                    f"sites[{idx}].edges[{eidx}] local symbol target cannot have targetKind {target_kind!r}.",
-                                )
-                        else:
-                            raise self._proto_err(
-                                method,
-                                f"sites[{idx}].edges[{eidx}] local target cannot have entityKind {ent.entity_kind!r}.",
-                            )
-                        referenced_ids.add(eid)
-                        parsed_edges.append(
-                            {
-                                "targetKindType": "entity",
-                                "entityId": eid,
-                                "targetKind": cast(OutgoingCallTargetKind, target_kind),
-                                "edgeKind": cast(OutgoingCallEdgeKind, edge_kind),
-                                "isVirtualDispatch": is_virtual,
-                            }
+                    if callee_id not in seen_callee_ids:
+                        seen_callee_ids.add(callee_id)
+                        used_callee_ids.append(callee_id)
+                    parsed_edges.append(
+                        _ParsedCallEdge(
+                            callee_id=callee_id,
+                            edge_kind=cast(OutgoingCallEdgeKind, edge_kind),
+                            is_virtual_dispatch=is_virtual,
                         )
-                    elif tkind == "external":
-                        if set(tobj.keys()) != {"kind", "externalTarget"}:
-                            raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].target has invalid keys.")
-                        ext = self._parse_external_target(
-                            tobj["externalTarget"],
-                            method,
-                            f"sites[{idx}].edges[{eidx}].target.externalTarget",
-                        )
-                        if ext.kind not in _CALLABLE_EXTERNAL_KINDS:
-                            raise self._proto_err(
-                                method,
-                                f"sites[{idx}].edges[{eidx}].target.externalTarget.kind {ext.kind!r} is not callable.",
-                            )
-                        if target_kind != ext.kind:
-                            raise self._proto_err(
-                                method,
-                                f"sites[{idx}].edges[{eidx}].targetKind {target_kind!r} disagrees with externalTarget.kind {ext.kind!r}.",
-                            )
-                        parsed_edges.append(
-                            {
-                                "targetKindType": "external",
-                                "externalTarget": ext,
-                                "targetKind": cast(OutgoingCallTargetKind, target_kind),
-                                "edgeKind": cast(OutgoingCallEdgeKind, edge_kind),
-                                "isVirtualDispatch": is_virtual,
-                            }
-                        )
-                    else:
-                        raise self._proto_err(method, f"sites[{idx}].edges[{eidx}].target.kind invalid: {tkind!r}.")
+                    )
                 parsed_sites.append({"kind": "resolved", "range": site_range, "expression": expr, "edges": parsed_edges})
             elif site_kind == "unresolved":
                 issue = site_obj["issue"]
@@ -1629,6 +1657,11 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 )
             else:
                 raise self._proto_err(method, f"sites[{idx}].kind must be 'resolved' or 'unresolved', got {site_kind!r}.")
+
+        if len(seen_callee_ids) != len(callee_specs):
+            raise self._proto_err(method, "every callee row must have at least one referring edge.")
+        if used_callee_ids != sorted(seen_callee_ids):
+            raise self._proto_err(method, "calleeIds must be assigned in first-use order.")
 
         # validate exact file-group closure BEFORE any project-policy filtering
         files.require_exact_coverage(referenced_ids)
@@ -1679,7 +1712,26 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if prototype_id is not None:
             prototype_entity, _ = get_verified_entity(prototype_id, "prototype")
 
-        # validate every site range against physical caller and filter secondary targets
+        # admit each callee row once; bind the SAME admitted value object to every referring edge
+        admitted_callees: list[WorkspaceCallee | ExternalNavigationTarget | str] = []
+        for cidx, spec in enumerate(callee_specs):
+            if isinstance(spec, _LocalCalleeSpec):
+                ent_uri = files.entity_uri(spec.entity_id)
+                if ent_uri not in admission.snapshots:
+                    admitted_callees.append(admission.rejected[ent_uri])
+                else:
+                    target_ent, _ = get_verified_entity(spec.entity_id, f"callees[{cidx}]")
+                    admitted_callees.append(WorkspaceCallee(entity=target_ent, kind=spec.target_kind))
+            else:
+                ok, drop_reason = self._check_external_target_admission(
+                    spec.target,
+                    method,
+                    f"callees[{cidx}].externalTarget",
+                    refuse_selected=False,
+                )
+                admitted_callees.append(spec.target if ok else (drop_reason or "ignored_path"))
+
+        # validate every site range against physical caller and project per-edge admission outcomes
         sites_out: list[OutgoingCallSite] = []
         dropped_locations: list[NavigationDroppedLocation] = []
 
@@ -1691,42 +1743,18 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
             if psite["kind"] == "resolved":
                 kept_edges: list[CallEdge] = []
-                for eidx, pedge in enumerate(psite["edges"]):
-                    if pedge["targetKindType"] == "entity":
-                        eid = pedge["entityId"]
-                        ent_uri = files.entity_uri(eid)
-                        if ent_uri not in admission.snapshots:
-                            reject_reason = admission.rejected[ent_uri]
-                            dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=reject_reason))
-                            continue
-                        target_ent, _ = get_verified_entity(eid, f"sites[{idx}].edges[{eidx}]")
-                        kept_edges.append(
-                            CallEdge(
-                                target=target_ent,
-                                target_kind=pedge["targetKind"],
-                                edge_kind=pedge["edgeKind"],
-                                is_virtual_dispatch=pedge["isVirtualDispatch"],
-                            )
+                for pedge in psite["edges"]:
+                    admitted_callee = admitted_callees[pedge.callee_id]
+                    if isinstance(admitted_callee, str):
+                        dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=admitted_callee))
+                        continue
+                    kept_edges.append(
+                        CallEdge(
+                            callee=admitted_callee,
+                            edge_kind=pedge.edge_kind,
+                            is_virtual_dispatch=pedge.is_virtual_dispatch,
                         )
-                    else:
-                        ext: ExternalNavigationTarget = pedge["externalTarget"]
-                        ok, drop_reason = self._check_external_target_admission(
-                            ext,
-                            method,
-                            f"sites[{idx}].edges[{eidx}].target.externalTarget",
-                            refuse_selected=False,
-                        )
-                        if not ok:
-                            dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=drop_reason or "ignored_path"))
-                            continue
-                        kept_edges.append(
-                            CallEdge(
-                                target=ext,
-                                target_kind=pedge["targetKind"],
-                                edge_kind=pedge["edgeKind"],
-                                is_virtual_dispatch=pedge["isVirtualDispatch"],
-                            )
-                        )
+                    )
 
                 if kept_edges:
                     sites_out.append(

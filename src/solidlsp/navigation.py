@@ -119,6 +119,23 @@ OutgoingCallEdgeKind = Literal[
     "arguments_validator",
     "dynamic_literal_call",
 ]
+
+_VALID_OUTGOING_TARGET_KINDS = frozenset(
+    {
+        "function",
+        "local_function",
+        "nested_function",
+        "private_function",
+        "method",
+        "static_method",
+        "constructor",
+        "class",
+        "script",
+        "builtin",
+        "unknown",
+    }
+)
+
 OutgoingCallUnresolvedKind = Literal[
     "untyped_receiver",
     "indirect_handle_call",
@@ -791,7 +808,20 @@ class AuthoritativeImplementationsResult:
     coverage: ImplementationCoverage = dataclasses.field(default_factory=ImplementationCoverage)
 
 
-OutgoingCallTarget = NavigationEntity | ExternalNavigationTarget
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class WorkspaceCallee:
+    """
+    Immutable verified workspace outgoing-call target paired with its server classification.
+    """
+
+    entity: NavigationEntity
+    kind: OutgoingCallTargetKind
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.entity, NavigationEntity):
+            raise TypeError(f"WorkspaceCallee.entity must be a NavigationEntity, got {type(self.entity).__name__}.")
+        if self.kind not in _VALID_OUTGOING_TARGET_KINDS or self.kind == "unknown":
+            raise ValueError(f"WorkspaceCallee.kind invalid: {self.kind!r}.")
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -800,8 +830,7 @@ class CallEdge:
     Immutable verified depth-1 outgoing call edge from a single call-site occurrence.
     """
 
-    target: OutgoingCallTarget
-    target_kind: OutgoingCallTargetKind
+    callee: WorkspaceCallee | ExternalNavigationTarget
     edge_kind: OutgoingCallEdgeKind
     is_virtual_dispatch: bool
 

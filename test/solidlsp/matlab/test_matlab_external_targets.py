@@ -11,9 +11,9 @@ from solidlsp.ls_utils import PathUtils
 from solidlsp.navigation import (
     ExternalNavigationTarget,
     FileExternalTarget,
-    NavigationEntity,
     ResolvedCallSite,
     UnresolvedCallSite,
+    WorkspaceCallee,
 )
 from test.solidlsp.matlab.test_matlab_navigation_contract import (
     _launch_paired_navigation_server,
@@ -104,8 +104,9 @@ def test_runtime_matlab_external_target(tmp_path: Path, case: str, indexed: bool
     local, other = result.sites
     assert isinstance(local, ResolvedCallSite)
     (local_edge,) = local.edges
-    assert isinstance(local_edge.target, NavigationEntity)
-    assert local_edge.target.name == "helper" and local_edge.target.relative_path == "helper.m"
+    assert isinstance(local_edge.callee, WorkspaceCallee)
+    assert local_edge.callee.kind == "function"
+    assert local_edge.callee.entity.name == "helper" and local_edge.callee.entity.relative_path == "helper.m"
 
     # distinguish missing or unverified calls from verified external calls
     if case in {"workspace_mex", "missing"}:
@@ -119,16 +120,16 @@ def test_runtime_matlab_external_target(tmp_path: Path, case: str, indexed: bool
     assert result.status == "complete"
     assert isinstance(other, ResolvedCallSite)
     (edge,) = other.edges
-    assert isinstance(edge.target, ExternalNavigationTarget)
-    assert edge.target.qualified_name == "MetaOnly"
+    assert isinstance(edge.callee, ExternalNavigationTarget)
+    assert edge.callee.qualified_name == "MetaOnly"
     if case == "metadata":
-        assert edge.target.origin == "metadata"
-        assert (edge.target.kind, edge.target_kind, edge.edge_kind) == ("class", "class", "constructor")
+        assert edge.callee.origin == "metadata"
+        assert (edge.callee.kind, edge.edge_kind) == ("class", "constructor")
     elif case == "builtin":
-        assert edge.target.origin == "builtin"
-        assert (edge.target.kind, edge.target_kind) == ("builtin", "builtin")
+        assert edge.callee.origin == "builtin"
+        assert edge.callee.kind == "builtin"
     else:
-        assert isinstance(edge.target, FileExternalTarget)
-        assert edge.target.origin == "file"
-        assert edge.target.kind == edge.target_kind == "unknown"
-        assert Path(PathUtils.uri_to_path(edge.target.uri)).resolve() == (tmp_path / "MetaOnly.mexw64").resolve()
+        assert isinstance(edge.callee, FileExternalTarget)
+        assert edge.callee.origin == "file"
+        assert edge.callee.kind == "unknown"
+        assert Path(PathUtils.uri_to_path(edge.callee.uri)).resolve() == (tmp_path / "MetaOnly.mexw64").resolve()

@@ -980,8 +980,8 @@ Supported settings:
 
 #### MATLAB
 
-Use a MATLAB Language Server build that implements exactly version 38 of `experimental.matlabAnalysisProtocol`.
-Both peers reject version 37.
+Use a MATLAB Language Server build that implements exactly version 39 of `experimental.matlabAnalysisProtocol`.
+Both peers reject version 38.
 Update both checkouts together and run `npm run package` in the server checkout.
 Set `server_script` to the absolute path of the resulting `out/index.js`.
 The command `serena project download-ls-dependencies matlab` checks the configuration and prerequisites.

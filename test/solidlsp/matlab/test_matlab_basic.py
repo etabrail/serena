@@ -1992,7 +1992,7 @@ class TestMatlabLanguageServerWave10:
         from serena.tools import FindOutgoingCallsTool
         from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
         from solidlsp.ls_config import LanguageServerId
-        from solidlsp.navigation import NavigationEntity, ResolvedCallSite
+        from solidlsp.navigation import ResolvedCallSite, WorkspaceCallee
         from test.conftest import create_default_serena_config
 
         repo_root = tmp_path / "matlab_wave10_live"
@@ -2127,7 +2127,7 @@ class TestMatlabLanguageServerWave10:
             assert script_res.status == "complete"
             assert script_res.caller is not None and script_res.caller_kind == "script"
             assert any(
-                isinstance(edge.target, NavigationEntity) and edge.target.qualified_name == "pkg.defaultGain"
+                isinstance(edge.callee, WorkspaceCallee) and edge.callee.entity.qualified_name == "pkg.defaultGain"
                 for site in script_res.sites
                 if isinstance(site, ResolvedCallSite)
                 for edge in site.edges

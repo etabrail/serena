@@ -33,6 +33,7 @@ from solidlsp.navigation import (
     ResolvedCallSite,
     ScriptTarget,
     UnresolvedCallSite,
+    WorkspaceCallee,
 )
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.symbol_source import (
@@ -2491,14 +2492,15 @@ def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
                 assert [site.range.start.line, site.range.start.character, site.range.end.line, site.range.end.character] == exp_r
                 assert len(site.edges) == 1
                 edge = site.edges[0]
-                assert edge.target_kind == target_spec["expectedTargetKind"]
+                assert isinstance(edge.callee, WorkspaceCallee)
+                assert edge.callee.kind == target_spec["expectedTargetKind"]
                 assert edge.edge_kind == target_spec["expectedEdgeKind"]
-                assert isinstance(edge.target, NavigationEntity)
-                assert edge.target.entity_kind == "file"
-                assert edge.target.id != res.caller.id
-                assert edge.target.relative_path.replace("\\", "/") == target_rel
-                assert isinstance(edge.target.source_snapshot.evidence, DiskSourceEvidence)
-                assert edge.target.source_snapshot.evidence.raw_byte_sha256 == target_spec["sha256"]
+                target_entity = edge.callee.entity
+                assert target_entity.entity_kind == "file"
+                assert target_entity.id != res.caller.id
+                assert target_entity.relative_path.replace("\\", "/") == target_rel
+                assert isinstance(target_entity.source_snapshot.evidence, DiskSourceEvidence)
+                assert target_entity.source_snapshot.evidence.raw_byte_sha256 == target_spec["sha256"]
         finally:
             ls.stop()
         stats = json.loads(stats_path.read_text(encoding="utf-8"))
@@ -2556,6 +2558,34 @@ def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
         open_v0_script = repo / "openV0Script.m"
         open_v0_src = "y = helper(7);\n"
         open_v0_script.write_bytes(open_v0_src.encode("utf-8"))
+
+        base_dir = repo / "@BaseCls"
+        base_dir.mkdir(parents=True, exist_ok=True)
+        base_file = base_dir / "BaseCls.m"
+        base_src = (
+            "classdef BaseCls\n    methods\n        function y = compute(obj, x)\n            y = x + 1;\n        end\n    end\nend\n"
+        )
+        base_file.write_bytes(base_src.encode("utf-8"))
+
+        sub_dir = repo / "@SubCls"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        sub_file = sub_dir / "SubCls.m"
+        sub_src = (
+            "classdef SubCls < BaseCls\n"
+            "    methods\n"
+            "        function y = compute(obj, x)\n"
+            "            y = obj.compute@BaseCls(x);\n"
+            "            z = helper(y);\n"
+            "            h = @helper;\n"
+            "            w = helper(z);\n"
+            "            obj.compute(w);\n"
+            "            obj.compute(w + 1);\n"
+            "            y = w;\n"
+            "        end\n"
+            "    end\n"
+            "end\n"
+        )
+        sub_file.write_bytes(sub_src.encode("utf-8"))
 
         ls, stats_path = _launch_paired_navigation_server(
             sc_dir,
@@ -2632,6 +2662,20 @@ def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
                         "lazyOnly": not idx_enabled,
                     },
                     {
+                        "uri": base_file.as_uri(),
+                        "source": base_src,
+                        "classDefFolder": base_dir.as_uri(),
+                        "lifecycleState": "closed",
+                        "lazyOnly": not idx_enabled,
+                    },
+                    {
+                        "uri": sub_file.as_uri(),
+                        "source": sub_src,
+                        "classDefFolder": sub_dir.as_uri(),
+                        "lifecycleState": "closed",
+                        "lazyOnly": not idx_enabled,
+                    },
+                    {
                         "uri": open_v0_script.as_uri(),
                         "source": open_v0_src,
                         "lifecycleState": "closed",
@@ -2641,6 +2685,7 @@ def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
                 "pathMap": {
                     "aa.dbToPower": db_file.as_uri(),
                     "helper": helper_file.as_uri(),
+                    "BaseCls": base_file.as_uri(),
                 },
             },
             stdio_harness=stdio_harness,
@@ -2659,26 +2704,34 @@ def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
             assert main_res.status == "complete", main_res
             assert main_res.caller is not None and main_res.caller.name == "mainFn" and main_res.caller.name_path == "mainFn"
             resolved_main = [s for s in main_res.sites if isinstance(s, ResolvedCallSite)]
+            # Six sites in line order resolve to callee rows [0, 0, 1, 1, 2, 1]; repeated callees bind the same object.
+            assert resolved_main[0].edges[0].callee is resolved_main[1].edges[0].callee
+            assert resolved_main[2].edges[0].callee is resolved_main[3].edges[0].callee
+            assert resolved_main[0].edges[0].callee is not resolved_main[2].edges[0].callee
             db_sites = [
-                s for s in resolved_main if isinstance(s.edges[0].target, NavigationEntity) and s.edges[0].target.name == "dbToPower"
+                s for s in resolved_main if isinstance(s.edges[0].callee, WorkspaceCallee) and s.edges[0].callee.entity.name == "dbToPower"
             ]
             assert len(db_sites) == 2
-            db_target_0 = db_sites[0].edges[0].target
-            db_target_1 = db_sites[1].edges[0].target
-            assert isinstance(db_target_0, NavigationEntity) and isinstance(db_target_1, NavigationEntity)
-            assert db_target_0.id == db_target_1.id
+            db_callee_0 = db_sites[0].edges[0].callee
+            db_callee_1 = db_sites[1].edges[0].callee
+            assert isinstance(db_callee_0, WorkspaceCallee) and db_callee_1 is db_callee_0
+            assert db_callee_0.kind == "function"
+            db_target_0 = db_callee_0.entity
             assert isinstance(db_target_0.source_snapshot.evidence, DiskSourceEvidence)
             assert db_target_0.source_snapshot.evidence.raw_byte_sha256 == db_spec["sha256"]
 
             local_sites = [
-                s for s in resolved_main if isinstance(s.edges[0].target, NavigationEntity) and s.edges[0].target.name == "localHelper"
+                s
+                for s in resolved_main
+                if isinstance(s.edges[0].callee, WorkspaceCallee) and s.edges[0].callee.entity.name == "localHelper"
             ]
             assert [(s.range.start.line, s.edges[0].edge_kind) for s in local_sites] == [
                 (item["line"], item["edgeKind"]) for item in main_spec["expectedLocalHelperSites"]
             ]
+            assert all(s.edges[0].callee is local_sites[0].edges[0].callee for s in local_sites)
             assert not any(
-                (isinstance(e.target, ExternalNavigationTarget) and e.target.qualified_name == "zeros")
-                or (isinstance(e.target, NavigationEntity) and e.target.name == "zeros")
+                (isinstance(e.callee, ExternalNavigationTarget) and e.callee.qualified_name == "zeros")
+                or (isinstance(e.callee, WorkspaceCallee) and e.callee.entity.name == "zeros")
                 for s in resolved_main
                 for e in s.edges
             ), "Nested function body calls must not leak into outer caller"
@@ -2727,11 +2780,11 @@ def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
             )
             assert bi_res.status == builtin_spec["expectedStatus"]
             ext_targets = [
-                e.target
+                e.callee
                 for s in bi_res.sites
                 if isinstance(s, ResolvedCallSite)
                 for e in s.edges
-                if isinstance(e.target, ExternalNavigationTarget)
+                if isinstance(e.callee, ExternalNavigationTarget)
             ]
             assert any(t.qualified_name == builtin_spec["expectedBuiltin"] and t.kind == "builtin" for t in ext_targets)
             unres = [s for s in bi_res.sites if isinstance(s, UnresolvedCallSite)]
@@ -2765,8 +2818,44 @@ def test_runtime_matlab_outgoing_calls_contract(tmp_path: pathlib.Path) -> None:
                 assert isinstance(open_res.caller.source_snapshot.evidence, OpenSourceEvidence)
                 assert open_res.caller.source_snapshot.evidence.open_version == 0
                 assert len(open_res.sites) == 1 and isinstance(open_res.sites[0], ResolvedCallSite)
-                assert isinstance(open_res.sites[0].edges[0].target, NavigationEntity)
-                assert open_res.sites[0].edges[0].target.name == "helper"
+                open_callee = open_res.sites[0].edges[0].callee
+                assert isinstance(open_callee, WorkspaceCallee)
+                assert open_callee.entity.name == "helper"
+
+            # 2h. Direct, function-handle, instance-dispatch and superclass_call modes share one row per callee
+            sub_res = retriever.find_outgoing_calls(
+                relative_file_path="@SubCls/SubCls.m",
+                caller_kind="name",
+                name_path="SubCls/compute",
+            )
+            assert sub_res.status == "complete", [s for s in sub_res.sites if isinstance(s, UnresolvedCallSite)]
+            sub_sites = [s for s in sub_res.sites if isinstance(s, ResolvedCallSite)]
+            (super_site,) = [s for s in sub_sites if s.edges[0].edge_kind == "superclass_call"]
+            super_edge = super_site.edges[0]
+            assert isinstance(super_edge.callee, WorkspaceCallee)
+            assert super_edge.is_virtual_dispatch is False
+            assert super_edge.callee.kind == "method"
+            assert super_edge.callee.entity.name_path.endswith("BaseCls/compute")
+
+            helper_direct_site, helper_handle_site, helper_repeat_site = [s for s in sub_sites if s.expression in ("helper", "@helper")]
+            helper_direct, helper_handle, helper_repeat = (
+                helper_direct_site.edges[0],
+                helper_handle_site.edges[0],
+                helper_repeat_site.edges[0],
+            )
+            assert isinstance(helper_direct.callee, WorkspaceCallee)
+            assert helper_direct.callee is helper_handle.callee
+            assert helper_direct.callee is helper_repeat.callee
+            assert (helper_direct.edge_kind, helper_direct.is_virtual_dispatch) == ("direct_call", False)
+            assert (helper_handle.edge_kind, helper_handle.is_virtual_dispatch) == ("function_handle", False)
+            assert (helper_repeat.edge_kind, helper_repeat.is_virtual_dispatch) == ("direct_call", False)
+
+            inst_1, inst_2 = [s.edges[0] for s in sub_sites if s.expression == "obj.compute"]
+            assert isinstance(inst_1.callee, WorkspaceCallee)
+            assert inst_1.callee is inst_2.callee
+            assert inst_1.callee.kind == "method"
+            assert (inst_1.edge_kind, inst_1.is_virtual_dispatch) == ("direct_call", True)
+            assert (inst_2.edge_kind, inst_2.is_virtual_dispatch) == ("direct_call", True)
         finally:
             ls.stop()
 
@@ -2860,8 +2949,9 @@ def test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget(tmp_path: 
             )
             assert res_ok.status == "complete"
             assert len(res_ok.sites) == 1 and isinstance(res_ok.sites[0], ResolvedCallSite)
-            assert isinstance(res_ok.sites[0].edges[0].target, NavigationEntity)
-            assert res_ok.sites[0].edges[0].target.source_snapshot.evidence == DiskSourceEvidence(raw_byte_sha256=helper_v1["sha256"])
+            res_ok_callee = res_ok.sites[0].edges[0].callee
+            assert isinstance(res_ok_callee, WorkspaceCallee)
+            assert res_ok_callee.entity.source_snapshot.evidence == DiskSourceEvidence(raw_byte_sha256=helper_v1["sha256"])
         finally:
             ls_ok.stop()
         stats_ok = json.loads(stats_ok_path.read_text(encoding="utf-8"))
@@ -3065,10 +3155,10 @@ def test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget(tmp_path: 
                         res_d = nav_d.resolve_outgoing_calls(ScriptTarget(source=snap_d))
                         assert res_d.status == "complete", res_d
                         assert len(res_d.sites) == 1 and isinstance(res_d.sites[0], ResolvedCallSite)
-                        edge_t = res_d.sites[0].edges[0].target
-                        assert isinstance(edge_t, NavigationEntity)
-                        assert edge_t.relative_path.replace("\\", "/") == "alt_cwd_1/sub/setup.m"
-                        assert edge_t.source_snapshot.evidence == DiskSourceEvidence(
+                        edge_callee = res_d.sites[0].edges[0].callee
+                        assert isinstance(edge_callee, WorkspaceCallee)
+                        assert edge_callee.entity.relative_path.replace("\\", "/") == "alt_cwd_1/sub/setup.m"
+                        assert edge_callee.entity.source_snapshot.evidence == DiskSourceEvidence(
                             raw_byte_sha256=hashlib.sha256(sub_v2_src.encode("utf-8")).hexdigest()
                         )
                 finally:
@@ -3257,12 +3347,13 @@ def test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget(tmp_path: 
                         for s in res_d.sites
                         if isinstance(s, ResolvedCallSite)
                         for e in s.edges
-                        if isinstance(e.target, NavigationEntity) and e.target.name == "helper"
+                        if isinstance(e.callee, WorkspaceCallee) and e.callee.entity.name == "helper"
                     ]
                     assert len(helper_edges) == 1
-                    assert isinstance(helper_edges[0].target, NavigationEntity)
+                    helper_callee = helper_edges[0].callee
+                    assert isinstance(helper_callee, WorkspaceCallee)
                     expected_sha = helper_v2["sha256"] if axis == "file_revision" else helper_v1["sha256"]
-                    assert helper_edges[0].target.source_snapshot.evidence == DiskSourceEvidence(raw_byte_sha256=expected_sha)
+                    assert helper_callee.entity.source_snapshot.evidence == DiskSourceEvidence(raw_byte_sha256=expected_sha)
             finally:
                 ls_d.stop()
             stats_d = json.loads(stats_d_path.read_text(encoding="utf-8"))
@@ -3487,6 +3578,7 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
             "outcome": "analyzed",
             "callerId": "e_caller",
             "callerKind": "function",
+            "callees": [{"kind": "entity", "entityId": "e_def", "targetKind": "function"}],
             "sites": [
                 {
                     "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}},
@@ -3494,8 +3586,7 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
                     "kind": "resolved",
                     "edges": [
                         {
-                            "target": {"kind": "entity", "entityId": "e_def"},
-                            "targetKind": "function",
+                            "calleeId": 0,
                             "edgeKind": "direct_call",
                             "isVirtualDispatch": False,
                         }
@@ -3540,11 +3631,11 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
     with pytest.raises(SolidLSPException, match=f"Invalid {method} response: .*disallowed keys \\['uri'\\]"):
         call(ls)
 
-    # 3. A v36 peer cannot negotiate a v38 session.
-    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 38
-    with pytest.raises(SolidLSPException, match="expected exact version 38"):
+    # 3. A v38 peer cannot negotiate a v39 session.
+    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 39
+    with pytest.raises(SolidLSPException, match="expected exact version 39"):
         MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 37}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 38}})},
             index_workspace=True,
         )
 

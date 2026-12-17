@@ -63,9 +63,9 @@ from solidlsp.navigation import (
     NavigationEntity,
     NavigationPosition,
     NavigationRange,
-    OutgoingCallTargetKind,
     ReferenceCoverage,
     ResolvedCallSite,
+    WorkspaceCallee,
 )
 from solidlsp.symbol_source import StaleSymbolSourceError, SymbolSourceSnapshot, SymbolSourceVerifier, VerifiedSourceView
 
@@ -1283,25 +1283,12 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
             "end": {"line": r.end.line, "character": r.end.character},
         }
 
-    @staticmethod
-    def _external_target_group_key(target: ExternalNavigationTarget) -> tuple[str, str, str, str | None]:
-        file_key: str | None = None
-        if isinstance(target, FileExternalTarget):
-            try:
-                file_key = os.path.normcase(os.path.normpath(PathUtils.uri_to_path(target.uri)))
-            except (ValueError, OSError):
-                file_key = target.uri.lower()
-        return (target.origin, target.qualified_name, target.kind, file_key)
-
     @dataclass
     class _Groups:
         """Callee identities in first occurrence order for one rendering."""
 
-        workspace: dict[str, tuple[NavigationEntity, OutgoingCallTargetKind, list[tuple[ResolvedCallSite, CallEdge]]]]
-        external: dict[
-            tuple[str, str, str, str | None],
-            tuple[ExternalNavigationTarget, OutgoingCallTargetKind, list[tuple[ResolvedCallSite, CallEdge]]],
-        ]
+        workspace: dict[str, tuple[WorkspaceCallee, list[tuple[ResolvedCallSite, CallEdge]]]]
+        external: dict[ExternalNavigationTarget, tuple[ExternalNavigationTarget, list[tuple[ResolvedCallSite, CallEdge]]]]
 
     @classmethod
     def _group_sites(cls, res: AuthoritativeOutgoingResult) -> _Groups:
@@ -1310,11 +1297,10 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
             if not isinstance(site, ResolvedCallSite):
                 continue
             for edge in site.edges:
-                if isinstance(edge.target, NavigationEntity):
-                    entries = groups.workspace.setdefault(edge.target.id, (edge.target, edge.target_kind, []))[2]
+                if isinstance(edge.callee, WorkspaceCallee):
+                    entries = groups.workspace.setdefault(edge.callee.entity.id, (edge.callee, []))[1]
                 else:
-                    key = cls._external_target_group_key(edge.target)
-                    entries = groups.external.setdefault(key, (edge.target, edge.target_kind, []))[2]
+                    entries = groups.external.setdefault(edge.callee, (edge.callee, []))[1]
                 entries.append((site, edge))
         return groups
 
@@ -1337,18 +1323,18 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
 
     def _serialize_workspace_group(
         self,
-        entity: NavigationEntity,
-        target_kind: OutgoingCallTargetKind,
+        callee: WorkspaceCallee,
         entries: list[tuple[ResolvedCallSite, CallEdge]],
         *,
         detailed: bool,
     ) -> dict[str, Any]:
+        entity = callee.entity
         return {
             "entity_id": entity.id,
             "relative_path": entity.relative_path,
             "name": entity.name,
             "qualified_name": entity.qualified_name or entity.name_path,
-            "kind": target_kind,
+            "kind": callee.kind,
             "line": entity.selection_range.start.line,
             "body_lines": [entity.range.start.line, entity.range.end.line],
             "sites": [self._serialize_site_entry(site, edge, detailed=detailed) for site, edge in entries],
@@ -1357,7 +1343,6 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
     def _serialize_external_group(
         self,
         target: ExternalNavigationTarget,
-        target_kind: OutgoingCallTargetKind,
         entries: list[tuple[ResolvedCallSite, CallEdge]],
         *,
         detailed: bool,
@@ -1365,7 +1350,7 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
         entry: dict[str, Any] = {
             "origin": target.origin,
             "qualified_name": target.qualified_name,
-            "kind": target_kind,
+            "kind": target.kind,
             "sites": [self._serialize_site_entry(site, edge, detailed=detailed) for site, edge in entries],
         }
         if isinstance(target, FileExternalTarget):
@@ -1399,23 +1384,21 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
             payload["caller"] = caller_dict
         payload["workspace_callees"] = [
             self._serialize_workspace_group(
-                entity,
-                target_kind,
+                callee,
                 entries,
                 detailed=detailed,
             )
-            for entity, target_kind, entries in groups.workspace.values()
+            for callee, entries in groups.workspace.values()
         ]
         payload["external_callees_count"] = len(groups.external)
         if obj.include_external:
             payload["external_callees"] = [
                 self._serialize_external_group(
                     target,
-                    target_kind,
                     entries,
                     detailed=detailed,
                 )
-                for target, target_kind, entries in groups.external.values()
+                for target, entries in groups.external.values()
             ]
         if res.unresolved_sites:
             unresolved_list: list[dict[str, Any]] = []
@@ -1452,12 +1435,12 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
             "caller": res.caller.qualified_name or res.caller.name_path,
             "workspace_callees": [
                 {
-                    "entity_id": entity.id,
-                    "qualified_name": entity.qualified_name or entity.name_path,
-                    "relative_path": entity.relative_path,
+                    "entity_id": callee.entity.id,
+                    "qualified_name": callee.entity.qualified_name or callee.entity.name_path,
+                    "relative_path": callee.entity.relative_path,
                     "call_sites": len(entries),
                 }
-                for entity, _, entries in groups.workspace.values()
+                for callee, entries in groups.workspace.values()
             ],
             "external_callees_count": len(groups.external),
             "unresolved_sites_count": len(res.unresolved_sites),

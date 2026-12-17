@@ -1396,6 +1396,7 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
         NavigationRange,
         ResolvedCallSite,
         UnresolvedCallSite,
+        WorkspaceCallee,
     )
     from solidlsp.symbol_source import DiskSourceEvidence, SymbolSourceSnapshot
 
@@ -1456,6 +1457,7 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
     ext_file_dup = FileExternalTarget(qualified_name="Dup", kind="function", uri="file:///C:/toolbox/Dup.m")
 
     # Three-site oracle for mainFn/localHelper + two sites on the same line (line 3) + three distinct external identities
+    helper_callee = WorkspaceCallee(entity=helper_ent, kind="local_function")
     complete_res = AuthoritativeOutgoingResult(
         caller=caller_ent,
         caller_kind="function",
@@ -1463,30 +1465,30 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
             ResolvedCallSite(
                 range=mk_range(3, 8, 3, 19),
                 expression="localHelper",
-                edges=(CallEdge(target=helper_ent, target_kind="local_function", edge_kind="direct_call", is_virtual_dispatch=False),),
+                edges=(CallEdge(callee=helper_callee, edge_kind="direct_call", is_virtual_dispatch=False),),
             ),
             ResolvedCallSite(
                 range=mk_range(3, 25, 3, 32),
                 expression="isfield",
-                edges=(CallEdge(target=ext_isfield, target_kind="builtin", edge_kind="direct_call", is_virtual_dispatch=False),),
+                edges=(CallEdge(callee=ext_isfield, edge_kind="direct_call", is_virtual_dispatch=False),),
             ),
             ResolvedCallSite(
                 range=mk_range(4, 10, 4, 21),
                 expression="@localHelper",
-                edges=(CallEdge(target=helper_ent, target_kind="local_function", edge_kind="function_handle", is_virtual_dispatch=False),),
+                edges=(CallEdge(callee=helper_callee, edge_kind="function_handle", is_virtual_dispatch=False),),
             ),
             ResolvedCallSite(
                 range=mk_range(5, 4, 5, 7),
                 expression="Dup",
                 edges=(
-                    CallEdge(target=ext_meta_dup, target_kind="class", edge_kind="constructor", is_virtual_dispatch=False),
-                    CallEdge(target=ext_file_dup, target_kind="function", edge_kind="direct_call", is_virtual_dispatch=False),
+                    CallEdge(callee=ext_meta_dup, edge_kind="constructor", is_virtual_dispatch=False),
+                    CallEdge(callee=ext_file_dup, edge_kind="direct_call", is_virtual_dispatch=False),
                 ),
             ),
             ResolvedCallSite(
                 range=mk_range(6, 13, 6, 24),
                 expression="localHelper",
-                edges=(CallEdge(target=helper_ent, target_kind="local_function", edge_kind="direct_call", is_virtual_dispatch=False),),
+                edges=(CallEdge(callee=helper_callee, edge_kind="direct_call", is_virtual_dispatch=False),),
             ),
         ),
     )
