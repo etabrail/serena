@@ -748,7 +748,7 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
             agent.on_shutdown()
 
     def test_rename_counted_conflicts_live(self, tmp_path: Path) -> None:
-        """Live MATLAB check (v49): built-in in both contexts and mixed exact+wildcard imports each report one conflict."""
+        """Live MATLAB check (v50): built-in in both contexts and mixed exact+wildcard imports each report one conflict."""
         from serena.agent import SerenaAgent
         from serena.config.serena_config import ProjectConfig, RegisteredProject
         from serena.repl.api.lsp_api import LspApi

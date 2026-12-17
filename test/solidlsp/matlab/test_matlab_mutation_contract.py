@@ -3704,10 +3704,11 @@ def test_runtime_matlab_rename_class_members(tmp_path: Path, case: str) -> None:
         "hidden_caller",
         "retry",
         "fresh",
+        "scoped",
     ],
 )
 def test_runtime_matlab_rename_counted_conflicts(tmp_path: Path, case: str) -> None:
-    """Cases 273-282: destination and caller-site rename conflicts are counted once per physical identity."""
+    """Cases 273-283: destination and caller-site rename conflicts are counted once per physical identity and scope."""
     _, harness, package = _resolve_server_repo_and_harness()
     root = tmp_path / "repo"
     root.mkdir()
@@ -3859,6 +3860,45 @@ def test_runtime_matlab_rename_counted_conflicts(tmp_path: Path, case: str) -> N
         expected_dropped = ("ignored_path",)
         expected_rendered = (
             "Cannot safely rename sampleFunction (rejected). The proposed name conflicts with existing code.\nCollisions (1) hidden=1"
+        )
+    elif case == "scoped":
+        add_caller(
+            [
+                "function demo()",
+                "    import package.sampleFunction",
+                "    import package.*",
+                "    sampleFunction(1,2,3);",
+                "    taken();",
+                "end",
+                "function side()",
+                "    import package.*",
+                "    taken();",
+                "end",
+            ]
+        )
+        expected_wire = [
+            hijack_wire,
+            {"kind": "site_conflict", "uri": demo_uri, "range": _fn_range(8, 4, 9), "cause": "step5_wildcard_reverse_capture"},
+        ]
+        expected_admitted = [
+            (
+                "demo.m",
+                "step2_import_hijack",
+                NavigationRange(start=NavigationPosition(line=4, character=4), end=NavigationPosition(line=4, character=9)),
+                None,
+            ),
+            (
+                "demo.m",
+                "step5_wildcard_reverse_capture",
+                NavigationRange(start=NavigationPosition(line=8, character=4), end=NavigationPosition(line=8, character=9)),
+                None,
+            ),
+        ]
+        expected_rendered = (
+            "Cannot safely rename sampleFunction (rejected). The proposed name conflicts with existing code.\n"
+            "Collisions (2) by zero-based line and UTF-16 column\n"
+            f"[step2_import_hijack] {demo_disp}:4:4 The import would change an existing unqualified reference.\n"
+            f"[step5_wildcard_reverse_capture] {demo_disp}:8:4 A wildcard import would change an existing reference."
         )
     else:  # fresh
         new_name = "freshFn"

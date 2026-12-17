@@ -980,9 +980,9 @@ Supported settings:
 
 #### MATLAB
 
-Use a MATLAB Language Server build that implements exactly version 49 of `experimental.matlabAnalysisProtocol`.
-Both peers reject versions 45, 46, 47 and 48.
-Rename refusals report caller-site captures as `RenameSiteConflict` (`site_conflict` with an exact range and `cause`) and destination shadowing as `RenameDestinationConflict` (`destination_conflict` with a `cause` and no range), counting each physical call site and destination once per rename attempt.
+Use a MATLAB Language Server build that implements exactly version 50 of `experimental.matlabAnalysisProtocol`.
+Both peers reject versions 45, 46, 47, 48 and 49.
+Rename refusals report caller-site captures as `RenameSiteConflict` (`site_conflict` with an exact range and `cause`) and destination shadowing as `RenameDestinationConflict` (`destination_conflict` with a `cause` and no range), counting each physical call site and destination once per rename attempt. Exact and wildcard import precedence is resolved once per scope; independent scopes in the same file keep their own findings in server emission order.
 Both peers require Node.js `>=26.0.0`; Serena verifies `node --version` before launching the server and rejects older releases.
 Update both checkouts together and run `npm run package` in the server checkout.
 Set `server_script` to the absolute path of the resulting `out/index.js`.

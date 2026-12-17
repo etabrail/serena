@@ -178,6 +178,7 @@ _MUTATION_TEST_NAMES = (
             "hidden_caller",
             "retry",
             "fresh",
+            "scoped",
         )
     ),
 )

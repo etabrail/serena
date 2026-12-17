@@ -297,6 +297,7 @@ REQUIRED_TESTS += tuple(
         "hidden_caller",
         "retry",
         "fresh",
+        "scoped",
     )
 )
 
