@@ -980,8 +980,8 @@ Supported settings:
 
 #### MATLAB
 
-Use a MATLAB Language Server build that implements exactly version 39 of `experimental.matlabAnalysisProtocol`.
-Both peers reject version 38.
+Use a MATLAB Language Server build that implements exactly version 40 of `experimental.matlabAnalysisProtocol`.
+Both peers reject version 39.
 Update both checkouts together and run `npm run package` in the server checkout.
 Set `server_script` to the absolute path of the resulting `out/index.js`.
 The command `serena project download-ls-dependencies matlab` checks the configuration and prerequisites.
@@ -999,6 +999,10 @@ The Python result for a reference search exposes the status, scope and evidence 
 Use `result.coverage.unresolved_candidates` for possible matches and `result.coverage.unresolved_owners`
 for confirmed references whose enclosing symbol could not be identified.
 Filtering the referencing symbols by kind preserves the search coverage.
+
+Each confirmed occurrence carries a single `AuthoritativeReferenceOccurrence.role` (`declaration`, `identifier`,
+`import`, `metaclass`, `string_dispatch`, or `run_script`); reference responses with duplicate ranges in one file
+or legacy `source`/`isDeclaration` site records are rejected as protocol errors.
 
 A MATLAB rename or safe delete returns a summary of the changes or a reason for refusal.
 If the analysis is incomplete, the message includes known conflicts and unresolved candidates together.

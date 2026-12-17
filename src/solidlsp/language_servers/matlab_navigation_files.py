@@ -1,4 +1,4 @@
-"""File-grouped local entity tables for MATLAB navigation responses (protocol v37)."""
+"""File-grouped local entity tables for MATLAB navigation responses (protocol v40)."""
 
 # SPDX-License-Identifier: MIT
 
@@ -16,12 +16,12 @@ from solidlsp.navigation import (
     NavigationEntityKind,
     NavigationPosition,
     NavigationRange,
-    ReferenceOccurrenceSourceKind,
+    ReferenceRole,
 )
 from solidlsp.symbol_source import SymbolSourceSnapshot
 
 _VALID_DECLARATION_ROLES = frozenset({"definition", "prototype", "implementation"})
-_VALID_OCCURRENCE_SOURCES = frozenset({"identifier", "import", "metaclass", "string_dispatch", "run_script"})
+_VALID_OCCURRENCE_ROLES = frozenset({"declaration", "identifier", "import", "metaclass", "string_dispatch", "run_script"})
 _VALID_SYMBOL_KIND_VALUES = frozenset(int(k) for k in SymbolKind)
 
 # Local navigation entities never repeat the URI of their enclosing file revision.
@@ -93,8 +93,7 @@ class MatlabReferenceSite:
     """One reference within a file group, with an owner entity ID or an unresolved owner."""
 
     range: NavigationRange
-    source_kind: ReferenceOccurrenceSourceKind
-    is_declaration: bool
+    role: ReferenceRole
     owner: str | MatlabUnresolvedOwner
 
 
@@ -158,6 +157,13 @@ class MatlabNavigationFiles:
             )
             if reference_mode and not entities and not sites:
                 raise proto_err(method, f"files[{idx}] has neither entities nor sites.")
+            if reference_mode:
+                seen_ranges: set[tuple[int, int, int, int]] = set()
+                for sidx, site in enumerate(sites):
+                    range_key = (site.range.start.line, site.range.start.character, site.range.end.line, site.range.end.character)
+                    if range_key in seen_ranges:
+                        raise proto_err(method, f"duplicate reference range in files[{idx}].sites[{sidx}].")
+                    seen_ranges.add(range_key)
 
             group_entity_ids = {entity.id for entity in entities}
             for entity in entities:
@@ -281,15 +287,12 @@ class MatlabNavigationFiles:
 
     @staticmethod
     def _parse_reference_site(raw_site: object, method: str, context: str) -> MatlabReferenceSite:
-        if not isinstance(raw_site, dict) or set(raw_site.keys()) != {"range", "source", "isDeclaration", "owner"}:
+        if not isinstance(raw_site, dict) or set(raw_site.keys()) != {"range", "role", "owner"}:
             raise proto_err(method, f"{context} does not match the expected site keys.")
         item = cast(dict[str, Any], raw_site)
-        source = item["source"]
-        if not isinstance(source, str) or source not in _VALID_OCCURRENCE_SOURCES:
-            raise proto_err(method, f"{context}.source invalid: {source!r}.")
-        is_declaration = item["isDeclaration"]
-        if type(is_declaration) is not bool:
-            raise proto_err(method, f"{context}.isDeclaration must be bool.")
+        role = item["role"]
+        if not isinstance(role, str) or role not in _VALID_OCCURRENCE_ROLES:
+            raise proto_err(method, f"{context}.role invalid: {role!r}.")
 
         raw_owner = item["owner"]
         if not isinstance(raw_owner, dict):
@@ -308,7 +311,6 @@ class MatlabNavigationFiles:
 
         return MatlabReferenceSite(
             range=parse_range(item["range"], method, f"{context}.range"),
-            source_kind=cast(ReferenceOccurrenceSourceKind, source),
-            is_declaration=is_declaration,
+            role=cast(ReferenceRole, role),
             owner=parsed_owner,
         )

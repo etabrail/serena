@@ -423,8 +423,7 @@ def test_n20_symbol_diagnostics_uses_authoritative_owners_and_verifies_source_be
                 relative_path="run_demo.m",
                 absolute_path=str(script_path),
                 range=NavigationRange(start=NavigationPosition(line=1, character=4), end=NavigationPosition(line=1, character=10)),
-                source_kind="identifier",
-                is_declaration=False,
+                role="identifier",
                 source_snapshot=script_snap,
                 owner=section_owner,
             ),
@@ -719,8 +718,7 @@ def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dr
                 "sites": [
                     {
                         "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 10}},
-                        "source": "identifier",
-                        "isDeclaration": False,
+                        "role": "identifier",
                         "owner": {"kind": "unresolved", "reason": "Conflicting enclosing script section ranges"},
                     }
                 ],
@@ -731,8 +729,7 @@ def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dr
                 "sites": [
                     {
                         "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
-                        "source": "identifier",
-                        "isDeclaration": False,
+                        "role": "identifier",
                         "owner": {"kind": "unresolved", "reason": "Outside owner"},
                     }
                 ],

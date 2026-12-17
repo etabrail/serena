@@ -186,8 +186,7 @@ def _make_unresolved_owner() -> AuthoritativeReferenceOccurrence:
         relative_path=snapshot.relative_path,
         absolute_path=snapshot.absolute_path,
         range=NavigationRange(start=NavigationPosition(line=2, character=4), end=NavigationPosition(line=2, character=12)),
-        source_kind="identifier",
-        is_declaration=False,
+        role="identifier",
         source_snapshot=snapshot,
         unresolved_owner_reason="Ambiguous enclosing section",
     )

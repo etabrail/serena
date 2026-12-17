@@ -703,6 +703,42 @@ def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> 
     imp_file.write_bytes(rec_imp["usesPkg"]["source"].encode("utf-8"))
     ignored_target.write_bytes(ignored_src.encode("utf-8"))
     bad_owner_file.write_bytes(bad_owner_src.encode("utf-8"))
+    # Explicit MATLAB index record with both the import keyword and the dotted pkg.target reference
+    uses_pkg_code_info = {
+        "package": "",
+        "sections": [],
+        "classReferences": [],
+        "conditionalBlocks": [],
+        "hasClassInfo": False,
+        "globalScope": {
+            "variableDefinitions": [],
+            "variableReferences": [],
+            "functionOrUnboundReferences": [],
+            "globals": [],
+            "functionScopes": [
+                {
+                    "declarationNameId": {"name": "uses_pkg", "range": [0, 13, 0, 21]},
+                    "range": [0, 0, 3, 3],
+                    "isPublic": True,
+                    "isPrototype": False,
+                    "isConstructor": False,
+                    "isStaticMethod": False,
+                    "variableDefinitions": [],
+                    "variableReferences": [],
+                    "functionOrUnboundReferences": [
+                        _make_raw_ident(1, 4, "import"),
+                        _make_raw_ident(1, 11, "pkg.target"),
+                        _make_raw_ident(2, 8, "target"),
+                    ],
+                    "globals": [],
+                    "nestedScopes": [],
+                    "inputArgs": [],
+                    "outputArgs": ["y"],
+                    "argumentsBlocks": [],
+                }
+            ],
+        },
+    }
 
     fixture_payload = {
         "workspaceRootUri": repo_root.as_uri(),
@@ -715,7 +751,12 @@ def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> 
             {"uri": tiebreak_caller_file.as_uri(), "source": tiebreak_caller_src, "lifecycleState": "closed"},
             {"uri": broken_file.as_uri(), "source": broken_src, "lifecycleState": "closed", "markFailed": "Parse error in broken.m"},
             {"uri": rec_file.as_uri(), "source": rec_imp["pkgTarget"]["source"], "pkg": "pkg", "lifecycleState": "closed"},
-            {"uri": imp_file.as_uri(), "source": rec_imp["usesPkg"]["source"], "lifecycleState": "closed"},
+            {
+                "uri": imp_file.as_uri(),
+                "source": rec_imp["usesPkg"]["source"],
+                "codeInfo": uses_pkg_code_info,
+                "lifecycleState": "closed",
+            },
             {"uri": ignored_target.as_uri(), "source": ignored_src, "lifecycleState": "closed"},
             {
                 "uri": bad_owner_file.as_uri(),
@@ -814,33 +855,56 @@ def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> 
         with pytest.raises(ValueError, match="ignored"):
             retriever.find_referencing_symbols_with_status("secret_fn", "ignored_dir/secret_fn.m")
 
-        # 6. Recursive call + import provenance:
-        #    include_declaration=False keeps recursive call (with body even when owner == target)
-        #    include_imports=False excludes import-only occurrence, include_imports=True includes it with source_kind="import"
-        rec_no_imp = nav.resolve_references(
-            nav.bind_name_target("+pkg/target.m", "target"),
-            include_declaration=False,
-            include_imports=False,
-            include_body=True,
-        )
-        assert any(
-            occ.relative_path.replace("\\", "/") == "+pkg/target.m"
-            and occ.range.start.line == 2
-            and not occ.is_declaration
-            and occ.owner is not None
-            and occ.owner.name == "target"
-            and occ.owner.body is not None
-            for occ in rec_no_imp.occurrences
-        )
-        assert not any(occ.source_kind == "import" for occ in rec_no_imp.occurrences)
-
-        rec_with_imp = nav.resolve_references(
-            nav.bind_name_target("+pkg/target.m", "target"),
-            include_declaration=False,
-            include_imports=True,
-            include_body=False,
-        )
-        assert any(occ.source_kind == "import" and occ.relative_path == "uses_pkg.m" for occ in rec_with_imp.occurrences)
+        # 6. Unified reference roles across all four declaration/import flag combinations:
+        #    each physical range appears once with its classified role and physical owner
+        expected_rec_sites: dict[tuple[bool, bool], list[tuple[str, tuple[int, int, int, int], str, str]]] = {
+            (False, False): [
+                ("+pkg/target.m", (2, 12, 2, 18), "identifier", "target"),
+                ("uses_pkg.m", (2, 8, 2, 14), "identifier", "uses_pkg"),
+            ],
+            (False, True): [
+                ("+pkg/target.m", (2, 12, 2, 18), "identifier", "target"),
+                ("uses_pkg.m", (1, 15, 1, 21), "import", "uses_pkg"),
+                ("uses_pkg.m", (2, 8, 2, 14), "identifier", "uses_pkg"),
+            ],
+            (True, False): [
+                ("+pkg/target.m", (0, 13, 0, 19), "declaration", "target"),
+                ("+pkg/target.m", (2, 12, 2, 18), "identifier", "target"),
+                ("uses_pkg.m", (2, 8, 2, 14), "identifier", "uses_pkg"),
+            ],
+            (True, True): [
+                ("+pkg/target.m", (0, 13, 0, 19), "declaration", "target"),
+                ("+pkg/target.m", (2, 12, 2, 18), "identifier", "target"),
+                ("uses_pkg.m", (1, 15, 1, 21), "import", "uses_pkg"),
+                ("uses_pkg.m", (2, 8, 2, 14), "identifier", "uses_pkg"),
+            ],
+        }
+        rec_target = nav.bind_name_target("+pkg/target.m", "target")
+        for (include_declaration, include_imports), expected_sites in expected_rec_sites.items():
+            rec_res = nav.resolve_references(
+                rec_target,
+                include_declaration=include_declaration,
+                include_imports=include_imports,
+                include_body=True,
+            )
+            assert rec_res.coverage.status == "partial"
+            assert rec_res.coverage.failed_files == ("broken.m",)
+            assert rec_res.coverage.unresolved_owners == ()
+            assert rec_res.coverage.unresolved_candidates == ()
+            assert [
+                (
+                    occ.relative_path.replace("\\", "/"),
+                    (occ.range.start.line, occ.range.start.character, occ.range.end.line, occ.range.end.character),
+                    occ.role,
+                    occ.owner.name if occ.owner is not None else None,
+                )
+                for occ in rec_res.occurrences
+            ] == expected_sites
+            for occ in rec_res.occurrences:
+                assert not hasattr(occ, "source_kind")
+                assert not hasattr(occ, "is_declaration")
+                if occ.range.start.line == 2 and occ.relative_path.replace("\\", "/") == "+pkg/target.m":
+                    assert occ.owner is not None and occ.owner.body is not None
 
         # 7. Legacy unbound request shape on matlab/referencesWithStatus is rejected with InvalidParams
         with pytest.raises(SolidLSPException) as legacy_exc:
@@ -862,7 +926,37 @@ def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> 
     # Zero preflight catalog or documentSymbol calls; all lookups went directly through matlab/referencesWithStatus
     assert stats["rpcCounts"].get("matlab/querySymbols", 0) == 0
     assert stats["rpcCounts"].get("textDocument/documentSymbol", 0) == 0
-    assert stats["rpcCounts"]["matlab/referencesWithStatus"] == 10
+    # 8 requests from the original scenarios + 4 flag combinations for recursive_and_imports
+    assert stats["rpcCounts"]["matlab/referencesWithStatus"] == 12
+
+    # Excluding uses_pkg.m by project rules drops 1 site without imports and 2 sites with imports,
+    # keeping both entry points partial while retaining the recursive call.
+    ignored_ls, _ = _launch_paired_navigation_server(
+        tmp_path / "references_contract_ignored_uses_pkg",
+        repo_root=repo_root,
+        fixture_payload=fixture_payload,
+        stdio_harness=stdio_harness,
+        server_package_json=server_package_json,
+        ignored_paths=["ignored_dir", "uses_pkg.m"],
+    )
+    try:
+        ignored_ls.start()
+        refs = _make_navigation_api(ignored_ls).find_referencing_symbols("target", "+pkg/target.m")
+        assert refs.result.coverage.status == "partial"
+        assert [drop.reason for drop in refs.result.coverage.dropped_locations] == ["ignored_path"]
+        assert [((r.get_relative_path() or "").replace("\\", "/"), r.symbol.name, r.line, r.character) for r in refs.references] == [
+            ("+pkg/target.m", "target", 2, 12)
+        ]
+
+        locs = ignored_ls.request_references_with_status("+pkg/target.m", 0, 15)
+        assert locs.coverage.status == "partial"
+        assert [drop.reason for drop in locs.coverage.dropped_locations] == ["ignored_path", "ignored_path"]
+        assert [
+            (PathUtils.uri_to_path(loc["uri"]).replace("\\", "/"), loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in locs.locations
+        ] == [(str(rec_file).replace("\\", "/"), 2, 12)]
+    finally:
+        ignored_ls.stop()
 
 
 def test_runtime_matlab_navigation_input_revision(tmp_path: pathlib.Path) -> None:
@@ -3540,8 +3634,7 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
                 "sites": [
                     {
                         "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}},
-                        "source": "identifier",
-                        "isDeclaration": False,
+                        "role": "identifier",
                         "owner": {"kind": "entity", "entityId": "e_caller"},
                     }
                 ],
@@ -3631,11 +3724,37 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
     with pytest.raises(SolidLSPException, match=f"Invalid {method} response: .*disallowed keys \\['uri'\\]"):
         call(ls)
 
-    # 3. A v38 peer cannot negotiate a v39 session.
-    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 39
-    with pytest.raises(SolidLSPException, match="expected exact version 39"):
+    # 3. v39, mixed, and missing-role site records (even in an ignored file) and duplicate ranges are rejected.
+    if method == "matlab/referencesWithStatus":
+        ignored_caller = root / "ignored" / "caller.m"
+        ignored_caller.parent.mkdir()
+        ignored_caller.write_bytes((root / "caller.m").read_bytes())
+        ignored_group = {
+            "revision": _v6_closed_source(ignored_caller),
+            "entities": [caller_ent],
+            "sites": files[1]["sites"],
+        }
+        caller_site = files[1]["sites"][0]
+        legacy_site = {**caller_site, "source": "identifier", "isDeclaration": False}
+        del legacy_site["role"]
+        missing_role_site = {k: v for k, v in caller_site.items() if k != "role"}
+        for bad_sites in (
+            [legacy_site],
+            [{**caller_site, "source": "identifier", "isDeclaration": False}],
+            [{**caller_site, "isDeclaration": False}],
+            [missing_role_site],
+            [caller_site, caller_site],
+        ):
+            bad_files = [files[0], {**ignored_group, "sites": bad_sites}]
+            server.send_request.return_value = {**valid_response[method], "files": bad_files}
+            with pytest.raises(SolidLSPException, match=f"Invalid {method} response"):
+                call(ls)
+
+    # 4. A v39 peer cannot negotiate a v40 session.
+    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 40
+    with pytest.raises(SolidLSPException, match="expected exact version 40"):
         MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 38}})},
+            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 39}})},
             index_workspace=True,
         )
 

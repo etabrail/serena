@@ -348,7 +348,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 39}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 40}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -694,11 +694,10 @@ def _v6_symbol_entity(
     }
 
 
-def _reference_site(owner_id: str, line: int = 0) -> dict[str, Any]:
+def _reference_site(owner_id: str, line: int = 0, *, role: str = "identifier") -> dict[str, Any]:
     return {
         "range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": 3}},
-        "source": "identifier",
-        "isDeclaration": False,
+        "role": role,
         "owner": {"kind": "entity", "entityId": owner_id},
     }
 
@@ -833,12 +832,30 @@ def test_matlab_reference_groups_require_exact_target_and_owner_coverage_before_
         "entities": [_v6_symbol_entity("e1", caller, "caller")],
         "sites": [_reference_site("e1")],
     }
+    legacy_site = {
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
+        "source": "identifier",
+        "isDeclaration": False,
+        "owner": {"kind": "entity", "entityId": "e1"},
+    }
+    missing_role_site = {
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
+        "owner": {"kind": "entity", "entityId": "e1"},
+    }
     for files in (
         [caller_group],
         [target_group, caller_group, caller_group],
         [target_group, {**caller_group, "sites": [_reference_site("e0")]}],
         [target_group, {**caller_group, "sites": [{**_reference_site("e1"), "uri": caller.as_uri()}]}],
         [target_group, caller_group, {"revision": _v6_closed_source(root / "unused.m"), "entities": [], "sites": []}],
+        # v39, mixed, missing/invalid-role, and duplicate-range sites are protocol errors even in an ignored file
+        [target_group, {**caller_group, "sites": [legacy_site]}],
+        [target_group, {**caller_group, "sites": [{**_reference_site("e1"), "source": "identifier", "isDeclaration": False}]}],
+        [target_group, {**caller_group, "sites": [{**_reference_site("e1"), "isDeclaration": False}]}],
+        [target_group, {**caller_group, "sites": [{**_reference_site("e1"), "source": "identifier"}]}],
+        [target_group, {**caller_group, "sites": [missing_role_site]}],
+        [target_group, {**caller_group, "sites": [_reference_site("e1", role="other")]}],
+        [target_group, {**caller_group, "sites": [_reference_site("e1"), _reference_site("e1")]}],
     ):
         server.send_request.return_value = {
             "outcome": "analyzed",
@@ -1406,8 +1423,7 @@ def test_matlab_reference_owner_coverage_matches_sites(tmp_path: pathlib.Path) -
     caller.write_bytes(b"foo();\n")
     site = {
         "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
-        "source": "identifier",
-        "isDeclaration": False,
+        "role": "identifier",
         "owner": {"kind": "unresolved", "reason": "No unique enclosing symbol."},
     }
     response = {
@@ -1451,6 +1467,42 @@ def test_matlab_reference_owner_coverage_matches_sites(tmp_path: pathlib.Path) -
     assert filtered.coverage.coverage_causes == ("unresolved_owners",)
     assert filtered.coverage.unresolved_owners == ()
     assert [drop.reason for drop in filtered.coverage.dropped_locations] == ["ignored_path"]
+
+
+@pytest.mark.parametrize("role", ["declaration", "identifier", "import", "metaclass", "string_dispatch", "run_script"])
+def test_matlab_reference_sites_decode_single_role(tmp_path: pathlib.Path, role: str) -> None:
+    ls, server, root = _setup_refs_with_status_server(tmp_path)
+    target = root / "foo.m"
+    caller = root / "caller.m"
+    target.write_bytes(b"function foo()\nend\n")
+    caller.write_bytes(b"foo();\n")
+    server.send_request.return_value = {
+        "outcome": "analyzed",
+        "limitations": [],
+        "targetEntityId": "e0",
+        "symbolScope": "workspace",
+        "files": [
+            {
+                "revision": _v6_closed_source(caller),
+                "entities": [_v6_symbol_entity("e1", caller, "caller")],
+                "sites": [_reference_site("e1", role=role)],
+            },
+            {"revision": _v6_closed_source(target), "entities": [_v6_symbol_entity("e0", target, "foo")], "sites": []},
+        ],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+    }
+    result = ls.request_references_with_status("foo.m", 0, 9)
+    assert result.coverage.status == "complete"
+    assert [loc["relativePath"] for loc in result.locations] == ["caller.m"]
+    nav = ls.get_authoritative_navigation()
+    snap, _ = nav.capture_source_view("foo.m")
+    auth_result = nav.resolve_references(BoundPositionTarget(source=snap, position=NavigationPosition(line=0, character=9)))
+    (occ,) = auth_result.occurrences
+    assert occ.role == role
+    assert not hasattr(occ, "source_kind")
+    assert not hasattr(occ, "is_declaration")
 
 
 @pytest.mark.parametrize("operation", ["references", "implementations"])

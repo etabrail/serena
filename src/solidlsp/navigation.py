@@ -83,7 +83,7 @@ class SymbolBody(ToStringMixin):
 NavigationEntityKind = Literal["symbol", "binding", "file", "section"]
 NavigationDeclarationRole = Literal["definition", "prototype", "implementation"]
 NamedNavigationMatchMode = Literal["exact", "suffix"]
-ReferenceOccurrenceSourceKind = Literal["identifier", "import", "metaclass", "string_dispatch", "run_script"]
+ReferenceRole = Literal["declaration", "identifier", "import", "metaclass", "string_dispatch", "run_script"]
 DefinitionStatus = Literal["resolved", "external", "ambiguous", "unsupported", "not_found"]
 AmbiguityCode = Literal["import_scope", "wildcard_import", "inherited_member", "inherited_property_type"]
 ReferenceCompletenessStatus = Literal["complete", "partial", "unsupported"]
@@ -520,8 +520,7 @@ class AuthoritativeReferenceOccurrence:
     relative_path: str
     absolute_path: str
     range: NavigationRange
-    source_kind: ReferenceOccurrenceSourceKind
-    is_declaration: bool
+    role: ReferenceRole
     source_snapshot: SymbolSourceSnapshot
     owner: NavigationEntity | None = None
     unresolved_owner_reason: str | None = None
