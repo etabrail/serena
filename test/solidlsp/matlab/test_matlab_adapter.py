@@ -17,7 +17,9 @@ from solidlsp.ls import (
     MutationPlan,
     MutationPlanToken,
     MutationSynced,
+    RenameCollision,
     RenameRefusal,
+    RenameResourceConflict,
     SafeDeleteRefusal,
     SealedPlan,
 )
@@ -348,7 +350,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 42}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 43}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -2615,6 +2617,7 @@ def test_matlab_rename_checks_both_paths_of_each_collision(tmp_path: pathlib.Pat
     assert result.dropped_collisions == ("ignored_path",)
     assert result.dropped_sites == ()
     (collision,) = result.collisions
+    assert isinstance(collision, RenameCollision)
     assert collision.relative_path == target.name
     assert collision.related_path == os.path.join("visible", "helper.m")
 
@@ -2729,7 +2732,7 @@ def test_matlab_refusal_admits_blocking_sites_and_counts_hidden_sites_separately
     ],
 )
 def test_matlab_refusal_rejects_malformed_blocking_sites_before_admission(tmp_path: pathlib.Path, bad_sites: list[dict[str, Any]]) -> None:
-    """Malformed v42 blocking sites fail closed even when the file is ignored."""
+    """Malformed blocking sites fail closed even when the file is ignored."""
     ls, server, root = _setup_mutation_server(tmp_path)
     target = root / "demo.m"
     target.write_bytes(b"function demo()\nend\n")
@@ -2787,6 +2790,142 @@ def test_matlab_rename_refusal_rejects_retired_literal_collisions_and_expression
         server.send_request.return_value = {**base, "collisions": [collision]}
         with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation"):
             ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, target.name), "freshName")
+
+
+@pytest.mark.parametrize(
+    "causes", [(), ("destination_exists", "destination_exists"), ("filesystem_shadowing", "destination_exists"), ("unknown",)]
+)
+def test_rename_resource_conflict_rejects_invalid_causes(causes: tuple[str, ...]) -> None:
+    """Resource conflict values require a non-empty unique ordered subset of filesystem causes."""
+    with pytest.raises(ValueError, match="unique ordered causes"):
+        RenameResourceConflict(relative_path="freshName.m", causes=causes, message="Conflict.")
+
+
+def test_rename_resource_conflict_rejects_invalid_fields() -> None:
+    """Resource conflict values reject blank paths/messages, wrong kinds, and non-tuple causes."""
+    with pytest.raises(ValueError, match="non-blank path and message"):
+        RenameResourceConflict(relative_path="   ", causes=("destination_exists",), message="Conflict.")
+    with pytest.raises(ValueError, match="non-blank path and message"):
+        RenameResourceConflict(relative_path="freshName.m", causes=("destination_exists",), message=" ")
+    with pytest.raises(ValueError, match="kind 'resource_conflict'"):
+        RenameResourceConflict(relative_path="freshName.m", causes=("destination_exists",), message="Conflict.", kind="other")
+    with pytest.raises(ValueError, match="unique ordered causes"):
+        RenameResourceConflict(relative_path="freshName.m", causes=cast(Any, ["destination_exists"]), message="Conflict.")
+
+
+def test_matlab_rename_resource_conflicts_reject_malformed_records_before_admission(tmp_path: pathlib.Path) -> None:
+    """Standalone v42 filesystem kinds and malformed resource records fail even inside ignored folders."""
+    ls, server, root = _setup_mutation_server(tmp_path)
+    target = root / "demo.m"
+    target.write_bytes(b"function demo()\nend\n")
+    ignored = root / "ignored" / "freshName.m"
+    ignored.parent.mkdir()
+    ignored.write_bytes(b"function freshName()\nend\n")
+    cast(Any, ls).is_ignored_path = lambda path, **_kwargs: pathlib.Path(path).parts[0] == "ignored"
+    base: dict[str, Any] = {
+        "outcome": "refused",
+        "code": "rejected",
+        "reasonCode": "rename_collision",
+        "scan": "complete",
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+        "blockingSites": [],
+    }
+    malformed: list[dict[str, Any]] = [
+        {"uri": ignored.as_uri(), "kind": "destination_exists"},
+        {"uri": ignored.as_uri(), "kind": "filesystem_shadowing"},
+        {"kind": "resource_conflict", "uri": ignored.as_uri(), "causes": []},
+        {"kind": "resource_conflict", "uri": ignored.as_uri(), "causes": ["destination_exists", "destination_exists"]},
+        {"kind": "resource_conflict", "uri": ignored.as_uri(), "causes": ["filesystem_shadowing", "destination_exists"]},
+        {"kind": "resource_conflict", "uri": ignored.as_uri(), "causes": ["unknown"]},
+        {"kind": "resource_conflict", "uri": ignored.as_uri(), "causes": "destination_exists"},
+        {
+            "kind": "resource_conflict",
+            "uri": ignored.as_uri(),
+            "causes": ["destination_exists"],
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}},
+        },
+        {"kind": "resource_conflict", "uri": ignored.as_uri(), "causes": ["destination_exists"], "relatedUri": target.as_uri()},
+        {"kind": "resource_conflict", "uri": ignored.as_uri(), "causes": ["destination_exists"], "message": "Unexpected"},
+    ]
+    for collision in malformed:
+        server.send_request.return_value = {**base, "collisions": [collision]}
+        with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation response"):
+            ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, target.name), "freshName")
+
+
+def test_matlab_rename_resource_conflicts_admit_each_path_once_and_limit_visible_examples(tmp_path: pathlib.Path) -> None:
+    """Hidden two-cause resources count once, ordinary collisions keep locations, and hidden records never use visible slots."""
+    from serena.code_editor import LanguageServerCodeEditor
+
+    ls, server, root = _setup_mutation_server(tmp_path)
+    target = root / "demo.m"
+    target.write_bytes(b"function demo()\nend\n")
+    cast(Any, ls).is_ignored_path = lambda path, **_kwargs: pathlib.Path(path).parts[0] == "ignored"
+    hidden = root / "ignored" / "freshName.m"
+    hidden.parent.mkdir()
+    hidden.write_bytes(b"function freshName()\nend\n")
+    for index in range(6):
+        (root / f"+pkg{index}").mkdir()
+    (root / "competitor.m").write_bytes(b"function competitor()\nend\n")
+
+    explanations = {
+        ("destination_exists",): "The destination already exists.",
+        ("filesystem_shadowing",): "The destination conflicts with an existing file or folder.",
+        ("destination_exists", "filesystem_shadowing"): "The destination exists and shadows the proposed name.",
+    }
+    records: list[dict[str, Any]] = [
+        {"kind": "resource_conflict", "uri": hidden.as_uri(), "causes": ["destination_exists", "filesystem_shadowing"]}
+    ]
+    for index, causes in enumerate(explanations):
+        records.append({"kind": "resource_conflict", "uri": (root / f"+pkg{index}").as_uri(), "causes": list(causes)})
+    records.append(
+        {
+            "uri": (root / "competitor.m").as_uri(),
+            "kind": "primary_function_collision",
+            "range": {"start": {"line": 3, "character": 9}, "end": {"line": 3, "character": 18}},
+            "relatedUri": (root / "+pkg5").as_uri(),
+        }
+    )
+    records.extend(
+        {"kind": "resource_conflict", "uri": (root / f"+pkg{index}").as_uri(), "causes": ["destination_exists"]} for index in range(3, 6)
+    )
+    server.send_request.return_value = {
+        "outcome": "refused",
+        "code": "rejected",
+        "reasonCode": "rename_collision",
+        "scan": "complete",
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+        "blockingSites": [],
+        "collisions": records,
+    }
+    result = ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, target.name), "freshName")
+    assert isinstance(result, RenameRefusal)
+    assert result.dropped_collisions == ("ignored_path",)
+    assert len(result.collisions) == 7
+    for collision, causes in zip(result.collisions[:3], explanations, strict=True):
+        assert isinstance(collision, RenameResourceConflict)
+        assert collision.kind == "resource_conflict"
+        assert collision.causes == causes
+        assert collision.message == explanations[causes]
+    ordinary = result.collisions[3]
+    assert isinstance(ordinary, RenameCollision)
+    assert ordinary.range is not None and ordinary.range.start.line == 3
+    assert ordinary.related_path == "+pkg5"
+
+    rendered = LanguageServerCodeEditor._format_mutation_refusal("demo", result)
+    assert "Collisions (8) hidden=1 by zero-based line" in rendered
+    lines = rendered.splitlines()[2:]
+    assert len(lines) == 5
+    assert lines[0] == "[destination_exists] +pkg0 The destination already exists."
+    assert lines[1] == "[filesystem_shadowing] +pkg1 The destination conflicts with an existing file or folder."
+    assert lines[2] == "[destination_exists, filesystem_shadowing] +pkg2 The destination exists and shadows the proposed name."
+    assert lines[3] == "[primary_function_collision] competitor.m:3 (also +pkg5) The name conflicts with the primary function."
+    assert lines[4] == "[destination_exists] +pkg3 The destination already exists."
+    assert "freshName" not in rendered and "file://" not in rendered
 
 
 def test_matlab_refusal_requires_a_known_candidate_cause(tmp_path: pathlib.Path) -> None:
@@ -2862,6 +3001,7 @@ def test_matlab_plan_rename_surfaces_collisions_and_rejects_malformed_payloads(t
     assert result.reason_code == "rename_collision"
     assert result.scan == "complete"
     (collision,) = result.collisions
+    assert isinstance(collision, RenameCollision)
     assert collision.kind == "builtin_shadowing"
     assert collision.relative_path == old_file.name
     assert collision.range is not None and collision.range.start == NavigationPosition(line=0, character=9)

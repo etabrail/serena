@@ -30,7 +30,9 @@ from solidlsp.ls import (
     MutationOperation,
     MutationPlan,
     MutationSyncFailure,
+    RenameCollision,
     RenameRefusal,
+    RenameResourceConflict,
     ResourceCreate,
     ResourceDelete,
     ResourceRename,
@@ -1933,16 +1935,20 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             if refusal.collisions or hidden_collisions:
                 label = heading("Collisions", len(refusal.collisions), hidden_collisions)
                 examples = refusal.collisions[:5]
-                if any(c.range is not None for c in examples):
+                if any(isinstance(c, RenameCollision) and c.range is not None for c in examples):
                     label += " by zero-based line"
                 details.append(label)
                 for collision in examples:
                     location = collision.relative_path
-                    if collision.range is not None:
-                        location += f":{collision.range.start.line}"
-                    if collision.related_path is not None:
-                        location += f" (also {collision.related_path})"
-                    details.append(f"[{collision.kind}] {location} {collision.message}")
+                    if isinstance(collision, RenameResourceConflict):
+                        kind = ", ".join(collision.causes)
+                    else:
+                        kind = collision.kind
+                        if collision.range is not None:
+                            location += f":{collision.range.start.line}"
+                        if collision.related_path is not None:
+                            location += f" (also {collision.related_path})"
+                    details.append(f"[{kind}] {location} {collision.message}")
 
         # keep diagnostic totals separate from confirmed conflicts
         for label, paths, dropped in (

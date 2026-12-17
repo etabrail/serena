@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -20,6 +21,7 @@ from solidlsp.ls import (
     MutationPlan,
     MutationRefusal,
     RenameRefusal,
+    RenameResourceConflict,
     SafeDeleteRefusal,
     SealedPlan,
     StalePlan,
@@ -1246,8 +1248,16 @@ def test_runtime_matlab_mutation_blockers(tmp_path: Path, case: str) -> None:
         assert isinstance(rename_refusal, RenameRefusal)
         assert rename_refusal.reason_code == "rename_collision"
         assert rename_refusal.blocking_sites == ()
-        assert {c.kind for c in rename_refusal.collisions} >= {"destination_exists", "filesystem_shadowing"}
-        assert "Blocking references" not in rename_message and "Collisions (2)" in rename_message
+        (resource,) = rename_refusal.collisions
+        assert isinstance(resource, RenameResourceConflict)
+        assert resource.relative_path == "freshName.m"
+        assert resource.causes == ("destination_exists", "filesystem_shadowing")
+        assert rename_refusal.dropped_collisions == ()
+        assert rename_message == (
+            "Cannot safely rename foo (rejected). The proposed name conflicts with existing code.\n"
+            "Collisions (1)\n"
+            "[destination_exists, filesystem_shadowing] freshName.m The destination exists and shadows the proposed name."
+        )
     elif case == "imports":
         assert refs.coverage.status == "complete"
         assert site_coords(delete_refusal) == [
@@ -1270,3 +1280,192 @@ def test_runtime_matlab_mutation_blockers(tmp_path: Path, case: str) -> None:
         if rename_refusal is not None:
             rename_sites = [(s.relative_path.replace("\\", "/"), s.range, s.role) for s in rename_refusal.blocking_sites]
             assert rename_sites == [site for site in nav_sites if site[2] in ("string_dispatch", "run_script")]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["folders", "ignored-package", "ignored-both", "all-three", "ignored-file", "class-move", "retry", "case-only"],
+)
+def test_runtime_matlab_rename_resource_conflicts(tmp_path: Path, case: str) -> None:
+    """Group v43 filesystem conflicts per path, count hidden paths once, and inspect a case-only rename without applying it."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    root = tmp_path / "repo"
+    root.mkdir()
+
+    sources: dict[Path, bytes] = {}
+    files: list[dict[str, Any]] = []
+    path_map: dict[str, str] = {}
+
+    def add_file(name: str, source: str, code_info: dict[str, Any] | None = None, **extra: Any) -> Path:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = source.encode("utf-8")
+        path.write_bytes(raw)
+        sources[path] = raw
+        spec: dict[str, Any] = {"uri": path.as_uri(), "source": source, "lifecycleState": "closed", **extra}
+        if code_info is not None:
+            spec["codeInfo"] = code_info
+        files.append(spec)
+        return path
+
+    ignored_paths: list[str] = []
+    expected_attempts = [1]
+    expected_wire: list[tuple[str, list[str]]] = []
+    if case == "class-move":
+        target_rel, target_name, new_name = "@Old/Old.m", "Old", "freshName"
+        target_path = add_file(
+            target_rel,
+            "classdef Old\nend\n",
+            classDefFolder=(root / "@Old").as_uri(),
+        )
+        path_map["Old"] = target_path.as_uri()
+        add_file("@Old/freshName.m", "function freshName(obj)\nend\n")
+        add_file("+freshName/helper.m", "function helper()\nend\n", pkg="freshName")
+        add_file("@freshName/freshName.m", "classdef freshName\nend\n", classDefFolder=(root / "@freshName").as_uri())
+        expected_wire = [
+            ("@Old/freshName.m", ["destination_exists", "filesystem_shadowing"]),
+            ("@freshName", ["destination_exists", "filesystem_shadowing"]),
+            ("+freshName", ["filesystem_shadowing"]),
+        ]
+    else:
+        target_rel, target_name, new_name = "foo.m", "foo", "Foo" if case == "case-only" else "freshName"
+        target_path = add_file("foo.m", "function foo()\nend\n", _caller_code_info("foo", 2, [], []))
+        path_map["foo"] = target_path.as_uri()
+        add_file(
+            "caller.m",
+            "function caller()\n    foo();\nend\n",
+            _caller_code_info("caller", 2, [_make_raw_ident(1, 4, "foo")], []),
+        )
+        if case in ("all-three", "ignored-file"):
+            add_file("freshName.m", "function freshName()\nend\n", _caller_code_info("freshName", 2, [], []))
+            expected_wire.append(("freshName.m", ["destination_exists", "filesystem_shadowing"]))
+        if case not in ("case-only", "ignored-file"):
+            add_file("+freshName/helper.m", "function helper()\nend\n", pkg="freshName")
+            add_file("@freshName/freshName.m", "classdef freshName\nend\n", classDefFolder=(root / "@freshName").as_uri())
+            expected_wire.extend([("+freshName", ["filesystem_shadowing"]), ("@freshName", ["filesystem_shadowing"])])
+        if case in ("ignored-package", "ignored-both"):
+            ignored_paths.append("+freshName/**")
+        if case == "ignored-both":
+            ignored_paths.append("@freshName/**")
+        if case == "ignored-file":
+            ignored_paths.append("freshName.m")
+        if case == "retry":
+            expected_attempts = [2]
+
+    wire_records: list[tuple[str, list[str]]] = []
+    refusals: list[RenameRefusal] = []
+    real_decode = MatlabMutationRefusal.decode
+
+    def capture_decode(self: MatlabMutationRefusal, payload: dict[str, Any], operation: Any) -> MutationRefusal:
+        if operation == "rename":
+            wire_records.extend(
+                (Path(PathUtils.uri_to_path(item["uri"])).relative_to(root).as_posix(), item["causes"]) for item in payload["collisions"]
+            )
+        decoded = real_decode(self, payload, operation)
+        if isinstance(decoded, RenameRefusal):
+            refusals.append(decoded)
+        return decoded
+
+    ls, stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload={
+            "workspaceRootUri": root.as_uri(),
+            "indexWorkspace": True,
+            "files": files,
+            "pathMap": path_map,
+            **(
+                {"mutations": [{"trigger": "planMutation", "onRequest": 1, "onCall": 1, "kind": "resolver_cache_epoch"}]}
+                if case == "retry"
+                else {}
+            ),
+        },
+        stdio_harness=harness,
+        server_package_json=package,
+        ignored_paths=ignored_paths,
+    )
+    try:
+        ls.start()
+        api = _make_navigation_api(ls)
+        project = api._get_project()
+        project.language_server_manager = None
+        project.project_config.encoding = "utf-8"
+        with patch.object(MatlabMutationRefusal, "decode", capture_decode):
+            if case == "case-only":
+                nav = ls.get_authoritative_navigation()
+                call_snapshot, _ = nav.capture_source_view("caller.m")
+                target = BoundPositionTarget(source=call_snapshot, position=NavigationPosition(line=1, character=4))
+                result = ls.get_authoritative_mutations().plan_rename(target, new_name)
+                assert isinstance(result, MutationPlan), result
+                changes = result.workspace_edit["documentChanges"]
+                text_edits = {
+                    os.path.normcase(PathUtils.uri_to_path(change["textDocument"]["uri"])): change["edits"]
+                    for change in changes
+                    if "edits" in change
+                }
+                assert text_edits[os.path.normcase(str(root / "caller.m"))][0]["newText"] == "Foo"
+                assert text_edits[os.path.normcase(str(target_path))][0]["newText"] == "Foo"
+                renames = [
+                    (Path(PathUtils.uri_to_path(change["oldUri"])), Path(PathUtils.uri_to_path(change["newUri"])))
+                    for change in changes
+                    if change.get("kind") == "rename"
+                ]
+                assert len(renames) == 1
+                old_path, new_path = renames[0]
+                assert (os.path.normcase(str(old_path.parent)), old_path.name) == (os.path.normcase(str(root)), "foo.m")
+                assert (os.path.normcase(str(new_path.parent)), new_path.name) == (os.path.normcase(str(root)), "Foo.m")
+                for path, raw in sources.items():
+                    assert path.read_bytes() == raw
+                assert sorted(p.name for p in root.iterdir()) == ["caller.m", "foo.m"]
+            else:
+                message = api.rename_symbol(target_name, target_rel, new_name)
+    finally:
+        ls.stop()
+
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    assert stats["rpcCounts"] == {"matlab/planMutation": 1}
+    assert stats["planningAttempts"] == expected_attempts
+    if case == "case-only":
+        assert wire_records == []
+        return
+    assert wire_records == expected_wire
+
+    explanations = {
+        ("destination_exists",): "The destination already exists.",
+        ("filesystem_shadowing",): "The destination conflicts with an existing file or folder.",
+        ("destination_exists", "filesystem_shadowing"): "The destination exists and shadows the proposed name.",
+    }
+    visible_lines: list[str] = []
+    hidden = 0
+    for path, causes in expected_wire:
+        if (
+            (path.startswith("+freshName") and case in ("ignored-package", "ignored-both"))
+            or (path.startswith("@freshName") and case == "ignored-both")
+            or (path == "freshName.m" and case == "ignored-file")
+        ):
+            hidden += 1
+        else:
+            visible_lines.append(f"[{', '.join(causes)}] {path.replace('/', os.sep)} {explanations[tuple(causes)]}")
+
+    (refusal,) = refusals
+    assert refusal.reason_code == "rename_collision"
+    assert len(refusal.collisions) == len(visible_lines)
+    assert refusal.dropped_collisions == ("ignored_path",) * hidden
+    for collision, line in zip(refusal.collisions, visible_lines, strict=True):
+        assert isinstance(collision, RenameResourceConflict)
+        assert f"[{', '.join(collision.causes)}] {collision.relative_path} {collision.message}" == line
+
+    heading = f"Collisions ({len(expected_wire)})" + (f" hidden={hidden}" if hidden else "")
+    expected_message = "\n".join(
+        [
+            f"Cannot safely rename {target_name} (rejected). The proposed name conflicts with existing code.",
+            heading,
+            *visible_lines,
+        ]
+    )
+    assert message == expected_message
+    if case in ("ignored-both", "ignored-file"):
+        for token in ("freshName", "destination_exists", "filesystem_shadowing", "file://", str(tmp_path)):
+            assert token not in message
+    for path, raw in sources.items():
+        assert path.read_bytes() == raw

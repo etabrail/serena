@@ -481,6 +481,47 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
         finally:
             agent.on_shutdown()
 
+    def test_mutation_resource_conflicts_ignore_package_live(self, tmp_path: Path) -> None:
+        """Live MATLAB check that a hidden package counts once while a competing class folder remains visible."""
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.repl.api.lsp_api import LspApi
+
+        repo_root = tmp_path / "matlab_resource_conflicts_repo"
+        repo_root.mkdir()
+        (repo_root / "foo.m").write_text("function foo()\nend\n", encoding="utf-8")
+        (repo_root / "caller.m").write_text("function caller()\n    foo();\nend\n", encoding="utf-8")
+        pkg_dir = repo_root / "+freshName"
+        pkg_dir.mkdir()
+        (pkg_dir / "helper.m").write_text("function helper()\nend\n", encoding="utf-8")
+        class_dir = repo_root / "@freshName"
+        class_dir.mkdir()
+        (class_dir / "freshName.m").write_text("classdef freshName\nend\n", encoding="utf-8")
+
+        serena_config = create_default_serena_config()
+        serena_config.ls_specific_settings = _matlab_test_ls_settings()
+        project = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(
+                project_name="matlab_resource_conflicts_test",
+                language_servers=[LanguageServerId.MATLAB],
+                ignored_paths=["+freshName/**"],
+            ),
+            serena_config=serena_config,
+        )
+        serena_config.projects = [RegisteredProject.from_project_instance(project)]
+        agent = SerenaAgent(project="matlab_resource_conflicts_test", serena_config=serena_config)
+        try:
+            agent.execute_task(lambda: None)
+            api = LspApi(agent)
+            message = api.rename_symbol("foo", "foo.m", "freshName")
+            assert "Collisions (2) hidden=1" in message, message
+            assert "[filesystem_shadowing] @freshName The destination conflicts with an existing file or folder." in message
+            assert "+freshName" not in message and "helper" not in message and "file://" not in message
+            assert (repo_root / "foo.m").read_text(encoding="utf-8") == "function foo()\nend\n"
+        finally:
+            agent.on_shutdown()
+
 
 @pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.MATLAB), reason=_MATLAB_SKIP_REASON)
 class TestMatlabLanguageServerImplementations:

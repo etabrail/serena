@@ -748,11 +748,37 @@ class RenameCollision:
     related_path: str | None = None
 
 
+RenameResourceConflictCause = Literal["destination_exists", "filesystem_shadowing"]
+
+
+@dataclass(frozen=True, kw_only=True)
+class RenameResourceConflict:
+    """A confirmed filesystem conflict at one resource, retaining every applicable cause."""
+
+    relative_path: str
+    causes: tuple[RenameResourceConflictCause, ...]
+    message: str
+    kind: Literal["resource_conflict"] = "resource_conflict"
+
+    def __post_init__(self) -> None:
+        if self.kind != "resource_conflict" or not self.relative_path.strip() or not self.message.strip():
+            raise ValueError("Rename resource conflicts require kind 'resource_conflict' and non-blank path and message.")
+        allowed = get_args(RenameResourceConflictCause)
+        if (
+            not isinstance(self.causes, tuple)
+            or not self.causes
+            or any(not isinstance(cause, str) or cause not in allowed for cause in self.causes)
+            or len(set(self.causes)) != len(self.causes)
+            or tuple(cause for cause in allowed if cause in self.causes) != self.causes
+        ):
+            raise ValueError(f"Rename resource conflicts require unique ordered causes, got {self.causes!r}.")
+
+
 @dataclass(frozen=True, kw_only=True)
 class RenameRefusal(MutationRefusal):
     """A refused rename, including collisions known even with incomplete coverage."""
 
-    collisions: tuple[RenameCollision, ...] = ()
+    collisions: tuple[RenameCollision | RenameResourceConflict, ...] = ()
     dropped_collisions: tuple[DroppedLocationReason, ...] = ()
 
 

@@ -17,6 +17,8 @@ from solidlsp.ls import (
     ReferenceScan,
     RenameCollision,
     RenameRefusal,
+    RenameResourceConflict,
+    RenameResourceConflictCause,
     SafeDeleteRefusal,
 )
 from solidlsp.ls_exceptions import SolidLSPException
@@ -34,6 +36,14 @@ class _Collision:
     kind: str
     range: NavigationRange | None
     related_uri: str | None
+
+
+@dataclass(frozen=True, kw_only=True)
+class _ResourceConflict:
+    """A validated resource conflict before admission of its location."""
+
+    uri: str
+    causes: tuple[RenameResourceConflictCause, ...]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -113,8 +123,6 @@ class MatlabMutationRefusal:
         "builtin_shadowing": "The name conflicts with a MATLAB built-in.",
         "class_member_collision": "The name conflicts with a class member.",
         "constructor_name_collision": "The name conflicts with the constructor.",
-        "destination_exists": "The destination already exists.",
-        "filesystem_shadowing": "The destination conflicts with an existing file or folder.",
         "import_collision": "An explicit import uses this name.",
         "local_function_collision": "A local function uses this name.",
         "local_scope_collision": "A local variable or parameter uses this name.",
@@ -142,6 +150,11 @@ class MatlabMutationRefusal:
         "step7_object_function_capture": "The rename could change method dispatch.",
         "step8_simulink_model_capture": "A Simulink model would take precedence.",
         "step9_current_folder_capture": "A file in the current folder would take precedence.",
+    }
+    _RESOURCE_EXPLANATIONS: dict[tuple[RenameResourceConflictCause, ...], str] = {
+        ("destination_exists",): "The destination already exists.",
+        ("filesystem_shadowing",): "The destination conflicts with an existing file or folder.",
+        ("destination_exists", "filesystem_shadowing"): "The destination exists and shadows the proposed name.",
     }
     _BLOCKING_REFERENCE_REASONS = {
         "rename": "Some references cannot be updated automatically.",
@@ -214,9 +227,20 @@ class MatlabMutationRefusal:
                 expression=self._expression(item["expression"]) if has_expression else None,
             )
 
-    def _collisions(self, raw: object) -> Iterator[_Collision]:
+    def _collisions(self, raw: object) -> Iterator[_Collision | _ResourceConflict]:
         for item in self._records(raw, "collisions"):
             kind = item.get("kind")
+            if kind == "resource_conflict":
+                if item.keys() != {"kind", "uri", "causes"}:
+                    raise self._invalid("malformed resource conflict")
+                raw_causes = item["causes"]
+                if not isinstance(raw_causes, list) or any(not isinstance(cause, str) for cause in raw_causes):
+                    raise self._invalid("malformed resource conflict causes")
+                causes = cast(tuple[RenameResourceConflictCause, ...], tuple(raw_causes))
+                if causes not in self._RESOURCE_EXPLANATIONS:
+                    raise self._invalid("malformed resource conflict causes")
+                yield _ResourceConflict(uri=self._uri(item["uri"]), causes=causes)
+                continue
             if not isinstance(kind, str) or kind not in self._COLLISIONS:
                 raise self._invalid("unknown collision kind")
             required = {"uri", "kind"}
@@ -267,7 +291,7 @@ class MatlabMutationRefusal:
         dropped_sites: list[DroppedLocationReason] = []
         dropped_collisions: list[DroppedLocationReason] = []
         blockers: list[BlockingSite] = []
-        collisions: list[RenameCollision] = []
+        collisions: list[RenameCollision | RenameResourceConflict] = []
         for site in sites:
             path, rejection = self._policy.diagnostic_path(site.uri, require_exists=True)
             if rejection is not None or path is None:
@@ -278,6 +302,15 @@ class MatlabMutationRefusal:
             path, rejection = self._policy.diagnostic_path(conflict.uri, require_exists=True)
             if rejection is not None or path is None:
                 dropped_collisions.append(rejection or "invalid_item")
+                continue
+            if isinstance(conflict, _ResourceConflict):
+                collisions.append(
+                    RenameResourceConflict(
+                        relative_path=path,
+                        causes=conflict.causes,
+                        message=self._RESOURCE_EXPLANATIONS[conflict.causes],
+                    )
+                )
                 continue
             related = None
             if conflict.related_uri is not None:

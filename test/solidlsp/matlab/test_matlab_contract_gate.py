@@ -74,6 +74,10 @@ _MUTATION_TEST_NAMES = (
         f"test_runtime_matlab_mutation_blockers[{case}]"
         for case in ("mixed", "two-literals", "hidden", "partial", "direct", "collision", "imports", "metaclass")
     ),
+    *(
+        f"test_runtime_matlab_rename_resource_conflicts[{case}]"
+        for case in ("folders", "ignored-package", "ignored-both", "all-three", "ignored-file", "class-move", "retry", "case-only")
+    ),
 )
 
 _SHAPE_MODES = ("sampled", "counts")

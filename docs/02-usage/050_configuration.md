@@ -980,8 +980,8 @@ Supported settings:
 
 #### MATLAB
 
-Use a MATLAB Language Server build that implements exactly version 42 of `experimental.matlabAnalysisProtocol`.
-Both peers reject version 41.
+Use a MATLAB Language Server build that implements exactly version 43 of `experimental.matlabAnalysisProtocol`.
+Both peers reject version 42.
 Update both checkouts together and run `npm run package` in the server checkout.
 Set `server_script` to the absolute path of the resulting `out/index.js`.
 The command `serena project download-ls-dependencies matlab` checks the configuration and prerequisites.
@@ -1014,11 +1014,16 @@ Blocking references display zero-based line and UTF-16 column coordinates; renam
 The Python planning API returns a `MutationPlan` with a required freshness token, or a `RenameRefusal`
 or `SafeDeleteRefusal` carrying confirmed `blocking_sites` (`BlockingSite` with `relative_path`, `range`,
 non-declaration `role`, and an `expression` for `string_dispatch` and `run_script` roles).
-`RenameRefusal` additionally exposes proposed-name `collisions` (without `string_dispatch` or `run_script` collision kinds).
+`RenameRefusal` additionally exposes proposed-name `collisions` as either `RenameCollision` values (without
+`string_dispatch`, `run_script`, `destination_exists` or `filesystem_shadowing` collision kinds) or
+`RenameResourceConflict` values grouping the `destination_exists` and `filesystem_shadowing` causes for one
+conflicting file or folder path.
 Use `code`, `reason`, `failed_files`, `skipped_files` and `unresolved_candidates` to inspect a refusal.
 Refusal candidates use the same `NavigationUnresolvedCandidate` type; Serena generates each candidate's
 `reason` from its `cause_code` so detailed server paths are never exposed in refusal messages.
-Hidden blocking sites and collisions are counted separately without exposing their paths, roles or expressions.
+Hidden blocking sites and collisions are counted separately (one count per conflicting resource) without
+exposing their paths, roles or expressions; the first five admitted collisions are rendered, with all
+causes shown on each resource conflict line.
 
 | Setting | Default | Description |
 |---|---|---|
