@@ -15,7 +15,7 @@ import os
 import pathlib
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, get_args
 from urllib.parse import unquote, urlparse
 
 from solidlsp.language_servers.matlab_diagnostics import MatlabCandidateDiagnostics, MatlabFileDiagnostics
@@ -23,8 +23,8 @@ from solidlsp.language_servers.matlab_navigation_files import (
     MatlabNavigationEntity,
     MatlabNavigationFiles,
     MatlabUnresolvedOwner,
-    parse_position,
     parse_range,
+    range_within,
 )
 from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
@@ -72,7 +72,6 @@ from solidlsp.navigation import (
     NavigationHierarchyCycle,
     NavigationNamePathSelector,
     NavigationPathSegment,
-    NavigationPosition,
     NavigationQualifiedNameSelector,
     NavigationRange,
     NavigationUnresolvedSuperclass,
@@ -99,46 +98,30 @@ from solidlsp.symbol_source import (
 if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 
-_VALID_EXTERNAL_FILE_KINDS = frozenset({"class", "function", "method", "property", "event", "script", "unknown"})
-_VALID_EXTERNAL_METADATA_KINDS = frozenset({"class", "method", "property"})
+_VALID_EXTERNAL_FILE_KINDS = frozenset(get_args(ExternalFileTargetKind))
+_VALID_EXTERNAL_METADATA_KINDS = frozenset(get_args(ExternalMetadataTargetKind))
 _CALLABLE_EXTERNAL_KINDS = frozenset({"class", "function", "method", "builtin", "script", "unknown"})
 _FILE_EXTERNAL_TARGET_KEYS = frozenset({"origin", "qualifiedName", "kind", "uri"})
 _PATHLESS_EXTERNAL_TARGET_KEYS = frozenset({"origin", "qualifiedName", "kind"})
-_VALID_SYMBOL_SCOPES = frozenset({"file", "class", "workspace"})
-_VALID_OUTGOING_CALLER_KINDS = frozenset(
-    {"function", "local_function", "nested_function", "method", "static_method", "constructor", "script"}
-)
-_VALID_OUTGOING_TARGET_KINDS = frozenset(
-    {
-        "function",
-        "local_function",
-        "nested_function",
-        "private_function",
-        "method",
-        "static_method",
-        "constructor",
-        "class",
-        "script",
-        "builtin",
-        "unknown",
-    }
-)
-_VALID_OUTGOING_EDGE_KINDS = frozenset(
-    {"direct_call", "constructor", "superclass_call", "function_handle", "arguments_validator", "dynamic_literal_call"}
-)
-_VALID_WIRE_OUTGOING_UNRESOLVED_KINDS = frozenset(
-    {
-        "untyped_receiver",
-        "indirect_handle_call",
-        "dynamic_dispatch",
-        "eval_taint",
-        "ambiguous",
-        "release_ambiguous",
-        "unsupported",
-        "not_found",
-        "unverified_target",
-    }
-)
+_VALID_SYMBOL_SCOPES = frozenset(get_args(ReferenceSymbolScope))
+_BASE_NAVIGATION_LIMITATIONS = frozenset({"workspace_discovery", "release_unavailable"})
+_IMPLEMENTATION_NAVIGATION_LIMITATIONS = _BASE_NAVIGATION_LIMITATIONS | {"unverified_implementation"}
+_VALID_OUTGOING_CALLER_KINDS = frozenset(get_args(OutgoingCallerKind))
+_VALID_OUTGOING_TARGET_KINDS = frozenset(get_args(OutgoingCallTargetKind))
+_VALID_OUTGOING_EDGE_KINDS = frozenset(get_args(OutgoingCallEdgeKind))
+_OUTGOING_ANALYZED_KEYS = frozenset({"outcome", "callerId", "callerKind", "callees", "issues", "sites", "files"})
+_OUTGOING_ANALYZED_PROTOTYPE_KEYS = _OUTGOING_ANALYZED_KEYS | {"prototypeId"}
+_ReasonOutgoingIssueKind = Literal[
+    "untyped_receiver",
+    "indirect_handle_call",
+    "dynamic_dispatch",
+    "eval_taint",
+    "release_ambiguous",
+    "unsupported",
+    "not_found",
+    "unverified_target",
+]
+_VALID_WIRE_OUTGOING_UNRESOLVED_KINDS = frozenset(get_args(_ReasonOutgoingIssueKind)) | {"ambiguous"}
 _CALLABLE_CALLER_SYMBOL_KINDS = frozenset({SymbolKind.Function, SymbolKind.Method, SymbolKind.Constructor})
 _CALLABLE_TARGET_SYMBOL_KINDS = frozenset({SymbolKind.Function, SymbolKind.Method, SymbolKind.Constructor, SymbolKind.Class})
 _WINDOWS_ABS_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]|^\\\\")
@@ -159,8 +142,8 @@ class _NavigationAnalysis:
     payload: dict[str, Any]
     unsupported_reason: str | None
     limitations: tuple[NavigationCoverageCause, ...]
-    failed_files: list[str]
-    skipped_files: list[str]
+    failed_files: tuple[str, ...]
+    skipped_files: tuple[str, ...]
 
     def causes(self, evidence: dict[NavigationCoverageCause, bool]) -> tuple[NavigationCoverageCause, ...]:
         """Combine independent limitations with the causes demonstrated by the unfiltered result."""
@@ -217,11 +200,20 @@ class _ParsedCallEdge:
 
 
 @dataclass(frozen=True, kw_only=True)
-class _ParsedOutgoingIssue:
-    issue: OutgoingCallUnresolvedKind
-    reason: str | None
+class _ParsedAmbiguousOutgoingIssue:
+    issue: Literal["ambiguous"]
     ambiguity_codes: tuple[AmbiguityCode, ...]
     candidates: tuple[_CandidateSpec, ...]
+
+
+@dataclass(frozen=True, kw_only=True)
+class _ParsedReasonOutgoingIssue:
+    issue: _ReasonOutgoingIssueKind
+    reason: str
+    candidates: tuple[_CandidateSpec, ...]
+
+
+_ParsedOutgoingIssue = _ParsedAmbiguousOutgoingIssue | _ParsedReasonOutgoingIssue
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -584,14 +576,6 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     def _proto_err(method: str, detail: str) -> SolidLSPException:
         return SolidLSPException(f"Invalid {method} response: {detail}")
 
-    @staticmethod
-    def _parse_pos(raw: object, method: str, ctx: str) -> NavigationPosition:
-        return parse_position(raw, method, ctx)
-
-    @staticmethod
-    def _parse_range(raw: object, method: str, ctx: str) -> NavigationRange:
-        return parse_range(raw, method, ctx)
-
     @classmethod
     def _validate_named_target_uri(cls, method: str, submitted_target: BoundSymbolTarget, uri: str) -> None:
         """Require a local named target to identify the selected physical file."""
@@ -670,16 +654,16 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         file_key: str | None = None
         if isinstance(target, FileExternalTarget):
             try:
-                file_key = os.path.normcase(os.path.normpath(PathUtils.uri_to_path(target.uri)))
+                file_key = MatlabSourceTable.file_key(target.uri)
             except (ValueError, OSError):
                 file_key = target.uri.lower()
         return (target.origin, target.qualified_name, target.kind, file_key)
 
     @classmethod
-    def _parse_string_list(cls, raw: object, method: str, field_name: str) -> list[str]:
+    def _parse_string_list(cls, raw: object, method: str, field_name: str) -> tuple[str, ...]:
         if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
             raise cls._proto_err(method, f"'{field_name}' must be a list of strings.")
-        return [cast(str, x) for x in raw]
+        return cast(tuple[str, ...], tuple(raw))
 
     @classmethod
     def _parse_unresolved_superclasses(cls, raw: object, method: str) -> list[NavigationUnresolvedSuperclass]:
@@ -735,7 +719,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             uris = cls._parse_string_list(item["uris"], method, f"cycles[{idx}].uris")
             if any(not u.lower().startswith("file://") for u in uris):
                 raise cls._proto_err(method, f"cycles[{idx}].uris must contain file:// URIs.")
-            out.append(NavigationHierarchyCycle(classes=tuple(classes), uris=tuple(uris)))
+            out.append(NavigationHierarchyCycle(classes=classes, uris=uris))
         return out
 
     @classmethod
@@ -828,12 +812,11 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if outcome == "analyzed":
             keys.add("limitations")
             raw = self._parse_string_list(payload.get("limitations"), method, "limitations")
-            allowed = {"workspace_discovery", "release_unavailable"}
-            if method == self.METHOD_IMPLEMENTATIONS:
-                allowed.add("unverified_implementation")
-            if len(set(raw)) != len(raw) or not set(raw).issubset(allowed):
+            allowed = _IMPLEMENTATION_NAVIGATION_LIMITATIONS if method == self.METHOD_IMPLEMENTATIONS else _BASE_NAVIGATION_LIMITATIONS
+            unique = set(raw)
+            if len(unique) != len(raw) or not unique.issubset(allowed):
                 raise self._proto_err(method, "limitations must contain distinct codes supported by this method.")
-            limitations = cast(tuple[NavigationCoverageCause, ...], tuple(raw))
+            limitations = cast(tuple[NavigationCoverageCause, ...], raw)
         elif outcome == "unsupported":
             keys.add("reason")
             raw_reason = payload.get("reason")
@@ -981,13 +964,13 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         files: MatlabNavigationFiles,
         admission: _SourceAdmission,
         views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView],
+        materialized_entities: dict[str, NavigationEntity],
         method: str,
         context: str,
         verify_ranges: bool,
     ) -> _CandidateAdmission:
         candidates: list[NavigationDefinitionCandidate] = []
         dropped: list[NavigationDroppedLocation] = []
-        materialized: dict[str, NavigationEntity] = {}
 
         for index, spec in enumerate(specs):
             cand_context = f"{context}[{index}]"
@@ -997,7 +980,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 if uri not in admission.snapshots:
                     dropped.append(NavigationDroppedLocation(uri="", path=None, reason=admission.rejected[uri]))
                     continue
-                if spec.entity_id not in materialized:
+                if spec.entity_id not in materialized_entities:
                     snapshot = admission.snapshots[uri]
                     if verify_ranges:
                         entity, _ = self._verify_and_materialize_outgoing_entity(
@@ -1009,8 +992,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                         )
                     else:
                         entity = self._materialize_entity(wire_entity, snapshot, include_body=False, views_cache=views_cache)
-                    materialized[spec.entity_id] = entity
-                candidates.append(LocalDefinitionCandidate(label=spec.label, entity=materialized[spec.entity_id]))
+                    materialized_entities[spec.entity_id] = entity
+                candidates.append(LocalDefinitionCandidate(label=spec.label, entity=materialized_entities[spec.entity_id]))
             elif isinstance(spec, _ExternalCandidateSpec):
                 admitted, drop_reason = self._check_external_target_admission(
                     spec.target,
@@ -1131,6 +1114,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             files=files,
             admission=admission,
             views_cache={},
+            materialized_entities={},
             method=method,
             context="candidates",
             verify_ranges=False,
@@ -1415,13 +1399,6 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     def _is_absolute_fs_path(fs_path: str) -> bool:
         return os.path.isabs(fs_path) or bool(_WINDOWS_ABS_PATH_RE.match(fs_path))
 
-    @staticmethod
-    def _range_within(inner: NavigationRange, outer: NavigationRange) -> bool:
-        return (outer.start.line, outer.start.character) <= (inner.start.line, inner.start.character) and (
-            inner.end.line,
-            inner.end.character,
-        ) <= (outer.end.line, outer.end.character)
-
     def _validate_range_utf16_bounds(
         self,
         verified_view: VerifiedSourceView,
@@ -1473,8 +1450,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             return AuthoritativeOutgoingResult(unsupported_reason=self._ls._sanitize_reference_reason_text(reason))
 
         # validate the complete callee, site and file tables before applying project rules
-        required = {"outcome", "callerId", "callerKind", "callees", "issues", "sites", "files"}
-        if outcome != "analyzed" or payload.keys() not in (required, required | {"prototypeId"}):
+        if outcome != "analyzed" or payload.keys() not in (_OUTGOING_ANALYZED_KEYS, _OUTGOING_ANALYZED_PROTOTYPE_KEYS):
             raise self._proto_err(method, "invalid outcome or analyzed fields.")
         files = MatlabNavigationFiles(payload["files"], method, submitted_target.source)
         raw_callees = payload["callees"]
@@ -1596,7 +1572,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             if not isinstance(issue, str) or issue not in _VALID_WIRE_OUTGOING_UNRESOLVED_KINDS:
                 raise self._proto_err(method, f"{ctx}.issue invalid: {issue!r}.")
 
-            reason: str | None = None
+            reason = ""
             ambiguity_codes: tuple[AmbiguityCode, ...] = ()
             if issue == "ambiguous":
                 if set(issue_obj.keys()) != {"issue", "ambiguityCodes", "candidates"}:
@@ -1615,14 +1591,22 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 context=f"{ctx}.candidates",
                 referenced_local_ids=referenced_ids,
             )
-            issue_specs.append(
-                _ParsedOutgoingIssue(
-                    issue=cast(OutgoingCallUnresolvedKind, issue),
-                    reason=reason,
-                    ambiguity_codes=ambiguity_codes,
-                    candidates=candidates,
+            if issue == "ambiguous":
+                issue_specs.append(
+                    _ParsedAmbiguousOutgoingIssue(
+                        issue="ambiguous",
+                        ambiguity_codes=ambiguity_codes,
+                        candidates=candidates,
+                    )
                 )
-            )
+            else:
+                issue_specs.append(
+                    _ParsedReasonOutgoingIssue(
+                        issue=cast(_ReasonOutgoingIssueKind, issue),
+                        reason=reason,
+                        candidates=candidates,
+                    )
+                )
 
         used_callee_ids: list[int] = []
         seen_callee_ids: set[int] = set()
@@ -1636,7 +1620,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             for key in site_obj:
                 if site_obj[key] is None:
                     raise self._proto_err(method, f"sites[{idx}].{key} must not be null.")
-            site_range = self._parse_range(site_obj.get("range"), method, f"sites[{idx}].range")
+            site_range = parse_range(site_obj.get("range"), method, f"sites[{idx}].range")
             expr = site_obj.get("expression")
             if not isinstance(expr, str) or not expr:
                 raise self._proto_err(method, f"sites[{idx}].expression must be a non-empty string.")
@@ -1691,11 +1675,11 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
         if len(seen_callee_ids) != len(callee_specs):
             raise self._proto_err(method, "every callee row must have at least one referring edge.")
-        if used_callee_ids != sorted(seen_callee_ids):
+        if used_callee_ids != list(range(len(callee_specs))):
             raise self._proto_err(method, "calleeIds must be assigned in first-use order.")
         if len(seen_issue_ids) != len(issue_specs):
             raise self._proto_err(method, "every issue row must have at least one referring site.")
-        if used_issue_ids != sorted(seen_issue_ids):
+        if used_issue_ids != list(range(len(issue_specs))):
             raise self._proto_err(method, "issueIds must be assigned in first-use order.")
 
         # validate exact file-group closure BEFORE any project-policy filtering
@@ -1774,20 +1758,22 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 files=files,
                 admission=admission,
                 views_cache=views_cache,
+                materialized_entities=materialized_entities,
                 method=method,
                 context=f"issues[{idx}].candidates",
                 verify_ranges=True,
             )
-            reason = (
-                self._ambiguity_reason(issue.ambiguity_codes)
-                if issue.issue == "ambiguous"
-                else self._ls._sanitize_reference_reason_text(cast(str, issue.reason))
-            )
+            if isinstance(issue, _ParsedAmbiguousOutgoingIssue):
+                reason = self._ambiguity_reason(issue.ambiguity_codes)
+                ambiguity_codes = issue.ambiguity_codes
+            else:
+                reason = self._ls._sanitize_reference_reason_text(issue.reason)
+                ambiguity_codes = ()
             admitted_issues.append(
                 _AdmittedOutgoingIssue(
                     issue=issue.issue,
                     reason=reason,
-                    ambiguity_codes=issue.ambiguity_codes,
+                    ambiguity_codes=ambiguity_codes,
                     admission=candidate_admission,
                 )
             )
@@ -1798,7 +1784,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
         for idx, psite in enumerate(parsed_sites):
             self._validate_range_utf16_bounds(caller_view, psite.range, method, f"sites[{idx}].range")
-            if not self._range_within(psite.range, caller_entity.range):
+            if not range_within(psite.range, caller_entity.range):
                 raise self._proto_err(method, f"sites[{idx}].range lies outside the physical caller range.")
 
             if isinstance(psite, _ParsedResolvedCallSite):

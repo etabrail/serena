@@ -43,15 +43,15 @@ class MatlabFileDiagnostics:
     def admit(
         cls,
         ls: MatlabLanguageServer,
-        failed_files: list[str],
-        skipped_files: list[str],
+        failed_files: Sequence[str],
+        skipped_files: Sequence[str],
         *,
         scope: MatlabDiagnosticScope | None = None,
     ) -> MatlabFileDiagnostics:
         """Apply project rules to diagnostics that need no indexed source revision."""
         dropped: list[DroppedNavigationDiagnostic] = []
 
-        def paths(uris: list[str], kind: Literal["failed_files", "skipped_files"]) -> tuple[str, ...]:
+        def paths(uris: Sequence[str], kind: Literal["failed_files", "skipped_files"]) -> tuple[str, ...]:
             admitted: dict[str, str] = {}
             for uri in uris:
                 absolute_path, path, reason = ls._normalize_workspace_file_uri(uri, require_exists=False, skip_ignored=scope is None)

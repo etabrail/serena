@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Collection
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, cast, get_args
 
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls_exceptions import SolidLSPException
@@ -21,7 +21,7 @@ from solidlsp.navigation import (
 )
 from solidlsp.symbol_source import SymbolSourceSnapshot
 
-_VALID_DECLARATION_ROLES = frozenset({"definition", "prototype", "implementation"})
+_VALID_DECLARATION_ROLES = frozenset(get_args(NavigationDeclarationRole))
 _VALID_OCCURRENCE_ROLES = REFERENCE_ROLES
 _VALID_SYMBOL_KIND_VALUES = frozenset(int(k) for k in SymbolKind)
 
@@ -33,6 +33,7 @@ _OPTIONAL_ENTITY_KEYS_BY_KIND: dict[str, frozenset[str]] = {
     "file": frozenset({"qualifiedName"}),
     "section": frozenset({"overloadIndex"}),
 }
+_ALLOWED_ENTITY_KEYS_BY_KIND = {kind: _COMMON_ENTITY_KEYS | optional for kind, optional in _OPTIONAL_ENTITY_KEYS_BY_KIND.items()}
 
 
 def proto_err(method: str, detail: str) -> SolidLSPException:
@@ -63,6 +64,14 @@ def parse_range(raw: object, method: str, ctx: str) -> NavigationRange:
     if (start.line, start.character) > (end.line, end.character):
         raise proto_err(method, f"{ctx} is reversed.")
     return NavigationRange(start=start, end=end)
+
+
+def range_within(inner: NavigationRange, outer: NavigationRange) -> bool:
+    """Return whether both endpoints of a range lie inside another range."""
+    return (outer.start.line, outer.start.character) <= (inner.start.line, inner.start.character) and (
+        inner.end.line,
+        inner.end.character,
+    ) <= (outer.end.line, outer.end.character)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -122,7 +131,7 @@ class MatlabNavigationFiles:
         if not isinstance(raw_files, list):
             raise proto_err(method, "'files' must be a list.")
 
-        raw_groups: list[dict[str, Any]] = []
+        raw_groups = cast(list[dict[str, Any]], raw_files)
         expected_group_keys = {"revision", "entities", "sites"} if reference_mode else {"revision", "entities"}
         for idx, raw_group in enumerate(raw_files):
             if not isinstance(raw_group, dict):
@@ -134,7 +143,6 @@ class MatlabNavigationFiles:
                 raise proto_err(method, f"files[{idx}].entities must be a list.")
             if reference_mode and not isinstance(group["sites"], list):
                 raise proto_err(method, f"files[{idx}].sites must be a list.")
-            raw_groups.append(group)
 
         self._sources = MatlabSourceTable([group["revision"] for group in raw_groups], method, source)
 
@@ -158,7 +166,7 @@ class MatlabNavigationFiles:
             )
             if reference_mode and not entities and not sites:
                 raise proto_err(method, f"files[{idx}] has neither entities nor sites.")
-            if reference_mode:
+            if reference_mode and sites:
                 seen_ranges: set[tuple[int, int, int, int]] = set()
                 for sidx, site in enumerate(sites):
                     range_key = (site.range.start.line, site.range.start.character, site.range.end.line, site.range.end.character)
@@ -166,15 +174,16 @@ class MatlabNavigationFiles:
                         raise proto_err(method, f"duplicate reference range in files[{idx}].sites[{sidx}].")
                     seen_ranges.add(range_key)
 
-            group_entity_ids = {entity.id for entity in entities}
             for entity in entities:
                 if entity.id in self._entities_by_id:
                     raise proto_err(method, f"duplicate entity id {entity.id!r}.")
                 self._entities_by_id[entity.id] = entity
                 self._group_uri_by_entity_id[entity.id] = uri
-            for site in sites:
-                if isinstance(site.owner, str) and site.owner not in group_entity_ids:
-                    raise proto_err(method, f"reference owner {site.owner!r} must identify an entity in the same file group.")
+            if sites:
+                group_entity_ids = {entity.id for entity in entities}
+                for site in sites:
+                    if isinstance(site.owner, str) and site.owner not in group_entity_ids:
+                        raise proto_err(method, f"reference owner {site.owner!r} must identify an entity in the same file group.")
             groups.append(MatlabNavigationFileGroup(uri=uri, entities=entities, sites=sites))
         self._groups = tuple(groups)
 
@@ -219,12 +228,11 @@ class MatlabNavigationFiles:
             raise proto_err(method, f"{ctx}.entityKind invalid: {kind!r}.")
 
         keys = set(item.keys())
-        missing = _COMMON_ENTITY_KEYS - keys
-        if missing:
+        if not keys >= _COMMON_ENTITY_KEYS:
+            missing = _COMMON_ENTITY_KEYS - keys
             raise proto_err(method, f"{ctx} missing required keys {sorted(missing)}.")
-        allowed = _COMMON_ENTITY_KEYS | _OPTIONAL_ENTITY_KEYS_BY_KIND[kind]
-        extra = keys - allowed
-        if extra:
+        if not keys <= _ALLOWED_ENTITY_KEYS_BY_KIND[kind]:
+            extra = keys - _ALLOWED_ENTITY_KEYS_BY_KIND[kind]
             raise proto_err(method, f"{ctx} ({kind}) has disallowed keys {sorted(extra)}.")
 
         for key in keys:
@@ -246,10 +254,7 @@ class MatlabNavigationFiles:
 
         ent_range = parse_range(item["range"], method, f"{ctx}.range")
         sel_range = parse_range(item["selectionRange"], method, f"{ctx}.selectionRange")
-        if (ent_range.start.line, ent_range.start.character) > (sel_range.start.line, sel_range.start.character) or (
-            sel_range.end.line,
-            sel_range.end.character,
-        ) > (ent_range.end.line, ent_range.end.character):
+        if not range_within(sel_range, ent_range):
             raise proto_err(method, f"{ctx}.selectionRange must lie within range.")
 
         qual_name: str | None = None

@@ -329,7 +329,7 @@ class MatlabMutationRefusal:
         seen: set[str] = set()
         failed = self._files(payload["failedFiles"], seen)
         skipped = self._files(payload["skippedFiles"], seen)
-        unresolved = tuple(MatlabCandidateDiagnostics.parse(payload["unresolvedCandidates"], self._method))
+        unresolved = MatlabCandidateDiagnostics.parse(payload["unresolvedCandidates"], self._method)
         sites = tuple(self._blockers(payload["blockingSites"]))
         conflicts = tuple(self._collisions(payload["collisions"])) if operation == "rename" else ()
         if scan == "not_run" and (unresolved or sites or conflicts):
