@@ -22,9 +22,10 @@ from solidlsp.ls import (
     MutationPlan,
     MutationRefusal,
     RenameBindingConflict,
-    RenameCollision,
+    RenameDestinationConflict,
     RenameRefusal,
     RenameResourceConflict,
+    RenameSiteConflict,
     SafeDeleteRefusal,
     SealedPlan,
     StalePlan,
@@ -1527,7 +1528,7 @@ _BINDING_LABELS = {
 def _binding_collision(tag: str, line: int, start_col: int, end_col: int, uri: str) -> dict[str, Any]:
     range_ = _fn_range(line, start_col, end_col)
     if tag == "bare":
-        return {"kind": "shadows_bare_reference", "uri": uri, "range": range_}
+        return {"kind": "site_conflict", "cause": "shadows_bare_reference", "uri": uri, "range": range_}
     return {"kind": "binding_conflict", "bindingKind": tag, "uri": uri, "range": range_}
 
 
@@ -1671,8 +1672,8 @@ def _run_paired_binding_case(
         assert collision.range == expected_range
         assert collision.message == _BINDING_LABELS[tag]
         if tag == "bare":
-            assert isinstance(collision, RenameCollision)
-            assert collision.kind == "shadows_bare_reference"
+            assert isinstance(collision, RenameSiteConflict)
+            assert collision.cause == "shadows_bare_reference"
             assert collision.related_path is None
         else:
             assert isinstance(collision, RenameBindingConflict)
@@ -2625,8 +2626,8 @@ def _run_paired_exact_import_case(
     assert expected is not None
     expected_wire = [
         {
-            "kind": "binding_conflict" if tag in _EXACT_IMPORT_BINDING_KINDS else tag,
-            **({"bindingKind": tag} if tag in _EXACT_IMPORT_BINDING_KINDS else {}),
+            "kind": "binding_conflict" if tag in _EXACT_IMPORT_BINDING_KINDS else "site_conflict",
+            **({"bindingKind": tag} if tag in _EXACT_IMPORT_BINDING_KINDS else {"cause": tag}),
             "uri": (root / rel_path).as_uri(),
             "range": _fn_range(sl, sc, ec),
         }
@@ -2659,8 +2660,8 @@ def _run_paired_exact_import_case(
             assert collision.kind == "binding_conflict"
             assert collision.binding_kind == tag
         else:
-            assert isinstance(collision, RenameCollision)
-            assert collision.kind == tag
+            assert isinstance(collision, RenameSiteConflict)
+            assert collision.cause == tag
             assert collision.related_path is None
 
     if expected_message is None:
@@ -3688,3 +3689,309 @@ def test_runtime_matlab_rename_class_members(tmp_path: Path, case: str) -> None:
         expected_edits=expected_edits,
         expected_stale=expected_stale,
     )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "builtin",
+        "model",
+        "repeated_path",
+        "distinct_paths",
+        "exact_then_wildcard",
+        "wildcard_then_exact",
+        "two_calls",
+        "hidden_caller",
+        "retry",
+        "fresh",
+    ],
+)
+def test_runtime_matlab_rename_counted_conflicts(tmp_path: Path, case: str) -> None:
+    """Cases 273-282: destination and caller-site rename conflicts are counted once per physical identity."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    root = tmp_path / "repo"
+    root.mkdir()
+
+    is_destination_case = case in ("builtin", "model", "repeated_path", "distinct_paths")
+    target_rel = "myHelperFunction.m" if is_destination_case else "+package/sampleFunction.m"
+    target_name = "myHelperFunction" if is_destination_case else "sampleFunction"
+    target_uri = (root / target_rel).as_uri()
+    target_disp = str(Path(target_rel))
+    demo_uri = (root / "demo.m").as_uri()
+    demo_disp = str(Path("demo.m"))
+
+    sources: dict[str, str] = {target_rel: f"function {target_name}()\nend\n"}
+    files: list[dict[str, Any]] = []
+    path_map: dict[str, str] = {target_name: target_uri}
+    if not is_destination_case:
+        path_map["package.sampleFunction"] = target_uri
+    builtins: list[str] = []
+    rename_probes: dict[str, dict[str, Any]] = {}
+    client_ignored: list[str] = []
+    retry = case == "retry"
+    new_name = "taken"
+    expected_wire: list[dict[str, Any]] | None = None
+    expected_rendered: str | None = None
+    expected_dropped: tuple[str, ...] = ()
+    expected_admitted: list[tuple[str, str, NavigationRange | None, str | None]] = []
+
+    def add_caller(lines: list[str]) -> None:
+        sources["demo.m"] = "\n".join(lines) + "\n"
+        sources["taken.m"] = "function taken()\nend\n"
+        path_map["demo"] = demo_uri
+        path_map["taken"] = (root / "taken.m").as_uri()
+
+    def mixed_lines(first: str, second: str, call_line: str = "    taken();") -> list[str]:
+        return [
+            "function demo()",
+            f"    import {first}",
+            f"    import {second}",
+            "    sampleFunction(1,2,3);",
+            call_line,
+            "end",
+        ]
+
+    hijack_wire = {"kind": "site_conflict", "uri": demo_uri, "range": _fn_range(4, 4, 9), "cause": "step2_import_hijack"}
+    hijack_rendered = (
+        "Cannot safely rename sampleFunction (rejected). The proposed name conflicts with existing code.\n"
+        "Collisions (1) by zero-based line and UTF-16 column\n"
+        f"[step2_import_hijack] {demo_disp}:4:4 The import would change an existing unqualified reference."
+    )
+    if case == "builtin":
+        new_name = "disp"
+        builtins = ["disp"]
+        expected_wire = [{"kind": "destination_conflict", "uri": target_uri, "cause": "builtin_shadowing"}]
+        expected_admitted = [(target_rel, "builtin_shadowing", None, None)]
+        expected_rendered = (
+            f"Cannot safely rename {target_name} (rejected). The proposed name conflicts with existing code.\n"
+            "Collisions (1)\n"
+            f"[builtin_shadowing] {target_disp} The name conflicts with a MATLAB built-in."
+        )
+    elif case == "model":
+        new_name = "slModel"
+        rename_probes = {"slModel": {"hasLoadedSimulinkModel": True}}
+        expected_wire = [{"kind": "destination_conflict", "uri": target_uri, "cause": "simulink_model_shadowing"}]
+        expected_admitted = [(target_rel, "simulink_model_shadowing", None, None)]
+        expected_rendered = (
+            f"Cannot safely rename {target_name} (rejected). The proposed name conflicts with existing code.\n"
+            "Collisions (1)\n"
+            f"[simulink_model_shadowing] {target_disp} The name conflicts with a Simulink model."
+        )
+    elif case in ("repeated_path", "distinct_paths"):
+        visible_rel = "visible/taken.m"
+        hidden_rel = "ignored/taken.m"
+        visible_uri = (root / visible_rel).as_uri()
+        hidden_uri = (root / hidden_rel).as_uri()
+        sources[visible_rel] = "function taken()\nend\n"
+        path_map["taken"] = visible_uri
+        if case == "repeated_path":
+            rename_probes = {"taken": {"entries": [str(root / visible_rel)]}}
+            expected_wire = [{"kind": "destination_conflict", "uri": target_uri, "cause": "path_shadowing", "relatedUri": visible_uri}]
+            expected_admitted = [(target_rel, "path_shadowing", None, visible_rel)]
+            expected_rendered = (
+                f"Cannot safely rename {target_name} (rejected). The proposed name conflicts with existing code.\n"
+                "Collisions (1)\n"
+                f"[path_shadowing] {target_disp} (also {Path(visible_rel)}) The destination conflicts with a symbol on the MATLAB path."
+            )
+        else:
+            sources[hidden_rel] = "function taken()\nend\n"
+            client_ignored = ["ignored"]
+            rename_probes = {
+                "taken|": {"entries": [str(root / visible_rel)]},
+                f"taken|{os.path.normcase(str(root))}": {"entries": [str(root / hidden_rel)]},
+            }
+            expected_wire = [
+                {"kind": "destination_conflict", "uri": target_uri, "cause": "path_shadowing", "relatedUri": visible_uri},
+                {"kind": "destination_conflict", "uri": target_uri, "cause": "path_shadowing", "relatedUri": hidden_uri},
+            ]
+            expected_admitted = [(target_rel, "path_shadowing", None, visible_rel)]
+            expected_dropped = ("ignored_path",)
+            expected_rendered = (
+                f"Cannot safely rename {target_name} (rejected). The proposed name conflicts with existing code.\n"
+                "Collisions (2) hidden=1\n"
+                f"[path_shadowing] {target_disp} (also {Path(visible_rel)}) The destination conflicts with a symbol on the MATLAB path."
+            )
+    elif case in ("exact_then_wildcard", "wildcard_then_exact", "retry"):
+        first, second = (
+            ("package.*", "package.sampleFunction") if case == "wildcard_then_exact" else ("package.sampleFunction", "package.*")
+        )
+        add_caller(mixed_lines(first, second))
+        expected_wire = [hijack_wire]
+        expected_admitted = [
+            (
+                "demo.m",
+                "step2_import_hijack",
+                NavigationRange(start=NavigationPosition(line=4, character=4), end=NavigationPosition(line=4, character=9)),
+                None,
+            )
+        ]
+        expected_rendered = hijack_rendered
+    elif case == "two_calls":
+        add_caller(mixed_lines("package.sampleFunction", "package.*", "    taken(); taken();"))
+        expected_wire = [
+            hijack_wire,
+            {"kind": "site_conflict", "uri": demo_uri, "range": _fn_range(4, 13, 18), "cause": "step2_import_hijack"},
+        ]
+        expected_admitted = [
+            (
+                "demo.m",
+                "step2_import_hijack",
+                NavigationRange(start=NavigationPosition(line=4, character=4), end=NavigationPosition(line=4, character=9)),
+                None,
+            ),
+            (
+                "demo.m",
+                "step2_import_hijack",
+                NavigationRange(start=NavigationPosition(line=4, character=13), end=NavigationPosition(line=4, character=18)),
+                None,
+            ),
+        ]
+        expected_rendered = (
+            "Cannot safely rename sampleFunction (rejected). The proposed name conflicts with existing code.\n"
+            "Collisions (2) by zero-based line and UTF-16 column\n"
+            f"[step2_import_hijack] {demo_disp}:4:4 The import would change an existing unqualified reference.\n"
+            f"[step2_import_hijack] {demo_disp}:4:13 The import would change an existing unqualified reference."
+        )
+    elif case == "hidden_caller":
+        add_caller(mixed_lines("package.sampleFunction", "package.*"))
+        client_ignored = ["demo.m"]
+        expected_wire = [hijack_wire]
+        expected_dropped = ("ignored_path",)
+        expected_rendered = (
+            "Cannot safely rename sampleFunction (rejected). The proposed name conflicts with existing code.\nCollisions (1) hidden=1"
+        )
+    else:  # fresh
+        new_name = "freshFn"
+        sources["demo.m"] = "function demo()\n    import package.*\n    sampleFunction(1,2,3);\nend\n"
+        path_map["demo"] = demo_uri
+
+    for rel_path, source in sources.items():
+        path = root / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(source.encode("utf-8"))
+        spec: dict[str, Any] = {"uri": path.as_uri(), "source": source, "lifecycleState": "closed"}
+        if rel_path.startswith("+"):
+            spec["pkg"] = rel_path.split("/", 1)[0][1:]
+        files.append(spec)
+
+    raw_payloads: list[dict[str, Any]] = []
+    decoded_refusals: list[RenameRefusal] = []
+    real_decode = MatlabMutationRefusal.decode
+
+    def capture_decode(self: MatlabMutationRefusal, payload: dict[str, Any], operation: Any) -> MutationRefusal:
+        raw_payloads.append(payload)
+        decoded = real_decode(self, payload, operation)
+        assert isinstance(decoded, RenameRefusal)
+        decoded_refusals.append(decoded)
+        return decoded
+
+    mutations = [{"trigger": "planMutation", "onRequest": 1, "onCall": 1, "kind": "resolver_cache_epoch"}] if retry else []
+    ls, stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload={
+            "workspaceRootUri": root.as_uri(),
+            "indexWorkspace": True,
+            "builtins": builtins,
+            "renameProbes": rename_probes,
+            "files": files,
+            "pathMap": path_map,
+            "mutations": mutations,
+        },
+        stdio_harness=harness,
+        server_package_json=package,
+        ignored_paths=client_ignored,
+    )
+    try:
+        ls.start()
+        api = _make_navigation_api(ls)
+        project = api._get_project()
+        project.language_server_manager = None
+        project.project_config.encoding = "utf-8"
+        nav = ls.get_authoritative_navigation()
+        mutations_api = ls.get_authoritative_mutations()
+        with patch.object(MatlabMutationRefusal, "decode", capture_decode):
+            if expected_wire is not None:
+                rendered = api.rename_symbol(target_name, target_rel, new_name)
+            else:
+                plan = mutations_api.plan_rename(nav.bind_name_target(target_rel, target_name), new_name)
+                assert isinstance(plan, MutationPlan), plan
+                assert raw_payloads == [] and decoded_refusals == []
+                changes = plan.workspace_edit["documentChanges"]
+                assert changes is not None and len(changes) == 3
+                edits_by_rel: dict[str, list[tuple[tuple[int, int, int, int], str]]] = {}
+                for change in changes:
+                    if "edits" in change:
+                        rel = Path(PathUtils.uri_to_path(change["textDocument"]["uri"])).relative_to(root).as_posix()
+                        edits_by_rel[rel] = [
+                            (
+                                (
+                                    e["range"]["start"]["line"],
+                                    e["range"]["start"]["character"],
+                                    e["range"]["end"]["line"],
+                                    e["range"]["end"]["character"],
+                                ),
+                                e["newText"],
+                            )
+                            for e in change["edits"]
+                        ]
+                assert edits_by_rel == {
+                    "+package/sampleFunction.m": [((0, 9, 0, 23), "freshFn")],
+                    "demo.m": [((2, 4, 2, 18), "freshFn")],
+                }
+                move = changes[-1]
+                assert move["kind"] == "rename"
+                assert Path(PathUtils.uri_to_path(move["oldUri"])).relative_to(root).as_posix() == "+package/sampleFunction.m"
+                assert Path(PathUtils.uri_to_path(move["newUri"])).relative_to(root).as_posix() == "+package/freshFn.m"
+                assert isinstance(ls.validate_plan_freshness(plan), SealedPlan)
+    finally:
+        ls.stop()
+
+    for rel_path, source in sources.items():
+        assert (root / rel_path).read_bytes() == source.encode("utf-8")
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    assert stats["planningAttempts"] == [2 if retry else 1]
+    assert stats["rpcCounts"]["matlab/planMutation"] == 1
+
+    if expected_wire is None:
+        return
+
+    (payload,) = raw_payloads
+    assert payload["outcome"] == "refused"
+    assert payload["code"] == "rejected"
+    assert payload["reasonCode"] == "rename_collision"
+    assert payload["scan"] == "complete"
+    assert payload["failedFiles"] == [] and payload["skippedFiles"] == []
+    assert payload["unresolvedCandidates"] == [] and payload["blockingSites"] == []
+
+    def norm(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        normalized = []
+        for record in records:
+            item = {**record, "uri": os.path.normcase(PathUtils.uri_to_path(record["uri"]))}
+            if "relatedUri" in item:
+                item["relatedUri"] = os.path.normcase(PathUtils.uri_to_path(item["relatedUri"]))
+            normalized.append(item)
+        return normalized
+
+    assert norm(payload["collisions"]) == norm(expected_wire)
+
+    (refusal,) = decoded_refusals
+    assert refusal.code == "rejected"
+    assert refusal.reason_code == "rename_collision"
+    assert refusal.scan == "complete"
+    assert refusal.dropped_collisions == expected_dropped
+    assert len(refusal.collisions) == len(expected_admitted)
+    for collision, (rel_path, cause, expected_range, related_rel) in zip(refusal.collisions, expected_admitted, strict=True):
+        assert collision.relative_path == str(Path(rel_path))
+        assert collision.cause == cause
+        assert collision.related_path == (str(Path(related_rel)) if related_rel is not None else None)
+        if expected_range is not None:
+            assert isinstance(collision, RenameSiteConflict)
+            assert collision.range == expected_range
+        else:
+            assert isinstance(collision, RenameDestinationConflict)
+    if case == "hidden_caller":
+        assert "demo.m" not in rendered and "demo" not in rendered and "4:4" not in rendered and "step2" not in rendered
+    if case == "distinct_paths":
+        assert "ignored" not in rendered and "file://" not in rendered
+    assert rendered == expected_rendered

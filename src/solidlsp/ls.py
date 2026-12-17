@@ -737,15 +737,77 @@ class MutationRefusal:
         return sum(item.kind == kind for item in self.dropped_diagnostics)
 
 
+RenameSiteConflictCause = Literal[
+    "pre_r2026a_class_precedence",
+    "shadows_bare_reference",
+    "step1_variable_capture",
+    "step2_exact_import_capture",
+    "step2_import_hijack",
+    "step3_nested_function_capture",
+    "step4_local_function_capture",
+    "step5_wildcard_import_capture",
+    "step5_wildcard_reverse_capture",
+    "step6_private_function_capture",
+    "step7_object_function_capture",
+    "step8_simulink_model_capture",
+    "step9_current_folder_capture",
+    "step10_builtin_capture",
+    "step10_path_capture",
+]
+
+RenameDestinationConflictCause = Literal[
+    "builtin_shadowing",
+    "namespace_or_path_shadowing",
+    "namespace_precedence_shadowing",
+    "path_shadowing",
+    "pre_r2026a_class_precedence",
+    "simulink_model_shadowing",
+]
+
+
 @dataclass(frozen=True, kw_only=True)
-class RenameCollision:
-    """A confirmed conflict with a proposed rename."""
+class RenameSiteConflict:
+    """A confirmed caller-site capture or reference conflict at an exact UTF-16 range."""
 
     relative_path: str
-    kind: str
+    cause: RenameSiteConflictCause
+    range: NavigationRange
     message: str
-    range: NavigationRange | None = None
     related_path: str | None = None
+    kind: Literal["site_conflict"] = "site_conflict"
+
+    def __post_init__(self) -> None:
+        if self.kind != "site_conflict":
+            raise ValueError(f"Rename site conflicts require kind 'site_conflict', got {self.kind!r}.")
+        if self.cause not in get_args(RenameSiteConflictCause):
+            raise ValueError(f"Rename site conflicts require a known cause, got {self.cause!r}.")
+        if not isinstance(self.relative_path, str) or not self.relative_path.strip():
+            raise ValueError("Rename site conflicts require a non-blank relative path.")
+        if not isinstance(self.range, NavigationRange):
+            raise ValueError("Rename site conflicts require a NavigationRange.")
+        if not isinstance(self.message, str) or not self.message.strip():
+            raise ValueError("Rename site conflicts require a non-blank message.")
+
+
+@dataclass(frozen=True, kw_only=True)
+class RenameDestinationConflict:
+    """A confirmed destination conflict with a MATLAB built-in, model, namespace, or path entry."""
+
+    relative_path: str
+    cause: RenameDestinationConflictCause
+    message: str
+    related_path: str | None = None
+    kind: Literal["destination_conflict"] = "destination_conflict"
+
+    def __post_init__(self) -> None:
+        if self.kind != "destination_conflict":
+            raise ValueError(f"Rename destination conflicts require kind 'destination_conflict', got {self.kind!r}.")
+        if self.cause not in get_args(RenameDestinationConflictCause):
+            raise ValueError(f"Rename destination conflicts require a known cause, got {self.cause!r}.")
+        if not isinstance(self.relative_path, str) or not self.relative_path.strip():
+            raise ValueError("Rename destination conflicts require a non-blank relative path.")
+        if not isinstance(self.message, str) or not self.message.strip():
+            raise ValueError("Rename destination conflicts require a non-blank message.")
 
 
 RenameResourceConflictCause = Literal["destination_exists", "filesystem_shadowing"]
@@ -815,7 +877,7 @@ class RenameBindingConflict:
 class RenameRefusal(MutationRefusal):
     """A refused rename, including collisions known even with incomplete coverage."""
 
-    collisions: tuple[RenameCollision | RenameResourceConflict | RenameBindingConflict, ...] = ()
+    collisions: tuple[RenameSiteConflict | RenameDestinationConflict | RenameResourceConflict | RenameBindingConflict, ...] = ()
     dropped_collisions: tuple[DroppedLocationReason, ...] = ()
 
 

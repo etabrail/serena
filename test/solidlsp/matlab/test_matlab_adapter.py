@@ -4,7 +4,7 @@ import pathlib
 import shutil
 import threading
 from contextlib import contextmanager
-from typing import Any, cast
+from typing import Any, cast, get_args
 from unittest.mock import Mock
 
 import pytest
@@ -19,9 +19,12 @@ from solidlsp.ls import (
     MutationPlanToken,
     MutationSynced,
     RenameBindingConflict,
-    RenameCollision,
+    RenameDestinationConflict,
+    RenameDestinationConflictCause,
     RenameRefusal,
     RenameResourceConflict,
+    RenameSiteConflict,
+    RenameSiteConflictCause,
     SafeDeleteRefusal,
     SealedPlan,
 )
@@ -449,7 +452,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 48}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 49}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -2660,7 +2663,7 @@ def test_matlab_plan_rejects_unknown_diagnostic_fields(tmp_path: pathlib.Path, f
     if field == "blockingSites":
         record["role"] = "identifier"
     elif field == "collisions":
-        record.update(kind="builtin_shadowing")
+        record.update(kind="destination_conflict", cause="builtin_shadowing")
     elif field == "unresolvedCandidates":
         record.update(expression="demo", causeCode="unverified_reference")
     nested = record if extra_at == "record" else record["range"]["start"]
@@ -2708,7 +2711,10 @@ def test_matlab_rename_checks_both_paths_of_each_collision(tmp_path: pathlib.Pat
         "skippedFiles": [],
         "unresolvedCandidates": [],
         "blockingSites": [],
-        "collisions": [{"uri": target.as_uri(), "kind": "path_shadowing", "relatedUri": conflict.as_uri()} for conflict in conflicts],
+        "collisions": [
+            {"uri": target.as_uri(), "kind": "destination_conflict", "cause": "path_shadowing", "relatedUri": conflict.as_uri()}
+            for conflict in conflicts
+        ],
     }
     result = ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, target.name), "helper")
     assert isinstance(result, RenameRefusal)
@@ -2716,7 +2722,8 @@ def test_matlab_rename_checks_both_paths_of_each_collision(tmp_path: pathlib.Pat
     assert result.dropped_collisions == ("ignored_path",)
     assert result.dropped_sites == ()
     (collision,) = result.collisions
-    assert isinstance(collision, RenameCollision)
+    assert isinstance(collision, RenameDestinationConflict)
+    assert collision.cause == "path_shadowing"
     assert collision.relative_path == target.name
     assert collision.related_path == os.path.join("visible", "helper.m")
 
@@ -2885,6 +2892,13 @@ def test_matlab_rename_refusal_rejects_retired_literal_collisions_and_expression
             "expression": "run('demo.m')",
         },
         {"uri": target.as_uri(), "kind": "builtin_shadowing", "expression": "demo"},
+        {
+            "uri": target.as_uri(),
+            "kind": "site_conflict",
+            "cause": "step10_builtin_capture",
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}},
+            "expression": "demo",
+        },
     ):
         server.send_request.return_value = {**base, "collisions": [collision]}
         with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation"):
@@ -2951,6 +2965,110 @@ def test_rename_binding_conflict_rejects_invalid_fields() -> None:
         NavigationRange(start=NavigationPosition(line=5, character=14), end=NavigationPosition(line=5, character=9))
 
 
+def test_rename_site_and_destination_conflicts_validate_fields_and_class_precedence(tmp_path: pathlib.Path) -> None:
+    """Site and destination conflicts are closed types; pre-R2026a class precedence is valid at both."""
+    from serena.code_editor import LanguageServerCodeEditor
+
+    valid_site = {
+        "relative_path": "demo.m",
+        "cause": "pre_r2026a_class_precedence",
+        "range": NavigationRange(start=NavigationPosition(line=4, character=8), end=NavigationPosition(line=4, character=13)),
+        "message": "A class folder takes precedence in this MATLAB release.",
+        "related_path": os.path.join("lib", "@OldStyleCls", "OldStyleCls.m"),
+    }
+    site = RenameSiteConflict(**valid_site)
+    assert site.kind == "site_conflict"
+    for cause in get_args(RenameSiteConflictCause):
+        assert RenameSiteConflict(**{**valid_site, "cause": cause}).cause == cause
+    with pytest.raises(ValueError, match="kind 'site_conflict'"):
+        RenameSiteConflict(**valid_site, kind="destination_conflict")
+    with pytest.raises(ValueError, match="known cause"):
+        RenameSiteConflict(**{**valid_site, "cause": "builtin_shadowing"})
+    with pytest.raises(ValueError, match="NavigationRange"):
+        RenameSiteConflict(**{**valid_site, "range": None})
+    with pytest.raises(ValueError, match="non-blank relative path"):
+        RenameSiteConflict(**{**valid_site, "relative_path": " "})
+    with pytest.raises(ValueError, match="non-blank message"):
+        RenameSiteConflict(**{**valid_site, "message": ""})
+
+    valid_dest = {
+        "relative_path": "OldStyleCls.m",
+        "cause": "pre_r2026a_class_precedence",
+        "message": "A class folder takes precedence in this MATLAB release.",
+    }
+    dest = RenameDestinationConflict(**valid_dest)
+    assert dest.kind == "destination_conflict"
+    assert dest.related_path is None
+    for cause in get_args(RenameDestinationConflictCause):
+        assert RenameDestinationConflict(**{**valid_dest, "cause": cause}).cause == cause
+    with pytest.raises(ValueError, match="kind 'destination_conflict'"):
+        RenameDestinationConflict(**valid_dest, kind="site_conflict")
+    with pytest.raises(ValueError, match="known cause"):
+        RenameDestinationConflict(**{**valid_dest, "cause": "step10_path_capture"})
+    with pytest.raises(ValueError, match="non-blank message"):
+        RenameDestinationConflict(**{**valid_dest, "message": " "})
+
+    ls, server, root = _setup_mutation_server(tmp_path)
+    target = root / "demo.m"
+    target.write_bytes(b"function demo()\nend\n")
+    hidden = root / "ignored" / "caller.m"
+    hidden.parent.mkdir()
+    hidden.write_bytes(b"OldStyleCls();\n")
+    cast(Any, ls).is_ignored_path = lambda path, **_kwargs: pathlib.Path(path).parts[0] == "ignored"
+    class_folder = root / "lib" / "@OldStyleCls" / "OldStyleCls.m"
+    class_folder.parent.mkdir(parents=True)
+    class_folder.write_bytes(b"classdef OldStyleCls\nend\n")
+
+    def rng(col: int) -> dict[str, Any]:
+        return {"start": {"line": 4, "character": col}, "end": {"line": 4, "character": col + 5}}
+
+    records = [
+        {
+            "kind": "site_conflict",
+            "cause": "pre_r2026a_class_precedence",
+            "uri": target.as_uri(),
+            "range": rng(8),
+            "relatedUri": class_folder.as_uri(),
+        },
+        *({"kind": "site_conflict", "cause": "step2_import_hijack", "uri": target.as_uri(), "range": rng(16 + 6 * i)} for i in range(5)),
+        {
+            "kind": "destination_conflict",
+            "cause": "pre_r2026a_class_precedence",
+            "uri": target.as_uri(),
+            "relatedUri": class_folder.as_uri(),
+        },
+        {"kind": "site_conflict", "cause": "step2_import_hijack", "uri": hidden.as_uri(), "range": rng(0)},
+    ]
+    server.send_request.return_value = {
+        "outcome": "refused",
+        "code": "rejected",
+        "reasonCode": "rename_collision",
+        "scan": "complete",
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+        "blockingSites": [],
+        "collisions": records,
+    }
+    result = ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, target.name), "OldStyleCls")
+    assert isinstance(result, RenameRefusal)
+    assert result.dropped_collisions == ("ignored_path",)
+    assert len(result.collisions) == 7
+    assert isinstance(result.collisions[0], RenameSiteConflict)
+    assert isinstance(result.collisions[-1], RenameDestinationConflict)
+
+    rendered = LanguageServerCodeEditor._format_mutation_refusal("demo", result)
+    lines = rendered.splitlines()
+    assert lines[1] == "Collisions (8) hidden=1 by zero-based line and UTF-16 column"
+    assert len(lines[2:]) == 5
+    related_disp = os.path.join("lib", "@OldStyleCls", "OldStyleCls.m")
+    assert (
+        lines[2]
+        == f"[pre_r2026a_class_precedence] demo.m:4:8 (also {related_disp}) A class folder takes precedence in this MATLAB release."
+    )
+    assert "ignored" not in rendered and "file://" not in rendered
+
+
 def test_matlab_rename_binding_conflicts_reject_retired_and_malformed_records_before_admission(tmp_path: pathlib.Path) -> None:
     """Retired v43/v44/v45/v46/v47 kinds and malformed binding_conflict records fail even inside ignored folders."""
     ls, server, root = _setup_mutation_server(tmp_path)
@@ -2983,6 +3101,23 @@ def test_matlab_rename_binding_conflicts_reject_retired_and_malformed_records_be
         {"uri": ignored.as_uri(), "kind": "class_member_collision", "range": valid_range},
         {"uri": ignored.as_uri(), "kind": "constructor_name_collision", "range": valid_range},
         {"uri": ignored.as_uri(), "kind": "accessor_collision", "range": valid_range},
+        {"uri": ignored.as_uri(), "kind": "builtin_shadowing"},
+        {"uri": ignored.as_uri(), "kind": "path_shadowing", "relatedUri": target.as_uri()},
+        {"uri": ignored.as_uri(), "kind": "shadows_bare_reference", "range": valid_range},
+        {"uri": ignored.as_uri(), "kind": "step1_variable_capture", "range": valid_range},
+        {"uri": ignored.as_uri(), "kind": "site_conflict", "cause": "shadows_bare_reference"},
+        {"uri": ignored.as_uri(), "kind": "site_conflict", "cause": "builtin_shadowing", "range": valid_range},
+        {"uri": ignored.as_uri(), "kind": "site_conflict", "cause": "unknown", "range": valid_range},
+        {
+            "kind": "site_conflict",
+            "uri": ignored.as_uri(),
+            "cause": "step2_import_hijack",
+            "range": valid_range,
+            "message": "Extra",
+        },
+        {"kind": "destination_conflict", "uri": ignored.as_uri(), "cause": "path_shadowing", "range": valid_range},
+        {"kind": "destination_conflict", "uri": ignored.as_uri(), "cause": "step10_path_capture"},
+        {"kind": "destination_conflict", "uri": ignored.as_uri(), "cause": "unknown"},
         {"kind": "function_conflict", "uri": ignored.as_uri(), "functionKind": "local", "range": valid_range},
         {"kind": "binding_conflict", "uri": ignored.as_uri(), "bindingKind": "local_function"},
         {"kind": "binding_conflict", "uri": ignored.as_uri(), "range": valid_range},
@@ -3188,10 +3323,12 @@ def test_matlab_rename_exact_import_mixed_hidden_import_counts_once(tmp_path: pa
 
     def collision(kind: str, rel_path: str, line: int, start_col: int, end_col: int, binding_kind: str | None = None) -> dict[str, Any]:
         record: dict[str, Any] = {
-            "kind": kind,
+            "kind": "site_conflict" if kind.startswith("step") else kind,
             "uri": (root / rel_path).as_uri(),
             "range": {"start": {"line": line, "character": start_col}, "end": {"line": line, "character": end_col}},
         }
+        if kind.startswith("step"):
+            record["cause"] = kind
         if binding_kind is not None:
             record["bindingKind"] = binding_kind
         return record
@@ -3298,7 +3435,8 @@ def test_matlab_rename_resource_conflicts_admit_each_path_once_and_limit_visible
     records.append(
         {
             "uri": (root / "competitor.m").as_uri(),
-            "kind": "step6_private_function_capture",
+            "kind": "site_conflict",
+            "cause": "step6_private_function_capture",
             "range": {"start": {"line": 3, "character": 9}, "end": {"line": 3, "character": 18}},
             "relatedUri": (root / "+pkg5").as_uri(),
         }
@@ -3327,8 +3465,9 @@ def test_matlab_rename_resource_conflicts_admit_each_path_once_and_limit_visible
         assert collision.causes == causes
         assert collision.message == explanations[causes]
     ordinary = result.collisions[3]
-    assert isinstance(ordinary, RenameCollision)
-    assert ordinary.range is not None and ordinary.range.start.line == 3
+    assert isinstance(ordinary, RenameSiteConflict)
+    assert ordinary.cause == "step6_private_function_capture"
+    assert ordinary.range.start.line == 3
     assert ordinary.related_path == "+pkg5"
 
     rendered = LanguageServerCodeEditor._format_mutation_refusal("demo", result)
@@ -3405,8 +3544,14 @@ def test_matlab_plan_rename_surfaces_collisions_and_rejects_malformed_payloads(t
             {
                 "uri": old_file.as_uri(),
                 "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 14}},
-                "kind": "builtin_shadowing",
-            }
+                "kind": "site_conflict",
+                "cause": "step10_builtin_capture",
+            },
+            {
+                "uri": old_file.as_uri(),
+                "kind": "destination_conflict",
+                "cause": "builtin_shadowing",
+            },
         ],
     }
     server.send_request.return_value = refusal
@@ -3415,11 +3560,16 @@ def test_matlab_plan_rename_surfaces_collisions_and_rejects_malformed_payloads(t
     assert result.code == "rejected"
     assert result.reason_code == "rename_collision"
     assert result.scan == "complete"
-    (collision,) = result.collisions
-    assert isinstance(collision, RenameCollision)
-    assert collision.kind == "builtin_shadowing"
-    assert collision.relative_path == old_file.name
-    assert collision.range is not None and collision.range.start == NavigationPosition(line=0, character=9)
+    site_collision, dest_collision = result.collisions
+    assert isinstance(site_collision, RenameSiteConflict)
+    assert site_collision.kind == "site_conflict"
+    assert site_collision.cause == "step10_builtin_capture"
+    assert site_collision.relative_path == old_file.name
+    assert site_collision.range.start == NavigationPosition(line=0, character=9)
+    assert isinstance(dest_collision, RenameDestinationConflict)
+    assert dest_collision.kind == "destination_conflict"
+    assert dest_collision.cause == "builtin_shadowing"
+    assert dest_collision.relative_path == old_file.name
 
     # reject contradictory plans and incomplete refusals
     valid_token = {"planId": "p1", "editDigest": "a" * 64, "resources": {"files": {}, "directories": []}}

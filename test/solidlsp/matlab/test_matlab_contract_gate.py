@@ -165,6 +165,21 @@ _MUTATION_TEST_NAMES = (
             "retry",
         )
     ),
+    *(
+        f"test_runtime_matlab_rename_counted_conflicts[{case}]"
+        for case in (
+            "builtin",
+            "model",
+            "repeated_path",
+            "distinct_paths",
+            "exact_then_wildcard",
+            "wildcard_then_exact",
+            "two_calls",
+            "hidden_caller",
+            "retry",
+            "fresh",
+        )
+    ),
 )
 
 _SHAPE_MODES = ("sampled", "counts")

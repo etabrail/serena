@@ -17,10 +17,13 @@ from solidlsp.ls import (
     ReferenceScan,
     RenameBindingConflict,
     RenameBindingKind,
-    RenameCollision,
+    RenameDestinationConflict,
+    RenameDestinationConflictCause,
     RenameRefusal,
     RenameResourceConflict,
     RenameResourceConflictCause,
+    RenameSiteConflict,
+    RenameSiteConflictCause,
     SafeDeleteRefusal,
 )
 from solidlsp.ls_exceptions import SolidLSPException
@@ -31,12 +34,21 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, kw_only=True)
-class _Collision:
-    """A validated conflict before admission of either location."""
+class _SiteConflict:
+    """A validated caller-site conflict before admission of its location."""
 
     uri: str
-    kind: str
-    range: NavigationRange | None
+    cause: RenameSiteConflictCause
+    range: NavigationRange
+    related_uri: str | None
+
+
+@dataclass(frozen=True, kw_only=True)
+class _DestinationConflict:
+    """A validated destination conflict before admission of its location."""
+
+    uri: str
+    cause: RenameDestinationConflictCause
     related_uri: str | None
 
 
@@ -129,17 +141,10 @@ class MatlabMutationRefusal:
         "unresolved_function_test_dispatch": "MATLAB could not resolve function-based test dispatch.",
         "unresolved_superclass": "MATLAB could not resolve a superclass.",
     }
-    _COLLISIONS = {
-        "builtin_shadowing": "The name conflicts with a MATLAB built-in.",
-        "namespace_or_path_shadowing": "The destination conflicts with a namespace or MATLAB path entry.",
-        "namespace_precedence_shadowing": "A namespace member takes precedence.",
-        "path_shadowing": "The destination conflicts with a symbol on the MATLAB path.",
+    _SITE_EXPLANATIONS: dict[RenameSiteConflictCause, str] = {
         "pre_r2026a_class_precedence": "A class folder takes precedence in this MATLAB release.",
         "shadows_bare_reference": "The rename would change an existing unqualified reference.",
-        "simulink_model_shadowing": "The name conflicts with a Simulink model.",
         "step1_variable_capture": "A variable would take precedence.",
-        "step10_builtin_capture": "A MATLAB built-in would take precedence.",
-        "step10_path_capture": "A MATLAB path entry would take precedence.",
         "step2_exact_import_capture": "An explicit import would take precedence.",
         "step2_import_hijack": "The import would change an existing unqualified reference.",
         "step3_nested_function_capture": "A nested function would take precedence.",
@@ -150,6 +155,16 @@ class MatlabMutationRefusal:
         "step7_object_function_capture": "The rename could change method dispatch.",
         "step8_simulink_model_capture": "A Simulink model would take precedence.",
         "step9_current_folder_capture": "A file in the current folder would take precedence.",
+        "step10_builtin_capture": "A MATLAB built-in would take precedence.",
+        "step10_path_capture": "A MATLAB path entry would take precedence.",
+    }
+    _DESTINATION_EXPLANATIONS: dict[RenameDestinationConflictCause, str] = {
+        "builtin_shadowing": "The name conflicts with a MATLAB built-in.",
+        "namespace_or_path_shadowing": "The destination conflicts with a namespace or MATLAB path entry.",
+        "namespace_precedence_shadowing": "A namespace member takes precedence.",
+        "path_shadowing": "The destination conflicts with a symbol on the MATLAB path.",
+        "pre_r2026a_class_precedence": "A class folder takes precedence in this MATLAB release.",
+        "simulink_model_shadowing": "The name conflicts with a Simulink model.",
     }
     _RESOURCE_EXPLANATIONS: dict[tuple[RenameResourceConflictCause, ...], str] = {
         ("destination_exists",): "The destination already exists.",
@@ -239,7 +254,7 @@ class MatlabMutationRefusal:
                 expression=self._expression(item["expression"]) if has_expression else None,
             )
 
-    def _collisions(self, raw: object) -> Iterator[_Collision | _ResourceConflict | _BindingConflict]:
+    def _collisions(self, raw: object) -> Iterator[_SiteConflict | _DestinationConflict | _ResourceConflict | _BindingConflict]:
         for item in self._records(raw, "collisions"):
             kind = item.get("kind")
             if kind == "resource_conflict":
@@ -265,17 +280,34 @@ class MatlabMutationRefusal:
                     range=self._range(item["range"], "collisions"),
                 )
                 continue
-            if not isinstance(kind, str) or kind not in self._COLLISIONS:
-                raise self._invalid("unknown collision kind")
-            required = {"uri", "kind"}
-            if not required <= item.keys() <= required | {"range", "relatedUri"}:
-                raise self._invalid("malformed collision")
-            yield _Collision(
-                uri=self._uri(item["uri"]),
-                kind=kind,
-                range=self._range(item["range"], "collisions") if "range" in item else None,
-                related_uri=self._uri(item["relatedUri"]) if "relatedUri" in item else None,
-            )
+            if kind == "site_conflict":
+                required = {"kind", "uri", "range", "cause"}
+                if not required <= item.keys() <= required | {"relatedUri"}:
+                    raise self._invalid("malformed site conflict")
+                cause = item["cause"]
+                if not isinstance(cause, str) or cause not in self._SITE_EXPLANATIONS:
+                    raise self._invalid("unknown site conflict cause")
+                yield _SiteConflict(
+                    uri=self._uri(item["uri"]),
+                    cause=cast(RenameSiteConflictCause, cause),
+                    range=self._range(item["range"], "collisions"),
+                    related_uri=self._uri(item["relatedUri"]) if "relatedUri" in item else None,
+                )
+                continue
+            if kind == "destination_conflict":
+                required = {"kind", "uri", "cause"}
+                if not required <= item.keys() <= required | {"relatedUri"}:
+                    raise self._invalid("malformed destination conflict")
+                cause = item["cause"]
+                if not isinstance(cause, str) or cause not in self._DESTINATION_EXPLANATIONS:
+                    raise self._invalid("unknown destination conflict cause")
+                yield _DestinationConflict(
+                    uri=self._uri(item["uri"]),
+                    cause=cast(RenameDestinationConflictCause, cause),
+                    related_uri=self._uri(item["relatedUri"]) if "relatedUri" in item else None,
+                )
+                continue
+            raise self._invalid("unknown collision kind")
 
     def decode(self, payload: dict[str, object], operation: Literal["rename", "safeDelete"]) -> RenameRefusal | SafeDeleteRefusal:
         """Validate the entire response before applying project filters or example limits."""
@@ -315,7 +347,7 @@ class MatlabMutationRefusal:
         dropped_sites: list[DroppedLocationReason] = []
         dropped_collisions: list[DroppedLocationReason] = []
         blockers: list[BlockingSite] = []
-        collisions: list[RenameCollision | RenameResourceConflict | RenameBindingConflict] = []
+        collisions: list[RenameSiteConflict | RenameDestinationConflict | RenameResourceConflict | RenameBindingConflict] = []
         for site in sites:
             path, rejection = self._policy.diagnostic_path(site.uri, require_exists=True)
             if rejection is not None or path is None:
@@ -353,15 +385,25 @@ class MatlabMutationRefusal:
                 if rejection is not None or related is None:
                     dropped_collisions.append(rejection or "invalid_item")
                     continue
-            collisions.append(
-                RenameCollision(
-                    relative_path=path,
-                    kind=conflict.kind,
-                    message=self._COLLISIONS[conflict.kind],
-                    range=conflict.range,
-                    related_path=related,
+            if isinstance(conflict, _SiteConflict):
+                collisions.append(
+                    RenameSiteConflict(
+                        relative_path=path,
+                        cause=conflict.cause,
+                        range=conflict.range,
+                        message=self._SITE_EXPLANATIONS[conflict.cause],
+                        related_path=related,
+                    )
                 )
-            )
+            else:
+                collisions.append(
+                    RenameDestinationConflict(
+                        relative_path=path,
+                        cause=conflict.cause,
+                        message=self._DESTINATION_EXPLANATIONS[conflict.cause],
+                        related_path=related,
+                    )
+                )
 
         # preserve the server's decision independently of admitted counts
         reason_text = self._BLOCKING_REFERENCE_REASONS[operation] if reason == "blocking_references" else self._REASONS[reason]

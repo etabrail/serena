@@ -31,9 +31,9 @@ from solidlsp.ls import (
     MutationPlan,
     MutationSyncFailure,
     RenameBindingConflict,
-    RenameCollision,
     RenameRefusal,
     RenameResourceConflict,
+    RenameSiteConflict,
     ResourceCreate,
     ResourceDelete,
     ResourceRename,
@@ -1936,7 +1936,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             if refusal.collisions or hidden_collisions:
                 label = heading("Collisions", len(refusal.collisions), hidden_collisions)
                 examples = refusal.collisions[:5]
-                if any(isinstance(c, RenameCollision | RenameBindingConflict) and c.range is not None for c in examples):
+                if any(isinstance(c, RenameSiteConflict | RenameBindingConflict) for c in examples):
                     label += " by zero-based line and UTF-16 column"
                 details.append(label)
                 for collision in examples:
@@ -1947,8 +1947,8 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                         kind = collision.binding_kind
                         location += f":{collision.range.start.line}:{collision.range.start.character}"
                     else:
-                        kind = collision.kind
-                        if collision.range is not None:
+                        kind = collision.cause
+                        if isinstance(collision, RenameSiteConflict):
                             location += f":{collision.range.start.line}:{collision.range.start.character}"
                         if collision.related_path is not None:
                             location += f" (also {collision.related_path})"

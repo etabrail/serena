@@ -284,6 +284,22 @@ REQUIRED_TESTS += tuple(
     )
 )
 
+REQUIRED_TESTS += tuple(
+    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_rename_counted_conflicts[{case}]"
+    for case in (
+        "builtin",
+        "model",
+        "repeated_path",
+        "distinct_paths",
+        "exact_then_wildcard",
+        "wildcard_then_exact",
+        "two_calls",
+        "hidden_caller",
+        "retry",
+        "fresh",
+    )
+)
+
 REQUIRED_TEST_NAMES: frozenset[str] = frozenset(test_id.split("::")[-1] for test_id in REQUIRED_TESTS)
 
 

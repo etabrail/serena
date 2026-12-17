@@ -747,6 +747,50 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
         finally:
             agent.on_shutdown()
 
+    def test_rename_counted_conflicts_live(self, tmp_path: Path) -> None:
+        """Live MATLAB check (v49): built-in in both contexts and mixed exact+wildcard imports each report one conflict."""
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.repl.api.lsp_api import LspApi
+
+        repo_root = tmp_path / "matlab_counted_conflicts_repo"
+        (repo_root / "+package").mkdir(parents=True)
+        (repo_root / "+package" / "sampleFunction.m").write_text("function sampleFunction()\nend\n", encoding="utf-8")
+        (repo_root / "myHelperFunction.m").write_text("function myHelperFunction()\nend\n", encoding="utf-8")
+        (repo_root / "taken.m").write_text("function taken()\nend\n", encoding="utf-8")
+        demo_source = (
+            "function demo()\n    import package.sampleFunction\n    import package.*\n    sampleFunction(1,2,3);\n    taken();\nend\n"
+        )
+        (repo_root / "demo.m").write_text(demo_source, encoding="utf-8")
+
+        serena_config = create_default_serena_config()
+        serena_config.ls_specific_settings = _matlab_test_ls_settings()
+        project = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(project_name="matlab_counted_conflicts_test", language_servers=[LanguageServerId.MATLAB]),
+            serena_config=serena_config,
+        )
+        serena_config.projects = [RegisteredProject.from_project_instance(project)]
+        agent = SerenaAgent(project="matlab_counted_conflicts_test", serena_config=serena_config)
+        try:
+            agent.execute_task(lambda: None)
+            api = LspApi(agent)
+            assert api.rename_symbol("myHelperFunction", "myHelperFunction.m", "disp") == (
+                "Cannot safely rename myHelperFunction (rejected). The proposed name conflicts with existing code.\n"
+                "Collisions (1)\n"
+                "[builtin_shadowing] myHelperFunction.m The name conflicts with a MATLAB built-in."
+            )
+            assert api.rename_symbol("sampleFunction", "+package/sampleFunction.m", "taken") == (
+                "Cannot safely rename sampleFunction (rejected). The proposed name conflicts with existing code.\n"
+                "Collisions (1) by zero-based line and UTF-16 column\n"
+                "[step2_import_hijack] demo.m:4:4 The import would change an existing unqualified reference."
+            )
+            assert (repo_root / "myHelperFunction.m").read_text(encoding="utf-8") == "function myHelperFunction()\nend\n"
+            assert (repo_root / "+package" / "sampleFunction.m").read_text(encoding="utf-8") == "function sampleFunction()\nend\n"
+            assert (repo_root / "demo.m").read_text(encoding="utf-8") == demo_source
+        finally:
+            agent.on_shutdown()
+
     def test_rename_class_members_visible_and_late_file_live(self, tmp_path: Path) -> None:
         """Live MATLAB check (v48): indexed external method refuses with its implementation range; late visible sibling goes stale."""
         from serena.agent import SerenaAgent
