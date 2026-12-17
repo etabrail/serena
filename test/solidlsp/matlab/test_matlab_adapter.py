@@ -11,14 +11,15 @@ import pytest
 
 from solidlsp import ls_types
 from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabLanguageServer
+from solidlsp.language_servers.matlab_refusal import MatlabMutationRefusal
 from solidlsp.ls import (
     FieldCoverageCause,
     ImplementationLocationsResult,
     MutationPlan,
     MutationPlanToken,
     MutationSynced,
+    RenameBindingConflict,
     RenameCollision,
-    RenameFunctionConflict,
     RenameRefusal,
     RenameResourceConflict,
     SafeDeleteRefusal,
@@ -410,7 +411,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 44}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 46}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -2873,34 +2874,36 @@ def test_rename_resource_conflict_rejects_invalid_fields() -> None:
         RenameResourceConflict(relative_path="freshName.m", causes=cast(Any, ["destination_exists"]), message="Conflict.")
 
 
-def test_rename_function_conflict_rejects_invalid_fields() -> None:
-    """Function conflict values require a valid kind, function kind, non-blank path/message and range."""
+def test_rename_binding_conflict_rejects_invalid_fields() -> None:
+    """Binding conflict values require a valid kind, binding kind, non-blank path/message and range."""
     valid = {
         "relative_path": "demo.m",
-        "function_kind": "local",
+        "binding_kind": "local_function",
         "range": NavigationRange(start=NavigationPosition(line=5, character=9), end=NavigationPosition(line=5, character=14)),
         "message": "A local function uses this name.",
     }
-    conflict = RenameFunctionConflict(**valid)
-    assert conflict.kind == "function_conflict"
+    conflict = RenameBindingConflict(**valid)
+    assert conflict.kind == "binding_conflict"
+    for binding_kind in ("variable", "explicit_import", "primary_function", "local_function", "nested_function"):
+        assert RenameBindingConflict(**{**valid, "binding_kind": binding_kind}).binding_kind == binding_kind
 
-    with pytest.raises(ValueError, match="kind 'function_conflict'"):
-        RenameFunctionConflict(**valid, kind="other")
-    for bad_function_kind in ("unknown", "", None):
-        with pytest.raises(ValueError, match="function_kind 'primary', 'local' or 'nested'"):
-            RenameFunctionConflict(**{**valid, "function_kind": bad_function_kind})
+    with pytest.raises(ValueError, match="kind 'binding_conflict'"):
+        RenameBindingConflict(**valid, kind="other")
+    for bad_binding_kind in ("unknown", "local", "", None):
+        with pytest.raises(ValueError, match="binding_kind in"):
+            RenameBindingConflict(**{**valid, "binding_kind": bad_binding_kind})
     with pytest.raises(ValueError, match="non-blank relative path"):
-        RenameFunctionConflict(**{**valid, "relative_path": "  "})
+        RenameBindingConflict(**{**valid, "relative_path": "  "})
     with pytest.raises(ValueError, match="non-blank message"):
-        RenameFunctionConflict(**{**valid, "message": " "})
+        RenameBindingConflict(**{**valid, "message": " "})
     with pytest.raises(ValueError, match="NavigationRange"):
-        RenameFunctionConflict(**{**valid, "range": None})
+        RenameBindingConflict(**{**valid, "range": None})
     with pytest.raises(ValueError, match="cannot follow end"):
         NavigationRange(start=NavigationPosition(line=5, character=14), end=NavigationPosition(line=5, character=9))
 
 
-def test_matlab_rename_function_conflicts_reject_retired_and_malformed_records_before_admission(tmp_path: pathlib.Path) -> None:
-    """Retired v43 function kinds and malformed function_conflict records fail even inside ignored folders."""
+def test_matlab_rename_binding_conflicts_reject_retired_and_malformed_records_before_admission(tmp_path: pathlib.Path) -> None:
+    """Retired v43/v44/v45 kinds and malformed binding_conflict records fail even inside ignored folders."""
     ls, server, root = _setup_mutation_server(tmp_path)
     target = root / "demo.m"
     target.write_bytes(b"function demo()\nend\n")
@@ -2923,14 +2926,25 @@ def test_matlab_rename_function_conflicts_reject_retired_and_malformed_records_b
         {"uri": ignored.as_uri(), "kind": "primary_function_collision", "range": valid_range},
         {"uri": ignored.as_uri(), "kind": "local_function_collision"},
         {"uri": ignored.as_uri(), "kind": "nested_function_collision"},
-        {"kind": "function_conflict", "uri": ignored.as_uri(), "functionKind": "local"},
-        {"kind": "function_conflict", "uri": ignored.as_uri(), "range": valid_range},
-        {"kind": "function_conflict", "uri": ignored.as_uri(), "functionKind": "unknown", "range": valid_range},
-        {"kind": "function_conflict", "uri": ignored.as_uri(), "functionKind": "local", "range": valid_range, "message": "Extra"},
+        {"uri": ignored.as_uri(), "kind": "import_collision"},
+        {"uri": ignored.as_uri(), "kind": "local_scope_collision", "range": valid_range},
+        {"kind": "function_conflict", "uri": ignored.as_uri(), "functionKind": "local", "range": valid_range},
+        {"kind": "binding_conflict", "uri": ignored.as_uri(), "bindingKind": "local_function"},
+        {"kind": "binding_conflict", "uri": ignored.as_uri(), "range": valid_range},
+        {"kind": "binding_conflict", "uri": ignored.as_uri(), "bindingKind": "unknown", "range": valid_range},
+        {"kind": "binding_conflict", "uri": ignored.as_uri(), "bindingKind": "local", "range": valid_range},
         {
-            "kind": "function_conflict",
+            "kind": "binding_conflict",
             "uri": ignored.as_uri(),
+            "bindingKind": "local_function",
             "functionKind": "local",
+            "range": valid_range,
+        },
+        {"kind": "binding_conflict", "uri": ignored.as_uri(), "bindingKind": "local_function", "range": valid_range, "message": "Extra"},
+        {
+            "kind": "binding_conflict",
+            "uri": ignored.as_uri(),
+            "bindingKind": "local_function",
             "range": {"start": {"line": 0, "character": 14}, "end": {"line": 0, "character": 9}},
         },
     ]
@@ -2940,8 +2954,8 @@ def test_matlab_rename_function_conflicts_reject_retired_and_malformed_records_b
             ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, target.name), "taken")
 
 
-def test_matlab_rename_function_conflicts_admit_each_path_once(tmp_path: pathlib.Path) -> None:
-    """Function conflicts admit one path per record and only add coordinate headings when a shown example is ranged."""
+def test_matlab_rename_binding_conflicts_admit_each_path_once(tmp_path: pathlib.Path) -> None:
+    """Binding conflicts admit one path per record and only add coordinate headings when a shown example is ranged."""
     from serena.code_editor import LanguageServerCodeEditor
 
     ls, server, root = _setup_mutation_server(tmp_path)
@@ -2954,26 +2968,30 @@ def test_matlab_rename_function_conflicts_admit_each_path_once(tmp_path: pathlib
     for index in range(5):
         (root / f"+pkg{index}").mkdir()
 
+    admitted_cases = [
+        ("variable", 0, 14, 18, "A variable or parameter uses this name."),
+        ("explicit_import", 1, 15, 20, "An explicit import uses this name."),
+        ("primary_function", 0, 9, 13, "The name conflicts with the primary function."),
+        ("local_function", 5, 9, 14, "A local function uses this name."),
+        ("nested_function", 4, 13, 18, "A nested function uses this name."),
+    ]
     records: list[dict[str, Any]] = [
         {
-            "kind": "function_conflict",
-            "functionKind": "local",
+            "kind": "binding_conflict",
+            "bindingKind": binding_kind,
             "uri": target.as_uri(),
-            "range": {"start": {"line": 5, "character": 9}, "end": {"line": 5, "character": 14}},
-        },
-        {
-            "kind": "function_conflict",
-            "functionKind": "nested",
-            "uri": target.as_uri(),
-            "range": {"start": {"line": 4, "character": 13}, "end": {"line": 4, "character": 18}},
-        },
-        {
-            "kind": "function_conflict",
-            "functionKind": "local",
-            "uri": ignored.as_uri(),
-            "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 14}},
-        },
+            "range": {"start": {"line": line, "character": char}, "end": {"line": line, "character": end_char}},
+        }
+        for binding_kind, line, char, end_char, _message in admitted_cases
     ]
+    records.append(
+        {
+            "kind": "binding_conflict",
+            "bindingKind": "explicit_import",
+            "uri": ignored.as_uri(),
+            "range": {"start": {"line": 0, "character": 15}, "end": {"line": 0, "character": 20}},
+        }
+    )
     server.send_request.return_value = {
         "outcome": "refused",
         "code": "rejected",
@@ -2988,33 +3006,29 @@ def test_matlab_rename_function_conflicts_admit_each_path_once(tmp_path: pathlib
     result = ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, target.name), "taken")
     assert isinstance(result, RenameRefusal)
     assert result.dropped_collisions == ("ignored_path",)
-    assert len(result.collisions) == 2
-    for collision, function_kind, line, char, end_char, message in zip(
-        result.collisions,
-        ("local", "nested"),
-        (5, 4),
-        (9, 13),
-        (14, 18),
-        ("A local function uses this name.", "A nested function uses this name."),
-        strict=True,
-    ):
-        assert isinstance(collision, RenameFunctionConflict)
-        assert collision.kind == "function_conflict"
-        assert collision.function_kind == function_kind
+    assert len(result.collisions) == len(admitted_cases)
+    for collision, (binding_kind, line, char, end_char, message) in zip(result.collisions, admitted_cases, strict=True):
+        assert isinstance(collision, RenameBindingConflict)
+        assert collision.kind == "binding_conflict"
+        assert collision.binding_kind == binding_kind
         assert collision.relative_path == "demo.m"
         assert collision.range == NavigationRange(
             start=NavigationPosition(line=line, character=char),
             end=NavigationPosition(line=line, character=end_char),
         )
-        assert collision.message == message
+        assert collision.message == message == MatlabMutationRefusal._BINDING_EXPLANATIONS[binding_kind]
 
     rendered = LanguageServerCodeEditor._format_mutation_refusal("helper", result)
     assert rendered == (
         "Cannot safely rename helper (rejected). The proposed name conflicts with existing code.\n"
-        "Collisions (3) hidden=1 by zero-based line and UTF-16 column\n"
+        "Collisions (6) hidden=1 by zero-based line and UTF-16 column\n"
+        "[variable] demo.m:0:14 A variable or parameter uses this name.\n"
+        "[explicit_import] demo.m:1:15 An explicit import uses this name.\n"
+        "[primary_function] demo.m:0:9 The name conflicts with the primary function.\n"
         "[local_function] demo.m:5:9 A local function uses this name.\n"
         "[nested_function] demo.m:4:13 A nested function uses this name."
     )
+    assert "ignored" not in rendered
 
     # a ranged record outside the first five displayed examples does not add the coordinate heading
     resource_records = [
@@ -3099,7 +3113,7 @@ def test_matlab_rename_resource_conflicts_admit_each_path_once_and_limit_visible
     records.append(
         {
             "uri": (root / "competitor.m").as_uri(),
-            "kind": "import_collision",
+            "kind": "step6_private_function_capture",
             "range": {"start": {"line": 3, "character": 9}, "end": {"line": 3, "character": 18}},
             "relatedUri": (root / "+pkg5").as_uri(),
         }
@@ -3139,7 +3153,7 @@ def test_matlab_rename_resource_conflicts_admit_each_path_once_and_limit_visible
     assert lines[0] == "[destination_exists] +pkg0 The destination already exists."
     assert lines[1] == "[filesystem_shadowing] +pkg1 The destination conflicts with an existing file or folder."
     assert lines[2] == "[destination_exists, filesystem_shadowing] +pkg2 The destination exists and shadows the proposed name."
-    assert lines[3] == "[import_collision] competitor.m:3:9 (also +pkg5) An explicit import uses this name."
+    assert lines[3] == "[step6_private_function_capture] competitor.m:3:9 (also +pkg5) A private function would take precedence."
     assert lines[4] == "[destination_exists] +pkg3 The destination already exists."
     assert "freshName" not in rendered and "file://" not in rendered
 

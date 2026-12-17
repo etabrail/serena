@@ -570,6 +570,111 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
         finally:
             agent.on_shutdown()
 
+    def test_rename_import_conflicts_mixed_live(self, tmp_path: Path) -> None:
+        """Live MATLAB check (case 213): one explicit import plus each shadowed bare call."""
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.repl.api.lsp_api import LspApi
+
+        repo_root = tmp_path / "matlab_import_conflicts_repo"
+        pkg_dir = repo_root / "+pkg"
+        pkg_dir.mkdir(parents=True)
+        (pkg_dir / "taken.m").write_text("function taken()\nend\n", encoding="utf-8")
+        source = (
+            "function demo()\n"
+            "    import pkg.taken\n"
+            "    helper();\n"
+            "    function child1()\n"
+            "    end\n"
+            "    function child2()\n"
+            "    end\n"
+            "    function child3()\n"
+            "    end\n"
+            "    function child4()\n"
+            "        taken(); taken();\n"
+            "    end\n"
+            "end\n"
+            "function helper()\n"
+            "end\n"
+        )
+        (repo_root / "demo.m").write_text(source, encoding="utf-8")
+
+        serena_config = create_default_serena_config()
+        serena_config.ls_specific_settings = _matlab_test_ls_settings()
+        project = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(project_name="matlab_import_conflicts_test", language_servers=[LanguageServerId.MATLAB]),
+            serena_config=serena_config,
+        )
+        serena_config.projects = [RegisteredProject.from_project_instance(project)]
+        agent = SerenaAgent(project="matlab_import_conflicts_test", serena_config=serena_config)
+        try:
+            agent.execute_task(lambda: None)
+            api = LspApi(agent)
+            message = api.rename_symbol("helper", "demo.m", "taken")
+            assert message == (
+                "Cannot safely rename helper (rejected). The proposed name conflicts with existing code.\n"
+                "Collisions (3) by zero-based line and UTF-16 column\n"
+                "[explicit_import] demo.m:1:15 An explicit import uses this name.\n"
+                "[shadows_bare_reference] demo.m:10:8 The rename would change an existing unqualified reference.\n"
+                "[shadows_bare_reference] demo.m:10:17 The rename would change an existing unqualified reference."
+            ), message
+            assert (repo_root / "demo.m").read_text(encoding="utf-8") == source
+        finally:
+            agent.on_shutdown()
+
+    def test_rename_variable_conflicts_mixed_live(self, tmp_path: Path) -> None:
+        """Live MATLAB check (case 226): one variable parameter binding plus each shadowed bare call."""
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.repl.api.lsp_api import LspApi
+
+        repo_root = tmp_path / "matlab_variable_conflicts_repo"
+        repo_root.mkdir()
+        source = (
+            "function demo(size)\n"
+            "    helper();\n"
+            "    function child1()\n"
+            "    end\n"
+            "    function child2()\n"
+            "    end\n"
+            "    function child3()\n"
+            "    end\n"
+            "    function child4()\n"
+            "    end\n"
+            "end\n"
+            "function helper()\n"
+            "end\n"
+            "function other()\n"
+            "    size(1); size(2);\n"
+            "end\n"
+        )
+        (repo_root / "demo.m").write_text(source, encoding="utf-8")
+
+        serena_config = create_default_serena_config()
+        serena_config.ls_specific_settings = _matlab_test_ls_settings()
+        project = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(project_name="matlab_variable_conflicts_test", language_servers=[LanguageServerId.MATLAB]),
+            serena_config=serena_config,
+        )
+        serena_config.projects = [RegisteredProject.from_project_instance(project)]
+        agent = SerenaAgent(project="matlab_variable_conflicts_test", serena_config=serena_config)
+        try:
+            agent.execute_task(lambda: None)
+            api = LspApi(agent)
+            message = api.rename_symbol("helper", "demo.m", "size")
+            assert message == (
+                "Cannot safely rename helper (rejected). The proposed name conflicts with existing code.\n"
+                "Collisions (3) by zero-based line and UTF-16 column\n"
+                "[variable] demo.m:0:14 A variable or parameter uses this name.\n"
+                "[shadows_bare_reference] demo.m:14:4 The rename would change an existing unqualified reference.\n"
+                "[shadows_bare_reference] demo.m:14:13 The rename would change an existing unqualified reference."
+            ), message
+            assert (repo_root / "demo.m").read_text(encoding="utf-8") == source
+        finally:
+            agent.on_shutdown()
+
 
 @pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.MATLAB), reason=_MATLAB_SKIP_REASON)
 class TestMatlabLanguageServerImplementations:

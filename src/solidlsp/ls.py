@@ -775,33 +775,34 @@ class RenameResourceConflict:
 
 
 @dataclass(frozen=True, kw_only=True)
-class RenameFunctionConflict:
-    """A confirmed conflict with a physical MATLAB function declaration."""
+class RenameBindingConflict:
+    """A confirmed conflict with a MATLAB variable, explicit import or function declaration."""
 
     relative_path: str
-    function_kind: Literal["primary", "local", "nested"]
+    binding_kind: Literal["variable", "explicit_import", "primary_function", "local_function", "nested_function"]
     range: NavigationRange
     message: str
-    kind: Literal["function_conflict"] = "function_conflict"
+    kind: Literal["binding_conflict"] = "binding_conflict"
 
     def __post_init__(self) -> None:
-        if self.kind != "function_conflict":
-            raise ValueError(f"Rename function conflicts require kind 'function_conflict', got {self.kind!r}.")
-        if self.function_kind not in get_args(Literal["primary", "local", "nested"]):
-            raise ValueError(f"Rename function conflicts require function_kind 'primary', 'local' or 'nested', got {self.function_kind!r}.")
+        if self.kind != "binding_conflict":
+            raise ValueError(f"Rename binding conflicts require kind 'binding_conflict', got {self.kind!r}.")
+        allowed = get_args(Literal["variable", "explicit_import", "primary_function", "local_function", "nested_function"])
+        if self.binding_kind not in allowed:
+            raise ValueError(f"Rename binding conflicts require binding_kind in {allowed!r}, got {self.binding_kind!r}.")
         if not isinstance(self.relative_path, str) or not self.relative_path.strip():
-            raise ValueError("Rename function conflicts require a non-blank relative path.")
+            raise ValueError("Rename binding conflicts require a non-blank relative path.")
         if not isinstance(self.message, str) or not self.message.strip():
-            raise ValueError("Rename function conflicts require a non-blank message.")
+            raise ValueError("Rename binding conflicts require a non-blank message.")
         if not isinstance(self.range, NavigationRange):
-            raise ValueError("Rename function conflicts require a NavigationRange.")
+            raise ValueError("Rename binding conflicts require a NavigationRange.")
 
 
 @dataclass(frozen=True, kw_only=True)
 class RenameRefusal(MutationRefusal):
     """A refused rename, including collisions known even with incomplete coverage."""
 
-    collisions: tuple[RenameCollision | RenameResourceConflict | RenameFunctionConflict, ...] = ()
+    collisions: tuple[RenameCollision | RenameResourceConflict | RenameBindingConflict, ...] = ()
     dropped_collisions: tuple[DroppedLocationReason, ...] = ()
 
 

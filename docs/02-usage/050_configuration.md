@@ -980,8 +980,8 @@ Supported settings:
 
 #### MATLAB
 
-Use a MATLAB Language Server build that implements exactly version 44 of `experimental.matlabAnalysisProtocol`.
-Both peers reject version 43.
+Use a MATLAB Language Server build that implements exactly version 46 of `experimental.matlabAnalysisProtocol`.
+Both peers reject versions 44 and 45.
 Update both checkouts together and run `npm run package` in the server checkout.
 Set `server_script` to the absolute path of the resulting `out/index.js`.
 The command `serena project download-ls-dependencies matlab` checks the configuration and prerequisites.
@@ -1011,22 +1011,23 @@ or legacy `source`/`isDeclaration` site records are rejected as protocol errors.
 A MATLAB rename or safe delete returns a summary of the changes or a reason for refusal.
 If the analysis is incomplete, the message includes known blockers, rename collisions and unresolved candidates together.
 Blocking references display zero-based line and UTF-16 column coordinates; ranged rename collisions (including
-function declaration conflicts) display zero-based line and UTF-16 column coordinates, while unranged collisions
-display only the relative path.
+variable, import and function binding conflicts) display zero-based line and UTF-16 column coordinates, while
+unranged collisions display only the relative path.
 The Python planning API returns a `MutationPlan` with a required freshness token, or a `RenameRefusal`
 or `SafeDeleteRefusal` carrying confirmed `blocking_sites` (`BlockingSite` with `relative_path`, `range`,
 non-declaration `role`, and an `expression` for `string_dispatch` and `run_script` roles).
 `RenameRefusal` additionally exposes proposed-name `collisions` as either `RenameCollision` values (without
-`string_dispatch`, `run_script`, `destination_exists`, `filesystem_shadowing`, `primary_function_collision`,
-`local_function_collision` or `nested_function_collision` collision kinds), `RenameFunctionConflict` values
-reporting each conflicting primary, local or nested function declaration once (`relative_path`,
-`function_kind`, required `range` and `message`), or `RenameResourceConflict` values grouping the
-`destination_exists` and `filesystem_shadowing` causes for one conflicting file or folder path.
+`string_dispatch`, `run_script`, `destination_exists`, `filesystem_shadowing`, `import_collision`,
+`local_scope_collision`, `primary_function_collision`, `local_function_collision` or
+`nested_function_collision` collision kinds), `RenameBindingConflict` values reporting each conflicting
+variable/parameter, effective exact import or primary/local/nested function declaration once
+(`relative_path`, `binding_kind`, required `range` and `message`), or `RenameResourceConflict` values grouping
+the `destination_exists` and `filesystem_shadowing` causes for one conflicting file or folder path.
 Use `code`, `reason`, `failed_files`, `skipped_files` and `unresolved_candidates` to inspect a refusal.
 Refusal candidates use the same `NavigationUnresolvedCandidate` type; Serena generates each candidate's
 `reason` from its `cause_code` so detailed server paths are never exposed in refusal messages.
-Hidden blocking sites and collisions are counted separately (one count per conflicting resource or function
-declaration) without exposing their paths, roles or expressions; the first five admitted collisions are
+Hidden blocking sites and collisions are counted separately (one count per conflicting resource or source
+binding) without exposing their paths, roles or expressions; the first five admitted collisions are
 rendered, with all causes shown on each resource conflict line.
 
 | Setting | Default | Description |

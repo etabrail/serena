@@ -3782,13 +3782,21 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
             with pytest.raises(SolidLSPException, match=f"Invalid {method} response"):
                 call(ls)
 
-    # 5. A v43 peer cannot negotiate a v44 session.
-    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 44
-    with pytest.raises(SolidLSPException, match="expected exact version 44"):
-        MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(
-            {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 43}})},
-            index_workspace=True,
-        )
+    # 5. v44 and v45 peers are rejected in both directions; only exact v46 is accepted.
+    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 46
+    client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
+    assert client_caps["experimental"] == {"matlabAnalysisProtocol": {"version": 46}}
+    for retired_version in (44, 45):
+        with pytest.raises(SolidLSPException, match="expected exact version 46"):
+            MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(
+                {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": retired_version}})},
+                index_workspace=True,
+            )
+    session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(
+        {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 46}})},
+        index_workspace=True,
+    )
+    assert session.version == 46
 
 
 def test_matlab_both_hidden_ambiguity_reports_two_hidden_candidates(tmp_path: pathlib.Path) -> None:

@@ -198,6 +198,46 @@ REQUIRED_TESTS += tuple(
     for case in ("local", "extra", "primary", "mixed", "nested-target", "two-parents", "parameter", "unrelated", "retry", "fresh")
 )
 
+REQUIRED_TESTS += tuple(
+    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_rename_import_conflicts[{case}]"
+    for case in (
+        "single",
+        "inherited",
+        "mixed",
+        "siblings",
+        "override",
+        "parameter",
+        "quoted",
+        "multi",
+        "both",
+        "wildcard",
+        "retry",
+        "fresh",
+    )
+)
+
+REQUIRED_TESTS += tuple(
+    f"test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_rename_variable_conflicts[{case}]"
+    for case in (
+        "single",
+        "inherited",
+        "shadow",
+        "mixed",
+        "siblings",
+        "write",
+        "shared",
+        "parameter",
+        "persistent",
+        "global",
+        "output",
+        "field",
+        "script",
+        "shield",
+        "retry",
+        "fresh",
+    )
+)
+
 REQUIRED_TEST_NAMES: frozenset[str] = frozenset(test_id.split("::")[-1] for test_id in REQUIRED_TESTS)
 
 

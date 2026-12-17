@@ -15,8 +15,8 @@ from solidlsp.ls import (
     BlockingSite,
     MutationDecision,
     ReferenceScan,
+    RenameBindingConflict,
     RenameCollision,
-    RenameFunctionConflict,
     RenameRefusal,
     RenameResourceConflict,
     RenameResourceConflictCause,
@@ -48,11 +48,11 @@ class _ResourceConflict:
 
 
 @dataclass(frozen=True, kw_only=True)
-class _FunctionConflict:
-    """A validated function declaration conflict before admission of its location."""
+class _BindingConflict:
+    """A validated source binding conflict before admission of its location."""
 
     uri: str
-    function_kind: Literal["primary", "local", "nested"]
+    binding_kind: Literal["variable", "explicit_import", "primary_function", "local_function", "nested_function"]
     range: NavigationRange
 
 
@@ -133,8 +133,6 @@ class MatlabMutationRefusal:
         "builtin_shadowing": "The name conflicts with a MATLAB built-in.",
         "class_member_collision": "The name conflicts with a class member.",
         "constructor_name_collision": "The name conflicts with the constructor.",
-        "import_collision": "An explicit import uses this name.",
-        "local_scope_collision": "A local variable or parameter uses this name.",
         "namespace_or_path_shadowing": "The destination conflicts with a namespace or MATLAB path entry.",
         "namespace_precedence_shadowing": "A namespace member takes precedence.",
         "path_shadowing": "The destination conflicts with a symbol on the MATLAB path.",
@@ -163,10 +161,12 @@ class MatlabMutationRefusal:
         ("filesystem_shadowing",): "The destination conflicts with an existing file or folder.",
         ("destination_exists", "filesystem_shadowing"): "The destination exists and shadows the proposed name.",
     }
-    _FUNCTION_EXPLANATIONS: dict[Literal["primary", "local", "nested"], str] = {
-        "primary": "The name conflicts with the primary function.",
-        "local": "A local function uses this name.",
-        "nested": "A nested function uses this name.",
+    _BINDING_EXPLANATIONS: dict[Literal["variable", "explicit_import", "primary_function", "local_function", "nested_function"], str] = {
+        "variable": "A variable or parameter uses this name.",
+        "explicit_import": "An explicit import uses this name.",
+        "primary_function": "The name conflicts with the primary function.",
+        "local_function": "A local function uses this name.",
+        "nested_function": "A nested function uses this name.",
     }
     _BLOCKING_REFERENCE_REASONS = {
         "rename": "Some references cannot be updated automatically.",
@@ -239,7 +239,7 @@ class MatlabMutationRefusal:
                 expression=self._expression(item["expression"]) if has_expression else None,
             )
 
-    def _collisions(self, raw: object) -> Iterator[_Collision | _ResourceConflict | _FunctionConflict]:
+    def _collisions(self, raw: object) -> Iterator[_Collision | _ResourceConflict | _BindingConflict]:
         for item in self._records(raw, "collisions"):
             kind = item.get("kind")
             if kind == "resource_conflict":
@@ -253,15 +253,18 @@ class MatlabMutationRefusal:
                     raise self._invalid("malformed resource conflict causes")
                 yield _ResourceConflict(uri=self._uri(item["uri"]), causes=causes)
                 continue
-            if kind == "function_conflict":
-                if item.keys() != {"kind", "functionKind", "uri", "range"}:
-                    raise self._invalid("malformed function conflict")
-                function_kind = item["functionKind"]
-                if not isinstance(function_kind, str) or function_kind not in self._FUNCTION_EXPLANATIONS:
-                    raise self._invalid("malformed function conflict kind")
-                yield _FunctionConflict(
+            if kind == "binding_conflict":
+                if item.keys() != {"kind", "bindingKind", "uri", "range"}:
+                    raise self._invalid("malformed binding conflict")
+                binding_kind = item["bindingKind"]
+                if not isinstance(binding_kind, str) or binding_kind not in self._BINDING_EXPLANATIONS:
+                    raise self._invalid("malformed binding conflict kind")
+                yield _BindingConflict(
                     uri=self._uri(item["uri"]),
-                    function_kind=cast(Literal["primary", "local", "nested"], function_kind),
+                    binding_kind=cast(
+                        Literal["variable", "explicit_import", "primary_function", "local_function", "nested_function"],
+                        binding_kind,
+                    ),
                     range=self._range(item["range"], "collisions"),
                 )
                 continue
@@ -315,7 +318,7 @@ class MatlabMutationRefusal:
         dropped_sites: list[DroppedLocationReason] = []
         dropped_collisions: list[DroppedLocationReason] = []
         blockers: list[BlockingSite] = []
-        collisions: list[RenameCollision | RenameResourceConflict | RenameFunctionConflict] = []
+        collisions: list[RenameCollision | RenameResourceConflict | RenameBindingConflict] = []
         for site in sites:
             path, rejection = self._policy.diagnostic_path(site.uri, require_exists=True)
             if rejection is not None or path is None:
@@ -337,13 +340,13 @@ class MatlabMutationRefusal:
                     )
                 )
                 continue
-            if isinstance(conflict, _FunctionConflict):
+            if isinstance(conflict, _BindingConflict):
                 collisions.append(
-                    RenameFunctionConflict(
+                    RenameBindingConflict(
                         relative_path=path,
-                        function_kind=conflict.function_kind,
+                        binding_kind=conflict.binding_kind,
                         range=conflict.range,
-                        message=self._FUNCTION_EXPLANATIONS[conflict.function_kind],
+                        message=self._BINDING_EXPLANATIONS[conflict.binding_kind],
                     )
                 )
                 continue

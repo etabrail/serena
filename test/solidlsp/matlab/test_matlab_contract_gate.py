@@ -82,6 +82,44 @@ _MUTATION_TEST_NAMES = (
         f"test_runtime_matlab_rename_function_conflicts[{case}]"
         for case in ("local", "extra", "primary", "mixed", "nested-target", "two-parents", "parameter", "unrelated", "retry", "fresh")
     ),
+    *(
+        f"test_runtime_matlab_rename_import_conflicts[{case}]"
+        for case in (
+            "single",
+            "inherited",
+            "mixed",
+            "siblings",
+            "override",
+            "parameter",
+            "quoted",
+            "multi",
+            "both",
+            "wildcard",
+            "retry",
+            "fresh",
+        )
+    ),
+    *(
+        f"test_runtime_matlab_rename_variable_conflicts[{case}]"
+        for case in (
+            "single",
+            "inherited",
+            "shadow",
+            "mixed",
+            "siblings",
+            "write",
+            "shared",
+            "parameter",
+            "persistent",
+            "global",
+            "output",
+            "field",
+            "script",
+            "shield",
+            "retry",
+            "fresh",
+        )
+    ),
 )
 
 _SHAPE_MODES = ("sampled", "counts")
