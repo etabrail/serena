@@ -1862,6 +1862,26 @@ class SolidLanguageServer(ABC):
         """Select diagnostics from a retrieved report using the standard range and severity rules."""
         return cls._filter_diagnostics(diagnostics, start_line, end_line, min_severity)
 
+    @classmethod
+    def filter_diagnostic_report_for_ranges(
+        cls,
+        diagnostics: list[ls_types.Diagnostic],
+        ranges: Sequence[tuple[int, int] | None],
+        min_severity: int,
+    ) -> list[list[ls_types.Diagnostic]]:
+        """Filter one report into range-aligned results while checking each diagnostic's severity once."""
+        selected: list[list[ls_types.Diagnostic]] = [[] for _ in ranges]
+        for diagnostic in diagnostics:
+            if not cls._diagnostic_matches_min_severity(diagnostic, min_severity):
+                continue
+            for index, line_numbers in enumerate(ranges):
+                if line_numbers is None:
+                    continue
+                start_line, end_line = line_numbers
+                if cls._diagnostic_matches_range(diagnostic, start_line, end_line):
+                    selected[index].append(diagnostic)
+        return selected
+
     def request_text_document_diagnostics(
         self,
         relative_file_path: str,

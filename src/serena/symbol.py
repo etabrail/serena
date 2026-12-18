@@ -1984,17 +1984,10 @@ class LanguageServerSymbolRetriever:
             self._verify_symbol_source_if_present(first_symbol)
 
             # apply the existing owner range and severity rules independently
-            for index, current_symbol in grouped_symbols:
-                line_numbers = self._diagnostic_line_numbers(current_symbol)
-                if line_numbers is None:
-                    continue
-                start_line, end_line = line_numbers
-                diagnostics_by_position[index] = current_ls.filter_diagnostic_report(
-                    report,
-                    start_line,
-                    end_line,
-                    min_severity,
-                )
+            ranges = [self._diagnostic_line_numbers(current_symbol) for _, current_symbol in grouped_symbols]
+            filtered = current_ls.filter_diagnostic_report_for_ranges(report, ranges, min_severity)
+            for (index, _current_symbol), diagnostics in zip(grouped_symbols, filtered, strict=True):
+                diagnostics_by_position[index] = diagnostics
 
         return {
             current_symbol: diagnostics_by_position[index]

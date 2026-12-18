@@ -94,6 +94,49 @@ def test_empty_pull_on_default_non_authoritative_server_waits_for_published(tmp_
     assert diagnostics[0]["severity"] == DiagnosticSeverity.Error
 
 
+def test_diagnostic_report_filters_multiple_ranges_with_shared_severity_selection() -> None:
+    diagnostics = [
+        {
+            "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 4}},
+            "severity": 1,
+            "message": "first",
+        },
+        {
+            "range": {"start": {"line": 5, "character": 0}, "end": {"line": 5, "character": 4}},
+            "severity": 2,
+            "message": "shared",
+        },
+        {
+            "range": {"start": {"line": 6, "character": 0}, "end": {"line": 4, "character": 4}},
+            "severity": 1,
+            "message": "inverted",
+        },
+        {
+            "range": {"start": {"line": 5, "character": 0}, "end": {"line": 5, "character": 4}},
+            "severity": 4,
+            "message": "below threshold",
+        },
+        {
+            "range": {"start": {"line": 10, "character": 0}, "end": {"line": 10, "character": 4}},
+            "message": "implicit severity",
+        },
+    ]
+
+    filtered = SolidLanguageServer.filter_diagnostic_report_for_ranges(
+        diagnostics,
+        [(0, 2), (4, 6), (1, 5), None, (10, -1)],
+        min_severity=2,
+    )
+
+    assert [[item["message"] for item in group] for group in filtered] == [
+        ["first"],
+        ["shared", "inverted"],
+        ["first", "shared", "inverted"],
+        [],
+        ["implicit severity"],
+    ]
+
+
 def test_pull_diagnostics_handles_omitted_severity_and_invalid_code(tmp_path: Path, monkeypatch) -> None:
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
