@@ -1,4 +1,4 @@
-"""File-grouped local entity tables for MATLAB navigation responses (protocol v40)."""
+"""File-grouped local entity tables for MATLAB navigation responses."""
 
 # SPDX-License-Identifier: MIT
 
@@ -24,6 +24,12 @@ from solidlsp.symbol_source import SymbolSourceSnapshot
 _VALID_DECLARATION_ROLES = frozenset(get_args(NavigationDeclarationRole))
 _VALID_OCCURRENCE_ROLES = REFERENCE_ROLES
 _VALID_SYMBOL_KIND_VALUES = frozenset(int(k) for k in SymbolKind)
+_POSITION_KEYS = frozenset({"line", "character"})
+_RANGE_KEYS = frozenset({"start", "end"})
+_NAVIGATION_GROUP_KEYS = frozenset({"revision", "entities"})
+_REFERENCE_GROUP_KEYS = _NAVIGATION_GROUP_KEYS | {"sites"}
+_RESOLVED_REFERENCE_SITE_KEYS = frozenset({"span", "role", "ownerId"})
+_UNRESOLVED_REFERENCE_SITE_KEYS = frozenset({"span", "role", "ownerReason"})
 
 # Local navigation entities never repeat the URI of their enclosing file revision.
 _COMMON_ENTITY_KEYS = frozenset({"id", "entityKind", "name", "namePath", "containerName", "symbolKind", "range", "selectionRange"})
@@ -44,7 +50,7 @@ def parse_position(raw: object, method: str, ctx: str) -> NavigationPosition:
     if not isinstance(raw, dict):
         raise proto_err(method, f"{ctx} must have exact keys ['character', 'line'].")
     obj = cast(dict[str, Any], raw)
-    if set(obj.keys()) != {"line", "character"}:
+    if obj.keys() != _POSITION_KEYS:
         raise proto_err(method, f"{ctx} must have exact keys ['character', 'line'].")
     line = obj["line"]
     character = obj["character"]
@@ -57,7 +63,7 @@ def parse_range(raw: object, method: str, ctx: str) -> NavigationRange:
     if not isinstance(raw, dict):
         raise proto_err(method, f"{ctx} must have exact keys ['end', 'start'].")
     obj = cast(dict[str, Any], raw)
-    if set(obj.keys()) != {"start", "end"}:
+    if obj.keys() != _RANGE_KEYS:
         raise proto_err(method, f"{ctx} must have exact keys ['end', 'start'].")
     start = parse_position(obj["start"], method, f"{ctx}.start")
     end = parse_position(obj["end"], method, f"{ctx}.end")
@@ -132,12 +138,12 @@ class MatlabNavigationFiles:
             raise proto_err(method, "'files' must be a list.")
 
         raw_groups = cast(list[dict[str, Any]], raw_files)
-        expected_group_keys = {"revision", "entities", "sites"} if reference_mode else {"revision", "entities"}
+        expected_group_keys = _REFERENCE_GROUP_KEYS if reference_mode else _NAVIGATION_GROUP_KEYS
         for idx, raw_group in enumerate(raw_files):
             if not isinstance(raw_group, dict):
                 raise proto_err(method, f"files[{idx}] must be an object.")
             group = cast(dict[str, Any], raw_group)
-            if set(group.keys()) != expected_group_keys:
+            if group.keys() != expected_group_keys:
                 raise proto_err(method, f"files[{idx}] must contain exactly {sorted(expected_group_keys)}.")
             if not isinstance(group["entities"], list):
                 raise proto_err(method, f"files[{idx}].entities must be a list.")
@@ -227,7 +233,7 @@ class MatlabNavigationFiles:
         if not isinstance(kind, str) or kind not in _OPTIONAL_ENTITY_KEYS_BY_KIND:
             raise proto_err(method, f"{ctx}.entityKind invalid: {kind!r}.")
 
-        keys = set(item.keys())
+        keys = item.keys()
         if not keys >= _COMMON_ENTITY_KEYS:
             missing = _COMMON_ENTITY_KEYS - keys
             raise proto_err(method, f"{ctx} missing required keys {sorted(missing)}.")
@@ -296,17 +302,15 @@ class MatlabNavigationFiles:
         if not isinstance(raw_site, dict):
             raise proto_err(method, f"{context} does not match the expected site keys.")
         item = cast(dict[str, Any], raw_site)
-        keys = set(item)
-        resolved_keys = {"span", "role", "ownerId"}
-        unresolved_keys = {"span", "role", "ownerReason"}
-        if keys != resolved_keys and keys != unresolved_keys:
+        keys = item.keys()
+        if keys != _RESOLVED_REFERENCE_SITE_KEYS and keys != _UNRESOLVED_REFERENCE_SITE_KEYS:
             raise proto_err(method, f"{context} does not match the expected site keys.")
         role = item["role"]
         if not isinstance(role, str) or role not in _VALID_OCCURRENCE_ROLES:
             raise proto_err(method, f"{context}.role invalid: {role!r}.")
 
         parsed_owner: str | MatlabUnresolvedOwner
-        if keys == resolved_keys:
+        if keys == _RESOLVED_REFERENCE_SITE_KEYS:
             owner_id = item["ownerId"]
             if not isinstance(owner_id, str):
                 raise proto_err(method, f"{context}.ownerId must be a string.")
