@@ -4,9 +4,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast, get_args
+from typing import TYPE_CHECKING, Any, TypeVar, cast, get_args
 
 from solidlsp import ls_types
 from solidlsp.language_servers.matlab_diagnostics import MatlabFileDiagnostics
@@ -34,6 +34,9 @@ from solidlsp.symbol_source import SymbolSourceSnapshot, SymbolSourceVerifier, V
 
 if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+
+
+_SiteResult = TypeVar("_SiteResult")
 
 
 @dataclass(kw_only=True)
@@ -341,7 +344,12 @@ class MatlabFieldAnalysisDecoder:
             contexts.append(_BoundContext(source=source, context=context))
         return contexts
 
-    def _resolve_site(self, item: dict[str, Any], label: str) -> FieldSite | None:
+    def _resolve_site(
+        self,
+        item: dict[str, Any],
+        label: str,
+        create: Callable[[FieldSiteContext, ls_types.Range], _SiteResult],
+    ) -> _SiteResult | None:
         context_id = item["contextId"]
         if type(context_id) is not int or not 0 <= context_id < len(self._contexts) or context_id > self._next_context_id:
             raise SolidLSPException(f"Invalid {self._method} response: invalid contextId in {label}.")
@@ -354,7 +362,7 @@ class MatlabFieldAnalysisDecoder:
             self._dropped_locations.append(bound)
             return None
         bound.source.ranges.append(location)
-        return FieldSite(context=bound.context, range=location)
+        return create(bound.context, location)
 
     def admit_shape_source(self, source_id: int) -> bool:
         """Register a contributing revision even when it has no sampled sites."""
@@ -364,7 +372,11 @@ class MatlabFieldAnalysisDecoder:
         """Resolve one sampled shape site or account for its exclusion."""
         if not isinstance(raw, dict) or raw.keys() != {"contextId", "range"}:
             raise SolidLSPException(f"Invalid {self._method} response: malformed site in {label}.")
-        return self._resolve_site(cast(dict[str, Any], raw), label)
+        return self._resolve_site(
+            cast(dict[str, Any], raw),
+            label,
+            lambda context, location: FieldSite(context=context, range=location),
+        )
 
     def _parse_occurrences(self, raw_items: object, label: str) -> tuple[list[_UsageSiteEvidence], int]:
         if not isinstance(raw_items, list):
@@ -379,9 +391,18 @@ class MatlabFieldAnalysisDecoder:
             origin = item.get("originLabel")
             if not isinstance(role, str) or role not in self._VALID_MATCH_ROLES or ("originLabel" in item and not isinstance(origin, str)):
                 raise SolidLSPException(f"Invalid {self._method} response: invalid match role or origin in {label}.")
-            site = self._resolve_site(item, label)
+            site = self._resolve_site(
+                item,
+                label,
+                lambda context, location, role=role, origin=origin: _UsageSiteEvidence(
+                    context=context,
+                    range=location,
+                    match_role=role,
+                    origin_label=origin,
+                ),
+            )
             if site is not None:
-                sites.append(_UsageSiteEvidence(context=site.context, range=site.range, match_role=role, origin_label=origin))
+                sites.append(site)
         return sites, len(raw_items) - len(sites)
 
     _GLOBAL_CAUSES = frozenset({"workspace_discovery", "release_unavailable", "failed_files", "skipped_files", "field_limit"})
