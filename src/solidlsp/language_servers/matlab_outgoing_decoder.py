@@ -182,6 +182,31 @@ class _OutgoingCallerSelection:
     prototype_id: str | None
 
 
+class _FirstUseIndex:
+    """Bounds, first-use and complete-coverage rules for one response-level ID table."""
+
+    __slots__ = ("_first_use_error", "_incomplete_error", "_next")
+
+    def __init__(self, first_use_error: str, incomplete_error: str) -> None:
+        self._first_use_error = first_use_error
+        self._incomplete_error = incomplete_error
+        self._next = 0
+
+    def validate(self, candidate: object, table_size: int, method: str, context: str) -> None:
+        if type(candidate) is not int or not (0 <= candidate < table_size):
+            raise proto_err(method, f"{context} out of bounds: {candidate!r}.")
+
+    def accept(self, candidate: int, method: str) -> None:
+        if candidate > self._next:
+            raise proto_err(method, self._first_use_error)
+        if candidate == self._next:
+            self._next += 1
+
+    def require_complete(self, table_size: int, method: str) -> None:
+        if self._next != table_size:
+            raise proto_err(method, self._incomplete_error)
+
+
 class MatlabOutgoingResponseDecoder:
     """Decode outgoing responses and shared external/candidate records without applying project policy."""
 
@@ -526,8 +551,14 @@ class MatlabOutgoingResponseDecoder:
         callee_count: int,
         issue_count: int,
     ) -> tuple[_ParsedOutgoingCallSite, ...]:
-        next_callee_id = 0
-        next_issue_id = 0
+        callee_ids = _FirstUseIndex(
+            "calleeIds must be assigned in first-use order.",
+            "every callee row must have at least one referring edge.",
+        )
+        issue_ids = _FirstUseIndex(
+            "issueIds must be assigned in first-use order.",
+            "every issue row must have at least one referring site.",
+        )
         parsed_sites: list[_ParsedOutgoingCallSite] = []
         for idx, raw_site in enumerate(raw_sites):
             if not isinstance(raw_site, dict):
@@ -558,16 +589,12 @@ class MatlabOutgoingResponseDecoder:
                     callee_id = edge_obj["calleeId"]
                     edge_kind = edge_obj["edgeKind"]
                     is_virtual = edge_obj["isVirtualDispatch"]
-                    if type(callee_id) is not int or not (0 <= callee_id < callee_count):
-                        raise proto_err(method, f"{edge_context}.calleeId out of bounds: {callee_id!r}.")
+                    callee_ids.validate(callee_id, callee_count, method, f"{edge_context}.calleeId")
                     if not isinstance(edge_kind, str) or edge_kind not in _VALID_OUTGOING_EDGE_KINDS:
                         raise proto_err(method, f"{edge_context}.edgeKind invalid: {edge_kind!r}.")
                     if type(is_virtual) is not bool:
                         raise proto_err(method, f"{edge_context}.isVirtualDispatch must be bool.")
-                    if callee_id > next_callee_id:
-                        raise proto_err(method, "calleeIds must be assigned in first-use order.")
-                    if callee_id == next_callee_id:
-                        next_callee_id += 1
+                    callee_ids.accept(callee_id, method)
                     parsed_edges.append(
                         _ParsedCallEdge(
                             callee_id=callee_id,
@@ -580,18 +607,12 @@ class MatlabOutgoingResponseDecoder:
                 if site_obj.keys() != _UNRESOLVED_SITE_KEYS:
                     raise proto_err(method, f"sites[{idx}] unresolved keys {sorted(site_obj.keys())} are invalid.")
                 issue_id = site_obj["issueId"]
-                if type(issue_id) is not int or not (0 <= issue_id < issue_count):
-                    raise proto_err(method, f"sites[{idx}].issueId out of bounds: {issue_id!r}.")
-                if issue_id > next_issue_id:
-                    raise proto_err(method, "issueIds must be assigned in first-use order.")
-                if issue_id == next_issue_id:
-                    next_issue_id += 1
+                issue_ids.validate(issue_id, issue_count, method, f"sites[{idx}].issueId")
+                issue_ids.accept(issue_id, method)
                 parsed_sites.append(_ParsedUnresolvedCallSite(range=site_range, expression=expression, issue_id=issue_id))
             else:
                 raise proto_err(method, f"sites[{idx}] must contain exactly one of 'edges' or 'issueId'.")
 
-        if next_callee_id != callee_count:
-            raise proto_err(method, "every callee row must have at least one referring edge.")
-        if next_issue_id != issue_count:
-            raise proto_err(method, "every issue row must have at least one referring site.")
+        callee_ids.require_complete(callee_count, method)
+        issue_ids.require_complete(issue_count, method)
         return tuple(parsed_sites)
