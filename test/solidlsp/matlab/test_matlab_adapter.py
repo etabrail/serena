@@ -452,7 +452,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 53}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 54}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -800,9 +800,9 @@ def _v6_symbol_entity(
 
 def _reference_site(owner_id: str, line: int = 0, *, role: str = "identifier") -> dict[str, Any]:
     return {
-        "range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": 3}},
+        "span": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": 3}},
         "role": role,
-        "owner": {"kind": "entity", "entityId": owner_id},
+        "ownerId": owner_id,
     }
 
 
@@ -966,8 +966,18 @@ def test_matlab_reference_groups_require_exact_target_and_owner_coverage_before_
         "owner": {"kind": "entity", "entityId": "e1"},
     }
     missing_role_site = {
-        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
-        "owner": {"kind": "entity", "entityId": "e1"},
+        "span": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
+        "ownerId": "e1",
+    }
+    missing_owner_site = {
+        "span": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
+        "role": "identifier",
+    }
+    both_owners_site = {**_reference_site("e1"), "ownerReason": "Ambiguous owner."}
+    blank_owner_reason_site = {
+        "span": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
+        "role": "identifier",
+        "ownerReason": " ",
     }
     for files in (
         [caller_group],
@@ -975,12 +985,15 @@ def test_matlab_reference_groups_require_exact_target_and_owner_coverage_before_
         [target_group, {**caller_group, "sites": [_reference_site("e0")]}],
         [target_group, {**caller_group, "sites": [{**_reference_site("e1"), "uri": caller.as_uri()}]}],
         [target_group, caller_group, {"revision": _v6_closed_source(root / "unused.m"), "entities": [], "sites": []}],
-        # v39, mixed, missing/invalid-role, and duplicate-range sites are protocol errors even in an ignored file
+        # v53, mixed, missing/invalid-role, and duplicate-range sites are protocol errors even in an ignored file
         [target_group, {**caller_group, "sites": [legacy_site]}],
         [target_group, {**caller_group, "sites": [{**_reference_site("e1"), "source": "identifier", "isDeclaration": False}]}],
         [target_group, {**caller_group, "sites": [{**_reference_site("e1"), "isDeclaration": False}]}],
         [target_group, {**caller_group, "sites": [{**_reference_site("e1"), "source": "identifier"}]}],
         [target_group, {**caller_group, "sites": [missing_role_site]}],
+        [target_group, {**caller_group, "sites": [missing_owner_site]}],
+        [target_group, {**caller_group, "sites": [both_owners_site]}],
+        [target_group, {**caller_group, "sites": [blank_owner_reason_site]}],
         [target_group, {**caller_group, "sites": [_reference_site("e1", role="other")]}],
         [target_group, {**caller_group, "sites": [_reference_site("e1"), _reference_site("e1")]}],
     ):
@@ -1593,9 +1606,9 @@ def test_matlab_reference_owner_coverage_matches_sites(tmp_path: pathlib.Path) -
     caller = root / "caller.m"
     caller.write_bytes(b"foo();\n")
     site = {
-        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
+        "span": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
         "role": "identifier",
-        "owner": {"kind": "unresolved", "reason": "No unique enclosing symbol."},
+        "ownerReason": "No unique enclosing symbol.",
     }
     response = {
         "outcome": "analyzed",

@@ -489,10 +489,12 @@ def test_runtime_matlab_reference_files(tmp_path: pathlib.Path) -> None:
         )
         assert result["outcome"] == "analyzed"
         assert result["limitations"] == []
+        assert all(set(site) == {"span", "role", "ownerId"} for group in result["files"] for site in group["sites"])
+        entity_ids = {entity["id"] for group in result["files"] for entity in group["entities"]}
+        assert all(site["ownerId"] in entity_ids for group in result["files"] for site in group["sites"])
         assert result["failedFiles"] == []
         assert result["skippedFiles"] == []
         assert result["unresolvedCandidates"] == []
-        assert all(site["owner"]["kind"] == "entity" for group in result["files"] for site in group["sites"])
         assert [(PathUtils.uri_to_path(f["revision"]["uri"]), len(f["sites"])) for f in result["files"]] == [
             (str(root / "callee.m"), 0),
             (str(root / "caller.m"), 50),
@@ -3808,9 +3810,9 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
                 "entities": [caller_ent],
                 "sites": [
                     {
-                        "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}},
+                        "span": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}},
                         "role": "identifier",
-                        "owner": {"kind": "entity", "entityId": "e_caller"},
+                        "ownerId": "e_caller",
                     }
                 ],
             },
@@ -3962,21 +3964,21 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
             with pytest.raises(SolidLSPException, match=f"Invalid {method} response"):
                 call(ls)
 
-    # 5. v45 through v52 peers are rejected in both directions; only exact v53 is accepted.
-    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 53
+    # 5. v45 through v53 peers are rejected in both directions; only exact v54 is accepted.
+    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 54
     client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
-    assert client_caps["experimental"] == {"matlabAnalysisProtocol": {"version": 53}}
-    for retired_version in (45, 46, 47, 48, 49, 50, 51, 52):
-        with pytest.raises(SolidLSPException, match="expected exact version 53"):
+    assert client_caps["experimental"] == {"matlabAnalysisProtocol": {"version": 54}}
+    for retired_version in (45, 46, 47, 48, 49, 50, 51, 52, 53):
+        with pytest.raises(SolidLSPException, match="expected exact version 54"):
             MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(
                 {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": retired_version}})},
                 index_workspace=True,
             )
     session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(
-        {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 53}})},
+        {"capabilities": _valid_protocol_capabilities(experimental={"matlabAnalysisProtocol": {"version": 54}})},
         index_workspace=True,
     )
-    assert session.version == 53
+    assert session.version == 54
 
 
 def test_matlab_both_hidden_ambiguity_reports_two_hidden_candidates(tmp_path: pathlib.Path) -> None:

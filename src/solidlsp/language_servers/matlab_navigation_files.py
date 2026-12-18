@@ -293,30 +293,32 @@ class MatlabNavigationFiles:
 
     @staticmethod
     def _parse_reference_site(raw_site: object, method: str, context: str) -> MatlabReferenceSite:
-        if not isinstance(raw_site, dict) or set(raw_site.keys()) != {"range", "role", "owner"}:
+        if not isinstance(raw_site, dict):
             raise proto_err(method, f"{context} does not match the expected site keys.")
         item = cast(dict[str, Any], raw_site)
+        keys = set(item)
+        resolved_keys = {"span", "role", "ownerId"}
+        unresolved_keys = {"span", "role", "ownerReason"}
+        if keys != resolved_keys and keys != unresolved_keys:
+            raise proto_err(method, f"{context} does not match the expected site keys.")
         role = item["role"]
         if not isinstance(role, str) or role not in _VALID_OCCURRENCE_ROLES:
             raise proto_err(method, f"{context}.role invalid: {role!r}.")
 
-        raw_owner = item["owner"]
-        if not isinstance(raw_owner, dict):
-            raise proto_err(method, f"{context}.owner must be an object.")
-        owner = cast(dict[str, Any], raw_owner)
         parsed_owner: str | MatlabUnresolvedOwner
-        if owner.get("kind") == "entity" and set(owner.keys()) == {"kind", "entityId"} and isinstance(owner["entityId"], str):
-            parsed_owner = owner["entityId"]
-        elif owner.get("kind") == "unresolved" and set(owner.keys()) == {"kind", "reason"}:
-            reason = owner["reason"]
-            if not isinstance(reason, str) or not reason.strip():
-                raise proto_err(method, f"{context}.owner.reason must be a non-empty string.")
-            parsed_owner = MatlabUnresolvedOwner(reason=reason)
+        if keys == resolved_keys:
+            owner_id = item["ownerId"]
+            if not isinstance(owner_id, str):
+                raise proto_err(method, f"{context}.ownerId must be a string.")
+            parsed_owner = owner_id
         else:
-            raise proto_err(method, f"{context}.owner must identify an entity or explain unresolved ownership.")
+            reason = item["ownerReason"]
+            if not isinstance(reason, str) or not reason.strip():
+                raise proto_err(method, f"{context}.ownerReason must be a non-empty string.")
+            parsed_owner = MatlabUnresolvedOwner(reason=reason)
 
         return MatlabReferenceSite(
-            range=parse_range(item["range"], method, f"{context}.range"),
+            range=parse_range(item["span"], method, f"{context}.span"),
             role=cast(ReferenceRole, role),
             owner=parsed_owner,
         )
