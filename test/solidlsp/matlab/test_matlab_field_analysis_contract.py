@@ -538,19 +538,22 @@ class _ShapeCounts:
         if self.kind == "nested":
             fields = fields["inner"]["children"]
         node = fields["value"]
-        for key in ("producers", "readers", "existenceChecks"):
-            assert (key in node) == sampled
         if sampled:
+            expected_site_keys = {"producers", "existenceChecks" if self.kind == "check" else "readers"}
+            assert {key for key in ("producers", "readers", "existenceChecks") if key in node} == expected_site_keys
             if self.mode == "stale":
                 assert all(context["sourceId"] == 0 for context in data["siteContexts"])
             return
+        assert all(key not in node for key in ("producers", "readers", "existenceChecks"))
 
         # each source contributes all occurrences of the requested role
         role = {"producer": "producers", "check": "existenceChecks"}.get(self.kind, "readers")
         rows = node["omittedBySource"]
         uris = [data["sources"][row["sourceId"]]["uri"] for row in rows]
         assert uris == sorted(uris)
-        observed = {pathlib.Path(PathUtils.uri_to_path(uri)).name: row[role] for uri, row in zip(uris, rows, strict=True) if row[role]}
+        observed = {
+            pathlib.Path(PathUtils.uri_to_path(uri)).name: row.get(role, 0) for uri, row in zip(uris, rows, strict=True) if row.get(role, 0)
+        }
         expected = {"makeConfig.m": self.helper}
         if self.local:
             expected["consumer.m"] = self.local

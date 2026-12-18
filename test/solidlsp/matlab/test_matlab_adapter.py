@@ -452,7 +452,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 52}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 53}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -5158,7 +5158,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
             },
         ),
         (
-            "mixed_v52_site_form",
+            "mixed_v53_site_form",
             {**issue_base, "sites": [{**valid_unresolved_site, "edges": []}]},
         ),
         (
@@ -5469,7 +5469,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
         "non_first_use_issue_order": "issueIds must be assigned in first-use order",
         "legacy_v51_resolved_site": "resolved keys",
         "legacy_v51_unresolved_site": "exactly one of 'edges' or 'issueId'",
-        "mixed_v52_site_form": "resolved keys",
+        "mixed_v53_site_form": "resolved keys",
         "out_of_bounds_callee_id": "calleeId out of bounds",
         "bool_callee_id": "calleeId out of bounds",
         "unreferenced_callee_row": "at least one referring edge",
@@ -7243,11 +7243,7 @@ def test_struct_shape_counts_and_sampled_response_contracts(tmp_path: pathlib.Pa
     position = {"line": 0, "character": 0}
     field = {
         "produced": "always",
-        "consumed": "never",
-        "hasExistenceCheck": False,
-        "status": "complete",
-        "children": {},
-        "omittedBySource": [{"sourceId": 0, "producers": 1, "readers": 0, "existenceChecks": 0}],
+        "omittedBySource": [{"sourceId": 0, "producers": 1}],
     }
     counts = {
         "outcome": "analyzed",
@@ -7363,21 +7359,14 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
             "channel": {
                 "produced": "always",
                 "consumed": "required",
-                "hasExistenceCheck": False,
-                "status": "complete",
-                "producers": [],
-                "readers": [],
-                "existenceChecks": [],
                 "children": {
                     "cfoMax": {
                         "produced": "always",
                         "consumed": "required",
                         "hasExistenceCheck": True,
-                        "status": "complete",
                         "producers": [{"contextId": 0, "range": r0}],
                         "readers": [{"contextId": 1, "range": r0}],
                         "existenceChecks": [{"contextId": 2, "range": r0}],
-                        "children": {},
                     }
                 },
             }
@@ -7418,7 +7407,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     value["readers"] = [
         {"contextId": 1, "range": {"start": {"line": i, "character": 6}, "end": {"line": i, "character": 24}}} for i in range(3)
     ]
-    omission = {"sourceId": 1, "producers": 0, "readers": 1, "existenceChecks": 0}
+    omission = {"sourceId": 1, "readers": 1}
     value["omittedBySource"] = [omission]
     mock_server.send_request.return_value = with_omissions
     counted = ls.request_struct_shape_with_status(target, site_mode="sampled")
@@ -7769,12 +7758,8 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
             "produced": "always",
             "consumed": "required",
             "hasExistenceCheck": True,
-            "status": "complete",
             "truncatedByDepth": True,
             "producers": [{"contextId": 0, "range": r0}],
-            "readers": [],
-            "existenceChecks": [],
-            "children": {},
         }
     }
     mock_server.send_request.return_value = rollup_ok
@@ -7834,19 +7819,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
         ls.request_struct_shape_with_status(target, site_mode="sampled")
 
     # 7d. field-limit truncation requires a partial tree of 500 nodes
-    fields_500 = {
-        f"f{i}": {
-            "produced": "always",
-            "consumed": "never",
-            "hasExistenceCheck": False,
-            "status": "complete",
-            "producers": [],
-            "readers": [],
-            "existenceChecks": [],
-            "children": {},
-        }
-        for i in range(500)
-    }
+    fields_500: dict[str, dict[str, Any]] = {f"f{i}": {"produced": "always"} for i in range(500)}
     payload_500 = copy.deepcopy(empty_ok)
     payload_500["coverageCauses"] = [{"kind": "field_limit", "affects": ["produced", "consumed"]}]
     payload_500["fields"] = fields_500

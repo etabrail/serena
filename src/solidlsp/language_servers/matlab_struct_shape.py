@@ -80,8 +80,7 @@ class MatlabStructShapeDecoder:
         site_mode: StructShapeSiteMode,
     ) -> None:
         self._sampled = site_mode == "sampled"
-        self._required_keys = self._NODE_KEYS | self._SITE_KEYS if self._sampled else self._NODE_KEYS
-        self._allowed_keys = self._required_keys | {"truncatedByDepth", "omittedBySource"}
+        self._allowed_keys = self._NODE_KEYS | {"truncatedByDepth", "omittedBySource"} | (self._SITE_KEYS if self._sampled else frozenset())
         self._sources = sources
         self._max_depth = max_depth
         self._field_count = 0
@@ -116,13 +115,17 @@ class MatlabStructShapeDecoder:
         # register each contributor even when none of its sites were sampled
         seen: set[int] = set()
         for item in raw:
-            if not isinstance(item, dict) or item.keys() != {"sourceId", "producers", "readers", "existenceChecks"}:
+            if (
+                not isinstance(item, dict)
+                or "sourceId" not in item
+                or not item.keys() <= {"sourceId", "producers", "readers", "existenceChecks"}
+            ):
                 raise SolidLSPException(error)
             row = cast(dict[str, object], item)
             source_id = row["sourceId"]
             if type(source_id) is not int or source_id in seen:
                 raise SolidLSPException(error)
-            producers, readers, checks = row["producers"], row["readers"], row["existenceChecks"]
+            producers, readers, checks = row.get("producers", 0), row.get("readers", 0), row.get("existenceChecks", 0)
             if type(producers) is not int or type(readers) is not int or type(checks) is not int:
                 raise SolidLSPException(error)
             if min(producers, readers, checks) < 0 or producers + readers + checks == 0:
@@ -139,7 +142,7 @@ class MatlabStructShapeDecoder:
     def _parse_sites(self, node: dict[str, Any], role: str, omitted: int, path: str, *, allowed: bool, limit: int) -> _SiteGroup:
         """Account for every occurrence before filtering the requested samples."""
         label = f"{path}.{role}"
-        raw_sites = node[role] if self._sampled else []
+        raw_sites = node.get(role, []) if self._sampled else []
         if self._sampled and (not isinstance(raw_sites, list) or len(raw_sites) > limit or (omitted and len(raw_sites) < limit)):
             raise SolidLSPException(f"Invalid {self.RPC_NAME} response: invalid site sample for {label}.")
         count = len(raw_sites) + omitted
@@ -173,13 +176,13 @@ class MatlabStructShapeDecoder:
 
     def _parse_node(self, raw: object, path: tuple[str, ...]) -> StructShapeFieldNode:
         relative_path = ".".join(path)
-        if not isinstance(raw, dict) or not self._required_keys <= raw.keys() <= self._allowed_keys:
+        if not isinstance(raw, dict) or not raw.keys() <= self._allowed_keys:
             raise SolidLSPException(f"Invalid {self.RPC_NAME} response: unexpected field node keys at {relative_path!r}")
         node = cast(dict[str, Any], raw)
-        raw_produced = node["produced"]
-        raw_consumed = node["consumed"]
-        has_existence_check = node["hasExistenceCheck"]
-        raw_node_status = node["status"]
+        raw_produced = node.get("produced", "never")
+        raw_consumed = node.get("consumed", "never")
+        has_existence_check = node.get("hasExistenceCheck", False)
+        raw_node_status = node.get("status", "complete")
         if (
             not isinstance(raw_produced, str)
             or raw_produced not in self._VALID_PRESENCE
@@ -203,7 +206,7 @@ class MatlabStructShapeDecoder:
         checks = self._parse_sites(node, "existenceChecks", omitted.checks, relative_path, allowed=has_existence_check, limit=2)
         self._dropped_producers += producers.filtered_samples
         self._dropped_consumers += readers.filtered_samples + checks.filtered_samples
-        children = self._parse_fields(node["children"], path)
+        children = self._parse_fields(node.get("children", {}), path)
         self._has_partial_node |= raw_node_status == "partial"
         filtered = self._dropped_producers + self._dropped_consumers > before
         effective_node_status: FieldPathCompletenessStatus = "partial" if filtered or raw_node_status == "partial" else "complete"

@@ -980,9 +980,9 @@ Supported settings:
 
 #### MATLAB
 
-Use a MATLAB Language Server build that implements exactly version 52 of `experimental.matlabAnalysisProtocol`.
-Both peers reject versions 45, 46, 47, 48, 49, 50 and 51.
-Outgoing-call responses store unresolved issue evidence once per response and reference it from each physical site; only matched v52 peers are supported.
+Use a MATLAB Language Server build that implements exactly version 53 of `experimental.matlabAnalysisProtocol`.
+Both peers reject versions 45, 46, 47, 48, 49, 50, 51 and 52.
+Outgoing-call responses store unresolved issue evidence once per response and reference it from each physical site. Struct-shape nodes use sparse defaults for metadata, child maps, sampled roles, and omission counts; Serena restores the complete Python result. Only matched v53 peers are supported.
 Rename refusals report caller-site captures as `RenameSiteConflict` (`site_conflict` with an exact range and `cause`) and destination shadowing as `RenameDestinationConflict` (`destination_conflict` with a `cause` and no range), counting each physical call site and destination once per rename attempt. Exact and wildcard import precedence is resolved once per scope; independent scopes in the same file keep their own findings in server emission order.
 Both peers require Node.js `>=26.0.0`; Serena verifies `node --version` before launching the server and rejects older releases.
 Update both checkouts together and run `npm run package` in the server checkout.
