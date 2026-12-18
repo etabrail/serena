@@ -1039,12 +1039,13 @@ def _make_stable_field_scenario(case: _FieldBindingScenario) -> _StableFieldScen
 
 def _assert_expected_sites(sites: list[Any], expected: tuple[_SiteExpectation, ...]) -> None:
     """Check ordered site start positions and, when specified, conditional flags."""
-    if expected and len(expected[0]) == 3:
-        actual_with_cond = [(site.range["start"]["line"], site.range["start"]["character"], site.context.conditional) for site in sites]
-        assert actual_with_cond == list(expected)
-        return
-    actual_positions = [(site.range["start"]["line"], site.range["start"]["character"]) for site in sites]
-    assert actual_positions == list(expected)
+    assert len(sites) == len(expected)
+    for site, exp in zip(sites, expected, strict=True):
+        start = site.range["start"]
+        if len(exp) == 3:
+            assert (start["line"], start["character"], site.context.conditional) == exp
+        else:
+            assert (start["line"], start["character"]) == exp
 
 
 def _check_stable_field_result(
@@ -1128,6 +1129,13 @@ def _check_stable_field_result(
         assert value.producers == []
         assert value.readers == []
         assert value.existence_checks == []
+        if shape.rendered_reader_columns is not None:
+            rendered_counts = LspStructShape(result, LspStructShapeRenderer(MagicMock(), 10_000)).represent()
+            counts_json = json.loads(rendered_counts)
+            assert "site_contexts" not in counts_json
+            field_json = counts_json["fields"][shape.field_name]
+            assert "readers" not in field_json
+            assert field_json["reader_count"] == len(shape.rendered_reader_columns)
     else:
         if shape.producers is not None:
             _assert_expected_sites(value.producers, shape.producers)
