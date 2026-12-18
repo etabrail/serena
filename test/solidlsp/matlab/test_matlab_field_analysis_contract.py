@@ -28,6 +28,13 @@ from solidlsp.settings import SolidLSPSettings
 _FieldRequest = Literal["field_path"] | StructShapeSiteMode
 
 
+@dataclass(frozen=True)
+class _FieldBindingScenario:
+    """Visibility of a same-named private setfield helper in the paired harness."""
+
+    visibility: Literal["builtin", "admitted", "hidden"]
+
+
 class _ScriptedMatlabTransport(LanguageServerInterface):
     """Minimal transport double replacing only I/O while keeping real send_request retry logic."""
 
@@ -649,6 +656,44 @@ def _request_resolved_throw_analysis(
         return ls.request_struct_shape_with_status(_capture_target(ls, "src/consumer.m", 6, 4), max_depth=4, site_mode=operation)
 
 
+def _check_field_binding_result(
+    result: FieldPathUsagesResult | StructShapeResult,
+    operation: _FieldRequest,
+    scenario: _FieldBindingScenario,
+) -> None:
+    """Check producer identity, shape fields and filtered evidence for one bound-call case."""
+    hidden = scenario.visibility == "hidden"
+    expected_status = "partial" if hidden else "complete"
+    assert result.status == expected_status
+    assert result.coverage.filtered_occurrence_count == (1 if hidden else 0)
+    assert result.coverage.causes == ()
+
+    if operation == "field_path":
+        assert isinstance(result, FieldPathUsagesResult)
+        expected_producers = [] if hidden else [1]
+        assert [site.range["start"]["line"] for site in result.producers] == expected_producers
+        assert [site.range["start"]["line"] for site in result.readers] == [3]
+        if scenario.visibility == "admitted":
+            assert result.producers[0].context.relative_path.replace("\\", "/") == "src/private/setfield.m"
+            assert result.producers[0].snippet == "s.x = val;"
+        elif scenario.visibility == "builtin":
+            assert result.producers[0].context.relative_path.replace("\\", "/") == "src/consumer.m"
+        return
+
+    assert isinstance(result, StructShapeResult)
+    assert set(result.fields) == ({"x"} if scenario.visibility != "builtin" else {"x", "y"})
+    value = result.fields["x"]
+    assert value.produced == "always"
+    assert value.producer_count == 1
+    assert value.reader_count == 1
+    if operation == "counts":
+        assert value.producers == value.readers == []
+    else:
+        expected_producers = [] if hidden else [1]
+        assert [site.range["start"]["line"] for site in value.producers] == expected_producers
+        assert [site.range["start"]["line"] for site in value.readers] == [3]
+
+
 def _run_paired_field_scenarios(
     operation: _FieldRequest,
     tmp_path: pathlib.Path,
@@ -658,6 +703,7 @@ def _run_paired_field_scenarios(
     counts: _ShapeCounts | None = None,
     coverage_case: _FieldCoverageCase | None = None,
     resolved_throw: bool | None = None,
+    binding_case: _FieldBindingScenario | None = None,
     scenario_group: Literal["budget", "replace_target", "before_verification", "before_render"] = "budget",
 ) -> None:
     replace_target = scenario_group == "replace_target"
@@ -756,6 +802,14 @@ def _run_paired_field_scenarios(
     if counts is not None:
         consumer_src, helper_v0 = counts.sources()
 
+    if binding_case is not None:
+        consumer_src = "function v = consumer()\ns = struct('x',1);\ns = setfield(s,'y',2);\nv = s.x;\nend\n"
+        helper_v0 = (
+            "function s = setfield(s,key,val)\ns.x = val;\nend\n"
+            if binding_case.visibility != "builtin"
+            else "function unrelated()\ndisp('unrelated');\nend\n"
+        )
+
     if resolved_throw is not None:
         consumer_src = (
             "function v = consumer(cond)\n"
@@ -789,6 +843,7 @@ def _run_paired_field_scenarios(
         or coverage_case is not None
         or counts is not None
         or resolved_throw is not None
+        or binding_case is not None
     ):
         scenarios = [next(s for s in scenarios if s["name"] == "stable")]
 
@@ -802,11 +857,16 @@ def _run_paired_field_scenarios(
 
         consumer_file = src_dir / "consumer.m"
         helper_dir = src_dir / "a" if counts is not None and counts.mode == "first" else src_dir
+        if binding_case is not None:
+            helper_dir = src_dir / "private"
         dot_folder = counts is not None and counts.dot_folder
         if dot_folder:
             helper_dir = repo_root / "..data"
         helper_dir.mkdir(exist_ok=True)
-        helper_name = "makeConfig" if resolved_throw is None else ("error" if resolved_throw else "unrelated")
+        if binding_case is not None:
+            helper_name = "unrelated" if binding_case.visibility == "builtin" else "setfield"
+        else:
+            helper_name = "makeConfig" if resolved_throw is None else ("error" if resolved_throw else "unrelated")
         helper_file = helper_dir / f"{helper_name}.m"
         consumer_file.write_bytes(consumer_src.encode("utf-8"))
         helper_file.write_bytes(helper_v0.encode("utf-8"))
@@ -850,7 +910,12 @@ def _run_paired_field_scenarios(
         )
         launcher_path.write_text(launcher_source, encoding="utf-8")
 
-        exclude_helper = site_case == "excluded_helper" or coverage_case is not None or (counts is not None and counts.exclude_helper)
+        exclude_helper = (
+            site_case == "excluded_helper"
+            or coverage_case is not None
+            or (counts is not None and counts.exclude_helper)
+            or (binding_case is not None and binding_case.visibility == "hidden")
+        )
         ls = MatlabLanguageServer(
             LanguageServerConfig(
                 ls_id=LanguageServerId.MATLAB,
@@ -874,7 +939,18 @@ def _run_paired_field_scenarios(
         try:
             ls.start()
             try:
-                if resolved_throw is not None:
+                if binding_case is not None:
+                    target = _capture_target(
+                        ls,
+                        "src/consumer.m",
+                        3,
+                        6 if operation == "field_path" else 4,
+                    )
+                    if operation == "field_path":
+                        result = ls.request_field_path_usages_with_status(target, include_snippets=True)
+                    else:
+                        result = ls.request_struct_shape_with_status(target, max_depth=4, site_mode=operation)
+                elif resolved_throw is not None:
                     result = _request_resolved_throw_analysis(ls, operation, consumer_file)
                 elif counts is not None:
                     assert operation != "field_path"
@@ -933,7 +1009,11 @@ def _run_paired_field_scenarios(
         )
         if isinstance(result, StructShapeResult):
             assert result.site_mode == operation
-        if resolved_throw is not None:
+        if binding_case is not None:
+            assert caught_exc is None, f"Unexpected exception {caught_exc!r}; stats={stats_summary}"
+            assert result is not None
+            _check_field_binding_result(result, operation, binding_case)
+        elif resolved_throw is not None:
             assert caught_exc is None, f"Unexpected exception {caught_exc!r}; stats={stats_summary}"
             assert result is not None
             expected_producers = [1, 4] if resolved_throw else [1]
@@ -1043,6 +1123,21 @@ def test_runtime_matlab_resolved_throw_reachability(
 ) -> None:
     """Let the selected error implementation decide whether the write after stopHere is reachable."""
     _run_paired_field_scenarios(operation, tmp_path, resolved_throw=has_override)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [_FieldBindingScenario("builtin"), _FieldBindingScenario("admitted"), _FieldBindingScenario("hidden")],
+    ids=lambda scenario: scenario.visibility,
+)
+@pytest.mark.parametrize("operation", ["field_path", "sampled", "counts"])
+def test_runtime_matlab_field_call_binding(
+    operation: _FieldRequest,
+    scenario: _FieldBindingScenario,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Bind setfield through stdio before applying its built-in field semantics."""
+    _run_paired_field_scenarios(operation, tmp_path, binding_case=scenario)
 
 
 def test_runtime_matlab_field_path_attempt_budget(tmp_path: pathlib.Path) -> None:
