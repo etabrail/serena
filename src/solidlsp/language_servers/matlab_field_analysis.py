@@ -51,6 +51,7 @@ class _FieldFile:
         snippets: dict[int, str] = {}
         cached_line = -1
         text = ""
+        ascii_line = False
         encoded = b""
         for location in self.ranges:
             for pos in (location["start"], location["end"]):
@@ -59,14 +60,19 @@ class _FieldFile:
                     # A single struct constructor can have hundreds of sites on one line.
                     if line != cached_line:
                         text = view.analysis_line(line)
-                        encoded = text.encode("utf-16-le")
+                        ascii_line = text.isascii()
+                        encoded = b"" if ascii_line else text.encode("utf-16-le")
                         cached_line = line
-                    offset = 2 * col
-                    if offset > len(encoded):
-                        raise InvalidTextLocationError("column past the end of the line")
-                    # A character boundary cannot start on a low surrogate.
-                    if offset < len(encoded) and 0xDC00 <= int.from_bytes(encoded[offset : offset + 2], "little") <= 0xDFFF:
-                        raise InvalidTextLocationError("column splits a UTF-16 surrogate pair")
+                    if ascii_line:
+                        if col > len(text):
+                            raise InvalidTextLocationError("column past the end of the line")
+                    else:
+                        offset = 2 * col
+                        if offset > len(encoded):
+                            raise InvalidTextLocationError("column past the end of the line")
+                        # A character boundary cannot start on a low surrogate.
+                        if offset < len(encoded) and 0xDC00 <= int.from_bytes(encoded[offset : offset + 2], "little") <= 0xDFFF:
+                            raise InvalidTextLocationError("column splits a UTF-16 surrogate pair")
                 except (StaleSymbolSourceError, InvalidTextLocationError) as exc:
                     raise SolidLSPException(f"Invalid {method} response: invalid UTF-16 position ({line}, {col}): {exc}") from exc
                 if include_snippets and pos is location["start"]:
