@@ -1660,9 +1660,12 @@ class SolidLanguageServer(ABC):
         end_line: int,
         min_severity: int,
     ) -> list[ls_types.Diagnostic]:
-        diagnostics = [d for d in diagnostics if cls._diagnostic_matches_range(d, start_line, end_line)]
-        diagnostics = [d for d in diagnostics if cls._diagnostic_matches_min_severity(d, min_severity)]
-        return diagnostics
+        return [
+            diagnostic
+            for diagnostic in diagnostics
+            if cls._diagnostic_matches_range(diagnostic, start_line, end_line)
+            and cls._diagnostic_matches_min_severity(diagnostic, min_severity)
+        ]
 
     def _validate_text_document_diagnostics_request(
         self,
