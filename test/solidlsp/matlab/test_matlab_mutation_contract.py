@@ -31,7 +31,7 @@ from solidlsp.ls import (
 )
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import PathUtils
-from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
+from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType, LSPErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import BoundNameTarget, BoundPositionTarget, NavigationPosition, NavigationRange
 from test.solidlsp.matlab.contract_fixtures import MatlabContractFixture
@@ -681,6 +681,115 @@ def test_runtime_matlab_mutation_sibling_workspace_root(tmp_path: Path) -> None:
     stats = json.loads(stats_path.read_text(encoding="utf-8"))
     assert stats["rpcCounts"] == {"matlab/planMutation": 1}
     assert stats["planningAttempts"] == [1]
+
+
+def test_runtime_matlab_mutation_committed_class_folder_move(tmp_path: Path) -> None:
+    """Commit a class-folder move with one watcher/sync view and reusable destination indexes."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    root = tmp_path / "repo"
+    old_dir = root / "@Solo"
+    old_dir.mkdir(parents=True)
+    old_class = old_dir / "Solo.m"
+    old_method = old_dir / "helper.m"
+    sibling_dir = root / "@Solo2"
+    sibling_dir.mkdir()
+    sibling_class = sibling_dir / "Solo2.m"
+    class_source = "classdef Solo\n    methods (Static)\n        out = helper()\n    end\nend\n"
+    method_source = "function out = helper()\n    out = 1;\nend\n"
+    sibling_source = "classdef Solo2\nend\n"
+    old_class.write_bytes(class_source.encode())
+    old_method.write_bytes(method_source.encode())
+    sibling_class.write_bytes(sibling_source.encode())
+    new_dir = root / "@Fresh"
+    new_class = new_dir / "Fresh.m"
+    new_method = new_dir / "helper.m"
+
+    ls, stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload={
+            "workspaceRootUri": root.as_uri(),
+            "indexWorkspace": True,
+            "files": [
+                {
+                    "uri": old_class.as_uri(),
+                    "source": class_source,
+                    "classDefFolder": old_dir.as_uri(),
+                    "lifecycleState": "closed",
+                },
+                {
+                    "uri": old_method.as_uri(),
+                    "source": method_source,
+                    "classDefFolder": old_dir.as_uri(),
+                    "isExternalClassMethod": True,
+                    "lifecycleState": "closed",
+                },
+                {
+                    "uri": sibling_class.as_uri(),
+                    "source": sibling_source,
+                    "classDefFolder": sibling_dir.as_uri(),
+                    "lifecycleState": "closed",
+                },
+            ],
+            "pathMap": {"Solo": old_class.as_uri(), "Solo2": sibling_class.as_uri(), "Fresh": new_class.as_uri()},
+        },
+        stdio_harness=harness,
+        server_package_json=package,
+    )
+    try:
+        ls.start()
+        api = _make_navigation_api(ls)
+        project = api._get_project()
+        project.language_server_manager = None
+        project.project_config.encoding = "utf-8"
+        editor = api._create_ls_code_editor()
+        mutations = ls.get_authoritative_mutations()
+
+        plan = mutations.plan_rename(editor._bind_mutation_target(ls, "@Solo/Solo.m", "Solo"), "Fresh")
+        assert isinstance(plan, MutationPlan), plan
+        editor._apply_workspace_edit_plan(ls, plan)
+
+        assert not old_dir.exists()
+        assert new_class.read_text(encoding="utf-8") == class_source.replace("Solo", "Fresh")
+        assert new_method.read_text(encoding="utf-8") == method_source
+        assert sibling_class.read_text(encoding="utf-8") == sibling_source
+
+        # Bind and plan at the moved class and method to exercise their fresh indexed layout.
+        fresh_class = editor._bind_mutation_target(ls, "@Fresh/Fresh.m", "Fresh")
+        assert isinstance(mutations.plan_rename(fresh_class, "FreshAgain"), MutationPlan)
+        fresh_method = editor._bind_mutation_target(ls, "@Fresh/helper.m", "helper")
+        assert isinstance(mutations.plan_rename(fresh_method, "helperAgain"), MutationPlan)
+    finally:
+        ls.stop()
+
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    assert stats["rpcCounts"] == {
+        "matlab/planMutation": 3,
+        "matlab/validatePlanFreshness": 1,
+        "matlab/syncAfterWorkspaceMutation": 1,
+    }
+    assert len(stats["watchedFileBatches"]) == 1
+    events = stats["watchedFileBatches"][0]
+    event_rank = {FileChangeType.Deleted: 0, FileChangeType.Created: 1, FileChangeType.Changed: 2}
+    assert [event_rank[event["type"]] for event in events] == sorted(event_rank[event["type"]] for event in events)
+    event_paths = [Path(PathUtils.uri_to_path(event["uri"])) for event in events]
+    assert (old_dir / "Fresh.m") not in event_paths  # absent before and after: no intermediate destination event
+    assert sibling_class not in event_paths
+    assert event_paths.count(old_class) == 1 and event_paths.count(old_method) == 1
+    assert event_paths.count(new_class) == 1 and event_paths.count(new_method) == 1
+    assert stats["syncMutationUris"] == [list(dict.fromkeys(event["uri"] for event in events))]
+    assert len(stats["syncEligibleFileKeys"]) == 1
+    eligible_keys = stats["syncEligibleFileKeys"][0]
+    assert any(str(new_class).casefold() in key.casefold() for key in eligible_keys)
+    assert any(str(new_method).casefold() in key.casefold() for key in eligible_keys)
+    assert not any(str(old_class).casefold() in key.casefold() for key in eligible_keys)
+    assert not any(str(old_method).casefold() in key.casefold() for key in eligible_keys)
+    assert any(
+        any(str(new_class).casefold() in member.casefold() for member in contributions)
+        and any(str(new_method).casefold() in member.casefold() for member in contributions)
+        for class_contributions in stats["syncClassContributions"]
+        for contributions in class_contributions.values()
+    )
 
 
 @pytest.mark.parametrize("case", ["rename", "safeDelete", "reject-legacy-token", "immutable-ops"])

@@ -505,6 +505,16 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         executed_operations: list[str] = field(default_factory=list)
         changed_uris: list[str] = field(default_factory=list)
 
+    @dataclass(frozen=True)
+    class _FinalStateEvent:
+        uri: str
+        change_type: FileChangeType
+
+    @dataclass(frozen=True)
+    class _FinalStateChanges:
+        events: tuple["LanguageServerCodeEditor._FinalStateEvent", ...]
+        changed_uris: tuple[str, ...]
+
     def _get_allowed_roots(self, lang_server: SolidLanguageServer | None) -> list[str]:
         roots: list[str] = [os.path.realpath(self.project_root)]
         seen = {os.path.normcase(roots[0])}
@@ -857,37 +867,44 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
     def _derive_final_state_events(
         cls,
         initial_path_state: dict[str, tuple[str, Literal["absent", "file", "dir"]]],
-    ) -> tuple[list[str], list[str], list[str]]:
+    ) -> "LanguageServerCodeEditor._FinalStateChanges":
         """
-        Derives exact (deleted_uris, created_uris, changed_uris) strictly by comparing
-        initial vs. final exact-case disk kind (``absent``, ``file``, ``dir``):
-        - absent -> absent: no event
-        - absent -> file|dir: Created
-        - file|dir -> absent: Deleted
-        - file <-> dir replacement: Deleted + Created
-        - file -> file: Changed
-        - dir -> dir: no event (descendants tracked individually)
+        Derives ordered watcher events and distinct synchronization URIs from one exact-case
+        initial/final disk-kind comparison. File <-> directory replacement emits both
+        Deleted and Created with one synchronization URI.
         """
-        deleted_uris: list[str] = []
-        created_uris: list[str] = []
-        changed_uris: list[str] = []
+        deleted_events: list[LanguageServerCodeEditor._FinalStateEvent] = []
+        created_events: list[LanguageServerCodeEditor._FinalStateEvent] = []
+        changed_events: list[LanguageServerCodeEditor._FinalStateEvent] = []
+        seen_events: set[tuple[str, int]] = set()
         dir_cache: dict[str, set[str]] = {}
+
+        def add_event(events: list[LanguageServerCodeEditor._FinalStateEvent], uri: str, change_type: FileChangeType) -> None:
+            key = (uri, int(change_type))
+            if key not in seen_events:
+                seen_events.add(key)
+                events.append(LanguageServerCodeEditor._FinalStateEvent(uri, change_type))
+
         for lex_path, kind_before in initial_path_state.values():
             uri_lex = Path(lex_path).as_uri()
             kind_after = cls._exact_case_path_kind(lex_path, _dir_cache=dir_cache)
             if kind_before == "absent" and kind_after == "absent":
                 continue
             if kind_before == "absent" and kind_after != "absent":
-                created_uris.append(uri_lex)
+                add_event(created_events, uri_lex, FileChangeType.Created)
             elif kind_before != "absent" and kind_after == "absent":
-                deleted_uris.append(uri_lex)
+                add_event(deleted_events, uri_lex, FileChangeType.Deleted)
             elif kind_before != kind_after:
-                # Same-path file <-> directory replacement: emit BOTH Deleted and Created
-                deleted_uris.append(uri_lex)
-                created_uris.append(uri_lex)
+                add_event(deleted_events, uri_lex, FileChangeType.Deleted)
+                add_event(created_events, uri_lex, FileChangeType.Created)
             elif kind_after == "file":
-                changed_uris.append(uri_lex)
-        return deleted_uris, created_uris, changed_uris
+                add_event(changed_events, uri_lex, FileChangeType.Changed)
+
+        events = (*deleted_events, *created_events, *changed_events)
+        return LanguageServerCodeEditor._FinalStateChanges(
+            events=events,
+            changed_uris=tuple(dict.fromkeys(event.uri for event in events)),
+        )
 
     @staticmethod
     def _restore_file_bytes_if_changed(target_path: str, orig_bytes: bytes) -> None:
@@ -927,12 +944,10 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         lang_server: SolidLanguageServer,
         mutated_abs_paths: set[Path],
         dir_prefixes: list[str],
-        deleted_uris: list[str],
-        created_uris: list[str],
-        changed_uris: list[str],
+        final_changes: "LanguageServerCodeEditor._FinalStateChanges",
         *,
         poll_lock_held: bool = False,
-    ) -> list[str]:
+    ) -> None:
         """
         Shared final-state synchronization sequence used on BOTH commit and rollback:
         1. Purge Serena raw/high-level symbol + diagnostic caches for all old/new paths.
@@ -942,24 +957,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         """
         lang_server.invalidate_caches_for_paths(mutated_abs_paths, dir_prefixes)
 
-        # Build single ordered watched-file batch: Deleted -> Created -> Changed
-        changes: list[FileEvent] = []
-        seen_events: set[tuple[str, int]] = set()
-        for uri in deleted_uris:
-            key = (uri, int(FileChangeType.Deleted))
-            if key not in seen_events:
-                seen_events.add(key)
-                changes.append({"uri": uri, "type": FileChangeType.Deleted})
-        for uri in created_uris:
-            key = (uri, int(FileChangeType.Created))
-            if key not in seen_events:
-                seen_events.add(key)
-                changes.append({"uri": uri, "type": FileChangeType.Created})
-        for uri in changed_uris:
-            key = (uri, int(FileChangeType.Changed))
-            if key not in seen_events:
-                seen_events.add(key)
-                changes.append({"uri": uri, "type": FileChangeType.Changed})
+        changes: list[FileEvent] = [{"uri": event.uri, "type": event.change_type} for event in final_changes.events]
 
         if changes and lang_server.is_running():
             lang_server.server.notify.did_change_watched_files({"changes": changes})
@@ -974,15 +972,13 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             else:
                 ls_manager.update_file_change_baseline(list(mutated_abs_paths))
 
-        all_changed_uris = list(dict.fromkeys([*deleted_uris, *created_uris, *changed_uris]))
-        sync_res = lang_server.sync_after_workspace_mutation(all_changed_uris)
+        sync_res = lang_server.sync_after_workspace_mutation(list(final_changes.changed_uris))
         if isinstance(sync_res, MutationSyncFailure):
             raise CommittedSyncFailedError(
                 executed_operations=[],
                 failed_uris=list(sync_res.failed_uris),
                 reason=sync_res.describe(),
             )
-        return all_changed_uris
 
     def _apply_workspace_edit_plan(
         self,
@@ -1725,15 +1721,13 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
 
                     if mutated_abs_paths or initial_path_state:
                         try:
-                            rb_deleted_uris, rb_created_uris, rb_changed_uris = self._derive_final_state_events(initial_path_state)
+                            rollback_changes = self._derive_final_state_events(initial_path_state)
                             rb_sync_paths = set(mutated_abs_paths) | {Path(lex_path) for lex_path, _ in initial_path_state.values()}
                             self._finalize_post_mutation_sync(
                                 lang_server=lang_server,
                                 mutated_abs_paths=rb_sync_paths,
                                 dir_prefixes=dir_prefixes,
-                                deleted_uris=rb_deleted_uris,
-                                created_uris=rb_created_uris,
-                                changed_uris=rb_changed_uris,
+                                final_changes=rollback_changes,
                                 poll_lock_held=has_poll_lock_ctx,
                             )
                         except BaseException as rb_sync_exc:
@@ -1825,19 +1819,15 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                                 f"Failed to finalize staging reservation {raw_staging!r}: {type(res_exc).__name__}: {res_exc}"
                             )
 
-                # 4. Post-commit final-state synchronization: derive watched-file events strictly by comparing
-                #    initial vs. actual final disk kind (handling absent/file/dir and file<->dir transitions).
-                commit_deleted_uris, commit_created_uris, commit_changed_uris = self._derive_final_state_events(initial_path_state)
-                derived_retry_uris = (
-                    list(dict.fromkeys([*commit_deleted_uris, *commit_created_uris, *commit_changed_uris])) or fallback_retry_uris
-                )
-                all_changed_uris = self._finalize_post_mutation_sync(
+                # 4. Post-commit final-state synchronization: publish and retry the same derived changes.
+                commit_changes = self._derive_final_state_events(initial_path_state)
+                derived_retry_uris = list(commit_changes.changed_uris) or fallback_retry_uris
+                all_changed_uris = list(commit_changes.changed_uris)
+                self._finalize_post_mutation_sync(
                     lang_server=lang_server,
                     mutated_abs_paths=fallback_sync_paths,
                     dir_prefixes=dir_prefixes,
-                    deleted_uris=commit_deleted_uris,
-                    created_uris=commit_created_uris,
-                    changed_uris=commit_changed_uris,
+                    final_changes=commit_changes,
                     poll_lock_held=has_poll_lock_ctx,
                 )
             except CommittedSyncFailedError as sync_err:
