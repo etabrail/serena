@@ -373,6 +373,61 @@ def test_transactional_applier_document_changes_precedence_additional_roots_and_
     project.language_server_manager.update_file_change_baseline.assert_called_once()
 
 
+def test_dense_rename_commits_ordered_batches_and_preserves_crlf_and_literals(tmp_path: pathlib.Path) -> None:
+    """Commit a dense two-file rename exactly as ordered by the server."""
+    declaration = tmp_path / "oldFn.m"
+    renamed_declaration = tmp_path / "betterName.m"
+    caller = tmp_path / "caller.m"
+    declaration.write_bytes(b"function oldFn()\r\nend\r\n")
+    caller_line = "x = '😀'; oldFn(); oldFn(); % oldFn"
+    caller.write_bytes((caller_line + "\r\n").encode("utf-8") * 25)
+
+    caller_edits = [
+        {
+            "range": {
+                "start": {"line": line, "character": character},
+                "end": {"line": line, "character": character + 5},
+            },
+            "newText": "betterName",
+        }
+        for line in range(25)
+        for character in (10, 19)
+    ]
+    edit: ls_types.WorkspaceEdit = {
+        "documentChanges": [
+            {
+                "textDocument": {"uri": declaration.as_uri(), "version": None},
+                "edits": [
+                    {
+                        "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 14}},
+                        "newText": "betterName",
+                    }
+                ],
+            },
+            {"textDocument": {"uri": caller.as_uri(), "version": None}, "edits": caller_edits},
+            {"kind": "rename", "oldUri": declaration.as_uri(), "newUri": renamed_declaration.as_uri()},
+        ]
+    }
+    ls, _server = _make_dummy_ls(tmp_path)
+    sync = MagicMock(return_value=MutationSynced(workspace_epoch=2, path_epoch=2))
+    ls.sync_after_workspace_mutation = sync  # type: ignore[method-assign]
+    editor, _project = _make_code_editor(tmp_path, ls)
+
+    result = editor._apply_workspace_edit_plan(ls, WorkspaceEditPlan(workspace_edit=edit))
+
+    assert result.executed_operations == [
+        f"edit:{declaration}",
+        f"edit:{caller}",
+        f"rename:{declaration}->{renamed_declaration}",
+    ]
+    assert renamed_declaration.read_bytes() == b"function betterName()\r\nend\r\n"
+    expected_line = "x = '😀'; betterName(); betterName(); % oldFn"
+    assert caller.read_bytes() == (expected_line + "\r\n").encode("utf-8") * 25
+    sync.assert_called_once()
+    synchronized_uris = sync.call_args.args[0]
+    assert set(synchronized_uris) == {declaration.as_uri(), renamed_declaration.as_uri(), caller.as_uri()}
+
+
 def test_transactional_applier_refuses_active_open_buffer_stale_plan_and_prewrite_hash_mismatch(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,

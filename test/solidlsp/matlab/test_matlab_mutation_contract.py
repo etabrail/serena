@@ -434,6 +434,71 @@ def test_runtime_matlab_mutation_transaction(tmp_path: Path, case: str) -> None:
     assert stats["rpcCounts"] == expected_calls
 
 
+def test_runtime_matlab_mutation_dense_rename_commit(tmp_path: Path) -> None:
+    """Commit dense per-file edit batches and resolve the renamed declaration after synchronization."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    root = tmp_path / "repo"
+    root.mkdir()
+    declaration = root / "oldFn.m"
+    renamed_declaration = root / "betterName.m"
+    caller = root / "caller.m"
+    declaration_source = "function oldFn()\r\nend\r\n"
+    caller_line = "x = '😀'; oldFn(); oldFn(); % oldFn"
+    caller_source = (caller_line + "\r\n") * 25
+    declaration.write_bytes(declaration_source.encode("utf-8"))
+    caller.write_bytes(caller_source.encode("utf-8"))
+
+    ls, stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload={
+            "workspaceRootUri": root.as_uri(),
+            "indexWorkspace": True,
+            "files": [
+                {"uri": declaration.as_uri(), "source": declaration_source, "lifecycleState": "closed"},
+                {"uri": caller.as_uri(), "source": caller_source, "lifecycleState": "closed"},
+            ],
+            "pathMap": {"oldFn": declaration.as_uri(), "betterName": renamed_declaration.as_uri()},
+        },
+        stdio_harness=harness,
+        server_package_json=package,
+    )
+    try:
+        ls.start()
+        api = _make_navigation_api(ls)
+        project = api._get_project()
+        project.language_server_manager = None
+        project.project_config.encoding = "utf-8"
+        editor = api._create_ls_code_editor()
+        mutations = ls.get_authoritative_mutations()
+
+        plan = mutations.plan_rename(editor._bind_mutation_target(ls, "oldFn.m", "oldFn"), "betterName")
+        assert isinstance(plan, MutationPlan), plan
+        changes = plan.workspace_edit["documentChanges"]
+        text_changes = [change for change in changes if "edits" in change]
+        edits_by_path = {Path(PathUtils.uri_to_path(change["textDocument"]["uri"])): change["edits"] for change in text_changes}
+        assert set(edits_by_path) == {declaration, caller}
+        assert len(edits_by_path[declaration]) == 1
+        assert len(edits_by_path[caller]) == 50
+        assert all(edit["newText"] == "betterName" for edits in edits_by_path.values() for edit in edits)
+        assert changes[-1]["kind"] == "rename"
+
+        editor._apply_workspace_edit_plan(ls, plan)
+
+        assert renamed_declaration.read_bytes() == b"function betterName()\r\nend\r\n"
+        expected_line = "x = '😀'; betterName(); betterName(); % oldFn"
+        assert caller.read_bytes() == ((expected_line + "\r\n") * 25).encode("utf-8")
+
+        # Resolve the new name against the post-sync index and plan from that fresh declaration.
+        fresh_target = editor._bind_mutation_target(ls, "betterName.m", "betterName")
+        assert isinstance(mutations.plan_rename(fresh_target, "finalName"), MutationPlan)
+    finally:
+        ls.stop()
+
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    assert stats["rpcCounts"] == {"matlab/planMutation": 2, "matlab/validatePlanFreshness": 1, "matlab/syncAfterWorkspaceMutation": 1}
+
+
 @pytest.mark.parametrize(
     "case",
     ["nested-delete", "ignored-empty-dir", "intermediate-destination", "directory-stale"],

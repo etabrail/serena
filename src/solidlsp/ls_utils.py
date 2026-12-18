@@ -19,6 +19,7 @@ import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
+from itertools import pairwise
 from pathlib import Path, PurePath
 from typing import Literal, cast
 from urllib.parse import unquote, urlparse
@@ -247,6 +248,104 @@ class TextCoordinateProvider:
         return line_starts
 
 
+@dataclass(frozen=True)
+class _ResolvedLspTextEdit:
+    """A text replacement resolved against the original document."""
+
+    start_idx: int
+    end_idx: int
+    original_idx: int
+    new_text: str
+
+
+class _LspTextEditBatch:
+    """Resolves and applies one atomic set of LSP edits against an original document."""
+
+    def __init__(self, text: str, edits: list[dict]):
+        self._text = text
+        self._edits = edits
+        self._line_spans: list[tuple[int, int]] = []
+        self._past_eof_line: int | None = None
+
+    def apply(self) -> str:
+        """Return the edited document, validating every span before constructing it."""
+        if not self._edits:
+            return self._text
+
+        # resolve all coordinates before exposing any partially edited state
+        resolved = self._resolve_edits()
+
+        # assemble each untouched slice and replacement exactly once
+        pieces: list[str] = []
+        cursor = 0
+        for edit in resolved:
+            pieces.append(self._text[cursor : edit.start_idx])
+            pieces.append(edit.new_text)
+            cursor = edit.end_idx
+        pieces.append(self._text[cursor:])
+        return "".join(pieces)
+
+    def _resolve_edits(self) -> list[_ResolvedLspTextEdit]:
+        """Resolve ordered edits into ascending, non-overlapping document spans."""
+        highest_line = max(
+            (endpoint["line"] for edit in self._edits for endpoint in (edit["range"]["start"], edit["range"]["end"])),
+            default=-1,
+        )
+        self._index_lines(highest_line)
+
+        resolved: list[_ResolvedLspTextEdit] = []
+        for original_idx, edit in enumerate(self._edits):
+            start = edit["range"]["start"]
+            end = edit["range"]["end"]
+            start_idx, start_line, start_col = self._resolve_position(start["line"], start["character"])
+            end_idx, end_line, end_col = self._resolve_position(end["line"], end["character"])
+            if start_idx > end_idx:
+                raise ValueError(f"TextEdit start ({start_line}, {start_col}) is after end ({end_line}, {end_col})")
+            resolved.append(_ResolvedLspTextEdit(start_idx, end_idx, original_idx, edit["newText"]))
+
+        resolved.sort(key=lambda edit: (edit.start_idx, edit.end_idx, edit.original_idx))
+        for current, following in pairwise(resolved):
+            if following.start_idx < current.end_idx:
+                raise ValueError(
+                    f"Overlapping TextEdits detected: [{current.start_idx}, {current.end_idx}) "
+                    f"overlaps [{following.start_idx}, {following.end_idx})"
+                )
+        return resolved
+
+    def _index_lines(self, highest_line: int) -> None:
+        """Index original line bounds through the highest requested endpoint."""
+        stepper = TextStepper(self._text)
+        while len(self._line_spans) <= highest_line:
+            if not stepper.step_line():
+                if stepper.line == len(self._line_spans):
+                    self._line_spans.append((stepper.line_start_idx, len(self._text)))
+                    continue
+                self._past_eof_line = len(self._line_spans)
+                self._line_spans.append((len(self._text), len(self._text)))
+                break
+
+            if stepper.is_newline:
+                self._line_spans.append((stepper.prev_line_start_idx, stepper.prev_line_end_idx))
+            else:
+                self._line_spans.append((stepper.line_start_idx, stepper.idx))
+
+    def _resolve_position(self, line: int, utf16_col: int) -> tuple[int, int, int]:
+        """Resolve one inbound UTF-16 position to an absolute code-point index."""
+        if line < 0 or line >= len(self._line_spans):
+            raise InvalidTextLocationError(f"{line=}, {utf16_col=}")
+
+        if line == self._past_eof_line:
+            TextUtils.utf16_col_to_codepoint_col("", utf16_col)
+            last_line = len(self._line_spans) - 2
+            line_start, line_end = self._line_spans[last_line]
+            return len(self._text), last_line, line_end - line_start
+
+        line_start, line_end = self._line_spans[line]
+        line_text = self._text[line_start:line_end]
+        codepoint_col = TextUtils.utf16_col_to_codepoint_col(line_text, utf16_col)
+        return line_start + codepoint_col, line, codepoint_col
+
+
 class TextUtils:
     """
     Utilities for text operations.
@@ -420,65 +519,15 @@ class TextUtils:
         return line, TextUtils.codepoint_col_to_utf16_col(line_text, codepoint_col)
 
     @staticmethod
-    def resolve_lsp_text_edits(
-        text: str,
-        edits: list[dict],
-    ) -> list[tuple[int, int, str, int, int, int, int]]:
-        """
-        Resolves and validates a list of LSP ``TextEdit``s (whose columns are UTF-16 code units)
-        against ``text`` BEFORE any mutation occurs.
-
-        Returns spans in descending execution order ``(start_idx, end_idx, new_text, start_line,
-        start_cp, end_line, end_cp)`` with descending original array index as tie-breaker so
-        multiple zero-width insertions at the same offset are preserved in LSP array order.
-
-        Raises ``ValueError`` on reversed ranges or overlapping edits, and
-        ``InvalidTextLocationError`` on out-of-range lines or split surrogate pairs.
-        """
-        if not edits:
-            return []
-
-        resolved: list[tuple[int, int, int, str, int, int, int, int]] = []
-        for orig_idx, edit in enumerate(edits):
-            start = edit["range"]["start"]
-            end = edit["range"]["end"]
-            start_line, start_cp = TextUtils.lsp_position_to_codepoint_position(text, start["line"], start["character"])
-            end_line, end_cp = TextUtils.lsp_position_to_codepoint_position(text, end["line"], end["character"])
-            start_idx, s_line, s_cp, _, _, _ = TextUtils.canonicalize_codepoint_position(text, start_line, start_cp)
-            end_idx, e_line, e_cp, _, _, _ = TextUtils.canonicalize_codepoint_position(text, end_line, end_cp)
-            if start_idx > end_idx:
-                raise ValueError(f"TextEdit start ({s_line}, {s_cp}) is after end ({e_line}, {e_cp})")
-            resolved.append((start_idx, end_idx, orig_idx, edit["newText"], s_line, s_cp, e_line, e_cp))
-
-        resolved.sort(key=lambda item: (item[0], item[1], item[2]))
-        for idx in range(len(resolved) - 1):
-            cur_start, cur_end = resolved[idx][0], resolved[idx][1]
-            next_start, next_end = resolved[idx + 1][0], resolved[idx + 1][1]
-            if next_start < cur_end:
-                raise ValueError(f"Overlapping TextEdits detected: [{cur_start}, {cur_end}) overlaps [{next_start}, {next_end})")
-
-        return [
-            (s_idx, e_idx, new_text, s_line, s_cp, e_line, e_cp)
-            for s_idx, e_idx, _orig_idx, new_text, s_line, s_cp, e_line, e_cp in reversed(resolved)
-        ]
-
-    @staticmethod
     def apply_lsp_text_edits(text: str, edits: list[dict]) -> str:
         """
-        Validates non-overlapping LSP ``TextEdit``s (whose columns are UTF-16 code units)
-        and applies them cleanly in reverse document order, returning the updated text.
+        Validate and apply non-overlapping LSP ``TextEdit``s against the original document.
 
-        Converts inbound LSP UTF-16 coordinates to Python code-point offsets exactly once
-        at this boundary.
+        Inbound UTF-16 coordinates are converted to Python code-point offsets exactly once.
+        Same-position insertions retain their array order, and an insertion at a replacement's
+        start remains before that replacement.
         """
-        if not edits:
-            return text
-
-        resolved_desc = TextUtils.resolve_lsp_text_edits(text, edits)
-        updated = text
-        for start_idx, end_idx, new_text, _, _, _, _ in resolved_desc:
-            updated = updated[:start_idx] + new_text + updated[end_idx:]
-        return updated
+        return _LspTextEditBatch(text, edits).apply()
 
     @staticmethod
     def get_index_from_line_col(text: str, line: int, col: int) -> int:

@@ -3,6 +3,58 @@ import pytest
 from solidlsp.ls_utils import InvalidTextLocationError, TextStepper, TextUtils
 
 
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n", "\r"])
+@pytest.mark.parametrize("terminated", [False, True])
+def test_apply_lsp_text_edits_against_original_line_index(line_ending: str, terminated: bool) -> None:
+    """Mixed batches preserve line endings, UTF-16 coordinates, and original edit ordering."""
+    text = f"prefix{line_ending}😀oldFn{line_ending}tail{line_ending if terminated else ''}"
+    past_eof_line = 4 if terminated else 3
+    edits = [
+        {
+            "range": {
+                "start": {"line": past_eof_line, "character": 0},
+                "end": {"line": past_eof_line, "character": 0},
+            },
+            "newText": "!",
+        },
+        {
+            "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 7}},
+            "newText": "newFn",
+        },
+        {
+            "range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 0}},
+            "newText": ">",
+        },
+        {
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+            "newText": "<",
+        },
+        {
+            "range": {"start": {"line": 1, "character": 7}, "end": {"line": 1, "character": 7}},
+            "newText": "()",
+        },
+        {
+            "range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 4}},
+            "newText": "end",
+        },
+    ]
+
+    updated = TextUtils.apply_lsp_text_edits(text, edits)
+
+    ending = line_ending if terminated else ""
+    assert updated == f"<prefix{line_ending}😀newFn(){line_ending}>end{ending}!"
+
+
+def test_apply_lsp_text_edits_rejects_negative_column_on_past_eof_line() -> None:
+    """The batch-only one-past-EOF line keeps the normal UTF-16 validation rules."""
+    edit = {
+        "range": {"start": {"line": 2, "character": -1}, "end": {"line": 2, "character": -1}},
+        "newText": "X",
+    }
+    with pytest.raises(InvalidTextLocationError, match="Negative UTF-16 column"):
+        TextUtils.apply_lsp_text_edits("a\n", [edit])
+
+
 class TestTextUtils:
     LINE = "012"
     TEXT = LINE + "\n" + LINE + "\r\n" + LINE + "\r" + LINE
