@@ -30,9 +30,10 @@ _FieldRequest = Literal["field_path"] | StructShapeSiteMode
 
 @dataclass(frozen=True)
 class _FieldBindingScenario:
-    """Visibility of a same-named private setfield helper in the paired harness."""
+    """Visibility of a same-named private helper in the paired harness."""
 
     visibility: Literal["builtin", "admitted", "hidden"]
+    persistent: bool = False
 
 
 class _ScriptedMatlabTransport(LanguageServerInterface):
@@ -662,6 +663,27 @@ def _check_field_binding_result(
     scenario: _FieldBindingScenario,
 ) -> None:
     """Check producer identity, shape fields and filtered evidence for one bound-call case."""
+    if scenario.persistent:
+        assert result.status == "complete"
+        assert result.coverage.filtered_occurrence_count == 0
+        assert result.coverage.causes == ()
+        if operation == "field_path":
+            assert isinstance(result, FieldPathUsagesResult)
+            assert [(site.range["start"]["line"], site.range["start"]["character"]) for site in result.producers] == [(4, 16)]
+            assert [(site.range["start"]["line"], site.range["start"]["character"]) for site in result.readers] == [(6, 6)]
+        else:
+            assert isinstance(result, StructShapeResult)
+            assert set(result.fields) == {"x"}
+            value = result.fields["x"]
+            assert value.produced == "always"
+            assert value.producer_count == value.reader_count == 1
+            if operation == "counts":
+                assert value.producers == value.readers == []
+            else:
+                assert [(site.range["start"]["line"], site.range["start"]["character"]) for site in value.producers] == [(4, 16)]
+                assert [(site.range["start"]["line"], site.range["start"]["character"]) for site in value.readers] == [(6, 6)]
+        return
+
     hidden = scenario.visibility == "hidden"
     expected_status = "partial" if hidden else "complete"
     assert result.status == expected_status
@@ -803,12 +825,18 @@ def _run_paired_field_scenarios(
         consumer_src, helper_v0 = counts.sources()
 
     if binding_case is not None:
-        consumer_src = "function v = consumer()\ns = struct('x',1);\ns = setfield(s,'y',2);\nv = s.x;\nend\n"
-        helper_v0 = (
-            "function s = setfield(s,key,val)\ns.x = val;\nend\n"
-            if binding_case.visibility != "builtin"
-            else "function unrelated()\ndisp('unrelated');\nend\n"
-        )
+        if binding_case.persistent:
+            consumer_src = (
+                "function v = consumer()\npersistent s\nif isempty(s)\n    error('hi');\n    s = struct('x',1);\nend\nv = s.x;\nend\n"
+            )
+            helper_v0 = "function error(msg)\ndisp(msg);\nend\n"
+        else:
+            consumer_src = "function v = consumer()\ns = struct('x',1);\ns = setfield(s,'y',2);\nv = s.x;\nend\n"
+            helper_v0 = (
+                "function s = setfield(s,key,val)\ns.x = val;\nend\n"
+                if binding_case.visibility != "builtin"
+                else "function unrelated()\ndisp('unrelated');\nend\n"
+            )
 
     if resolved_throw is not None:
         consumer_src = (
@@ -864,7 +892,7 @@ def _run_paired_field_scenarios(
             helper_dir = repo_root / "..data"
         helper_dir.mkdir(exist_ok=True)
         if binding_case is not None:
-            helper_name = "unrelated" if binding_case.visibility == "builtin" else "setfield"
+            helper_name = "error" if binding_case.persistent else ("unrelated" if binding_case.visibility == "builtin" else "setfield")
         else:
             helper_name = "makeConfig" if resolved_throw is None else ("error" if resolved_throw else "unrelated")
         helper_file = helper_dir / f"{helper_name}.m"
@@ -943,7 +971,7 @@ def _run_paired_field_scenarios(
                     target = _capture_target(
                         ls,
                         "src/consumer.m",
-                        3,
+                        6 if binding_case.persistent else 3,
                         6 if operation == "field_path" else 4,
                     )
                     if operation == "field_path":
@@ -1138,6 +1166,12 @@ def test_runtime_matlab_field_call_binding(
 ) -> None:
     """Bind setfield through stdio before applying its built-in field semantics."""
     _run_paired_field_scenarios(operation, tmp_path, binding_case=scenario)
+
+
+@pytest.mark.parametrize("operation", ["field_path", "sampled", "counts"])
+def test_runtime_matlab_persistent_initialization_binding(operation: _FieldRequest, tmp_path: pathlib.Path) -> None:
+    """Let a returning error override complete persistent initialization before the final read."""
+    _run_paired_field_scenarios(operation, tmp_path, binding_case=_FieldBindingScenario("admitted", persistent=True))
 
 
 def test_runtime_matlab_field_path_attempt_budget(tmp_path: pathlib.Path) -> None:
