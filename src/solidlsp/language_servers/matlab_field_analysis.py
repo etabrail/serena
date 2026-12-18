@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast, get_args
 
 from solidlsp import ls_types
@@ -77,6 +77,26 @@ class _BoundContext:
 
     source: _FieldFile
     context: FieldSiteContext
+
+
+@dataclass(frozen=True, kw_only=True)
+class _UsageSiteEvidence:
+    """A checked occurrence awaiting source verification and its optional snippet."""
+
+    context: FieldSiteContext
+    range: ls_types.Range
+    match_role: str
+    origin_label: str | None
+
+    def materialize(self, snippet: str | None) -> FieldUsageSite:
+        """Build the public occurrence with its final display text."""
+        return FieldUsageSite(
+            context=self.context,
+            range=self.range,
+            match_role=self.match_role,
+            origin_label=self.origin_label,
+            snippet=snippet,
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -346,11 +366,11 @@ class MatlabFieldAnalysisDecoder:
             raise SolidLSPException(f"Invalid {self._method} response: malformed site in {label}.")
         return self._resolve_site(cast(dict[str, Any], raw), label)
 
-    def _parse_occurrences(self, raw_items: object, label: str) -> tuple[list[FieldUsageSite], int]:
+    def _parse_occurrences(self, raw_items: object, label: str) -> tuple[list[_UsageSiteEvidence], int]:
         if not isinstance(raw_items, list):
             raise SolidLSPException(f"Invalid {self._method} response: '{label}' must be a list")
         required = {"contextId", "range", "matchRole"}
-        sites: list[FieldUsageSite] = []
+        sites: list[_UsageSiteEvidence] = []
         for raw in raw_items:
             if not isinstance(raw, dict) or raw.keys() not in (required, required | {"originLabel"}):
                 raise SolidLSPException(f"Invalid {self._method} response: malformed occurrence in {label}.")
@@ -361,7 +381,7 @@ class MatlabFieldAnalysisDecoder:
                 raise SolidLSPException(f"Invalid {self._method} response: invalid match role or origin in {label}.")
             site = self._resolve_site(item, label)
             if site is not None:
-                sites.append(FieldUsageSite(context=site.context, range=site.range, match_role=role, origin_label=origin))
+                sites.append(_UsageSiteEvidence(context=site.context, range=site.range, match_role=role, origin_label=origin))
         return sites, len(raw_items) - len(sites)
 
     _GLOBAL_CAUSES = frozenset({"workspace_discovery", "release_unavailable", "failed_files", "skipped_files", "field_limit"})
@@ -507,17 +527,19 @@ class MatlabFieldAnalysisDecoder:
 
         # extract requested snippets from the same verified source text
         snippets = self._verify_sources(include_snippets=include_snippets)
-        if include_snippets:
-            for occurrences in (producers, readers, checks):
-                for index, occ in enumerate(occurrences):
-                    occurrences[index] = replace(occ, snippet=snippets[occ.context.uri][occ.range["start"]["line"]])
+
+        def materialize(occurrences: list[_UsageSiteEvidence]) -> list[FieldUsageSite]:
+            return [
+                occurrence.materialize(snippets[occurrence.context.uri][occurrence.range["start"]["line"]] if include_snippets else None)
+                for occurrence in occurrences
+            ]
 
         return FieldPathUsagesResult(
             coverage=findings.coverage({"producer": prod_drops, "reader": read_drops, "existence_check": check_drops}),
             query=self._query,
-            producers=producers,
-            readers=readers,
-            existence_checks=checks,
+            producers=materialize(producers),
+            readers=materialize(readers),
+            existence_checks=materialize(checks),
             unresolved_candidate_count=findings.candidate_count,
             unresolved_candidates_received=findings.received,
             unresolved_candidates=findings.candidates,

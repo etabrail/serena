@@ -29,10 +29,13 @@ _FieldRequest = Literal["field_path"] | StructShapeSiteMode
 
 @dataclass(frozen=True)
 class _FieldBindingScenario:
-    """Visibility of a same-named private helper in the paired harness."""
+    """A stable bound-call fixture and its visibility in the paired harness."""
 
-    visibility: Literal["builtin", "admitted", "hidden"]
+    visibility: Literal["builtin", "direct", "admitted", "hidden", "skipped"]
     persistent: bool = False
+    mode: Literal["setfield", "constructor", "skipped_setfield", "zeros", "nested_throw", "interrupted_guard", "assignin", "evalin"] = (
+        "setfield"
+    )
 
 
 class _ScriptedMatlabTransport(LanguageServerInterface):
@@ -656,6 +659,80 @@ def _request_resolved_throw_analysis(
         return ls.request_struct_shape_with_status(_capture_target(ls, "src/consumer.m", 6, 4), max_depth=4, site_mode=operation)
 
 
+def _check_field_execution_result(
+    result: FieldPathUsagesResult | StructShapeResult,
+    operation: _FieldRequest,
+    scenario: _FieldBindingScenario,
+) -> None:
+    """Check execution evidence for a stable constructor, throw or workspace fixture."""
+    mode = scenario.mode
+    if mode == "constructor":
+        hidden = scenario.visibility == "hidden"
+        assert result.status == ("partial" if hidden else "complete")
+        assert result.coverage.filtered_occurrence_count == (1 if hidden else 0)
+        expected_readers = [] if hidden else [(1, 6)] if scenario.visibility == "admitted" else [(2, 17)]
+        if operation == "field_path":
+            assert isinstance(result, FieldPathUsagesResult)
+            assert [(site.range["start"]["line"], site.range["start"]["character"]) for site in result.readers] == expected_readers
+            if scenario.visibility == "admitted":
+                assert result.readers[0].context.relative_path.replace("\\", "/") == "src/private/copy.m"
+                assert result.readers[0].snippet == "v = s.x;"
+        else:
+            assert isinstance(result, StructShapeResult)
+            value = result.fields["x"]
+            assert value.consumed == "required"
+            assert value.reader_count == 1
+            if operation == "counts":
+                assert value.readers == []
+            else:
+                assert [(site.range["start"]["line"], site.range["start"]["character"]) for site in value.readers] == expected_readers
+        return
+
+    if mode == "zeros":
+        overridden = scenario.visibility == "admitted"
+        assert result.status == ("partial" if overridden else "complete")
+        assert any(candidate.kind == "non_scalar_indexing" for candidate in result.unresolved_candidates) == overridden
+        if operation != "field_path":
+            assert isinstance(result, StructShapeResult)
+            assert result.fields["x"].reader_count == 1
+        return
+
+    if mode in {"nested_throw", "interrupted_guard"}:
+        replacement_line = 4 if mode == "nested_throw" else 5
+        if operation == "field_path":
+            assert isinstance(result, FieldPathUsagesResult)
+            assert all(site.range["start"]["line"] != replacement_line for site in result.producers)
+        else:
+            assert isinstance(result, StructShapeResult)
+            assert all(site.range["start"]["line"] != replacement_line for site in result.fields["y"].producers)
+        if mode == "interrupted_guard":
+            assert result.status == "partial"
+            assert any(candidate.kind == "mutated_persistent_storage" for candidate in result.unresolved_candidates)
+        else:
+            assert result.status == "complete"
+        return
+
+    if mode in {"assignin", "evalin"}:
+        overridden = scenario.visibility == "admitted"
+        assert any(candidate.kind == "eval_or_assignin_taint" for candidate in result.unresolved_candidates) == (not overridden)
+        assert result.status == ("complete" if overridden else "partial")
+        return
+
+    if mode == "skipped_setfield":
+        assert result.status == "partial"
+        assert any(candidate.kind == "unresolved_call_edge" for candidate in result.unresolved_candidates)
+        assert any(cause.kind == "skipped_files" for cause in result.coverage.causes)
+        if operation == "field_path":
+            assert isinstance(result, FieldPathUsagesResult)
+            assert result.producers == []
+        else:
+            assert isinstance(result, StructShapeResult)
+            assert result.fields["y"].producer_count == 0
+        return
+
+    raise AssertionError(f"Unsupported stable execution mode: {mode}")
+
+
 def _check_field_binding_result(
     result: FieldPathUsagesResult | StructShapeResult,
     operation: _FieldRequest,
@@ -810,18 +887,73 @@ def _run_paired_field_scenarios(
         consumer_src, helper_v0 = counts.sources()
 
     if binding_case is not None:
+        mode = binding_case.mode
         if binding_case.persistent:
             consumer_src = (
                 "function v = consumer()\npersistent s\nif isempty(s)\n    error('hi');\n    s = struct('x',1);\nend\nv = s.x;\nend\n"
             )
             helper_v0 = "function error(msg)\ndisp(msg);\nend\n"
-        else:
-            consumer_src = "function v = consumer()\ns = struct('x',1);\ns = setfield(s,'y',2);\nv = s.x;\nend\n"
+        elif mode == "constructor":
+            value = "s.x" if binding_case.visibility == "direct" else "copy(s)"
+            consumer_src = f"function t = consumer(key)\ns = struct('x',1,'name','new','z',2);\nt = struct(key,{value});\nend\n"
+            helper_v0 = (
+                "function v = copy(s)\nv = s.x;\nend\n"
+                if binding_case.visibility != "direct"
+                else "function unrelated()\ndisp('unrelated');\nend\n"
+            )
+        elif mode in {"setfield", "skipped_setfield"}:
+            selected = "x" if mode == "setfield" else "y"
+            consumer_src = f"function v = consumer()\ns = struct('x',1);\ns = setfield(s,'y',2);\nv = s.{selected};\nend\n"
             helper_v0 = (
                 "function s = setfield(s,key,val)\ns.x = val;\nend\n"
                 if binding_case.visibility != "builtin"
                 else "function unrelated()\ndisp('unrelated');\nend\n"
             )
+        elif mode == "zeros":
+            consumer_src = "function v = consumer()\ns = struct('x',zeros(1,2));\nv = [s.x];\nend\n"
+            helper_v0 = (
+                "function v = zeros(a,b)\nv = {a,b};\nend\n"
+                if binding_case.visibility == "admitted"
+                else "function unrelated()\ndisp('unrelated');\nend\n"
+            )
+        elif mode in {"nested_throw", "interrupted_guard"}:
+            if mode == "nested_throw":
+                consumer_src = (
+                    "function v = consumer(cond)\n"
+                    "s = struct('y',1);\n"
+                    "if cond\n"
+                    "t = setfield(s,'y',mustFail());\n"
+                    "s.y = 3;\n"
+                    "end\n"
+                    "v = s.y;\n"
+                    "end\n"
+                )
+            else:
+                consumer_src = (
+                    "function v = consumer()\n"
+                    "persistent s\n"
+                    "if isempty(s)\n"
+                    "s = struct('y',1);\n"
+                    "t = setfield(s,'y',mustFail());\n"
+                    "s.y = 3;\n"
+                    "end\n"
+                    "v = s.y;\n"
+                    "end\n"
+                )
+            helper_v0 = "function v = mustFail()\nerror('halt');\nend\n"
+        elif mode in {"assignin", "evalin"}:
+            call = "assignin('caller','cfg',struct('x',99));" if mode == "assignin" else "evalin('caller','cfg.x');"
+            consumer_src = f"function v = consumer()\ncfg = struct('x',1);\nstep();\nv = cfg.x;\nend\nfunction step()\n{call}\nend\n"
+            if binding_case.visibility == "admitted":
+                helper_v0 = (
+                    "function varargout = assignin(varargin)\ndisp('ok');\nend\n"
+                    if mode == "assignin"
+                    else "function v = evalin(varargin)\nv = 1;\nend\n"
+                )
+            else:
+                helper_v0 = "function unrelated()\ndisp('unrelated');\nend\n"
+        else:
+            raise AssertionError(f"Unsupported binding mode: {mode}")
 
     if resolved_throw is not None:
         consumer_src = (
@@ -875,7 +1007,18 @@ def _run_paired_field_scenarios(
             helper_dir = repo_root / "..data"
         helper_dir.mkdir(exist_ok=True)
         if binding_case is not None:
-            helper_name = "error" if binding_case.persistent else ("unrelated" if binding_case.visibility == "builtin" else "setfield")
+            if binding_case.persistent:
+                helper_name = "error"
+            elif binding_case.visibility in {"builtin", "direct"}:
+                helper_name = "unrelated"
+            elif binding_case.mode == "constructor":
+                helper_name = "copy"
+            elif binding_case.mode in {"nested_throw", "interrupted_guard"}:
+                helper_name = "mustFail"
+            elif binding_case.mode in {"assignin", "evalin"}:
+                helper_name = binding_case.mode
+            else:
+                helper_name = binding_case.mode if binding_case.mode == "zeros" else "setfield"
         else:
             helper_name = "makeConfig" if resolved_throw is None else ("error" if resolved_throw else "unrelated")
         helper_file = helper_dir / f"{helper_name}.m"
@@ -896,6 +1039,7 @@ def _run_paired_field_scenarios(
                 "initial": {"tag": "v0", "source": helper_v0},
                 "revisionsOnResolve": scenario["revisions_on_resolve"],
                 "continuousInvalidation": scenario["continuous_invalidation"],
+                **({"skippedSizeLimit": True} if binding_case is not None and binding_case.visibility == "skipped" else {}),
             },
         }
         if coverage_case is not None:
@@ -925,12 +1069,23 @@ def _run_paired_field_scenarios(
             ls.start()
             try:
                 if binding_case is not None:
-                    target = _capture_target(
-                        ls,
-                        "src/consumer.m",
-                        6 if binding_case.persistent else 3,
-                        6 if operation == "field_path" else 4,
-                    )
+                    if binding_case.persistent:
+                        target_line = 6
+                    elif binding_case.mode in {"constructor", "zeros"}:
+                        target_line = 1
+                    elif binding_case.mode == "nested_throw":
+                        target_line = 6
+                    elif binding_case.mode == "interrupted_guard":
+                        target_line = 7
+                    else:
+                        target_line = 3
+                    if binding_case.mode in {"constructor", "zeros"}:
+                        target_character = 12 if operation == "field_path" else 0
+                    elif binding_case.mode in {"assignin", "evalin"}:
+                        target_character = 8 if operation == "field_path" else 4
+                    else:
+                        target_character = 6 if operation == "field_path" else 4
+                    target = _capture_target(ls, "src/consumer.m", target_line, target_character)
                     if operation == "field_path":
                         result = ls.request_field_path_usages_with_status(target, include_snippets=True)
                     else:
@@ -997,7 +1152,10 @@ def _run_paired_field_scenarios(
         if binding_case is not None:
             assert caught_exc is None, f"Unexpected exception {caught_exc!r}; stats={stats_summary}"
             assert result is not None
-            _check_field_binding_result(result, operation, binding_case)
+            if binding_case.mode == "setfield":
+                _check_field_binding_result(result, operation, binding_case)
+            else:
+                _check_field_execution_result(result, operation, binding_case)
         elif resolved_throw is not None:
             assert caught_exc is None, f"Unexpected exception {caught_exc!r}; stats={stats_summary}"
             assert result is not None
@@ -1129,6 +1287,62 @@ def test_runtime_matlab_field_call_binding(
 def test_runtime_matlab_persistent_initialization_binding(operation: _FieldRequest, tmp_path: pathlib.Path) -> None:
     """Let a returning error override complete persistent initialization before the final read."""
     _run_paired_field_scenarios(operation, tmp_path, binding_case=_FieldBindingScenario("admitted", persistent=True))
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        _FieldBindingScenario("direct", mode="constructor"),
+        _FieldBindingScenario("admitted", mode="constructor"),
+        _FieldBindingScenario("hidden", mode="constructor"),
+    ],
+    ids=lambda scenario: scenario.visibility,
+)
+@pytest.mark.parametrize("operation", ["field_path", "sampled", "counts"])
+def test_runtime_matlab_constructor_operands(
+    operation: _FieldRequest,
+    scenario: _FieldBindingScenario,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Retain direct and helper reads for dynamic constructor keys across the wire."""
+    _run_paired_field_scenarios(operation, tmp_path, binding_case=scenario)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        _FieldBindingScenario("skipped", mode="skipped_setfield"),
+        _FieldBindingScenario("admitted", mode="zeros"),
+    ],
+    ids=["skipped-setfield", "selected-zeros"],
+)
+@pytest.mark.parametrize("operation", ["field_path", "sampled", "counts"])
+def test_runtime_matlab_skipped_and_cell_binding(
+    operation: _FieldRequest,
+    scenario: _FieldBindingScenario,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Keep skipped targets unresolved and revoke built-in cell proofs for selected overrides."""
+    _run_paired_field_scenarios(operation, tmp_path, binding_case=scenario)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        _FieldBindingScenario("admitted", mode="nested_throw"),
+        _FieldBindingScenario("admitted", mode="interrupted_guard"),
+        _FieldBindingScenario("admitted", mode="assignin"),
+    ],
+    ids=["nested-throw", "interrupted-guard", "returning-assignin"],
+)
+@pytest.mark.parametrize("operation", ["field_path", "sampled", "counts"])
+def test_runtime_matlab_nested_execution_effects(
+    operation: _FieldRequest,
+    scenario: _FieldBindingScenario,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Propagate eager termination and selected workspace effects through the paired decoder."""
+    _run_paired_field_scenarios(operation, tmp_path, binding_case=scenario)
 
 
 def test_runtime_matlab_field_path_attempt_budget(tmp_path: pathlib.Path) -> None:
