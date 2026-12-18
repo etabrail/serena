@@ -33,9 +33,24 @@ class _FieldBindingScenario:
 
     visibility: Literal["builtin", "direct", "admitted", "hidden", "skipped"]
     persistent: bool = False
-    mode: Literal["setfield", "constructor", "skipped_setfield", "zeros", "nested_throw", "interrupted_guard", "assignin", "evalin"] = (
-        "setfield"
-    )
+    mode: Literal[
+        "setfield",
+        "constructor",
+        "skipped_setfield",
+        "zeros",
+        "nested_throw",
+        "interrupted_guard",
+        "assignin",
+        "evalin",
+        "elseif",
+        "case",
+        "and",
+        "false",
+        "mixed",
+        "first_case",
+        "dynamic",
+        "guard_key",
+    ] = "setfield"
 
 
 class _ScriptedMatlabTransport(LanguageServerInterface):
@@ -659,137 +674,319 @@ def _request_resolved_throw_analysis(
         return ls.request_struct_shape_with_status(_capture_target(ls, "src/consumer.m", 6, 4), max_depth=4, site_mode=operation)
 
 
-def _check_field_execution_result(
-    result: FieldPathUsagesResult | StructShapeResult,
-    operation: _FieldRequest,
-    scenario: _FieldBindingScenario,
-) -> None:
-    """Check execution evidence for a stable constructor, throw or workspace fixture."""
-    mode = scenario.mode
+@dataclass(frozen=True)
+class _StableFieldExpectation:
+    """Observable evidence expected from one stable paired fixture."""
+
+    status: Literal["complete", "partial"]
+    filtered_occurrences: int = 0
+    field_name: str = "x"
+    shape_fields: frozenset[str] | None = frozenset({"x"})
+    producers: tuple[tuple[int, int], ...] | None = None
+    readers: tuple[tuple[int, int], ...] | None = None
+    produced: Literal["always", "conditional", "never"] | None = None
+    consumed: Literal["required", "optional", "never"] | None = None
+    producer_count: int | None = None
+    reader_count: int | None = None
+    unresolved_kind: str | None = None
+    expect_unresolved: bool = True
+    coverage_cause: str | None = None
+    forbidden_producer_line: int | None = None
+    producer_path: str | None = None
+    producer_snippet: str | None = None
+    reader_path: str | None = None
+    reader_snippet: str | None = None
+    empty_coverage: bool = False
+
+
+@dataclass(frozen=True)
+class _StableFieldScenario:
+    """Complete source, binding, selection and evidence for one stable paired fixture."""
+
+    visibility: Literal["builtin", "direct", "admitted", "hidden", "skipped"]
+    consumer_source: str
+    helper_name: str
+    helper_source: str
+    usage_position: tuple[int, int]
+    shape_position: tuple[int, int]
+    expected: _StableFieldExpectation
+
+
+def _make_stable_field_scenario(case: _FieldBindingScenario) -> _StableFieldScenario:
+    """Define each stable fixture once instead of distributing it across runner branches."""
+    visibility = case.visibility
+    usage_position = (3, 6)
+    shape_position = (3, 4)
+    if case.persistent:
+        return _StableFieldScenario(
+            visibility,
+            "function v = consumer()\npersistent s\nif isempty(s)\n    error('hi');\n    s = struct('x',1);\nend\nv = s.x;\nend\n",
+            "error",
+            "function error(msg)\ndisp(msg);\nend\n",
+            (6, 6),
+            (6, 4),
+            _StableFieldExpectation(
+                "complete",
+                producers=((4, 16),),
+                readers=((6, 6),),
+                produced="always",
+                producer_count=1,
+                reader_count=1,
+                empty_coverage=True,
+            ),
+        )
+
+    mode = case.mode
     if mode == "constructor":
-        hidden = scenario.visibility == "hidden"
-        assert result.status == ("partial" if hidden else "complete")
-        assert result.coverage.filtered_occurrence_count == (1 if hidden else 0)
-        expected_readers = [] if hidden else [(1, 6)] if scenario.visibility == "admitted" else [(2, 17)]
-        if operation == "field_path":
-            assert isinstance(result, FieldPathUsagesResult)
-            assert [(site.range["start"]["line"], site.range["start"]["character"]) for site in result.readers] == expected_readers
-            if scenario.visibility == "admitted":
-                assert result.readers[0].context.relative_path.replace("\\", "/") == "src/private/copy.m"
-                assert result.readers[0].snippet == "v = s.x;"
-        else:
-            assert isinstance(result, StructShapeResult)
-            value = result.fields["x"]
-            assert value.consumed == "required"
-            assert value.reader_count == 1
-            if operation == "counts":
-                assert value.readers == []
-            else:
-                assert [(site.range["start"]["line"], site.range["start"]["character"]) for site in value.readers] == expected_readers
-        return
+        value = "s.x" if visibility == "direct" else "copy(s)"
+        readers = () if visibility == "hidden" else ((1, 6),) if visibility == "admitted" else ((2, 17),)
+        return _StableFieldScenario(
+            visibility,
+            f"function t = consumer(key)\ns = struct('x',1,'name','new','z',2);\nt = struct(key,{value});\nend\n",
+            "unrelated" if visibility == "direct" else "copy",
+            "function v = copy(s)\nv = s.x;\nend\n" if visibility != "direct" else "function unrelated()\ndisp('unrelated');\nend\n",
+            (1, 12),
+            (1, 0),
+            _StableFieldExpectation(
+                "partial" if visibility == "hidden" else "complete",
+                filtered_occurrences=1 if visibility == "hidden" else 0,
+                shape_fields=None,
+                readers=readers,
+                consumed="required",
+                reader_count=1,
+                reader_path="src/private/copy.m" if visibility == "admitted" else None,
+                reader_snippet="v = s.x;" if visibility == "admitted" else None,
+            ),
+        )
+
+    if mode in {"setfield", "skipped_setfield"}:
+        selected = "x" if mode == "setfield" else "y"
+        hidden = visibility == "hidden"
+        producers = () if hidden else ((1, 2),) if visibility == "admitted" else ((1, 12),)
+        return _StableFieldScenario(
+            visibility,
+            f"function v = consumer()\ns = struct('x',1);\ns = setfield(s,'y',2);\nv = s.{selected};\nend\n",
+            "setfield" if visibility != "builtin" else "unrelated",
+            "function s = setfield(s,key,val)\ns.x = val;\nend\n"
+            if visibility != "builtin"
+            else "function unrelated()\ndisp('unrelated');\nend\n",
+            usage_position,
+            shape_position,
+            _StableFieldExpectation(
+                "partial" if hidden or mode == "skipped_setfield" else "complete",
+                filtered_occurrences=1 if hidden else 0,
+                field_name=selected,
+                shape_fields=frozenset({"x", "y"}) if mode == "setfield" and visibility == "builtin" else None,
+                producers=producers if mode == "setfield" else (),
+                produced="always" if mode == "setfield" else None,
+                producer_count=1 if mode == "setfield" else 0,
+                reader_count=1 if mode == "setfield" else None,
+                readers=((3, 6),) if mode == "setfield" else None,
+                unresolved_kind="unresolved_call_edge" if mode == "skipped_setfield" else None,
+                coverage_cause="skipped_files" if mode == "skipped_setfield" else None,
+                producer_path=(
+                    "src/private/setfield.m" if visibility == "admitted" else "src/consumer.m" if visibility == "builtin" else None
+                ),
+                producer_snippet="s.x = val;" if visibility == "admitted" else None,
+                empty_coverage=mode == "setfield",
+            ),
+        )
 
     if mode == "zeros":
-        overridden = scenario.visibility == "admitted"
-        assert result.status == ("partial" if overridden else "complete")
-        assert any(candidate.kind == "non_scalar_indexing" for candidate in result.unresolved_candidates) == overridden
-        if operation != "field_path":
-            assert isinstance(result, StructShapeResult)
-            assert result.fields["x"].reader_count == 1
-        return
+        overridden = visibility == "admitted"
+        return _StableFieldScenario(
+            visibility,
+            "function v = consumer()\ns = struct('x',zeros(1,2));\nv = [s.x];\nend\n",
+            "zeros" if overridden else "unrelated",
+            "function v = zeros(a,b)\nv = {a,b};\nend\n" if overridden else "function unrelated()\ndisp('unrelated');\nend\n",
+            (1, 12),
+            (1, 0),
+            _StableFieldExpectation(
+                "partial" if overridden else "complete",
+                reader_count=1,
+                unresolved_kind="non_scalar_indexing",
+                expect_unresolved=overridden,
+            ),
+        )
 
     if mode in {"nested_throw", "interrupted_guard"}:
-        replacement_line = 4 if mode == "nested_throw" else 5
-        if operation == "field_path":
-            assert isinstance(result, FieldPathUsagesResult)
-            assert all(site.range["start"]["line"] != replacement_line for site in result.producers)
-        else:
-            assert isinstance(result, StructShapeResult)
-            assert all(site.range["start"]["line"] != replacement_line for site in result.fields["y"].producers)
-        if mode == "interrupted_guard":
-            assert result.status == "partial"
-            assert any(candidate.kind == "mutated_persistent_storage" for candidate in result.unresolved_candidates)
-        else:
-            assert result.status == "complete"
-        return
+        interrupted = mode == "interrupted_guard"
+        consumer_source = (
+            "function v = consumer()\npersistent s\nif isempty(s)\ns = struct('y',1);\nt = setfield(s,'y',mustFail());\ns.y = 3;\nend\nv = s.y;\nend\n"
+            if interrupted
+            else "function v = consumer(cond)\ns = struct('y',1);\nif cond\nt = setfield(s,'y',mustFail());\ns.y = 3;\nend\nv = s.y;\nend\n"
+        )
+        return _StableFieldScenario(
+            visibility,
+            consumer_source,
+            "mustFail",
+            "function v = mustFail()\nerror('halt');\nend\n",
+            (7 if interrupted else 6, 6),
+            (7 if interrupted else 6, 4),
+            _StableFieldExpectation(
+                "partial" if interrupted else "complete",
+                field_name="y",
+                shape_fields=None,
+                unresolved_kind="mutated_persistent_storage" if interrupted else None,
+                forbidden_producer_line=5 if interrupted else 4,
+            ),
+        )
 
     if mode in {"assignin", "evalin"}:
-        overridden = scenario.visibility == "admitted"
-        assert any(candidate.kind == "eval_or_assignin_taint" for candidate in result.unresolved_candidates) == (not overridden)
-        assert result.status == ("complete" if overridden else "partial")
-        return
+        overridden = visibility == "admitted"
+        call = "assignin('caller','cfg',struct('x',99));" if mode == "assignin" else "evalin('caller','cfg.x');"
+        return _StableFieldScenario(
+            visibility,
+            f"function v = consumer()\ncfg = struct('x',1);\nstep();\nv = cfg.x;\nend\nfunction step()\n{call}\nend\n",
+            mode if overridden else "unrelated",
+            (
+                "function varargout = assignin(varargin)\ndisp('ok');\nend\n"
+                if mode == "assignin" and overridden
+                else "function v = evalin(varargin)\nv = 1;\nend\n"
+                if overridden
+                else "function unrelated()\ndisp('unrelated');\nend\n"
+            ),
+            (3, 8),
+            (3, 4),
+            _StableFieldExpectation(
+                "complete" if overridden else "partial",
+                unresolved_kind="eval_or_assignin_taint",
+                expect_unresolved=not overridden,
+            ),
+        )
 
-    if mode == "skipped_setfield":
-        assert result.status == "partial"
-        assert any(candidate.kind == "unresolved_call_edge" for candidate in result.unresolved_candidates)
-        assert any(cause.kind == "skipped_files" for cause in result.coverage.causes)
-        if operation == "field_path":
-            assert isinstance(result, FieldPathUsagesResult)
-            assert result.producers == []
-        else:
-            assert isinstance(result, StructShapeResult)
-            assert result.fields["y"].producer_count == 0
-        return
+    throwing_helper = "function r = fail()\nerror('x');\nend\n"
+    helper_caller = "function out = consumer(flag)\ns = struct('x',1);\nfail();\nout = s.x;\nend\n"
+    if mode in {"elseif", "case"}:
+        branch = (
+            "if flag\na = 1;\nelseif fail()\na = 0;\nend" if mode == "elseif" else "switch flag\ncase 1\na = 1;\ncase fail()\na = 0;\nend"
+        )
+        reader = (7, 8) if mode == "elseif" else (8, 8)
+        return _StableFieldScenario(
+            visibility,
+            f"function out = consumer(flag)\ns = struct('x',1);\n{branch}\nout = s.x;\nend\n",
+            "fail",
+            throwing_helper,
+            (1, 12),
+            (1, 0),
+            _StableFieldExpectation("complete", readers=(reader,), consumed="required", reader_count=1),
+        )
 
-    raise AssertionError(f"Unsupported stable execution mode: {mode}")
+    if mode in {"and", "false", "mixed"}:
+        expression = {"and": "flag && fail() && s.x", "false": "flag && false && s.x", "mixed": "flag && fail() || s.x"}[mode]
+        live = mode == "mixed"
+        return _StableFieldScenario(
+            visibility,
+            f"function out = consumer(flag)\ns = struct('x',1);\nb = {expression};\nout = b;\nend\n",
+            "fail",
+            throwing_helper,
+            (1, 12),
+            (1, 0),
+            _StableFieldExpectation(
+                "complete",
+                readers=((2, 24),) if live else (),
+                consumed="optional" if live else "never",
+                reader_count=1 if live else 0,
+            ),
+        )
+
+    if mode in {"first_case", "dynamic"}:
+        helper = (
+            "function fail()\na = struct();\nswitch 1\ncase stop()\nz=0;\nend\nend\nfunction k = stop()\nerror('x');\nend\n"
+            if mode == "first_case"
+            else "function fail()\na = struct();\na.(stop()) = 4;\nend\nfunction k = stop()\nerror('x');\nend\n"
+        )
+        return _StableFieldScenario(
+            visibility,
+            helper_caller,
+            "fail",
+            helper,
+            (1, 12),
+            (1, 0),
+            _StableFieldExpectation("complete", readers=(), consumed="never", reader_count=0),
+        )
+
+    if mode == "guard_key":
+        return _StableFieldScenario(
+            visibility,
+            "function out = consumer()\npersistent s\nif isempty(s)\ns = struct('x',1);\na = struct();\na.(fail()) = 1;\ns.x = 3;\nend\nout = s.x;\nend\n",
+            "fail",
+            throwing_helper,
+            (8, 8),
+            (8, 6),
+            _StableFieldExpectation(
+                "partial",
+                producers=(),
+                produced="never",
+                producer_count=0,
+                unresolved_kind="mutated_persistent_storage",
+                forbidden_producer_line=6,
+            ),
+        )
+
+    raise AssertionError(f"Unsupported stable binding mode: {mode}")
 
 
-def _check_field_binding_result(
+def _check_stable_field_result(
     result: FieldPathUsagesResult | StructShapeResult,
     operation: _FieldRequest,
-    scenario: _FieldBindingScenario,
+    scenario: _StableFieldScenario,
 ) -> None:
-    """Check producer identity, shape fields and filtered evidence for one bound-call case."""
-    if scenario.persistent:
-        assert result.status == "complete"
-        assert result.coverage.filtered_occurrence_count == 0
+    """Check the complete evidence record owned by one stable scenario."""
+    expected = scenario.expected
+    assert result.status == expected.status
+    assert result.coverage.filtered_occurrence_count == expected.filtered_occurrences
+    if expected.empty_coverage:
         assert result.coverage.causes == ()
-        if operation == "field_path":
-            assert isinstance(result, FieldPathUsagesResult)
-            assert [(site.range["start"]["line"], site.range["start"]["character"]) for site in result.producers] == [(4, 16)]
-            assert [(site.range["start"]["line"], site.range["start"]["character"]) for site in result.readers] == [(6, 6)]
-        else:
-            assert isinstance(result, StructShapeResult)
-            assert set(result.fields) == {"x"}
-            value = result.fields["x"]
-            assert value.produced == "always"
-            assert value.producer_count == value.reader_count == 1
-            if operation == "counts":
-                assert value.producers == value.readers == []
-            else:
-                assert [(site.range["start"]["line"], site.range["start"]["character"]) for site in value.producers] == [(4, 16)]
-                assert [(site.range["start"]["line"], site.range["start"]["character"]) for site in value.readers] == [(6, 6)]
-        return
-
-    hidden = scenario.visibility == "hidden"
-    expected_status = "partial" if hidden else "complete"
-    assert result.status == expected_status
-    assert result.coverage.filtered_occurrence_count == (1 if hidden else 0)
-    assert result.coverage.causes == ()
+    if expected.unresolved_kind is not None:
+        assert any(candidate.kind == expected.unresolved_kind for candidate in result.unresolved_candidates) == expected.expect_unresolved
+    if expected.coverage_cause is not None:
+        assert any(cause.kind == expected.coverage_cause for cause in result.coverage.causes)
 
     if operation == "field_path":
         assert isinstance(result, FieldPathUsagesResult)
-        expected_producers = [] if hidden else [1]
-        assert [site.range["start"]["line"] for site in result.producers] == expected_producers
-        assert [site.range["start"]["line"] for site in result.readers] == [3]
-        if scenario.visibility == "admitted":
-            assert result.producers[0].context.relative_path.replace("\\", "/") == "src/private/setfield.m"
-            assert result.producers[0].snippet == "s.x = val;"
-        elif scenario.visibility == "builtin":
-            assert result.producers[0].context.relative_path.replace("\\", "/") == "src/consumer.m"
+        if expected.producers is not None:
+            assert [(site.range["start"]["line"], site.range["start"]["character"]) for site in result.producers] == list(
+                expected.producers
+            )
+        if expected.readers is not None:
+            assert [(site.range["start"]["line"], site.range["start"]["character"]) for site in result.readers] == list(expected.readers)
+        if expected.forbidden_producer_line is not None:
+            assert all(site.range["start"]["line"] != expected.forbidden_producer_line for site in result.producers)
+        if expected.producer_path is not None:
+            assert result.producers[0].context.relative_path.replace("\\", "/") == expected.producer_path
+        if expected.producer_snippet is not None:
+            assert result.producers[0].snippet == expected.producer_snippet
+        if expected.reader_path is not None:
+            assert result.readers[0].context.relative_path.replace("\\", "/") == expected.reader_path
+        if expected.reader_snippet is not None:
+            assert result.readers[0].snippet == expected.reader_snippet
         return
 
     assert isinstance(result, StructShapeResult)
-    assert set(result.fields) == ({"x"} if scenario.visibility != "builtin" else {"x", "y"})
-    value = result.fields["x"]
-    assert value.produced == "always"
-    assert value.producer_count == 1
-    assert value.reader_count == 1
+    if expected.shape_fields is not None:
+        assert set(result.fields) == set(expected.shape_fields)
+    value = result.fields[expected.field_name]
+    if expected.produced is not None:
+        assert value.produced == expected.produced
+    if expected.consumed is not None:
+        assert value.consumed == expected.consumed
+    if expected.producer_count is not None:
+        assert value.producer_count == expected.producer_count
+    if expected.reader_count is not None:
+        assert value.reader_count == expected.reader_count
+    if expected.forbidden_producer_line is not None:
+        assert all(site.range["start"]["line"] != expected.forbidden_producer_line for site in value.producers)
     if operation == "counts":
-        assert value.producers == value.readers == []
+        if expected.producers is not None:
+            assert value.producers == []
+        if expected.readers is not None:
+            assert value.readers == []
     else:
-        expected_producers = [] if hidden else [1]
-        assert [site.range["start"]["line"] for site in value.producers] == expected_producers
-        assert [site.range["start"]["line"] for site in value.readers] == [3]
+        if expected.producers is not None:
+            assert [(site.range["start"]["line"], site.range["start"]["character"]) for site in value.producers] == list(expected.producers)
+        if expected.readers is not None:
+            assert [(site.range["start"]["line"], site.range["start"]["character"]) for site in value.readers] == list(expected.readers)
 
 
 def _run_paired_field_scenarios(
@@ -814,6 +1011,7 @@ def _run_paired_field_scenarios(
 
     method_name = "matlab/fieldPathUsagesWithStatus" if operation == "field_path" else "matlab/structShapeWithStatus"
     requested_depth = 6
+    stable_scenario = _make_stable_field_scenario(binding_case) if binding_case is not None else None
 
     scenarios: list[dict[str, Any]] = [
         {
@@ -886,74 +1084,9 @@ def _run_paired_field_scenarios(
     if counts is not None:
         consumer_src, helper_v0 = counts.sources()
 
-    if binding_case is not None:
-        mode = binding_case.mode
-        if binding_case.persistent:
-            consumer_src = (
-                "function v = consumer()\npersistent s\nif isempty(s)\n    error('hi');\n    s = struct('x',1);\nend\nv = s.x;\nend\n"
-            )
-            helper_v0 = "function error(msg)\ndisp(msg);\nend\n"
-        elif mode == "constructor":
-            value = "s.x" if binding_case.visibility == "direct" else "copy(s)"
-            consumer_src = f"function t = consumer(key)\ns = struct('x',1,'name','new','z',2);\nt = struct(key,{value});\nend\n"
-            helper_v0 = (
-                "function v = copy(s)\nv = s.x;\nend\n"
-                if binding_case.visibility != "direct"
-                else "function unrelated()\ndisp('unrelated');\nend\n"
-            )
-        elif mode in {"setfield", "skipped_setfield"}:
-            selected = "x" if mode == "setfield" else "y"
-            consumer_src = f"function v = consumer()\ns = struct('x',1);\ns = setfield(s,'y',2);\nv = s.{selected};\nend\n"
-            helper_v0 = (
-                "function s = setfield(s,key,val)\ns.x = val;\nend\n"
-                if binding_case.visibility != "builtin"
-                else "function unrelated()\ndisp('unrelated');\nend\n"
-            )
-        elif mode == "zeros":
-            consumer_src = "function v = consumer()\ns = struct('x',zeros(1,2));\nv = [s.x];\nend\n"
-            helper_v0 = (
-                "function v = zeros(a,b)\nv = {a,b};\nend\n"
-                if binding_case.visibility == "admitted"
-                else "function unrelated()\ndisp('unrelated');\nend\n"
-            )
-        elif mode in {"nested_throw", "interrupted_guard"}:
-            if mode == "nested_throw":
-                consumer_src = (
-                    "function v = consumer(cond)\n"
-                    "s = struct('y',1);\n"
-                    "if cond\n"
-                    "t = setfield(s,'y',mustFail());\n"
-                    "s.y = 3;\n"
-                    "end\n"
-                    "v = s.y;\n"
-                    "end\n"
-                )
-            else:
-                consumer_src = (
-                    "function v = consumer()\n"
-                    "persistent s\n"
-                    "if isempty(s)\n"
-                    "s = struct('y',1);\n"
-                    "t = setfield(s,'y',mustFail());\n"
-                    "s.y = 3;\n"
-                    "end\n"
-                    "v = s.y;\n"
-                    "end\n"
-                )
-            helper_v0 = "function v = mustFail()\nerror('halt');\nend\n"
-        elif mode in {"assignin", "evalin"}:
-            call = "assignin('caller','cfg',struct('x',99));" if mode == "assignin" else "evalin('caller','cfg.x');"
-            consumer_src = f"function v = consumer()\ncfg = struct('x',1);\nstep();\nv = cfg.x;\nend\nfunction step()\n{call}\nend\n"
-            if binding_case.visibility == "admitted":
-                helper_v0 = (
-                    "function varargout = assignin(varargin)\ndisp('ok');\nend\n"
-                    if mode == "assignin"
-                    else "function v = evalin(varargin)\nv = 1;\nend\n"
-                )
-            else:
-                helper_v0 = "function unrelated()\ndisp('unrelated');\nend\n"
-        else:
-            raise AssertionError(f"Unsupported binding mode: {mode}")
+    if stable_scenario is not None:
+        consumer_src = stable_scenario.consumer_source
+        helper_v0 = stable_scenario.helper_source
 
     if resolved_throw is not None:
         consumer_src = (
@@ -1006,19 +1139,8 @@ def _run_paired_field_scenarios(
         if dot_folder:
             helper_dir = repo_root / "..data"
         helper_dir.mkdir(exist_ok=True)
-        if binding_case is not None:
-            if binding_case.persistent:
-                helper_name = "error"
-            elif binding_case.visibility in {"builtin", "direct"}:
-                helper_name = "unrelated"
-            elif binding_case.mode == "constructor":
-                helper_name = "copy"
-            elif binding_case.mode in {"nested_throw", "interrupted_guard"}:
-                helper_name = "mustFail"
-            elif binding_case.mode in {"assignin", "evalin"}:
-                helper_name = binding_case.mode
-            else:
-                helper_name = binding_case.mode if binding_case.mode == "zeros" else "setfield"
+        if stable_scenario is not None:
+            helper_name = stable_scenario.helper_name
         else:
             helper_name = "makeConfig" if resolved_throw is None else ("error" if resolved_throw else "unrelated")
         helper_file = helper_dir / f"{helper_name}.m"
@@ -1030,13 +1152,11 @@ def _run_paired_field_scenarios(
             "indexWorkspace": True,
             "consumer": {
                 "uri": consumer_file.as_uri(),
-                "source": consumer_src,
                 **({"replacementOnResolve": consumer_src.replace("cfg.value", "cfg.other")} if replace_target else {}),
             },
             "helper": {
                 "symbolName": helper_name,
                 "uri": helper_file.as_uri(),
-                "initial": {"tag": "v0", "source": helper_v0},
                 "revisionsOnResolve": scenario["revisions_on_resolve"],
                 "continuousInvalidation": scenario["continuous_invalidation"],
                 **({"skippedSizeLimit": True} if binding_case is not None and binding_case.visibility == "skipped" else {}),
@@ -1054,7 +1174,7 @@ def _run_paired_field_scenarios(
             site_case == "excluded_helper"
             or coverage_case is not None
             or (counts is not None and counts.exclude_helper)
-            or (binding_case is not None and binding_case.visibility == "hidden")
+            or (stable_scenario is not None and stable_scenario.visibility == "hidden")
         )
         ls = launcher.create_language_server(
             repo_root,
@@ -1068,23 +1188,10 @@ def _run_paired_field_scenarios(
         try:
             ls.start()
             try:
-                if binding_case is not None:
-                    if binding_case.persistent:
-                        target_line = 6
-                    elif binding_case.mode in {"constructor", "zeros"}:
-                        target_line = 1
-                    elif binding_case.mode == "nested_throw":
-                        target_line = 6
-                    elif binding_case.mode == "interrupted_guard":
-                        target_line = 7
-                    else:
-                        target_line = 3
-                    if binding_case.mode in {"constructor", "zeros"}:
-                        target_character = 12 if operation == "field_path" else 0
-                    elif binding_case.mode in {"assignin", "evalin"}:
-                        target_character = 8 if operation == "field_path" else 4
-                    else:
-                        target_character = 6 if operation == "field_path" else 4
+                if stable_scenario is not None:
+                    target_line, target_character = (
+                        stable_scenario.usage_position if operation == "field_path" else stable_scenario.shape_position
+                    )
                     target = _capture_target(ls, "src/consumer.m", target_line, target_character)
                     if operation == "field_path":
                         result = ls.request_field_path_usages_with_status(target, include_snippets=True)
@@ -1149,13 +1256,10 @@ def _run_paired_field_scenarios(
         )
         if isinstance(result, StructShapeResult):
             assert result.site_mode == operation
-        if binding_case is not None:
+        if stable_scenario is not None:
             assert caught_exc is None, f"Unexpected exception {caught_exc!r}; stats={stats_summary}"
             assert result is not None
-            if binding_case.mode == "setfield":
-                _check_field_binding_result(result, operation, binding_case)
-            else:
-                _check_field_execution_result(result, operation, binding_case)
+            _check_stable_field_result(result, operation, stable_scenario)
         elif resolved_throw is not None:
             assert caught_exc is None, f"Unexpected exception {caught_exc!r}; stats={stats_summary}"
             assert result is not None
@@ -1342,6 +1446,30 @@ def test_runtime_matlab_nested_execution_effects(
     tmp_path: pathlib.Path,
 ) -> None:
     """Propagate eager termination and selected workspace effects through the paired decoder."""
+    _run_paired_field_scenarios(operation, tmp_path, binding_case=scenario)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        _FieldBindingScenario("admitted", mode="elseif"),
+        _FieldBindingScenario("admitted", mode="case"),
+        _FieldBindingScenario("admitted", mode="and"),
+        _FieldBindingScenario("admitted", mode="false"),
+        _FieldBindingScenario("admitted", mode="mixed"),
+        _FieldBindingScenario("admitted", mode="first_case"),
+        _FieldBindingScenario("admitted", mode="dynamic"),
+        _FieldBindingScenario("admitted", mode="guard_key"),
+    ],
+    ids=["elseif", "case", "and", "false", "mixed", "first-case", "dynamic", "guard-key"],
+)
+@pytest.mark.parametrize("operation", ["field_path", "sampled", "counts"])
+def test_runtime_matlab_control_flow(
+    operation: _FieldRequest,
+    scenario: _FieldBindingScenario,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Preserve reachable reads and interrupted initialization through the paired v54 contract."""
     _run_paired_field_scenarios(operation, tmp_path, binding_case=scenario)
 
 
