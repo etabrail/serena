@@ -5,9 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import os
 import pathlib
-import shutil
 from typing import Any
 from unittest.mock import Mock
 
@@ -18,7 +16,6 @@ from serena.symbol import LanguageServerSymbolLocation, LanguageServerSymbolRetr
 from serena.tools.symbol_tools import FindImplementationsTool
 from serena.util.text_utils import MatchedConsecutiveLines
 from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
-from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes, LSPErrorCodes, SymbolKind
@@ -35,7 +32,6 @@ from solidlsp.navigation import (
     UnresolvedCallSite,
     WorkspaceCallee,
 )
-from solidlsp.settings import SolidLSPSettings
 from solidlsp.symbol_source import (
     DiskSourceEvidence,
     OpenSourceEvidence,
@@ -44,21 +40,12 @@ from solidlsp.symbol_source import (
     SymbolSourceVerifier,
 )
 from test.solidlsp.matlab.contract_fixtures import MatlabContractFixture
+from test.solidlsp.matlab.contract_stdio import PairedMatlabServer, resolve_paired_stdio_server
 
 
 def _resolve_server_repo_and_harness() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
-    script_env = os.environ.get("SERENA_TEST_MATLAB_SERVER_SCRIPT")
-    if script_env is None:
-        pytest.skip("SERENA_TEST_MATLAB_SERVER_SCRIPT is not set")
-    assert script_env.strip() and os.path.isfile(script_env), f"SERENA_TEST_MATLAB_SERVER_SCRIPT does not exist: {script_env!r}"
-
-    server_repo = pathlib.Path(script_env).resolve().parent.parent
-    stdio_harness = server_repo / "tests" / "helpers" / "navigationStdioHarness.ts"
-    assert stdio_harness.is_file(), f"Paired navigation stdio harness missing at {stdio_harness}"
-    server_package_json = server_repo / "package.json"
-    assert server_package_json.is_file(), f"Paired server package.json missing at {server_package_json}"
-    assert shutil.which("node") is not None, "Node.js must be installed on PATH for paired navigation contract tests"
-    return server_repo, stdio_harness, server_package_json
+    paired = resolve_paired_stdio_server("navigation")
+    return paired.repo, paired.entrypoint, paired.package_json
 
 
 def _launch_paired_navigation_server(
@@ -71,46 +58,22 @@ def _launch_paired_navigation_server(
     index_workspace: bool = True,
     ignored_paths: list[str] | None = None,
 ) -> tuple[MatlabLanguageServer, pathlib.Path]:
-    fake_matlab_dir = scenario_dir / "fake_matlab"
-    fake_matlab_dir.mkdir(parents=True, exist_ok=True)
-    fixture_path = scenario_dir / "fixture.json"
-    stats_path = scenario_dir / "stats.json"
-    fixture_path.write_text(json.dumps(fixture_payload), encoding="utf-8")
-
-    launcher_path = scenario_dir / "launch_navigation_stdio_harness.cjs"
-    launcher_source = (
-        "'use strict';\n"
-        "const { createRequire } = require('node:module');\n"
-        f"const serverRequire = createRequire({json.dumps(str(server_package_json))});\n"
-        "serverRequire('tsx/cjs');\n"
-        f"const {{ startNavigationStdioHarness }} = serverRequire({json.dumps(str(stdio_harness))});\n"
-        "startNavigationStdioHarness({\n"
-        f"  fixturePath: {json.dumps(str(fixture_path))},\n"
-        f"  statsPath: {json.dumps(str(stats_path))},\n"
-        "});\n"
+    paired = PairedMatlabServer(
+        harness="navigation",
+        repo=server_package_json.parent,
+        package_json=server_package_json,
+        entrypoint=stdio_harness,
     )
-    launcher_path.write_text(launcher_source, encoding="utf-8")
-
-    ls = MatlabLanguageServer(
-        LanguageServerConfig(
-            ls_id=LanguageServerId.MATLAB,
-            ignored_paths=ignored_paths or [],
-            additional_workspace_folders=[
-                PathUtils.uri_to_path(uri) for uri in fixture_payload.get("workspaceFolderUris", []) if uri != repo_root.as_uri()
-            ],
-        ),
-        str(repo_root),
-        SolidLSPSettings(
-            ls_specific_settings={
-                LanguageServerId.MATLAB: {
-                    "server_script": str(launcher_path),
-                    "matlab_path": str(fake_matlab_dir),
-                    "index_workspace": index_workspace,
-                }
-            }
-        ),
+    launcher = paired.write_launcher(scenario_dir, fixture_payload)
+    ls = launcher.create_language_server(
+        repo_root,
+        index_workspace=index_workspace,
+        ignored_paths=ignored_paths,
+        additional_workspace_folders=[
+            PathUtils.uri_to_path(uri) for uri in fixture_payload.get("workspaceFolderUris", []) if uri != repo_root.as_uri()
+        ],
     )
-    return ls, stats_path
+    return ls, launcher.stats_path
 
 
 def test_runtime_matlab_declaration_contract(tmp_path: pathlib.Path) -> None:

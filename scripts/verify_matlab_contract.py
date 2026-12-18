@@ -239,6 +239,7 @@ def _validate_prerequisites(serena_root: pathlib.Path, server_repo: pathlib.Path
 
     required_server_files = (
         ("TypeScript producer harness", server_repo / "tests" / "helpers" / "querySymbolsHarness.ts"),
+        ("TypeScript paired stdio entry point", server_repo / "tests" / "helpers" / "pairedStdioHarness.ts"),
         ("TypeScript symbol-query stdio harness", server_repo / "tests" / "helpers" / "querySymbolsStdioHarness.ts"),
         ("TypeScript field-analysis stdio harness", server_repo / "tests" / "helpers" / "fieldAnalysisStdioHarness.ts"),
         ("TypeScript navigation stdio harness", server_repo / "tests" / "helpers" / "navigationStdioHarness.ts"),

@@ -5,9 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import pathlib
-import shutil
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 from unittest.mock import MagicMock, Mock, patch
@@ -24,6 +22,7 @@ from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes, LSPErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import BoundPositionTarget, NavigationPosition
 from solidlsp.settings import SolidLSPSettings
+from test.solidlsp.matlab.contract_stdio import resolve_paired_stdio_server
 
 _FieldRequest = Literal["field_path"] | StructShapeSiteMode
 
@@ -729,21 +728,7 @@ def _run_paired_field_scenarios(
     scenario_group: Literal["budget", "replace_target", "before_verification", "before_render"] = "budget",
 ) -> None:
     replace_target = scenario_group == "replace_target"
-    script_env = os.environ.get("SERENA_TEST_MATLAB_SERVER_SCRIPT")
-    if script_env is None:
-        pytest.skip("SERENA_TEST_MATLAB_SERVER_SCRIPT is not set")
-    assert script_env.strip() and os.path.isfile(script_env), f"SERENA_TEST_MATLAB_SERVER_SCRIPT does not exist: {script_env!r}"
-
-    server_repo = pathlib.Path(script_env).resolve().parent.parent
-    stdio_harness = server_repo / "tests" / "helpers" / "fieldAnalysisStdioHarness.ts"
-    if not stdio_harness.is_file():
-        pytest.skip(f"Paired MATLAB-language-server field-analysis stdio harness not found at {stdio_harness}")
-
-    server_package_json = server_repo / "package.json"
-    assert server_package_json.is_file(), f"Paired MATLAB-language-server package.json missing at {server_package_json}"
-
-    node_path = shutil.which("node")
-    assert node_path is not None, "Node.js must be installed on PATH when running paired MATLAB-language-server contract tests"
+    paired_server = resolve_paired_stdio_server("field")
 
     consumer_src = "function out = consumer()\ncfg = makeConfig();\nout = cfg.value;\nend\n"
     helper_v0 = "function cfg = makeConfig()\ncfg = struct();\ncfg.oldField = 1;\ncfg.value = 10;\nend\n"
@@ -879,9 +864,7 @@ def _run_paired_field_scenarios(
         scenario_dir = tmp_path / f"{operation}_{scenario['name']}"
         repo_root = scenario_dir / "repo"
         src_dir = repo_root / "src"
-        fake_matlab_dir = scenario_dir / "fake_matlab"
         src_dir.mkdir(parents=True)
-        fake_matlab_dir.mkdir(parents=True)
 
         consumer_file = src_dir / "consumer.m"
         helper_dir = src_dir / "a" if counts is not None and counts.mode == "first" else src_dir
@@ -899,8 +882,6 @@ def _run_paired_field_scenarios(
         consumer_file.write_bytes(consumer_src.encode("utf-8"))
         helper_file.write_bytes(helper_v0.encode("utf-8"))
 
-        fixture_path = scenario_dir / "fixture.json"
-        stats_path = scenario_dir / "stats.json"
         fixture_payload = {
             "workspaceRootUri": repo_root.as_uri(),
             "indexWorkspace": True,
@@ -922,21 +903,8 @@ def _run_paired_field_scenarios(
                 fixture_payload["discoveryError"] = "Directory scan incomplete for privateScan"
             elif coverage_case.cause == "release_unavailable":
                 fixture_payload["releaseAvailable"] = False
-        fixture_path.write_text(json.dumps(fixture_payload), encoding="utf-8")
-
-        launcher_path = scenario_dir / "launch_field_analysis_stdio_harness.cjs"
-        launcher_source = (
-            "'use strict';\n"
-            "const { createRequire } = require('node:module');\n"
-            f"const serverRequire = createRequire({json.dumps(str(server_package_json))});\n"
-            "serverRequire('tsx/cjs');\n"
-            f"const {{ startFieldAnalysisStdioHarness }} = serverRequire({json.dumps(str(stdio_harness))});\n"
-            "startFieldAnalysisStdioHarness({\n"
-            f"  fixturePath: {json.dumps(str(fixture_path))},\n"
-            f"  statsPath: {json.dumps(str(stats_path))},\n"
-            "});\n"
-        )
-        launcher_path.write_text(launcher_source, encoding="utf-8")
+        launcher = paired_server.write_launcher(scenario_dir, fixture_payload)
+        stats_path = launcher.stats_path
 
         exclude_helper = (
             site_case == "excluded_helper"
@@ -944,22 +912,11 @@ def _run_paired_field_scenarios(
             or (counts is not None and counts.exclude_helper)
             or (binding_case is not None and binding_case.visibility == "hidden")
         )
-        ls = MatlabLanguageServer(
-            LanguageServerConfig(
-                ls_id=LanguageServerId.MATLAB,
-                ignored_paths=[helper_file.relative_to(repo_root).as_posix()] if exclude_helper else [],
-                is_project_trusted=not dot_folder,
-            ),
-            str(repo_root),
-            SolidLSPSettings(
-                ls_specific_settings={
-                    LanguageServerId.MATLAB: {
-                        "server_script": str(launcher_path),
-                        "matlab_path": str(fake_matlab_dir),
-                        "index_workspace": True,
-                    }
-                }
-            ),
+        ls = launcher.create_language_server(
+            repo_root,
+            index_workspace=True,
+            ignored_paths=[helper_file.relative_to(repo_root).as_posix()] if exclude_helper else [],
+            is_project_trusted=not dot_folder,
         )
 
         caught_exc: Exception | None = None
