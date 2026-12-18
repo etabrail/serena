@@ -13,18 +13,27 @@ from __future__ import annotations
 
 import os
 import pathlib
-import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, get_args
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 
 from solidlsp.language_servers.matlab_diagnostics import MatlabCandidateDiagnostics, MatlabEvidencePaths, MatlabFileDiagnostics
 from solidlsp.language_servers.matlab_navigation_files import (
     MatlabNavigationEntity,
     MatlabNavigationFiles,
     MatlabUnresolvedOwner,
-    parse_range,
     range_within,
+)
+from solidlsp.language_servers.matlab_outgoing_decoder import (
+    _AMBIGUITY_EXPLANATIONS,
+    MatlabOutgoingResponseDecoder,
+    MatlabUnsupportedOutgoingResponse,
+    _CandidateSpec,
+    _ExternalCandidateSpec,
+    _LocalCalleeSpec,
+    _LocalCandidateSpec,
+    _ParsedAmbiguousOutgoingIssue,
+    _ParsedResolvedCallSite,
 )
 from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
@@ -35,7 +44,6 @@ from solidlsp.ls import (
     SymbolQueryQualifiedNameSelector,
 )
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
-from solidlsp.ls_types import SymbolKind
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
@@ -51,19 +59,15 @@ from solidlsp.navigation import (
     BoundNameTarget,
     BoundPositionTarget,
     BoundSymbolTarget,
-    BuiltinExternalTarget,
     CallEdge,
     DroppedNavigationDiagnostic,
     DroppedReferenceLocation,
     ExternalDefinitionCandidate,
-    ExternalFileTargetKind,
-    ExternalMetadataTargetKind,
     ExternalNavigationTarget,
     FileExternalTarget,
     ImplementationCoverage,
     LabelOnlyDefinitionCandidate,
     LocalDefinitionCandidate,
-    MetadataExternalTarget,
     NamedNavigationSelector,
     NavigationCoverageCause,
     NavigationDefinitionCandidate,
@@ -75,10 +79,7 @@ from solidlsp.navigation import (
     NavigationQualifiedNameSelector,
     NavigationRange,
     NavigationUnresolvedSuperclass,
-    OutgoingCallEdgeKind,
-    OutgoingCallerKind,
     OutgoingCallSite,
-    OutgoingCallTargetKind,
     OutgoingCallUnresolvedKind,
     OutgoingTarget,
     ReferenceCoverage,
@@ -98,33 +99,9 @@ from solidlsp.symbol_source import (
 if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 
-_VALID_EXTERNAL_FILE_KINDS = frozenset(get_args(ExternalFileTargetKind))
-_VALID_EXTERNAL_METADATA_KINDS = frozenset(get_args(ExternalMetadataTargetKind))
-_CALLABLE_EXTERNAL_KINDS = frozenset({"class", "function", "method", "builtin", "script", "unknown"})
-_FILE_EXTERNAL_TARGET_KEYS = frozenset({"origin", "qualifiedName", "kind", "uri"})
-_PATHLESS_EXTERNAL_TARGET_KEYS = frozenset({"origin", "qualifiedName", "kind"})
 _VALID_SYMBOL_SCOPES = frozenset(get_args(ReferenceSymbolScope))
 _BASE_NAVIGATION_LIMITATIONS = frozenset({"workspace_discovery", "release_unavailable"})
 _IMPLEMENTATION_NAVIGATION_LIMITATIONS = _BASE_NAVIGATION_LIMITATIONS | {"unverified_implementation"}
-_VALID_OUTGOING_CALLER_KINDS = frozenset(get_args(OutgoingCallerKind))
-_VALID_OUTGOING_TARGET_KINDS = frozenset(get_args(OutgoingCallTargetKind))
-_VALID_OUTGOING_EDGE_KINDS = frozenset(get_args(OutgoingCallEdgeKind))
-_OUTGOING_ANALYZED_KEYS = frozenset({"outcome", "callerId", "callerKind", "callees", "issues", "sites", "files"})
-_OUTGOING_ANALYZED_PROTOTYPE_KEYS = _OUTGOING_ANALYZED_KEYS | {"prototypeId"}
-_ReasonOutgoingIssueKind = Literal[
-    "untyped_receiver",
-    "indirect_handle_call",
-    "dynamic_dispatch",
-    "eval_taint",
-    "release_ambiguous",
-    "unsupported",
-    "not_found",
-    "unverified_target",
-]
-_VALID_WIRE_OUTGOING_UNRESOLVED_KINDS = frozenset(get_args(_ReasonOutgoingIssueKind)) | {"ambiguous"}
-_CALLABLE_CALLER_SYMBOL_KINDS = frozenset({SymbolKind.Function, SymbolKind.Method, SymbolKind.Constructor})
-_CALLABLE_TARGET_SYMBOL_KINDS = frozenset({SymbolKind.Function, SymbolKind.Method, SymbolKind.Constructor, SymbolKind.Class})
-_WINDOWS_ABS_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]|^\\\\")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -159,81 +136,6 @@ class _NavigationAnalysis:
 
 
 @dataclass(frozen=True, kw_only=True)
-class _LocalCandidateSpec:
-    label: str
-    entity_id: str
-
-
-@dataclass(frozen=True, kw_only=True)
-class _ExternalCandidateSpec:
-    label: str
-    target: ExternalNavigationTarget
-
-
-@dataclass(frozen=True, kw_only=True)
-class _LabelCandidateSpec:
-    label: str
-
-
-_CandidateSpec = _LocalCandidateSpec | _ExternalCandidateSpec | _LabelCandidateSpec
-
-
-@dataclass(frozen=True, kw_only=True)
-class _LocalCalleeSpec:
-    entity_id: str
-    target_kind: OutgoingCallTargetKind
-
-
-@dataclass(frozen=True, kw_only=True)
-class _ExternalCalleeSpec:
-    target: ExternalNavigationTarget
-
-
-_CalleeSpec = _LocalCalleeSpec | _ExternalCalleeSpec
-
-
-@dataclass(frozen=True, kw_only=True)
-class _ParsedCallEdge:
-    callee_id: int
-    edge_kind: OutgoingCallEdgeKind
-    is_virtual_dispatch: bool
-
-
-@dataclass(frozen=True, kw_only=True)
-class _ParsedAmbiguousOutgoingIssue:
-    issue: Literal["ambiguous"]
-    ambiguity_codes: tuple[AmbiguityCode, ...]
-    candidates: tuple[_CandidateSpec, ...]
-
-
-@dataclass(frozen=True, kw_only=True)
-class _ParsedReasonOutgoingIssue:
-    issue: _ReasonOutgoingIssueKind
-    reason: str
-    candidates: tuple[_CandidateSpec, ...]
-
-
-_ParsedOutgoingIssue = _ParsedAmbiguousOutgoingIssue | _ParsedReasonOutgoingIssue
-
-
-@dataclass(frozen=True, kw_only=True)
-class _ParsedResolvedCallSite:
-    range: NavigationRange
-    expression: str
-    edges: tuple[_ParsedCallEdge, ...]
-
-
-@dataclass(frozen=True, kw_only=True)
-class _ParsedUnresolvedCallSite:
-    range: NavigationRange
-    expression: str
-    issue_id: int
-
-
-_ParsedOutgoingCallSite = _ParsedResolvedCallSite | _ParsedUnresolvedCallSite
-
-
-@dataclass(frozen=True, kw_only=True)
 class _CandidateAdmission:
     candidates: tuple[NavigationDefinitionCandidate, ...]
     dropped: tuple[NavigationDroppedLocation, ...]
@@ -245,14 +147,6 @@ class _AdmittedOutgoingIssue:
     reason: str
     ambiguity_codes: tuple[AmbiguityCode, ...]
     admission: _CandidateAdmission
-
-
-_AMBIGUITY_EXPLANATIONS: dict[AmbiguityCode, str] = {
-    "import_scope": "The imports in this scope do not identify one declaration.",
-    "wildcard_import": "More than one wildcard import matches this name.",
-    "inherited_member": "More than one superclass defines this member.",
-    "inherited_property_type": "Superclasses specify different types for this property.",
-}
 
 
 class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
@@ -586,78 +480,12 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
     @classmethod
     def _parse_external_target(cls, raw: object, method: str, ctx: str) -> ExternalNavigationTarget:
-        if not isinstance(raw, dict):
-            raise cls._proto_err(method, f"{ctx} must be an object.")
-        obj = cast(dict[str, Any], raw)
-        keys = set(obj.keys())
-        for k in keys:
-            if obj[k] is None:
-                raise cls._proto_err(method, f"{ctx}.{k} must not be null.")
-
-        origin = obj.get("origin")
-        if origin not in ("file", "metadata", "builtin"):
-            raise cls._proto_err(method, f"{ctx}.origin must be 'file', 'metadata', or 'builtin', got {origin!r}.")
-
-        expected_keys = _FILE_EXTERNAL_TARGET_KEYS if origin == "file" else _PATHLESS_EXTERNAL_TARGET_KEYS
-        if keys != expected_keys:
-            raise cls._proto_err(
-                method,
-                f"{ctx} keys {sorted(keys)} do not match exact '{origin}' externalTarget keys {sorted(expected_keys)}.",
-            )
-
-        qname = obj["qualifiedName"]
-        if not isinstance(qname, str) or not qname.strip():
-            raise cls._proto_err(method, f"{ctx}.qualifiedName must be a non-blank string.")
-
-        kind = obj["kind"]
-        if origin == "file":
-            if not isinstance(kind, str) or kind not in _VALID_EXTERNAL_FILE_KINDS:
-                raise cls._proto_err(method, f"{ctx}.kind invalid for origin 'file': {kind!r}.")
-            uri = obj["uri"]
-            if not isinstance(uri, str) or not uri.startswith("file://") or "?" in uri or "#" in uri:
-                raise cls._proto_err(method, f"{ctx}.uri must be a canonical file:// URI without query/fragment.")
-            parsed = urlparse(uri)
-            if parsed.scheme != "file" or not parsed.path.startswith("/"):
-                raise cls._proto_err(method, f"{ctx}.uri must be a canonical absolute file:// URI.")
-            decoded_uri_path = unquote(parsed.path).replace("\\", "/")
-            if ".." in pathlib.PurePosixPath(parsed.path).parts or ".." in pathlib.PurePosixPath(decoded_uri_path).parts:
-                raise cls._proto_err(method, f"{ctx}.uri must be canonical without '..' segments.")
-            try:
-                uri_path = PathUtils.uri_to_path(uri)
-            except (ValueError, OSError) as exc:
-                raise cls._proto_err(method, f"{ctx}.uri is not a valid file URI: {exc}") from exc
-            if not cls._is_absolute_fs_path(uri_path):
-                raise cls._proto_err(method, f"{ctx}.uri must resolve to an absolute path.")
-            if ".." in pathlib.PurePosixPath(uri_path.replace("\\", "/")).parts:
-                raise cls._proto_err(method, f"{ctx}.uri must be canonical without '..' segments.")
-            return FileExternalTarget(
-                qualified_name=qname,
-                kind=cast(ExternalFileTargetKind, kind),
-                uri=uri,
-            )
-
-        if origin == "metadata":
-            if not isinstance(kind, str) or kind not in _VALID_EXTERNAL_METADATA_KINDS:
-                raise cls._proto_err(method, f"{ctx}.kind invalid for origin 'metadata': {kind!r}.")
-            return MetadataExternalTarget(
-                qualified_name=qname,
-                kind=cast(ExternalMetadataTargetKind, kind),
-            )
-
-        if kind != "builtin":
-            raise cls._proto_err(method, f"{ctx}.kind must be 'builtin' for origin 'builtin', got {kind!r}.")
-        return BuiltinExternalTarget(qualified_name=qname)
+        return MatlabOutgoingResponseDecoder.parse_external_target(raw, method, ctx)
 
     @staticmethod
     def _external_callee_identity(target: ExternalNavigationTarget) -> tuple[str, str, str, str | None]:
         """Canonical identity of an external callee, keeping the first URI spelling for display."""
-        file_key: str | None = None
-        if isinstance(target, FileExternalTarget):
-            try:
-                file_key = MatlabSourceTable.file_key(target.uri)
-            except (ValueError, OSError):
-                file_key = target.uri.lower()
-        return (target.origin, target.qualified_name, target.kind, file_key)
+        return MatlabOutgoingResponseDecoder.external_callee_identity(target)
 
     @classmethod
     def _parse_string_list(cls, raw: object, method: str, field_name: str) -> tuple[str, ...]:
@@ -897,16 +725,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
     @classmethod
     def _parse_ambiguity_codes(cls, raw: object, method: str, context: str) -> tuple[AmbiguityCode, ...]:
-        if not isinstance(raw, list) or not raw:
-            raise cls._proto_err(method, f"{context} must be a non-empty list of ambiguity codes.")
-        codes: list[AmbiguityCode] = []
-        for index, code in enumerate(raw):
-            if not isinstance(code, str) or code not in _AMBIGUITY_EXPLANATIONS:
-                raise cls._proto_err(method, f"{context}[{index}] has invalid ambiguity code {code!r}.")
-            codes.append(cast(AmbiguityCode, code))
-        if codes != sorted(set(codes)):
-            raise cls._proto_err(method, f"{context} must contain distinct codes in lexical order.")
-        return tuple(codes)
+        return MatlabOutgoingResponseDecoder.parse_ambiguity_codes(raw, method, context)
 
     @classmethod
     def _parse_candidate_records(
@@ -918,40 +737,13 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         context: str,
         referenced_local_ids: set[str],
     ) -> tuple[_CandidateSpec, ...]:
-        if not isinstance(raw_candidates, list):
-            raise cls._proto_err(method, f"{context} must be a list.")
-
-        specs: list[_CandidateSpec] = []
-        for index, raw_cand in enumerate(raw_candidates):
-            cand_context = f"{context}[{index}]"
-            if not isinstance(raw_cand, dict):
-                raise cls._proto_err(method, f"{cand_context} must be an object.")
-            cand = cast(dict[str, Any], raw_cand)
-            kind = cand.get("kind")
-            label = cand.get("label")
-            if not isinstance(label, str) or not label.strip():
-                raise cls._proto_err(method, f"{cand_context}.label must be a non-empty string.")
-
-            if kind == "local":
-                if set(cand.keys()) != {"kind", "label", "entityId"}:
-                    raise cls._proto_err(method, f"{cand_context} local candidate has invalid keys.")
-                entity_id = cand["entityId"]
-                if not isinstance(entity_id, str) or entity_id not in files:
-                    raise cls._proto_err(method, f"{cand_context}.entityId {entity_id!r} not found in files.")
-                referenced_local_ids.add(entity_id)
-                specs.append(_LocalCandidateSpec(label=label, entity_id=entity_id))
-            elif kind == "external":
-                if set(cand.keys()) != {"kind", "label", "externalTarget"}:
-                    raise cls._proto_err(method, f"{cand_context} external candidate has invalid keys.")
-                target = cls._parse_external_target(cand["externalTarget"], method, f"{cand_context}.externalTarget")
-                specs.append(_ExternalCandidateSpec(label=label, target=target))
-            elif kind == "label":
-                if set(cand.keys()) != {"kind", "label"}:
-                    raise cls._proto_err(method, f"{cand_context} label candidate has invalid keys.")
-                specs.append(_LabelCandidateSpec(label=label))
-            else:
-                raise cls._proto_err(method, f"{cand_context}.kind must be 'local', 'external', or 'label'.")
-        return tuple(specs)
+        return MatlabOutgoingResponseDecoder.parse_candidate_records(
+            raw_candidates,
+            files=files,
+            method=method,
+            context=context,
+            referenced_local_ids=referenced_local_ids,
+        )
 
     @staticmethod
     def _ambiguity_reason(codes: tuple[AmbiguityCode, ...]) -> str:
@@ -1396,10 +1188,6 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     # Outgoing calls response decoding, verification & admission
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _is_absolute_fs_path(fs_path: str) -> bool:
-        return os.path.isabs(fs_path) or bool(_WINDOWS_ABS_PATH_RE.match(fs_path))
-
     def _validate_range_utf16_bounds(
         self,
         verified_view: VerifiedSourceView,
@@ -1440,251 +1228,21 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         submitted_target: OutgoingTarget,
     ) -> AuthoritativeOutgoingResult:
         method = self.METHOD_OUTGOING_CALLS
-        if not isinstance(response, dict):
-            raise self._proto_err(method, f"expected object, got {type(response).__name__}.")
-        payload = cast(dict[str, Any], response)
-        outcome = payload.get("outcome")
-        if outcome == "unsupported":
-            reason = payload.get("reason")
-            if payload.keys() != {"outcome", "reason"} or not isinstance(reason, str) or not reason.strip():
-                raise self._proto_err(method, "unsupported outcome requires only a non-blank reason.")
-            return AuthoritativeOutgoingResult(unsupported_reason=self._ls._sanitize_reference_reason_text(reason))
+        decoded = MatlabOutgoingResponseDecoder.decode(
+            response,
+            method=method,
+            submitted_target=submitted_target,
+        )
+        if isinstance(decoded, MatlabUnsupportedOutgoingResponse):
+            return AuthoritativeOutgoingResult(unsupported_reason=self._ls._sanitize_reference_reason_text(decoded.reason))
 
-        # validate the complete callee, site and file tables before applying project rules
-        if outcome != "analyzed" or payload.keys() not in (_OUTGOING_ANALYZED_KEYS, _OUTGOING_ANALYZED_PROTOTYPE_KEYS):
-            raise self._proto_err(method, "invalid outcome or analyzed fields.")
-        files = MatlabNavigationFiles(payload["files"], method, submitted_target.source)
-        raw_callees = payload["callees"]
-        if not isinstance(raw_callees, list):
-            raise self._proto_err(method, "'callees' must be a list.")
-        raw_issues = payload["issues"]
-        if not isinstance(raw_issues, list):
-            raise self._proto_err(method, "'issues' must be a list.")
-        raw_sites = payload["sites"]
-        if not isinstance(raw_sites, list):
-            raise self._proto_err(method, "'sites' must be a list.")
-
-        caller_id = payload["callerId"]
-        if not isinstance(caller_id, str) or caller_id not in files:
-            raise self._proto_err(method, f"callerId {caller_id!r} not found in files.")
-        caller_kind = payload["callerKind"]
-        if not isinstance(caller_kind, str) or caller_kind not in _VALID_OUTGOING_CALLER_KINDS:
-            raise self._proto_err(method, f"invalid callerKind {caller_kind!r}.")
-
-        caller_wire = files.entity(caller_id)
-        if caller_kind == "script":
-            if caller_wire.entity_kind != "file":
-                raise self._proto_err(method, f"script caller must have entityKind 'file', got {caller_wire.entity_kind!r}.")
-        else:
-            if caller_wire.entity_kind != "symbol" or caller_wire.symbol_kind not in _CALLABLE_CALLER_SYMBOL_KINDS:
-                raise self._proto_err(
-                    method,
-                    f"callable caller must be a function/method/constructor symbol, got {caller_wire.entity_kind!r}/{caller_wire.symbol_kind!r}.",
-                )
-        if isinstance(submitted_target, ScriptTarget) and caller_kind != "script":
-            raise self._proto_err(method, f"script request must resolve to callerKind 'script', got {caller_kind!r}.")
-        if isinstance(submitted_target, BoundNameTarget) and caller_kind == "script":
-            raise self._proto_err(method, "named outgoing request must not resolve to callerKind 'script'.")
-
-        prototype_id: str | None = None
-        proto_wire: MatlabNavigationEntity | None = None
-        if "prototypeId" in payload:
-            raw_proto_id = payload["prototypeId"]
-            if not isinstance(raw_proto_id, str) or raw_proto_id not in files:
-                raise self._proto_err(method, f"prototypeId {raw_proto_id!r} not found in files.")
-            if raw_proto_id == caller_id:
-                raise self._proto_err(method, "prototypeId must be distinct from callerId.")
-            if isinstance(submitted_target, ScriptTarget) or caller_kind not in ("method", "static_method", "constructor"):
-                raise self._proto_err(method, f"prototypeId is only valid for method/constructor callers, not {caller_kind!r}.")
-            proto_ent = files.entity(raw_proto_id)
-            if (
-                proto_ent.entity_kind != "symbol"
-                or proto_ent.declaration_role != "prototype"
-                or proto_ent.symbol_kind not in _CALLABLE_CALLER_SYMBOL_KINDS
-            ):
-                raise self._proto_err(method, f"prototypeId {raw_proto_id!r} does not reference a valid method prototype entity.")
-            prototype_id = raw_proto_id
-            proto_wire = proto_ent
-
-        # decode the response-level callee table once and collect all referenced entity IDs for pre-filter closure
-        referenced_ids: set[str] = {caller_id}
-        if prototype_id is not None:
-            referenced_ids.add(prototype_id)
-
-        callee_specs: list[_CalleeSpec] = []
-        seen_callee_identities: set[tuple[str | None, ...]] = set()
-        for cidx, raw_callee in enumerate(raw_callees):
-            ctx = f"callees[{cidx}]"
-            if not isinstance(raw_callee, dict):
-                raise self._proto_err(method, f"{ctx} must be an object.")
-            cobj = cast(dict[str, Any], raw_callee)
-            if any(v is None for v in cobj.values()):
-                raise self._proto_err(method, f"{ctx} fields must not be null.")
-            ckind = cobj.get("kind")
-            if ckind == "entity":
-                if set(cobj.keys()) != {"kind", "entityId", "targetKind"}:
-                    raise self._proto_err(method, f"{ctx} entity callee has invalid keys {sorted(cobj.keys())}.")
-                eid = cobj["entityId"]
-                if not isinstance(eid, str) or eid not in files:
-                    raise self._proto_err(method, f"{ctx}.entityId {eid!r} not found in files.")
-                target_kind = cobj["targetKind"]
-                if not isinstance(target_kind, str) or target_kind not in _VALID_OUTGOING_TARGET_KINDS or target_kind == "unknown":
-                    raise self._proto_err(method, f"{ctx}.targetKind invalid for a local entity: {target_kind!r}.")
-                ent = files.entity(eid)
-                if ent.entity_kind == "file":
-                    if target_kind != "script":
-                        raise self._proto_err(method, f"{ctx} file target requires targetKind 'script'.")
-                elif ent.entity_kind == "symbol":
-                    if ent.symbol_kind not in _CALLABLE_TARGET_SYMBOL_KINDS:
-                        raise self._proto_err(method, f"{ctx} local symbol target must be callable.")
-                    if target_kind in ("script", "builtin"):
-                        raise self._proto_err(method, f"{ctx} local symbol target cannot have targetKind {target_kind!r}.")
-                else:
-                    raise self._proto_err(method, f"{ctx} local target cannot have entityKind {ent.entity_kind!r}.")
-                identity: tuple[str | None, ...] = ("entity", eid)
-                if identity in seen_callee_identities:
-                    raise self._proto_err(method, f"{ctx} duplicates local callee entity {eid!r}.")
-                seen_callee_identities.add(identity)
-                referenced_ids.add(eid)
-                callee_specs.append(_LocalCalleeSpec(entity_id=eid, target_kind=cast(OutgoingCallTargetKind, target_kind)))
-            elif ckind == "external":
-                if set(cobj.keys()) != {"kind", "externalTarget"}:
-                    raise self._proto_err(method, f"{ctx} external callee has invalid keys {sorted(cobj.keys())}.")
-                ext = self._parse_external_target(cobj["externalTarget"], method, f"{ctx}.externalTarget")
-                if ext.kind not in _CALLABLE_EXTERNAL_KINDS:
-                    raise self._proto_err(method, f"{ctx}.externalTarget.kind {ext.kind!r} is not callable.")
-                ext_identity = self._external_callee_identity(ext)
-                if ext_identity in seen_callee_identities:
-                    raise self._proto_err(method, f"{ctx} duplicates an earlier external callee identity.")
-                seen_callee_identities.add(ext_identity)
-                callee_specs.append(_ExternalCalleeSpec(target=ext))
-            else:
-                raise self._proto_err(method, f"{ctx}.kind must be 'entity' or 'external', got {ckind!r}.")
-
-        issue_specs: list[_ParsedOutgoingIssue] = []
-        for idx, raw_issue in enumerate(raw_issues):
-            ctx = f"issues[{idx}]"
-            if not isinstance(raw_issue, dict):
-                raise self._proto_err(method, f"{ctx} must be an object.")
-            issue_obj = cast(dict[str, Any], raw_issue)
-            if any(value is None for value in issue_obj.values()):
-                raise self._proto_err(method, f"{ctx} fields must not be null.")
-            issue = issue_obj.get("issue")
-            if not isinstance(issue, str) or issue not in _VALID_WIRE_OUTGOING_UNRESOLVED_KINDS:
-                raise self._proto_err(method, f"{ctx}.issue invalid: {issue!r}.")
-
-            reason = ""
-            ambiguity_codes: tuple[AmbiguityCode, ...] = ()
-            if issue == "ambiguous":
-                if set(issue_obj.keys()) != {"issue", "ambiguityCodes", "candidates"}:
-                    raise self._proto_err(method, f"{ctx} ambiguous keys {sorted(issue_obj.keys())} are invalid.")
-                ambiguity_codes = self._parse_ambiguity_codes(issue_obj["ambiguityCodes"], method, f"{ctx}.ambiguityCodes")
-            else:
-                if set(issue_obj.keys()) != {"issue", "reason", "candidates"}:
-                    raise self._proto_err(method, f"{ctx} unresolved keys {sorted(issue_obj.keys())} are invalid.")
-                reason = issue_obj["reason"]
-                if not isinstance(reason, str) or not reason.strip():
-                    raise self._proto_err(method, f"{ctx}.reason must be a non-blank string.")
-            candidates = self._parse_candidate_records(
-                issue_obj["candidates"],
-                files=files,
-                method=method,
-                context=f"{ctx}.candidates",
-                referenced_local_ids=referenced_ids,
-            )
-            if issue == "ambiguous":
-                issue_specs.append(
-                    _ParsedAmbiguousOutgoingIssue(
-                        issue="ambiguous",
-                        ambiguity_codes=ambiguity_codes,
-                        candidates=candidates,
-                    )
-                )
-            else:
-                issue_specs.append(
-                    _ParsedReasonOutgoingIssue(
-                        issue=cast(_ReasonOutgoingIssueKind, issue),
-                        reason=reason,
-                        candidates=candidates,
-                    )
-                )
-
-        used_callee_ids: list[int] = []
-        seen_callee_ids: set[int] = set()
-        used_issue_ids: list[int] = []
-        seen_issue_ids: set[int] = set()
-        parsed_sites: list[_ParsedOutgoingCallSite] = []
-        for idx, raw_site in enumerate(raw_sites):
-            if not isinstance(raw_site, dict):
-                raise self._proto_err(method, f"sites[{idx}] must be an object.")
-            site_obj = cast(dict[str, Any], raw_site)
-            for key in site_obj:
-                if site_obj[key] is None:
-                    raise self._proto_err(method, f"sites[{idx}].{key} must not be null.")
-            site_range = parse_range(site_obj.get("range"), method, f"sites[{idx}].range")
-            expr = site_obj.get("expression")
-            if not isinstance(expr, str) or not expr:
-                raise self._proto_err(method, f"sites[{idx}].expression must be a non-empty string.")
-
-            if "edges" in site_obj:
-                if set(site_obj.keys()) != {"range", "expression", "edges"}:
-                    raise self._proto_err(method, f"sites[{idx}] resolved keys {sorted(site_obj.keys())} are invalid.")
-                raw_edges = site_obj["edges"]
-                if not isinstance(raw_edges, list) or not raw_edges:
-                    raise self._proto_err(method, f"sites[{idx}].edges must be a non-empty list.")
-                parsed_edges: list[_ParsedCallEdge] = []
-                for eidx, raw_edge in enumerate(raw_edges):
-                    ectx = f"sites[{idx}].edges[{eidx}]"
-                    if not isinstance(raw_edge, dict):
-                        raise self._proto_err(method, f"{ectx} must be an object.")
-                    eobj = cast(dict[str, Any], raw_edge)
-                    if set(eobj.keys()) != {"calleeId", "edgeKind", "isVirtualDispatch"}:
-                        raise self._proto_err(method, f"{ectx} has invalid keys {sorted(eobj.keys())}.")
-                    callee_id = eobj["calleeId"]
-                    edge_kind = eobj["edgeKind"]
-                    is_virtual = eobj["isVirtualDispatch"]
-                    if type(callee_id) is not int or not (0 <= callee_id < len(callee_specs)):
-                        raise self._proto_err(method, f"{ectx}.calleeId out of bounds: {callee_id!r}.")
-                    if not isinstance(edge_kind, str) or edge_kind not in _VALID_OUTGOING_EDGE_KINDS:
-                        raise self._proto_err(method, f"{ectx}.edgeKind invalid: {edge_kind!r}.")
-                    if type(is_virtual) is not bool:
-                        raise self._proto_err(method, f"{ectx}.isVirtualDispatch must be bool.")
-
-                    if callee_id not in seen_callee_ids:
-                        seen_callee_ids.add(callee_id)
-                        used_callee_ids.append(callee_id)
-                    parsed_edges.append(
-                        _ParsedCallEdge(
-                            callee_id=callee_id,
-                            edge_kind=cast(OutgoingCallEdgeKind, edge_kind),
-                            is_virtual_dispatch=is_virtual,
-                        )
-                    )
-                parsed_sites.append(_ParsedResolvedCallSite(range=site_range, expression=expr, edges=tuple(parsed_edges)))
-            elif "issueId" in site_obj:
-                if set(site_obj.keys()) != {"range", "expression", "issueId"}:
-                    raise self._proto_err(method, f"sites[{idx}] unresolved keys {sorted(site_obj.keys())} are invalid.")
-                issue_id = site_obj["issueId"]
-                if type(issue_id) is not int or not (0 <= issue_id < len(issue_specs)):
-                    raise self._proto_err(method, f"sites[{idx}].issueId out of bounds: {issue_id!r}.")
-                if issue_id not in seen_issue_ids:
-                    seen_issue_ids.add(issue_id)
-                    used_issue_ids.append(issue_id)
-                parsed_sites.append(_ParsedUnresolvedCallSite(range=site_range, expression=expr, issue_id=issue_id))
-            else:
-                raise self._proto_err(method, f"sites[{idx}] must contain exactly one of 'edges' or 'issueId'.")
-
-        if len(seen_callee_ids) != len(callee_specs):
-            raise self._proto_err(method, "every callee row must have at least one referring edge.")
-        if used_callee_ids != list(range(len(callee_specs))):
-            raise self._proto_err(method, "calleeIds must be assigned in first-use order.")
-        if len(seen_issue_ids) != len(issue_specs):
-            raise self._proto_err(method, "every issue row must have at least one referring site.")
-        if used_issue_ids != list(range(len(issue_specs))):
-            raise self._proto_err(method, "issueIds must be assigned in first-use order.")
-
-        # validate exact file-group closure BEFORE any project-policy filtering
-        files.require_exact_coverage(referenced_ids)
+        files = decoded.files
+        caller_id = decoded.caller_id
+        caller_kind = decoded.caller_kind
+        prototype_id = decoded.prototype_id
+        callee_specs = decoded.callees
+        issue_specs = decoded.issues
+        parsed_sites = decoded.sites
 
         # the submitted file can be the prototype of a method implemented in a separate file
         req_key = MatlabSourceTable.file_key(submitted_target.source.uri)
@@ -1702,7 +1260,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             reject_reason = admission.rejected[caller_uri]
             label = self._format_admission_refusal_target(caller_uri, reject_reason)
             raise ValueError(f"Selected outgoing-calls caller at {label} was rejected by project admission policy ({reject_reason}).")
-        if prototype_id is not None and proto_wire is not None and files.entity_uri(prototype_id) not in admission.snapshots:
+        if prototype_id is not None and files.entity_uri(prototype_id) not in admission.snapshots:
             proto_uri = files.entity_uri(prototype_id)
             reject_reason = admission.rejected[proto_uri]
             label = self._format_admission_refusal_target(proto_uri, reject_reason)
@@ -1831,7 +1389,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
         return AuthoritativeOutgoingResult(
             caller=caller_entity,
-            caller_kind=cast(OutgoingCallerKind, caller_kind),
+            caller_kind=caller_kind,
             prototype=prototype_entity,
             sites=tuple(sites_out),
             dropped_locations=tuple(dropped_locations),
