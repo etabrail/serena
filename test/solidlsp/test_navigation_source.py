@@ -456,7 +456,7 @@ def test_n20_symbol_diagnostics_uses_authoritative_owners_and_verifies_source_be
     def _fake_file_diags(relative_file_path: str, **_kwargs: Any) -> list[Any]:
         return [fake_diag] if relative_file_path == "run_demo.m" else []
 
-    retriever.get_file_diagnostics = Mock(side_effect=_fake_file_diags)  # type: ignore[method-assign]
+    ls.request_text_document_diagnostic_report = Mock(side_effect=_fake_file_diags)  # type: ignore[method-assign]
 
     diags = retriever.get_symbol_diagnostics("callee", reference_file="callee.m", check_symbol_references=True)
     owner_names = {sym.name for sym in diags.keys()}
@@ -465,14 +465,14 @@ def test_n20_symbol_diagnostics_uses_authoritative_owners_and_verifies_source_be
     # Named diagnostics with reference_file + check_symbol_references=True must not run a find_unique preflight
     mock_find_unique.assert_not_called()
 
-    # Now mutate run_demo.m DURING get_file_diagnostics -> post-retrieval check MUST fail StaleSymbolSourceError!
+    # Now mutate run_demo.m during its report pull; post-retrieval verification must fail closed.
     def _mutating_file_diags(relative_file_path: str, **_kwargs: Any) -> list[Any]:
         if relative_file_path == "run_demo.m":
             script_path.write_bytes(b"%% Mutated Section\ny = other();\n")
             return [fake_diag]
         return []
 
-    retriever.get_file_diagnostics = Mock(side_effect=_mutating_file_diags)  # type: ignore[method-assign]
+    ls.request_text_document_diagnostic_report = Mock(side_effect=_mutating_file_diags)  # type: ignore[method-assign]
     with pytest.raises(StaleSymbolSourceError):
         retriever.get_symbol_diagnostics("callee", reference_file="callee.m", check_symbol_references=True)
 

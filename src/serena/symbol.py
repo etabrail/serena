@@ -41,9 +41,11 @@ from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import (
     AuthoritativeNavigation,
     AuthoritativeOutgoingResult,
+    AuthoritativeReferencesResult,
     BoundPositionTarget,
     DroppedReferenceLocation,
     ImplementationCoverage,
+    NavigationEntity,
     NavigationPosition,
     ReferenceCoverage,
     ScriptTarget,
@@ -250,17 +252,26 @@ class NamePathMatcher(ToStringMixin):
 
 class LanguageServerSymbol(Symbol, ToStringMixin):
     def __init__(self, symbol_root_from_ls: UnifiedSymbolInformation) -> None:
-        self.symbol_root = symbol_root_from_ls
+        self._symbol_root = symbol_root_from_ls
+
+    @property
+    def symbol_root(self) -> UnifiedSymbolInformation:
+        """Return the mutable LSP value backing an ordinary symbol."""
+        return self._symbol_root
+
+    @symbol_root.setter
+    def symbol_root(self, value: UnifiedSymbolInformation) -> None:
+        self._symbol_root = value
 
     def _tostring_includes(self) -> list[str]:
         return []
 
     def _tostring_additional_entries(self) -> dict[str, Any]:
-        return dict(name=self.name, kind=self.symbol_kind_name, num_children=len(self.symbol_root["children"]))
+        return dict(name=self.name, kind=self.symbol_kind_name, num_children=len(self._symbol_root["children"]))
 
     @property
     def name(self) -> str:
-        return self.symbol_root["name"]
+        return self._symbol_root["name"]
 
     @property
     def symbol_kind_name(self) -> str:
@@ -271,7 +282,7 @@ class LanguageServerSymbol(Symbol, ToStringMixin):
 
     @property
     def symbol_kind(self) -> SymbolKind:
-        return self.symbol_root["kind"]
+        return self._symbol_root["kind"]
 
     def is_low_level(self) -> bool:
         """
@@ -282,14 +293,14 @@ class LanguageServerSymbol(Symbol, ToStringMixin):
 
     @property
     def overload_idx(self) -> int | None:
-        return self.symbol_root.get("overload_idx")
+        return self._symbol_root.get("overload_idx")
 
     def is_neighbouring_definition_separated_by_empty_line(self) -> bool:
         return self.symbol_kind in (SymbolKind.Function, SymbolKind.Method, SymbolKind.Class, SymbolKind.Interface, SymbolKind.Struct)
 
     @property
     def relative_path(self) -> str | None:
-        location = self.symbol_root.get("location")
+        location = self._symbol_root.get("location")
         if location:
             return location.get("relativePath")
         return None
@@ -303,7 +314,7 @@ class LanguageServerSymbol(Symbol, ToStringMixin):
 
     @property
     def body_start_position(self) -> Position | None:
-        location = self.symbol_root.get("location")
+        location = self._symbol_root.get("location")
         if location:
             range_info = location.get("range")
             if range_info:
@@ -314,7 +325,7 @@ class LanguageServerSymbol(Symbol, ToStringMixin):
 
     @property
     def body_end_position(self) -> Position | None:
-        location = self.symbol_root.get("location")
+        location = self._symbol_root.get("location")
         if location:
             range_info = location.get("range")
             if range_info:
@@ -353,23 +364,23 @@ class LanguageServerSymbol(Symbol, ToStringMixin):
         """
         :return: the line in which the symbol identifier is defined.
         """
-        if "selectionRange" in self.symbol_root:
-            return self.symbol_root["selectionRange"]["start"]["line"]
+        if "selectionRange" in self._symbol_root:
+            return self._symbol_root["selectionRange"]["start"]["line"]
         else:
             # line is expected to be undefined for some types of symbols (e.g. SymbolKind.File)
             return None
 
     @property
     def column(self) -> int | None:
-        if "selectionRange" in self.symbol_root:
-            return self.symbol_root["selectionRange"]["start"]["character"]
+        if "selectionRange" in self._symbol_root:
+            return self._symbol_root["selectionRange"]["start"]["character"]
         else:
             # precise location is expected to be undefined for some types of symbols (e.g. SymbolKind.File)
             return None
 
     @property
     def body(self) -> str | None:
-        body = self.symbol_root.get("body")
+        body = self._symbol_root.get("body")
         if body is None:
             return None
         else:
@@ -378,19 +389,19 @@ class LanguageServerSymbol(Symbol, ToStringMixin):
     @property
     def qualified_name(self) -> str | None:
         """Server-supplied language-qualified name (e.g. ``pkg.Widget.helper``), if present."""
-        return self.symbol_root.get("qualified_name")
+        return self._symbol_root.get("qualified_name")
 
     @property
     def source_snapshot(self) -> SymbolSourceSnapshot | None:
         """Immutable admitted source snapshot for an authoritative symbol, if present."""
-        return self.symbol_root.get("source_snapshot")
+        return self._symbol_root.get("source_snapshot")
 
     def get_name_path(self) -> str:
         """
         Get the name path of the symbol, e.g. "class/method/inner_function" or
         "class/method[1]" (overloaded method with identifying index).
         """
-        stored_name_path = self.symbol_root.get("name_path")
+        stored_name_path = self._symbol_root.get("name_path")
         if stored_name_path is not None:
             return stored_name_path
         name_path = NAME_PATH_SEP.join(reversed([str(x) for x in self.iter_name_path_components_reversed()]))
@@ -402,7 +413,7 @@ class LanguageServerSymbol(Symbol, ToStringMixin):
             yield NamePathComponent(ancestor.name, ancestor.overload_idx)
 
     def iter_children(self) -> Iterator[Self]:
-        for c in self.symbol_root["children"]:
+        for c in self._symbol_root["children"]:
             yield self.__class__(c)
 
     def iter_ancestors(self, up_to_symbol_kind: SymbolKind | None = None) -> Iterator[Self]:
@@ -420,7 +431,7 @@ class LanguageServerSymbol(Symbol, ToStringMixin):
                 yield from parent.iter_ancestors(up_to_symbol_kind=up_to_symbol_kind)
 
     def get_parent(self) -> Self | None:
-        parent_root = self.symbol_root.get("parent")
+        parent_root = self._symbol_root.get("parent")
         if parent_root is None:
             return None
         return self.__class__(parent_root)
@@ -602,6 +613,19 @@ class LanguageServerSymbol(Symbol, ToStringMixin):
         return result
 
 
+class _AuthoritativeLanguageServerSymbol(LanguageServerSymbol):
+    """Read-only symbol view sharing its immutable server-owned navigation entity."""
+
+    def __init__(self, symbol: NavigationEntity | UnifiedSymbolInformation) -> None:
+        self.navigation_entity = symbol if isinstance(symbol, NavigationEntity) else None
+        super().__init__(symbol.to_unified_symbol() if isinstance(symbol, NavigationEntity) else symbol)
+
+    @property
+    def symbol_root(self) -> UnifiedSymbolInformation:
+        """Return an independent value for callers that need mutable LSP data."""
+        return copy.deepcopy(self._symbol_root)
+
+
 @dataclass
 class ReferenceInLanguageServerSymbol(ToStringMixin):
     """
@@ -647,6 +671,44 @@ class ReferencingLanguageServerSymbolsResult:
 
     references: list[ReferenceInLanguageServerSymbol]
     coverage: ReferenceCoverage = field(default_factory=ReferenceCoverage)
+
+
+class _AuthoritativeReferenceProjector:
+    """Project one authoritative response while converting each retained owner at most once."""
+
+    def __init__(self, result: AuthoritativeReferencesResult) -> None:
+        self._result = result
+        self._symbols: dict[str, _AuthoritativeLanguageServerSymbol] = {}
+
+    def symbol_for(self, entity: NavigationEntity) -> _AuthoritativeLanguageServerSymbol:
+        symbol = self._symbols.get(entity.id)
+        if symbol is None:
+            symbol = _AuthoritativeLanguageServerSymbol(entity)
+            self._symbols[entity.id] = symbol
+        return symbol
+
+    def project(
+        self,
+        *,
+        include_kinds: Sequence[SymbolKind] | None = None,
+        exclude_kinds: Sequence[SymbolKind] | None = None,
+    ) -> ReferencingLanguageServerSymbolsResult:
+        references: list[ReferenceInLanguageServerSymbol] = []
+        for occurrence in self._result.iter_owned_occurrences(
+            include_file_symbols=True,
+            include_kinds=include_kinds,
+            exclude_kinds=exclude_kinds,
+        ):
+            assert occurrence.owner is not None
+            references.append(
+                ReferenceInLanguageServerSymbol(
+                    symbol=self.symbol_for(occurrence.owner),
+                    line=occurrence.range.start.line,
+                    character=occurrence.range.start.character,
+                    source_snapshot=occurrence.source_snapshot,
+                )
+            )
+        return ReferencingLanguageServerSymbolsResult(references=references, coverage=self._result.coverage)
 
 
 @dataclass(kw_only=True)
@@ -1400,9 +1462,7 @@ class LanguageServerSymbolRetriever:
                 include_imports=False,
                 include_body=include_body,
             )
-            lsp_result = lang_server._project_authoritative_references_result(auth_result, include_file_symbols=True)
-            return self._filter_referencing_symbols_result(
-                lsp_result,
+            return _AuthoritativeReferenceProjector(auth_result).project(
                 include_kinds=include_kinds,
                 exclude_kinds=exclude_kinds,
             )
@@ -1456,6 +1516,23 @@ class LanguageServerSymbolRetriever:
         assert symbol_location.line is not None
         assert symbol_location.column is not None
         lang_server = self.get_language_server(symbol_location.relative_path)
+        nav = lang_server.get_authoritative_navigation()
+        if isinstance(nav, AuthoritativeNavigation):
+            snapshot, _view = nav.capture_source_view(symbol_location.relative_path)
+            auth_result = nav.resolve_references(
+                BoundPositionTarget(
+                    source=snapshot,
+                    position=NavigationPosition(line=symbol_location.line, character=symbol_location.column),
+                ),
+                include_declaration=False,
+                include_imports=False,
+                include_body=include_body,
+            )
+            return _AuthoritativeReferenceProjector(auth_result).project(
+                include_kinds=include_kinds,
+                exclude_kinds=exclude_kinds,
+            )
+
         lsp_result = lang_server.request_referencing_symbols_with_status(
             relative_file_path=symbol_location.relative_path,
             line=symbol_location.line,
@@ -1465,7 +1542,6 @@ class LanguageServerSymbolRetriever:
             include_body=include_body,
             include_file_symbols=True,
         )
-
         return self._filter_referencing_symbols_result(
             lsp_result,
             include_kinds=include_kinds,
@@ -1825,20 +1901,27 @@ class LanguageServerSymbolRetriever:
         open_buf = lang_server.find_open_buffer_for_path(snapshot.absolute_path)
         SymbolSourceVerifier.read_verified_source(snapshot, open_buffer=open_buf)
 
+    @staticmethod
+    def _diagnostic_line_numbers(symbol: LanguageServerSymbol) -> tuple[int, int] | None:
+        start_line, end_line = symbol.get_body_line_numbers()
+        if start_line is None:
+            if symbol.line is None:
+                return None
+            start_line = symbol.line
+        if end_line is None:
+            end_line = start_line
+        return start_line, end_line
+
     def _get_diagnostics_for_symbol(self, symbol: LanguageServerSymbol, min_severity: int) -> list[ls_types.Diagnostic]:
         relative_path = symbol.relative_path
         if relative_path is None:
             return []
 
         self._verify_symbol_source_if_present(symbol)
-        start_line, end_line = symbol.get_body_line_numbers()
-        if start_line is None:
-            if symbol.line is None:
-                return []
-            start_line = symbol.line
-        if end_line is None:
-            end_line = start_line
-
+        line_numbers = self._diagnostic_line_numbers(symbol)
+        if line_numbers is None:
+            return []
+        start_line, end_line = line_numbers
         diagnostics = self.get_file_diagnostics(
             relative_file_path=relative_path,
             start_line=start_line,
@@ -1856,14 +1939,75 @@ class LanguageServerSymbolRetriever:
             f"reference lookup returned status '{coverage.status}'{format_navigation_coverage(coverage)}"
         )
 
+    def _collect_authoritative_symbol_diagnostics(
+        self,
+        auth_refs: AuthoritativeReferencesResult,
+        *,
+        min_severity: int,
+    ) -> dict[LanguageServerSymbol, list[ls_types.Diagnostic]]:
+        if auth_refs.target is None or auth_refs.coverage.status != "complete":
+            raise self._reference_diagnostics_error(auth_refs.coverage)
+
+        # select the target and distinct physical owners before retrieving any document
+        projector = _AuthoritativeReferenceProjector(auth_refs)
+        target = projector.symbol_for(auth_refs.target)
+        assert target.relative_path is not None
+        lang_server = self.get_language_server(target.relative_path)
+        exclude_kinds = (
+            [SymbolKind.Package, SymbolKind.Namespace]
+            if lang_server.include_file_and_section_reference_diagnostics()
+            else [SymbolKind.File, SymbolKind.Module, SymbolKind.Package, SymbolKind.Namespace]
+        )
+        symbols_to_check: "OrderedDict[tuple[str | None, int | None, int | None, str], LanguageServerSymbol]" = OrderedDict()
+        symbols_to_check[self._symbol_identity(target)] = target
+        for occurrence in auth_refs.iter_owned_occurrences(include_file_symbols=True, exclude_kinds=exclude_kinds):
+            assert occurrence.owner is not None
+            owner = projector.symbol_for(occurrence.owner)
+            symbols_to_check.setdefault(self._symbol_identity(owner), owner)
+
+        # share one authoritative full report within each source revision
+        groups: "OrderedDict[tuple[SolidLanguageServer, SymbolSourceSnapshot], list[tuple[int, LanguageServerSymbol]]]" = OrderedDict()
+        for index, current_symbol in enumerate(symbols_to_check.values()):
+            snapshot = current_symbol.source_snapshot
+            relative_path = current_symbol.relative_path
+            assert isinstance(snapshot, SymbolSourceSnapshot) and relative_path is not None
+            current_ls = self.get_language_server(relative_path)
+            groups.setdefault((current_ls, snapshot), []).append((index, current_symbol))
+
+        diagnostics_by_position: dict[int, list[ls_types.Diagnostic]] = {}
+        for (current_ls, _snapshot), grouped_symbols in groups.items():
+            first_symbol = grouped_symbols[0][1]
+            relative_path = first_symbol.relative_path
+            assert relative_path is not None
+            self._verify_symbol_source_if_present(first_symbol)
+            report = current_ls.request_text_document_diagnostic_report(relative_path)
+            self._verify_symbol_source_if_present(first_symbol)
+
+            # apply the existing owner range and severity rules independently
+            for index, current_symbol in grouped_symbols:
+                line_numbers = self._diagnostic_line_numbers(current_symbol)
+                if line_numbers is None:
+                    continue
+                start_line, end_line = line_numbers
+                diagnostics_by_position[index] = current_ls.filter_diagnostic_report(
+                    report,
+                    start_line,
+                    end_line,
+                    min_severity,
+                )
+
+        return {
+            current_symbol: diagnostics_by_position[index]
+            for index, current_symbol in enumerate(symbols_to_check.values())
+            if diagnostics_by_position.get(index)
+        }
+
     def _collect_symbol_diagnostics(
         self,
         symbol: LanguageServerSymbol,
         *,
         check_symbol_references: bool,
         min_severity: int,
-        precomputed_references: ReferencingSymbolsResult | None = None,
-        authoritative_owners: bool = False,
     ) -> dict[LanguageServerSymbol, list[ls_types.Diagnostic]]:
         self._verify_symbol_source_if_present(symbol)
         symbols_to_check: "OrderedDict[tuple[str | None, int | None, int | None, str], LanguageServerSymbol]" = OrderedDict()
@@ -1882,61 +2026,43 @@ class LanguageServerSymbolRetriever:
                 if lang_server.include_file_and_section_reference_diagnostics()
                 else [SymbolKind.File, SymbolKind.Module, SymbolKind.Package, SymbolKind.Namespace]
             )
-            if precomputed_references is not None:
-                reference_result = self._filter_referencing_symbols_result(
-                    precomputed_references,
-                    include_kinds=None,
-                    exclude_kinds=exclude_kinds,
+            nav = lang_server.get_authoritative_navigation()
+            if isinstance(nav, AuthoritativeNavigation):
+                assert symbol.location.line is not None
+                assert symbol.location.column is not None
+                snap = symbol.source_snapshot
+                if not isinstance(snap, SymbolSourceSnapshot):
+                    snap, _view = nav.capture_source_view(symbol.location.relative_path)
+                auth_refs = nav.resolve_references(
+                    BoundPositionTarget(
+                        source=snap,
+                        position=NavigationPosition(line=symbol.location.line, character=symbol.location.column),
+                    ),
+                    include_declaration=False,
+                    include_imports=False,
+                    include_body=False,
                 )
-            else:
-                nav = lang_server.get_authoritative_navigation()
-                if isinstance(nav, AuthoritativeNavigation):
-                    assert symbol.location.line is not None
-                    assert symbol.location.column is not None
-                    snap = symbol.source_snapshot
-                    if not isinstance(snap, SymbolSourceSnapshot):
-                        snap, _view = nav.capture_source_view(symbol.location.relative_path)
-                    auth_refs = nav.resolve_references(
-                        BoundPositionTarget(
-                            source=snap,
-                            position=NavigationPosition(line=symbol.location.line, character=symbol.location.column),
-                        ),
-                        include_declaration=False,
-                        include_imports=False,
-                        include_body=False,
-                    )
-                    projected = lang_server._project_authoritative_references_result(auth_refs, include_file_symbols=True)
-                    reference_result = self._filter_referencing_symbols_result(
-                        projected,
-                        include_kinds=None,
-                        exclude_kinds=exclude_kinds,
-                    )
-                    authoritative_owners = True
-                else:
-                    reference_result = self.find_referencing_symbols_with_status_by_location(
-                        symbol.location,
-                        include_body=False,
-                        exclude_kinds=exclude_kinds,
-                    )
+                return self._collect_authoritative_symbol_diagnostics(auth_refs, min_severity=min_severity)
 
+            reference_result = self.find_referencing_symbols_with_status_by_location(
+                symbol.location,
+                include_body=False,
+                exclude_kinds=exclude_kinds,
+            )
             if reference_result.coverage.status != "complete":
                 raise self._reference_diagnostics_error(reference_result.coverage)
 
             for reference in reference_result.references:
-                if authoritative_owners:
-                    normalized_reference_symbol: LanguageServerSymbol | None = reference.symbol
-                else:
-                    reference_relative_path = reference.get_relative_path()
-                    normalized_reference_symbol = None
-                    if reference_relative_path is not None:
-                        normalized_reference_symbol = self.find_diagnostic_owner_symbol(
-                            relative_file_path=reference_relative_path,
-                            line=reference.line,
-                            column=reference.character,
-                        )
-                    if normalized_reference_symbol is None:
-                        normalized_reference_symbol = self._normalize_symbol_for_diagnostics(reference.symbol)
-                assert normalized_reference_symbol is not None
+                reference_relative_path = reference.get_relative_path()
+                normalized_reference_symbol = None
+                if reference_relative_path is not None:
+                    normalized_reference_symbol = self.find_diagnostic_owner_symbol(
+                        relative_file_path=reference_relative_path,
+                        line=reference.line,
+                        column=reference.character,
+                    )
+                if normalized_reference_symbol is None:
+                    normalized_reference_symbol = self._normalize_symbol_for_diagnostics(reference.symbol)
                 symbols_to_check.setdefault(self._symbol_identity(normalized_reference_symbol), normalized_reference_symbol)
 
         result: dict[LanguageServerSymbol, list[ls_types.Diagnostic]] = {}
@@ -1977,18 +2103,7 @@ class LanguageServerSymbolRetriever:
                     include_imports=False,
                     include_body=False,
                 )
-                if auth_refs.target is None or auth_refs.coverage.status != "complete":
-                    raise self._reference_diagnostics_error(auth_refs.coverage)
-                return self._collect_symbol_diagnostics(
-                    LanguageServerSymbol(auth_refs.target.to_unified_symbol()),
-                    check_symbol_references=True,
-                    min_severity=min_severity,
-                    precomputed_references=lang_server._project_authoritative_references_result(
-                        auth_refs,
-                        include_file_symbols=True,
-                    ),
-                    authoritative_owners=True,
-                )
+                return self._collect_authoritative_symbol_diagnostics(auth_refs, min_severity=min_severity)
 
         symbol = self.find_unique(name_path, substring_matching=False, within_relative_path=reference_file or None)
         return self._collect_symbol_diagnostics(
@@ -2035,18 +2150,7 @@ class LanguageServerSymbolRetriever:
                 include_imports=False,
                 include_body=False,
             )
-            if auth_refs.target is None or auth_refs.coverage.status != "complete":
-                raise self._reference_diagnostics_error(auth_refs.coverage)
-            return self._collect_symbol_diagnostics(
-                LanguageServerSymbol(auth_refs.target.to_unified_symbol()),
-                check_symbol_references=True,
-                min_severity=min_severity,
-                precomputed_references=lang_server._project_authoritative_references_result(
-                    auth_refs,
-                    include_file_symbols=True,
-                ),
-                authoritative_owners=True,
-            )
+            return self._collect_authoritative_symbol_diagnostics(auth_refs, min_severity=min_severity)
 
         symbol = self.find_by_location(symbol_location)
         if symbol is None:

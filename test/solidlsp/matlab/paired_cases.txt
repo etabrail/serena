@@ -282,3 +282,4 @@ test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_renam
 test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_rename_counted_conflicts[fresh]
 test/solidlsp/matlab/test_matlab_mutation_contract.py::test_runtime_matlab_rename_counted_conflicts[scoped]
 test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_outgoing_shared_issues
+test/solidlsp/matlab/test_matlab_navigation_contract.py::test_runtime_matlab_reference_diagnostics_share_document_reports

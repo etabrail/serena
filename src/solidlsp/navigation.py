@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from functools import cached_property
 from typing import TYPE_CHECKING, Literal
 
@@ -725,6 +725,26 @@ class AuthoritativeReferencesResult:
     target: NavigationEntity | None
     occurrences: tuple[AuthoritativeReferenceOccurrence, ...] = ()
     coverage: ReferenceCoverage = dataclasses.field(default_factory=ReferenceCoverage)
+
+    def iter_owned_occurrences(
+        self,
+        *,
+        include_file_symbols: bool,
+        include_kinds: Sequence[SymbolKind] | None = None,
+        exclude_kinds: Sequence[SymbolKind] | None = None,
+    ) -> Iterator[AuthoritativeReferenceOccurrence]:
+        """Yield resolved occurrences that survive owner and kind selection in response order."""
+        for occurrence in self.occurrences:
+            owner = occurrence.owner
+            if owner is None:
+                continue
+            if not include_file_symbols and owner.entity_kind == "file":
+                continue
+            if include_kinds is not None and owner.symbol_kind not in include_kinds:
+                continue
+            if exclude_kinds is not None and owner.symbol_kind in exclude_kinds:
+                continue
+            yield occurrence
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

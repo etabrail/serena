@@ -1844,6 +1844,21 @@ class SolidLanguageServer(ABC):
 
         return None
 
+    def request_text_document_diagnostic_report(self, relative_file_path: str) -> list[ls_types.Diagnostic]:
+        """Retrieve the current full-document diagnostic report without selecting an owner range."""
+        return self.request_text_document_diagnostics(relative_file_path)
+
+    @classmethod
+    def filter_diagnostic_report(
+        cls,
+        diagnostics: list[ls_types.Diagnostic],
+        start_line: int,
+        end_line: int,
+        min_severity: int,
+    ) -> list[ls_types.Diagnostic]:
+        """Select diagnostics from a retrieved report using the standard range and severity rules."""
+        return cls._filter_diagnostics(diagnostics, start_line, end_line, min_severity)
+
     def request_text_document_diagnostics(
         self,
         relative_file_path: str,

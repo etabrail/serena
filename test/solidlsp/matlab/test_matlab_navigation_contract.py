@@ -359,7 +359,7 @@ def test_runtime_matlab_navigation_coverage(tmp_path: pathlib.Path, operation: s
             spec["markSkipped"] = "File exceeds maxFileSizeForAnalysis."
         files.append(spec)
 
-    ls, _ = _launch_paired_navigation_server(
+    ls, stats_path = _launch_paired_navigation_server(
         tmp_path,
         repo_root=root,
         fixture_payload={
@@ -431,6 +431,9 @@ def test_runtime_matlab_navigation_coverage(tmp_path: pathlib.Path, operation: s
                     assert message.count("skipped_files=1") == 1 and message.count("dropped_locations=1") == 1
                 else:
                     assert message.count("dropped_diagnostics=1") == 1 and "dropped_locations" not in message
+            stats = json.loads(stats_path.read_text(encoding="utf-8"))
+            assert "textDocument/diagnostic" not in stats["rpcCounts"]
+            assert stats["diagnosticPullUris"] == []
     finally:
         ls.stop()
 
@@ -543,6 +546,111 @@ def test_runtime_matlab_reference_files(tmp_path: pathlib.Path) -> None:
     # one direct request, two facade calls and three position lookups
     stats = json.loads(stats_path.read_text(encoding="utf-8"))
     assert stats["rpcCounts"] == {"matlab/referencesWithStatus": 6}
+
+
+def test_runtime_matlab_reference_diagnostics_share_document_reports(tmp_path: pathlib.Path) -> None:
+    """Share each current document report across the target and all visible reference owners."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    root = tmp_path / "repo"
+    root.mkdir()
+    sources = {
+        "callee.m": "function y = callee(x)\n    y = x + 1;\nend\n",
+        "callers.m": ("function y = callers(x)\n    y = callee(x);\nend\nfunction y = secondCaller(x)\n    y = callee(x);\nend\n"),
+        "main.m": "top_val = callee(1);\n%% Analysis Section\nsec_val = callee(2);\n",
+    }
+    for name, text in sources.items():
+        (root / name).write_bytes(text.encode("utf-8"))
+
+    def diagnostic(line: int, message: str, code: str = "TEST") -> dict[str, Any]:
+        return {
+            "range": {"start": {"line": line, "character": 4}, "end": {"line": line, "character": 10}},
+            "severity": 2,
+            "code": code,
+            "message": message,
+        }
+
+    target_report = [diagnostic(1, "target finding")]
+    changed_target_report = [*target_report, diagnostic(1, "changed target finding")]
+    files = [
+        {
+            "uri": (root / "callee.m").as_uri(),
+            "source": sources["callee.m"],
+            "lifecycleState": "closed",
+            "diagnosticReports": [target_report, target_report, changed_target_report],
+        },
+        {
+            "uri": (root / "callers.m").as_uri(),
+            "source": sources["callers.m"],
+            "lifecycleState": "closed",
+            "diagnostics": [diagnostic(1, "first caller finding"), diagnostic(4, "second caller finding")],
+        },
+        {
+            "uri": (root / "main.m").as_uri(),
+            "source": sources["main.m"],
+            "lifecycleState": "closed",
+            "diagnostics": [diagnostic(2, "section finding", "NBRAK2")],
+        },
+    ]
+    ls, stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload={
+            "workspaceRootUri": root.as_uri(),
+            "indexWorkspace": True,
+            "files": files,
+            "pathMap": {"callee": (root / "callee.m").as_uri()},
+        },
+        stdio_harness=harness,
+        server_package_json=package,
+    )
+
+    expected = [
+        ("callee", ["target finding"]),
+        ("callers", ["first caller finding"]),
+        ("secondCaller", ["second caller finding"]),
+        ("main", ["section finding"]),
+        ("Analysis Section", ["section finding"]),
+    ]
+
+    def summarize(result: dict[Any, list[Any]]) -> list[tuple[str, list[str]]]:
+        return [(symbol.name, [item["message"] for item in diagnostics]) for symbol, diagnostics in result.items()]
+
+    try:
+        ls.start()
+        retriever = _make_retriever_for_ls(ls)
+        by_name = retriever.get_symbol_diagnostics(
+            "callee",
+            reference_file="callee.m",
+            check_symbol_references=True,
+            min_severity=2,
+        )
+        by_position = retriever.get_symbol_diagnostics_by_location(
+            LanguageServerSymbolLocation("callee.m", 0, 13),
+            check_symbol_references=True,
+            min_severity=2,
+        )
+        assert summarize(by_name) == expected
+        assert summarize(by_position) == expected
+        for symbol in by_name:
+            if symbol.name in {"main", "Analysis Section"}:
+                assert [item["code"] for item in by_name[symbol]] == ["NBRAK2"]
+
+        changed = retriever.get_symbol_diagnostics(
+            "callee",
+            reference_file="callee.m",
+            check_symbol_references=True,
+            min_severity=2,
+        )
+        target_diagnostics = next(diagnostics for symbol, diagnostics in changed.items() if symbol.name == "callee")
+        assert [item["message"] for item in target_diagnostics] == ["target finding", "changed target finding"]
+    finally:
+        ls.stop()
+
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    operation_paths = [str(root / name) for name in ("callee.m", "callers.m", "main.m")]
+    assert [PathUtils.uri_to_path(uri) for uri in stats["diagnosticPullUris"]] == operation_paths * 3
+    assert stats["rpcCounts"] == {"matlab/referencesWithStatus": 3, "textDocument/diagnostic": 9}
+    assert stats["totalCustomRpcCount"] == 3
 
 
 def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> None:
