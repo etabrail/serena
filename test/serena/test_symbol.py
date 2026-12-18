@@ -1825,13 +1825,15 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
         )
 
         captured_queries: list[Any] = []
+        captured_materialize_body: list[bool] = []
 
-        def fake_request_query(query, *, include_body: bool = False):
-            captured_queries.append((query, include_body))
+        def fake_request_query(query):
+            captured_queries.append(query)
             return SymbolQueryResult(scope_kind=query.scope_kind, view=query.view)
 
         def fake_materialize(res, *, include_body: bool = False):
-            last_query, _ = captured_queries[-1]
+            captured_materialize_body.append(include_body)
+            last_query = captured_queries[-1]
             return [cls_depth0_raw] if (include_body or last_query.depth == 0) else [cls_logical_raw]
 
         mock_ls.request_symbol_query.side_effect = fake_request_query
@@ -1865,9 +1867,9 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
         assert "parent" not in helper_raw
         assert "parent" not in unproto_raw
         assert LanguageServerSymbol(helper_raw).get_name_path() == "helper"
-        assert captured_queries[-1][0].selector == SymbolQueryAllSelector(top_level_only=True)
-        assert captured_queries[-1][0].view == "logical"
-        assert captured_queries[-1][0].depth == 1
+        assert captured_queries[-1].selector == SymbolQueryAllSelector(top_level_only=True)
+        assert captured_queries[-1].view == "logical"
+        assert captured_queries[-1].depth == 1
 
         # 2. find_symbol(depth=1, max_matches=1) emits stored qualified_name and keeps external child physical paths
         found_col = api.find_symbol("pkg.Widget", depth=1, max_matches=1)
@@ -1885,8 +1887,8 @@ class TestAuthoritativeSymbolQueryAndCompleteness:
         # 3. include_body=True forces depth=0
         found_body = json.loads(api.find_symbol("pkg.Widget", depth=1, include_body=True).represent())
         assert "children" not in found_body[0]
-        assert captured_queries[-1][0].depth == 0
-        assert captured_queries[-1][1] is True
+        assert captured_queries[-1].depth == 0
+        assert captured_materialize_body[-1] is True
 
         # Authoritative LS never falls back to request_full_symbol_tree or request_overview
         mock_ls.request_full_symbol_tree.assert_not_called()
