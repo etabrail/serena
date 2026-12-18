@@ -8272,9 +8272,11 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
 
     repo_root = tmp_path / "repo"
     widget_dir = repo_root / "src" / "+pkg" / "@Widget"
+    private_dir = widget_dir / "private"
+    widget2_dir = repo_root / "src" / "+pkg" / "@Widget2"
     compile_dir = repo_root / "src" / "+aa" / "+scenario"
     ignored_dir = repo_root / "src" / "ignored"
-    for d in (widget_dir, compile_dir, ignored_dir):
+    for d in (widget_dir, private_dir, widget2_dir, compile_dir, ignored_dir):
         d.mkdir(parents=True, exist_ok=True)
 
     # Write real .m files on disk matching synthetic CodeInfo ranges exactly
@@ -8307,6 +8309,21 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
     unproto_file = widget_dir / "unprototyped.m"
     unproto_bytes = unproto_src.encode("utf-8")
     unproto_file.write_bytes(unproto_bytes)
+
+    excluded_src = "function out = excluded(obj)\n    out = obj.Prop;\nend\n"
+    excluded_file = widget_dir / "excluded.m"
+    excluded_bytes = excluded_src.encode("utf-8")
+    excluded_file.write_bytes(excluded_bytes)
+
+    private_src = "function out = privateHelper(obj)\n    out = obj.Prop;\nend\n"
+    private_file = private_dir / "privateHelper.m"
+    private_bytes = private_src.encode("utf-8")
+    private_file.write_bytes(private_bytes)
+
+    widget2_src = "classdef Widget2\nend\n"
+    widget2_file = widget2_dir / "Widget2.m"
+    widget2_bytes = widget2_src.encode("utf-8")
+    widget2_file.write_bytes(widget2_bytes)
 
     compile_src = (
         "function out = compile(x)\n"
@@ -8669,6 +8686,139 @@ def test_runtime_matlab_real_catalog_producer_through_python_adapter(tmp_path: p
             assert pruned_overview.files[0].snapshot.relative_path.replace("\\", "/") == "src/+pkg/@Widget/Widget.m"
             pruned_mat = ls.materialize_symbol_query_result(pruned_overview, include_body=False)
             assert {c["name"] for c in pruned_mat[0]["children"]} == {"Prop", "get.Prop", "inlineOp"}
+        finally:
+            ls.is_ignored_path = orig_is_ignored
+
+        # Logical class queries keep direct methods, exclude private helpers and ignore sibling class folders.
+        for file, source, raw_bytes, code_info in (
+            (
+                excluded_file,
+                excluded_src,
+                excluded_bytes,
+                raw_code_info(
+                    package="pkg",
+                    has_class_info=True,
+                    class_def_folder=widget_dir.as_uri(),
+                    function_scopes=[raw_fn("excluded", [0, 15, 0, 23], [0, 0, 2, 3])],
+                ),
+            ),
+            (
+                private_file,
+                private_src,
+                private_bytes,
+                raw_code_info(
+                    package="pkg",
+                    function_scopes=[raw_fn("privateHelper", [0, 15, 0, 28], [0, 0, 2, 3])],
+                ),
+            ),
+            (
+                widget2_file,
+                widget2_src,
+                widget2_bytes,
+                raw_code_info(
+                    package="pkg",
+                    has_class_info=True,
+                    class_def_folder=widget2_dir.as_uri(),
+                    class_scope={
+                        "declarationNameId": {"name": "Widget2", "range": [0, 9, 0, 16]},
+                        "range": [0, 0, 1, 3],
+                        "isPublic": True,
+                        "baseClasses": [],
+                        "propertiesBlocks": [],
+                        "enumerationsBlocks": [],
+                        "methodsBlocks": [],
+                        "eventsBlocks": [],
+                        "properties": [],
+                        "enumerations": [],
+                        "nestedScopes": [],
+                    },
+                ),
+            ),
+        ):
+            send_harness_cmd(
+                {
+                    "op": "setFile",
+                    "file": {
+                        "uri": file.as_uri(),
+                        "normalizedSourceText": source,
+                        "rawByteSha256": hashlib.sha256(raw_bytes).hexdigest(),
+                        "codeInfo": code_info,
+                    },
+                }
+            )
+
+        widget_selector = ls.parse_symbol_query_selector("/pkg.Widget")
+        depth_zero = ls.request_symbol_query(
+            SymbolQuery(
+                scope_kind="file",
+                scope_relative_path="src/+pkg/@Widget/Widget.m",
+                selector=widget_selector,
+                view="logical",
+                depth=0,
+            )
+        )
+        depth_zero_mat = ls.materialize_symbol_query_result(depth_zero, include_body=False)
+        assert [node["name"] for node in depth_zero_mat] == ["Widget"]
+        assert depth_zero_mat[0]["children"] == []
+
+        scoped_results = {}
+        for scope_kind, relative_path in (
+            ("file", "src/+pkg/@Widget/Widget.m"),
+            ("directory", "src/+pkg/@Widget"),
+            ("workspace", None),
+        ):
+            scoped_results[scope_kind] = ls.request_symbol_query(
+                SymbolQuery(
+                    scope_kind=scope_kind,
+                    scope_relative_path=relative_path,
+                    selector=widget_selector,
+                    view="logical",
+                    depth=1,
+                )
+            )
+
+        for scope_kind, result in scoped_results.items():
+            assert result.coverage.status == "complete", scope_kind
+            materialized = ls.materialize_symbol_query_result(result, include_body=True)
+            assert [node["name"] for node in materialized] == ["Widget"], scope_kind
+            children = materialized[0]["children"]
+            assert [child["name"] for child in children] == [
+                "Prop",
+                "get.Prop",
+                "inlineOp",
+                "excluded",
+                "helper",
+                "unprototyped",
+            ], scope_kind
+            by_name = {child["name"]: child for child in children}
+            assert "privateHelper" not in by_name and "Widget2" not in by_name
+            assert by_name["excluded"]["location"]["relativePath"].replace("\\", "/") == "src/+pkg/@Widget/excluded.m"
+            assert by_name["helper"]["location"]["relativePath"].replace("\\", "/") == "src/+pkg/@Widget/helper.m"
+            assert "out = obj.Prop + 1;" in by_name["helper"]["body"].get_text()
+
+        ls.is_ignored_path = lambda rel, **kwargs: (rel.replace("\\", "/").endswith("/excluded.m") or orig_is_ignored(rel, **kwargs))
+        try:
+            hidden = ls.request_symbol_query(
+                SymbolQuery(
+                    scope_kind="file",
+                    scope_relative_path="src/+pkg/@Widget/Widget.m",
+                    selector=widget_selector,
+                    view="logical",
+                    depth=1,
+                )
+            )
+            assert hidden.coverage.status == "partial"
+            assert [drop.reason for drop in hidden.coverage.dropped_locations] == ["ignored_path"]
+            assert hidden.coverage.dropped_locations[0].path is not None
+            assert hidden.coverage.dropped_locations[0].path.replace("\\", "/").endswith("/excluded.m")
+            hidden_mat = ls.materialize_symbol_query_result(hidden, include_body=False)
+            assert [child["name"] for child in hidden_mat[0]["children"]] == [
+                "Prop",
+                "get.Prop",
+                "inlineOp",
+                "helper",
+                "unprototyped",
+            ]
         finally:
             ls.is_ignored_path = orig_is_ignored
 

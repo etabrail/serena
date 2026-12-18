@@ -559,7 +559,8 @@ class MatlabSymbolQuery:
         )
 
         # reuse verified depths only when admission preserved every root and node
-        if roots_unchanged and len(kept_ids) == len(decoded.symbols_by_id):
+        view_unchanged = roots_unchanged and len(kept_ids) == len(decoded.symbols_by_id)
+        if view_unchanged:
             admitted_max_rem = decoded.remaining_depths
         else:
             admitted_max_rem = self._compute_symbol_view_remaining_depths(
@@ -575,6 +576,9 @@ class MatlabSymbolQuery:
             snapshot = admitted_sources.get(group.uri)
             if snapshot is None:
                 continue
+            if view_unchanged:
+                pruned_files.append(SymbolQueryFile(snapshot=snapshot, symbols=group.symbols))
+                continue
             surviving_symbols: list[CatalogSymbolRecord] = []
             for rec in group.symbols:
                 rem = admitted_max_rem.get(rec.id)
@@ -583,7 +587,7 @@ class MatlabSymbolQuery:
                 pruned_child_ids: tuple[str, ...] | None = (
                     tuple(cid for cid in (rec.child_ids or ()) if cid in admitted_max_rem) if rem > 0 else None
                 )
-                surviving_symbols.append(replace(rec, child_ids=pruned_child_ids))
+                surviving_symbols.append(rec if pruned_child_ids == rec.child_ids else replace(rec, child_ids=pruned_child_ids))
             if surviving_symbols:
                 pruned_files.append(SymbolQueryFile(snapshot=snapshot, symbols=tuple(surviving_symbols)))
 

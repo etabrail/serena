@@ -617,6 +617,38 @@ class _ShapeCounts:
             assert all("makeConfig.m" not in ctx["relative_path"] for ctx in rendered.get("site_contexts", []))
 
 
+def _request_resolved_throw_analysis(
+    ls: MatlabLanguageServer,
+    operation: _FieldRequest,
+    consumer_file: pathlib.Path,
+) -> FieldPathUsagesResult | StructShapeResult:
+    """Check consumer revision evidence before Serena decodes a resolved-throw result."""
+    method_name = "matlab/fieldPathUsagesWithStatus" if operation == "field_path" else "matlab/structShapeWithStatus"
+    send = ls.server.send_request
+
+    def deliver(method: str, params: dict[str, Any] | None = None) -> object:
+        payload = send(method, params)
+        if method == method_name:
+            data = cast(dict[str, Any], payload)
+            consumer_id = next(
+                index for index, source in enumerate(data["sources"]) if pathlib.Path(PathUtils.uri_to_path(source["uri"])) == consumer_file
+            )
+            consumer_source = data["sources"][consumer_id]
+            assert consumer_source["lifecycleState"] == "closed"
+            assert consumer_source["rawByteSha256"] == hashlib.sha256(consumer_file.read_bytes()).hexdigest()
+            if operation == "counts":
+                assert "siteContexts" not in data
+            else:
+                assert data["siteContexts"]
+                assert {context["sourceId"] for context in data["siteContexts"]} == {consumer_id}
+        return payload
+
+    with patch.object(ls.server, "send_request", deliver):
+        if operation == "field_path":
+            return ls.request_field_path_usages_with_status(_capture_target(ls, "src/consumer.m", 6, 6))
+        return ls.request_struct_shape_with_status(_capture_target(ls, "src/consumer.m", 6, 4), max_depth=4, site_mode=operation)
+
+
 def _run_paired_field_scenarios(
     operation: _FieldRequest,
     tmp_path: pathlib.Path,
@@ -625,6 +657,7 @@ def _run_paired_field_scenarios(
     site_case: _SiteCase | None = None,
     counts: _ShapeCounts | None = None,
     coverage_case: _FieldCoverageCase | None = None,
+    resolved_throw: bool | None = None,
     scenario_group: Literal["budget", "replace_target", "before_verification", "before_render"] = "budget",
 ) -> None:
     replace_target = scenario_group == "replace_target"
@@ -723,6 +756,22 @@ def _run_paired_field_scenarios(
     if counts is not None:
         consumer_src, helper_v0 = counts.sources()
 
+    if resolved_throw is not None:
+        consumer_src = (
+            "function v = consumer(cond)\n"
+            "s = struct('x',1);\n"
+            "if cond\n"
+            "    stopHere();\n"
+            "    s.x = 99;\n"
+            "end\n"
+            "v = s.x;\n"
+            "end\n"
+            "function stopHere()\n"
+            "error('message');\n"
+            "end\n"
+        )
+        helper_v0 = "function error(msg)\ndisp(msg);\nend\n" if resolved_throw else "function unrelated()\ndisp('unrelated');\nend\n"
+
     if replace_target:
         scenarios = [
             {
@@ -734,7 +783,12 @@ def _run_paired_field_scenarios(
             }
         ]
     elif (
-        scenario_group != "budget" or coverage_size is not None or site_case is not None or coverage_case is not None or counts is not None
+        scenario_group != "budget"
+        or coverage_size is not None
+        or site_case is not None
+        or coverage_case is not None
+        or counts is not None
+        or resolved_throw is not None
     ):
         scenarios = [next(s for s in scenarios if s["name"] == "stable")]
 
@@ -752,7 +806,8 @@ def _run_paired_field_scenarios(
         if dot_folder:
             helper_dir = repo_root / "..data"
         helper_dir.mkdir(exist_ok=True)
-        helper_file = helper_dir / "makeConfig.m"
+        helper_name = "makeConfig" if resolved_throw is None else ("error" if resolved_throw else "unrelated")
+        helper_file = helper_dir / f"{helper_name}.m"
         consumer_file.write_bytes(consumer_src.encode("utf-8"))
         helper_file.write_bytes(helper_v0.encode("utf-8"))
 
@@ -767,7 +822,7 @@ def _run_paired_field_scenarios(
                 **({"replacementOnResolve": consumer_src.replace("cfg.value", "cfg.other")} if replace_target else {}),
             },
             "helper": {
-                "symbolName": "makeConfig",
+                "symbolName": helper_name,
                 "uri": helper_file.as_uri(),
                 "initial": {"tag": "v0", "source": helper_v0},
                 "revisionsOnResolve": scenario["revisions_on_resolve"],
@@ -819,7 +874,9 @@ def _run_paired_field_scenarios(
         try:
             ls.start()
             try:
-                if counts is not None:
+                if resolved_throw is not None:
+                    result = _request_resolved_throw_analysis(ls, operation, consumer_file)
+                elif counts is not None:
                     assert operation != "field_path"
                     result = counts.request(ls, helper_file, operation)
                 elif coverage_case is not None:
@@ -876,7 +933,28 @@ def _run_paired_field_scenarios(
         )
         if isinstance(result, StructShapeResult):
             assert result.site_mode == operation
-        if counts is not None:
+        if resolved_throw is not None:
+            assert caught_exc is None, f"Unexpected exception {caught_exc!r}; stats={stats_summary}"
+            assert result is not None
+            expected_producers = [1, 4] if resolved_throw else [1]
+            assert result.status == "complete"
+            assert result.coverage.causes == ()
+            assert result.coverage.filtered_occurrence_count == 0
+            if operation == "field_path":
+                assert isinstance(result, FieldPathUsagesResult)
+                assert [site.range["start"]["line"] for site in result.producers] == expected_producers
+                assert [site.range["start"]["line"] for site in result.readers] == [6]
+            else:
+                assert isinstance(result, StructShapeResult)
+                value = result.fields["x"]
+                assert value.producer_count == len(expected_producers)
+                assert value.reader_count == 1
+                if operation == "sampled":
+                    assert [site.range["start"]["line"] for site in value.producers] == expected_producers
+                    assert [site.range["start"]["line"] for site in value.readers] == [6]
+                else:
+                    assert value.producers == value.readers == []
+        elif counts is not None:
             if counts.mode == "stale":
                 assert isinstance(caught_exc, StaleSymbolSourceError), caught_exc
             else:
@@ -951,6 +1029,20 @@ def _run_paired_field_scenarios(
                 assert [change["revisionTag"] for change in stats["committedSourceChanges"]] == ["target"]
             else:
                 assert len(stats["committedSourceChanges"]) == 2, stats_summary
+
+
+@pytest.mark.parametrize(
+    "has_override",
+    [pytest.param(False, id="builtin"), pytest.param(True, id="override")],
+)
+@pytest.mark.parametrize("operation", ["field_path", "sampled", "counts"])
+def test_runtime_matlab_resolved_throw_reachability(
+    operation: _FieldRequest,
+    has_override: bool,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Let the selected error implementation decide whether the write after stopHere is reachable."""
+    _run_paired_field_scenarios(operation, tmp_path, resolved_throw=has_override)
 
 
 def test_runtime_matlab_field_path_attempt_budget(tmp_path: pathlib.Path) -> None:
