@@ -175,6 +175,13 @@ class MatlabDecodedOutgoingResponse:
     sites: tuple[_ParsedOutgoingCallSite, ...]
 
 
+@dataclass(frozen=True, kw_only=True)
+class _OutgoingCallerSelection:
+    caller_id: str
+    caller_kind: OutgoingCallerKind
+    prototype_id: str | None
+
+
 class MatlabOutgoingResponseDecoder:
     """Decode outgoing responses and shared external/candidate records without applying project policy."""
 
@@ -335,6 +342,32 @@ class MatlabOutgoingResponseDecoder:
         if not isinstance(raw_sites, list):
             raise proto_err(method, "'sites' must be a list.")
 
+        caller = cls._decode_caller(payload, files, method, submitted_target)
+        referenced_ids: set[str] = {caller.caller_id}
+        if caller.prototype_id is not None:
+            referenced_ids.add(caller.prototype_id)
+        callees = cls._decode_callees(raw_callees, files, method, referenced_ids)
+        issues = cls._decode_issues(raw_issues, files, method, referenced_ids)
+        sites = cls._decode_sites(raw_sites, method, len(callees), len(issues))
+        files.require_exact_coverage(referenced_ids)
+
+        return MatlabDecodedOutgoingResponse(
+            files=files,
+            caller_id=caller.caller_id,
+            caller_kind=caller.caller_kind,
+            prototype_id=caller.prototype_id,
+            callees=callees,
+            issues=issues,
+            sites=sites,
+        )
+
+    @staticmethod
+    def _decode_caller(
+        payload: dict[str, Any],
+        files: MatlabNavigationFiles,
+        method: str,
+        submitted_target: OutgoingTarget,
+    ) -> _OutgoingCallerSelection:
         caller_id = payload["callerId"]
         if not isinstance(caller_id, str) or caller_id not in files:
             raise proto_err(method, f"callerId {caller_id!r} not found in files.")
@@ -374,10 +407,20 @@ class MatlabOutgoingResponseDecoder:
                 raise proto_err(method, f"prototypeId {raw_proto_id!r} does not reference a valid method prototype entity.")
             prototype_id = raw_proto_id
 
-        referenced_ids: set[str] = {caller_id}
-        if prototype_id is not None:
-            referenced_ids.add(prototype_id)
+        return _OutgoingCallerSelection(
+            caller_id=caller_id,
+            caller_kind=cast(OutgoingCallerKind, caller_kind),
+            prototype_id=prototype_id,
+        )
 
+    @classmethod
+    def _decode_callees(
+        cls,
+        raw_callees: list[Any],
+        files: MatlabNavigationFiles,
+        method: str,
+        referenced_ids: set[str],
+    ) -> tuple[_CalleeSpec, ...]:
         callee_specs: list[_CalleeSpec] = []
         seen_callee_identities: set[tuple[str | None, ...]] = set()
         for cidx, raw_callee in enumerate(raw_callees):
@@ -427,7 +470,16 @@ class MatlabOutgoingResponseDecoder:
                 callee_specs.append(_ExternalCalleeSpec(target=external))
             else:
                 raise proto_err(method, f"{ctx}.kind must be 'entity' or 'external', got {ckind!r}.")
+        return tuple(callee_specs)
 
+    @classmethod
+    def _decode_issues(
+        cls,
+        raw_issues: list[Any],
+        files: MatlabNavigationFiles,
+        method: str,
+        referenced_ids: set[str],
+    ) -> tuple[_ParsedOutgoingIssue, ...]:
         issue_specs: list[_ParsedOutgoingIssue] = []
         for idx, raw_issue in enumerate(raw_issues):
             ctx = f"issues[{idx}]"
@@ -465,7 +517,15 @@ class MatlabOutgoingResponseDecoder:
                 issue_specs.append(
                     _ParsedReasonOutgoingIssue(issue=cast(_ReasonOutgoingIssueKind, issue), reason=reason, candidates=candidates)
                 )
+        return tuple(issue_specs)
 
+    @staticmethod
+    def _decode_sites(
+        raw_sites: list[Any],
+        method: str,
+        callee_count: int,
+        issue_count: int,
+    ) -> tuple[_ParsedOutgoingCallSite, ...]:
         next_callee_id = 0
         next_issue_id = 0
         parsed_sites: list[_ParsedOutgoingCallSite] = []
@@ -498,7 +558,7 @@ class MatlabOutgoingResponseDecoder:
                     callee_id = edge_obj["calleeId"]
                     edge_kind = edge_obj["edgeKind"]
                     is_virtual = edge_obj["isVirtualDispatch"]
-                    if type(callee_id) is not int or not (0 <= callee_id < len(callee_specs)):
+                    if type(callee_id) is not int or not (0 <= callee_id < callee_count):
                         raise proto_err(method, f"{edge_context}.calleeId out of bounds: {callee_id!r}.")
                     if not isinstance(edge_kind, str) or edge_kind not in _VALID_OUTGOING_EDGE_KINDS:
                         raise proto_err(method, f"{edge_context}.edgeKind invalid: {edge_kind!r}.")
@@ -520,7 +580,7 @@ class MatlabOutgoingResponseDecoder:
                 if site_obj.keys() != _UNRESOLVED_SITE_KEYS:
                     raise proto_err(method, f"sites[{idx}] unresolved keys {sorted(site_obj.keys())} are invalid.")
                 issue_id = site_obj["issueId"]
-                if type(issue_id) is not int or not (0 <= issue_id < len(issue_specs)):
+                if type(issue_id) is not int or not (0 <= issue_id < issue_count):
                     raise proto_err(method, f"sites[{idx}].issueId out of bounds: {issue_id!r}.")
                 if issue_id > next_issue_id:
                     raise proto_err(method, "issueIds must be assigned in first-use order.")
@@ -530,18 +590,8 @@ class MatlabOutgoingResponseDecoder:
             else:
                 raise proto_err(method, f"sites[{idx}] must contain exactly one of 'edges' or 'issueId'.")
 
-        if next_callee_id != len(callee_specs):
+        if next_callee_id != callee_count:
             raise proto_err(method, "every callee row must have at least one referring edge.")
-        if next_issue_id != len(issue_specs):
+        if next_issue_id != issue_count:
             raise proto_err(method, "every issue row must have at least one referring site.")
-        files.require_exact_coverage(referenced_ids)
-
-        return MatlabDecodedOutgoingResponse(
-            files=files,
-            caller_id=caller_id,
-            caller_kind=cast(OutgoingCallerKind, caller_kind),
-            prototype_id=prototype_id,
-            callees=tuple(callee_specs),
-            issues=tuple(issue_specs),
-            sites=tuple(parsed_sites),
-        )
+        return tuple(parsed_sites)
