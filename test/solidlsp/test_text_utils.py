@@ -55,6 +55,37 @@ def test_apply_lsp_text_edits_rejects_negative_column_on_past_eof_line() -> None
         TextUtils.apply_lsp_text_edits("a\n", [edit])
 
 
+@pytest.mark.parametrize(
+    ("line_text", "codepoint_col", "utf16_col"),
+    [
+        ("", 0, 0),
+        ("", 4, 0),
+        ("ascii text", 5, 5),
+        ("ascii text", 99, 10),
+        ("\tindented", 2, 2),
+        ("e\u0301 combining", 2, 2),
+        ("\u754c CJK", 1, 1),
+        ("\ufeff BOM", 2, 2),
+        ("😀 supplementary", 1, 2),
+        ("😀 supplementary", 2, 3),
+    ],
+)
+def test_utf16_column_conversions(line_text: str, codepoint_col: int, utf16_col: int) -> None:
+    """Preserve ASCII clamping and Unicode coordinates in both conversion directions."""
+    assert TextUtils.codepoint_col_to_utf16_col(line_text, codepoint_col) == utf16_col
+    assert TextUtils.utf16_col_to_codepoint_col(line_text, utf16_col) == min(codepoint_col, len(line_text))
+
+
+def test_utf16_column_conversions_reject_negative_and_split_positions() -> None:
+    """Keep coordinate validation ahead of the ASCII shortcut and surrogate handling."""
+    with pytest.raises(InvalidTextLocationError, match="Negative UTF-16 column"):
+        TextUtils.utf16_col_to_codepoint_col("ascii", -1)
+    with pytest.raises(InvalidTextLocationError, match="Negative code-point column"):
+        TextUtils.codepoint_col_to_utf16_col("ascii", -1)
+    with pytest.raises(InvalidTextLocationError, match="splits a surrogate pair"):
+        TextUtils.utf16_col_to_codepoint_col("😀", 1)
+
+
 class TestTextUtils:
     LINE = "012"
     TEXT = LINE + "\n" + LINE + "\r\n" + LINE + "\r" + LINE

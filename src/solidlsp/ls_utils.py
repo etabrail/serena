@@ -399,6 +399,8 @@ class TextUtils:
         """
         if utf16_col < 0:
             raise InvalidTextLocationError(f"Negative UTF-16 column: {utf16_col}")
+        if line_text.isascii():
+            return min(utf16_col, len(line_text))
         units = 0
         for idx, ch in enumerate(line_text):
             if units == utf16_col:
@@ -418,6 +420,8 @@ class TextUtils:
         if codepoint_col < 0:
             raise InvalidTextLocationError(f"Negative code-point column: {codepoint_col}")
         clamped = min(codepoint_col, len(line_text))
+        if line_text.isascii():
+            return clamped
         units = 0
         for ch in line_text[:clamped]:
             units += 2 if ord(ch) > 0xFFFF else 1
