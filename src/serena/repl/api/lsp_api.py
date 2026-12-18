@@ -52,7 +52,7 @@ from solidlsp.ls import (
     StructShapeSiteMode,
 )
 from solidlsp.ls_utils import PathUtils, TextUtils
-from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
+from solidlsp.lsp_protocol_handler.lsp_types import Range, SymbolKind
 from solidlsp.navigation import (
     AuthoritativeNavigation,
     AuthoritativeOutgoingResult,
@@ -837,6 +837,12 @@ class _FieldAnswer:
         """Omit JSON padding so more field data fits within the answer limit."""
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
+    @staticmethod
+    def site_start(site_range: Range) -> dict[str, int]:
+        """Format zero-based line and UTF-16 start column for one rendered site."""
+        start = site_range["start"]
+        return {"line": start["line"], "character": start["character"]}
+
     def header(self, *, summary: bool = False) -> dict[str, Any]:
         """Include coverage and either the full selection or its compact target label."""
         res = self.result
@@ -991,8 +997,8 @@ class LspFieldPathUsages(RepresentableViaRenderer):
 
 class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
     """
-    Renders struct field-path usages as compact grouped JSON (0-based line numbers) with explicit
-    completeness banners and progressive length-limiting fallbacks that always preserve warnings.
+    Renders struct field-path usages as compact grouped JSON (0-based line and UTF-16 start character columns)
+    with explicit completeness banners and progressive length-limiting fallbacks that always preserve warnings.
     """
 
     def __init__(self, agent: "SerenaAgent", max_answer_chars: int):
@@ -1007,7 +1013,7 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
     ) -> dict[str, Any]:
         context = occ.context
         entry: dict[str, Any] = {
-            "line": occ.range["start"]["line"],
+            **_FieldAnswer.site_start(occ.range),
             "scope": context.enclosing_scope,
             "syntax_kind": context.syntax_kind,
             "match_role": occ.match_role,
@@ -1115,7 +1121,7 @@ class LspStructShape(RepresentableViaRenderer):
 
 class LspStructShapeRenderer(Renderer[LspStructShape]):
     """
-    Render cross-file struct shape trees as compact JSON with zero-based line numbers.
+    Render cross-file struct shape trees as compact JSON with zero-based line and UTF-16 start character columns.
     """
 
     def __init__(self, agent: "SerenaAgent", max_answer_chars: int):
@@ -1129,7 +1135,7 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
 
         def reference(self, site: FieldSite) -> dict[str, int]:
             context_id = self._ids.setdefault(site.context, len(self._ids))
-            return {"context_id": context_id, "line": site.range["start"]["line"]}
+            return {"context_id": context_id, **_FieldAnswer.site_start(site.range)}
 
         def serialize(self) -> list[dict[str, Any]]:
             entries: list[dict[str, Any]] = []
@@ -2022,7 +2028,8 @@ class LspApi(FacadeApi):
         Finds cross-file struct field-path producers, readers, and existence checks for the field access matched by `regex`.
 
         The selection in ``query.segments`` is relative to ``query.root_variable``.
-        Each occurrence holds its range, match role and shared source context.
+        Each rendered occurrence gives a zero-based ``line`` and UTF-16 ``character`` start column alongside its
+        match role and shared source context.
         The server returns up to 40 unresolved examples. The total includes omitted and filtered candidates.
         Coverage causes identify affected categories separately from filtered occurrences.
 
@@ -2084,7 +2091,8 @@ class LspApi(FacadeApi):
         :param max_depth: maximum nested field depth to expand (1..8, default 4).
         :param site_mode: ``counts`` returns totals only for confirmed occurrences.
             ``sampled`` also retrieves up to three producers, three readers and two existence checks per field.
-            Each displayed site gives a zero-based ``line`` and a ``context_id`` that indexes ``site_contexts``.
+            Each displayed site gives a zero-based ``line``, a zero-based UTF-16 ``character`` start column,
+            and a ``context_id`` that indexes ``site_contexts``.
             The sampled result keeps the full ranges even when the answer limit hides them.
         :param max_answer_chars: max result length; -1 for default.
         :return: structured produced/consumed struct field tree with tri-state completeness metadata.

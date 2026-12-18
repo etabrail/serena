@@ -315,9 +315,9 @@ class FindFieldPathUsagesTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         :param include_snippets: whether to include a 1-line source snippet for each reported occurrence. Default False.
         :param max_answer_chars: maximum answer length including warnings. Use -1 for the default.
             Incomplete results need at least 8 characters for a warning.
-        :return: field usages by category and file with zero-based line numbers. Coverage causes identify
-            affected categories. The server returns up to 40 unresolved examples. The total includes
-            omitted and filtered candidates. Filtered occurrences have a separate count.
+        :return: field usages by category and file with zero-based line and UTF-16 character start columns.
+            Coverage causes identify affected categories. The server returns up to 40 unresolved examples.
+            The total includes omitted and filtered candidates. Filtered occurrences have a separate count.
             Small limits return a summary.
         """
         relative_path = self._sanitize_input_param(relative_path)
@@ -410,7 +410,8 @@ class GetStructShapeTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         :param max_depth: maximum nesting depth to expand (integer 1..8, default 4).
         :param site_mode: ``counts`` returns totals only for confirmed occurrences.
             ``sampled`` also retrieves up to three producers, three readers and two existence checks per field.
-            Each displayed site gives a zero-based ``line`` and a ``context_id`` that indexes ``site_contexts``.
+            Each displayed site gives a zero-based ``line``, a zero-based UTF-16 ``character`` start column,
+            and a ``context_id`` that indexes ``site_contexts``.
         :param max_answer_chars: maximum answer length including warnings. Use -1 for the default.
             Incomplete results need at least 8 characters for a warning.
         :return: field tree, coverage causes and up to 40 unresolved examples. The total includes omitted and filtered

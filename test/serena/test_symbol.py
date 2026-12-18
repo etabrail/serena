@@ -1265,9 +1265,60 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
     assert parsed["query"]["root_variable"] == "cfg"
     assert parsed["producers"]["by_file"]["defaultConfig.m"][0]["origin_label"] == "defaultConfig:cfg"
     assert parsed["producers"]["by_file"]["defaultConfig.m"][0]["line"] == 2
+    assert parsed["producers"]["by_file"]["defaultConfig.m"][0]["character"] == 4
     assert parsed["producers"]["by_file"]["defaultConfig.m"][0]["snippet"] == "cfg.channel.cfoMax = 100;"
+    assert parsed["readers"]["by_file"]["run.m"][0]["line"] == 4
+    assert parsed["readers"]["by_file"]["run.m"][0]["character"] == 4
     assert parsed["readers"]["by_file"]["run.m"][0]["via_helper"] == "getField"
     assert len(parsed["unresolved_candidates"]) == 1
+
+    # same-line reads, astral UTF-16 start columns, and snippet-free / compact answers stay distinct
+    same_line_ctx = FieldSiteContext(
+        uri="file:///repo/run.m",
+        relative_path="run.m",
+        expression="s.x",
+        enclosing_scope="demo",
+        syntax_kind="dotted_read",
+    )
+    astral_line = '    "\U0001f600"; v = s.x + s.x;'
+    first_x_col = len(astral_line[: astral_line.index("x")].encode("utf-16-le")) // 2
+    second_x_col = len(astral_line[: astral_line.rindex("x")].encode("utf-16-le")) // 2
+    assert second_x_col > first_x_col
+    same_line_res = FieldPathUsagesResult(
+        coverage=FieldAnalysisCoverage(causes=(FieldCoverageCause(kind="unresolved_candidates", affects=("reader",)),)),
+        unresolved_candidate_count=1,
+        unresolved_candidates_received=1,
+        query=partial_res.query,
+        producers=partial_res.producers,
+        readers=[
+            FieldUsageSite(
+                context=same_line_ctx,
+                range={"start": {"line": 12, "character": first_x_col}, "end": {"line": 12, "character": first_x_col + 1}},
+                match_role="exact",
+            ),
+            FieldUsageSite(
+                context=same_line_ctx,
+                range={"start": {"line": 12, "character": second_x_col}, "end": {"line": 12, "character": second_x_col + 1}},
+                match_role="exact",
+            ),
+        ],
+        unresolved_candidates=partial_res.unresolved_candidates,
+    )
+    with patch("pathlib.Path.read_bytes", side_effect=AssertionError("Renderer must not read source files")):
+        same_line_full = LspFieldPathUsages(same_line_res, LspFieldPathUsagesRenderer(mock_agent, -1)).represent()
+    same_line_parsed = json.loads(same_line_full.split("\n", 1)[1])
+    same_line_readers = same_line_parsed["readers"]["by_file"]["run.m"]
+    assert [(r["line"], r["character"]) for r in same_line_readers] == [(12, first_x_col), (12, second_x_col)]
+    assert all("snippet" not in r for r in same_line_readers)
+
+    compact_budget = len(same_line_full) - 10
+    same_line_compact = LspFieldPathUsages(same_line_res, LspFieldPathUsagesRenderer(mock_agent, compact_budget)).represent()
+    assert same_line_compact.startswith("WARNING:")
+    assert "Compact field-path usages:\n" in same_line_compact
+    compact_parsed = json.loads(same_line_compact.split("Compact field-path usages:\n", 1)[1])
+    compact_readers = compact_parsed["readers"]["by_file"]["run.m"]
+    assert [(r["line"], r["character"]) for r in compact_readers] == [(12, first_x_col), (12, second_x_col)]
+    assert all("expression" not in r and "snippet" not in r for r in compact_readers)
 
     assert parsed["coverage_causes"] == [{"kind": "unresolved_candidates", "affects": ["reader"]}]
     assert parsed["unresolved_candidate_count"] == parsed["unresolved_candidates_retained"] == 1
@@ -3053,9 +3104,30 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     assert "produced=complete" in warning and "consumed=partial" in warning
     full_parsed = json.loads(full_rendered.split("\n", 1)[1])
     leaf_json = full_parsed["fields"]["channel"]["children"]["cfoMax"]
-    assert leaf_json["producers"] == [{"context_id": 0, "line": 5}, {"context_id": 0, "line": 7}]
-    assert leaf_json["readers"] == [{"context_id": 1, "line": 12}]
-    assert leaf_json["existence_checks"] == [{"context_id": 2, "line": 11}]
+    assert leaf_json["producers"] == [{"context_id": 0, "line": 5, "character": 4}, {"context_id": 0, "line": 7, "character": 4}]
+    assert leaf_json["readers"] == [{"context_id": 1, "line": 12, "character": 8}]
+    assert leaf_json["existence_checks"] == [{"context_id": 2, "line": 11, "character": 7}]
+
+    # same-line reads sharing one context keep distinct UTF-16 start columns (including after an astral character)
+    astral_line = '    "\U0001f600"; v = cfg.channel.cfoMax + cfg.channel.cfoMax;'
+    col1 = len(astral_line[: astral_line.index("cfoMax")].encode("utf-16-le")) // 2
+    col2 = len(astral_line[: astral_line.rindex("cfoMax")].encode("utf-16-le")) // 2
+    same_line_leaf = replace(
+        leaf_node,
+        reader_count=2,
+        readers=[
+            FieldSite(context=reader, range={"start": {"line": 12, "character": col1}, "end": {"line": 12, "character": col1 + 6}}),
+            FieldSite(context=reader, range={"start": {"line": 12, "character": col2}, "end": {"line": 12, "character": col2 + 6}}),
+        ],
+    )
+    same_line_shape = replace(partial_res, fields={"channel": replace(container_node, children={"cfoMax": same_line_leaf})})
+    with patch("pathlib.Path.read_bytes", side_effect=AssertionError("Renderer must not read source files")):
+        same_line_rendered = LspStructShape(same_line_shape, LspStructShapeRenderer(mock_agent, -1)).represent()
+    same_line_shape_data = json.loads(same_line_rendered.split("\n", 1)[1])
+    assert same_line_shape_data["fields"]["channel"]["children"]["cfoMax"]["readers"] == [
+        {"context_id": 1, "line": 12, "character": col1},
+        {"context_id": 1, "line": 12, "character": col2},
+    ]
     producer_context, reader_context, check_context = full_parsed["site_contexts"]
     assert producer_context == {
         "relative_path": "config.m",
