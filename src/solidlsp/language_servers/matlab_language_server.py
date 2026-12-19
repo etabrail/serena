@@ -411,6 +411,17 @@ class MatlabLanguageServer(SolidLanguageServer):
                 raise RuntimeError("Node.js is not installed or isn't in PATH. Please install Node.js and try again.")
             self._check_node_version(node_path)
 
+            log.info(
+                "MATLAB launch %s",
+                json.dumps(
+                    {
+                        "module": str(pathlib.Path(__file__).resolve()),
+                        "node": node_path,
+                        "server": server_script,
+                        "requested": MATLAB_ANALYSIS_PROTOCOL_VERSION,
+                    }
+                ),
+            )
             return [node_path, server_script, "--stdio"]
 
         @staticmethod
@@ -998,6 +1009,17 @@ class MatlabLanguageServer(SolidLanguageServer):
                 index_workspace=index_workspace,
             )
             self._protocol_session = session
+            log.info(
+                "MATLAB negotiated %s",
+                json.dumps(
+                    {
+                        "accepted": session.version,
+                        "matlab": self._matlab_path,
+                        "project": str(self.repository_root_path),
+                        "index_workspace": index_workspace,
+                    }
+                ),
+            )
             log.info(
                 "MATLAB server accepted %s v%s (indexWorkspace=%s)",
                 session.PROTOCOL_KEY,
