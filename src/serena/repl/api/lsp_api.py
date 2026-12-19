@@ -1032,6 +1032,8 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
     with explicit completeness banners and progressive length-limiting fallbacks that always preserve warnings.
     """
 
+    _MIN_OCCURRENCE_CHARS = len('{"line":0,"character":0,"match_role":"exact"}')
+
     def __init__(self, agent: "SerenaAgent", max_answer_chars: int):
         super().__init__(agent, max_answer_chars)
 
@@ -1155,41 +1157,44 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
     def _bodies(self, obj: LspFieldPathUsages, budget: int) -> Iterator[str]:
         """Group usage sites by file and omit detail progressively."""
         res = obj.result
-        snippet_lower_bound = 0
-        snippet_keys: set[tuple[str, int, str]] = set()
-        snippet_count = 0
-        occurrence_count = 0
-        context_keys: set[FieldSiteContext] = set()
-        for occurrences in (res.producers, res.readers, res.existence_checks):
-            for site in occurrences:
-                occurrence_count += 1
-                context_keys.add(site.context)
-                if res.snippets_included and site.snippet is not None:
-                    snippet_lower_bound += len(site.snippet)
-                    snippet_count += 1
-                    snippet_keys.add((site.context.relative_path, site.range["start"]["line"], site.snippet))
-        if snippet_lower_bound <= budget:
-            yield _FieldAnswer.to_json(self._build_payload(obj, include_expression=True, include_snippets=True))
-        share_snippets = snippet_count > len(snippet_keys)
-        share_contexts = len(context_keys) < occurrence_count
-        if share_snippets:
-            source_lines = self._SourceLines()
-            shared = self._build_payload(obj, include_expression=True, include_snippets=True, source_lines=source_lines)
-            yield _FieldAnswer.to_json(shared)
-        if share_contexts:
-            shared_contexts = self._build_payload(obj, include_expression=True, include_snippets=True, site_contexts=_FieldSiteContexts())
-            yield _FieldAnswer.to_json(shared_contexts)
-        if share_snippets and share_contexts:
-            combined = self._build_payload(
-                obj,
-                include_expression=True,
-                include_snippets=True,
-                source_lines=self._SourceLines(),
-                site_contexts=_FieldSiteContexts(),
-            )
-            yield _FieldAnswer.to_json(combined)
-        compact = self._build_payload(obj, include_expression=False, include_snippets=False)
-        yield f"Compact field-path usages:\n{_FieldAnswer.to_json(compact)}"
+        # skip all site-listing forms when even minimal occurrence objects exceed the budget
+        occurrence_count = len(res.producers) + len(res.readers) + len(res.existence_checks)
+        if occurrence_count * self._MIN_OCCURRENCE_CHARS <= budget:
+            snippet_lower_bound = 0
+            snippet_keys: set[tuple[str, int, str]] = set()
+            snippet_count = 0
+            context_keys: set[FieldSiteContext] = set()
+            for occurrences in (res.producers, res.readers, res.existence_checks):
+                for site in occurrences:
+                    context_keys.add(site.context)
+                    if res.snippets_included and site.snippet is not None:
+                        snippet_lower_bound += len(site.snippet)
+                        snippet_count += 1
+                        snippet_keys.add((site.context.relative_path, site.range["start"]["line"], site.snippet))
+            if snippet_lower_bound <= budget:
+                yield _FieldAnswer.to_json(self._build_payload(obj, include_expression=True, include_snippets=True))
+            share_snippets = snippet_count > len(snippet_keys)
+            share_contexts = len(context_keys) < occurrence_count
+            if share_snippets:
+                source_lines = self._SourceLines()
+                shared = self._build_payload(obj, include_expression=True, include_snippets=True, source_lines=source_lines)
+                yield _FieldAnswer.to_json(shared)
+            if share_contexts:
+                shared_contexts = self._build_payload(
+                    obj, include_expression=True, include_snippets=True, site_contexts=_FieldSiteContexts()
+                )
+                yield _FieldAnswer.to_json(shared_contexts)
+            if share_snippets and share_contexts:
+                combined = self._build_payload(
+                    obj,
+                    include_expression=True,
+                    include_snippets=True,
+                    source_lines=self._SourceLines(),
+                    site_contexts=_FieldSiteContexts(),
+                )
+                yield _FieldAnswer.to_json(combined)
+            compact = self._build_payload(obj, include_expression=False, include_snippets=False)
+            yield f"Compact field-path usages:\n{_FieldAnswer.to_json(compact)}"
 
         def counts(occurrences: list[FieldUsageSite], status: FieldPathCompletenessStatus) -> dict[str, Any]:
             return {
