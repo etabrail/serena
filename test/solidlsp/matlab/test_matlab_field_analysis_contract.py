@@ -7,7 +7,7 @@ import json
 import logging
 import pathlib
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, cast
 from unittest.mock import MagicMock, Mock, patch
 
@@ -742,6 +742,31 @@ class _StableFieldExpectation:
     filtered_occurrences: int = 0
     additional_shapes: tuple[_StableShapeExpectation, ...] = ()
 
+    def __post_init__(self) -> None:
+        shared = self.coverage
+        resolved_usage = replace(
+            self.usage,
+            status=self.usage.status or shared.status,
+            unresolved_count=self.usage.unresolved_count if self.usage.unresolved_count is not None else shared.unresolved_count,
+            unresolved_kind=self.usage.unresolved_kind or shared.unresolved_kind,
+            unresolved_category=self.usage.unresolved_category or shared.unresolved_category,
+            expect_unresolved=self.usage.expect_unresolved if self.usage.expect_unresolved is not None else shared.expect_unresolved,
+            coverage_cause=self.usage.coverage_cause or shared.coverage_cause,
+            empty_coverage=self.usage.empty_coverage if self.usage.empty_coverage is not None else shared.empty_coverage,
+        )
+        resolved_shape = replace(
+            self.shape,
+            status=self.shape.status or shared.status,
+            unresolved_count=self.shape.unresolved_count if self.shape.unresolved_count is not None else shared.unresolved_count,
+            unresolved_kind=self.shape.unresolved_kind or shared.unresolved_kind,
+            unresolved_category=self.shape.unresolved_category or shared.unresolved_category,
+            expect_unresolved=self.shape.expect_unresolved if self.shape.expect_unresolved is not None else shared.expect_unresolved,
+            coverage_cause=self.shape.coverage_cause or shared.coverage_cause,
+            empty_coverage=self.shape.empty_coverage if self.shape.empty_coverage is not None else shared.empty_coverage,
+        )
+        object.__setattr__(self, "usage", resolved_usage)
+        object.__setattr__(self, "shape", resolved_shape)
+
 
 @dataclass(frozen=True)
 class _SharedFieldScenario:
@@ -1211,32 +1236,26 @@ def _check_stable_field_result(
     from serena.repl.api.lsp_api import LspFieldPathUsages, LspFieldPathUsagesRenderer, LspStructShape, LspStructShapeRenderer
 
     expected = scenario.expected
-    selected = expected.usage if operation == "field_path" else expected.shape
-    shared = expected.coverage
-    expected_status = selected.status or shared.status
-    assert expected_status is not None
-    expected_unresolved_count = selected.unresolved_count if selected.unresolved_count is not None else shared.unresolved_count
-    empty_coverage = selected.empty_coverage if selected.empty_coverage is not None else shared.empty_coverage
-    unresolved_kind = selected.unresolved_kind or shared.unresolved_kind
-    unresolved_category = selected.unresolved_category or shared.unresolved_category
-    expect_unresolved = selected.expect_unresolved if selected.expect_unresolved is not None else shared.expect_unresolved
-    coverage_cause = selected.coverage_cause or shared.coverage_cause
-    assert result.status == expected_status
+    selected: _StableCoverageExpectation = expected.usage if operation == "field_path" else expected.shape
+    assert selected.status is not None
+    assert result.status == selected.status
     assert result.coverage.filtered_occurrence_count == expected.filtered_occurrences
-    if empty_coverage is True:
+    if selected.empty_coverage is True:
         assert result.coverage.causes == ()
-    elif empty_coverage is False:
+    elif selected.empty_coverage is False:
         assert result.coverage.causes != ()
-    if unresolved_kind is not None:
-        assert any(candidate.kind == unresolved_kind for candidate in result.unresolved_candidates) == (expect_unresolved is not False)
-    if unresolved_category is not None:
-        assert any(candidate.category == unresolved_category for candidate in result.unresolved_candidates) == (
-            expect_unresolved is not False
+    if selected.unresolved_kind is not None:
+        assert any(candidate.kind == selected.unresolved_kind for candidate in result.unresolved_candidates) == (
+            selected.expect_unresolved is not False
         )
-    if expected_unresolved_count is not None:
-        assert result.unresolved_candidate_count == expected_unresolved_count
-    if coverage_cause is not None:
-        assert any(cause.kind == coverage_cause for cause in result.coverage.causes)
+    if selected.unresolved_category is not None:
+        assert any(candidate.category == selected.unresolved_category for candidate in result.unresolved_candidates) == (
+            selected.expect_unresolved is not False
+        )
+    if selected.unresolved_count is not None:
+        assert result.unresolved_candidate_count == selected.unresolved_count
+    if selected.coverage_cause is not None:
+        assert any(cause.kind == selected.coverage_cause for cause in result.coverage.causes)
 
     assert result.query is not None
     assert result.query.relative_path.replace("\\", "/") == "src/consumer.m"
@@ -2247,6 +2266,103 @@ def test_runtime_matlab_loop_reachability(
                 _make_reachability_expectation(usage_readers=((4, 6, False),), consumed="required"),
             ),
             _SharedFieldScenario("state-for-empty", _make_reachability_expectation()),
+            _SharedFieldScenario(
+                "flow-prebound",
+                _make_reachability_expectation(usage_readers=((8, 9, False),), consumed="required"),
+            ),
+            _SharedFieldScenario(
+                "flow-scalar-double",
+                _make_reachability_expectation(usage_readers=((5, 9, False), (7, 13, False)), consumed="required"),
+            ),
+            _SharedFieldScenario(
+                "flow-self",
+                _make_reachability_expectation(usage_readers=((5, 6, False),), consumed="required"),
+            ),
+            _SharedFieldScenario(
+                "flow-scalar-break",
+                _make_reachability_expectation(usage_readers=((7, 9, False),), consumed="required"),
+            ),
+            _SharedFieldScenario(
+                "flow-rebind",
+                _make_reachability_expectation(
+                    usage_producers=((2, 12, False),),
+                    usage_readers=((7, 9, False),),
+                    shape_producers=((1, 12, False),),
+                    shape_readers=(),
+                ),
+            ),
+            _SharedFieldScenario(
+                "flow-unknown-input",
+                _make_reachability_expectation(
+                    usage_producers=(),
+                    usage_readers=((8, 9, False),),
+                    shape_producers=((2, 12, False),),
+                    shape_readers=(),
+                    status="partial",
+                    unresolved_count=1,
+                    shape_status="complete",
+                    shape_unresolved_count=0,
+                ),
+            ),
+            _SharedFieldScenario("flow-inline-in-helper", _make_reachability_expectation()),
+            _SharedFieldScenario("flow-loop-in-helper", _make_reachability_expectation()),
+            _SharedFieldScenario(
+                "flow-maybe-local",
+                _make_reachability_expectation(usage_readers=((10, 6, True),), consumed="optional"),
+            ),
+            _SharedFieldScenario(
+                "flow-clear-local",
+                _make_reachability_expectation(usage_readers=((9, 6, True),), consumed="optional"),
+            ),
+            _SharedFieldScenario("flow-maybe-src", _make_reachability_expectation()),
+            _SharedFieldScenario(
+                "flow-direct",
+                _make_reachability_expectation(
+                    usage_producers=((2, 12, False),),
+                    usage_readers=((8, 6, True),),
+                    shape_producers=((1, 12, False),),
+                    shape_readers=(),
+                ),
+            ),
+            _SharedFieldScenario(
+                "flow-after-call",
+                _make_reachability_expectation(
+                    usage_readers=((8, 6, True),),
+                    consumed="optional",
+                ),
+            ),
+            _SharedFieldScenario(
+                "flow-both",
+                _make_reachability_expectation(
+                    usage_producers=((1, 12, False), (2, 12, False)),
+                    usage_readers=((9, 6, True),),
+                    shape_producers=((1, 12, False),),
+                    shape_readers=((9, 6, True),),
+                    consumed="optional",
+                    status="partial",
+                    unresolved_count=3,
+                    shape_unresolved_count=1,
+                    unresolved_kind="try_catch_ambiguous",
+                ),
+            ),
+            _SharedFieldScenario(
+                "flow-loop-throw",
+                _make_reachability_expectation(
+                    usage_producers=((2, 12, False),),
+                    usage_readers=((10, 6, True),),
+                    shape_producers=((1, 12, False),),
+                    shape_readers=(),
+                ),
+            ),
+            _SharedFieldScenario(
+                "flow-nested",
+                _make_reachability_expectation(
+                    usage_producers=((2, 12, False),),
+                    usage_readers=((12, 6, True),),
+                    shape_producers=((1, 12, False),),
+                    shape_readers=(),
+                ),
+            ),
         ]
         for operation in ["field_path", "sampled", "counts"]
     ],
