@@ -826,6 +826,11 @@ class _AnalysisAnswer:
         return text
 
 
+def _site_start(line: int, character: int) -> dict[str, int]:
+    """Format one zero-based line and UTF-16 start column."""
+    return {"line": line, "character": character}
+
+
 @dataclass(frozen=True)
 class _FieldAnswer:
     """Coverage, admitted examples and final answer length for a field analysis."""
@@ -841,7 +846,7 @@ class _FieldAnswer:
     def site_start(site_range: Range) -> dict[str, int]:
         """Format zero-based line and UTF-16 start column for one rendered site."""
         start = site_range["start"]
-        return {"line": start["line"], "character": start["character"]}
+        return _site_start(start["line"], start["character"])
 
     def header(self, *, summary: bool = False) -> dict[str, Any]:
         """Include coverage and either the full selection or its compact target label."""
@@ -877,7 +882,7 @@ class _FieldAnswer:
         if query is not None:
             data["query"] = {
                 "relative_path": query.relative_path,
-                "line": query.range["start"]["line"],
+                **_FieldAnswer.site_start(query.range),
                 "root_variable": query.root_variable,
                 "segments": query.segments,
                 "enclosing_scope": query.enclosing_scope,
@@ -893,7 +898,7 @@ class _FieldAnswer:
             data["unresolved_candidates"] = [
                 {
                     "relative_path": cand.relative_path or cand.uri,
-                    "line": cand.range["start"]["line"],
+                    **_FieldAnswer.site_start(cand.range),
                     "category": cand.category,
                     "kind": cand.kind,
                     "reason": cand.reason,
@@ -1322,7 +1327,7 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
             entry["range"] = self._serialize_range(site.range)
             entry["expression"] = site.expression
         else:
-            entry["line"] = site.range.start.line
+            entry.update(_site_start(site.range.start.line, site.range.start.character))
         entry["edge_kind"] = edge.edge_kind
         entry["is_virtual_dispatch"] = edge.is_virtual_dispatch
         return entry
@@ -1410,7 +1415,7 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
             unresolved_list: list[dict[str, Any]] = []
             for u in res.unresolved_sites:
                 u_dict: dict[str, Any] = {
-                    "line": u.range.start.line,
+                    **_site_start(u.range.start.line, u.range.start.character),
                     "issue": u.issue,
                     "reason": u.reason,
                 }
@@ -1451,7 +1456,9 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
             "external_callees_count": len(groups.external),
             "unresolved_sites_count": len(res.unresolved_sites),
             "dropped_locations_count": len(res.dropped_locations),
-            "unresolved_sites": [{"line": site.range.start.line, "issue": site.issue} for site in res.unresolved_sites],
+            "unresolved_sites": [
+                {**_site_start(site.range.start.line, site.range.start.character), "issue": site.issue} for site in res.unresolved_sites
+            ],
         }
         yield self._to_json(summary)
 
@@ -2028,8 +2035,8 @@ class LspApi(FacadeApi):
         Finds cross-file struct field-path producers, readers, and existence checks for the field access matched by `regex`.
 
         The selection in ``query.segments`` is relative to ``query.root_variable``.
-        Each rendered occurrence gives a zero-based ``line`` and UTF-16 ``character`` start column alongside its
-        match role and shared source context.
+        Each rendered occurrence, the detailed query, and each unresolved example give a zero-based ``line`` and
+        UTF-16 ``character`` start column. Occurrences also carry their match role and shared source context.
         The server returns up to 40 unresolved examples. The total includes omitted and filtered candidates.
         Coverage causes identify affected categories separately from filtered occurrences.
 
@@ -2079,6 +2086,7 @@ class LspApi(FacadeApi):
         struct variable or struct prefix expression matched by `regex`.
 
         An empty ``query.segments`` selects the root variable. Field paths are relative to the selection.
+        Detailed queries and unresolved examples include their zero-based line and UTF-16 start column.
         The server returns up to 40 unresolved examples. The total includes omitted and filtered candidates.
         Field count describes the returned tree. Field and depth limits are reported separately.
         Coverage causes identify production or consumption limits separately from filtered sites.
@@ -2143,8 +2151,9 @@ class LspApi(FacadeApi):
         :param include_external: whether to include external/toolbox/builtin callees in the output. Default False.
         :param max_answer_chars: maximum answer length including the warning. Use -1 for the default.
             A partial or unsupported result needs at least eight characters.
-        :return: outgoing calls with completeness computed after project filtering. Shortening the displayed
-            answer preserves all admitted sites in the result.
+        :return: outgoing calls with completeness computed after project filtering. Full ranges become zero-based
+            line and UTF-16 start columns in reduced per-site output. Shortening preserves all admitted sites.
+
         """
         if caller_kind == "name":
             if not isinstance(name_path, str) or not name_path.strip():

@@ -1261,6 +1261,7 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
 
     parsed = json.loads(rendered_full.split("\n", 1)[1])
     assert parsed["query"]["line"] == 4
+    assert parsed["query"]["character"] == 10
     assert parsed["query"]["segments"] == ["channel", "cfoMax"]
     assert parsed["query"]["root_variable"] == "cfg"
     assert parsed["producers"]["by_file"]["defaultConfig.m"][0]["origin_label"] == "defaultConfig:cfg"
@@ -1271,6 +1272,8 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
     assert parsed["readers"]["by_file"]["run.m"][0]["character"] == 4
     assert parsed["readers"]["by_file"]["run.m"][0]["via_helper"] == "getField"
     assert len(parsed["unresolved_candidates"]) == 1
+    assert parsed["unresolved_candidates"][0]["line"] == 2
+    assert parsed["unresolved_candidates"][0]["character"] == 0
 
     # same-line reads, astral UTF-16 start columns, and snippet-free / compact answers stay distinct
     same_line_ctx = FieldSiteContext(
@@ -1333,13 +1336,14 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
     assert counts["unresolved_candidate_count"] == 1
 
     # reserve room for both the warning and the server total
-    for budget in (8, 60, 150, 500):
+    for budget in (8, 60, 150, 500, 600, len(rendered_full) - 1, len(rendered_full)):
         renderer = LspFieldPathUsagesRenderer(mock_agent, max_answer_chars=budget)
         answer = LspFieldPathUsages(partial_res, renderer).represent()
         assert len(answer) <= budget
         assert answer.startswith("WARNING:")
         if budget >= 60:
-            assert "partial" in answer and "unresolved=1" in answer
+            assert "partial" in answer
+            assert "unresolved=1" in answer or '"unresolved_candidate_count":1' in answer
 
     # check the unsupported result through the same answer limits
     for budget in (60, 10_000):
@@ -1634,6 +1638,46 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
     assert rendered_partial.startswith(warning + "\n")
     parsed_partial = json.loads(rendered_partial.split("\n", 1)[1])
     assert [u["issue"] for u in parsed_partial["unresolved_sites"]] == ["untyped_receiver", "filtered_target"]
+
+    # Reduced direct and unresolved sites on one line retain distinct UTF-16 columns.
+    reduced_res = AuthoritativeOutgoingResult(
+        caller=caller_ent,
+        caller_kind="function",
+        sites=(
+            ResolvedCallSite(
+                range=mk_range(3, 4, 3, 15),
+                expression="localHelper",
+                edges=(CallEdge(callee=helper_callee, edge_kind="direct_call", is_virtual_dispatch=False),),
+            ),
+            ResolvedCallSite(
+                range=mk_range(3, 20, 3, 31),
+                expression="localHelper",
+                edges=(CallEdge(callee=helper_callee, edge_kind="direct_call", is_virtual_dispatch=False),),
+            ),
+            UnresolvedCallSite(
+                range=mk_range(4, 4, 4, 12),
+                expression="u.first",
+                issue="untyped_receiver",
+                reason="Unknown receiver.",
+            ),
+            UnresolvedCallSite(
+                range=mk_range(4, 16, 4, 24),
+                expression="u.second",
+                issue="untyped_receiver",
+                reason="Unknown receiver.",
+            ),
+        ),
+    )
+    reduced_full = LspOutgoingCalls(reduced_res, renderer).represent()
+    for budget in (len(reduced_full), len(reduced_full) - 1, 500):
+        reduced_answer = LspOutgoingCalls(reduced_res, LspOutgoingCallsRenderer(mock_agent, budget)).represent()
+        assert len(reduced_answer) <= budget
+        reduced_json = json.loads(reduced_answer.split("\n")[-1])
+        if "sites" in reduced_json["workspace_callees"][0]:
+            direct_sites = reduced_json["workspace_callees"][0]["sites"]
+            direct_starts = [site["range"]["start"] if "range" in site else site for site in direct_sites]
+            assert [(site["line"], site["character"]) for site in direct_starts] == [(3, 4), (3, 20)]
+        assert [(site["line"], site["character"]) for site in reduced_json["unresolved_sites"]] == [(4, 4), (4, 16)]
 
     # keep status and whole counts when site details do not fit
     for limit in (8, 15, 16, 40, 60, len(warning), 256, 800, len(rendered_partial) - 1, len(rendered_partial)):
@@ -3094,6 +3138,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     complete_data = json.loads(complete_rendered)
     assert complete_data["status"] == "complete"
     assert complete_data["query"]["segments"] == []
+    assert complete_data["query"]["character"] == 10
     assert complete_data["truncated_by_field_limit"] is False
     assert complete_data["unresolved_candidate_count"] == 0
 
@@ -3103,6 +3148,8 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     assert warning.startswith("WARNING: Struct-shape results are partial")
     assert "produced=complete" in warning and "consumed=partial" in warning
     full_parsed = json.loads(full_rendered.split("\n", 1)[1])
+    assert full_parsed["query"]["character"] == 10
+    assert full_parsed["unresolved_candidates"][0]["character"] == 8
     leaf_json = full_parsed["fields"]["channel"]["children"]["cfoMax"]
     assert leaf_json["producers"] == [{"context_id": 0, "line": 5, "character": 4}, {"context_id": 0, "line": 7, "character": 4}]
     assert leaf_json["readers"] == [{"context_id": 1, "line": 12, "character": 8}]
@@ -3151,6 +3198,8 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     no_sites_rendered = LspStructShape(counts_res, LspStructShapeRenderer(mock_agent, -1)).represent()
     assert no_sites_rendered.startswith(warning + "\n")
     no_sites_parsed = json.loads(no_sites_rendered.split("\n", 1)[1])
+    assert no_sites_parsed["query"]["character"] == 10
+    assert no_sites_parsed["unresolved_candidates"][0]["character"] == 8
     leaf_no_sites = no_sites_parsed["fields"]["channel"]["children"]["cfoMax"]
     assert "producers" not in leaf_no_sites
     assert "readers" not in leaf_no_sites
@@ -3187,7 +3236,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     assert json.loads(short_map.split("\n")[-1]) == flat_parsed
 
     # Tight / tiny budgets must ALWAYS preserve WARNING: AND satisfy len(rendered) <= budget
-    for small_budget in (260, 180, 120, 80, 40, 20, 8):
+    for small_budget in (600, 260, 180, 120, 80, 60, 40, 20, 8, len(full_rendered) - 1, len(full_rendered)):
         rendered_small = LspStructShape(
             partial_res,
             LspStructShapeRenderer(mock_agent, small_budget),

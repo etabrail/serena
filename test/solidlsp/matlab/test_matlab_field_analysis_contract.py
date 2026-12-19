@@ -22,6 +22,7 @@ from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes, LSPErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import BoundPositionTarget, NavigationPosition
 from solidlsp.settings import SolidLSPSettings
+from test.solidlsp.matlab.contract_fixtures import MatlabContractFixture
 from test.solidlsp.matlab.contract_stdio import resolve_paired_stdio_server
 
 _FieldRequest = Literal["field_path"] | StructShapeSiteMode
@@ -691,6 +692,8 @@ class _StableUsageExpectation:
     reader_path: str | None = None
     reader_snippet: str | None = None
     rendered_reader_columns: tuple[int, ...] | None = None
+    rendered_unresolved_columns: tuple[int, ...] | None = None
+    rendered_query_character: int | None = None
 
 
 @dataclass(frozen=True)
@@ -709,6 +712,8 @@ class _StableShapeExpectation:
     checks: tuple[_SiteExpectation, ...] | None = None
     forbidden_producer_line: int | None = None
     rendered_reader_columns: tuple[int, ...] | None = None
+    rendered_unresolved_columns: tuple[int, ...] | None = None
+    rendered_query_character: int | None = None
 
 
 @dataclass(frozen=True)
@@ -723,6 +728,16 @@ class _StableFieldExpectation:
     expect_unresolved: bool = True
     coverage_cause: str | None = None
     empty_coverage: bool = False
+    unresolved_count: int | None = None
+    additional_shapes: tuple[_StableShapeExpectation, ...] = ()
+
+
+@dataclass(frozen=True)
+class _SharedFieldScenario:
+    """A server-owned input and an independent client-side behavior contract."""
+
+    fixture_id: str
+    expected: _StableFieldExpectation
 
 
 @dataclass(frozen=True)
@@ -742,6 +757,58 @@ _STOP_HELPER = "function b = fail()\nerror('stop');\nend\n"
 _NESTED_STOP_HELPER = "function fail()\nv = (false || false) || stop();\nend\nfunction stop()\nerror('stop');\nend\n"
 
 
+def _make_reachability_expectation(
+    *,
+    usage_producers: tuple[_SiteExpectation, ...] = ((1, 12, False),),
+    usage_readers: tuple[_SiteExpectation, ...] = (),
+    usage_checks: tuple[_SiteExpectation, ...] = (),
+    shape_producers: tuple[_SiteExpectation, ...] | None = None,
+    shape_readers: tuple[_SiteExpectation, ...] | None = None,
+    shape_checks: tuple[_SiteExpectation, ...] | None = None,
+    produced: Literal["always", "conditional", "never"] = "always",
+    consumed: Literal["required", "optional", "never"] = "never",
+    status: Literal["complete", "partial"] = "complete",
+    unresolved_count: int | None = None,
+    rendered_reader_columns: tuple[int, ...] | None = None,
+    rendered_unresolved_columns: tuple[int, ...] | None = None,
+    rendered_usage_query_character: int | None = None,
+    rendered_shape_query_character: int | None = None,
+    additional_shapes: tuple[_StableShapeExpectation, ...] = (),
+) -> _StableFieldExpectation:
+    """Own independent usage and shape assertions for one stable source fixture."""
+    s_producers = usage_producers if shape_producers is None else shape_producers
+    s_readers = usage_readers if shape_readers is None else shape_readers
+    s_checks = usage_checks if shape_checks is None else shape_checks
+    return _StableFieldExpectation(
+        status,
+        usage=_StableUsageExpectation(
+            producers=usage_producers,
+            readers=usage_readers,
+            checks=usage_checks,
+            rendered_reader_columns=rendered_reader_columns,
+            rendered_unresolved_columns=rendered_unresolved_columns,
+            rendered_query_character=rendered_usage_query_character,
+        ),
+        shape=_StableShapeExpectation(
+            fields=frozenset({"x", *(field.field_name for field in additional_shapes)}),
+            produced=produced,
+            consumed=consumed,
+            producer_count=len(s_producers),
+            reader_count=len(s_readers),
+            check_count=len(s_checks),
+            producers=s_producers,
+            readers=s_readers,
+            checks=s_checks,
+            rendered_reader_columns=rendered_reader_columns,
+            rendered_unresolved_columns=rendered_unresolved_columns,
+            rendered_query_character=rendered_shape_query_character,
+        ),
+        empty_coverage=status == "complete",
+        unresolved_count=unresolved_count,
+        additional_shapes=additional_shapes,
+    )
+
+
 def _make_reachability_scenario(
     consumer_source: str,
     *,
@@ -759,9 +826,6 @@ def _make_reachability_scenario(
     rendered_reader_columns: tuple[int, ...] | None = None,
 ) -> _StableFieldScenario:
     """Construct one immutable paired reachability scenario with independent usage and shape contracts."""
-    s_producers = usage_producers if shape_producers is None else shape_producers
-    s_readers = usage_readers if shape_readers is None else shape_readers
-    s_checks = usage_checks if shape_checks is None else shape_checks
     return _StableFieldScenario(
         "admitted",
         consumer_source,
@@ -769,27 +833,35 @@ def _make_reachability_scenario(
         helper_source,
         usage_position,
         shape_position,
-        _StableFieldExpectation(
-            "complete",
-            usage=_StableUsageExpectation(
-                producers=usage_producers,
-                readers=usage_readers,
-                checks=usage_checks,
-                rendered_reader_columns=rendered_reader_columns,
-            ),
-            shape=_StableShapeExpectation(
-                produced=produced,
-                consumed=consumed,
-                producer_count=len(s_producers),
-                reader_count=len(s_readers),
-                check_count=len(s_checks),
-                producers=s_producers,
-                readers=s_readers,
-                checks=s_checks,
-                rendered_reader_columns=rendered_reader_columns,
-            ),
-            empty_coverage=True,
+        _make_reachability_expectation(
+            usage_producers=usage_producers,
+            usage_readers=usage_readers,
+            usage_checks=usage_checks,
+            shape_producers=shape_producers,
+            shape_readers=shape_readers,
+            shape_checks=shape_checks,
+            produced=produced,
+            consumed=consumed,
+            rendered_reader_columns=rendered_reader_columns,
         ),
+    )
+
+
+def _load_shared_field_scenario(shared: _SharedFieldScenario) -> _StableFieldScenario:
+    """Load one selected server fixture at test execution, never during pytest collection."""
+    server_repo = resolve_paired_stdio_server("field").repo
+    fixtures = MatlabContractFixture.FIELD_ANALYSIS.load(server_repo)["cases"]
+    fixture = next((case for case in fixtures if case["id"] == shared.fixture_id), None)
+    assert fixture is not None, f"Missing shared field fixture {shared.fixture_id}"
+    helper = fixture.get("helper")
+    return _StableFieldScenario(
+        cast(Literal["builtin", "direct", "admitted", "hidden", "skipped"], fixture["visibility"]),
+        fixture["source"],
+        helper["name"] if helper is not None else "fail",
+        helper["source"] if helper is not None else _STOP_HELPER,
+        tuple(fixture["usagePosition"]),
+        tuple(fixture["shapePosition"]),
+        shared.expected,
     )
 
 
@@ -1063,6 +1135,8 @@ def _check_stable_field_result(
         assert result.coverage.causes == ()
     if expected.unresolved_kind is not None:
         assert any(candidate.kind == expected.unresolved_kind for candidate in result.unresolved_candidates) == expected.expect_unresolved
+    if expected.unresolved_count is not None:
+        assert result.unresolved_candidate_count == expected.unresolved_count
     if expected.coverage_cause is not None:
         assert any(cause.kind == expected.coverage_cause for cause in result.coverage.causes)
 
@@ -1093,19 +1167,27 @@ def _check_stable_field_result(
             assert result.readers[0].context.relative_path.replace("\\", "/") == usage.reader_path
         if usage.reader_snippet is not None:
             assert result.readers[0].snippet == usage.reader_snippet
-        if usage.rendered_reader_columns is not None:
+        if any(
+            value is not None
+            for value in (usage.rendered_reader_columns, usage.rendered_unresolved_columns, usage.rendered_query_character)
+        ):
             rendered_full = LspFieldPathUsages(result, LspFieldPathUsagesRenderer(MagicMock(), 10_000)).represent()
-            full_json = json.loads(rendered_full)
-            full_by_file = {path.replace("\\", "/"): sites for path, sites in full_json["readers"]["by_file"].items()}
-            full_readers = full_by_file["src/consumer.m"]
-            assert tuple(entry["character"] for entry in full_readers) == usage.rendered_reader_columns
+            full_json = json.loads(rendered_full.split("\n", 1)[-1])
             compact_budget = len(rendered_full) - 10
             rendered_compact = LspFieldPathUsages(result, LspFieldPathUsagesRenderer(MagicMock(), compact_budget)).represent()
             assert "Compact field-path usages:\n" in rendered_compact
             compact_json = json.loads(rendered_compact.split("Compact field-path usages:\n", 1)[1])
-            compact_by_file = {path.replace("\\", "/"): sites for path, sites in compact_json["readers"]["by_file"].items()}
-            compact_readers = compact_by_file["src/consumer.m"]
-            assert tuple(entry["character"] for entry in compact_readers) == usage.rendered_reader_columns
+            for rendered_json in (full_json, compact_json):
+                if usage.rendered_query_character is not None:
+                    assert rendered_json["query"]["character"] == usage.rendered_query_character
+                if usage.rendered_unresolved_columns is not None:
+                    assert (
+                        tuple(entry["character"] for entry in rendered_json["unresolved_candidates"]) == usage.rendered_unresolved_columns
+                    )
+                if usage.rendered_reader_columns is not None:
+                    by_file = {path.replace("\\", "/"): sites for path, sites in rendered_json["readers"]["by_file"].items()}
+                    readers = by_file["src/consumer.m"]
+                    assert tuple(entry["character"] for entry in readers) == usage.rendered_reader_columns
         return
 
     assert isinstance(result, StructShapeResult)
@@ -1148,6 +1230,25 @@ def _check_stable_field_result(
             shape_json = json.loads(rendered_shape)
             sampled_readers = shape_json["fields"][shape.field_name]["readers"]
             assert tuple(entry["character"] for entry in sampled_readers) == shape.rendered_reader_columns
+
+    for additional in expected.additional_shapes:
+        additional_value = result.fields[additional.field_name]
+        if additional.consumed is not None:
+            assert additional_value.consumed == additional.consumed
+        if additional.reader_count is not None:
+            assert additional_value.reader_count == additional.reader_count
+        if operation == "counts":
+            assert additional_value.readers == []
+        elif additional.readers is not None:
+            _assert_expected_sites(additional_value.readers, additional.readers)
+
+    if shape.rendered_unresolved_columns is not None or shape.rendered_query_character is not None:
+        rendered_shape = LspStructShape(result, LspStructShapeRenderer(MagicMock(), 10_000)).represent()
+        shape_json = json.loads(rendered_shape.split("\n", 1)[-1])
+        if shape.rendered_query_character is not None:
+            assert shape_json["query"]["character"] == shape.rendered_query_character
+        if shape.rendered_unresolved_columns is not None:
+            assert tuple(entry["character"] for entry in shape_json["unresolved_candidates"]) == shape.rendered_unresolved_columns
 
 
 def _run_paired_field_scenarios(
@@ -1729,31 +1830,145 @@ def test_runtime_matlab_logical_reachability(
             shape_position=(3, 0),
             usage_producers=((3, 12, True),),
         ),
-        _make_reachability_scenario(
-            'function v = consumer(flag)\ns = struct(\'x\',1);\nfor k = ["a","b"]\nfail();\nend\nv = s.x;\ndisp(k);\nend\n',
+        _SharedFieldScenario("forUsed", _make_reachability_expectation()),
+        _SharedFieldScenario(
+            "forWriteUsed",
+            _make_reachability_expectation(
+                usage_producers=((3, 12, False),),
+                usage_readers=((5, 4, False),),
+                consumed="required",
+            ),
         ),
-        _make_reachability_scenario(
-            "function v = consumer(flag)\ns = struct('x',1);\nfor k = [\"a\",\"b\"]\ns = struct('x',0);\nend\nv=s.x;\ndisp(k);\nend\n",
-            usage_position=(5, 4),
-            shape_position=(5, 2),
-            usage_producers=((3, 12, False),),
-            usage_readers=((5, 4, False),),
-            consumed="required",
-        ),
-        _make_reachability_scenario(
-            'function v = consumer(flag)\ns = struct(\'x\',1);\nfor k = ["a","b"]\nv = 1;\nreturn;\nend\nv = s.x;\ndisp(k);\nend\n',
-        ),
+        _SharedFieldScenario("retFirst", _make_reachability_expectation()),
     ],
     ids=["back-new", "cont-head", "mixed-head", "unchanged", "break-new", "forUsed", "forWriteUsed", "retFirst"],
 )
 @pytest.mark.parametrize("operation", ["field_path", "sampled", "counts"])
 def test_runtime_matlab_loop_reachability(
     operation: _FieldRequest,
-    scenario: _StableFieldScenario,
+    scenario: _StableFieldScenario | _SharedFieldScenario,
     tmp_path: pathlib.Path,
 ) -> None:
-    """Verify while-condition re-evaluation and guaranteed-nonempty for-loop entry over paired stdio."""
+    """Verify while-condition re-evaluation and exact for-loop entry over paired stdio."""
+    if isinstance(scenario, _SharedFieldScenario):
+        scenario = _load_shared_field_scenario(scenario)
     _run_paired_field_scenarios(operation, tmp_path, stable_scenario=scenario)
+
+
+@pytest.mark.parametrize(
+    ("operation", "scenario"),
+    [
+        pytest.param(operation, scenario, id=f"{operation}-{scenario.fixture_id}")
+        for scenario in [
+            _SharedFieldScenario("rewrite-one", _make_reachability_expectation(usage_producers=((5, 12, False),))),
+            _SharedFieldScenario(
+                "reverse-one",
+                _make_reachability_expectation(usage_readers=((4, 6, False),), consumed="required"),
+            ),
+            _SharedFieldScenario(
+                "rewrite-two",
+                _make_reachability_expectation(
+                    usage_producers=((5, 12, False),),
+                    usage_readers=((4, 6, False),),
+                    consumed="required",
+                ),
+            ),
+            _SharedFieldScenario(
+                "exit-cond",
+                _make_reachability_expectation(
+                    usage_producers=((5, 12, False),),
+                    usage_readers=((4, 6, True),),
+                    consumed="optional",
+                ),
+            ),
+            _SharedFieldScenario("read-empty", _make_reachability_expectation()),
+            _SharedFieldScenario(
+                "read-scalar",
+                _make_reachability_expectation(usage_readers=((4, 6, False),), consumed="required"),
+            ),
+            _SharedFieldScenario("call-numThree", _make_reachability_expectation()),
+            _SharedFieldScenario(
+                "write-one",
+                _make_reachability_expectation(
+                    usage_producers=((4, 2, False),),
+                    usage_readers=((6, 6, False),),
+                    consumed="required",
+                ),
+            ),
+            _SharedFieldScenario(
+                "if-skip",
+                _make_reachability_expectation(usage_readers=((6, 6, False),), consumed="required"),
+            ),
+            _SharedFieldScenario(
+                "if-unary",
+                _make_reachability_expectation(
+                    usage_producers=((4, 2, False),),
+                    usage_readers=((6, 6, False),),
+                    consumed="required",
+                ),
+            ),
+            _SharedFieldScenario("while-0", _make_reachability_expectation()),
+            _SharedFieldScenario(
+                "formal-Inf",
+                _make_reachability_expectation(usage_readers=((2, 6, False),), consumed="required"),
+            ),
+            _SharedFieldScenario(
+                "alias-NaN",
+                _make_reachability_expectation(usage_readers=((5, 6, False),), consumed="required"),
+            ),
+            _SharedFieldScenario(
+                "keys-display",
+                _make_reachability_expectation(
+                    usage_readers=((3, 10, False),),
+                    consumed="required",
+                    additional_shapes=(
+                        _StableShapeExpectation(
+                            field_name="y",
+                            fields=None,
+                            consumed="required",
+                            reader_count=1,
+                            readers=((3, 14, False),),
+                        ),
+                    ),
+                ),
+            ),
+            _SharedFieldScenario(
+                "keys-conditional",
+                _make_reachability_expectation(
+                    usage_readers=((3, 10, False),),
+                    consumed="required",
+                    additional_shapes=(
+                        _StableShapeExpectation(
+                            field_name="y",
+                            fields=None,
+                            consumed="optional",
+                            reader_count=1,
+                            readers=((3, 14, True),),
+                        ),
+                    ),
+                ),
+            ),
+            _SharedFieldScenario(
+                "cols-emoji",
+                _make_reachability_expectation(
+                    status="partial",
+                    unresolved_count=2,
+                    rendered_unresolved_columns=(17, 28),
+                    rendered_usage_query_character=12,
+                    rendered_shape_query_character=0,
+                ),
+            ),
+        ]
+        for operation in ["field_path", "sampled", "counts"]
+    ],
+)
+def test_runtime_matlab_reviewed_field_analysis(
+    operation: _FieldRequest,
+    scenario: _SharedFieldScenario,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Check the reviewed field behavior through one stdio request in all three projections."""
+    _run_paired_field_scenarios(operation, tmp_path, stable_scenario=_load_shared_field_scenario(scenario))
 
 
 @pytest.mark.parametrize(

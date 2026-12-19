@@ -49,6 +49,7 @@ Status of the `main` branch. Changes prior to the next official version change w
     if the IDE's plugin server is not reachable.
 
 * Language Servers:
+  - MATLAB: keep protocol v54 unchanged; detailed field queries and unresolved examples plus reduced outgoing-call sites now retain zero-based UTF-16 start columns
   - MATLAB: keep the paired analysis protocol at version 54; ASCII lines now take constant-time UTF-16 column conversion paths, and outgoing-call wire decoding is separated from project admission with first-use indexes and direct key-view checks
   - Fix: avoid unsupported implementation and hover requests on language servers without those capabilities (#2335)
   - MATLAB: require Node.js `>=26.0.0` with no support for older releases; `MatlabLanguageServer` now verifies `node --version` before spawning the maintained server and fails fast with a clear error on Node.js 25 or earlier, and the devcontainer `Dockerfile` installs Node.js 26.

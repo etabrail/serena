@@ -316,7 +316,8 @@ class FindFieldPathUsagesTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         :param max_answer_chars: maximum answer length including warnings. Use -1 for the default.
             Incomplete results need at least 8 characters for a warning.
         :return: field usages by category and file with zero-based line and UTF-16 character start columns.
-            Coverage causes identify affected categories. The server returns up to 40 unresolved examples.
+            Detailed queries and unresolved examples include the same coordinates. Coverage causes identify affected
+            categories. The server returns up to 40 unresolved examples.
             The total includes omitted and filtered candidates. Filtered occurrences have a separate count.
             Small limits return a summary.
         """
@@ -361,8 +362,9 @@ class FindOutgoingCallsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
             Default False (distinct external callee count is still reported; hiding externals does not downgrade status).
         :param max_answer_chars: maximum answer length including the warning. Use -1 for the default.
             A partial or unsupported result needs at least eight characters.
-        :return: workspace callees, optional external callees and unresolved sites in JSON.
-            Short answers give priority to status and counts.
+        :return: workspace callees, optional external callees and unresolved sites in JSON. Reduced per-site output
+            retains zero-based line and UTF-16 start columns. Short answers give priority to status and counts.
+
         """
         relative_path = self._sanitize_input_param(relative_path)
         return (

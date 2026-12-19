@@ -15,6 +15,7 @@ class MatlabContractFixture(Enum):
 
     SOURCE_REVISION = "matlab-source-revision.json"
     NAVIGATION = "matlab-navigation.json"
+    FIELD_ANALYSIS = "matlab-field-analysis.json"
 
     def load(self, server_repo: Path) -> dict[str, Any]:
         """Read this fixture and check its version before using the test data."""

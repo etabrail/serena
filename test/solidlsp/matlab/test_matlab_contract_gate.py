@@ -17,7 +17,7 @@ import pytest
 
 from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION
 
-_FIXTURE_NAMES = ("matlab-source-revision.json", "matlab-navigation.json")
+_FIXTURE_NAMES = ("matlab-source-revision.json", "matlab-navigation.json", "matlab-field-analysis.json")
 _CASE_FILE_REL_PATH = pathlib.Path("test/solidlsp/matlab/paired_cases.txt")
 _GATE_SCRIPT = pathlib.Path(__file__).resolve().parents[3] / "scripts" / "verify_matlab_contract.py"
 _REAL_SUBPROCESS_RUN = subprocess.run
