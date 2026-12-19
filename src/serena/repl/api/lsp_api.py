@@ -984,6 +984,32 @@ class _FieldAnswer:
         return _AnalysisAnswer(res.status, warning, tuple(parts), standalone=warning).fit(budget, bodies)
 
 
+class _FieldSiteContexts:
+    """Index admitted display contexts in first-use order for one detailed answer."""
+
+    def __init__(self) -> None:
+        self._ids: dict[FieldSiteContext, int] = {}
+
+    def reference(self, site: FieldSite) -> dict[str, int]:
+        context_id = self._ids.setdefault(site.context, len(self._ids))
+        return {"context_id": context_id, **_FieldAnswer.site_start(site.range)}
+
+    def serialize(self) -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+        for context in self._ids:
+            entry: dict[str, Any] = {
+                "relative_path": context.relative_path,
+                "expression": context.expression,
+                "enclosing_scope": context.enclosing_scope,
+                "syntax_kind": context.syntax_kind,
+                "conditional": context.conditional,
+            }
+            if context.via_helper is not None:
+                entry["via_helper"] = context.via_helper
+            entries.append(entry)
+        return entries
+
+
 class LspFieldPathUsages(RepresentableViaRenderer):
     """
     Cross-file struct field-path producers, readers, and existence checks with per-category completeness metadata.
@@ -1030,20 +1056,24 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
         include_expression: bool,
         include_snippets: bool,
         source_lines: _SourceLines | None = None,
+        site_contexts: _FieldSiteContexts | None = None,
     ) -> dict[str, Any]:
         context = occ.context
-        entry: dict[str, Any] = {
-            **_FieldAnswer.site_start(occ.range),
-            "scope": context.enclosing_scope,
-            "syntax_kind": context.syntax_kind,
-            "match_role": occ.match_role,
-            "conditional": context.conditional,
-        }
-        if include_expression:
-            entry["expression"] = context.expression
+        if site_contexts is None:
+            entry: dict[str, Any] = {
+                **_FieldAnswer.site_start(occ.range),
+                "scope": context.enclosing_scope,
+                "syntax_kind": context.syntax_kind,
+                "match_role": occ.match_role,
+                "conditional": context.conditional,
+            }
+            if include_expression:
+                entry["expression"] = context.expression
+        else:
+            entry = {**site_contexts.reference(occ), "match_role": occ.match_role}
         if occ.origin_label is not None:
             entry["origin_label"] = occ.origin_label
-        if context.via_helper is not None:
+        if site_contexts is None and context.via_helper is not None:
             entry["via_helper"] = context.via_helper
         if include_snippets and occ.snippet is not None:
             if source_lines is None:
@@ -1060,6 +1090,7 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
         include_expression: bool,
         include_snippets: bool,
         source_lines: _SourceLines | None = None,
+        site_contexts: _FieldSiteContexts | None = None,
     ) -> dict[str, Any]:
         by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for occ in occurrences:
@@ -1069,6 +1100,7 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
                     include_expression=include_expression,
                     include_snippets=include_snippets,
                     source_lines=source_lines,
+                    site_contexts=site_contexts,
                 )
             )
         return {
@@ -1084,6 +1116,7 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
         include_expression: bool,
         include_snippets: bool,
         source_lines: _SourceLines | None = None,
+        site_contexts: _FieldSiteContexts | None = None,
     ) -> dict[str, Any]:
         res = obj.result
         answer = _FieldAnswer(res)
@@ -1094,6 +1127,7 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
             include_expression=include_expression,
             include_snippets=include_snippets,
             source_lines=source_lines,
+            site_contexts=site_contexts,
         )
         payload["readers"] = self._serialize_category(
             res.readers,
@@ -1101,6 +1135,7 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
             include_expression=include_expression,
             include_snippets=include_snippets,
             source_lines=source_lines,
+            site_contexts=site_contexts,
         )
         payload["existence_checks"] = self._serialize_category(
             res.existence_checks,
@@ -1108,8 +1143,11 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
             include_expression=include_expression,
             include_snippets=include_snippets,
             source_lines=source_lines,
+            site_contexts=site_contexts,
         )
         payload.update(answer.details(include_expression=include_expression))
+        if site_contexts is not None:
+            payload["site_contexts"] = site_contexts.serialize()
         if source_lines is not None:
             payload["source_lines"] = source_lines.serialize()
         return payload
@@ -1120,19 +1158,36 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
         snippet_lower_bound = 0
         snippet_keys: set[tuple[str, int, str]] = set()
         snippet_count = 0
-        if res.snippets_included:
-            for occurrences in (res.producers, res.readers, res.existence_checks):
-                for site in occurrences:
-                    if site.snippet is not None:
-                        snippet_lower_bound += len(site.snippet)
-                        snippet_count += 1
-                        snippet_keys.add((site.context.relative_path, site.range["start"]["line"], site.snippet))
+        occurrence_count = 0
+        context_keys: set[FieldSiteContext] = set()
+        for occurrences in (res.producers, res.readers, res.existence_checks):
+            for site in occurrences:
+                occurrence_count += 1
+                context_keys.add(site.context)
+                if res.snippets_included and site.snippet is not None:
+                    snippet_lower_bound += len(site.snippet)
+                    snippet_count += 1
+                    snippet_keys.add((site.context.relative_path, site.range["start"]["line"], site.snippet))
         if snippet_lower_bound <= budget:
             yield _FieldAnswer.to_json(self._build_payload(obj, include_expression=True, include_snippets=True))
-        if snippet_count > len(snippet_keys):
+        share_snippets = snippet_count > len(snippet_keys)
+        share_contexts = len(context_keys) < occurrence_count
+        if share_snippets:
             source_lines = self._SourceLines()
             shared = self._build_payload(obj, include_expression=True, include_snippets=True, source_lines=source_lines)
             yield _FieldAnswer.to_json(shared)
+        if share_contexts:
+            shared_contexts = self._build_payload(obj, include_expression=True, include_snippets=True, site_contexts=_FieldSiteContexts())
+            yield _FieldAnswer.to_json(shared_contexts)
+        if share_snippets and share_contexts:
+            combined = self._build_payload(
+                obj,
+                include_expression=True,
+                include_snippets=True,
+                source_lines=self._SourceLines(),
+                site_contexts=_FieldSiteContexts(),
+            )
+            yield _FieldAnswer.to_json(combined)
         compact = self._build_payload(obj, include_expression=False, include_snippets=False)
         yield f"Compact field-path usages:\n{_FieldAnswer.to_json(compact)}"
 
@@ -1174,32 +1229,7 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
     def __init__(self, agent: "SerenaAgent", max_answer_chars: int):
         super().__init__(agent, max_answer_chars)
 
-    class _SiteContexts:
-        """Index the admitted contexts of one detailed answer in first-use order."""
-
-        def __init__(self) -> None:
-            self._ids: dict[FieldSiteContext, int] = {}
-
-        def reference(self, site: FieldSite) -> dict[str, int]:
-            context_id = self._ids.setdefault(site.context, len(self._ids))
-            return {"context_id": context_id, **_FieldAnswer.site_start(site.range)}
-
-        def serialize(self) -> list[dict[str, Any]]:
-            entries: list[dict[str, Any]] = []
-            for context in self._ids:
-                entry: dict[str, Any] = {
-                    "relative_path": context.relative_path,
-                    "expression": context.expression,
-                    "enclosing_scope": context.enclosing_scope,
-                    "syntax_kind": context.syntax_kind,
-                    "conditional": context.conditional,
-                }
-                if context.via_helper is not None:
-                    entry["via_helper"] = context.via_helper
-                entries.append(entry)
-            return entries
-
-    def _serialize_field_node(self, node: StructShapeFieldNode, contexts: _SiteContexts | None) -> dict[str, Any]:
+    def _serialize_field_node(self, node: StructShapeFieldNode, contexts: _FieldSiteContexts | None) -> dict[str, Any]:
         entry: dict[str, Any] = {
             "produced": node.produced,
             "consumed": node.consumed,
@@ -1222,7 +1252,7 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
             entry["children"] = {k: self._serialize_field_node(child, contexts) for k, child in node.children.items()}
         return entry
 
-    def _build_payload(self, obj: LspStructShape, *, contexts: _SiteContexts | None) -> dict[str, Any]:
+    def _build_payload(self, obj: LspStructShape, *, contexts: _FieldSiteContexts | None) -> dict[str, Any]:
         res = obj.result
         answer = _FieldAnswer(res)
         payload: dict[str, Any] = {
@@ -1258,7 +1288,7 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
         """Prefer the requested tree, then omit sites and flatten field paths."""
         res = obj.result
         if res.site_mode == "sampled":
-            yield _FieldAnswer.to_json(self._build_payload(obj, contexts=self._SiteContexts()))
+            yield _FieldAnswer.to_json(self._build_payload(obj, contexts=_FieldSiteContexts()))
             compact = _FieldAnswer.to_json(self._build_payload(obj, contexts=None))
             yield f"Compact struct shape (sites omitted):\n{compact}"
         else:
@@ -2083,7 +2113,9 @@ class LspApi(FacadeApi):
         Coverage causes identify affected categories separately from filtered occurrences.
         When a large detailed answer contains repeated snippets, it may instead store each distinct source line once in
         ``source_lines``; occurrences then reference that table with a zero-based ``source_line`` index instead of
-        repeating ``snippet``. Expanding those references reproduces the ordinary detailed occurrence data.
+        repeating ``snippet``. Repeated expression, scope, syntax, conditionality and helper details may similarly move
+        to ``site_contexts``; occurrences reference that table with ``context_id``. Expanding both display-only tables
+        reproduces the ordinary detailed occurrence data without changing the Python result or transport.
 
         :param relative_path: the relative path to the source file containing the struct field access to trace.
         :param regex: a regular expression with one capturing group matching the target field segment (or literal key).

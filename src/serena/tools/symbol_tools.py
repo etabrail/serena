@@ -316,6 +316,8 @@ class FindFieldPathUsagesTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         :param max_answer_chars: maximum answer length including warnings. Use -1 for the default.
             Incomplete results need at least 8 characters for a warning.
         :return: field usages by category and file with zero-based line and UTF-16 character start columns.
+            Occurrences may use ``context_id`` to reference shared ``site_contexts`` and ``source_line`` to reference
+            shared ``source_lines``; both are display-only tables that expand to the ordinary detailed occurrences.
             Detailed queries and unresolved examples include the same coordinates. Coverage causes identify affected
             categories. The server returns up to 40 unresolved examples.
             The total includes omitted and filtered candidates. Filtered occurrences have a separate count.
