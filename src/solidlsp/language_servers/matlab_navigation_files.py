@@ -10,7 +10,7 @@ from typing import Any, cast, get_args
 
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.ls_types import SymbolKind
+from solidlsp.ls_types import Range, SymbolKind
 from solidlsp.navigation import (
     REFERENCE_ROLES,
     NavigationDeclarationRole,
@@ -46,30 +46,35 @@ def proto_err(method: str, detail: str) -> SolidLSPException:
     return SolidLSPException(f"Invalid {method} response: {detail}")
 
 
-def parse_position(raw: object, method: str, ctx: str) -> NavigationPosition:
-    if not isinstance(raw, dict):
-        raise proto_err(method, f"{ctx} must have exact keys ['character', 'line'].")
-    obj = cast(dict[str, Any], raw)
-    if obj.keys() != _POSITION_KEYS:
-        raise proto_err(method, f"{ctx} must have exact keys ['character', 'line'].")
-    line = obj["line"]
-    character = obj["character"]
-    if type(line) is not int or line < 0 or type(character) is not int or character < 0:
-        raise proto_err(method, f"{ctx} coordinates must be non-negative integers.")
-    return NavigationPosition(line=line, character=character)
+def validate_lsp_range(value: object, method: str, context: str, *, exact_keys: bool = True) -> Range:
+    if not isinstance(value, dict) or (exact_keys and value.keys() != _RANGE_KEYS):
+        raise proto_err(method, f"malformed range in {context}")
+    range_dict = cast(dict[str, Any], value)
+    coords: list[tuple[int, int]] = []
+    for endpoint in ("start", "end"):
+        pos = range_dict.get(endpoint)
+        if not isinstance(pos, dict) or (exact_keys and pos.keys() != _POSITION_KEYS):
+            raise proto_err(method, f"malformed range.{endpoint} in {context}")
+        pos_dict = cast(dict[str, Any], pos)
+        line = pos_dict.get("line")
+        character = pos_dict.get("character")
+        if type(line) is not int or line < 0 or type(character) is not int or character < 0:
+            raise proto_err(method, f"invalid range.{endpoint} coordinates in {context}")
+        coords.append((line, character))
+    if coords[0] > coords[1]:
+        raise proto_err(method, f"reversed range in {context}")
+    return cast(Range, range_dict)
 
 
 def parse_range(raw: object, method: str, ctx: str) -> NavigationRange:
-    if not isinstance(raw, dict):
-        raise proto_err(method, f"{ctx} must have exact keys ['end', 'start'].")
-    obj = cast(dict[str, Any], raw)
-    if obj.keys() != _RANGE_KEYS:
-        raise proto_err(method, f"{ctx} must have exact keys ['end', 'start'].")
-    start = parse_position(obj["start"], method, f"{ctx}.start")
-    end = parse_position(obj["end"], method, f"{ctx}.end")
-    if (start.line, start.character) > (end.line, end.character):
-        raise proto_err(method, f"{ctx} is reversed.")
-    return NavigationRange(start=start, end=end)
+    valid = validate_lsp_range(raw, method, ctx, exact_keys=True)
+    return NavigationRange(start=NavigationPosition(**valid["start"]), end=NavigationPosition(**valid["end"]))
+
+
+def parse_string_list(value: object, method: str, field_name: str) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise proto_err(method, f"'{field_name}' must be a list of strings")
+    return list(cast(list[str], value))
 
 
 def range_within(inner: NavigationRange, outer: NavigationRange) -> bool:

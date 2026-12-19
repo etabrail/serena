@@ -561,52 +561,6 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Maintained MATLAB protocol provides explicit indexing barriers without startup sleep."""
         return 0.0
 
-    class _MatlabWireValidators:
-        """Shared wire validators for MATLAB analysis and mutation results."""
-
-        @staticmethod
-        def _validate_lsp_range(
-            value: object, context: str, *, rpc_name: str = "matlab/referencesWithStatus", exact_keys: bool = False
-        ) -> ls_types.Range:
-            if not isinstance(value, dict) or (exact_keys and set(value) != {"start", "end"}):
-                raise SolidLSPException(f"Invalid {rpc_name} response: malformed range in {context}")
-            range_dict = cast(dict[str, Any], value)
-            coords: list[tuple[int, int]] = []
-            for endpoint in ("start", "end"):
-                pos = range_dict.get(endpoint)
-                if not isinstance(pos, dict) or (exact_keys and set(pos) != {"line", "character"}):
-                    raise SolidLSPException(f"Invalid {rpc_name} response: malformed range.{endpoint} in {context}")
-                pos_dict = cast(dict[str, Any], pos)
-                line = pos_dict.get("line")
-                character = pos_dict.get("character")
-                if type(line) is not int or line < 0 or type(character) is not int or character < 0:
-                    raise SolidLSPException(f"Invalid {rpc_name} response: invalid range.{endpoint} coordinates in {context}")
-                coords.append((line, character))
-            if coords[0] > coords[1]:
-                raise SolidLSPException(f"Invalid {rpc_name} response: reversed range in {context}")
-            return cast(ls_types.Range, range_dict)
-
-        @staticmethod
-        def _parse_string_list(
-            value: object,
-            field_name: str,
-            *,
-            allow_none: bool = True,
-            rpc_name: str = "matlab/referencesWithStatus",
-        ) -> list[str]:
-            if value is None:
-                if allow_none:
-                    return []
-                raise SolidLSPException(f"Invalid {rpc_name} response: '{field_name}' must be a list of strings")
-            if not isinstance(value, list):
-                raise SolidLSPException(f"Invalid {rpc_name} response: '{field_name}' must be a list of strings")
-            parsed: list[str] = []
-            for item in value:
-                if not isinstance(item, str):
-                    raise SolidLSPException(f"Invalid {rpc_name} response: '{field_name}' must be a list of strings")
-                parsed.append(item)
-            return parsed
-
     def get_authoritative_mutations(self) -> AuthoritativeMutations:
         """Return the source-bound MATLAB mutation planner for an active session."""
         return MatlabAuthoritativeMutations(self, self._get_matlab_navigation())

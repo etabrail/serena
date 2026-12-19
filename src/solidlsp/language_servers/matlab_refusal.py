@@ -14,6 +14,7 @@ from solidlsp.language_servers.matlab_diagnostics import (
     MatlabEvidencePaths,
     MatlabFileDiagnostics,
 )
+from solidlsp.language_servers.matlab_navigation_files import parse_range
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls import (
     BlockingSite,
@@ -31,7 +32,7 @@ from solidlsp.ls import (
     SafeDeleteRefusal,
 )
 from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.navigation import NON_DECLARATION_REFERENCE_ROLES, DroppedLocationReason, NavigationPosition, NavigationRange, ReferenceRole
+from solidlsp.navigation import NON_DECLARATION_REFERENCE_ROLES, DroppedLocationReason, NavigationRange, ReferenceRole
 
 if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
@@ -224,8 +225,7 @@ class MatlabMutationRefusal:
         return [self._uri(uri, seen) for uri in raw]
 
     def _range(self, raw: object, context: str) -> NavigationRange:
-        value = self._ls._MatlabWireValidators._validate_lsp_range(raw, context, rpc_name=self._method, exact_keys=True)
-        return NavigationRange(start=NavigationPosition(**value["start"]), end=NavigationPosition(**value["end"]))
+        return parse_range(raw, self._method, context)
 
     def _records(self, raw: object, name: str) -> Iterator[dict[str, object]]:
         if not isinstance(raw, list):

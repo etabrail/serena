@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from solidlsp import ls_types
+from solidlsp.language_servers.matlab_navigation_files import validate_lsp_range
 from solidlsp.language_servers.matlab_refusal import MatlabMutationRefusal
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls import (
@@ -232,8 +233,6 @@ class MatlabAuthoritativeMutations(AuthoritativeMutations):
         for edit in edits:
             if not isinstance(edit, dict) or set(edit) != {"range", "newText"} or not isinstance(edit["newText"], str):
                 raise self._invalid("expected a TextEdit with range and newText")
-            self._ls._MatlabWireValidators._validate_lsp_range(
-                edit["range"], "documentChanges.edits", rpc_name=self._METHOD, exact_keys=True
-            )
+            validate_lsp_range(edit["range"], self._METHOD, "documentChanges.edits", exact_keys=True)
             decoded.append(cast(ls_types.TextEdit, dict(edit)))
         return DocumentTextEdit(uri=uri, version=cast(int | None, version), edits=tuple(decoded))

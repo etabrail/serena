@@ -9,9 +9,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, cast
 
-from solidlsp.language_servers.matlab_navigation_files import parse_range
+from solidlsp.language_servers.matlab_navigation_files import parse_range, proto_err
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
-from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.navigation import (
     DroppedLocationReason,
     DroppedNavigationDiagnostic,
@@ -139,22 +138,22 @@ class MatlabCandidateDiagnostics:
     def parse(cls, raw: object, method: str) -> list[NavigationUnresolvedCandidate]:
         """Decode the shared four-field candidate and derive its display reason from its cause."""
         if not isinstance(raw, list):
-            raise SolidLSPException(f"Invalid {method} response: unresolvedCandidates must be a list")
+            raise proto_err(method, "unresolvedCandidates must be a list")
         candidates: list[NavigationUnresolvedCandidate] = []
         for idx, raw_item in enumerate(raw):
             ctx = f"unresolvedCandidates[{idx}]"
             if not isinstance(raw_item, dict) or set(raw_item) != {"uri", "range", "expression", "causeCode"}:
-                raise SolidLSPException(f"Invalid {method} response: malformed unresolved candidate")
+                raise proto_err(method, "malformed unresolved candidate")
             item = cast(dict[str, Any], raw_item)
             uri, expr = item["uri"], item["expression"]
             if not isinstance(uri, str):
-                raise SolidLSPException(f"Invalid {method} response: expected a file URI")
+                raise proto_err(method, "expected a file URI")
             try:
                 MatlabSourceTable.checked_file_key(uri)
             except (ValueError, OSError) as exc:
-                raise SolidLSPException(f"Invalid {method} response: invalid file URI") from exc
+                raise proto_err(method, "invalid file URI") from exc
             if not isinstance(expr, str) or not expr.strip():
-                raise SolidLSPException(f"Invalid {method} response: expected a nonblank expression")
+                raise proto_err(method, "expected a nonblank expression")
             cause_code = cls._parse_cause(item["causeCode"], method, ctx)
             candidates.append(
                 NavigationUnresolvedCandidate(
@@ -170,7 +169,7 @@ class MatlabCandidateDiagnostics:
     @classmethod
     def _parse_cause(cls, raw: object, method: str, ctx: str) -> ReferenceCandidateCause:
         if not isinstance(raw, str) or raw not in cls._CAUSES:
-            raise SolidLSPException(f"Invalid {method} response: {ctx} has unknown candidate causeCode")
+            raise proto_err(method, f"{ctx} has unknown candidate causeCode")
         return cast(ReferenceCandidateCause, raw)
 
     @classmethod

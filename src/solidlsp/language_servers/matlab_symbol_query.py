@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from solidlsp import ls_types
 from solidlsp.language_servers.matlab_diagnostics import MatlabFileDiagnostics
+from solidlsp.language_servers.matlab_navigation_files import validate_lsp_range
 from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls import CatalogSymbolRecord, SymbolQuery, SymbolQueryCoverage, SymbolQueryFile, SymbolQueryResult
@@ -356,10 +357,8 @@ class MatlabSymbolQuery:
                         raise self._error(f"duplicate IDs in {ctx}.childIds.")
                     child_ids = tuple(parsed_child_ids)
 
-                sym_range = self._ls._MatlabWireValidators._validate_lsp_range(sym_dict.get("range"), f"{ctx}.range", rpc_name=self._METHOD)
-                sel_range = self._ls._MatlabWireValidators._validate_lsp_range(
-                    sym_dict.get("selectionRange"), f"{ctx}.selectionRange", rpc_name=self._METHOD
-                )
+                sym_range = validate_lsp_range(sym_dict.get("range"), self._METHOD, f"{ctx}.range", exact_keys=False)
+                sel_range = validate_lsp_range(sym_dict.get("selectionRange"), self._METHOD, f"{ctx}.selectionRange", exact_keys=False)
 
                 rec = CatalogSymbolRecord(
                     id=sym_id,

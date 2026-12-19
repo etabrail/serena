@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, cast, get_args
 
 from solidlsp import ls_types
 from solidlsp.language_servers.matlab_diagnostics import MatlabFileDiagnostics
+from solidlsp.language_servers.matlab_navigation_files import parse_string_list, validate_lsp_range
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.language_servers.matlab_struct_shape import MatlabStructShapeDecoder
 from solidlsp.ls import (
@@ -240,10 +241,10 @@ class MatlabFieldAnalysisDecoder:
         return payload
 
     def _validate_range(self, value: object, context: str) -> ls_types.Range:
-        return self._ls._MatlabWireValidators._validate_lsp_range(value, context, rpc_name=self._method, exact_keys=True)
+        return validate_lsp_range(value, self._method, context, exact_keys=True)
 
     def _parse_string_list(self, value: object, field_name: str) -> list[str]:
-        return self._ls._MatlabWireValidators._parse_string_list(value, field_name, allow_none=False, rpc_name=self._method)
+        return parse_string_list(value, self._method, field_name)
 
     def _source(self, source_id: object) -> _FieldFile | DroppedReferenceLocation:
         """Cache one admission decision per referenced source ID."""
