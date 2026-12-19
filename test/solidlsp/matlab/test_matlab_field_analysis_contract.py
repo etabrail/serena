@@ -2376,6 +2376,96 @@ def test_runtime_matlab_loop_reachability(
                     shape_readers=(),
                 ),
             ),
+            _SharedFieldScenario(
+                "visit-join-same",
+                _make_reachability_expectation(
+                    usage_readers=((10, 9, False),),
+                    consumed="required",
+                ),
+            ),
+            _SharedFieldScenario(
+                "visit-join-choice",
+                _make_reachability_expectation(
+                    usage_producers=((1, 12, False), (2, 12, False)),
+                    usage_readers=((10, 9, False),),
+                    shape_producers=((1, 12, False),),
+                    shape_readers=((10, 9, False),),
+                    consumed="required",
+                ),
+            ),
+            _SharedFieldScenario(
+                "visit-join-after",
+                _make_reachability_expectation(
+                    usage_producers=((1, 12, False), (2, 12, False)),
+                    usage_readers=((12, 9, False),),
+                    shape_producers=((1, 12, False),),
+                    shape_readers=((12, 9, False),),
+                    consumed="required",
+                ),
+            ),
+            _SharedFieldScenario(
+                "visit-join-check",
+                _make_reachability_expectation(
+                    usage_checks=((10, 18, False),),
+                ),
+            ),
+            _SharedFieldScenario(
+                "visit-write-sibling",
+                _make_reachability_expectation(
+                    usage_readers=((7, 9, False),),
+                    consumed="required",
+                ),
+            ),
+            _SharedFieldScenario(
+                "visit-write-replace",
+                _make_reachability_expectation(
+                    usage_producers=((5, 2, False),),
+                    usage_readers=((7, 9, False),),
+                    shape_producers=((1, 12, False),),
+                    shape_readers=(),
+                ),
+            ),
+            _SharedFieldScenario("visit-throw-local", _make_reachability_expectation()),
+            _SharedFieldScenario("visit-throw-helper", _make_reachability_expectation()),
+            _SharedFieldScenario("visit-write-helper", _make_reachability_expectation()),
+            _SharedFieldScenario("visit-second-local", _make_reachability_expectation()),
+            _SharedFieldScenario("visit-second-helper", _make_reachability_expectation()),
+            _SharedFieldScenario(
+                "visit-maybe-read",
+                _make_reachability_expectation(
+                    usage_readers=((10, 9, True),),
+                    consumed="optional",
+                ),
+            ),
+            _SharedFieldScenario(
+                "visit-maybe-check",
+                _make_reachability_expectation(
+                    usage_checks=((10, 18, True),),
+                ),
+            ),
+            _SharedFieldScenario(
+                "visit-after-check",
+                _make_reachability_expectation(
+                    usage_checks=((13, 18, False),),
+                ),
+            ),
+            _SharedFieldScenario(
+                "visit-after-rebind",
+                _make_reachability_expectation(
+                    usage_producers=((2, 12, False),),
+                    usage_checks=((13, 18, False),),
+                    shape_producers=((1, 12, False),),
+                    shape_checks=(),
+                ),
+            ),
+            _SharedFieldScenario(
+                "visit-read-check",
+                _make_reachability_expectation(
+                    usage_readers=((11, 9, True),),
+                    usage_checks=((13, 18, False),),
+                    consumed="optional",
+                ),
+            ),
         ]
         for operation in ["field_path", "sampled", "counts"]
     ],
