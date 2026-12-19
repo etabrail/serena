@@ -1088,10 +1088,20 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
         payload.update(answer.details(include_expression=include_expression))
         return payload
 
-    def _bodies(self, obj: LspFieldPathUsages) -> Iterator[str]:
+    def _bodies(self, obj: LspFieldPathUsages, budget: int) -> Iterator[str]:
         """Group usage sites by file and omit detail progressively."""
         res = obj.result
-        yield _FieldAnswer.to_json(self._build_payload(obj, include_expression=True, include_snippets=True))
+        if res.snippets_included:
+            snippet_lower_bound = sum(
+                len(site.snippet)
+                for occurrences in (res.producers, res.readers, res.existence_checks)
+                for site in occurrences
+                if site.snippet is not None
+            )
+        else:
+            snippet_lower_bound = 0
+        if snippet_lower_bound <= budget:
+            yield _FieldAnswer.to_json(self._build_payload(obj, include_expression=True, include_snippets=True))
         compact = self._build_payload(obj, include_expression=False, include_snippets=False)
         yield f"Compact field-path usages:\n{_FieldAnswer.to_json(compact)}"
 
@@ -1111,7 +1121,8 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
         yield f"Field-path usage counts per file:\n{_FieldAnswer.to_json(summary)}"
 
     def render(self, obj: LspFieldPathUsages) -> str:
-        return _FieldAnswer(obj.result).fit(self._get_max_answer_chars(), self._bodies(obj))
+        budget = self._get_max_answer_chars()
+        return _FieldAnswer(obj.result).fit(budget, self._bodies(obj, budget))
 
 
 class LspStructShape(RepresentableViaRenderer):

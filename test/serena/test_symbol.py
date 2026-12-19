@@ -2963,6 +2963,78 @@ class TestMatlabSourceRevisionEdits:
         assert target_file.read_bytes() == original_bytes
 
 
+def test_field_usage_renderer_skips_impossible_snippet_body_without_changing_answers() -> None:
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from serena.repl.api.lsp_api import LspFieldPathUsages, LspFieldPathUsagesRenderer
+    from solidlsp.ls import (
+        FieldAnalysisCoverage,
+        FieldCoverageCause,
+        FieldPathUsagesResult,
+        FieldSelection,
+        FieldSiteContext,
+        FieldUsageSite,
+    )
+
+    snippet = 'v = s.x; % "quoted" 😀 \\'
+    context = FieldSiteContext(
+        uri="file:///repo/run.m",
+        relative_path="run.m",
+        expression="s.x",
+        enclosing_scope="run",
+        syntax_kind="dotted_read",
+        conditional=True,
+        via_helper="excludedHelper",
+    )
+    result = FieldPathUsagesResult(
+        coverage=FieldAnalysisCoverage(causes=(FieldCoverageCause(kind="workspace_discovery", affects=("reader",)),)),
+        unresolved_candidate_count=0,
+        unresolved_candidates_received=0,
+        snippets_included=True,
+        query=FieldSelection(
+            uri="file:///repo/run.m",
+            relative_path="run.m",
+            range={"start": {"line": 0, "character": 6}, "end": {"line": 0, "character": 7}},
+            root_variable="s",
+            segments=("x",),
+            enclosing_scope="run",
+            origins=(),
+        ),
+        readers=[
+            FieldUsageSite(
+                context=context,
+                range={"start": {"line": 0, "character": index * 10}, "end": {"line": 0, "character": index * 10 + 1}},
+                match_role="exact",
+                snippet=snippet,
+            )
+            for index in range(80)
+        ],
+    )
+    agent = MagicMock()
+    control = replace(result, snippets_included=False)
+
+    def render(value: FieldPathUsagesResult, budget: int) -> str:
+        return LspFieldPathUsages(value, LspFieldPathUsagesRenderer(agent, budget)).represent()
+
+    full = render(control, 100_000)
+    for budget in (8, 60, 600, 1_200, len(full) - 1, len(full), 10_000):
+        assert render(result, budget) == render(control, budget)
+
+    snippet_total = len(snippet) * len(result.readers)
+    at_boundary = LspFieldPathUsagesRenderer(agent, snippet_total)
+    with patch.object(at_boundary, "_build_payload", wraps=at_boundary._build_payload) as build:
+        render_result = LspFieldPathUsages(result, at_boundary).represent()
+        assert render_result == render(control, snippet_total)
+        assert any(call.kwargs["include_snippets"] for call in build.call_args_list)
+
+    below_boundary = LspFieldPathUsagesRenderer(agent, snippet_total - 1)
+    with patch.object(below_boundary, "_build_payload", wraps=below_boundary._build_payload) as build:
+        render_result = LspFieldPathUsages(result, below_boundary).represent()
+        assert render_result == render(control, snippet_total - 1)
+        assert all(not call.kwargs["include_snippets"] for call in build.call_args_list)
+
+
 def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Path) -> None:
     import json
     from dataclasses import replace

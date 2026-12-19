@@ -683,6 +683,9 @@ _SiteExpectation = tuple[int, int] | tuple[int, int, bool]
 class _StableUsageExpectation:
     """Expected usage-projection evidence for one stable paired fixture."""
 
+    status: Literal["complete", "partial"] | None = None
+    unresolved_count: int | None = None
+    verify_snippets: bool = False
     producers: tuple[_SiteExpectation, ...] | None = None
     readers: tuple[_SiteExpectation, ...] | None = None
     checks: tuple[_SiteExpectation, ...] | None = None
@@ -700,6 +703,8 @@ class _StableUsageExpectation:
 class _StableShapeExpectation:
     """Expected struct-shape evidence for both sampled and counts modes."""
 
+    status: Literal["complete", "partial"] | None = None
+    unresolved_count: int | None = None
     field_name: str = "x"
     fields: frozenset[str] | None = frozenset({"x"})
     produced: Literal["always", "conditional", "never"] | None = None
@@ -769,6 +774,8 @@ def _make_reachability_expectation(
     consumed: Literal["required", "optional", "never"] = "never",
     status: Literal["complete", "partial"] = "complete",
     unresolved_count: int | None = None,
+    shape_status: Literal["complete", "partial"] | None = None,
+    shape_unresolved_count: int | None = None,
     rendered_reader_columns: tuple[int, ...] | None = None,
     rendered_unresolved_columns: tuple[int, ...] | None = None,
     rendered_usage_query_character: int | None = None,
@@ -782,6 +789,9 @@ def _make_reachability_expectation(
     return _StableFieldExpectation(
         status,
         usage=_StableUsageExpectation(
+            status=status,
+            unresolved_count=unresolved_count,
+            verify_snippets=True,
             producers=usage_producers,
             readers=usage_readers,
             checks=usage_checks,
@@ -790,6 +800,8 @@ def _make_reachability_expectation(
             rendered_query_character=rendered_usage_query_character,
         ),
         shape=_StableShapeExpectation(
+            status=shape_status or status,
+            unresolved_count=shape_unresolved_count if shape_unresolved_count is not None else unresolved_count,
             fields=frozenset({"x", *(field.field_name for field in additional_shapes)}),
             produced=produced,
             consumed=consumed,
@@ -1129,14 +1141,19 @@ def _check_stable_field_result(
     from serena.repl.api.lsp_api import LspFieldPathUsages, LspFieldPathUsagesRenderer, LspStructShape, LspStructShapeRenderer
 
     expected = scenario.expected
-    assert result.status == expected.status
+    operation_coverage = expected.usage if operation == "field_path" else expected.shape
+    expected_status = operation_coverage.status or expected.status
+    expected_unresolved_count = (
+        operation_coverage.unresolved_count if operation_coverage.unresolved_count is not None else expected.unresolved_count
+    )
+    assert result.status == expected_status
     assert result.coverage.filtered_occurrence_count == expected.filtered_occurrences
     if expected.empty_coverage:
         assert result.coverage.causes == ()
     if expected.unresolved_kind is not None:
         assert any(candidate.kind == expected.unresolved_kind for candidate in result.unresolved_candidates) == expected.expect_unresolved
-    if expected.unresolved_count is not None:
-        assert result.unresolved_candidate_count == expected.unresolved_count
+    if expected_unresolved_count is not None:
+        assert result.unresolved_candidate_count == expected_unresolved_count
     if expected.coverage_cause is not None:
         assert any(cause.kind == expected.coverage_cause for cause in result.coverage.causes)
 
@@ -1167,6 +1184,11 @@ def _check_stable_field_result(
             assert result.readers[0].context.relative_path.replace("\\", "/") == usage.reader_path
         if usage.reader_snippet is not None:
             assert result.readers[0].snippet == usage.reader_snippet
+        if usage.verify_snippets:
+            for site in (*result.producers, *result.readers, *result.existence_checks):
+                relative_path = site.context.relative_path.replace("\\", "/")
+                source = scenario.helper_source if relative_path.endswith(f"/{scenario.helper_name}.m") else scenario.consumer_source
+                assert site.snippet == source.splitlines()[site.range["start"]["line"]]
         if any(
             value is not None
             for value in (usage.rendered_reader_columns, usage.rendered_unresolved_columns, usage.rendered_query_character)
@@ -1233,14 +1255,29 @@ def _check_stable_field_result(
 
     for additional in expected.additional_shapes:
         additional_value = result.fields[additional.field_name]
+        if additional.produced is not None:
+            assert additional_value.produced == additional.produced
         if additional.consumed is not None:
             assert additional_value.consumed == additional.consumed
+        if additional.producer_count is not None:
+            assert additional_value.producer_count == additional.producer_count
         if additional.reader_count is not None:
             assert additional_value.reader_count == additional.reader_count
+        if additional.check_count is not None:
+            assert additional_value.existence_check_count == additional.check_count
+        if additional.forbidden_producer_line is not None:
+            assert all(site.range["start"]["line"] != additional.forbidden_producer_line for site in additional_value.producers)
         if operation == "counts":
+            assert additional_value.producers == []
             assert additional_value.readers == []
-        elif additional.readers is not None:
-            _assert_expected_sites(additional_value.readers, additional.readers)
+            assert additional_value.existence_checks == []
+        else:
+            if additional.producers is not None:
+                _assert_expected_sites(additional_value.producers, additional.producers)
+            if additional.readers is not None:
+                _assert_expected_sites(additional_value.readers, additional.readers)
+            if additional.checks is not None:
+                _assert_expected_sites(additional_value.existence_checks, additional.checks)
 
     if shape.rendered_unresolved_columns is not None or shape.rendered_query_character is not None:
         rendered_shape = LspStructShape(result, LspStructShapeRenderer(MagicMock(), 10_000)).represent()
@@ -1249,6 +1286,68 @@ def _check_stable_field_result(
             assert shape_json["query"]["character"] == shape.rendered_query_character
         if shape.rendered_unresolved_columns is not None:
             assert tuple(entry["character"] for entry in shape_json["unresolved_candidates"]) == shape.rendered_unresolved_columns
+
+
+def _run_stable_paired_field_scenario(
+    operation: _FieldRequest,
+    tmp_path: pathlib.Path,
+    scenario: _StableFieldScenario,
+) -> None:
+    """Run one typed, immutable request/expectation pair in a fresh real server process."""
+    paired_server = resolve_paired_stdio_server("field")
+    scenario_dir = tmp_path / f"{operation}_stable"
+    repo_root = scenario_dir / "repo"
+    src_dir = repo_root / "src"
+    helper_dir = src_dir / "private"
+    helper_dir.mkdir(parents=True)
+    consumer_file = src_dir / "consumer.m"
+    helper_file = helper_dir / f"{scenario.helper_name}.m"
+    consumer_file.write_bytes(scenario.consumer_source.encode("utf-8"))
+    helper_file.write_bytes(scenario.helper_source.encode("utf-8"))
+    fixture_payload = {
+        "workspaceRootUri": repo_root.as_uri(),
+        "indexWorkspace": True,
+        "consumer": {"uri": consumer_file.as_uri()},
+        "helper": {
+            "symbolName": scenario.helper_name,
+            "uri": helper_file.as_uri(),
+            "revisionsOnResolve": [],
+            "continuousInvalidation": False,
+            **({"skippedSizeLimit": True} if scenario.visibility == "skipped" else {}),
+        },
+    }
+    launcher = paired_server.write_launcher(scenario_dir, fixture_payload)
+    ls = launcher.create_language_server(
+        repo_root,
+        index_workspace=True,
+        ignored_paths=[helper_file.relative_to(repo_root).as_posix()] if scenario.visibility == "hidden" else [],
+    )
+    result: FieldPathUsagesResult | StructShapeResult | None = None
+    try:
+        ls.start()
+        target_line, target_character = scenario.usage_position if operation == "field_path" else scenario.shape_position
+        target = _capture_target(ls, "src/consumer.m", target_line, target_character)
+        if operation == "field_path":
+            result = ls.request_field_path_usages_with_status(target, include_snippets=True)
+        else:
+            result = ls.request_struct_shape_with_status(target, max_depth=4, site_mode=operation)
+    finally:
+        ls.stop()
+
+    assert ls.server_started is False
+    assert ls._protocol_session is None
+    assert not ls.server_ready.is_set()
+    assert not ls.server.is_running()
+    stats = json.loads(launcher.stats_path.read_text(encoding="utf-8"))
+    method_name = "matlab/fieldPathUsagesWithStatus" if operation == "field_path" else "matlab/structShapeWithStatus"
+    assert stats["didOpenUris"] == []
+    assert stats["rpcCounts"][method_name] == 1
+    assert stats["totalCustomRpcCount"] == 1
+    assert stats["preparationPasses"] == 1
+    assert result is not None
+    if isinstance(result, StructShapeResult):
+        assert result.site_mode == operation
+    _check_stable_field_result(result, operation, scenario)
 
 
 def _run_paired_field_scenarios(
@@ -1260,8 +1359,6 @@ def _run_paired_field_scenarios(
     counts: _ShapeCounts | None = None,
     coverage_case: _FieldCoverageCase | None = None,
     resolved_throw: bool | None = None,
-    binding_case: _FieldBindingScenario | None = None,
-    stable_scenario: _StableFieldScenario | None = None,
     scenario_group: Literal["budget", "replace_target", "before_verification", "before_render"] = "budget",
 ) -> None:
     replace_target = scenario_group == "replace_target"
@@ -1274,8 +1371,6 @@ def _run_paired_field_scenarios(
 
     method_name = "matlab/fieldPathUsagesWithStatus" if operation == "field_path" else "matlab/structShapeWithStatus"
     requested_depth = 6
-    if stable_scenario is None and binding_case is not None:
-        stable_scenario = _make_stable_field_scenario(binding_case)
 
     scenarios: list[dict[str, Any]] = [
         {
@@ -1348,10 +1443,6 @@ def _run_paired_field_scenarios(
     if counts is not None:
         consumer_src, helper_v0 = counts.sources()
 
-    if stable_scenario is not None:
-        consumer_src = stable_scenario.consumer_source
-        helper_v0 = stable_scenario.helper_source
-
     if resolved_throw is not None:
         consumer_src = (
             "function v = consumer(cond)\n"
@@ -1385,7 +1476,6 @@ def _run_paired_field_scenarios(
         or coverage_case is not None
         or counts is not None
         or resolved_throw is not None
-        or stable_scenario is not None
     ):
         scenarios = [next(s for s in scenarios if s["name"] == "stable")]
 
@@ -1397,16 +1487,11 @@ def _run_paired_field_scenarios(
 
         consumer_file = src_dir / "consumer.m"
         helper_dir = src_dir / "a" if counts is not None and counts.mode == "first" else src_dir
-        if stable_scenario is not None:
-            helper_dir = src_dir / "private"
         dot_folder = counts is not None and counts.dot_folder
         if dot_folder:
             helper_dir = repo_root / "..data"
         helper_dir.mkdir(exist_ok=True)
-        if stable_scenario is not None:
-            helper_name = stable_scenario.helper_name
-        else:
-            helper_name = "makeConfig" if resolved_throw is None else ("error" if resolved_throw else "unrelated")
+        helper_name = "makeConfig" if resolved_throw is None else ("error" if resolved_throw else "unrelated")
         helper_file = helper_dir / f"{helper_name}.m"
         consumer_file.write_bytes(consumer_src.encode("utf-8"))
         helper_file.write_bytes(helper_v0.encode("utf-8"))
@@ -1423,7 +1508,6 @@ def _run_paired_field_scenarios(
                 "uri": helper_file.as_uri(),
                 "revisionsOnResolve": scenario["revisions_on_resolve"],
                 "continuousInvalidation": scenario["continuous_invalidation"],
-                **({"skippedSizeLimit": True} if stable_scenario is not None and stable_scenario.visibility == "skipped" else {}),
             },
         }
         if coverage_case is not None:
@@ -1434,12 +1518,7 @@ def _run_paired_field_scenarios(
         launcher = paired_server.write_launcher(scenario_dir, fixture_payload)
         stats_path = launcher.stats_path
 
-        exclude_helper = (
-            site_case == "excluded_helper"
-            or coverage_case is not None
-            or (counts is not None and counts.exclude_helper)
-            or (stable_scenario is not None and stable_scenario.visibility == "hidden")
-        )
+        exclude_helper = site_case == "excluded_helper" or coverage_case is not None or (counts is not None and counts.exclude_helper)
         ls = launcher.create_language_server(
             repo_root,
             index_workspace=True,
@@ -1452,16 +1531,7 @@ def _run_paired_field_scenarios(
         try:
             ls.start()
             try:
-                if stable_scenario is not None:
-                    target_line, target_character = (
-                        stable_scenario.usage_position if operation == "field_path" else stable_scenario.shape_position
-                    )
-                    target = _capture_target(ls, "src/consumer.m", target_line, target_character)
-                    if operation == "field_path":
-                        result = ls.request_field_path_usages_with_status(target, include_snippets=True)
-                    else:
-                        result = ls.request_struct_shape_with_status(target, max_depth=4, site_mode=operation)
-                elif resolved_throw is not None:
+                if resolved_throw is not None:
                     result = _request_resolved_throw_analysis(ls, operation, consumer_file)
                 elif counts is not None:
                     assert operation != "field_path"
@@ -1520,11 +1590,7 @@ def _run_paired_field_scenarios(
         )
         if isinstance(result, StructShapeResult):
             assert result.site_mode == operation
-        if stable_scenario is not None:
-            assert caught_exc is None, f"Unexpected exception {caught_exc!r}; stats={stats_summary}"
-            assert result is not None
-            _check_stable_field_result(result, operation, stable_scenario)
-        elif resolved_throw is not None:
+        if resolved_throw is not None:
             assert caught_exc is None, f"Unexpected exception {caught_exc!r}; stats={stats_summary}"
             assert result is not None
             expected_producers = [1, 4] if resolved_throw else [1]
@@ -1648,13 +1714,13 @@ def test_runtime_matlab_field_call_binding(
     tmp_path: pathlib.Path,
 ) -> None:
     """Bind setfield through stdio before applying its built-in field semantics."""
-    _run_paired_field_scenarios(operation, tmp_path, binding_case=scenario)
+    _run_stable_paired_field_scenario(operation, tmp_path, _make_stable_field_scenario(scenario))
 
 
 @pytest.mark.parametrize("operation", ["field_path", "sampled", "counts"])
 def test_runtime_matlab_persistent_initialization_binding(operation: _FieldRequest, tmp_path: pathlib.Path) -> None:
     """Let a returning error override complete persistent initialization before the final read."""
-    _run_paired_field_scenarios(operation, tmp_path, binding_case=_FieldBindingScenario("admitted", persistent=True))
+    _run_stable_paired_field_scenario(operation, tmp_path, _make_stable_field_scenario(_FieldBindingScenario("admitted", persistent=True)))
 
 
 @pytest.mark.parametrize(
@@ -1673,7 +1739,7 @@ def test_runtime_matlab_constructor_operands(
     tmp_path: pathlib.Path,
 ) -> None:
     """Retain direct and helper reads for dynamic constructor keys across the wire."""
-    _run_paired_field_scenarios(operation, tmp_path, binding_case=scenario)
+    _run_stable_paired_field_scenario(operation, tmp_path, _make_stable_field_scenario(scenario))
 
 
 @pytest.mark.parametrize(
@@ -1691,7 +1757,7 @@ def test_runtime_matlab_skipped_and_cell_binding(
     tmp_path: pathlib.Path,
 ) -> None:
     """Keep skipped targets unresolved and revoke built-in cell proofs for selected overrides."""
-    _run_paired_field_scenarios(operation, tmp_path, binding_case=scenario)
+    _run_stable_paired_field_scenario(operation, tmp_path, _make_stable_field_scenario(scenario))
 
 
 @pytest.mark.parametrize(
@@ -1710,7 +1776,7 @@ def test_runtime_matlab_nested_execution_effects(
     tmp_path: pathlib.Path,
 ) -> None:
     """Propagate eager termination and selected workspace effects through the paired decoder."""
-    _run_paired_field_scenarios(operation, tmp_path, binding_case=scenario)
+    _run_stable_paired_field_scenario(operation, tmp_path, _make_stable_field_scenario(scenario))
 
 
 @pytest.mark.parametrize(
@@ -1734,7 +1800,7 @@ def test_runtime_matlab_control_flow(
     tmp_path: pathlib.Path,
 ) -> None:
     """Preserve reachable reads and interrupted initialization through the paired v54 contract."""
-    _run_paired_field_scenarios(operation, tmp_path, binding_case=scenario)
+    _run_stable_paired_field_scenario(operation, tmp_path, _make_stable_field_scenario(scenario))
 
 
 @pytest.mark.parametrize(
@@ -1787,7 +1853,7 @@ def test_runtime_matlab_logical_reachability(
     tmp_path: pathlib.Path,
 ) -> None:
     """Verify logical name binding, short-circuit evaluation, and branch reachability over paired stdio."""
-    _run_paired_field_scenarios(operation, tmp_path, stable_scenario=scenario)
+    _run_stable_paired_field_scenario(operation, tmp_path, scenario)
 
 
 @pytest.mark.parametrize(
@@ -1852,7 +1918,7 @@ def test_runtime_matlab_loop_reachability(
     """Verify while-condition re-evaluation and exact for-loop entry over paired stdio."""
     if isinstance(scenario, _SharedFieldScenario):
         scenario = _load_shared_field_scenario(scenario)
-    _run_paired_field_scenarios(operation, tmp_path, stable_scenario=scenario)
+    _run_stable_paired_field_scenario(operation, tmp_path, scenario)
 
 
 @pytest.mark.parametrize(
@@ -1958,6 +2024,60 @@ def test_runtime_matlab_loop_reachability(
                     rendered_shape_query_character=0,
                 ),
             ),
+            *[
+                _SharedFieldScenario(
+                    fixture_id,
+                    _make_reachability_expectation(usage_readers=((6, 6, False),), consumed="required"),
+                )
+                for fixture_id in ["try-direct", "try-reverse", "try-helper"]
+            ],
+            *[_SharedFieldScenario(fixture_id, _make_reachability_expectation()) for fixture_id in ["try-empty-return", "try-catch-inner"]],
+            _SharedFieldScenario(
+                "try-write",
+                _make_reachability_expectation(
+                    usage_readers=((7, 6, False),),
+                    consumed="required",
+                    status="partial",
+                    unresolved_count=2,
+                    shape_unresolved_count=1,
+                ),
+            ),
+            *[_SharedFieldScenario(fixture_id, _make_reachability_expectation()) for fixture_id in ["switch-after", "switch-helper"]],
+            _SharedFieldScenario(
+                "switch-final",
+                _make_reachability_expectation(
+                    usage_producers=((7, 2, False),),
+                    usage_readers=((11, 6, False),),
+                    shape_producers=((1, 12, False),),
+                    shape_readers=(),
+                ),
+            ),
+            _SharedFieldScenario(
+                "switch-rhs",
+                _make_reachability_expectation(
+                    usage_readers=((5, 6, True), (7, 6, True)),
+                    consumed="optional",
+                ),
+            ),
+            _SharedFieldScenario(
+                "for-column",
+                _make_reachability_expectation(usage_readers=((4, 6, False),), consumed="required"),
+            ),
+            _SharedFieldScenario(
+                "for-row",
+                _make_reachability_expectation(
+                    usage_producers=((1, 12, False), (5, 12, False)),
+                    usage_readers=((4, 6, False),),
+                    shape_producers=((1, 12, False),),
+                    consumed="required",
+                ),
+            ),
+            _SharedFieldScenario(
+                "for-dynamic",
+                _make_reachability_expectation(usage_readers=((3, 9, False),), consumed="required"),
+            ),
+            _SharedFieldScenario("for-empty-root", _make_reachability_expectation()),
+            _SharedFieldScenario("for-helper", _make_reachability_expectation()),
         ]
         for operation in ["field_path", "sampled", "counts"]
     ],
@@ -1968,7 +2088,7 @@ def test_runtime_matlab_reviewed_field_analysis(
     tmp_path: pathlib.Path,
 ) -> None:
     """Check the reviewed field behavior through one stdio request in all three projections."""
-    _run_paired_field_scenarios(operation, tmp_path, stable_scenario=_load_shared_field_scenario(scenario))
+    _run_stable_paired_field_scenario(operation, tmp_path, _load_shared_field_scenario(scenario))
 
 
 @pytest.mark.parametrize(
@@ -1990,7 +2110,7 @@ def test_runtime_matlab_same_line_field_columns(
     tmp_path: pathlib.Path,
 ) -> None:
     """Preserve distinct UTF-16 start columns for same-line field reads across wire decoding and rendering."""
-    _run_paired_field_scenarios(operation, tmp_path, stable_scenario=scenario)
+    _run_stable_paired_field_scenario(operation, tmp_path, scenario)
 
 
 def test_runtime_matlab_field_path_attempt_budget(tmp_path: pathlib.Path) -> None:

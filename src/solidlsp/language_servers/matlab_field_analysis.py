@@ -564,6 +564,7 @@ class MatlabFieldAnalysisDecoder:
         return FieldPathUsagesResult(
             coverage=findings.coverage({"producer": prod_drops, "reader": read_drops, "existence_check": check_drops}),
             query=self._query,
+            snippets_included=include_snippets,
             producers=materialize(producers),
             readers=materialize(readers),
             existence_checks=materialize(checks),

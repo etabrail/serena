@@ -372,6 +372,7 @@ class FieldAnalysisResult:
 class FieldPathUsagesResult(FieldAnalysisResult):
     """Cross-file struct field-path producers, readers and existence checks."""
 
+    snippets_included: bool = False
     producers: list[FieldUsageSite] = dataclasses.field(default_factory=list)
     readers: list[FieldUsageSite] = dataclasses.field(default_factory=list)
     existence_checks: list[FieldUsageSite] = dataclasses.field(default_factory=list)
