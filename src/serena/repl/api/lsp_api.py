@@ -1235,6 +1235,7 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
 
     COMPACT_PREFIX = "Compact struct shape (sites omitted):\n"
     FLAT_PREFIX = "Flat struct shape map:\n"
+    _MIN_FLAT_ENTRY_BASE_CHARS = len('"":"p=never,c=never"')
 
     def __init__(self, agent: "SerenaAgent", max_answer_chars: int):
         super().__init__(agent, max_answer_chars)
@@ -1294,9 +1295,28 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
             if node.children:
                 cls._flatten_fields(node.children, out)
 
-    def _bodies(self, obj: LspStructShape) -> Iterator[str]:
+    @classmethod
+    def _min_flat_body_chars(cls, fields: dict[str, StructShapeFieldNode]) -> int:
+        # bound the smallest body form from the flat entry template; every tree form is larger
+        total = 0
+        count = 0
+        stack = list(fields.values())
+        while stack:
+            node = stack.pop()
+            count += 1
+            total += max(len(node.path), 1) + cls._MIN_FLAT_ENTRY_BASE_CHARS
+            if node.children:
+                stack.extend(node.children.values())
+        if count == 0:
+            return 0
+        return len(cls.FLAT_PREFIX) + total + (count - 1)
+
+    def _bodies(self, obj: LspStructShape, budget: int) -> Iterator[str]:
         """Prefer the requested tree, then omit sites and flatten field paths."""
         res = obj.result
+        # skip all body forms when even minimal flat entries exceed the budget
+        if self._min_flat_body_chars(res.fields) > budget:
+            return
         if res.site_mode == "sampled":
             yield _FieldAnswer.to_json(self._build_payload(obj, contexts=_FieldSiteContexts()))
             compact = _FieldAnswer.to_json(self._build_payload(obj, contexts=None))
@@ -1315,7 +1335,8 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
         yield f"{self.FLAT_PREFIX}{_FieldAnswer.to_json(flat)}"
 
     def render(self, obj: LspStructShape) -> str:
-        return _FieldAnswer(obj.result).fit(self._get_max_answer_chars(), self._bodies(obj))
+        budget = self._get_max_answer_chars()
+        return _FieldAnswer(obj.result).fit(budget, self._bodies(obj, budget))
 
 
 class LspOutgoingCalls(RepresentableViaRenderer):

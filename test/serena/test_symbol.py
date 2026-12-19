@@ -3502,6 +3502,89 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         assert "complete" in summary and "fields=1" in summary
         assert "truncated_by_depth=true" in summary and "unresolved=0" in summary
 
+    # R1: tight budgets preserve exact warning/status/summary outputs across nested, filtered, and truncated shapes
+    nested_fields: dict[str, StructShapeFieldNode] = {}
+    for idx in range(40):
+        leaf = StructShapeFieldNode(
+            name=f"leaf{idx}",
+            path=f"g{idx}.leaf{idx}",
+            produced="always",
+            consumed="never",
+            has_existence_check=False,
+            status="complete",
+            producer_count=1,
+            reader_count=0,
+            existence_check_count=0,
+        )
+        nested_fields[f"g{idx}"] = StructShapeFieldNode(
+            name=f"g{idx}",
+            path=f"g{idx}",
+            produced="always",
+            consumed="never",
+            has_existence_check=False,
+            status="complete",
+            producer_count=1,
+            reader_count=0,
+            existence_check_count=0,
+            children={f"leaf{idx}": leaf},
+        )
+    for mode in ("counts", "sampled"):
+        nested_shape = StructShapeResult(
+            site_mode=mode,
+            coverage=FieldAnalysisCoverage(
+                causes=(FieldCoverageCause(kind="unresolved_candidates", affects=("consumed",)),),
+                filtered=(FieldExclusionCount(dimension="consumed", count=2),),
+            ),
+            unresolved_candidate_count=1,
+            unresolved_candidates_received=1,
+            workspace_scope="closed_world_indexed_workspace",
+            query=partial_res.query,
+            max_depth=2,
+            truncated_by_depth=True,
+            field_count=80,
+            fields=nested_fields,
+        )
+        tight = LspStructShape(nested_shape, LspStructShapeRenderer(mock_agent, 120)).represent()
+        assert tight.startswith("WARNING:")
+        assert len(tight) <= 120
+        assert "fields=80" in tight and "unresolved=1" in tight and "filtered_sites=2" in tight and "truncated_by_depth=true" in tight
+
+        # find the exact flat-body threshold via public rendering only
+        full_output = LspStructShape(nested_shape, LspStructShapeRenderer(mock_agent, -1)).represent()
+        header_line, body_json = full_output.split("\n", 1)
+        body_data = json.loads(body_json)
+        flat_fields: dict[str, str] = {}
+        for group_name, group_node in nested_fields.items():
+            flat_fields[group_name] = "p=always,c=never"
+            for child_node in group_node.children.values():
+                flat_fields[child_node.path] = "p=always,c=never"
+        expected_flat_payload = {
+            "status": body_data["status"],
+            "coverage_causes": body_data["coverage_causes"],
+            "unresolved_candidate_count": body_data["unresolved_candidate_count"],
+            "unresolved_candidates_omitted": body_data["unresolved_candidates_omitted"],
+            "unresolved_candidates_filtered": body_data["unresolved_candidates_filtered"],
+            "unresolved_candidates_retained": body_data["unresolved_candidates_retained"],
+            "filtered_occurrence_count": body_data["filtered_occurrence_count"],
+            "field_count": body_data["field_count"],
+            "truncated_by_depth": body_data["truncated_by_depth"],
+            "truncated_by_field_limit": body_data["truncated_by_field_limit"],
+            "target": "cfg",
+            "produced_status": body_data["produced_status"],
+            "consumed_status": body_data["consumed_status"],
+            "fields": flat_fields,
+        }
+        expected_flat_output = (
+            f"{header_line}\n{LspStructShapeRenderer.FLAT_PREFIX}{json.dumps(expected_flat_payload, separators=(',', ':'))}"
+        )
+        flat_len = len(expected_flat_output)
+        assert LspStructShape(nested_shape, LspStructShapeRenderer(mock_agent, flat_len)).represent() == expected_flat_output
+        below_flat = LspStructShape(nested_shape, LspStructShapeRenderer(mock_agent, flat_len - 1)).represent()
+        assert below_flat.startswith("WARNING:")
+        assert LspStructShapeRenderer.FLAT_PREFIX in below_flat or len(below_flat) <= flat_len - 1
+        assert len(below_flat) <= flat_len - 1
+        assert LspStructShape(nested_shape, LspStructShapeRenderer(mock_agent, 8)).represent() == "WARNING:"
+
     # depth truncation must not hide whether a helper read was resolved
     limited = replace(
         partial_res,
