@@ -3581,9 +3581,40 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         assert LspStructShape(nested_shape, LspStructShapeRenderer(mock_agent, flat_len)).represent() == expected_flat_output
         below_flat = LspStructShape(nested_shape, LspStructShapeRenderer(mock_agent, flat_len - 1)).represent()
         assert below_flat.startswith("WARNING:")
-        assert LspStructShapeRenderer.FLAT_PREFIX in below_flat or len(below_flat) <= flat_len - 1
         assert len(below_flat) <= flat_len - 1
+        assert json.loads(below_flat.split("\n")[-1]) == expected_flat_payload
         assert LspStructShape(nested_shape, LspStructShapeRenderer(mock_agent, 8)).represent() == "WARNING:"
+
+    # empty synthetic path does not overestimate the flat-map lower bound
+    empty_path_shape = StructShapeResult(
+        site_mode="counts",
+        coverage=FieldAnalysisCoverage(),
+        unresolved_candidate_count=0,
+        unresolved_candidates_received=0,
+        workspace_scope="closed_world_indexed_workspace",
+        query=partial_res.query,
+        max_depth=1,
+        truncated_by_depth=False,
+        field_count=1,
+        fields={
+            "": StructShapeFieldNode(
+                name="",
+                path="",
+                produced="never",
+                consumed="never",
+                has_existence_check=False,
+                status="complete",
+                producer_count=0,
+                reader_count=0,
+                existence_check_count=0,
+            )
+        },
+    )
+    empty_path_full = LspStructShape(empty_path_shape, LspStructShapeRenderer(mock_agent, -1)).represent()
+    empty_path_bound = len(LspStructShapeRenderer.FLAT_PREFIX) + len('"":"p=never,c=never"')
+    empty_path_summary = LspStructShape(empty_path_shape, LspStructShapeRenderer(mock_agent, empty_path_bound)).represent()
+    assert len(empty_path_summary) <= empty_path_bound and "complete" in empty_path_summary and "fields=1" in empty_path_summary
+    assert len(empty_path_full) > empty_path_bound
 
     # depth truncation must not hide whether a helper read was resolved
     limited = replace(

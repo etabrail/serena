@@ -1304,7 +1304,7 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
         while stack:
             node = stack.pop()
             count += 1
-            total += max(len(node.path), 1) + cls._MIN_FLAT_ENTRY_BASE_CHARS
+            total += len(node.path) + cls._MIN_FLAT_ENTRY_BASE_CHARS
             if node.children:
                 stack.extend(node.children.values())
         if count == 0:
