@@ -81,6 +81,7 @@ def _create_fake_paired_repos(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pat
     (server_repo / "tests" / "helpers" / "querySymbolsStdioHarness.ts").write_text("export {}\n", encoding="utf-8")
     (server_repo / "tests" / "helpers" / "fieldAnalysisStdioHarness.ts").write_text("export {}\n", encoding="utf-8")
     (server_repo / "tests" / "helpers" / "navigationStdioHarness.ts").write_text("export {}\n", encoding="utf-8")
+    (server_repo / "tests" / "helpers" / "pairedStdioHarness.ts").write_text("export {}\n", encoding="utf-8")
     (server_repo / "tests" / "fixtures").mkdir(parents=True)
     for name in _FIXTURE_NAMES:
         (server_repo / "tests" / "fixtures" / name).write_text(
