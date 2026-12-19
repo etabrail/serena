@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, TypeVar, cast, get_args
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, cast, get_args
 
 from solidlsp import ls_types
 from solidlsp.language_servers.matlab_diagnostics import MatlabFileDiagnostics
@@ -201,6 +201,9 @@ class MatlabFieldAnalysisDecoder:
         self._source_cache: dict[int, _FieldFile | DroppedReferenceLocation] = {}
         self._next_context_id = 0
 
+    def _fail(self, message: str) -> NoReturn:
+        raise SolidLSPException(f"Invalid {self._method} response: {message}")
+
     def _begin(self, response: object, *, shape_mode: StructShapeSiteMode | None) -> dict[str, Any] | _UnsupportedFieldAnalysis:
         shape = shape_mode is not None
         self._method = self.SHAPE_METHOD if shape else self.USAGES_METHOD
@@ -212,11 +215,10 @@ class MatlabFieldAnalysisDecoder:
             raise SolidLSPException(f"Invalid {self._method} response (expected object, got {type(response).__name__})")
         payload = cast(dict[str, Any], response)
         # an unsupported selection has no query or source evidence
-        prefix = f"Invalid {self._method} response: "
         if payload.get("outcome") == "unsupported":
             reason = payload.get("reason")
             if payload.keys() != {"outcome", "reason", "failedFiles", "skippedFiles"} or not isinstance(reason, str) or not reason.strip():
-                raise SolidLSPException(prefix + "invalid unsupported outcome or reason.")
+                self._fail("invalid unsupported outcome or reason.")
             return _UnsupportedFieldAnalysis(
                 reason=self._ls._sanitize_reference_reason_text(reason),
                 diagnostics=MatlabFileDiagnostics.admit(
@@ -228,9 +230,9 @@ class MatlabFieldAnalysisDecoder:
 
         # bind every analyzed location to the selected source revision
         if payload.get("outcome") != "analyzed" or payload.keys() != self._COMMON_KEYS | result_keys:
-            raise SolidLSPException(prefix + "invalid outcome or analysis fields.")
+            self._fail("invalid outcome or analysis fields.")
         if payload["workspaceScope"] != self._VALID_WORKSPACE_SCOPE:
-            raise SolidLSPException(prefix + "invalid workspaceScope.")
+            self._fail("invalid workspaceScope.")
         self._sources = MatlabSourceTable(payload["sources"], self._method, self._target.source)
         self._uris = tuple(self._sources.uris)
         self._query = self._parse_query(payload["query"], allow_root=shape)
@@ -246,7 +248,7 @@ class MatlabFieldAnalysisDecoder:
     def _source(self, source_id: object) -> _FieldFile | DroppedReferenceLocation:
         """Cache one admission decision per referenced source ID."""
         if type(source_id) is not int or not 0 <= source_id < len(self._uris):
-            raise SolidLSPException(f"Invalid {self._method} response: invalid sourceId.")
+            self._fail("invalid sourceId.")
         if source_id not in self._source_cache:
             uri = self._uris[source_id]
             absolute, relative, reason = self._ls._normalize_workspace_file_uri(uri, require_exists=False)
@@ -267,11 +269,11 @@ class MatlabFieldAnalysisDecoder:
     def _check_source_coverage(self) -> None:
         """Check all references, including locations excluded by project policy."""
         if len(self._source_cache) != len(self._uris) or self._next_context_id != len(self._contexts):
-            raise SolidLSPException(f"Invalid {self._method} response: unreferenced source or site context.")
+            self._fail("unreferenced source or site context.")
 
     def _parse_query(self, raw: object, *, allow_root: bool) -> FieldSelection | None:
         if not isinstance(raw, dict) or raw.keys() != self._QUERY_KEYS:
-            raise SolidLSPException(f"Invalid {self._method} response: unexpected query fields.")
+            self._fail("unexpected query fields.")
         item = cast(dict[str, Any], raw)
         location = self._validate_range(item["range"], "query")
         root = item["rootVariable"]
@@ -279,17 +281,17 @@ class MatlabFieldAnalysisDecoder:
         segments = self._parse_string_list(item["segments"], "query.segments")
         origins = self._parse_string_list(item["origins"], "query.origins")
         if not isinstance(root, str) or not root or not isinstance(scope, str):
-            raise SolidLSPException(f"Invalid {self._method} response: malformed query root or scope.")
+            self._fail("malformed query root or scope.")
         if (not allow_root and not segments) or not all(segments):
-            raise SolidLSPException(f"Invalid {self._method} response: invalid query.segments.")
+            self._fail("invalid query.segments.")
 
         if item["sourceId"] != 0:
-            raise SolidLSPException(f"Invalid {self._method} response: query must reference sourceId 0.")
+            self._fail("query must reference sourceId 0.")
         source = self._location(item["sourceId"], location)
         if source is None:
             return None
         if self._ls._norm_platform_path(source.absolute_path) != self._ls._norm_platform_path(self._target.source.absolute_path):
-            raise SolidLSPException(f"Invalid {self._method} response: query source does not match requested file.")
+            self._fail("query source does not match requested file.")
         return FieldSelection(
             uri=source.uri,
             relative_path=source.relative_path,
@@ -303,7 +305,7 @@ class MatlabFieldAnalysisDecoder:
     def _parse_site_contexts(self, raw: object) -> list[_BoundContext | DroppedReferenceLocation]:
         """Bind each distinct context to its source without counting it as an occurrence."""
         if not isinstance(raw, list):
-            raise SolidLSPException(f"Invalid {self._method} response: siteContexts must be a list.")
+            self._fail("siteContexts must be a list.")
 
         # validate the complete context identity even for files excluded by project policy
         required = {"sourceId", "expression", "enclosingScope", "syntaxKind", "conditional"}
@@ -311,7 +313,7 @@ class MatlabFieldAnalysisDecoder:
         contexts: list[_BoundContext | DroppedReferenceLocation] = []
         for index, raw_item in enumerate(raw):
             if not isinstance(raw_item, dict) or raw_item.keys() not in (required, required | {"viaHelper"}):
-                raise SolidLSPException(f"Invalid {self._method} response: unexpected keys in siteContexts[{index}].")
+                self._fail(f"unexpected keys in siteContexts[{index}].")
             item = cast(dict[str, Any], raw_item)
             source_id = item["sourceId"]
             source = self._source(source_id)
@@ -328,10 +330,10 @@ class MatlabFieldAnalysisDecoder:
                 or type(conditional) is not bool
                 or ("viaHelper" in item and not isinstance(helper, str))
             ):
-                raise SolidLSPException(f"Invalid {self._method} response: malformed siteContexts[{index}].")
+                self._fail(f"malformed siteContexts[{index}].")
             key = (source_id, expression, scope, syntax, conditional, helper)
             if key in seen:
-                raise SolidLSPException(f"Invalid {self._method} response: duplicate context at siteContexts[{index}].")
+                self._fail(f"duplicate context at siteContexts[{index}].")
             seen.add(key)
 
             # keep excluded contexts free of source text
@@ -358,7 +360,7 @@ class MatlabFieldAnalysisDecoder:
     ) -> _SiteResult | None:
         context_id = item["contextId"]
         if type(context_id) is not int or not 0 <= context_id < len(self._contexts) or context_id > self._next_context_id:
-            raise SolidLSPException(f"Invalid {self._method} response: invalid contextId in {label}.")
+            self._fail(f"invalid contextId in {label}.")
         if context_id == self._next_context_id:
             self._next_context_id += 1
 
@@ -377,7 +379,7 @@ class MatlabFieldAnalysisDecoder:
     def read_shape_site(self, raw: object, label: str) -> FieldSite | None:
         """Resolve one sampled shape site or account for its exclusion."""
         if not isinstance(raw, dict) or raw.keys() != {"contextId", "range"}:
-            raise SolidLSPException(f"Invalid {self._method} response: malformed site in {label}.")
+            self._fail(f"malformed site in {label}.")
         return self._resolve_site(
             cast(dict[str, Any], raw),
             label,
@@ -386,17 +388,17 @@ class MatlabFieldAnalysisDecoder:
 
     def _parse_occurrences(self, raw_items: object, label: str) -> tuple[list[_UsageSiteEvidence], int]:
         if not isinstance(raw_items, list):
-            raise SolidLSPException(f"Invalid {self._method} response: '{label}' must be a list")
+            self._fail(f"'{label}' must be a list")
         required = {"contextId", "range", "matchRole"}
         sites: list[_UsageSiteEvidence] = []
         for raw in raw_items:
             if not isinstance(raw, dict) or raw.keys() not in (required, required | {"originLabel"}):
-                raise SolidLSPException(f"Invalid {self._method} response: malformed occurrence in {label}.")
+                self._fail(f"malformed occurrence in {label}.")
             item = cast(dict[str, Any], raw)
             role = item["matchRole"]
             origin = item.get("originLabel")
             if not isinstance(role, str) or role not in self._VALID_MATCH_ROLES or ("originLabel" in item and not isinstance(origin, str)):
-                raise SolidLSPException(f"Invalid {self._method} response: invalid match role or origin in {label}.")
+                self._fail(f"invalid match role or origin in {label}.")
             site = self._resolve_site(
                 item,
                 label,
@@ -417,40 +419,39 @@ class MatlabFieldAnalysisDecoder:
 
     def _decode_findings(self, payload: dict[str, Any]) -> _FieldFindings:
         """Check coverage against independent evidence before filtering the candidate sample."""
-        prefix = f"Invalid {self._method} response: "
         # account for every candidate before project filtering
         total = payload.get("unresolvedCandidateCount")
         raw_candidates = payload.get("unresolvedCandidates")
         if type(total) is not int or total < 0:
-            raise SolidLSPException(prefix + "invalid unresolvedCandidateCount.")
+            self._fail("invalid unresolvedCandidateCount.")
         expected = min(total, self._MAX_CANDIDATE_EXAMPLES)
         if not isinstance(raw_candidates, list) or len(raw_candidates) != expected:
-            raise SolidLSPException(prefix + "unresolvedCandidates does not match unresolvedCandidateCount and the sample limit.")
+            self._fail("unresolvedCandidates does not match unresolvedCandidateCount and the sample limit.")
         failed = self._parse_string_list(payload.get("failedFiles"), "failedFiles")
         skipped = self._parse_string_list(payload.get("skippedFiles"), "skippedFiles")
 
         # an impact can extend beyond the category of an individual example
         raw_causes = payload.get("coverageCauses")
         if not isinstance(raw_causes, list):
-            raise SolidLSPException(prefix + "coverageCauses must be a list.")
+            self._fail("coverageCauses must be a list.")
         causes: list[FieldCoverageCause] = []
         seen: set[str] = set()
         for raw in raw_causes:
             if not isinstance(raw, dict) or raw.keys() != {"kind", "affects"}:
-                raise SolidLSPException(prefix + "invalid coverageCauses entry.")
+                self._fail("invalid coverageCauses entry.")
             kind = raw["kind"]
             if not isinstance(kind, str) or kind not in get_args(FieldCoverageCauseKind) or kind in seen:
-                raise SolidLSPException(prefix + "invalid or duplicate coverage cause kind.")
+                self._fail("invalid or duplicate coverage cause kind.")
             dimensions = self._parse_string_list(raw["affects"], "coverageCauses.affects")
             impacts = set(dimensions)
             if not impacts or len(impacts) != len(dimensions) or not impacts.issubset(self._dimensions):
-                raise SolidLSPException(prefix + "coverageCauses.affects requires distinct categories for this method.")
+                self._fail("coverageCauses.affects requires distinct categories for this method.")
             if kind in self._GLOBAL_CAUSES and impacts != self._dimensions:
-                raise SolidLSPException(prefix + f"{kind} must affect all categories.")
+                self._fail(f"{kind} must affect all categories.")
             if kind in self._SHAPE_CAUSES and "consumed" not in self._dimensions:
-                raise SolidLSPException(prefix + f"{kind} requires a struct shape.")
+                self._fail(f"{kind} requires a struct shape.")
             if kind == "analysis_incomplete" and impacts != {"consumed"}:
-                raise SolidLSPException(prefix + "analysis_incomplete must affect consumption only.")
+                self._fail("analysis_incomplete must affect consumption only.")
             seen.add(kind)
             causes.append(
                 FieldCoverageCause(
@@ -466,7 +467,7 @@ class MatlabFieldAnalysisDecoder:
             ("skipped_files", bool(skipped)),
         ):
             if (kind in seen) != present:
-                raise SolidLSPException(prefix + f"coverageCauses disagrees with {kind}.")
+                self._fail(f"coverageCauses disagrees with {kind}.")
 
         return _FieldFindings(
             causes=tuple(causes),
@@ -493,7 +494,7 @@ class MatlabFieldAnalysisDecoder:
         parsed: list[FieldPathUnresolvedCandidate] = []
         for raw_item in raw_candidates:
             if not isinstance(raw_item, dict) or raw_item.keys() != self._CANDIDATE_KEYS:
-                raise SolidLSPException(f"Invalid {self._method} response: malformed unresolved candidate")
+                self._fail("malformed unresolved candidate")
             item = cast(dict[str, Any], raw_item)
             expression = item.get("expression")
             category = item.get("category")
@@ -508,7 +509,7 @@ class MatlabFieldAnalysisDecoder:
                 or not isinstance(reason, str)
                 or not reason
             ):
-                raise SolidLSPException(f"Invalid {self._method} response: malformed unresolved candidate {item!r}")
+                self._fail(f"malformed unresolved candidate {item!r}")
             valid_range = self._validate_range(item.get("range"), "unresolvedCandidates")
             source = self._location(item["sourceId"], valid_range)
             if source is None:
@@ -592,14 +593,12 @@ class MatlabFieldAnalysisDecoder:
 
         raw_max_depth = payload.get("maxDepth")
         if type(raw_max_depth) is not int or not (1 <= raw_max_depth <= StructShapeResult.MAX_DEPTH):
-            raise SolidLSPException(f"Invalid {self._method} response: 'maxDepth' must be an int in 1..{StructShapeResult.MAX_DEPTH}")
+            self._fail(f"'maxDepth' must be an int in 1..{StructShapeResult.MAX_DEPTH}")
         if raw_max_depth != max_depth:
-            raise SolidLSPException(
-                f"Invalid {self._method} response: returned maxDepth={raw_max_depth} does not match requested maxDepth={max_depth}"
-            )
+            self._fail(f"returned maxDepth={raw_max_depth} does not match requested maxDepth={max_depth}")
         raw_truncated_by_depth = payload.get("truncatedByDepth")
         if type(raw_truncated_by_depth) is not bool:
-            raise SolidLSPException(f"Invalid {self._method} response: 'truncatedByDepth' must be a boolean")
+            self._fail("'truncatedByDepth' must be a boolean")
 
         # derive the tree from all reported fields before verifying admitted sources
         findings = self._decode_findings(payload)
