@@ -9,7 +9,7 @@ FIELD_USAGE_COUNTS_PREFIX = "Field-path usage counts per file:\n"
 
 def expand_field_usage_payload(answer: str) -> dict[str, Any]:
     """Decode one rendered field-usage body and inline any shared contexts or source lines."""
-    body = answer.split("\n", 1)[1] if answer.startswith("WARNING: ") else answer
+    body = answer.split("\n", 1)[1] if answer.startswith("WARNING: ") and "\n" in answer else answer
     if body.startswith(COMPACT_FIELD_USAGE_PREFIX):
         body = body[len(COMPACT_FIELD_USAGE_PREFIX) :]
     elif body.startswith(FIELD_USAGE_COUNTS_PREFIX):
@@ -24,7 +24,9 @@ def expand_field_usage_payload(answer: str) -> dict[str, Any]:
         for relative_path, occurrences in by_file.items():
             for occurrence in occurrences:
                 if "context_id" in occurrence:
-                    shared = contexts[occurrence.pop("context_id")]
+                    context_id = occurrence.pop("context_id")
+                    assert type(context_id) is int and 0 <= context_id < len(contexts)
+                    shared = contexts[context_id]
                     assert shared["relative_path"] == relative_path
                     occurrence.update(
                         expression=shared["expression"],
@@ -35,7 +37,9 @@ def expand_field_usage_payload(answer: str) -> dict[str, Any]:
                     if "via_helper" in shared:
                         occurrence["via_helper"] = shared["via_helper"]
                 if "source_line" in occurrence:
-                    shared_line = source_lines[occurrence.pop("source_line")]
+                    source_line_id = occurrence.pop("source_line")
+                    assert type(source_line_id) is int and 0 <= source_line_id < len(source_lines)
+                    shared_line = source_lines[source_line_id]
                     assert shared_line["relative_path"] == relative_path
                     assert shared_line["line"] == occurrence["line"]
                     occurrence["snippet"] = shared_line["snippet"]

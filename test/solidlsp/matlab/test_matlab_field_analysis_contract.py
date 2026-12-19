@@ -25,7 +25,11 @@ from solidlsp.navigation import BoundPositionTarget, NavigationPosition
 from solidlsp.settings import SolidLSPSettings
 from test.solidlsp.matlab.contract_fixtures import MatlabContractFixture
 from test.solidlsp.matlab.contract_stdio import resolve_paired_stdio_server
-from test.solidlsp.matlab.field_display_helpers import COMPACT_FIELD_USAGE_PREFIX, expand_field_usage_payload
+from test.solidlsp.matlab.field_display_helpers import (
+    COMPACT_FIELD_USAGE_PREFIX,
+    FIELD_USAGE_COUNTS_PREFIX,
+    expand_field_usage_payload,
+)
 
 _FieldRequest = Literal["field_path"] | StructShapeSiteMode
 
@@ -1298,6 +1302,7 @@ def _check_stable_field_result(
             smaller_budget = len(rendered_full) - 10
             rendered_smaller = LspFieldPathUsages(result, LspFieldPathUsagesRenderer(MagicMock(), smaller_budget)).represent()
             assert len(rendered_smaller) <= smaller_budget
+            assert FIELD_USAGE_COUNTS_PREFIX not in rendered_smaller
             is_compact = COMPACT_FIELD_USAGE_PREFIX in rendered_smaller
             smaller_json = expand_field_usage_payload(rendered_smaller)
             for category in ("producers", "readers", "existence_checks"):
@@ -1310,9 +1315,11 @@ def _check_stable_field_result(
                     for full_site, smaller_site in zip(full_sites, smaller_sites, strict=True):
                         for key in ("line", "character", "match_role", "conditional", "scope", "syntax_kind"):
                             assert smaller_site[key] == full_site[key]
+                        assert smaller_site.get("origin_label") == full_site.get("origin_label")
                         if not is_compact:
                             assert smaller_site.get("snippet") == full_site.get("snippet")
                             assert smaller_site.get("expression") == full_site.get("expression")
+                            assert smaller_site.get("via_helper") == full_site.get("via_helper")
             for rendered_json in (full_json, smaller_json):
                 if usage.rendered_query_character is not None:
                     assert rendered_json["query"]["character"] == usage.rendered_query_character
