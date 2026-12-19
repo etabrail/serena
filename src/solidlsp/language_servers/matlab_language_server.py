@@ -965,6 +965,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                             "installPath": self._matlab_path,
                             "matlabConnectionTiming": "onStart",
                             "indexWorkspace": self._is_index_workspace_enabled(),
+                            "prewarmGraphics": False,
                             "ignoredPaths": self._get_ordered_ignored_paths(),
                             "ignoredPathsBaseUri": pathlib.Path(self.repository_root_path).resolve().as_uri(),
                         }

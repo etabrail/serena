@@ -550,6 +550,7 @@ def test_matlab_protocol_handshake_accepts_current_version_and_serves_workspace_
             "installPath": "matlab",
             "matlabConnectionTiming": "onStart",
             "indexWorkspace": expected_index_workspace,
+            "prewarmGraphics": False,
             "ignoredPaths": ignored_patterns,
             "ignoredPathsBaseUri": (tmp_path / "repo").resolve().as_uri(),
         },
