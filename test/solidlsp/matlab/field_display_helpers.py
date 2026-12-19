@@ -3,17 +3,16 @@
 import json
 from typing import Any
 
-COMPACT_FIELD_USAGE_PREFIX = "Compact field-path usages:\n"
-FIELD_USAGE_COUNTS_PREFIX = "Field-path usage counts per file:\n"
+from serena.repl.api.lsp_api import LspFieldPathUsagesRenderer
 
 
 def expand_field_usage_payload(answer: str) -> dict[str, Any]:
     """Decode one rendered field-usage body and inline any shared contexts or source lines."""
     body = answer.split("\n", 1)[1] if answer.startswith("WARNING: ") and "\n" in answer else answer
-    if body.startswith(COMPACT_FIELD_USAGE_PREFIX):
-        body = body[len(COMPACT_FIELD_USAGE_PREFIX) :]
-    elif body.startswith(FIELD_USAGE_COUNTS_PREFIX):
-        body = body[len(FIELD_USAGE_COUNTS_PREFIX) :]
+    for prefix in (LspFieldPathUsagesRenderer.COMPACT_PREFIX, LspFieldPathUsagesRenderer.COUNTS_PREFIX):
+        if body.startswith(prefix):
+            body = body.removeprefix(prefix)
+            break
     payload: dict[str, Any] = json.loads(body)
     contexts: list[dict[str, Any]] = payload.pop("site_contexts", [])
     source_lines: list[dict[str, Any]] = payload.pop("source_lines", [])

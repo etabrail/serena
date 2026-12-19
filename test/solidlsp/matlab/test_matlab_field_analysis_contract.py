@@ -25,11 +25,7 @@ from solidlsp.navigation import BoundPositionTarget, NavigationPosition
 from solidlsp.settings import SolidLSPSettings
 from test.solidlsp.matlab.contract_fixtures import MatlabContractFixture
 from test.solidlsp.matlab.contract_stdio import resolve_paired_stdio_server
-from test.solidlsp.matlab.field_display_helpers import (
-    COMPACT_FIELD_USAGE_PREFIX,
-    FIELD_USAGE_COUNTS_PREFIX,
-    expand_field_usage_payload,
-)
+from test.solidlsp.matlab.field_display_helpers import expand_field_usage_payload
 
 _FieldRequest = Literal["field_path"] | StructShapeSiteMode
 
@@ -1302,8 +1298,8 @@ def _check_stable_field_result(
             smaller_budget = len(rendered_full) - 10
             rendered_smaller = LspFieldPathUsages(result, LspFieldPathUsagesRenderer(MagicMock(), smaller_budget)).represent()
             assert len(rendered_smaller) <= smaller_budget
-            assert FIELD_USAGE_COUNTS_PREFIX not in rendered_smaller
-            is_compact = COMPACT_FIELD_USAGE_PREFIX in rendered_smaller
+            assert LspFieldPathUsagesRenderer.COUNTS_PREFIX not in rendered_smaller
+            is_compact = LspFieldPathUsagesRenderer.COMPACT_PREFIX in rendered_smaller
             smaller_json = expand_field_usage_payload(rendered_smaller)
             for category in ("producers", "readers", "existence_checks"):
                 full_by_file = {path.replace("\\", "/"): sites for path, sites in full_json[category]["by_file"].items()}

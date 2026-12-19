@@ -22,7 +22,7 @@ from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes, SymbolKind
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import DroppedReferenceLocation, ReferenceCoverage, SymbolQueryCoverage
 from test.solidlsp.conftest import PYTHON_BACKEND_LANGUAGES
-from test.solidlsp.matlab.field_display_helpers import COMPACT_FIELD_USAGE_PREFIX, FIELD_USAGE_COUNTS_PREFIX, expand_field_usage_payload
+from test.solidlsp.matlab.field_display_helpers import expand_field_usage_payload
 
 
 class TestSymbolNameMatching:
@@ -1318,8 +1318,8 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
     compact_budget = len(same_line_full) - 10
     same_line_compact = LspFieldPathUsages(same_line_res, LspFieldPathUsagesRenderer(mock_agent, compact_budget)).represent()
     assert same_line_compact.startswith("WARNING:")
-    assert "Compact field-path usages:\n" in same_line_compact
-    compact_parsed = json.loads(same_line_compact.split("Compact field-path usages:\n", 1)[1])
+    assert LspFieldPathUsagesRenderer.COMPACT_PREFIX in same_line_compact
+    compact_parsed = json.loads(same_line_compact.split(LspFieldPathUsagesRenderer.COMPACT_PREFIX, 1)[1])
     compact_readers = compact_parsed["readers"]["by_file"]["run.m"]
     assert [(r["line"], r["character"]) for r in compact_readers] == [(12, first_x_col), (12, second_x_col)]
     assert all("expression" not in r and "snippet" not in r for r in compact_readers)
@@ -3065,7 +3065,7 @@ def test_field_usage_renderer_bounds_and_shares_repeated_snippets() -> None:
     large_answer = render(large_result, 10_000)
     assert len(large_answer) <= 10_000
     assert large_answer.startswith("WARNING: Field-path results are partial")
-    assert FIELD_USAGE_COUNTS_PREFIX in large_answer
+    assert LspFieldPathUsagesRenderer.COUNTS_PREFIX in large_answer
     large_payload = expand_field_usage_payload(large_answer)
     assert large_payload["readers"]["count"] == 500
     assert large_payload["readers"]["per_file"] == {"run.m": 500}
@@ -3146,7 +3146,7 @@ def test_field_usage_renderer_shares_repeated_contexts_without_losing_evidence()
         if below.startswith("{"):
             assert expand(below) == full, name
         else:
-            assert below.startswith(("Compact field-path usages:", "Field-path usage counts per file:")), name
+            assert below.startswith((LspFieldPathUsagesRenderer.COMPACT_PREFIX, LspFieldPathUsagesRenderer.COUNTS_PREFIX)), name
 
     small = make_result([(0, 6), (0, 12)])
     small_answer = render(small, 3_500)
@@ -3167,7 +3167,7 @@ def test_field_usage_renderer_shares_repeated_contexts_without_losing_evidence()
     compact_budget = len(render(distinct_small, 100_000)) - 10
     compact_answer = render(distinct_small, compact_budget)
     assert len(compact_answer) <= compact_budget
-    assert compact_answer.startswith(COMPACT_FIELD_USAGE_PREFIX)
+    assert compact_answer.startswith(LspFieldPathUsagesRenderer.COMPACT_PREFIX)
     compact_payload = expand(compact_answer)
     assert [(site["line"], site["character"]) for site in compact_payload["readers"]["by_file"]["run.m"]] == [(0, 6), (1, 6)]
     assert all(
@@ -3440,16 +3440,16 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     assert tier2_budget < len(full_rendered)
     rendered_t2 = LspStructShape(partial_res, LspStructShapeRenderer(mock_agent, tier2_budget)).represent()
     assert rendered_t2.startswith("WARNING:")
-    assert "Compact struct shape (sites omitted):" in rendered_t2
+    assert LspStructShapeRenderer.COMPACT_PREFIX in rendered_t2
     assert len(rendered_t2) <= tier2_budget
 
     # Flat path map tier
     flat_budget = len(no_sites_rendered) - 10
     rendered_t3 = LspStructShape(partial_res, LspStructShapeRenderer(mock_agent, flat_budget)).represent()
     assert rendered_t3.startswith("WARNING:")
-    assert "Flat struct shape map:" in rendered_t3
+    assert LspStructShapeRenderer.FLAT_PREFIX in rendered_t3
     assert "channel.cfoMax" in rendered_t3
-    flat_parsed = json.loads(rendered_t3.split("Flat struct shape map:\n", 1)[1])
+    flat_parsed = json.loads(rendered_t3.split(LspStructShapeRenderer.FLAT_PREFIX, 1)[1])
     for data in (full_parsed, no_sites_parsed, flat_parsed):
         assert data["coverage_causes"] == [{"kind": "unresolved_candidates", "affects": ["consumed"]}]
         assert data["unresolved_candidate_count"] == 1

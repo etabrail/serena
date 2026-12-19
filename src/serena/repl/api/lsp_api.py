@@ -1032,6 +1032,8 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
     with explicit completeness banners and progressive length-limiting fallbacks that always preserve warnings.
     """
 
+    COMPACT_PREFIX = "Compact field-path usages:\n"
+    COUNTS_PREFIX = "Field-path usage counts per file:\n"
     _MIN_OCCURRENCE_CHARS = len('{"line":0,"character":0,"match_role":"exact"}')
 
     def __init__(self, agent: "SerenaAgent", max_answer_chars: int):
@@ -1194,7 +1196,7 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
                 )
                 yield _FieldAnswer.to_json(combined)
             compact = self._build_payload(obj, include_expression=False, include_snippets=False)
-            yield f"Compact field-path usages:\n{_FieldAnswer.to_json(compact)}"
+            yield f"{self.COMPACT_PREFIX}{_FieldAnswer.to_json(compact)}"
 
         def counts(occurrences: list[FieldUsageSite], status: FieldPathCompletenessStatus) -> dict[str, Any]:
             return {
@@ -1209,7 +1211,7 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
             "readers": counts(res.readers, res.reader_status),
             "existence_checks": counts(res.existence_checks, res.existence_check_status),
         }
-        yield f"Field-path usage counts per file:\n{_FieldAnswer.to_json(summary)}"
+        yield f"{self.COUNTS_PREFIX}{_FieldAnswer.to_json(summary)}"
 
     def render(self, obj: LspFieldPathUsages) -> str:
         budget = self._get_max_answer_chars()
@@ -1230,6 +1232,9 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
     """
     Render cross-file struct shape trees as compact JSON with zero-based line and UTF-16 start character columns.
     """
+
+    COMPACT_PREFIX = "Compact struct shape (sites omitted):\n"
+    FLAT_PREFIX = "Flat struct shape map:\n"
 
     def __init__(self, agent: "SerenaAgent", max_answer_chars: int):
         super().__init__(agent, max_answer_chars)
@@ -1295,7 +1300,7 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
         if res.site_mode == "sampled":
             yield _FieldAnswer.to_json(self._build_payload(obj, contexts=_FieldSiteContexts()))
             compact = _FieldAnswer.to_json(self._build_payload(obj, contexts=None))
-            yield f"Compact struct shape (sites omitted):\n{compact}"
+            yield f"{self.COMPACT_PREFIX}{compact}"
         else:
             yield _FieldAnswer.to_json(self._build_payload(obj, contexts=None))
 
@@ -1307,7 +1312,7 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
             "consumed_status": res.consumed_status,
             "fields": flat_fields,
         }
-        yield f"Flat struct shape map:\n{_FieldAnswer.to_json(flat)}"
+        yield f"{self.FLAT_PREFIX}{_FieldAnswer.to_json(flat)}"
 
     def render(self, obj: LspStructShape) -> str:
         return _FieldAnswer(obj.result).fit(self._get_max_answer_chars(), self._bodies(obj))
