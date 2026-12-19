@@ -312,7 +312,7 @@ class FindFieldPathUsagesTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
             Uses Python syntax with MULTILINE and DOTALL flags enabled.
         :param containing_symbol_name_path: optional name path of a containing symbol whose body shall be searched
             instead of the full file.
-        :param include_snippets: whether to include a 1-line source snippet for each reported occurrence. Default False.
+        :param include_snippets: whether to include a 1-line source snippet for each reported occurrence, directly or through a shared source-lines table. Default False.
         :param max_answer_chars: maximum answer length including warnings. Use -1 for the default.
             Incomplete results need at least 8 characters for a warning.
         :return: field usages by category and file with zero-based line and UTF-16 character start columns.

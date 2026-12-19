@@ -3,7 +3,7 @@
 Status of the `main` branch. Changes prior to the next official version change will appear here.
 
 * General:
-  - Performance: MATLAB field-usage rendering now skips constructing a detailed JSON body when its repeated snippets alone exceed the answer budget, preserving the selected answer at every limit.
+  - Performance: MATLAB field-usage rendering now skips impossible detailed bodies and can retain every occurrence by storing repeated source lines once in a shared table.
   - Fix: project and mode prompts in multi-project tools mode now reflect project-excluded tools and no longer
     discourage verifying edits (#2334)
   - Fix: normalize Windows path separators in document-symbol cache keys, avoiding duplicate entries and redundant

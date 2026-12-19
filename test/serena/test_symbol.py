@@ -2963,7 +2963,8 @@ class TestMatlabSourceRevisionEdits:
         assert target_file.read_bytes() == original_bytes
 
 
-def test_field_usage_renderer_skips_impossible_snippet_body_without_changing_answers() -> None:
+def test_field_usage_renderer_bounds_and_shares_repeated_snippets() -> None:
+    import json
     from dataclasses import replace
     from unittest.mock import patch
 
@@ -3018,21 +3019,52 @@ def test_field_usage_renderer_skips_impossible_snippet_body_without_changing_ans
         return LspFieldPathUsages(value, LspFieldPathUsagesRenderer(agent, budget)).represent()
 
     full = render(control, 100_000)
-    for budget in (8, 60, 600, 1_200, len(full) - 1, len(full), 10_000):
+    for budget in (8, 60, 600, 1_200, len(full), 10_000):
         assert render(result, budget) == render(control, budget)
+
+    shared_answer = render(result, len(full) - 1)
+    assert len(shared_answer) <= len(full) - 1
+    assert shared_answer != render(control, len(full) - 1)
+    shared_json = json.loads(shared_answer.split("\n", 1)[-1])
+    full_json = json.loads(full.split("\n", 1)[-1])
+    source_lines = shared_json.pop("source_lines")
+    assert len(source_lines) == 1
+    for category in ("producers", "readers", "existence_checks"):
+        for relative_path, occurrences in shared_json[category]["by_file"].items():
+            for occurrence in occurrences:
+                source_line = source_lines[occurrence.pop("source_line")]
+                assert source_line["relative_path"] == relative_path
+                assert source_line["line"] == occurrence["line"]
+                occurrence["snippet"] = source_line["snippet"]
+    assert shared_json == full_json
+
+    unique_readers = [
+        replace(
+            site,
+            range={
+                "start": {"line": index, "character": 0},
+                "end": {"line": index, "character": 1},
+            },
+        )
+        for index, site in enumerate(result.readers)
+    ]
+    unique_result = replace(result, readers=unique_readers)
+    unique_control = replace(unique_result, snippets_included=False)
+    unique_full = render(unique_control, 100_000)
+    assert render(unique_result, len(unique_full) - 1) == render(unique_control, len(unique_full) - 1)
 
     snippet_total = len(snippet) * len(result.readers)
     at_boundary = LspFieldPathUsagesRenderer(agent, snippet_total)
     with patch.object(at_boundary, "_build_payload", wraps=at_boundary._build_payload) as build:
         render_result = LspFieldPathUsages(result, at_boundary).represent()
-        assert render_result == render(control, snippet_total)
-        assert any(call.kwargs["include_snippets"] for call in build.call_args_list)
+        assert len(render_result) <= snippet_total
+        assert any(call.kwargs["include_snippets"] and call.kwargs.get("source_lines") is None for call in build.call_args_list)
 
     below_boundary = LspFieldPathUsagesRenderer(agent, snippet_total - 1)
     with patch.object(below_boundary, "_build_payload", wraps=below_boundary._build_payload) as build:
         render_result = LspFieldPathUsages(result, below_boundary).represent()
-        assert render_result == render(control, snippet_total - 1)
-        assert all(not call.kwargs["include_snippets"] for call in build.call_args_list)
+        assert len(render_result) <= snippet_total - 1
+        assert all(not (call.kwargs["include_snippets"] and call.kwargs.get("source_lines") is None) for call in build.call_args_list)
 
 
 def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Path) -> None:

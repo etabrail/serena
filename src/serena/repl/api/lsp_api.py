@@ -1009,12 +1009,27 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
     def __init__(self, agent: "SerenaAgent", max_answer_chars: int):
         super().__init__(agent, max_answer_chars)
 
+    class _SourceLines:
+        """Index repeated admitted source text in first-use order."""
+
+        def __init__(self) -> None:
+            self._ids: dict[tuple[str, int, str], int] = {}
+
+        def reference(self, occurrence: FieldUsageSite) -> int:
+            assert occurrence.snippet is not None
+            key = (occurrence.context.relative_path, occurrence.range["start"]["line"], occurrence.snippet)
+            return self._ids.setdefault(key, len(self._ids))
+
+        def serialize(self) -> list[dict[str, Any]]:
+            return [{"relative_path": relative_path, "line": line, "snippet": snippet} for relative_path, line, snippet in self._ids]
+
     @staticmethod
     def _serialize_occurrence(
         occ: FieldUsageSite,
         *,
         include_expression: bool,
         include_snippets: bool,
+        source_lines: _SourceLines | None = None,
     ) -> dict[str, Any]:
         context = occ.context
         entry: dict[str, Any] = {
@@ -1031,7 +1046,10 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
         if context.via_helper is not None:
             entry["via_helper"] = context.via_helper
         if include_snippets and occ.snippet is not None:
-            entry["snippet"] = occ.snippet
+            if source_lines is None:
+                entry["snippet"] = occ.snippet
+            else:
+                entry["source_line"] = source_lines.reference(occ)
         return entry
 
     def _serialize_category(
@@ -1041,6 +1059,7 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
         *,
         include_expression: bool,
         include_snippets: bool,
+        source_lines: _SourceLines | None = None,
     ) -> dict[str, Any]:
         by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for occ in occurrences:
@@ -1049,6 +1068,7 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
                     occ,
                     include_expression=include_expression,
                     include_snippets=include_snippets,
+                    source_lines=source_lines,
                 )
             )
         return {
@@ -1063,6 +1083,7 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
         *,
         include_expression: bool,
         include_snippets: bool,
+        source_lines: _SourceLines | None = None,
     ) -> dict[str, Any]:
         res = obj.result
         answer = _FieldAnswer(res)
@@ -1072,36 +1093,46 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
             res.producer_status,
             include_expression=include_expression,
             include_snippets=include_snippets,
+            source_lines=source_lines,
         )
         payload["readers"] = self._serialize_category(
             res.readers,
             res.reader_status,
             include_expression=include_expression,
             include_snippets=include_snippets,
+            source_lines=source_lines,
         )
         payload["existence_checks"] = self._serialize_category(
             res.existence_checks,
             res.existence_check_status,
             include_expression=include_expression,
             include_snippets=include_snippets,
+            source_lines=source_lines,
         )
         payload.update(answer.details(include_expression=include_expression))
+        if source_lines is not None:
+            payload["source_lines"] = source_lines.serialize()
         return payload
 
     def _bodies(self, obj: LspFieldPathUsages, budget: int) -> Iterator[str]:
         """Group usage sites by file and omit detail progressively."""
         res = obj.result
+        snippet_lower_bound = 0
+        snippet_keys: set[tuple[str, int, str]] = set()
+        snippet_count = 0
         if res.snippets_included:
-            snippet_lower_bound = sum(
-                len(site.snippet)
-                for occurrences in (res.producers, res.readers, res.existence_checks)
-                for site in occurrences
-                if site.snippet is not None
-            )
-        else:
-            snippet_lower_bound = 0
+            for occurrences in (res.producers, res.readers, res.existence_checks):
+                for site in occurrences:
+                    if site.snippet is not None:
+                        snippet_lower_bound += len(site.snippet)
+                        snippet_count += 1
+                        snippet_keys.add((site.context.relative_path, site.range["start"]["line"], site.snippet))
         if snippet_lower_bound <= budget:
             yield _FieldAnswer.to_json(self._build_payload(obj, include_expression=True, include_snippets=True))
+        if snippet_count > len(snippet_keys):
+            source_lines = self._SourceLines()
+            shared = self._build_payload(obj, include_expression=True, include_snippets=True, source_lines=source_lines)
+            yield _FieldAnswer.to_json(shared)
         compact = self._build_payload(obj, include_expression=False, include_snippets=False)
         yield f"Compact field-path usages:\n{_FieldAnswer.to_json(compact)}"
 
@@ -2050,13 +2081,16 @@ class LspApi(FacadeApi):
         UTF-16 ``character`` start column. Occurrences also carry their match role and shared source context.
         The server returns up to 40 unresolved examples. The total includes omitted and filtered candidates.
         Coverage causes identify affected categories separately from filtered occurrences.
+        When a large detailed answer contains repeated snippets, it may instead store each distinct source line once in
+        ``source_lines``; occurrences then reference that table with a zero-based ``source_line`` index instead of
+        repeating ``snippet``. Expanding those references reproduces the ordinary detailed occurrence data.
 
         :param relative_path: the relative path to the source file containing the struct field access to trace.
         :param regex: a regular expression with one capturing group matching the target field segment (or literal key).
             Uses Python syntax with MULTILINE and DOTALL flags enabled.
         :param containing_symbol_name_path: optional name path of a containing symbol whose body shall be searched
             instead of the full file.
-        :param include_snippets: whether to include a 1-line source snippet for each reported occurrence. Default False.
+        :param include_snippets: whether to include a 1-line source snippet for each reported occurrence, directly or through ``source_lines``. Default False.
         :param max_answer_chars: max result length; -1 for default.
         :return: structured field-path usages grouped by category and file with completeness metadata
         """
