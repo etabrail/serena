@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 from dataclasses import dataclass
-from typing import Any, Protocol, cast
+from typing import Any, NoReturn, Protocol, cast
 
 from solidlsp.ls import (
     FieldCoverageCause,
@@ -88,13 +88,16 @@ class MatlabStructShapeDecoder:
         self._dropped_consumers = 0
         self._has_partial_node = False
 
+    def _fail(self, message: str) -> NoReturn:
+        raise SolidLSPException(f"Invalid {self.RPC_NAME} response: {message}")
+
     def decode(self, raw_fields: object, causes: tuple[FieldCoverageCause, ...]) -> DecodedStructShape:
         """Check all nodes and context references in one response."""
         fields = self._parse_fields(raw_fields, ())
         if not causes and self._has_partial_node:
-            raise SolidLSPException(f"Invalid {self.RPC_NAME} response: complete results cannot contain partial field nodes.")
+            self._fail("complete results cannot contain partial field nodes.")
         if any(c.kind == "field_limit" for c in causes) and self._field_count != self._MAX_NODE_CAP:
-            raise SolidLSPException(f"Invalid {self.RPC_NAME} response: field_limit requires {self._MAX_NODE_CAP} fields.")
+            self._fail(f"field_limit requires {self._MAX_NODE_CAP} fields.")
         return DecodedStructShape(
             fields=fields,
             field_count=self._field_count,
@@ -108,9 +111,9 @@ class MatlabStructShapeDecoder:
         if "omittedBySource" not in node:
             return counts
         raw = node["omittedBySource"]
-        error = f"Invalid {self.RPC_NAME} response: invalid omittedBySource at {path!r}."
+        error = f"invalid omittedBySource at {path!r}."
         if not isinstance(raw, list) or not raw:
-            raise SolidLSPException(error)
+            self._fail(error)
 
         # register each contributor even when none of its sites were sampled
         seen: set[int] = set()
@@ -120,16 +123,16 @@ class MatlabStructShapeDecoder:
                 or "sourceId" not in item
                 or not item.keys() <= {"sourceId", "producers", "readers", "existenceChecks"}
             ):
-                raise SolidLSPException(error)
+                self._fail(error)
             row = cast(dict[str, object], item)
             source_id = row["sourceId"]
             if type(source_id) is not int or source_id in seen:
-                raise SolidLSPException(error)
+                self._fail(error)
             producers, readers, checks = row.get("producers", 0), row.get("readers", 0), row.get("existenceChecks", 0)
             if type(producers) is not int or type(readers) is not int or type(checks) is not int:
-                raise SolidLSPException(error)
+                self._fail(error)
             if min(producers, readers, checks) < 0 or producers + readers + checks == 0:
-                raise SolidLSPException(error)
+                self._fail(error)
             seen.add(source_id)
             counts.producers += producers
             counts.readers += readers
@@ -144,10 +147,10 @@ class MatlabStructShapeDecoder:
         label = f"{path}.{role}"
         raw_sites = node.get(role, []) if self._sampled else []
         if self._sampled and (not isinstance(raw_sites, list) or len(raw_sites) > limit or (omitted and len(raw_sites) < limit)):
-            raise SolidLSPException(f"Invalid {self.RPC_NAME} response: invalid site sample for {label}.")
+            self._fail(f"invalid site sample for {label}.")
         count = len(raw_sites) + omitted
         if not allowed and count:
-            raise SolidLSPException(f"Invalid {self.RPC_NAME} response: field metadata forbids occurrences in {label}.")
+            self._fail(f"field metadata forbids occurrences in {label}.")
 
         # retain only admitted sites and count each filtered sample once
         sites: list[FieldSite] = []
@@ -159,17 +162,17 @@ class MatlabStructShapeDecoder:
 
     def _parse_fields(self, raw_fields: object, prefix: tuple[str, ...]) -> dict[str, StructShapeFieldNode]:
         if not isinstance(raw_fields, dict):
-            raise SolidLSPException(f"Invalid {self.RPC_NAME} response: 'fields'/'children' must be an object")
+            self._fail("'fields'/'children' must be an object")
         if raw_fields and len(prefix) >= self._max_depth:
-            raise SolidLSPException(f"Invalid {self.RPC_NAME} response: field tree exceeds maximum depth {self._max_depth}")
+            self._fail(f"field tree exceeds maximum depth {self._max_depth}")
 
         parsed: dict[str, StructShapeFieldNode] = {}
         for key, raw_node in raw_fields.items():
             if not isinstance(key, str) or not key:
-                raise SolidLSPException(f"Invalid {self.RPC_NAME} response: field map key must be a non-empty string")
+                self._fail("field map key must be a non-empty string")
             self._field_count += 1
             if self._field_count > self._MAX_NODE_CAP:
-                raise SolidLSPException(f"Invalid {self.RPC_NAME} response: field node count exceeds cap ({self._MAX_NODE_CAP})")
+                self._fail(f"field node count exceeds cap ({self._MAX_NODE_CAP})")
             path = (*prefix, key)
             parsed[key] = self._parse_node(raw_node, path)
         return parsed
@@ -177,7 +180,7 @@ class MatlabStructShapeDecoder:
     def _parse_node(self, raw: object, path: tuple[str, ...]) -> StructShapeFieldNode:
         relative_path = ".".join(path)
         if not isinstance(raw, dict) or not raw.keys() <= self._allowed_keys:
-            raise SolidLSPException(f"Invalid {self.RPC_NAME} response: unexpected field node keys at {relative_path!r}")
+            self._fail(f"unexpected field node keys at {relative_path!r}")
         node = cast(dict[str, Any], raw)
         raw_produced = node.get("produced", "never")
         raw_consumed = node.get("consumed", "never")
@@ -192,11 +195,11 @@ class MatlabStructShapeDecoder:
             or not isinstance(raw_node_status, str)
             or raw_node_status not in self._VALID_NODE_STATUSES
         ):
-            raise SolidLSPException(f"Invalid {self.RPC_NAME} response: malformed field node metadata at {relative_path!r}")
+            self._fail(f"malformed field node metadata at {relative_path!r}")
 
         truncated_by_depth = node.get("truncatedByDepth", False)
         if type(truncated_by_depth) is not bool:
-            raise SolidLSPException(f"Invalid {self.RPC_NAME} response: {relative_path}.truncatedByDepth must be a boolean")
+            self._fail(f"{relative_path}.truncatedByDepth must be a boolean")
 
         # a filtered descendant also makes each of its ancestors partial
         before = self._dropped_producers + self._dropped_consumers
