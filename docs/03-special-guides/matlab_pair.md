@@ -70,7 +70,10 @@ Restart existing clients after a switch. Call `initial_instructions` first.
 Use separate sessions for repositories that share package names.
 For another project use `--repository`, `--symbol` and `--file` with the probe.
 Omit `--release`. Use `--interface tools` or `--interface REPL` for one route.
-Use `--output` to keep each project's logs separate.
+A workspace timeout fails the trial with partial coverage.
+Use `--scope file` for a separate file lookup with the same symbol and file.
+A file result establishes coverage for that file only.
+Use `--output` to keep each trial's logs separate.
 The probe copies tracked MATLAB sources, JSON, project settings, memories and README.
 Check the project's vendor exclusions before interpreting workspace counts.
 

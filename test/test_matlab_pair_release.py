@@ -2,14 +2,17 @@
 
 # SPDX-License-Identifier: MIT
 
+import asyncio
 import json
 from dataclasses import asdict
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from mcp.types import CallToolResult, TextContent
 
 from scripts import stage_matlab_pair as pair
-from scripts.probe_matlab_pair import CACHE, check_launch, expected_rename, explain_failure
+from scripts.probe_matlab_pair import CACHE, Probe, check_launch, expected_rename, explain_failure
 
 
 def candidate(store: Path, name: str) -> pair.Profile:
@@ -94,3 +97,21 @@ def test_reviewed_local_edit_preserves_other_files() -> None:
     expected = expected_rename(original, local=True)
     assert expected == {CACHE: b"locateCacheKey()\r\nlocateCacheKey()\r\nfunction locateCacheKey()", "README.md": b"findKeyIndex"}
     assert b"findKeyIndex" in original[CACHE]
+
+
+def test_partial_workspace_and_file_lookup() -> None:
+    warning = "WARNING: Symbol results are partial (scope: workspace) Workspace indexing timed out."
+    session = Mock()
+
+    def reply(text: str) -> CallToolResult:
+        return CallToolResult(content=[TextContent(type="text", text=text)])
+
+    session.call_tool = AsyncMock(side_effect=[reply(warning + "\n[]"), reply(json.dumps([{"relative_path": CACHE}]))])
+    probe = Probe(session, "tools", {"operations": []})
+    with pytest.raises(RuntimeError, match="Workspace indexing timed out"):
+        asyncio.run(probe.find("aa.internal.cache", CACHE))
+    asyncio.run(probe.find("aa.internal.cache", CACHE, "file"))
+    first, second = probe.record["operations"]
+    assert first["coverage"] == "partial" and first["warning"] == warning
+    assert "confirmed" not in first
+    assert second["coverage"] == "complete" and second["scope"] == second["resolved_file"] == CACHE

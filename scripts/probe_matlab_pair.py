@@ -110,11 +110,23 @@ class Probe:
         require(not reply.is_error and not text.startswith(("Exception:", "Error executing tool", "Traceback")), text[:500])
         return text
 
-    async def find(self, name: str, file: str) -> None:
-        symbols = json.loads(await self.call("find_symbol", name_path_pattern=name))
+    async def find(self, name: str, file: str, scope: str = "workspace") -> None:
+        params = {"name_path_pattern": name}
+        if scope == "file":
+            params["relative_path"] = file
+        answer = await self.call("find_symbol", **params)
+        row = self.record["operations"][-1]
+        row["symbol"] = name
+        warning = answer.split("\n", 1)[0]
+        if warning.startswith("WARNING:"):
+            row.update(coverage="unsupported" if "unsupported" in warning else "partial", warning=warning)
+            raise RuntimeError(warning)
+        symbols = json.loads(answer)
+        row.update(coverage="complete", confirmed=len(symbols))
         require(len(symbols) == 1 and Path(symbols[0]["relative_path"]).as_posix() == file, str(symbols)[:400])
+        row["resolved_file"] = file
 
-    async def check(self, symbol: str, filename: str, release: bool) -> None:
+    async def check(self, symbol: str, filename: str, release: bool, scope: str = "workspace") -> None:
         intro = await self.call("initial_instructions")
         if self.interface == "REPL":
             self.session_id = intro.split("Your Serena session id is " + chr(96), 1)[1].split(chr(96), 1)[0]
@@ -124,7 +136,7 @@ class Probe:
                 all(term in intro for term in ("site_mode", "Stop on a refused", "assertSuccess", "unresolved sites")),
                 "Missing project operating rules",
             )
-        await self.find(symbol, filename)
+        await self.find(symbol, filename, scope)
         diagnostics = json.loads(await self.call("get_diagnostics_for_file", relative_path=filename))
         self.record["diagnostics"] = diagnostics
         if not release:
@@ -247,6 +259,7 @@ async def trial(profile: Profile, args: argparse.Namespace, record: dict, temp: 
     interface = record["interface"]
     project = temp / args.repository.name
     copy_inputs(args.repository, project)
+    record["vendor_sources_copied"] = sum(1 for _ in (project / "vendor").rglob("*.m"))
     home = temp / "home"
     profile.create_home(home)
     selector = ["--candidate", profile.name] if args.candidate else []
@@ -278,7 +291,7 @@ async def trial(profile: Profile, args: argparse.Namespace, record: dict, temp: 
                 await session.initialize()
                 probe = Probe(session, interface, record)
                 record["startup_seconds"] = round(time.perf_counter() - started, 3)
-                await probe.check(args.symbol, args.file, args.release)
+                await probe.check(args.symbol, args.file, args.release, args.scope)
                 record["launch"] = check_launch(logfile.read_text(encoding="utf-8", errors="replace"), profile, project)
                 if args.release:
                     changed = await probe.edit(project)
@@ -311,6 +324,9 @@ def main() -> None:
     parser.add_argument("--candidate", help="Omit to verify the selected profile.")
     parser.add_argument("--repository", required=True, type=Path)
     parser.add_argument("--interface", choices=["tools", "REPL", "both"], default="both")
+    parser.add_argument(
+        "--scope", choices=["workspace", "file"], default="workspace", help="Limit the symbol search to --file or use the full workspace."
+    )
     parser.add_argument("--symbol", default="aa.scenario.compile")
     parser.add_argument("--file", default=COMPILER)
     parser.add_argument("--output", type=Path)
@@ -318,8 +334,10 @@ def main() -> None:
     args = parser.parse_args()
     args.repository = args.repository.resolve()
     args.store = args.store.resolve()
-    if args.release and (args.interface != "both" or args.symbol != "aa.scenario.compile" or args.file != COMPILER):
-        parser.error("The jam-da release trial needs both interfaces and the compiler query.")
+    if args.release and (
+        args.scope != "workspace" or args.interface != "both" or args.symbol != "aa.scenario.compile" or args.file != COMPILER
+    ):
+        parser.error("The jam-da release trial needs both interfaces and the workspace compiler query.")
     name = args.candidate or json.loads((args.store / "active.json").read_text(encoding="utf-8"))["active"]
     profile = Profile.load(args.store / "releases" / name / "profile.json")
     output = args.output.resolve() if args.output else profile.directory
