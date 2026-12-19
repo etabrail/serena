@@ -22,6 +22,7 @@ from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes, SymbolKind
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import DroppedReferenceLocation, ReferenceCoverage, SymbolQueryCoverage
 from test.solidlsp.conftest import PYTHON_BACKEND_LANGUAGES
+from test.solidlsp.matlab.field_display_helpers import COMPACT_FIELD_USAGE_PREFIX, FIELD_USAGE_COUNTS_PREFIX, expand_field_usage_payload
 
 
 class TestSymbolNameMatching:
@@ -2966,7 +2967,6 @@ class TestMatlabSourceRevisionEdits:
 def test_field_usage_renderer_bounds_and_shares_repeated_snippets() -> None:
     import json
     from dataclasses import replace
-    from unittest.mock import patch
 
     from serena.repl.api.lsp_api import LspFieldPathUsages, LspFieldPathUsagesRenderer
     from solidlsp.ls import (
@@ -3026,29 +3026,8 @@ def test_field_usage_renderer_bounds_and_shares_repeated_snippets() -> None:
     assert len(shared_answer) <= len(full) - 1
     assert shared_answer != render(control, len(full) - 1)
     shared_json = json.loads(shared_answer.split("\n", 1)[-1])
-    full_json = json.loads(full.split("\n", 1)[-1])
-    source_lines = shared_json.pop("source_lines")
-    site_contexts = shared_json.pop("site_contexts", [])
-    assert len(source_lines) == 1
-    for category in ("producers", "readers", "existence_checks"):
-        for relative_path, occurrences in shared_json[category]["by_file"].items():
-            for occurrence in occurrences:
-                if "context_id" in occurrence:
-                    context = site_contexts[occurrence.pop("context_id")]
-                    assert context["relative_path"] == relative_path
-                    occurrence.update(
-                        expression=context["expression"],
-                        scope=context["enclosing_scope"],
-                        syntax_kind=context["syntax_kind"],
-                        conditional=context["conditional"],
-                    )
-                    if "via_helper" in context:
-                        occurrence["via_helper"] = context["via_helper"]
-                source_line = source_lines[occurrence.pop("source_line")]
-                assert source_line["relative_path"] == relative_path
-                assert source_line["line"] == occurrence["line"]
-                occurrence["snippet"] = source_line["snippet"]
-    assert shared_json == full_json
+    assert len(shared_json["source_lines"]) == 1
+    assert expand_field_usage_payload(shared_answer) == json.loads(full.split("\n", 1)[-1])
 
     unique_readers = [
         replace(
@@ -3066,24 +3045,34 @@ def test_field_usage_renderer_bounds_and_shares_repeated_snippets() -> None:
     assert render(unique_result, len(unique_full) - 1) == render(unique_control, len(unique_full) - 1)
 
     snippet_total = len(snippet) * len(result.readers)
-    at_boundary = LspFieldPathUsagesRenderer(agent, snippet_total)
-    with patch.object(at_boundary, "_build_payload", wraps=at_boundary._build_payload) as build:
-        render_result = LspFieldPathUsages(result, at_boundary).represent()
-        assert len(render_result) <= snippet_total
-        assert any(call.kwargs["include_snippets"] and call.kwargs.get("source_lines") is None for call in build.call_args_list)
+    for budget in (snippet_total, snippet_total - 1):
+        rendered = render(result, budget)
+        assert len(rendered) <= budget
+        assert rendered == render(control, budget)
+        assert rendered.startswith("WARNING: Field-path results are partial")
 
-    below_boundary = LspFieldPathUsagesRenderer(agent, snippet_total - 1)
-    with patch.object(below_boundary, "_build_payload", wraps=below_boundary._build_payload) as build:
-        render_result = LspFieldPathUsages(result, below_boundary).represent()
-        assert len(render_result) <= snippet_total - 1
-        assert all(
-            not (call.kwargs["include_snippets"] and call.kwargs.get("source_lines") is None and call.kwargs.get("site_contexts") is None)
-            for call in build.call_args_list
+    large_readers = [
+        replace(
+            result.readers[0],
+            range={
+                "start": {"line": 0, "character": index * 2},
+                "end": {"line": 0, "character": index * 2 + 1},
+            },
         )
+        for index in range(500)
+    ]
+    large_result = replace(result, readers=large_readers)
+    large_answer = render(large_result, 10_000)
+    assert len(large_answer) <= 10_000
+    assert large_answer.startswith("WARNING: Field-path results are partial")
+    assert FIELD_USAGE_COUNTS_PREFIX in large_answer
+    large_payload = expand_field_usage_payload(large_answer)
+    assert large_payload["readers"]["count"] == 500
+    assert large_payload["readers"]["per_file"] == {"run.m": 500}
+    assert large_answer == render(replace(large_result, snippets_included=False), 10_000)
 
 
 def test_field_usage_renderer_shares_repeated_contexts_without_losing_evidence() -> None:
-    import json
     from dataclasses import replace
 
     from serena.repl.api.lsp_api import LspFieldPathUsages, LspFieldPathUsagesRenderer
@@ -3131,30 +3120,7 @@ def test_field_usage_renderer_shares_repeated_contexts_without_losing_evidence()
     def render(result: FieldPathUsagesResult, budget: int) -> str:
         return LspFieldPathUsages(result, LspFieldPathUsagesRenderer(agent, budget)).represent()
 
-    def expand(answer: str) -> dict:
-        payload = json.loads(answer)
-        contexts = payload.pop("site_contexts", [])
-        source_lines = payload.pop("source_lines", [])
-        for category in ("producers", "readers", "existence_checks"):
-            for relative_path, occurrences in payload[category]["by_file"].items():
-                for occurrence in occurrences:
-                    if "context_id" in occurrence:
-                        shared = contexts[occurrence.pop("context_id")]
-                        assert shared["relative_path"] == relative_path
-                        occurrence.update(
-                            expression=shared["expression"],
-                            scope=shared["enclosing_scope"],
-                            syntax_kind=shared["syntax_kind"],
-                            conditional=shared["conditional"],
-                        )
-                        if "via_helper" in shared:
-                            occurrence["via_helper"] = shared["via_helper"]
-                    if "source_line" in occurrence:
-                        shared_line = source_lines[occurrence.pop("source_line")]
-                        assert shared_line["relative_path"] == relative_path
-                        assert shared_line["line"] == occurrence["line"]
-                        occurrence["snippet"] = shared_line["snippet"]
-        return payload
+    expand = expand_field_usage_payload
 
     patterns = {
         "same24": ([(0, index * 2) for index in range(24)], 3_500),
@@ -3186,6 +3152,28 @@ def test_field_usage_renderer_shares_repeated_contexts_without_losing_evidence()
     small_answer = render(small, 3_500)
     assert "site_contexts" not in small_answer and "source_lines" not in small_answer
     assert expand(small_answer) == expand(render(small, 100_000))
+    # distinct lines and expressions prevent sharing so compact output is selected below full length
+    distinct_small = replace(
+        small,
+        readers=[
+            replace(
+                site,
+                context=replace(context, expression=f"s.x{index}"),
+                range={"start": {"line": index, "character": 6}, "end": {"line": index, "character": 7}},
+            )
+            for index, site in enumerate(small.readers)
+        ],
+    )
+    compact_budget = len(render(distinct_small, 100_000)) - 10
+    compact_answer = render(distinct_small, compact_budget)
+    assert len(compact_answer) <= compact_budget
+    assert compact_answer.startswith(COMPACT_FIELD_USAGE_PREFIX)
+    compact_payload = expand(compact_answer)
+    assert [(site["line"], site["character"]) for site in compact_payload["readers"]["by_file"]["run.m"]] == [(0, 6), (1, 6)]
+    assert all(
+        site["match_role"] == "exact" and site["conditional"] is True and "expression" not in site and "snippet" not in site
+        for site in compact_payload["readers"]["by_file"]["run.m"]
+    )
 
     without_snippets = make_result(patterns["same24"][0], snippets=False)
     no_snippet_full = expand(render(without_snippets, 100_000))

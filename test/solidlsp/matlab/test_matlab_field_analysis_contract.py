@@ -25,6 +25,7 @@ from solidlsp.navigation import BoundPositionTarget, NavigationPosition
 from solidlsp.settings import SolidLSPSettings
 from test.solidlsp.matlab.contract_fixtures import MatlabContractFixture
 from test.solidlsp.matlab.contract_stdio import resolve_paired_stdio_server
+from test.solidlsp.matlab.field_display_helpers import COMPACT_FIELD_USAGE_PREFIX, expand_field_usage_payload
 
 _FieldRequest = Literal["field_path"] | StructShapeSiteMode
 
@@ -1274,12 +1275,26 @@ def _check_stable_field_result(
             for value in (usage.rendered_reader_columns, usage.rendered_unresolved_columns, usage.rendered_query_character)
         ):
             rendered_full = LspFieldPathUsages(result, LspFieldPathUsagesRenderer(MagicMock(), 10_000)).represent()
-            full_json = json.loads(rendered_full.split("\n", 1)[-1])
-            compact_budget = len(rendered_full) - 10
-            rendered_compact = LspFieldPathUsages(result, LspFieldPathUsagesRenderer(MagicMock(), compact_budget)).represent()
-            assert "Compact field-path usages:\n" in rendered_compact
-            compact_json = json.loads(rendered_compact.split("Compact field-path usages:\n", 1)[1])
-            for rendered_json in (full_json, compact_json):
+            full_json = expand_field_usage_payload(rendered_full)
+            smaller_budget = len(rendered_full) - 10
+            rendered_smaller = LspFieldPathUsages(result, LspFieldPathUsagesRenderer(MagicMock(), smaller_budget)).represent()
+            assert len(rendered_smaller) <= smaller_budget
+            is_compact = COMPACT_FIELD_USAGE_PREFIX in rendered_smaller
+            smaller_json = expand_field_usage_payload(rendered_smaller)
+            for category in ("producers", "readers", "existence_checks"):
+                full_by_file = {path.replace("\\", "/"): sites for path, sites in full_json[category]["by_file"].items()}
+                smaller_by_file = {path.replace("\\", "/"): sites for path, sites in smaller_json[category]["by_file"].items()}
+                assert set(smaller_by_file) == set(full_by_file)
+                for path, full_sites in full_by_file.items():
+                    smaller_sites = smaller_by_file[path]
+                    assert len(smaller_sites) == len(full_sites)
+                    for full_site, smaller_site in zip(full_sites, smaller_sites, strict=True):
+                        for key in ("line", "character", "match_role", "conditional", "scope", "syntax_kind"):
+                            assert smaller_site[key] == full_site[key]
+                        if not is_compact:
+                            assert smaller_site.get("snippet") == full_site.get("snippet")
+                            assert smaller_site.get("expression") == full_site.get("expression")
+            for rendered_json in (full_json, smaller_json):
                 if usage.rendered_query_character is not None:
                     assert rendered_json["query"]["character"] == usage.rendered_query_character
                 if usage.rendered_unresolved_columns is not None:
