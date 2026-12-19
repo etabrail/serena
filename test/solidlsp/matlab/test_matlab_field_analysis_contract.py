@@ -13,7 +13,11 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
-from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabLanguageServer
+from solidlsp.language_servers.matlab_language_server import (
+    MATLAB_ANALYSIS_PROTOCOL_VERSION,
+    MatlabFieldAnalysisDecoder,
+    MatlabLanguageServer,
+)
 from solidlsp.ls import FieldPathUsagesResult, StructShapeFieldNode, StructShapeResult, StructShapeSiteMode
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
@@ -120,6 +124,23 @@ def _capture_target(ls: MatlabLanguageServer, path: str, line: int, character: i
     return BoundPositionTarget(source=source, position=NavigationPosition(line=line, character=character))
 
 
+def _field_operation_method(operation: _FieldRequest) -> str:
+    return MatlabFieldAnalysisDecoder.USAGES_METHOD if operation == "field_path" else MatlabFieldAnalysisDecoder.SHAPE_METHOD
+
+
+def _request_field_operation(
+    ls: MatlabLanguageServer,
+    operation: _FieldRequest,
+    target: BoundPositionTarget,
+    *,
+    max_depth: int = 4,
+    include_snippets: bool = False,
+) -> FieldPathUsagesResult | StructShapeResult:
+    if operation == "field_path":
+        return ls.request_field_path_usages_with_status(target, include_snippets=include_snippets)
+    return ls.request_struct_shape_with_status(target, max_depth=max_depth, site_mode=operation)
+
+
 @pytest.mark.parametrize("operation", ["field_path", "sampled", "counts"])
 def test_matlab_field_analysis_reports_source_invalidation(
     operation: _FieldRequest,
@@ -134,13 +155,9 @@ def test_matlab_field_analysis_reports_source_invalidation(
     src.write_bytes(before.replace(b"sentinelField", b"replacedField"))
 
     with pytest.raises(SolidLSPException) as exc_info:
-        if operation == "field_path":
-            ls.request_field_path_usages_with_status(target)
-        else:
-            ls.request_struct_shape_with_status(target, max_depth=6, site_mode=operation)
+        _request_field_operation(ls, operation, target, max_depth=6)
 
-    method = "matlab/fieldPathUsagesWithStatus" if operation == "field_path" else "matlab/structShapeWithStatus"
-    assert transport.sent_methods == [method]
+    assert transport.sent_methods == [_field_operation_method(operation)]
     expected: dict[str, Any] = {
         "target": {
             "kind": "position",
@@ -181,13 +198,10 @@ def test_matlab_field_analysis_preserves_non_content_modified_errors(
     ls, transport, _ = _make_scripted_adapter(tmp_path, [Request.Result(error=transport_error)])
 
     with pytest.raises(SolidLSPException) as exc_info:
-        if operation == "field_path":
-            ls.request_field_path_usages_with_status(_capture_target(ls, "demo.m", 2, 12))
-        else:
-            ls.request_struct_shape_with_status(_capture_target(ls, "demo.m", 0, 9), max_depth=6, site_mode=operation)
+        line, character = (2, 12) if operation == "field_path" else (0, 9)
+        _request_field_operation(ls, operation, _capture_target(ls, "demo.m", line, character), max_depth=6)
 
-    expected_method = "matlab/fieldPathUsagesWithStatus" if operation == "field_path" else "matlab/structShapeWithStatus"
-    assert transport.sent_methods == [expected_method], f"Unexpected resend for {case_name}"
+    assert transport.sent_methods == [_field_operation_method(operation)], f"Unexpected resend for {case_name}"
     assert exc_info.value.cause is transport_error
     assert exc_info.value.__cause__ is transport_error
 
@@ -243,11 +257,10 @@ def test_matlab_field_file_diagnostics(tmp_path: pathlib.Path, operation: _Field
 
     # distinguish a dropped diagnostic from a dropped occurrence
     target = _capture_target(ls, "demo.m", 2, 12)
-    if operation == "field_path":
-        result = ls.request_field_path_usages_with_status(target)
+    result = _request_field_operation(ls, operation, target)
+    if isinstance(result, FieldPathUsagesResult):
         rendered = LspFieldPathUsages(result, LspFieldPathUsagesRenderer(Mock(), 10_000)).represent()
     else:
-        result = ls.request_struct_shape_with_status(target, site_mode=operation)
         rendered = LspStructShape(result, LspStructShapeRenderer(Mock(), 10_000)).represent()
     assert result.failed_files == [visible.name]
     assert result.skipped_files == []
@@ -673,9 +686,8 @@ def _request_resolved_throw_analysis(
         return payload
 
     with patch.object(ls.server, "send_request", deliver):
-        if operation == "field_path":
-            return ls.request_field_path_usages_with_status(_capture_target(ls, "src/consumer.m", 6, 6))
-        return ls.request_struct_shape_with_status(_capture_target(ls, "src/consumer.m", 6, 4), max_depth=4, site_mode=operation)
+        line, character = (6, 6) if operation == "field_path" else (6, 4)
+        return _request_field_operation(ls, operation, _capture_target(ls, "src/consumer.m", line, character))
 
 
 _SiteExpectation = tuple[int, int] | tuple[int, int, bool]
@@ -1459,9 +1471,7 @@ def _run_stable_paired_field_scenario(
     def request(ls: MatlabLanguageServer, _consumer: pathlib.Path, _helper: pathlib.Path) -> _FieldAnalysisResult:
         target_line, target_character = scenario.usage_position if operation == "field_path" else scenario.shape_position
         target = _capture_target(ls, "src/consumer.m", target_line, target_character)
-        if operation == "field_path":
-            return ls.request_field_path_usages_with_status(target, include_snippets=True)
-        return ls.request_struct_shape_with_status(target, max_depth=4, site_mode=operation)
+        return _request_field_operation(ls, operation, target, include_snippets=True)
 
     outcome = session.run(request)
     assert outcome.error is None
@@ -1547,9 +1557,7 @@ def _run_field_coverage_scenario(operation: _FieldRequest, tmp_path: pathlib.Pat
     )
 
     def request(ls: MatlabLanguageServer, _consumer: pathlib.Path, _helper: pathlib.Path) -> _FieldAnalysisResult:
-        if operation == "field_path":
-            return ls.request_field_path_usages_with_status(_capture_target(ls, "src/consumer.m", 3, 10))
-        return ls.request_struct_shape_with_status(_capture_target(ls, "src/consumer.m", 3, 6), site_mode=operation)
+        return _request_field_operation(ls, operation, _capture_target(ls, "src/consumer.m", 3, 10 if operation == "field_path" else 6))
 
     outcome = session.run(request)
     assert outcome.error is None
@@ -1589,9 +1597,11 @@ def _run_coverage_size_scenario(operation: _FieldRequest, tmp_path: pathlib.Path
 
     def request(ls: MatlabLanguageServer, _consumer: pathlib.Path, _helper: pathlib.Path) -> _FieldAnalysisResult:
         if operation == "field_path":
-            return ls.request_field_path_usages_with_status(_capture_target(ls, "src/consumer.m", 3, 10))
-        assert selected_line is not None
-        return ls.request_struct_shape_with_status(_capture_target(ls, "src/consumer.m", selected_line, 6), site_mode=operation)
+            line, character = 3, 10
+        else:
+            assert selected_line is not None
+            line, character = selected_line, 6
+        return _request_field_operation(ls, operation, _capture_target(ls, "src/consumer.m", line, character))
 
     outcome = session.run(request)
     assert outcome.error is None
@@ -2520,11 +2530,8 @@ def _request_analysis(
         return payload
 
     with patch.object(ls.server, "send_request", deliver):
-        if operation == "field_path":
-            return ls.request_field_path_usages_with_status(_capture_target(ls, "src/consumer.m", 2, 10))
-        return ls.request_struct_shape_with_status(
-            _capture_target(ls, "src/consumer.m", 1, 0), max_depth=requested_depth, site_mode=operation
-        )
+        line, character = (2, 10) if operation == "field_path" else (1, 0)
+        return _request_field_operation(ls, operation, _capture_target(ls, "src/consumer.m", line, character), max_depth=requested_depth)
 
 
 def _check_verified_snippets(ls: MatlabLanguageServer, root: pathlib.Path, helper_file: pathlib.Path) -> FieldPathUsagesResult:
