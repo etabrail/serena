@@ -30,10 +30,12 @@ if __name__ == "__main__":
 from scripts.probe_matlab_pair import (
     CACHE,
     COMPILER,
+    GROUP,
     INDOOR,
     LEGACY_REFERENCES,
     MULTIPATH_FIXTURE,
     POWER,
+    RELEASE_CHECKS,
     IncompleteAnalysis,
     JamDaInventory,
     Probe,
@@ -386,6 +388,9 @@ class Trial:
         self.inventory = JamDaInventory.for_project(project) if project.name == "jam-da" else None
         self.multipath = self.inventory is not None and self.inventory.multipath
         self.phase5 = self.inventory is not None and self.inventory.phase5
+        self.legacy_cfo = self.inventory is not None and self.inventory.legacy_cfo
+        self.release_checks = self.inventory is not None and self.inventory.release_checks
+        self.power_callers = {**POWER_CALLERS, "generateGroupBatch.m": 5} if self.legacy_cfo else POWER_CALLERS
         self.probe = probe
         self.output = output
         self.record = probe.record
@@ -445,7 +450,7 @@ class Trial:
         if self.record["case"] != "historical" and name in (self.spec.local.old, self.spec.local.new):
             expected_lines = {"jam-da": [32, 69], "jam-ba": [64], TOY: [21], "resell-mattress": [61]}[self.project.name]
             if self.multipath:
-                expected_lines = [38, 71]
+                expected_lines = [40, 73] if self.release_checks else [38, 71]
             require(sites == {file: expected_lines}, f"Unexpected local references {sites}")
         self.record.setdefault("sites", {})[name] = sites
         self.record.setdefault("references", {})[name] = actual
@@ -528,6 +533,15 @@ class Trial:
             for root in ("cfg", "cfgRep", "cfgEmpty", "cfgTxJsr", "cfgInt"):
                 cls = "TestChannelNtnMultipath" if root == "cfgInt" else "TestChannelMultipath"
                 selectors[f"{cls}.{root}"] = {"relative_path": f"matlab/tests/{cls}.m", "regex": rf"{root}\.channel\.({field})\s*="}
+        if self.legacy_cfo:
+            # Each assignment starts a distinct field version in the same test.
+            invalid = selectors.pop("invalidGroupConfigAndTimingBoundsAreRejected")
+            for value in ("-0.01", "uint64(2)^53", "uint64(2)^53 + uint64(1)", "intmax('uint64')"):
+                selectors[f"invalid:{value}"] = {**invalid, "regex": rf"\.channel\.({field}) = {re.escape(value)};"}
+            selectors["normalizeLegacyCfoField"] = {
+                "relative_path": GROUP,
+                "regex": rf"cfg\.channel\.({field}) = cfg\.channel\.cfoMaxCyclesPerSample;",
+            }
         for case, params in selectors.items():
             method = "find_field_path_usages"
             try:
@@ -541,7 +555,7 @@ class Trial:
             self.record.setdefault("overrides", {})[case] = {"status": data["status"], "unresolved": data["unresolved_candidate_count"]}
         sites = sorted({site for reply in evidence for site in cfo_sites(reply)})
         self.record["field_sites"] = sites
-        check_cfo_sites(set(sites), self.multipath, self.phase5)
+        check_cfo_sites(set(sites), self.multipath, self.phase5, self.release_checks, self.legacy_cfo)
         return partial
 
     async def fields(self) -> None:
@@ -596,14 +610,14 @@ class Trial:
         if self.multipath:
             cases = json.loads(before[MULTIPATH_FIXTURE])["cases"]
             self.record["multipath_shape"] = check_golden_shape([dict(c, kind="compile") for c in cases], full["fields"])
-            self.record["multipath_paths"] = check_multipath_shape(full, self.phase5)
+            self.record["multipath_paths"] = check_multipath_shape(full, self.phase5, self.legacy_cfo)
 
         # The shape response samples up to three readers.
         usages = await self.query(usage, relative_path=COMPILER, regex=r"outcome\.(blockSinrDb) =")
         write_json(self.output / "block-sinr-sites.txt", usages)
-        self.record["consumer_paths"] = check_consumers(full, usages, self.multipath, self.phase5)
+        self.record["consumer_paths"] = check_consumers(full, usages, self.multipath, self.phase5, self.legacy_cfo)
         write_json(self.output / "consumer-paths.json", self.record["consumer_paths"])
-        self.record["codec_links"] = check_codec_links(full, self.multipath, self.phase5)
+        self.record["codec_links"] = check_codec_links(full, self.multipath, self.phase5, self.release_checks, self.legacy_cfo)
         write_json(self.output / "codec-links.json", self.record["codec_links"])
         caches = {}
         for name, output in (("iqRrcChain", "chain"), ("iqWaveform", "wf")):
@@ -731,6 +745,8 @@ class Trial:
     async def refactor(self, case: str) -> list[str]:
         public = case == "public"
         change = PUBLIC[self.project.name] if public else self.spec.local
+        if public and self.inventory is not None:
+            change = replace(change, sites=self.inventory.power_sites)
         before = inputs(self.project)
         expected = expected_changes(before, change, public)
         name = change.old
@@ -771,7 +787,7 @@ class Trial:
                     await self.probe.call("replace_content", relative_path=doc, **params)
                 expected[doc] = before[doc].replace(change.old.encode(), change.new.encode())
             await self.resolve(("aa." if self.project.name == "jam-da" else "sim.") + change.new, updated)
-            await self.references(change.new, updated, POWER_CALLERS if self.project.name == "jam-da" else self.spec.references)
+            await self.references(change.new, updated, self.power_callers if self.project.name == "jam-da" else self.spec.references)
         else:
             await self.references(change.new, path, {Path(path).name: change.sites - 1})
         require(self.record["sites"][change.old] == self.record["sites"][change.new], "Reference locations changed during rename")
@@ -783,7 +799,7 @@ class Trial:
     async def public_dependencies(self, change: Rename, before: dict[str, bytes]) -> None:
         if self.project.name == "jam-da":
             await self.resolve("aa." + change.old, change.file)
-            await self.references(change.old, change.file, POWER_CALLERS)
+            await self.references(change.old, change.file, self.power_callers)
             matches = await self.probe.call("search_for_pattern", substring_pattern=change.old, relative_path="README.md")
             require(change.old in matches, "Missing README occurrence")
             docs = [name for name, data in before.items() if name.endswith(".md") and change.old.encode() in data]
@@ -883,7 +899,7 @@ def check_cache_origins(name: str, tree: dict) -> dict:
     return {"status": tree["status"], "unresolved": tree["unresolved_candidate_count"], "sources": origins}
 
 
-def codec_origins(multipath: bool = False, phase5: bool = False) -> dict[str, list[tuple[str, int, int]]]:
+def codec_origins(multipath: bool = False, phase5: bool = False, legacy_cfo: bool = False) -> dict[str, list[tuple[str, int, int]]]:
     """Independent zero-based source positions for the channel and waveform branches."""
     generator = "matlab/src/+aa/generateGroupBatch.m"
     channel = {
@@ -931,6 +947,10 @@ def codec_origins(multipath: bool = False, phase5: bool = False) -> dict[str, li
             expected[f"{prefix}.channel.{field}"] = [(generator, line, col) for line, col in sources]
         for line, field in enumerate(waveform.split(), 43):
             expected[f"{prefix}.waveform.{field}"] = [("matlab/src/+aa/iqWaveform.m", line, 3)]
+    if legacy_cfo:
+        # The compatibility helper and validation precede both channel construction branches.
+        for key, origins in expected.items():
+            expected[key] = [(file, line + 49 if file == GROUP else line, col) for file, line, col in origins]
     return expected
 
 
@@ -947,7 +967,18 @@ PHASE2_READERS = [(CODEC, 65, 48), (PARITY, 36, 48)]
 PHASE2_CHECKS = [(CODEC, 60, 5), (PARITY, 27, 16)]
 
 
-def check_codec_links(tree: dict, multipath: bool = False, phase5: bool = False) -> dict:
+def release_test_line(file: str, line: int) -> int:
+    """Account for the RNG save and restore in the three replay test files."""
+    if file == BLOS:
+        return line + (4 if line >= 696 else 2 if line >= 246 else 0)
+    if (file == INDOOR and line >= 502) or (file == HF and line >= 518):
+        return line + 2
+    return line
+
+
+def check_codec_links(
+    tree: dict, multipath: bool = False, phase5: bool = False, release_checks: bool = False, legacy_cfo: bool = False
+) -> dict:
     """Check both recursive traversals and all other readers on the selected paths."""
     tests = {
         "metadata.channel.guardSymbols": [(SCENARIO_TESTS, 31, 59)],
@@ -988,7 +1019,10 @@ def check_codec_links(tree: dict, multipath: bool = False, phase5: bool = False)
             (BLOS, 731, 81),
             (BLOS, 865, 81),
         ]
-    for path, sources in codec_origins(multipath, phase5).items():
+    if release_checks:
+        for key, entries in tests.items():
+            tests[key] = [(file, release_test_line(file, line), col) for file, line, col in entries]
+    for path, sources in codec_origins(multipath, phase5, legacy_cfo).items():
         node = field_at(tree["fields"], path)
         sites = {}
         readers = tests.get(path, []) + (PHASE2_READERS if multipath else RECURSIVE_READERS)
@@ -1010,7 +1044,7 @@ def check_codec_links(tree: dict, multipath: bool = False, phase5: bool = False)
     return paths
 
 
-def check_consumers(tree: dict, block_usages: dict, multipath: bool = False, phase5: bool = False) -> dict:
+def check_consumers(tree: dict, block_usages: dict, multipath: bool = False, phase5: bool = False, legacy_cfo: bool = False) -> dict:
     """Verify the source and consumer of each selected field, including both train-count origins."""
     config = "matlab/config/iqScenarioConfig.m"
     tests = SCENARIO_TESTS
@@ -1048,11 +1082,11 @@ def check_consumers(tree: dict, block_usages: dict, multipath: bool = False, pha
         )
         expected["metadata.jammer.parameters.toneFreqJitterCyclesPerSample"] = (
             [(config, 50, 20)],
-            [(generator, 158 if phase5 else 154, 13)],
+            [(generator, 162 if legacy_cfo else 158 if phase5 else 154, 13)],
         )
         expected["metadata.jammer.parameters.trainCountRange"] = (
             [(config, 54, 9), ("matlab/tests/+testutil/goldenCaseRegistry.m", 26, 24)],
-            [(generator, 135 if phase5 else 131, 13)],
+            [(generator, 139 if legacy_cfo else 135 if phase5 else 131, 13)],
         )
     for path, (sources, readers) in expected.items():
         node = field_at(tree["fields"], path)
@@ -1118,7 +1152,7 @@ def check_depth_refusal(view: dict) -> None:
     )
 
 
-def check_multipath_shape(tree: dict, phase5: bool = False) -> dict:
+def check_multipath_shape(tree: dict, phase5: bool = False, legacy_cfo: bool = False) -> dict:
     """Check the field inventory and both copies of the jammer metadata."""
 
     def paths(fields: dict, prefix: str = ""):
@@ -1128,6 +1162,8 @@ def check_multipath_shape(tree: dict, phase5: bool = False) -> dict:
 
     nodes = dict(paths(tree["fields"]))
     total, produced, first, optional_reads = (333, 255, 953, 13) if phase5 else (285, 244, 886, 11)
+    if legacy_cfo:
+        first += 49
     require(len(nodes) == tree["field_count"] == total, "Review the scenario field inventory")
     require(sum(n["produced"] != "never" for n in nodes.values()) == produced, "Review the producer inventory")
     require(all(n["status"] == "complete" for n in nodes.values()), "Partial scenario fields")
@@ -1173,7 +1209,9 @@ def check_multipath_shape(tree: dict, phase5: bool = False) -> dict:
     return {"paths": len(nodes), "produced": sum(n["produced"] != "never" for n in nodes.values()), "jammer_origins": origins}
 
 
-def check_cfo_sites(sites: set[tuple], multipath: bool = False, phase5: bool = False) -> None:
+def check_cfo_sites(
+    sites: set[tuple], multipath: bool = False, phase5: bool = False, release_checks: bool = False, legacy_cfo: bool = False
+) -> None:
     generator = "matlab/src/+aa/generateGroupBatch.m"
     expected = {
         ("producers", "matlab/config/iqScenarioConfig.m", 34, 12, "exact"),
@@ -1246,6 +1284,29 @@ def check_cfo_sites(sites: set[tuple], multipath: bool = False, phase5: bool = F
                 ("readers", HF, 640, 26, "ancestor_access"),
                 ("readers", INDOOR, 570, 51, "ancestor_access"),
                 ("readers", INDOOR, 742, 57, "exact"),
+            }
+        )
+    if release_checks:
+        expected = {(role, file, release_test_line(file, line), col, match) for role, file, line, col, match in expected}
+        expected.update({("readers", RELEASE_CHECKS, 96, 34, "ancestor_access"), ("readers", RELEASE_CHECKS, 97, 35, "ancestor_access")})
+    if legacy_cfo:
+        test = "matlab/tests/TestGroupGenerator.m"
+        expected.remove(("producers", test, 240, 35, "exact"))
+        expected.remove(("readers", generator, 335, 51, "exact"))
+        expected.remove(("existence_checks", generator, 332, 26, "exact"))
+        moved = {54: 60, 60: 66, 203: 209, 225: 231, 319: 325, 453: 502}
+        expected = {(role, file, moved[line] if file == generator else line, col, match) for role, file, line, col, match in expected}
+        expected.update(("producers", test, line, 35, "exact") for line in (298, 300, 303, 305))
+        expected.update(
+            {
+                ("readers", test, 236, 41, "exact"),
+                ("readers", test, 239, 41, "exact"),
+                ("readers", test, 302, 26, "exact"),
+                ("existence_checks", generator, 338, 40, "exact"),
+                ("existence_checks", generator, 361, 30, "exact"),
+                ("producers", generator, 362, 20, "exact"),
+                ("readers", generator, 344, 55, "exact"),
+                ("readers", generator, 352, 36, "exact"),
             }
         )
     require(sites == expected, f"Review CFO site changes {sites ^ expected}")

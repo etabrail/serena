@@ -14,8 +14,10 @@ from mcp.types import CallToolResult, TextContent
 from scripts import stage_matlab_pair as pair
 from scripts.probe_matlab_pair import (
     CACHE,
+    GROUP,
     INDOOR,
     MULTIPATH_FIXTURE,
+    RELEASE_CHECKS,
     JamDaInventory,
     Probe,
     check_launch,
@@ -98,6 +100,17 @@ def test_release_inventory_matches_current_qualification(tmp_path: Path) -> None
         inventory = JamDaInventory.for_project(tmp_path)
         assert sum(inventory.references.values()) == refs
         assert inventory.tests == tests
+
+    (tmp_path / GROUP).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / RELEASE_CHECKS).touch()
+    for helper, tests, sites in [("", 116, 20), ("function cfg = normalizeLegacyCfoField(cfg)", 118, 21)]:
+        (tmp_path / GROUP).write_text(helper, encoding="utf8")
+        inventory = JamDaInventory.for_project(tmp_path)
+        assert inventory.release_checks and inventory.legacy_cfo == bool(helper)
+        assert inventory.references["releaseChecks.m"] == 2
+        assert sum(inventory.references.values()) == 86
+        assert inventory.tests == tests
+        assert inventory.power_sites == sites
 
 
 def test_budgeted_field_answers_preserve_coverage() -> None:

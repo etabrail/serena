@@ -40,12 +40,16 @@ Use `--compare-bytes` on the contract check to compare the full bundle
 and lockfiles in memory. The receipt records whether each file stayed unchanged.
 Review the test summary for skips. Inspect `paired.json` and `live.json`.
 Use a clean checkout of the qualified commit for the release probe.
-The probe copies tracked files as they exist on disk. It skips untracked files.
-It creates two temporary projects with separate Serena homes.
+The release probe clones the recorded revision for each interface.
+Each clone has its own Serena home. The integration tests read the Git
+revision and working tree state from that clone.
 It checks compiler navigation, answer budgets and the exact edit sets.
 It uses the same compiler and test inventory as the qualification runner.
-For Phase 5 it requires 84 references, 111 passing MATLAB tests per copy
-and unchanged contents for both golden fixtures.
+The original Phase 5 suite requires 84 references and 111 passing MATLAB tests.
+The release integration suite requires 86 references and 116 tests.
+The CFO compatibility changes raise the test count to 118. They also raise
+the public rename count to 21 sites, including the declaration.
+Both golden fixtures must stay unchanged.
 Review the listed documentation references before a real public rename.
 A failed trial retains its working directory. See the failure entry and logs.
 
@@ -79,7 +83,7 @@ A workspace timeout fails the trial with partial coverage.
 Use `--scope file` for a separate file lookup with the same symbol and file.
 A file result establishes coverage for that file only.
 Use `--output` to keep each trial's logs separate.
-The probe copies tracked MATLAB sources, JSON, project settings, memories and README.
+The smoke probe copies tracked MATLAB sources, JSON, project settings, memories and README.
 Check the project's vendor exclusions before interpreting workspace counts.
 
 ## Qualify MATLAB development tasks
@@ -168,8 +172,10 @@ Inspect `matlab_results.incomplete` before interpreting a failed trial.
 ### Check jam-da fields
 
 The `jam-da` check compares the role, file, zero-based position and match type
-of each field site. At depth eight, it checks every path in the golden compile
-outputs. It also checks that each unconditional path exists in every output.
+of each field site. The CFO compatibility suite checks 51 sites across 14
+field versions. It queries each of the four assignments in the timing bounds
+test separately. It also checks the assignment that converts the legacy field.
+At depth eight, it checks every path in the golden compile outputs. It also checks that each unconditional path exists in every output.
 This check can expose a missed producer. It cannot establish complete coverage
 of dynamic fields or their consumers. Both queries must pass the strict check.
 

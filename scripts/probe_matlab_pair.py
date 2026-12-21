@@ -51,6 +51,8 @@ PHASE5_REFERENCES = {
 MULTIPATH_TESTS = 82
 PHASE5_TESTS = 111
 INDOOR = "matlab/tests/TestChannelIndoorWlan.m"
+RELEASE_CHECKS = "matlab/src/+aa/releaseChecks.m"
+GROUP = "matlab/src/+aa/generateGroupBatch.m"
 
 
 @dataclass(frozen=True)
@@ -61,11 +63,21 @@ class JamDaInventory:
     tests: int
     multipath: bool = False
     phase5: bool = False
+    release_checks: bool = False
+    legacy_cfo: bool = False
+
+    @property
+    def power_sites(self) -> int:
+        return 21 if self.legacy_cfo else 20
 
     @classmethod
     def for_project(cls, project: Path) -> JamDaInventory:
         if not (project / MULTIPATH_FIXTURE).is_file():
             return cls(LEGACY_REFERENCES, 58)
+        if (project / RELEASE_CHECKS).is_file():
+            legacy = "function cfg = normalizeLegacyCfoField(cfg)" in (project / GROUP).read_text(encoding="utf8")
+            refs = {**PHASE5_REFERENCES, "releaseChecks.m": 2}
+            return cls(refs, 118 if legacy else 116, multipath=True, phase5=True, release_checks=True, legacy_cfo=legacy)
         if (project / INDOOR).is_file():
             return cls(PHASE5_REFERENCES, PHASE5_TESTS, multipath=True, phase5=True)
         return cls(MULTIPATH_REFERENCES, MULTIPATH_TESTS, multipath=True)
@@ -91,11 +103,13 @@ def snapshot(project: Path) -> dict[str, bytes]:
     return {
         path.relative_to(project).as_posix(): path.read_bytes()
         for path in project.rglob("*")
-        if path.is_file() and (".serena" not in path.parts or "memories" in path.parts or path.name == "project.yml")
+        if path.is_file()
+        and ".git" not in path.parts
+        and (".serena" not in path.parts or "memories" in path.parts or path.name == "project.yml")
     }
 
 
-def expected_rename(before: dict[str, bytes], local: bool) -> dict[str, bytes]:
+def expected_rename(before: dict[str, bytes], local: bool, power_sites: int = 20) -> dict[str, bytes]:
     """Construct the reviewed source diff independently of the server edit plan."""
     old, new = ("findKeyIndex", "locateCacheKey") if local else ("dbToPower", "dbRatioToPower")
     expected = before.copy()
@@ -108,7 +122,7 @@ def expected_rename(before: dict[str, bytes], local: bool) -> dict[str, bytes]:
             counts[path] = count
             expected.pop(path)
             expected[path.replace(old, new)] = content.replace(old.encode(), new.encode())
-    require((len(counts), sum(counts.values())) == ((1, 3) if local else (7, 20)), f"Review source changes first: {counts}")
+    require((len(counts), sum(counts.values())) == ((1, 3) if local else (7, power_sites)), f"Review source changes first: {counts}")
     return expected
 
 
@@ -255,10 +269,10 @@ class Probe:
             row.update(coverage="complete")
             self.record[name] = "complete"
 
-    async def edit(self, project: Path) -> list[str]:
+    async def edit(self, project: Path, inventory: JamDaInventory) -> list[str]:
         local = self.interface == "tools"
         before = snapshot(project)
-        expected = expected_rename(before, local)
+        expected = expected_rename(before, local, inventory.power_sites)
         if local:
             refusal = await self.call("safe_delete_symbol", name_path_pattern="findKeyIndex", relative_path=CACHE)
             require("Blocking references (2)" in refusal and snapshot(project) == before, refusal)
@@ -268,7 +282,7 @@ class Probe:
         require(snapshot(project) == expected, f"Unexpected rename diff for {old}: {answer[:300]}")
         await self.find("aa.internal.cache/locateCacheKey" if local else "aa.dbRatioToPower", path.replace(old, new))
         changed = sorted(k for k in expected if expected[k] != before.get(k))
-        self.record["rename"] = {"from": old, "to": new, "files": changed, "sites": 3 if local else 20}
+        self.record["rename"] = {"from": old, "to": new, "files": changed, "sites": 3 if local else inventory.power_sites}
         if not local:
             self.record["review_documents"] = sorted(k for k, v in before.items() if k.endswith(".md") and old.encode() in v)
         return changed
@@ -322,10 +336,19 @@ def check_launch(log: str, profile: Profile, project: Path) -> dict:
     return {**launch, **negotiated, "release": profile.matlab_release}
 
 
+def clone_release(repo: Path, project: Path, revision: str) -> None:
+    """Preserve Git metadata for the release integration tests."""
+    subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", str(repo), str(project)], check=True)
+    subprocess.run(["git", "checkout", "-q", "--detach", revision], cwd=project, check=True)
+
+
 async def trial(profile: Profile, args: argparse.Namespace, record: dict, temp: Path, output: Path) -> None:
     interface = record["interface"]
     project = temp / args.repository.name
-    copy_inputs(args.repository, project)
+    if args.release:
+        await asyncio.to_thread(clone_release, args.repository, project, record["revision"])
+    else:
+        copy_inputs(args.repository, project)
     inventory = JamDaInventory.for_project(project) if args.release else None
     record["vendor_sources_copied"] = sum(1 for _ in (project / "vendor").rglob("*.m"))
     home = temp / "home"
@@ -361,8 +384,8 @@ async def trial(profile: Profile, args: argparse.Namespace, record: dict, temp: 
                 record["startup_seconds"] = round(time.perf_counter() - started, 3)
                 await probe.check(args.symbol, args.file, inventory, args.scope)
                 record["launch"] = check_launch(logfile.read_text(encoding="utf-8", errors="replace"), profile, project)
-                if args.release:
-                    changed = await probe.edit(project)
+                if inventory is not None:
+                    changed = await probe.edit(project, inventory)
     if inventory is not None:
         fixtures = ["matlab/tests/fixtures/hotPathGoldenBaseline.json"]
         if inventory.multipath:
@@ -423,7 +446,7 @@ def main() -> None:
     }
     write_json(receipt, report)
     for interface in ["tools", "REPL"] if args.interface == "both" else [args.interface]:
-        record = {"interface": interface, "operations": [], "status": "failed"}
+        record = {"interface": interface, "operations": [], "status": "failed", "revision": report["revision"]}
         report["runs"].append(record)
         temp = Path(tempfile.mkdtemp(prefix="serena-matlab-"))
         log = output / f"{interface}-launch.log"
