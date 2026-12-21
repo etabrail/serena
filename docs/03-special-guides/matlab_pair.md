@@ -49,6 +49,8 @@ The original Phase 5 suite requires 84 references and 111 passing MATLAB tests.
 The release integration suite requires 86 references and 116 tests.
 The CFO compatibility changes raise the test count to 118. They also raise
 the public rename count to 21 sites, including the declaration.
+The v4 scenario model uses a single identity function. Its compiler has
+90 references and five workspace callees. It retains the 118 tests and 21 rename sites.
 Both golden fixtures must stay unchanged.
 Review the listed documentation references before a real public rename.
 A failed trial retains its working directory. See the failure entry and logs.

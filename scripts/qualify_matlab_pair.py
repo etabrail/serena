@@ -36,6 +36,7 @@ from scripts.probe_matlab_pair import (
     MULTIPATH_FIXTURE,
     POWER,
     RELEASE_CHECKS,
+    SCENARIO_IDENTITY,
     IncompleteAnalysis,
     JamDaInventory,
     Probe,
@@ -390,7 +391,8 @@ class Trial:
         self.phase5 = self.inventory is not None and self.inventory.phase5
         self.legacy_cfo = self.inventory is not None and self.inventory.legacy_cfo
         self.release_checks = self.inventory is not None and self.inventory.release_checks
-        self.power_callers = {**POWER_CALLERS, "generateGroupBatch.m": 5} if self.legacy_cfo else POWER_CALLERS
+        self.scenario_v4 = self.inventory is not None and self.inventory.scenario_v4
+        self.power_callers = {**POWER_CALLERS, "generateGroupBatch.m": 5} if self.legacy_cfo or self.scenario_v4 else POWER_CALLERS
         self.probe = probe
         self.output = output
         self.record = probe.record
@@ -471,8 +473,8 @@ class Trial:
             calls = await self.query("find_outgoing_calls", caller_kind="name", name_path=name, relative_path=spec.file)
             targets = sorted(c["qualified_name"] for c in calls["workspace_callees"])
             self.record["calls"] = targets
-            if self.project.name == "jam-da":
-                require(len(targets) == (10 if self.multipath else 7) and calls["external_callees_count"] == 3, str(calls)[:220])
+            if self.inventory is not None:
+                require(len(targets) == self.inventory.workspace_calls and calls["external_callees_count"] == 3, str(calls)[:220])
             if self.project.name in CALIBRATION_PROJECTS:
                 require(any(t.endswith("gpdTailQuantile") for t in targets), str(targets))
             if self.project.name == TOY:
@@ -555,7 +557,7 @@ class Trial:
             self.record.setdefault("overrides", {})[case] = {"status": data["status"], "unresolved": data["unresolved_candidate_count"]}
         sites = sorted({site for reply in evidence for site in cfo_sites(reply)})
         self.record["field_sites"] = sites
-        check_cfo_sites(set(sites), self.multipath, self.phase5, self.release_checks, self.legacy_cfo)
+        check_cfo_sites(set(sites), self.multipath, self.phase5, self.release_checks, self.legacy_cfo, self.scenario_v4)
         return partial
 
     async def fields(self) -> None:
@@ -610,14 +612,16 @@ class Trial:
         if self.multipath:
             cases = json.loads(before[MULTIPATH_FIXTURE])["cases"]
             self.record["multipath_shape"] = check_golden_shape([dict(c, kind="compile") for c in cases], full["fields"])
-            self.record["multipath_paths"] = check_multipath_shape(full, self.phase5, self.legacy_cfo)
+            self.record["multipath_paths"] = check_multipath_shape(full, self.phase5, self.legacy_cfo, self.scenario_v4)
 
         # The shape response samples up to three readers.
         usages = await self.query(usage, relative_path=COMPILER, regex=r"outcome\.(blockSinrDb) =")
         write_json(self.output / "block-sinr-sites.txt", usages)
-        self.record["consumer_paths"] = check_consumers(full, usages, self.multipath, self.phase5, self.legacy_cfo)
+        self.record["consumer_paths"] = check_consumers(full, usages, self.multipath, self.phase5, self.legacy_cfo, self.scenario_v4)
         write_json(self.output / "consumer-paths.json", self.record["consumer_paths"])
-        self.record["codec_links"] = check_codec_links(full, self.multipath, self.phase5, self.release_checks, self.legacy_cfo)
+        self.record["codec_links"] = check_codec_links(
+            full, self.multipath, self.phase5, self.release_checks, self.legacy_cfo, self.scenario_v4
+        )
         write_json(self.output / "codec-links.json", self.record["codec_links"])
         caches = {}
         for name, output in (("iqRrcChain", "chain"), ("iqWaveform", "wf")):
@@ -977,7 +981,12 @@ def release_test_line(file: str, line: int) -> int:
 
 
 def check_codec_links(
-    tree: dict, multipath: bool = False, phase5: bool = False, release_checks: bool = False, legacy_cfo: bool = False
+    tree: dict,
+    multipath: bool = False,
+    phase5: bool = False,
+    release_checks: bool = False,
+    legacy_cfo: bool = False,
+    scenario_v4: bool = False,
 ) -> dict:
     """Check both recursive traversals and all other readers on the selected paths."""
     tests = {
@@ -1022,7 +1031,49 @@ def check_codec_links(
     if release_checks:
         for key, entries in tests.items():
             tests[key] = [(file, release_test_line(file, line), col) for file, line, col in entries]
-    for path, sources in codec_origins(multipath, phase5, legacy_cfo).items():
+    origins = codec_origins(multipath, phase5, legacy_cfo)
+    if scenario_v4:
+        # The v4 generator removed the model selection and two branch-specific lines.
+        origins["metadata.channel.guardSymbols"] = [(COMPILER, 80, 9)]
+        for key, sites in origins.items():
+            origins[key] = [(file, line - (24 if line < 500 else 26) if file == GROUP else line, col) for file, line, col in sites]
+        tests.update(
+            {
+                "metadata.channel.refSamplePower": [(NTN, 944, 42)],
+                "metadata.channel.sinrDb": [(NTN, 1247, 56), (NTN, 1395, 54)],
+                "metadata.channel.pSignal": [
+                    (CHANNEL_TEST, 84, 34),
+                    (NTN, 475, 56),
+                    (NTN, 481, 59),
+                    (NTN, 921, 51),
+                    (NTN, 940, 66),
+                    (NTN, 1246, 59),
+                    (NTN, 1266, 62),
+                ],
+                "metadata.channel.pNoise": [(CHANNEL_TEST, 84, 48)],
+                "metadata.channel.rrcDelay": [(INDOOR, 542, 44), (NTN, 1319, 45), (NTN, 1320, 46), (NTN, 1320, 87)],
+                "metadata.channel.nSampTx": [
+                    (BLOS, 300, 43),
+                    (BLOS, 728, 79),
+                    (BLOS, 733, 77),
+                    (BLOS, 774, 45),
+                    (HF, 552, 43),
+                    (HF, 637, 40),
+                    (HF, 834, 46),
+                    (INDOOR, 541, 44),
+                    (NTN, 1318, 44),
+                    (BLOS, 730, 81),
+                    (BLOS, 866, 81),
+                ],
+                "metadata.generator.channel.refSamplePower": [
+                    (SCENARIO_TESTS, 35, 52),
+                    (SCENARIO_TESTS, 91, 52),
+                    (SCENARIO_TESTS, 112, 24),
+                ],
+                "metadata.generator.channel.pSignal": [(SCENARIO_TESTS, 93, 57), (SCENARIO_TESTS, 114, 29)],
+            }
+        )
+    for path, sources in origins.items():
         node = field_at(tree["fields"], path)
         sites = {}
         readers = tests.get(path, []) + (PHASE2_READERS if multipath else RECURSIVE_READERS)
@@ -1044,7 +1095,9 @@ def check_codec_links(
     return paths
 
 
-def check_consumers(tree: dict, block_usages: dict, multipath: bool = False, phase5: bool = False, legacy_cfo: bool = False) -> dict:
+def check_consumers(
+    tree: dict, block_usages: dict, multipath: bool = False, phase5: bool = False, legacy_cfo: bool = False, scenario_v4: bool = False
+) -> dict:
     """Verify the source and consumer of each selected field, including both train-count origins."""
     config = "matlab/config/iqScenarioConfig.m"
     tests = SCENARIO_TESTS
@@ -1082,12 +1135,33 @@ def check_consumers(tree: dict, block_usages: dict, multipath: bool = False, pha
         )
         expected["metadata.jammer.parameters.toneFreqJitterCyclesPerSample"] = (
             [(config, 50, 20)],
-            [(generator, 162 if legacy_cfo else 158 if phase5 else 154, 13)],
+            [(generator, 162 if legacy_cfo or scenario_v4 else 158 if phase5 else 154, 13)],
         )
         expected["metadata.jammer.parameters.trainCountRange"] = (
             [(config, 54, 9), ("matlab/tests/+testutil/goldenCaseRegistry.m", 26, 24)],
-            [(generator, 139 if legacy_cfo else 135 if phase5 else 131, 13)],
+            [(generator, 139 if legacy_cfo or scenario_v4 else 135 if phase5 else 131, 13)],
         )
+    if scenario_v4:
+        expected["metadata.model.name"] = ([(SCENARIO_IDENTITY, 4, 6)], [(tests, 17, 57)])
+        expected["metadata.cfo"] = ([(COMPILER, 42, 9)], [(tests, 70, 55)])
+        expected["metadata.outcome.blockSinrDb"] = (
+            [(COMPILER, 102, 8)],
+            [
+                (tests, 38, 58),
+                (tests, 71, 63),
+                (NTN, 477, 59),
+                (NTN, 482, 68),
+                (NTN, 941, 62),
+                (NTN, 1248, 68),
+                (NTN, 1250, 56),
+                (NTN, 1267, 71),
+                (NTN, 1396, 66),
+                (NTN, 1563, 68),
+                (NTN, 1578, 66),
+            ],
+        )
+        expected["metadata.jammer.parameters.toneFreqJitterCyclesPerSample"][0][0] = (config, 49, 20)
+        expected["metadata.jammer.parameters.trainCountRange"][0][0] = (config, 53, 9)
     for path, (sources, readers) in expected.items():
         node = field_at(tree["fields"], path)
         readers = readers + (PHASE2_READERS if multipath else RECURSIVE_READERS)
@@ -1152,7 +1226,7 @@ def check_depth_refusal(view: dict) -> None:
     )
 
 
-def check_multipath_shape(tree: dict, phase5: bool = False, legacy_cfo: bool = False) -> dict:
+def check_multipath_shape(tree: dict, phase5: bool = False, legacy_cfo: bool = False, scenario_v4: bool = False) -> dict:
     """Check the field inventory and both copies of the jammer metadata."""
 
     def paths(fields: dict, prefix: str = ""):
@@ -1162,7 +1236,9 @@ def check_multipath_shape(tree: dict, phase5: bool = False, legacy_cfo: bool = F
 
     nodes = dict(paths(tree["fields"]))
     total, produced, first, optional_reads = (333, 255, 953, 13) if phase5 else (285, 244, 886, 11)
-    if legacy_cfo:
+    if scenario_v4:
+        first = 925
+    elif legacy_cfo:
         first += 49
     require(len(nodes) == tree["field_count"] == total, "Review the scenario field inventory")
     require(sum(n["produced"] != "never" for n in nodes.values()) == produced, "Review the producer inventory")
@@ -1209,9 +1285,77 @@ def check_multipath_shape(tree: dict, phase5: bool = False, legacy_cfo: bool = F
     return {"paths": len(nodes), "produced": sum(n["produced"] != "never" for n in nodes.values()), "jammer_origins": origins}
 
 
+def scenario_v4_cfo_sites() -> set[tuple]:
+    """The v4 contract rejects legacy units. Each of the ten assignments starts a new version."""
+    config = "matlab/config/iqScenarioConfig.m"
+    group_tests = "matlab/tests/TestGroupGenerator.m"
+    producers = [
+        (config, 33, 12),
+        (group_tests, 78, 24),
+        (group_tests, 164, 24),
+        (group_tests, 275, 35),
+        ("matlab/tests/TestHotPathParityAndCache.m", 353, 28),
+        (CHANNEL_TEST, 383, 24),
+        (CHANNEL_TEST, 461, 27),
+        (CHANNEL_TEST, 493, 29),
+        (CHANNEL_TEST, 538, 29),
+        (NTN, 1412, 27),
+    ]
+    readers = [
+        (GROUP, 59, 28),
+        (GROUP, 311, 51),
+        (INDOOR, 739, 57),
+        (group_tests, 237, 37),
+        (group_tests, 240, 37),
+        ("matlab/tests/TestScenarioModelContract.m", 51, 49),
+    ]
+    ancestors = [
+        (GROUP, 65, 37),
+        (GROUP, 205, 24),
+        (GROUP, 289, 0),
+        (GROUP, 427, 12),
+        (RELEASE_CHECKS, 97, 34),
+        (RELEASE_CHECKS, 98, 35),
+        ("matlab/tests/+testutil/runGoldenCase.m", 18, 39),
+        (BLOS, 301, 53),
+        (BLOS, 311, 30),
+        (BLOS, 728, 23),
+        (BLOS, 775, 50),
+        (BLOS, 788, 50),
+        (HF, 554, 20),
+        (HF, 642, 26),
+        (INDOOR, 570, 51),
+        (CHANNEL_TEST, 307, 24),
+        (CHANNEL_TEST, 315, 54),
+        (CHANNEL_TEST, 319, 54),
+        (CHANNEL_TEST, 323, 54),
+        (CHANNEL_TEST, 631, 26),
+        (CHANNEL_TEST, 816, 47),
+        ("matlab/tests/fixtures/captureMultipathGoldenBaseline.m", 44, 32),
+    ]
+    return {
+        *(("producers", *site, "exact") for site in producers),
+        *(("readers", *site, "exact") for site in readers),
+        *(("readers", *site, "ancestor_access") for site in ancestors),
+        ("existence_checks", "matlab/src/+aa/+channel/resolveProfile.m", 38, 20, "exact"),
+        ("existence_checks", GROUP, 227, 24, "exact"),
+        ("existence_checks", GROUP, 289, 0, "ancestor_access"),
+        ("existence_checks", GROUP, 308, 26, "exact"),
+    }
+
+
 def check_cfo_sites(
-    sites: set[tuple], multipath: bool = False, phase5: bool = False, release_checks: bool = False, legacy_cfo: bool = False
+    sites: set[tuple],
+    multipath: bool = False,
+    phase5: bool = False,
+    release_checks: bool = False,
+    legacy_cfo: bool = False,
+    scenario_v4: bool = False,
 ) -> None:
+    if scenario_v4:
+        reviewed = scenario_v4_cfo_sites()
+        require(sites == reviewed, f"Review v4 CFO site changes {sites ^ reviewed}")
+        return
     generator = "matlab/src/+aa/generateGroupBatch.m"
     expected = {
         ("producers", "matlab/config/iqScenarioConfig.m", 34, 12, "exact"),

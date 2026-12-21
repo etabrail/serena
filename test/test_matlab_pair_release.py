@@ -18,6 +18,7 @@ from scripts.probe_matlab_pair import (
     INDOOR,
     MULTIPATH_FIXTURE,
     RELEASE_CHECKS,
+    SCENARIO_IDENTITY,
     JamDaInventory,
     Probe,
     check_launch,
@@ -111,6 +112,16 @@ def test_release_inventory_matches_current_qualification(tmp_path: Path) -> None
         assert sum(inventory.references.values()) == 86
         assert inventory.tests == tests
         assert inventory.power_sites == sites
+        assert inventory.workspace_calls == 10
+
+    (tmp_path / GROUP).write_text("", encoding="utf8")
+    identity = tmp_path / SCENARIO_IDENTITY
+    identity.parent.mkdir(parents=True, exist_ok=True)
+    identity.touch()
+    v4 = JamDaInventory.for_project(tmp_path)
+    assert v4.scenario_v4 and not v4.legacy_cfo
+    assert sum(v4.references.values()) == 90
+    assert (v4.workspace_calls, v4.tests, v4.power_sites) == (5, 118, 21)
 
 
 def test_budgeted_field_answers_preserve_coverage() -> None:

@@ -52,6 +52,7 @@ MULTIPATH_TESTS = 82
 PHASE5_TESTS = 111
 INDOOR = "matlab/tests/TestChannelIndoorWlan.m"
 RELEASE_CHECKS = "matlab/src/+aa/releaseChecks.m"
+SCENARIO_IDENTITY = "matlab/src/+aa/+internal/scenarioIdentity.m"
 GROUP = "matlab/src/+aa/generateGroupBatch.m"
 
 
@@ -65,10 +66,15 @@ class JamDaInventory:
     phase5: bool = False
     release_checks: bool = False
     legacy_cfo: bool = False
+    scenario_v4: bool = False
+
+    @property
+    def workspace_calls(self) -> int:
+        return 5 if self.scenario_v4 else 10 if self.multipath else 7
 
     @property
     def power_sites(self) -> int:
-        return 21 if self.legacy_cfo else 20
+        return 21 if self.legacy_cfo or self.scenario_v4 else 20
 
     @classmethod
     def for_project(cls, project: Path) -> JamDaInventory:
@@ -77,6 +83,16 @@ class JamDaInventory:
         if (project / RELEASE_CHECKS).is_file():
             legacy = "function cfg = normalizeLegacyCfoField(cfg)" in (project / GROUP).read_text(encoding="utf8")
             refs = {**PHASE5_REFERENCES, "releaseChecks.m": 2}
+            if (project / SCENARIO_IDENTITY).is_file():
+                refs.update(
+                    {
+                        "TestChannelMultipath.m": 7,
+                        "TestGroupGenerator.m": 1,
+                        "TestHotPathParityAndCache.m": 2,
+                        "TestScenarioModelContract.m": 2,
+                    }
+                )
+                return cls(refs, 118, multipath=True, phase5=True, release_checks=True, scenario_v4=True)
             return cls(refs, 118 if legacy else 116, multipath=True, phase5=True, release_checks=True, legacy_cfo=legacy)
         if (project / INDOOR).is_file():
             return cls(PHASE5_REFERENCES, PHASE5_TESTS, multipath=True, phase5=True)
@@ -226,10 +242,15 @@ class Probe:
         require(counts == inventory.references, str(counts))
         self.record["confirmed_references"] = counts
         self.record["operations"][-1].update(confirmed=sum(counts.values()), coverage="complete")
+        reference_budget = 850 if inventory.scenario_v4 else 650
         short = await self.call(
-            "find_referencing_symbols", name_path="compile", relative_path=COMPILER, require_complete=True, max_answer_chars=650
+            "find_referencing_symbols",
+            name_path="compile",
+            relative_path=COMPILER,
+            require_complete=True,
+            max_answer_chars=reference_budget,
         )
-        require("Reference counts per file:" in short and len(short) <= 650, short)
+        require("Reference counts per file:" in short and len(short) <= reference_budget, short)
         per_file = json.JSONDecoder().raw_decode(short.split("Reference counts per file:", 1)[1].strip())[0]
         require({Path(k).name: v for k, v in per_file.items()} == counts, short)
         self.record["operations"][-1].update(confirmed=sum(counts.values()), coverage="complete")
@@ -242,7 +263,7 @@ class Probe:
             "external": edges["external_callees_count"],
         }
         require(
-            self.record["outgoing"] == {"coverage": "complete", "workspace": 10 if inventory.multipath else 7, "external": 3},
+            self.record["outgoing"] == {"coverage": "complete", "workspace": inventory.workspace_calls, "external": 3},
             str(self.record["outgoing"]),
         )
         self.record["operations"][-1].update(self.record["outgoing"])
