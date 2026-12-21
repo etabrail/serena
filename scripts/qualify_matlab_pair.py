@@ -30,9 +30,12 @@ if __name__ == "__main__":
 from scripts.probe_matlab_pair import (
     CACHE,
     COMPILER,
-    JAM_DA_TESTS,
+    INDOOR,
+    LEGACY_REFERENCES,
+    MULTIPATH_FIXTURE,
     POWER,
     IncompleteAnalysis,
+    JamDaInventory,
     Probe,
     check_launch,
     explain_failure,
@@ -68,7 +71,7 @@ PROJECTS = {
     "jam-da": Project(
         "aa.scenario.compile",
         COMPILER,
-        {"benchmarkHotPath.m": 4, "TestHotPathParityAndCache.m": 1, "TestScenarioCompiler.m": 7, "captureGoldenBaseline.m": 1},
+        LEGACY_REFERENCES,
         Rename(CACHE, "findKeyIndex", "locateCacheKey", 3),
         ("TestHotPathParityAndCache",),
         "handle integer dB inputs",
@@ -96,27 +99,6 @@ PUBLIC = {
     "jam-da": Rename(POWER, "dbToPower", "dbRatioToPower", 20),
     "resell-mattress": Rename(PROJECTS["resell-mattress"].file, "computeAnnualIrr", "computeAnnualReturn", 7),
 }
-MULTIPATH_FIXTURE = "matlab/tests/fixtures/multipathGoldenBaseline.json"
-MULTIPATH_REFERENCES = {
-    "benchmarkHotPath.m": 5,
-    "runGoldenCase.m": 1,
-    "TestChannelMultipath.m": 8,
-    "TestChannelNtnMultipath.m": 20,
-    "TestScenarioCompiler.m": 7,
-    "captureMultipathGoldenBaseline.m": 1,
-}
-PHASE5_REFERENCES = {
-    **MULTIPATH_REFERENCES,
-    "benchmarkHotPath.m": 10,
-    "TestChannelBlosTwoRay.m": 19,
-    "TestChannelHfMultipath.m": 11,
-    "TestChannelIndoorWlan.m": 4,
-    "TestChannelNtnMultipath.m": 22,
-    "TestScenarioCompiler.m": 8,
-}
-MULTIPATH_TESTS = 82
-PHASE5_TESTS = 111
-INDOOR = "matlab/tests/TestChannelIndoorWlan.m"
 BLOS = "matlab/tests/TestChannelBlosTwoRay.m"
 HF = "matlab/tests/TestChannelHfMultipath.m"
 POWER_CALLERS = {
@@ -320,14 +302,34 @@ def configure_batch_inputs(project: Path, profile: Profile, record: dict, enviro
     environment["MATLAB_LSP_BATCH_INPUTS"] = json.dumps({"worker": str(worker), "inputs": inputs, "independentInput": "referenceRoot"})
 
 
+def active_profile(store: Path) -> Profile:
+    name = json.loads((store / "active.json").read_text(encoding="utf8"))["active"]
+    return Profile.load(store / "releases" / name / "profile.json")
+
+
 @asynccontextmanager
-async def open_probe(project: Path, profile: Profile, output: Path, record: dict):
-    """Use a private selector. Never select a candidate on behalf of other clients."""
+async def open_probe(project: Path, profile: Profile, output: Path, record: dict, active_store: Path | None = None):
+    """Use the shared selector for an installed run and isolate the project history."""
     home = project.parent / "home"
-    profile.create_home(home)
-    release = home / "releases" / profile.name
-    release.mkdir(parents=True)
-    write_json(release / "profile.json", asdict(profile))
+    if active_store is not None:
+        require(active_profile(active_store) == profile, "The active MATLAB pair changed during qualification")
+        home.mkdir()
+        shutil.copyfile(profile.directory / "home/serena_config.yml", home / "serena_config.yml")
+        launcher = active_store / "launch.py"
+        selector = ["--store", str(active_store), "launch"]
+        record["selection"] = "active"
+    else:
+        profile.create_home(home)
+        release = home / "releases" / profile.name
+        release.mkdir(parents=True)
+        write_json(release / "profile.json", asdict(profile))
+        launcher = (
+            Path(__file__).with_name("stage_matlab_pair.py")
+            if profile.name == "development"
+            else profile.directory.parents[1] / "launch.py"
+        )
+        selector = ["--store", str(home), "launch", "--candidate", profile.name]
+        record["selection"] = "candidate"
     interface = record["interface"]
     options = [
         "--project",
@@ -343,9 +345,6 @@ async def open_probe(project: Path, profile: Profile, output: Path, record: dict
     ]
     if interface == "tools":
         options += ["--context", "ide"]
-    launcher = (
-        Path(__file__).with_name("stage_matlab_pair.py") if profile.name == "development" else profile.directory.parents[1] / "launch.py"
-    )
     record["launcher"] = str(launcher)
     environment = dict(os.environ, PYTHONIOENCODING="utf-8")
     configure_batch_inputs(project, profile, record, environment)
@@ -353,11 +352,7 @@ async def open_probe(project: Path, profile: Profile, output: Path, record: dict
         command=sys.executable,
         args=[
             str(launcher),
-            "--store",
-            str(home),
-            "launch",
-            "--candidate",
-            profile.name,
+            *selector,
             "--probe-home",
             str(home),
             "--",
@@ -388,8 +383,9 @@ class Trial:
     def __init__(self, project: Path, probe: Probe, output: Path, strict: bool):
         self.project = project
         self.spec = PROJECTS[project.name]
-        self.multipath = project.name == "jam-da" and (project / MULTIPATH_FIXTURE).is_file()
-        self.phase5 = self.multipath and (project / INDOOR).is_file()
+        self.inventory = JamDaInventory.for_project(project) if project.name == "jam-da" else None
+        self.multipath = self.inventory is not None and self.inventory.multipath
+        self.phase5 = self.inventory is not None and self.inventory.phase5
         self.probe = probe
         self.output = output
         self.record = probe.record
@@ -462,9 +458,7 @@ class Trial:
         name = spec.symbol.split(".")[-1]
         blocked = []
         try:
-            expected = MULTIPATH_REFERENCES if self.multipath else spec.references
-            if self.phase5:
-                expected = PHASE5_REFERENCES
+            expected = self.inventory.references if self.inventory is not None else spec.references
             await self.references(name, spec.file, expected)
         except CoverageBlocked as exc:
             blocked.append(str(exc))
@@ -1378,9 +1372,7 @@ def run_tests(project: Path, changed: list[str], profile: Profile, output: Path,
     if project.name == TOY:
         require(record["tests"] == 20, f"Expected all 20 toy tests, got {record['tests']}")
     if project.name == "jam-da" and not historical:
-        expected_tests = MULTIPATH_TESTS if (project / MULTIPATH_FIXTURE).is_file() else JAM_DA_TESTS
-        if (project / INDOOR).is_file():
-            expected_tests = PHASE5_TESTS
+        expected_tests = JamDaInventory.for_project(project).tests
         require(record["tests"] == expected_tests, "Review the expected test inventory")
     if project.name == "resell-mattress":
         reference = project.parent / "oracle" if historical else project
@@ -1403,7 +1395,9 @@ def run_tests(project: Path, changed: list[str], profile: Profile, output: Path,
         record["irr"] = [str(v) for v in matlab]
 
 
-async def execute(repo: Path, rev: str, profile: Profile, interface: str, case: str, output: Path) -> dict:
+async def execute(
+    repo: Path, rev: str, profile: Profile, interface: str, case: str, output: Path, active_store: Path | None = None
+) -> dict:
     start = time.perf_counter()
     output.mkdir(parents=True, exist_ok=False)
     record = {
@@ -1431,7 +1425,7 @@ async def execute(repo: Path, rev: str, profile: Profile, interface: str, case: 
         before = inputs(project)
         changed = []
         try:
-            async with open_probe(project, profile, output, record) as probe:
+            async with open_probe(project, profile, output, record, active_store) as probe:
                 ready = inputs(project)
                 # Serena initializes these two files when the checkout has no project settings.
                 if not git(project, "ls-files", "--", ".serena/project.yml"):
@@ -1440,7 +1434,8 @@ async def execute(repo: Path, rev: str, profile: Profile, interface: str, case: 
                             before[key] = ready[key]
                 compare_inputs(before, ready)
                 (output / "project.yml").write_bytes((project / ".serena/project.yml").read_bytes())
-                trial = Trial(project, probe, output, profile.name == "development" or repo.name == TOY)
+                record["strict"] = active_store is not None or profile.name == "development" or repo.name == TOY
+                trial = Trial(project, probe, output, record["strict"])
                 try:
                     if case == "trace":
                         await trial.trace()
@@ -1487,14 +1482,14 @@ async def execute(repo: Path, rev: str, profile: Profile, interface: str, case: 
         return record
 
 
-async def run_matrix(args: argparse.Namespace, profile: Profile, output: Path) -> list[dict]:
+async def run_matrix(args: argparse.Namespace, profile: Profile, output: Path, active_store: Path | None = None) -> list[dict]:
     slots = asyncio.Semaphore(args.jobs)
     summary: list[dict] = []
 
     async def run_case(repo: Path, rev: str, interface: str, case: str, repeat: int) -> None:
         dest = output / repo.name / interface / case / str(repeat)
         async with slots:
-            result = await execute(repo, rev, profile, interface, case, dest)
+            result = await execute(repo, rev, profile, interface, case, dest, active_store)
             row = {
                 key: result[key]
                 for key in (
@@ -1612,9 +1607,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument(
-        "--profile", type=Path, default=Path(os.environ.get("LOCALAPPDATA", "")) / "SerenaMatlab/releases/r2-v54/profile.json"
-    )
+    parser.add_argument("--profile", type=Path, help="Pin a release profile. The default uses the active installation.")
     parser.add_argument("--server", type=Path, help="Use the paired development checkout and this server build.")
     parser.add_argument(
         "--project",
@@ -1629,7 +1622,9 @@ def main() -> None:
     args = parser.parse_args()
     if args.jobs < 1 or args.repeats < 1:
         parser.error("Use a positive number of jobs and repetitions.")
-    profile = Profile.load(args.profile)
+    store = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "SerenaMatlab"
+    active_store = store if args.profile is None and args.server is None else None
+    profile = Profile.load(args.profile) if args.profile is not None else active_profile(store)
     if args.server:
         profile = development_profile(args.server.resolve(), profile)
     else:
@@ -1648,7 +1643,10 @@ def main() -> None:
             client="MCP ClientSession",
         ),
     )
-    summary = asyncio.run(run_matrix(args, profile, output))
+    summary = asyncio.run(run_matrix(args, profile, output, active_store))
+    if active_store is not None:
+        require(active_profile(active_store) == profile, "The active MATLAB pair changed during qualification")
+        profile.check_evidence()
     if compare_runs(output) or not summary or any(r["status"] != "passed" for r in summary):
         sys.exit(1)
 

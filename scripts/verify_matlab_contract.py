@@ -2,7 +2,7 @@
 Cross-repository release gate verifying paired Serena <-> MATLAB-language-server protocol contract.
 
 Requires clean committed source trees in both repositories, validates both shared fixture files
-and their protocolVersion, builds the selected server bundle (`npm run package`), hashes the built
+and their protocolVersion, builds the selected server bundle (`npm run package`), compares the built
 `out/index.js` artifact and lockfiles, executes all required paired tests without skips, verifies
 source trees and built artifact remained unchanged throughout test execution, and optionally writes
 a truthful JSON verification receipt.
@@ -40,7 +40,11 @@ class _RepoSnapshot:
     head: str
     clean: bool
     dirty_entries: tuple[str, ...]
-    lockfile_sha256: str
+    lockfile: bytes | str
+
+    @property
+    def lockfile_sha256(self) -> str | None:
+        return self.lockfile if isinstance(self.lockfile, str) else None
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -178,7 +182,7 @@ def _sha256_file(path: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
-def _capture_repo_snapshot(repo_path: pathlib.Path, lockfile_rel_path: str) -> _RepoSnapshot:
+def _capture_repo_snapshot(repo_path: pathlib.Path, lockfile_rel_path: str, *, compare_bytes: bool = False) -> _RepoSnapshot:
     sha_proc = subprocess.run(
         ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
         capture_output=True,
@@ -202,13 +206,13 @@ def _capture_repo_snapshot(repo_path: pathlib.Path, lockfile_rel_path: str) -> _
     lockfile_path = repo_path / lockfile_rel_path
     if not lockfile_path.is_file():
         raise RuntimeError(f"Required lockfile missing at {lockfile_path}.")
-    lockfile_sha256 = _sha256_file(lockfile_path)
+    lockfile = lockfile_path.read_bytes() if compare_bytes else _sha256_file(lockfile_path)
 
     return _RepoSnapshot(
         head=head,
         clean=len(dirty_entries) == 0,
         dirty_entries=dirty_entries,
-        lockfile_sha256=lockfile_sha256,
+        lockfile=lockfile,
     )
 
 
@@ -288,6 +292,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional output path for the JSON verification receipt.",
     )
+    parser.add_argument("--compare-bytes", action="store_true", help="Compare the complete bundle and lockfile bytes in memory.")
     args = parser.parse_args(argv)
 
     serena_root = pathlib.Path(__file__).resolve().parent.parent
@@ -360,9 +365,11 @@ def main(argv: list[str] | None = None) -> int:
         tests_record["required_node_ids"] = list(suite.node_ids)
         _node_path, node_version, npm_path = _validate_prerequisites(serena_root, server_repo, suite)
         record["node_version"] = node_version
+        if args.compare_bytes:
+            record["comparison"] = "byte-for-byte"
 
-        serena_before = _capture_repo_snapshot(serena_root, "uv.lock")
-        server_before = _capture_repo_snapshot(server_repo, "package-lock.json")
+        serena_before = _capture_repo_snapshot(serena_root, "uv.lock", compare_bytes=args.compare_bytes)
+        server_before = _capture_repo_snapshot(server_repo, "package-lock.json", compare_bytes=args.compare_bytes)
         record["serena"]["head_before"] = serena_before.head
         record["serena"]["clean_before"] = serena_before.clean
         record["serena"]["uv_lock_sha256_before"] = serena_before.lockfile_sha256
@@ -387,10 +394,11 @@ def main(argv: list[str] | None = None) -> int:
         if not bundle_path.is_file():
             return fail(f"Server bundle build succeeded but expected artifact is missing at {bundle_path}.")
 
-        # 3. Hash the built bundle before test execution.
-        bundle_sha_before = _sha256_file(bundle_path)
-        record["bundle"]["sha256_before"] = bundle_sha_before
-        print(f"Built bundle:                    {bundle_path} (sha256={bundle_sha_before})")
+        # 3. Capture the tested bundle before starting the suite.
+        bundle_before = bundle_path.read_bytes() if args.compare_bytes else _sha256_file(bundle_path)
+        if isinstance(bundle_before, str):
+            record["bundle"]["sha256_before"] = bundle_before
+        print(f"Built bundle:                    {bundle_path}")
 
         # 4. Execute all required paired tests against the built bundle.
         # prefer the checkout recorded in the receipt over any other editable installation
@@ -437,8 +445,8 @@ def main(argv: list[str] | None = None) -> int:
                 return fail(junit_result.failure_reason)
 
         # 5. Re-verify source trees, lockfiles, and built bundle remained unchanged throughout test execution.
-        serena_after = _capture_repo_snapshot(serena_root, "uv.lock")
-        server_after = _capture_repo_snapshot(server_repo, "package-lock.json")
+        serena_after = _capture_repo_snapshot(serena_root, "uv.lock", compare_bytes=args.compare_bytes)
+        server_after = _capture_repo_snapshot(server_repo, "package-lock.json", compare_bytes=args.compare_bytes)
         record["serena"]["head_after"] = serena_after.head
         record["serena"]["clean_after"] = serena_after.clean
         record["serena"]["uv_lock_sha256_after"] = serena_after.lockfile_sha256
@@ -448,26 +456,30 @@ def main(argv: list[str] | None = None) -> int:
 
         if not bundle_path.is_file():
             return fail(f"Built bundle disappeared during test execution: {bundle_path}")
-        bundle_sha_after = _sha256_file(bundle_path)
-        record["bundle"]["sha256_after"] = bundle_sha_after
-        record["bundle"]["unchanged"] = bundle_sha_after == bundle_sha_before
+        bundle_after = bundle_path.read_bytes() if args.compare_bytes else _sha256_file(bundle_path)
+        if isinstance(bundle_after, str):
+            record["bundle"]["sha256_after"] = bundle_after
+        record["bundle"]["unchanged"] = bundle_after == bundle_before
+        if args.compare_bytes:
+            record["serena"]["uv_lock_unchanged"] = serena_after.lockfile == serena_before.lockfile
+            record["server"]["package_lock_unchanged"] = server_after.lockfile == server_before.lockfile
 
         if serena_after.head != serena_before.head or not serena_after.clean:
             return fail(
                 f"Serena repository changed during gate execution "
                 f"(head {serena_before.head} -> {serena_after.head}, clean={serena_after.clean})."
             )
-        if serena_after.lockfile_sha256 != serena_before.lockfile_sha256:
-            return fail("Serena uv.lock hash changed during gate execution.")
+        if serena_after.lockfile != serena_before.lockfile:
+            return fail("Serena uv.lock changed during gate execution.")
         if server_after.head != server_before.head or not server_after.clean:
             return fail(
                 f"MATLAB-language-server repository changed during gate execution "
                 f"(head {server_before.head} -> {server_after.head}, clean={server_after.clean})."
             )
-        if server_after.lockfile_sha256 != server_before.lockfile_sha256:
-            return fail("MATLAB-language-server package-lock.json hash changed during gate execution.")
-        if bundle_sha_after != bundle_sha_before:
-            return fail(f"Built bundle digest changed during test execution ({bundle_sha_before} -> {bundle_sha_after}).")
+        if server_after.lockfile != server_before.lockfile:
+            return fail("MATLAB-language-server package-lock.json changed during gate execution.")
+        if bundle_after != bundle_before:
+            return fail("Built bundle changed during test execution.")
 
     except Exception as exc:
         return fail(str(exc))

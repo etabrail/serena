@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
@@ -29,7 +29,46 @@ from scripts.stage_matlab_pair import Profile, revision, write_json
 COMPILER = "matlab/src/+aa/+scenario/compile.m"
 CACHE = "matlab/src/+aa/+internal/cache.m"
 POWER = "matlab/src/+aa/dbToPower.m"
-JAM_DA_TESTS = 58
+LEGACY_REFERENCES = {"benchmarkHotPath.m": 4, "TestHotPathParityAndCache.m": 1, "TestScenarioCompiler.m": 7, "captureGoldenBaseline.m": 1}
+MULTIPATH_FIXTURE = "matlab/tests/fixtures/multipathGoldenBaseline.json"
+MULTIPATH_REFERENCES = {
+    "benchmarkHotPath.m": 5,
+    "runGoldenCase.m": 1,
+    "TestChannelMultipath.m": 8,
+    "TestChannelNtnMultipath.m": 20,
+    "TestScenarioCompiler.m": 7,
+    "captureMultipathGoldenBaseline.m": 1,
+}
+PHASE5_REFERENCES = {
+    **MULTIPATH_REFERENCES,
+    "benchmarkHotPath.m": 10,
+    "TestChannelBlosTwoRay.m": 19,
+    "TestChannelHfMultipath.m": 11,
+    "TestChannelIndoorWlan.m": 4,
+    "TestChannelNtnMultipath.m": 22,
+    "TestScenarioCompiler.m": 8,
+}
+MULTIPATH_TESTS = 82
+PHASE5_TESTS = 111
+INDOOR = "matlab/tests/TestChannelIndoorWlan.m"
+
+
+@dataclass(frozen=True)
+class JamDaInventory:
+    """Reviewed compiler callers and MATLAB checks for each supported source layout."""
+
+    references: dict[str, int]
+    tests: int
+    multipath: bool = False
+    phase5: bool = False
+
+    @classmethod
+    def for_project(cls, project: Path) -> JamDaInventory:
+        if not (project / MULTIPATH_FIXTURE).is_file():
+            return cls(LEGACY_REFERENCES, 58)
+        if (project / INDOOR).is_file():
+            return cls(PHASE5_REFERENCES, PHASE5_TESTS, multipath=True, phase5=True)
+        return cls(MULTIPATH_REFERENCES, MULTIPATH_TESTS, multipath=True)
 
 
 def require(ok: bool, message: str) -> None:
@@ -63,7 +102,7 @@ def expected_rename(before: dict[str, bytes], local: bool) -> dict[str, bytes]:
     return expected
 
 
-def run_matlab(project: Path, matlab: str, changed: list[str], log: Path) -> None:
+def run_matlab(project: Path, matlab: str, changed: list[str], log: Path, tests: int) -> None:
     """Verify bindings in a new MATLAB process and require the assessed suite to pass."""
     commands = ["run('matlab/startup.m');", "addpath(fullfile(pwd,'matlab','tests'));"]
     for filename in changed:
@@ -71,9 +110,10 @@ def run_matlab(project: Path, matlab: str, changed: list[str], log: Path) -> Non
         commands.append(f"assert(strcmpi(which('{name}'),fullfile(pwd,'{filename.replace('/', os.sep)}')),'{name}');")
     commands += [
         "results=runtests('matlab/tests');",
-        f"assert(numel(results)=={JAM_DA_TESTS});",
+        f"assert(numel(results)=={tests});",
         "assertSuccess(results);",
-        f"disp('{JAM_DA_TESTS}/{JAM_DA_TESTS} passed');",
+        "assert(all([results.Passed]));",
+        f"disp('{tests}/{tests} passed');",
     ]
     with log.open("w", encoding="utf-8") as output:
         subprocess.run(
@@ -139,11 +179,11 @@ class Probe:
         require(len(symbols) == 1 and Path(symbols[0]["relative_path"]).as_posix() == file, str(symbols)[:400])
         row["resolved_file"] = file
 
-    async def check(self, symbol: str, filename: str, release: bool, scope: str = "workspace") -> None:
+    async def check(self, symbol: str, filename: str, inventory: JamDaInventory | None, scope: str = "workspace") -> None:
         intro = await self.call("initial_instructions")
         if self.interface == "REPL":
             self.session_id = intro.split("Your Serena session id is " + chr(96), 1)[1].split(chr(96), 1)[0]
-        if release:
+        if inventory is not None:
             require(self.interface != "tools" or len(intro) <= 12000, f"Instructions too long: {len(intro)}")
             require(
                 all(term in intro for term in ("site_mode", "Stop on a refused", "assertSuccess", "unresolved sites")),
@@ -152,59 +192,59 @@ class Probe:
         await self.find(symbol, filename, scope)
         diagnostics = json.loads(await self.call("get_diagnostics_for_file", relative_path=filename))
         self.record["diagnostics"] = diagnostics
-        if not release:
+        if inventory is None:
             return
         require(diagnostics == {}, str(diagnostics))
 
         # count references in each file independently of the compact display
-        refs = json.loads(await self.call("find_referencing_symbols", name_path="compile", relative_path=COMPILER))
+        refs = json.loads(await self.call("find_referencing_symbols", name_path="compile", relative_path=COMPILER, require_complete=True))
         counts = {Path(k).name: sum(len(group) for group in value.values()) for k, value in refs.items()}
-        require(
-            counts
-            == {"benchmarkHotPath.m": 4, "TestHotPathParityAndCache.m": 1, "TestScenarioCompiler.m": 7, "captureGoldenBaseline.m": 1},
-            str(counts),
-        )
+        require(counts == inventory.references, str(counts))
         self.record["confirmed_references"] = counts
         self.record["operations"][-1].update(confirmed=sum(counts.values()), coverage="complete")
-        short = await self.call("find_referencing_symbols", name_path="compile", relative_path=COMPILER, max_answer_chars=650)
+        short = await self.call(
+            "find_referencing_symbols", name_path="compile", relative_path=COMPILER, require_complete=True, max_answer_chars=650
+        )
         require("Reference counts per file:" in short and len(short) <= 650, short)
         per_file = json.JSONDecoder().raw_decode(short.split("Reference counts per file:", 1)[1].strip())[0]
         require({Path(k).name: v for k, v in per_file.items()} == counts, short)
         self.record["operations"][-1].update(confirmed=sum(counts.values()), coverage="complete")
-        edges = json.loads(await self.call("find_outgoing_calls", relative_path=COMPILER, caller_kind="name", name_path="compile"))
+        edges = json.loads(
+            await self.call("find_outgoing_calls", relative_path=COMPILER, caller_kind="name", name_path="compile", require_complete=True)
+        )
         self.record["outgoing"] = {
             "coverage": edges["status"],
             "workspace": len(edges["workspace_callees"]),
             "external": edges["external_callees_count"],
         }
-        require(self.record["outgoing"] == {"coverage": "complete", "workspace": 7, "external": 3}, str(self.record["outgoing"]))
+        require(
+            self.record["outgoing"] == {"coverage": "complete", "workspace": 10 if inventory.multipath else 7, "external": 3},
+            str(self.record["outgoing"]),
+        )
         self.record["operations"][-1].update(self.record["outgoing"])
         shape = await self.call(
             "get_struct_shape",
             relative_path=COMPILER,
             regex=r"function (scenario) = compile\(",
             site_mode="counts",
-            max_depth=2,
+            max_depth=8,
+            require_complete=True,
             max_answer_chars=1200,
         )
+        cfo = "cfoMaxCyclesPerSymbol" if inventory.multipath else "cfoMaxCyclesPerSample"
         fields = await self.call(
             "find_field_path_usages",
             relative_path="matlab/config/iqScenarioConfig.m",
-            regex=r"cfg\.channel\.(cfoMaxCyclesPerSample) =",
+            regex=rf"cfg\.channel\.({cfo}) =",
+            require_complete=True,
             max_answer_chars=1200,
         )
         for row, (name, answer) in zip(self.record["operations"][-2:], [("shape", shape), ("fields", fields)], strict=True):
             require(len(answer) <= 1200, answer[:280])
             warning = answer.splitlines()[0]
-            if not warning.startswith("WARNING:"):
-                require(warning.split()[0] == "complete" or json.loads(answer)["status"] == "complete", answer[:280])
-                row.update(coverage="complete")
-                self.record[name] = "complete"
-                continue
-            require("partial" in warning, warning)
-            self.record[name] = warning
-            row.update(coverage="partial", **{key: int(val) for key, val in re.findall(r"(unresolved|omitted|fields)=(\d+)", warning)})
-            row.update({key: int(val) for key, val in re.findall(r"(producers|readers|existence_checks)=partial\[(\d+)\]", warning)})
+            require(warning.startswith("complete") or (answer.startswith("{") and json.loads(answer)["status"] == "complete"), answer[:280])
+            row.update(coverage="complete")
+            self.record[name] = "complete"
 
     async def edit(self, project: Path) -> list[str]:
         local = self.interface == "tools"
@@ -277,6 +317,7 @@ async def trial(profile: Profile, args: argparse.Namespace, record: dict, temp: 
     interface = record["interface"]
     project = temp / args.repository.name
     copy_inputs(args.repository, project)
+    inventory = JamDaInventory.for_project(project) if args.release else None
     record["vendor_sources_copied"] = sum(1 for _ in (project / "vendor").rglob("*.m"))
     home = temp / "home"
     profile.create_home(home)
@@ -309,16 +350,18 @@ async def trial(profile: Profile, args: argparse.Namespace, record: dict, temp: 
                 await session.initialize()
                 probe = Probe(session, interface, record)
                 record["startup_seconds"] = round(time.perf_counter() - started, 3)
-                await probe.check(args.symbol, args.file, args.release, args.scope)
+                await probe.check(args.symbol, args.file, inventory, args.scope)
                 record["launch"] = check_launch(logfile.read_text(encoding="utf-8", errors="replace"), profile, project)
                 if args.release:
                     changed = await probe.edit(project)
-    if args.release:
-        baseline = project / "matlab/tests/fixtures/hotPathGoldenBaseline.json"
-        original = (args.repository / baseline.relative_to(project)).read_bytes()
-        run_matlab(project, profile.matlab, changed, output / f"{interface}-matlab.log")
-        require(baseline.read_bytes() == original, "Golden fixture changed")
-        record["tests"] = {"golden_unchanged": True, "passed": JAM_DA_TESTS, "failed": 0, "incomplete": 0}
+    if inventory is not None:
+        fixtures = ["matlab/tests/fixtures/hotPathGoldenBaseline.json"]
+        if inventory.multipath:
+            fixtures.append(MULTIPATH_FIXTURE)
+        run_matlab(project, profile.matlab, changed, output / f"{interface}-matlab.log", inventory.tests)
+        for path in fixtures:
+            require((project / path).read_bytes() == (args.repository / path).read_bytes(), f"Golden fixture changed: {path}")
+        record["tests"] = {"golden_unchanged": True, "fixtures": fixtures, "passed": inventory.tests, "failed": 0, "incomplete": 0}
     record["status"] = "passed"
 
 

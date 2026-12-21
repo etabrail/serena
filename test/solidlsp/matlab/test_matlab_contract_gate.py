@@ -328,7 +328,10 @@ def test_matlab_contract_gate_fails_when_build_fails(tmp_path: pathlib.Path, mon
     assert "npm run package" in receipt["failure_reason"]
 
 
-def test_matlab_contract_gate_rejects_artifact_change_during_tests(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("compare_bytes", [False, True])
+def test_matlab_contract_gate_rejects_artifact_change_during_tests(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, compare_bytes: bool
+) -> None:
     """Gate must fail if out/index.js changes while required paired tests are executing."""
     serena_repo, server_repo, _, _ = _create_fake_paired_repos(tmp_path)
     gate = _load_gate_module()
@@ -355,12 +358,19 @@ def test_matlab_contract_gate_rejects_artifact_change_during_tests(tmp_path: pat
         pytest_handler=pytest_mutates_bundle,
     )
 
-    exit_code = gate.main(["--server-repo", str(server_repo), "--receipt", str(receipt_path)])
+    args = ["--server-repo", str(server_repo), "--receipt", str(receipt_path)]
+    if compare_bytes:
+        args.append("--compare-bytes")
+    exit_code = gate.main(args)
     assert exit_code != 0
     receipt = _assert_not_passing_receipt(receipt_path)
+    assert receipt["bundle"]["unchanged"] is False
+    if compare_bytes:
+        assert receipt["comparison"] == "byte-for-byte"
+        assert receipt["serena"]["uv_lock_unchanged"] and receipt["server"]["package_lock_unchanged"]
+        return
     assert receipt["bundle"]["sha256_before"] == hashlib.sha256(fresh_bundle).hexdigest()
     assert receipt["bundle"]["sha256_after"] == hashlib.sha256(mutated_bundle).hexdigest()
-    assert receipt["bundle"]["unchanged"] is False
 
 
 def test_matlab_contract_gate_rejects_source_change_during_tests(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:

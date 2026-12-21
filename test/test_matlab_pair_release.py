@@ -12,7 +12,17 @@ import pytest
 from mcp.types import CallToolResult, TextContent
 
 from scripts import stage_matlab_pair as pair
-from scripts.probe_matlab_pair import CACHE, Probe, check_launch, expected_rename, explain_failure
+from scripts.probe_matlab_pair import (
+    CACHE,
+    INDOOR,
+    MULTIPATH_FIXTURE,
+    JamDaInventory,
+    Probe,
+    check_launch,
+    expected_rename,
+    explain_failure,
+)
+from scripts.qualify_matlab_pair import active_profile
 
 
 def candidate(store: Path, name: str) -> pair.Profile:
@@ -69,6 +79,24 @@ def test_reject_unverified_revision(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     with pytest.raises(RuntimeError, match="verified serena"):
         pair.select(tmp_path, "trial")
     assert not (tmp_path / "active.json").exists()
+
+
+def test_active_profile_follows_the_shared_selector(tmp_path: Path) -> None:
+    profiles = [candidate(tmp_path, name) for name in ("previous", "selected")]
+    for selected in profiles:
+        pair.write_json(tmp_path / "active.json", {"active": selected.name})
+        assert active_profile(tmp_path) == selected
+
+
+def test_release_inventory_matches_current_qualification(tmp_path: Path) -> None:
+    for marker, refs, tests in [(None, 13, 58), (MULTIPATH_FIXTURE, 42, 82), (INDOOR, 84, 111)]:
+        if marker:
+            path = tmp_path / marker
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        inventory = JamDaInventory.for_project(tmp_path)
+        assert sum(inventory.references.values()) == refs
+        assert inventory.tests == tests
 
 
 def test_check_active_launch(tmp_path: Path) -> None:

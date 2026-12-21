@@ -36,11 +36,15 @@ $python = "$pair\serena\.venv\Scripts\python.exe"
 Keep the two checkouts and their dependencies in this directory.
 The executable refers to its local Python environment.
 The server needs its MATLAB handlers and installed Node dependencies.
+Use `--compare-bytes` on the contract check to compare the full bundle
+and lockfiles in memory. The receipt records whether each file stayed unchanged.
 Review the test summary for skips. Inspect `paired.json` and `live.json`.
 The release probe uses the tracked files as they exist on disk.
 It creates two temporary projects with separate Serena homes.
 It checks compiler navigation, answer budgets and the exact edit sets.
-It runs 58 tests in each copy and checks the golden fixture.
+It uses the same compiler and test inventory as the qualification runner.
+For Phase 5 it requires 84 references, 111 passing MATLAB tests per copy
+and unchanged contents for both golden fixtures.
 Review the listed documentation references before a real public rename.
 A failed trial retains its working directory. See the failure entry and logs.
 
@@ -117,7 +121,10 @@ npm.cmd --prefix $server run package
 ```
 
 To compare a staged release, omit `--server`.
-Pass its `profile.json` with `--profile`. The default profile is `r2-v54`.
+Pass its `profile.json` with `--profile`. Omit both options to verify the
+active installation through the shared selector. Each active trial uses a
+private copy of the selected configuration and requires strict coverage.
+The runner checks the selected release before and after the matrix.
 Use `--jobs 1` for timing. The runner launches each session with an isolated
 Serena home. It leaves the active selector unchanged.
 Repeat `--project`, `--case` or `--interface` to choose a subset.
