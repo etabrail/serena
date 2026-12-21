@@ -76,6 +76,16 @@ def require(ok: bool, message: str) -> None:
         raise RuntimeError(message)
 
 
+def complete_field_answer(answer: str) -> bool:
+    """Read the coverage status from a full, labelled or budget-limited field result."""
+    heading, _, body = answer.partition("\n")
+    if heading in ("Field-path usage counts per file:", "Compact field-path usages:", "Compact struct shape (sites omitted):"):
+        answer = body
+    if answer.startswith("{"):
+        return json.loads(answer)["status"] == "complete"
+    return answer.partition(" ")[0] == "complete"
+
+
 def snapshot(project: Path) -> dict[str, bytes]:
     """Capture project inputs, including the golden fixture and documentation."""
     return {
@@ -241,8 +251,7 @@ class Probe:
         )
         for row, (name, answer) in zip(self.record["operations"][-2:], [("shape", shape), ("fields", fields)], strict=True):
             require(len(answer) <= 1200, answer[:280])
-            warning = answer.splitlines()[0]
-            require(warning.startswith("complete") or (answer.startswith("{") and json.loads(answer)["status"] == "complete"), answer[:280])
+            require(complete_field_answer(answer), answer[:280])
             row.update(coverage="complete")
             self.record[name] = "complete"
 

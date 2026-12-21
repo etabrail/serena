@@ -39,7 +39,8 @@ The server needs its MATLAB handlers and installed Node dependencies.
 Use `--compare-bytes` on the contract check to compare the full bundle
 and lockfiles in memory. The receipt records whether each file stayed unchanged.
 Review the test summary for skips. Inspect `paired.json` and `live.json`.
-The release probe uses the tracked files as they exist on disk.
+Use a clean checkout of the qualified commit for the release probe.
+The probe copies tracked files as they exist on disk. It skips untracked files.
 It creates two temporary projects with separate Serena homes.
 It checks compiler navigation, answer budgets and the exact edit sets.
 It uses the same compiler and test inventory as the qualification runner.

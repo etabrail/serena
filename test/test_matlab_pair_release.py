@@ -19,6 +19,7 @@ from scripts.probe_matlab_pair import (
     JamDaInventory,
     Probe,
     check_launch,
+    complete_field_answer,
     expected_rename,
     explain_failure,
 )
@@ -97,6 +98,16 @@ def test_release_inventory_matches_current_qualification(tmp_path: Path) -> None
         inventory = JamDaInventory.for_project(tmp_path)
         assert sum(inventory.references.values()) == refs
         assert inventory.tests == tests
+
+
+def test_budgeted_field_answers_preserve_coverage() -> None:
+    label = "Field-path usage counts per file:\n"
+    body = '{"status":"complete","unresolved_candidate_count":0}'
+    assert complete_field_answer(label + body)
+    assert complete_field_answer(body)
+    assert complete_field_answer("complete fields=333 unresolved=0")
+    assert not complete_field_answer(label + '{"status":"partial","unresolved_candidate_count":1}')
+    assert not complete_field_answer("WARNING: partial\n" + body)
 
 
 def test_check_active_launch(tmp_path: Path) -> None:
