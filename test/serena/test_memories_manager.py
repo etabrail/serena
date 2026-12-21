@@ -305,6 +305,15 @@ class TestSaveAndEditMemoryAreAtomic:
 
         assert fs_manager.load_memory("notes") == "original notes" * 20
 
+    @pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+    def test_edit_memory_keeps_existing_newlines(self, fs_manager: MemoryManager, newline: bytes) -> None:
+        _write(fs_manager, "notes", "initial")
+        path = fs_manager.get_memory_file_path("notes")
+        content = newline.join((b"unchanged", b"aa.dbToPower", b""))
+        path.write_bytes(content)
+        fs_manager.edit_memory("notes", "dbToPower", "dbRatioToPower", "literal", False, False)
+        assert path.read_bytes() == content.replace(b"dbToPower", b"dbRatioToPower")
+
     def test_edit_memory_preserves_prior_content_on_interrupted_write(self, fs_manager: MemoryManager, monkeypatch) -> None:
         _write(fs_manager, "notes", "the original needle is here" * 20)
         self._install_crashing_fdopen(monkeypatch)

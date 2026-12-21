@@ -401,6 +401,51 @@ def test_runtime_matlab_navigation_coverage(tmp_path: pathlib.Path, operation: s
         ls.stop()
 
 
+def test_runtime_matlab_private_helper(tmp_path: pathlib.Path) -> None:
+    """Keep a private helper's callers inside its folder and reject destructive edits."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    root = tmp_path / "repo"
+    helper = "function y = estimate(x)\n    y = x + 1;\nend\n"
+    sources = {
+        "fit/private/estimate.m": helper,
+        "fit/direct.m": "function y = direct(x)\n    y = estimate(x);\nend\n",
+        "fit/indirect.m": "function y = indirect(x)\n    y = cellfun(@estimate, x);\nend\n",
+        "other/private/estimate.m": helper,
+        "other/caller.m": "function y = caller(x)\n    y = estimate(x);\nend\n",
+    }
+    for name, text in sources.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_bytes(text.encode())
+    ls, _ = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload={
+            "workspaceRootUri": root.as_uri(),
+            "indexWorkspace": True,
+            "files": [{"uri": (root / name).as_uri(), "source": text, "lifecycleState": "closed"} for name, text in sources.items()],
+            "pathMap": {},
+        },
+        stdio_harness=harness,
+        server_package_json=package,
+    )
+    try:
+        ls.start()
+        api = _make_navigation_api(ls)
+        target = "fit/private/estimate.m"
+        refs = api.find_referencing_symbols("estimate", target, require_complete=True)
+        assert [(pathlib.Path(ref.get_relative_path()).as_posix(), ref.line) for ref in refs.references] == [
+            ("fit/direct.m", 1),
+            ("fit/indirect.m", 1),
+        ]
+        assert "Cannot safely delete" in api.safe_delete_symbol("estimate", target)
+        assert "Cannot safely rename" in api.rename_symbol("estimate", target, "otherEstimate")
+        for name, text in sources.items():
+            assert (root / name).read_bytes() == text.encode()
+        assert not (root / "fit/private/otherEstimate.m").exists()
+    finally:
+        ls.stop()
+
+
 def test_runtime_matlab_reference_files(tmp_path: pathlib.Path) -> None:
     """Keep reference sites in source order and render each site under its physical owner."""
     _, harness, package = _resolve_server_repo_and_harness()

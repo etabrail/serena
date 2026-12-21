@@ -410,9 +410,10 @@ class MemoryManager:
             raise FileNotFoundError(f"Memory {name} not found.")
         with open(memory_file_path, encoding=self._encoding) as f:
             original_content = f.read()
+            newline = f.newlines if isinstance(f.newlines, str) else None
         replacer = ContentReplacer(mode=mode, allow_multiple_occurrences=allow_multiple_occurrences, regex_multiline=regex_multiline)
         updated_content = replacer.replace(original_content, needle, repl)
-        write_file_atomic(str(memory_file_path), updated_content, encoding=self._encoding)
+        write_file_atomic(str(memory_file_path), updated_content, encoding=self._encoding, newline=newline)
         return f"Memory {name} edited successfully."
 
     def validate_referential_integrity(

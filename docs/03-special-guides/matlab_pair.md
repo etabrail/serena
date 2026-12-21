@@ -40,7 +40,7 @@ Review the test summary for skips. Inspect `paired.json` and `live.json`.
 The release probe uses the tracked files as they exist on disk.
 It creates two temporary projects with separate Serena homes.
 It checks compiler navigation, answer budgets and the exact edit sets.
-It runs 57 tests in each copy and checks the golden fixture.
+It runs 58 tests in each copy and checks the golden fixture.
 Review the listed documentation references before a real public rename.
 A failed trial retains its working directory. See the failure entry and logs.
 
@@ -76,6 +76,218 @@ A file result establishes coverage for that file only.
 Use `--output` to keep each trial's logs separate.
 The probe copies tracked MATLAB sources, JSON, project settings, memories and README.
 Check the project's vendor exclusions before interpreting workspace counts.
+
+## Qualify MATLAB development tasks
+
+Run `scripts/qualify_matlab_pair.py` for development. The default projects
+are `jam-da`, `jam-ba-toy` and `resell-mattress`. Select `--project jam-ba`
+explicitly for the full calibration integration run. Keep
+`scripts/probe_matlab_pair.py` for the release check.
+
+The qualification runner uses Windows, a verified profile, Git, uv,
+`matlab-mcp-server` and the MATLAB products that each project needs.
+Use the development checkout's Python environment for the driver.
+Keep the three Git checkouts under the same root. Preserve the toy's history
+so the runner can replay the parent of `reuse unified-tail bin scores`.
+To restore a missing checkout, run `git clone .\jam-ba-toy.bundle C:\wrk\github\jam-ba-toy`
+from the bundle directory.
+
+The toy uses empirical ranks and small arrays. It reproduces the selected
+calibration callers, private functions, dynamic startup paths and edits.
+It does not measure large-workspace performance or production signal quality.
+The runner builds an independent reference tree from `reference/**/*.m.in`
+in each bound trial. It passes both roots to the server through
+`MATLAB_LSP_BATCH_INPUTS`. The server reads the startup files as text.
+The historical baseline runs the reference worker. A separate MATLAB process
+runs the production worker after the edit. Both processes check the loaded file.
+
+The following example uses sibling development checkouts. Package the server
+once. Use a new output directory each time. The first run checks only the toy.
+The second run checks navigation in all three projects. The last run checks
+all applicable cases.
+
+```powershell
+$server = (Resolve-Path ..\MATLAB-language-server).Path
+$py = (Resolve-Path .venv\Scripts\python.exe).Path
+$root = 'C:\wrk\github'
+npm.cmd --prefix $server run package
+& $py scripts\qualify_matlab_pair.py --root $root --server $server --output tmp\toy-01 --project jam-ba-toy --repeats 1 --jobs 4
+& $py scripts\qualify_matlab_pair.py --root $root --server $server --output tmp\trace-01 --case trace --repeats 1
+& $py scripts\qualify_matlab_pair.py --root $root --server $server --output tmp\matrix-01 --repeats 3
+```
+
+To compare a staged release, omit `--server`.
+Pass its `profile.json` with `--profile`. The default profile is `r2-v54`.
+Use `--jobs 1` for timing. The runner launches each session with an isolated
+Serena home. It leaves the active selector unchanged.
+Repeat `--project`, `--case` or `--interface` to choose a subset.
+Both `tools` and `REPL` run by default.
+
+| Case | Required evidence |
+| --- | --- |
+| `trace` | Resolve the qualified name twice. Collect diagnostics, callers and outgoing calls. Check the private helper in each calibration project. For the toy, distinguish the two private files and resolve both replay routes. |
+| `unbound` | Omit the toy worker inputs. Require strict public and private reference queries to refuse both startup sites. Verify that the checkout stays unchanged. |
+| `fields` | Check the CFO default and each override in `jam-da`. Verify the source positions. Compare the returned scenario at depths two and eight. Check the nested paths against each golden compile case. |
+| `local` | Check the original sites. Rename the helper. Verify its new sites and the exact file contents. |
+| `refuse` | Request deletion of the in-use helper. Require all blocking lines and an unchanged checkout. |
+| `public` | Check the file move, README and two memories in `jam-da`. In `resell-mattress` check the semantic callers, cache filename, help example and README. Require the cache to find the moved file. |
+| `historical` | Start at the parent of the selected change. Replay the integer conversion in `jam-da`, the MATLAB IRR fix in `resell-mattress` and prepared bin handling in each calibration project. |
+
+The calibration replay verifies the public callers, local helper, private helper
+and outgoing calls before and after editing `finalize.m`. It reproduces the
+conversion failure first. It compares the raw and prepared results for thick,
+thin and empty bins. The toy runs all 20 tests after each edit.
+
+### Full jam-ba integration
+
+Use the real project when you need the production data, workspace size or
+integration suite. Set `JAM_BA_REFERENCE_ROOT` to a clean, independent
+`jam-oleg-iq` checkout at the commit in `third_party/jam-oleg-iq-hybrid.lock.json`.
+The development runner verifies the commit and working tree before it supplies
+the inputs. Set `JAM_BA_FROZEN_STAGE5` for `TestFollowupStudy/memoryLoadOrder`.
+The toy requires neither variable.
+
+```powershell
+$env:JAM_BA_FROZEN_STAGE5 = 'C:\wrk\jam-ba-artifacts\stage5'
+$env:JAM_BA_REFERENCE_ROOT = 'C:\wrk\github\jam-oleg-iq'
+& $py scripts\qualify_matlab_pair.py --root $root --server $server --output tmp\integration-01 --project jam-ba --repeats 1
+```
+
+The historical jam-ba suite includes three Unix symlink tests.
+MATLAB skips those tests on Windows. The runner requires every test to pass.
+Inspect `matlab_results.incomplete` before interpreting a failed trial.
+
+### Check jam-da fields
+
+The `jam-da` check compares the role, file, zero-based position and match type
+of each field site. At depth eight, it checks every path in the golden compile
+outputs. It also checks that each unconditional path exists in every output.
+This check can expose a missed producer. It cannot establish complete coverage
+of dynamic fields or their consumers. Both queries must pass the strict check.
+
+The depth-eight query requests up to three producers, three readers and two
+existence checks per field. The runner checks six paths with small site sets.
+It compares each total and each source position with the expected values.
+Inspect `consumer-paths.json` for the links from configuration and compiler
+values to the generator and compiler tests. A partial status still blocks
+the operation even when these links match. A name from an unknown input or
+deserialized value can still refer to other fields.
+
+Check the JSON encoder and `verifyScenarioParity` for each path. The parity
+loop uses the expected names only after the sorted field sets match. The
+server links each read to the enumeration of the corresponding input. It
+requires both sites for every produced path before it closes a recursive
+traversal. Six optional parameter paths have readers only. The golden
+cases supply no values for them.
+
+The shape sample shows at most three readers of `blockSinrDb`. The runner
+checks the full list in `block-sinr-sites.txt`. The initial scenario has four
+readers. The multipath scenario has 13. See `codec-links.json` for 44 more
+paths in the channel and waveform metadata. The runner checks both recursive
+readers and their enumerations. It checks both channel constructors when
+either one can supply the value.
+
+The runner queries the value inside the cache-hit branch in `iqRrcChain`
+and `iqWaveform`. It checks
+the eight chain members and the ten waveform members against the assignments
+on a miss. See `cache-origins.json` for the producer positions. A matching
+namespace identifies possible values. When the server recognizes the exact
+tuple comparison, it excludes incompatible classes, dimensions, real or
+complex storage and values. Unknown components retain all possible matches.
+The server can trace an early return on a hit to the sole indexed writer
+for that namespace. It requires the same key variable on the miss path and
+paired key and value operations in the store. This proof applies to the
+guarded result in the indexed workspace. Before the guard, the raw lookup
+can include misses and values retained from an earlier session. The server
+regression tests require the raw lookup to stay partial.
+
+The server also follows static `get` and `put` methods that use the same
+private persistent handle. It verifies the empty store, tuple lookup,
+payload slot and success branch. It tracks the published values by
+namespace and tuple. Each guarded cache query must pass its own strict
+check for both producers and consumers.
+
+The runner selects the Phase 2 inventory when the checkout contains
+`matlab/tests/fixtures/multipathGoldenBaseline.json`. The previous inventory
+checks 16 sites for `cfoMaxCyclesPerSample`. Phase 2 checks 30 sites for
+`cfoMaxCyclesPerSymbol`, 285 scenario paths and 42 jammer metadata origins.
+If the multipath checkout also has `matlab/tests/TestChannelIndoorWlan.m`,
+the runner uses the Phase 5 inventory. It requires 40 CFO sites, 333 paths,
+255 paths with producers, 42 jammer metadata origins and 111 current tests.
+It compares both golden fixture sets with the producer tree.
+
+The strict depth-two probe must refuse the truncated view. Its diagnostic
+must have no unresolved candidates, coverage causes or field limit. The
+server can inspect up to eight levels to prove recursive reads before it
+limits the display. The separate depth-eight query allows 500,000 characters
+on each interface. It must return a complete tree without truncation.
+Every required usage and shape query must pass the strict check.
+
+The server shares the graph for requested outputs at each call site. It
+stores one consumer edge directly until a second edge is needed. Shape
+analysis stops at 100,000 consumer visits or 40,000 producer visits. A
+recursive visitor must account for each reachable field and its check.
+The server excludes a conditional field only if it can prove that no
+argument from this output supplies the field to the visitor.
+
+The IRR replay checks the failure on the historical inputs before editing.
+It runs the historical tests on the edited copy. It compares four results
+with the Python implementation in a separate checkout of the current revision.
+That checkout stays outside the language server workspace.
+
+Private function lookup uses the caller directory. A reference result can
+identify private helpers even when rename and deletion remain unsupported.
+Inspect `diagnostic_references` for confirmed sites and unresolved candidates.
+The candidate list can be a sample. Use the total for the coverage decision.
+
+The driver checks committed source files in temporary clones.
+It ignores pending edits in the project under test.
+It creates MATLAB project settings only in clones that lack them.
+For eligible edits, it calls `check_matlab_code`, checks MATLAB bindings,
+runs focused tests and runs the full suite.
+The mixed-language check also runs pytest and compares four IRR values.
+After successful tests the runner compares the files again, including golden fixtures.
+
+Read `summary.json` and `comparison.json` first.
+Check each `result.json`, `changes.diff` and the corresponding logs.
+The runner exits with a nonzero code for blocked work, a preflight alone,
+failed checks or divergent results. A successful refusal has `outcome=refused`.
+Keep that result separate from a completed edit.
+The driver checks scripted actions. It does not certify autonomous tool selection.
+
+### Require complete coverage
+
+Set `require_complete=True` on `find_symbol`, `find_referencing_symbols`,
+`find_implementations`, `find_outgoing_calls`, `find_field_path_usages` and
+`get_struct_shape` for required queries. MCP tools and `s.lsp` use the
+same check. For example, the following query requests the callers of the
+local cache helper.
+
+```python
+refs = s.lsp.find_referencing_symbols(
+    name_path="findKeyIndex",
+    relative_path="matlab/src/+aa/+internal/cache.m",
+    require_complete=True,
+)
+```
+
+The check uses the typed analysis result before formatting it.
+It rejects partial and unsupported analysis.
+For structure queries it also rejects depth and field limits.
+The check applies to the requested scope. A successful file search cannot
+establish workspace coverage. A shorter display can omit sites from a complete
+analysis. Retrieve the necessary sites before editing.
+
+On `IncompleteCoverageError`, stop the dependent operation.
+Repeat the original query without the flag only to diagnose the limitation.
+Keep its scope intact. Resume only after a complete result on the current
+source. Respect rename and deletion refusals. Do not substitute a text edit.
+After a write, inspect the diff and repeat the required queries on the new state.
+If synchronization fails after a commit, reopen the session and inspect the
+changed files before taking any further action.
+
+The flag defaults to false for existing clients. It provides a query check.
+It does not lock independent editing tools or shell access.
 
 ## Roll back
 

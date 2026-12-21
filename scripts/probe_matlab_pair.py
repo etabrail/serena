@@ -29,6 +29,7 @@ from scripts.stage_matlab_pair import Profile, revision, write_json
 COMPILER = "matlab/src/+aa/+scenario/compile.m"
 CACHE = "matlab/src/+aa/+internal/cache.m"
 POWER = "matlab/src/+aa/dbToPower.m"
+JAM_DA_TESTS = 58
 
 
 def require(ok: bool, message: str) -> None:
@@ -58,7 +59,7 @@ def expected_rename(before: dict[str, bytes], local: bool) -> dict[str, bytes]:
             counts[path] = count
             expected.pop(path)
             expected[path.replace(old, new)] = content.replace(old.encode(), new.encode())
-    require((len(counts), sum(counts.values())) == ((1, 3) if local else (8, 20)), f"Review source changes first: {counts}")
+    require((len(counts), sum(counts.values())) == ((1, 3) if local else (7, 20)), f"Review source changes first: {counts}")
     return expected
 
 
@@ -68,7 +69,12 @@ def run_matlab(project: Path, matlab: str, changed: list[str], log: Path) -> Non
     for filename in changed:
         name = ".".join(p.lstrip("+") for p in Path(filename).with_suffix("").parts[2:])
         commands.append(f"assert(strcmpi(which('{name}'),fullfile(pwd,'{filename.replace('/', os.sep)}')),'{name}');")
-    commands += ["results=runtests('matlab/tests');", "assert(numel(results)==57);", "assertSuccess(results);", "disp('57/57 passed');"]
+    commands += [
+        "results=runtests('matlab/tests');",
+        f"assert(numel(results)=={JAM_DA_TESTS});",
+        "assertSuccess(results);",
+        f"disp('{JAM_DA_TESTS}/{JAM_DA_TESTS} passed');",
+    ]
     with log.open("w", encoding="utf-8") as output:
         subprocess.run(
             [str(Path(matlab) / "bin/matlab.exe"), "-wait", "-batch", " ".join(commands)],
@@ -77,6 +83,10 @@ def run_matlab(project: Path, matlab: str, changed: list[str], log: Path) -> Non
             stderr=subprocess.STDOUT,
             check=True,
         )
+
+
+class IncompleteAnalysis(RuntimeError):
+    """The strict Serena API rejected a required query."""
 
 
 class Probe:
@@ -93,7 +103,8 @@ class Probe:
         if self.interface == "REPL" and method != "initial_instructions":
             body = ", ".join(f"{key}={value!r}" for key, value in params.items())
             tool = "serena_repl"
-            args = {"session": self.session_id, "code": f"s.lsp.{method}({body})"}
+            facade = {"search_for_pattern": "fs", "read_memory": "mem", "edit_memory": "mem", "replace_content": "edit"}.get(method, "lsp")
+            args = {"session": self.session_id, "code": f"s.{facade}.{method}({body})"}
         start = time.perf_counter()
         reply = await self.session.call_tool(tool, args)
         text = "\n".join(part.text for part in reply.content if isinstance(part, TextContent))
@@ -107,6 +118,8 @@ class Probe:
             row["budget"] = params["max_answer_chars"]
         self.record["operations"].append(row)
         print(self.interface, row, flush=True)
+        if params.get("require_complete") and "IncompleteCoverageError:" in text and not text.startswith(("{", "[")):
+            raise IncompleteAnalysis(text[text.rindex("IncompleteCoverageError:") :].splitlines()[0])
         require(not reply.is_error and not text.startswith(("Exception:", "Error executing tool", "Traceback")), text[:500])
         return text
 
@@ -166,27 +179,32 @@ class Probe:
         }
         require(self.record["outgoing"] == {"coverage": "complete", "workspace": 7, "external": 3}, str(self.record["outgoing"]))
         self.record["operations"][-1].update(self.record["outgoing"])
-        if self.interface == "tools":
-            shape = await self.call(
-                "get_struct_shape",
-                relative_path=COMPILER,
-                regex=r"function (scenario) = compile\(",
-                site_mode="counts",
-                max_depth=2,
-                max_answer_chars=1200,
-            )
-            fields = await self.call(
-                "find_field_path_usages",
-                relative_path="matlab/config/iqScenarioConfig.m",
-                regex=r"cfg\.channel\.(cfoMaxCyclesPerSample) =",
-                max_answer_chars=1200,
-            )
-            for row, (name, answer) in zip(self.record["operations"][-2:], [("shape", shape), ("fields", fields)], strict=True):
-                require(answer.startswith("WARNING:") and "partial" in answer and len(answer) <= 1200, answer[:280])
-                warning = answer.splitlines()[0]
-                self.record[name] = warning
-                row.update(coverage="partial", **{key: int(val) for key, val in re.findall(r"(unresolved|omitted|fields)=(\d+)", warning)})
-                row.update({key: int(val) for key, val in re.findall(r"(producers|readers|existence_checks)=partial\[(\d+)\]", warning)})
+        shape = await self.call(
+            "get_struct_shape",
+            relative_path=COMPILER,
+            regex=r"function (scenario) = compile\(",
+            site_mode="counts",
+            max_depth=2,
+            max_answer_chars=1200,
+        )
+        fields = await self.call(
+            "find_field_path_usages",
+            relative_path="matlab/config/iqScenarioConfig.m",
+            regex=r"cfg\.channel\.(cfoMaxCyclesPerSample) =",
+            max_answer_chars=1200,
+        )
+        for row, (name, answer) in zip(self.record["operations"][-2:], [("shape", shape), ("fields", fields)], strict=True):
+            require(len(answer) <= 1200, answer[:280])
+            warning = answer.splitlines()[0]
+            if not warning.startswith("WARNING:"):
+                require(warning.split()[0] == "complete" or json.loads(answer)["status"] == "complete", answer[:280])
+                row.update(coverage="complete")
+                self.record[name] = "complete"
+                continue
+            require("partial" in warning, warning)
+            self.record[name] = warning
+            row.update(coverage="partial", **{key: int(val) for key, val in re.findall(r"(unresolved|omitted|fields)=(\d+)", warning)})
+            row.update({key: int(val) for key, val in re.findall(r"(producers|readers|existence_checks)=partial\[(\d+)\]", warning)})
 
     async def edit(self, project: Path) -> list[str]:
         local = self.interface == "tools"
@@ -300,7 +318,7 @@ async def trial(profile: Profile, args: argparse.Namespace, record: dict, temp: 
         original = (args.repository / baseline.relative_to(project)).read_bytes()
         run_matlab(project, profile.matlab, changed, output / f"{interface}-matlab.log")
         require(baseline.read_bytes() == original, "Golden fixture changed")
-        record["tests"] = {"golden_unchanged": True, "passed": 57, "failed": 0, "incomplete": 0}
+        record["tests"] = {"golden_unchanged": True, "passed": JAM_DA_TESTS, "failed": 0, "incomplete": 0}
     record["status"] = "passed"
 
 

@@ -1579,6 +1579,17 @@ def _is_not_low_level(symbol: LanguageServerSymbol) -> bool:
     return not symbol.is_low_level()
 
 
+class IncompleteCoverageError(ValueError):
+    """Prevent a dependent operation from using incomplete evidence as a successful lookup."""
+
+    @classmethod
+    def check(cls, operation: str, status: str, *, truncated: bool = False) -> None:
+        if status != "complete":
+            raise cls(f"{operation} coverage is {status}. Inspect the evidence without require_complete before retrying.")
+        if truncated:
+            raise cls(f"{operation} was truncated by an analysis limit. Inspect the full result before editing.")
+
+
 class LspApi(FacadeApi):
     FILE_LEVEL_DIAGNOSTIC_BUCKET = "<file>"
     """the name path under which diagnostics that cannot be mapped to a symbol are grouped"""
@@ -1793,6 +1804,7 @@ class LspApi(FacadeApi):
         substring_matching: bool = False,
         max_matches: int = -1,
         max_answer_chars: int = -1,
+        require_complete: bool = False,
     ) -> LspSymbolCollection:
         """
         Finds symbols and code entities (classes, methods, etc.) based on the given name path pattern.
@@ -1817,6 +1829,7 @@ class LspApi(FacadeApi):
         "pkg.Widget.get.Prop"); returned results retain their physical file-local `name_path` alongside
         an optional `qualified_name`.
 
+        :param require_complete: Raise on partial or unsupported analysis within the requested scope.
         :param name_path_pattern: the name path matching pattern (see above)
         :param depth: depth up to which descendants shall be retrieved (e.g. use 1 to also retrieve immediate children;
             for the case where the symbol is a class, this will return its methods).
@@ -1857,6 +1870,8 @@ class LspApi(FacadeApi):
             depth=depth,
             include_body=include_body,
         )
+        if require_complete:
+            IncompleteCoverageError.check("find_symbol", query_result.coverage.status)
         symbols = query_result.symbols
         warning = self._format_symbol_query_completeness_warning(query_result)
 
@@ -1917,6 +1932,7 @@ class LspApi(FacadeApi):
         include_kinds: Sequence[int] = (),
         exclude_kinds: Sequence[int] = (),
         max_answer_chars: int = -1,
+        require_complete: bool = False,
     ) -> LspReferenceCollection:
         """
         Finds references to the symbol at the given `name_path`.
@@ -1927,6 +1943,7 @@ class LspApi(FacadeApi):
         symbol. The display gives separate counts, repository-relative paths, and 0-based UTF-16 ranges.
         ``include_kinds`` and ``exclude_kinds`` filter only ``references``. Search coverage stays unchanged.
 
+        :param require_complete: Raise on partial or unsupported analysis within the requested scope.
         :param name_path: name path of the symbol
         :param relative_path: the relative path to the file containing the symbol for which to find references.
         :param include_kinds: (optional) limits confirmed results to the given LSP symbol kinds (integers, i.e. values of `SymbolKind`)
@@ -1947,6 +1964,8 @@ class LspApi(FacadeApi):
             exclude_kinds=self._parse_kinds(exclude_kinds),
         )
 
+        if require_complete:
+            IncompleteCoverageError.check("find_referencing_symbols", ref_result.coverage.status)
         references = ref_result.references
         contents_around_references = self._retrieve_reference_contexts(references)
         renderer = LspReferenceCollectionRenderer(self._agent, max_answer_chars, self.references_grouper_)
@@ -1968,10 +1987,12 @@ class LspApi(FacadeApi):
         include_kinds: Sequence[int] = (),
         exclude_kinds: Sequence[int] = (),
         max_answer_chars: int = -1,
+        require_complete: bool = False,
     ) -> LspSymbolCollection:
         """
         Finds implementations of the symbol at the given `name_path`.
 
+        :param require_complete: Raise on partial or unsupported analysis within the requested scope.
         :param name_path: the symbol's name path
         :param relative_path: the relative path to the file containing the symbol for which to find implementations.
             Note that here you can't pass a directory but must pass a file.
@@ -1992,6 +2013,8 @@ class LspApi(FacadeApi):
             include_kinds=self._parse_kinds(include_kinds),
             exclude_kinds=self._parse_kinds(exclude_kinds),
         )
+        if require_complete:
+            IncompleteCoverageError.check("find_implementations", impl_result.coverage.status)
         symbols = impl_result.symbols
         output_params = SymbolOutputParams(kind=True, relative_path=True, body_location=True, include_info=include_info)
         renderer = LspSymbolCollectionRenderer(self._agent, max_answer_chars, output_params)
@@ -2133,6 +2156,7 @@ class LspApi(FacadeApi):
         containing_symbol_name_path: str | None = None,
         include_snippets: bool = False,
         max_answer_chars: int = -1,
+        require_complete: bool = False,
     ) -> LspFieldPathUsages:
         r"""
         Finds cross-file struct field-path producers, readers, and existence checks for the field access matched by `regex`.
@@ -2148,6 +2172,7 @@ class LspApi(FacadeApi):
         to ``site_contexts``; occurrences reference that table with ``context_id``. Expanding both display-only tables
         reproduces the ordinary detailed occurrence data without changing the Python result or transport.
 
+        :param require_complete: Raise on partial or unsupported analysis within the requested scope.
         :param relative_path: the relative path to the source file containing the struct field access to trace.
         :param regex: a regular expression with one capturing group matching the target field segment (or literal key).
             Uses Python syntax with MULTILINE and DOTALL flags enabled.
@@ -2175,6 +2200,8 @@ class LspApi(FacadeApi):
             )
             result = symbol_retriever.find_field_path_usages(target, include_snippets=include_snippets)
 
+        if require_complete:
+            IncompleteCoverageError.check("find_field_path_usages", result.status)
         renderer = LspFieldPathUsagesRenderer(self._agent, max_answer_chars)
         return LspFieldPathUsages(result, renderer)
 
@@ -2188,6 +2215,7 @@ class LspApi(FacadeApi):
         *,
         site_mode: StructShapeSiteMode,
         max_answer_chars: int = -1,
+        require_complete: bool = False,
     ) -> LspStructShape:
         r"""
         Returns the cross-file produced and consumed struct field shape (nested field tree) for the
@@ -2199,6 +2227,7 @@ class LspApi(FacadeApi):
         Field count describes the returned tree. Field and depth limits are reported separately.
         Coverage causes identify production or consumption limits separately from filtered sites.
 
+        :param require_complete: Raise on partial, unsupported or truncated analysis within the requested scope.
         :param relative_path: the relative path to the source file containing the struct reference.
         :param regex: a regular expression with one capturing group matching the target struct variable
             or prefix field segment. Uses Python syntax with MULTILINE and DOTALL flags enabled.
@@ -2236,6 +2265,10 @@ class LspApi(FacadeApi):
                 containing_symbol_name_path=containing_symbol_name_path,
             )
             result = symbol_retriever.get_struct_shape(target, max_depth=max_depth, site_mode=site_mode)
+        if require_complete:
+            IncompleteCoverageError.check(
+                "get_struct_shape", result.status, truncated=result.truncated_by_depth or result.truncated_by_field_limit
+            )
         renderer = LspStructShapeRenderer(self._agent, max_answer_chars)
         return LspStructShape(result, renderer)
 
@@ -2247,11 +2280,13 @@ class LspApi(FacadeApi):
         name_path: str | None = None,
         include_external: bool = False,
         max_answer_chars: int = -1,
+        require_complete: bool = False,
     ) -> LspOutgoingCalls:
         """
         Finds depth-1 outgoing calls made by an explicit named callable (``caller_kind="name"``)
         or script file (``caller_kind="script"``) in ``relative_path``.
 
+        :param require_complete: Raise on partial or unsupported analysis within the requested scope.
         :param relative_path: the relative path to the file containing the caller.
         :param caller_kind: explicit caller kind, either ``"name"`` or ``"script"``.
         :param name_path: required non-blank name path when ``caller_kind="name"``; must be ``None``
@@ -2282,6 +2317,8 @@ class LspApi(FacadeApi):
             caller_kind=caller_kind,
             name_path=name_path,
         )
+        if require_complete:
+            IncompleteCoverageError.check("find_outgoing_calls", result.status)
         renderer = LspOutgoingCallsRenderer(self._agent, max_answer_chars)
         return LspOutgoingCalls(result, renderer, include_external=include_external)
 

@@ -226,6 +226,9 @@ def test_find_referencing_symbols_partial_zero_confirmed_exposes_typed_result_an
 
     refs = api.find_referencing_symbols("sharedFn", relative_path="matlab/src/sharedFn.m")
 
+    with pytest.raises(ValueError, match="find_referencing_symbols coverage is partial"):
+        api.find_referencing_symbols("sharedFn", relative_path="matlab/src/sharedFn.m", require_complete=True)
+
     # retain typed evidence independently of the number of confirmed matches
     assert len(refs) == 0
     assert refs.references == []

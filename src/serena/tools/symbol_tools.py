@@ -94,6 +94,7 @@ class FindSymbolTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         substring_matching: bool = False,
         max_matches: int = -1,
         max_answer_chars: int = -1,
+        require_complete: bool = False,
     ) -> str:
         """
         Finds symbols and code entities (classes, methods, etc.) based on the given name path pattern.
@@ -117,6 +118,7 @@ class FindSymbolTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         "aa.scenario.compile/buildResult", "pkg.Widget.helper", or "pkg.Widget.get.Prop"); returned results
         retain their physical file-local `name_path` alongside an optional `qualified_name` when applicable.
 
+        :param require_complete: Raise on partial or unsupported analysis within the requested scope.
         :param name_path_pattern: the name path matching pattern (see above)
         :param depth: depth up to which descendants shall be retrieved (e.g. use 1 to also retrieve immediate children;
             for the case where the symbol is a class, this will return its methods).
@@ -152,6 +154,7 @@ class FindSymbolTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
                 substring_matching=substring_matching,
                 max_matches=max_matches,
                 max_answer_chars=max_answer_chars,
+                require_complete=require_complete,
             )
             .represent()
         )
@@ -179,6 +182,7 @@ class FindReferencingSymbolsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         include_kinds: list[int] = [],  # noqa: B006
         exclude_kinds: list[int] = [],  # noqa: B006
         max_answer_chars: int = -1,
+        require_complete: bool = False,
     ) -> str:
         """
         Finds references to the symbol at the given ``name_path``. Each referencing symbol includes a short code snippet.
@@ -187,6 +191,7 @@ class FindReferencingSymbolsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         ranges, reasons, and failed or skipped files within the output limit.
         ``include_kinds`` and ``exclude_kinds`` filter only the referencing symbols. Search coverage stays unchanged.
 
+        :param require_complete: Raise on partial or unsupported analysis within the requested scope.
         :param name_path: name path of the symbol
         :param relative_path: the relative path to the file containing the symbol for which to find references.
         :param include_kinds: (optional) limits confirmed results to the given LSP symbol kinds (integers)
@@ -197,7 +202,12 @@ class FindReferencingSymbolsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         return (
             self._api()
             .find_referencing_symbols(
-                name_path, relative_path, include_kinds=include_kinds, exclude_kinds=exclude_kinds, max_answer_chars=max_answer_chars
+                name_path,
+                relative_path,
+                include_kinds=include_kinds,
+                exclude_kinds=exclude_kinds,
+                max_answer_chars=max_answer_chars,
+                require_complete=require_complete,
             )
             .represent()
         )
@@ -216,10 +226,12 @@ class FindImplementationsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         include_kinds: list[int] = [],  # noqa: B006
         exclude_kinds: list[int] = [],  # noqa: B006
         max_answer_chars: int = -1,
+        require_complete: bool = False,
     ) -> str:
         """
         Finds implementations of the symbol at the given `name_path`.
 
+        :param require_complete: Raise on partial or unsupported analysis within the requested scope.
         :param name_path: the symbol's name path
         :param relative_path: the relative path to the file containing the symbol for which to find implementations.
             Note that here you can't pass a directory but must pass a file.
@@ -239,6 +251,7 @@ class FindImplementationsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
                 include_kinds=include_kinds,
                 exclude_kinds=exclude_kinds,
                 max_answer_chars=max_answer_chars,
+                require_complete=require_complete,
             )
             .represent()
         )
@@ -299,12 +312,14 @@ class FindFieldPathUsagesTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         containing_symbol_name_path: str | None = None,
         include_snippets: bool = False,
         max_answer_chars: int = -1,
+        require_complete: bool = False,
     ) -> str:
         r"""
         Finds cross-file struct field-path producers (writes/constructors), readers, and existence checks
         (such as `isfield`) for a struct field access matched by `regex`, together with per-category
         completeness statuses (`complete`, `partial`, or `unsupported`).
 
+        :param require_complete: Raise on partial or unsupported analysis within the requested scope.
         :param relative_path: the relative path to the source file containing the struct field access to trace.
         :param regex: a regular expression with one capturing group matching the target field segment (or literal key)
             in the file, e.g. `cfg\.channel\.(cfoMax)` or `getField\(cfg,\s*'([^']+)'\)`.
@@ -333,6 +348,7 @@ class FindFieldPathUsagesTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
                 containing_symbol_name_path=containing_symbol_name_path,
                 include_snippets=include_snippets,
                 max_answer_chars=max_answer_chars,
+                require_complete=require_complete,
             )
             .represent()
         )
@@ -350,6 +366,7 @@ class FindOutgoingCallsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         name_path: str | None = None,
         include_external: bool = False,
         max_answer_chars: int = -1,
+        require_complete: bool = False,
     ) -> str:
         """
         Finds depth-1 outgoing calls made by an explicit named callable (`caller_kind="name"` with a non-blank
@@ -357,6 +374,7 @@ class FindOutgoingCallsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         callee for display with paired per-site ranges, expressions, edge kinds, virtual-dispatch flags, and
         tri-state completeness (`complete`, `partial`, or `unsupported`).
 
+        :param require_complete: Raise on partial or unsupported analysis within the requested scope.
         :param relative_path: the relative path to the file containing the caller.
         :param caller_kind: explicit caller kind, either `"name"` or `"script"`.
         :param name_path: required non-blank symbol name path when `caller_kind="name"`; forbidden when `caller_kind="script"`.
@@ -377,6 +395,7 @@ class FindOutgoingCallsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
                 name_path=name_path,
                 include_external=include_external,
                 max_answer_chars=max_answer_chars,
+                require_complete=require_complete,
             )
             .represent()
         )
@@ -397,12 +416,14 @@ class GetStructShapeTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         *,
         site_mode: StructShapeSiteMode,
         max_answer_chars: int = -1,
+        require_complete: bool = False,
     ) -> str:
         r"""
         Discovers the cross-file nested struct field tree (both produced fields with `always`/`conditional`/`never`
         presence and consumed fields with `required`/`optional`/`never` demand and `has_existence_check`) for a
         struct variable, input parameter, output parameter, or intermediate dotted prefix matched by `regex`.
 
+        :param require_complete: Raise on partial, unsupported or truncated analysis within the requested scope.
         :param relative_path: the relative path to the source file containing the struct variable, parameter,
             output, or dotted struct prefix.
         :param regex: a regular expression with one capturing group matching the target struct identifier
@@ -432,6 +453,7 @@ class GetStructShapeTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
                 max_depth=max_depth,
                 site_mode=site_mode,
                 max_answer_chars=max_answer_chars,
+                require_complete=require_complete,
             )
             .represent()
         )

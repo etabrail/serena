@@ -747,6 +747,8 @@ class TestImplementationCompletenessRendering:
         assert "WARNING: Implementation results are unsupported" in repl_unsupported.completeness_warning
         assert repl_unsupported.represent() == mcp_unsupported
         assert mcp_unsupported.startswith("WARNING: Implementation results are unsupported")
+        with pytest.raises(ValueError, match="find_implementations coverage is unsupported"):
+            tool.apply("Base", "Base.m", require_complete=True)
 
         # 2. Partial result with cycles + unresolved superclasses + dropped symbols
         sym = self._make_real_symbol()
@@ -772,6 +774,8 @@ class TestImplementationCompletenessRendering:
         assert "cycles=1" in repl_partial.completeness_warning
         assert "dropped_symbols=1" in repl_partial.completeness_warning
         assert repl_partial.represent() == mcp_partial
+        with pytest.raises(ValueError, match="find_implementations coverage is partial"):
+            api.find_implementations("Base", "Base.m", require_complete=True)
 
 
 class TestWave8HoverCacheOverviewAndExternalDeclaration:
@@ -1709,6 +1713,11 @@ def test_find_outgoing_calls_renderer_api_and_jetbrains_exclusion() -> None:
         out_name_json = tool.apply(relative_path="mainFn.m", caller_kind="name", name_path="/mainFn", include_external=True)
         assert json.loads(out_name_json)["status"] == "complete"
         retriever.find_outgoing_calls.assert_called_with(relative_file_path="mainFn.m", caller_kind="name", name_path="/mainFn")
+        assert api.find_outgoing_calls(relative_path="caller.m", caller_kind="script", require_complete=True).result is complete_res
+        retriever.find_outgoing_calls.return_value = partial_res
+        with pytest.raises(ValueError, match="find_outgoing_calls coverage is partial"):
+            tool.apply(relative_path="caller.m", caller_kind="script", require_complete=True)
+        retriever.find_outgoing_calls.return_value = complete_res
 
         # Reject missing/blank name_path for name, supplied name_path for script, <file> sentinel, and invalid caller_kind
         for bad_call in (
@@ -3716,6 +3725,29 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
             else:
                 assert result_leaf.producers == result_leaf.readers == result_leaf.existence_checks == []
             retriever.get_struct_shape.assert_called_once_with(target, max_depth=3, site_mode=expected.site_mode)
+        field_limit = FieldCoverageCause(kind="field_limit", affects=("produced", "consumed"))
+        for limited in (trunc_complete, replace(complete_res, coverage=FieldAnalysisCoverage(causes=(field_limit,))), partial_res):
+            retriever.get_struct_shape.return_value = limited
+            with pytest.raises(ValueError, match="get_struct_shape (was truncated|coverage is partial)"):
+                api.get_struct_shape(
+                    relative_path="run.m",
+                    regex=r"s = cfg\.(channel);",
+                    site_mode=limited.site_mode,
+                    containing_symbol_name_path="demo",
+                    require_complete=True,
+                )
+        retriever.get_struct_shape.return_value = complete_res
+        assert (
+            api.get_struct_shape(
+                relative_path="run.m",
+                regex=r"s = cfg\.(channel);",
+                site_mode=complete_res.site_mode,
+                containing_symbol_name_path="demo",
+                require_complete=True,
+                max_answer_chars=80,
+            ).result
+            is complete_res
+        )
     mock_project.validate_relative_path.assert_called_with("run.m", require_not_ignored=True)
 
 
