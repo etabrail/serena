@@ -23,6 +23,7 @@ from solidlsp.language_servers.common import (
 )
 from solidlsp.language_servers.typescript_language_server import TypeScriptLanguageServer
 from solidlsp.ls import (
+    CallHierarchyEdge,
     CodeActionItem,
     DocumentSymbols,
     LanguageServerDependencyProvider,
@@ -32,6 +33,7 @@ from solidlsp.ls import (
     SolidLanguageServer,
 )
 from solidlsp.ls_config import FilenameMatcher, LanguageServerConfig, LanguageServerId
+from solidlsp.lsp_protocol_handler.lsp_types import CallHierarchyItem
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
@@ -805,6 +807,22 @@ class SvelteLanguageServer(SolidLanguageServer):
         ):
             return self._ts_server.resolve_code_action(item, relative_file_path=relative_file_path)
         return super().resolve_code_action(item, relative_file_path=relative_file_path)
+
+    @override
+    def request_call_hierarchy_outgoing_calls(
+        self, relative_file_path: str, line: int, column: int
+    ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
+        if _is_ts_file(relative_file_path) and self._ts_server is not None:
+            return self._ts_server.request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
+        return super().request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
+
+    @override
+    def request_call_hierarchy_incoming_calls(
+        self, relative_file_path: str, line: int, column: int
+    ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
+        if _is_ts_file(relative_file_path) and self._ts_server is not None:
+            return self._ts_server.request_call_hierarchy_incoming_calls(relative_file_path, line, column)
+        return super().request_call_hierarchy_incoming_calls(relative_file_path, line, column)
 
     @override
     def _get_language_id_for_file(self, relative_file_path: str) -> str:

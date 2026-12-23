@@ -45,6 +45,11 @@ prompt: |
   {% if 'get_code_actions' in available_tools and 'apply_code_action' in available_tools %}Use `{{ tool_names['get_code_actions'] }}` followed by `{{ tool_names['apply_code_action'] }}` (passing `action_id` and optionally `dry_run=True`) to apply linter quick-fixes transactionally.{% elif 'get_code_actions' in available_tools %}Use `{{ tool_names['get_code_actions'] }}` to inspect available linter quick-fixes and refactorings.{% endif %}
   {% endif %}
 
+  {% if 'find_impacted_tests' in available_tools %}
+  **Targeted test-impact selection**
+  After editing code, use `{{ tool_names['find_impacted_tests'] }}` (passing changed `relative_paths`, optional `name_paths`, or `from_git_diff=True`) to identify statically impacted tests and a process-isolated CLI command to run them. If `status` is not `"complete"` (or `frontier_gaps` is non-empty), run the broader test suite instead of trusting the partial subset alone.
+  {% endif %}
+
   {% if 'replace_content' in available_tools %}
   **File-based editing**
   The `{{ tool_names['replace_content'] }}` tool allows you to perform regex-based replacements within files (as well as simple string replacements).

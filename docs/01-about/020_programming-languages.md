@@ -130,8 +130,11 @@ Some languages require additional installations or setup steps, as noted.
 * **Markdown**  
   (must explicitly enable language `markdown`, primarily useful for documentation-heavy projects)
 * **MATLAB**  
-  (requires Node.js, a licensed local MATLAB installation R2021b or later, and a matching build of the MATLAB Language Server.
-  See [MATLAB configuration](../02-usage/050_configuration.md#matlab) for the required analysis protocol and server path.)
+  (requires Node.js, a licensed local MATLAB installation R2021b or later, and a matching build of the MATLAB Language Server
+  supporting Analysis Protocol v54; provides authoritative workspace symbols, references, implementations, type hierarchy,
+  outgoing calls, cross-file struct field-path/shape analysis with opt-in contract auditing and `arguments` block support,
+  transactional rename/safe-delete, canonical `formatCode.m` formatting, MLINT quick-fixes, and static test-impact selection.
+  See [MATLAB configuration](../02-usage/050_configuration.md#matlab) and [MATLAB pair guide](../03-special-guides/matlab_pair.md).)
 * **mSL** (mIRC Scripting Language)  
   (auto-installed; no external dependencies required — uses a custom pygls-based LSP server shipped with Serena;
   supports document symbols, workspace symbols, references, and go-to-definition for aliases, events, menus, dialogs, and CTCP handlers in `.mrc` files)

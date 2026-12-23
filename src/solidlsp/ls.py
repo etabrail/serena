@@ -836,6 +836,14 @@ class WorkspaceEditPlan:
 
 
 @dataclass(frozen=True, kw_only=True)
+class CallHierarchyEdge:
+    """Normalized LSP 3.17 call-hierarchy edge (outgoing callee or incoming caller)."""
+
+    item: lsp_types.CallHierarchyItem
+    from_ranges: tuple[lsp_types.Range, ...] = ()
+
+
+@dataclass(frozen=True, kw_only=True)
 class CodeActionItem:
     """Normalized LSP code action (quick-fix or refactoring) with stable selection id."""
 
@@ -6154,6 +6162,99 @@ class SolidLanguageServer(ABC):
     def supports_code_actions(self) -> bool:
         """Return whether the running server advertised ``codeActionProvider``."""
         return self._capability_advertised("codeActionProvider", "textDocument/codeAction") is True
+
+    def supports_call_hierarchy(self) -> bool | None:
+        """
+        Return whether the running server advertised ``callHierarchyProvider`` (``True``),
+        explicitly disabled it (``False``), or omitted it (``None``, allowing LSP probing).
+        """
+        return self._capability_advertised("callHierarchyProvider", "textDocument/prepareCallHierarchy")
+
+    def _request_call_hierarchy_edges(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+        *,
+        outgoing: bool,
+    ) -> tuple[lsp_types.CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
+        if not self.server_started:
+            raise SolidLSPException("Language Server not started")
+        if self.supports_call_hierarchy() is False:
+            return None, [], False
+
+        direction = "outgoingCalls" if outgoing else "incomingCalls"
+        edges: list[CallHierarchyEdge] = []
+        root_item: lsp_types.CallHierarchyItem | None = None
+        try:
+            with self.open_file(relative_file_path):
+                prepared = self.server.send.prepare_call_hierarchy(
+                    self._create_text_document_position_params(relative_file_path, line, column)
+                )
+                if not prepared:
+                    return None, [], True
+                root_item = prepared[0]
+                for item in prepared:
+                    raw_calls: list[Any] | None = (
+                        self.server.send.outgoing_calls({"item": item}) if outgoing else self.server.send.incoming_calls({"item": item})
+                    )
+                    target_key = "to" if outgoing else "from"
+                    for entry in raw_calls or []:
+                        if not isinstance(entry, dict):
+                            continue
+                        target_item = entry.get(target_key)
+                        if not isinstance(target_item, dict):
+                            continue
+                        raw_ranges = entry.get("fromRanges")
+                        from_ranges = (
+                            tuple(cast(lsp_types.Range, r) for r in raw_ranges if isinstance(r, dict))
+                            if isinstance(raw_ranges, list)
+                            else ()
+                        )
+                        edges.append(
+                            CallHierarchyEdge(
+                                item=cast(lsp_types.CallHierarchyItem, target_item),
+                                from_ranges=from_ranges,
+                            )
+                        )
+        except SolidLSPException as exc:
+            if self._is_method_not_found(exc):
+                log.info("Call hierarchy (%s) not available from %s: %s", direction, self.ls_id, exc)
+                return None, [], False
+            raise
+        return root_item, edges, True
+
+    def request_call_hierarchy_outgoing_calls(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+    ) -> tuple[lsp_types.CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
+        """
+        Query LSP 3.17 ``textDocument/prepareCallHierarchy`` + ``callHierarchy/outgoingCalls``.
+
+        :param relative_file_path: repository-relative file path containing the caller symbol
+        :param line: 0-based line number of the caller symbol
+        :param column: 0-based UTF-16 column of the caller symbol
+        :return: ``(prepared_item, outgoing_edges, supported)``
+        """
+        return self._request_call_hierarchy_edges(relative_file_path, line, column, outgoing=True)
+
+    def request_call_hierarchy_incoming_calls(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+    ) -> tuple[lsp_types.CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
+        """
+        Query LSP 3.17 ``textDocument/prepareCallHierarchy`` + ``callHierarchy/incomingCalls``.
+
+        :param relative_file_path: repository-relative file path containing the callee symbol
+        :param line: 0-based line number of the callee symbol
+        :param column: 0-based UTF-16 column of the callee symbol
+        :return: ``(prepared_item, incoming_edges, supported)``
+        """
+        return self._request_call_hierarchy_edges(relative_file_path, line, column, outgoing=False)
 
     def request_document_formatting(
         self,

@@ -18,6 +18,7 @@ excluded_tools:
   - format_file
   - get_code_actions
   - apply_code_action
+  - find_impacted_tests
 included_optional_tools:
   - jet_brains_find_declaration
   - jet_brains_find_implementations

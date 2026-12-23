@@ -3258,3 +3258,101 @@ class TestMatlabLanguageServerWave9b:
             assert "y = x + 1;" in fixed_text, fixed_text
         finally:
             agent.on_shutdown()
+
+    def test_matlab_find_impacted_tests_live(self, tmp_path: Path) -> None:
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.repl.api.lsp_api import IncompleteCoverageError, LspApi
+
+        repo_root = tmp_path / "matlab_phase3_impact_live"
+        repo_root.mkdir()
+
+        # 1. Clean multi-hop call chain -> WrapperTest.m (complete) + unrelated OtherTest.m
+        (repo_root / "helper.m").write_text("function y = helper(x)\n    y = x + 1;\nend\n", encoding="utf-8")
+        (repo_root / "wrapper.m").write_text("function y = wrapper(x)\n    y = helper(x) * 2;\nend\n", encoding="utf-8")
+        (repo_root / "WrapperTest.m").write_text(
+            "classdef WrapperTest < matlab.unittest.TestCase\n"
+            "    methods (Test)\n"
+            "        function testWrapper(testCase)\n"
+            "            testCase.verifyEqual(wrapper(2), 6);\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "OtherTest.m").write_text(
+            "classdef OtherTest < matlab.unittest.TestCase\n"
+            "    methods (Test)\n"
+            "        function testUnrelated(testCase)\n"
+            "            testCase.verifyEqual(1 + 1, 2);\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+
+        # 2. Untyped instance method call chain -> must report partial + refuse require_complete=True
+        (repo_root / "Worker.m").write_text(
+            "classdef Worker\n    methods\n        function y = compute(obj, x)\n            y = x + 1;\n        end\n    end\nend\n",
+            encoding="utf-8",
+        )
+        (repo_root / "untypedRunner.m").write_text(
+            "function y = untypedRunner(w, x)\n    y = w.compute(x);\nend\n",
+            encoding="utf-8",
+        )
+        (repo_root / "RunnerTest.m").write_text(
+            "classdef RunnerTest < matlab.unittest.TestCase\n"
+            "    methods (Test)\n"
+            "        function testRunner(testCase)\n"
+            "            testCase.verifyEqual(untypedRunner(Worker(), 2), 3);\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+
+        cfg_serena = create_default_serena_config()
+        cfg_serena.ls_specific_settings = _matlab_test_ls_settings(index_workspace=True)
+        proj = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(
+                project_name="matlab_phase3_impact_live",
+                language_servers=[LanguageServerId.MATLAB],
+            ),
+            serena_config=cfg_serena,
+        )
+        cfg_serena.projects = [RegisteredProject.from_project_instance(proj)]
+        agent = SerenaAgent(project="matlab_phase3_impact_live", serena_config=cfg_serena)
+        try:
+            agent.execute_task(lambda: None)
+            exposed_names = {t.get_name() for t in agent.get_exposed_tool_instances()}
+            assert "find_impacted_tests" not in exposed_names
+
+            api = LspApi(agent)
+
+            # Complete multi-hop selection
+            complete = api.find_impacted_tests(relative_paths=["helper.m"], require_complete=True).result
+            assert complete.status == "complete", complete
+            assert [(t.relative_path, t.test_symbol, t.test_kind, t.distance) for t in complete.impacted_tests] == [
+                ("WrapperTest.m", "WrapperTest/testWrapper", "unittest_method", 2)
+            ], complete
+            assert complete.suggested_command == "matlab -batch \"runtests('WrapperTest.m', 'ProcedureName', 'testWrapper')\""
+
+            # Sole public MATLAB instance method seed -> unsupported (dynamic receivers) + require_complete refusal
+            unsup = api.find_impacted_tests(relative_paths=["Worker.m"], name_paths=["Worker/compute"]).result
+            assert unsup.status == "unsupported", unsup
+            assert any(g.kind == "unsupported_symbol" for g in unsup.frontier_gaps), unsup
+            with pytest.raises(IncompleteCoverageError):
+                api.find_impacted_tests(relative_paths=["Worker.m"], name_paths=["Worker/compute"], require_complete=True)
+
+            # Whole class file Worker.m -> partial (finds RunnerTest via Worker() while flagging Worker/compute gap)
+            partial = api.find_impacted_tests(relative_paths=["Worker.m"]).result
+            assert partial.status == "partial", partial
+            assert any(t.relative_path == "RunnerTest.m" and t.test_symbol == "RunnerTest/testRunner" for t in partial.impacted_tests), (
+                partial
+            )
+            assert any(g.kind == "unsupported_symbol" and "Worker/compute" in g.symbol for g in partial.frontier_gaps), partial
+            with pytest.raises(IncompleteCoverageError):
+                api.find_impacted_tests(relative_paths=["Worker.m"], require_complete=True)
+        finally:
+            agent.on_shutdown()

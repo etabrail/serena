@@ -423,6 +423,10 @@ class FindOutgoingCallsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         callee for display with paired per-site ranges, expressions, edge kinds, virtual-dispatch flags, and
         tri-state completeness (`complete`, `partial`, or `unsupported`).
 
+        Works across authoritative servers (such as MATLAB) and LSP 3.17 Call Hierarchy servers (such as
+        Python, TypeScript, Rust, Go, Java, C++, C#, Swift, and Kotlin; non-authoritative LSP Call Hierarchy
+        results report `status="partial"` with a `best_effort_note` so `require_complete=True` fails closed).
+
         :param require_complete: Raise on partial or unsupported analysis within the requested scope.
         :param relative_path: the relative path to the file containing the caller.
         :param caller_kind: explicit caller kind, either `"name"` or `"script"`.
@@ -834,6 +838,58 @@ class ApplyCodeActionTool(Tool, ToolMarkerSymbolicEdit, ToolMarkerOptional, LspA
                 end_line=end_line,
                 only_kinds=only_kinds,
                 dry_run=dry_run,
+                max_answer_chars=max_answer_chars,
+            )
+            .represent()
+        )
+
+
+class FindImpactedTestsTool(Tool, ToolMarkerSymbolicRead, ToolMarkerOptional, LspApiMixin):
+    """
+    Finds tests statically impacted by changes to source files or symbols without executing user tests.
+    """
+
+    def apply(
+        self,
+        relative_paths: list[str] | None = None,
+        name_paths: list[str] | None = None,
+        from_git_diff: bool = False,
+        max_depth: int = 4,
+        max_nodes: int = 128,
+        require_complete: bool = False,
+        max_answer_chars: int = -1,
+    ) -> str:
+        """
+        Traces reverse references, overrides/subtypes, and call-hierarchy callers from the changed files
+        or symbols to identify statically impacted tests and suggest a process-isolated CLI test command.
+
+        Reports tri-state completeness (``complete``, ``partial``, ``unsupported``) together with any
+        ``frontier_gaps`` (partial reference frontiers, untyped/dynamic dispatch, depth/node caps) so you
+        know when a full test suite run is still required.
+
+        :param relative_paths: optional list of repository-relative changed source file paths.
+        :param name_paths: optional list of symbol name paths within ``relative_paths`` (single file for
+            multiple ``name_paths``, or paired 1:1 with ``relative_paths``).
+        :param from_git_diff: if True (and ``relative_paths`` is omitted), discover modified tracked files
+            from ``git status``.
+        :param max_depth: maximum reverse BFS hops from seed symbols (default 4, max 12).
+        :param max_nodes: maximum distinct symbols visited during BFS (default 128, max 1024).
+        :param require_complete: if True, raise an error when ``status != "complete"``.
+        :param max_answer_chars: max result length; -1 for default.
+        :return: structured JSON summary of impacted tests, completeness status, frontier gaps, and
+            process-isolated suggested command.
+        """
+        sanitized_paths = [self._sanitize_input_param(p) for p in relative_paths] if isinstance(relative_paths, list) else relative_paths
+        sanitized_names = [self._sanitize_input_param(n) for n in name_paths] if isinstance(name_paths, list) else name_paths
+        return (
+            self._api()
+            .find_impacted_tests(
+                relative_paths=sanitized_paths,
+                name_paths=sanitized_names,
+                from_git_diff=from_git_diff,
+                max_depth=max_depth,
+                max_nodes=max_nodes,
+                require_complete=require_complete,
                 max_answer_chars=max_answer_chars,
             )
             .represent()

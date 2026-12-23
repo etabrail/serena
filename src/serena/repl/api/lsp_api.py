@@ -25,10 +25,12 @@ from serena.symbol import (
     SymbolDictGrouper,
     format_navigation_coverage,
 )
+from serena.test_impact import ImpactedTestsResult, TestImpactAnalyzer
 from serena.tools import (
     ApplyCodeActionTool,
     FindDeclarationTool,
     FindFieldPathUsagesTool,
+    FindImpactedTestsTool,
     FindImplementationsTool,
     FindOutgoingCallsTool,
     FindReferencingSymbolsTool,
@@ -1560,6 +1562,8 @@ class LspOutgoingCalls(RepresentableViaRenderer):
     def _coverage_facts(self) -> Iterator[str]:
         """Report unresolved sites separately from excluded edges and candidates."""
         res = self.result
+        if res.best_effort_note is not None:
+            yield "best_effort_lsp_call_hierarchy"
         if res.unresolved_sites:
             yield f"unresolved_sites={len(res.unresolved_sites)}"
         if res.dropped_locations:
@@ -1672,6 +1676,8 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
         payload: dict[str, Any] = {"status": res.status}
         if res.unsupported_reason is not None:
             return {**payload, "unsupported_reason": res.unsupported_reason}
+        if res.best_effort_note is not None:
+            payload["best_effort_note"] = res.best_effort_note
         if res.caller is not None:
             caller_dict: dict[str, Any] = {
                 "entity_id": res.caller.id,
@@ -1734,8 +1740,9 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
         yield self._to_json(self._build_payload(obj, groups, detailed=False))
 
         # retain callee counts and per-site issues when full evidence does not fit
-        summary = {
+        summary: dict[str, Any] = {
             "status": res.status,
+            **({"best_effort_note": res.best_effort_note} if res.best_effort_note is not None else {}),
             "caller": res.caller.qualified_name or res.caller.name_path,
             "workspace_callees": [
                 {
@@ -1763,6 +1770,96 @@ class LspOutgoingCallsRenderer(Renderer[LspOutgoingCalls]):
             facts = (*obj.coverage_facts_, f"workspace_callees={len(groups.workspace)}", f"external_callees={len(groups.external)}")
             answer = _AnalysisAnswer(obj.result.status, obj.completeness_warning, facts)
         return answer.fit(self._get_max_answer_chars(), self._bodies(obj, groups))
+
+
+class LspImpactedTests(RepresentableViaRenderer):
+    """Structured static test-impact analysis result with tri-state completeness metadata."""
+
+    result: ImpactedTestsResult
+
+    def __init__(self, result: ImpactedTestsResult, renderer: "LspImpactedTestsRenderer") -> None:
+        super().__init__(renderer)
+        self.result = result
+        self.coverage_facts_ = tuple(self._coverage_facts())
+
+    @property
+    def completeness_warning(self) -> str | None:
+        res = self.result
+        if res.status == "complete":
+            return None
+        if res.status == "unsupported" and res.unsupported_reason is not None:
+            return _AnalysisAnswer.unsupported(res.unsupported_reason).standalone
+        return f"WARNING: Impacted-test selection is partial ({', '.join(self.coverage_facts_)})"
+
+    def _coverage_facts(self) -> Iterator[str]:
+        res = self.result
+        if res.frontier_gaps:
+            yield f"frontier_gaps={len(res.frontier_gaps)}"
+            for kind, count in sorted(Counter(g.kind for g in res.frontier_gaps).items()):
+                yield f"{kind}={count}"
+
+
+class LspImpactedTestsRenderer(Renderer[LspImpactedTests]):
+    """Renders static test-impact results with explicit completeness banners and progressive budget shortening."""
+
+    def __init__(self, agent: "SerenaAgent", max_answer_chars: int) -> None:
+        super().__init__(agent, max_answer_chars)
+
+    @staticmethod
+    def _build_payload(obj: LspImpactedTests, *, include_chains: bool, include_gap_reasons: bool) -> dict[str, Any]:
+        res = obj.result
+        payload: dict[str, Any] = {
+            "status": res.status,
+            "seed_symbols": list(res.seed_symbols),
+            "visited_symbol_count": res.visited_symbol_count,
+            "impacted_tests": [
+                {
+                    "relative_path": t.relative_path,
+                    **({"test_symbol": t.test_symbol} if t.test_symbol is not None else {}),
+                    "test_kind": t.test_kind,
+                    "distance": t.distance,
+                    **({"call_chain": list(t.call_chain)} if include_chains else {}),
+                }
+                for t in res.impacted_tests
+            ],
+        }
+        if res.suggested_command is not None:
+            payload["suggested_command"] = res.suggested_command
+        if res.unsupported_reason is not None:
+            payload["unsupported_reason"] = res.unsupported_reason
+        if res.frontier_gaps:
+            payload["frontier_gaps"] = [
+                {
+                    "kind": g.kind,
+                    "symbol": g.symbol,
+                    "relative_path": g.relative_path,
+                    **({"reason": g.reason} if include_gap_reasons else {}),
+                }
+                for g in res.frontier_gaps
+            ]
+        return payload
+
+    def _bodies(self, obj: LspImpactedTests) -> Iterator[str]:
+        res = obj.result
+        yield self._to_json(self._build_payload(obj, include_chains=True, include_gap_reasons=True))
+        yield self._to_json(self._build_payload(obj, include_chains=False, include_gap_reasons=False))
+        summary: dict[str, Any] = {
+            "status": res.status,
+            "impacted_test_files": list(dict.fromkeys(t.relative_path for t in res.impacted_tests)),
+            "impacted_tests_count": len(res.impacted_tests),
+            "frontier_gaps_count": len(res.frontier_gaps),
+            **({"suggested_command": res.suggested_command} if res.suggested_command is not None else {}),
+        }
+        yield self._to_json(summary)
+
+    def render(self, obj: LspImpactedTests) -> str:
+        res = obj.result
+        if res.status == "unsupported" and res.unsupported_reason is not None:
+            answer = _AnalysisAnswer.unsupported(res.unsupported_reason)
+        else:
+            facts = (*obj.coverage_facts_, f"impacted_tests={len(res.impacted_tests)}", f"visited={res.visited_symbol_count}")
+            answer = _AnalysisAnswer(res.status, obj.completeness_warning, facts)
+        return answer.fit(self._get_max_answer_chars(), self._bodies(obj))
 
 
 def _is_not_low_level(symbol: LanguageServerSymbol) -> bool:
@@ -2489,6 +2586,11 @@ class LspApi(FacadeApi):
         Finds depth-1 outgoing calls made by an explicit named callable (``caller_kind="name"``)
         or script file (``caller_kind="script"``) in ``relative_path``.
 
+        Authoritative servers (such as MATLAB) return closed-world verified edges and explicit
+        unresolved sites. Other LSP 3.17 servers that implement ``textDocument/prepareCallHierarchy``
+        and ``callHierarchy/outgoingCalls`` return best-effort edges with ``status="partial"`` and a
+        ``best_effort_note`` (failing closed when ``require_complete=True``).
+
         :param require_complete: Raise on partial or unsupported analysis within the requested scope.
         :param relative_path: the relative path to the file containing the caller.
         :param caller_kind: explicit caller kind, either ``"name"`` or ``"script"``.
@@ -2756,6 +2858,46 @@ class LspApi(FacadeApi):
         symbol_retriever = self._create_symbol_retriever()
         if not symbol_retriever.can_analyze_file(relative_path):
             raise ValueError(f"No configured language server supports this file: {relative_path}")
+
+    @facade_method(optional=True, uses_project_server=True, corresponding_tool=FindImpactedTestsTool)
+    def find_impacted_tests(
+        self,
+        relative_paths: Sequence[str] | None = None,
+        name_paths: Sequence[str] | None = None,
+        from_git_diff: bool = False,
+        max_depth: int = 4,
+        max_nodes: int = 128,
+        require_complete: bool = False,
+        max_answer_chars: int = -1,
+    ) -> LspImpactedTests:
+        """
+        Finds tests statically impacted by changes to source files or symbols via bounded reverse
+        caller/subtype BFS without executing user tests.
+
+        :param relative_paths: optional sequence of repository-relative changed source file paths.
+        :param name_paths: optional sequence of symbol name paths within ``relative_paths``.
+        :param from_git_diff: if True (and ``relative_paths`` is omitted), discover modified tracked
+            files via ``git status``.
+        :param max_depth: maximum reverse BFS hops from seed symbols (0..12, default 4).
+        :param max_nodes: maximum distinct symbols visited during BFS (1..1024, default 128).
+        :param require_complete: if True, raise :class:`IncompleteCoverageError` unless ``status == "complete"``.
+        :param max_answer_chars: maximum result length; ``-1`` for the configured default.
+        :return: structured impacted-test selection with completeness status, frontier gaps, and
+            process-isolated suggested CLI command.
+        """
+        project = self._get_project()
+        project.ls_sync_file_system_changes()
+        analyzer = TestImpactAnalyzer(project, self._create_symbol_retriever())
+        result = analyzer.analyze(
+            relative_paths=relative_paths,
+            name_paths=name_paths,
+            from_git_diff=from_git_diff,
+            max_depth=max_depth,
+            max_nodes=max_nodes,
+        )
+        if require_complete:
+            IncompleteCoverageError.check("find_impacted_tests", result.status)
+        return LspImpactedTests(result, LspImpactedTestsRenderer(self._agent, max_answer_chars))
 
     @facade_method(optional=True, uses_project_server=True, corresponding_tool=GetCodeActionsTool)
     def get_code_actions(

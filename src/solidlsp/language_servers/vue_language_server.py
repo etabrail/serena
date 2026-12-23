@@ -23,6 +23,7 @@ from solidlsp.language_servers.typescript_language_server import (
     prefer_non_node_modules_definition,
 )
 from solidlsp.ls import (
+    CallHierarchyEdge,
     CodeActionItem,
     ImplementationLocationsResult,
     LanguageServerDependencyProvider,
@@ -35,7 +36,7 @@ from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_types import Location
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler import lsp_types
-from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, ExecuteCommandParams, SymbolInformation
+from solidlsp.lsp_protocol_handler.lsp_types import CallHierarchyItem, DocumentSymbol, ExecuteCommandParams, SymbolInformation
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.navigation import DroppedReferenceLocation, ReferenceCoverage
 from solidlsp.settings import SolidLSPSettings
@@ -580,6 +581,24 @@ class VueLanguageServer(SolidLanguageServer):
         ):
             return self._ts_server.resolve_code_action(item, relative_file_path=relative_file_path)
         return super().resolve_code_action(item, relative_file_path=relative_file_path)
+
+    @override
+    def request_call_hierarchy_outgoing_calls(
+        self, relative_file_path: str, line: int, column: int
+    ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
+        self._ensure_ls_operational()
+        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
+            return self._ts_server.request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
+        return super().request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
+
+    @override
+    def request_call_hierarchy_incoming_calls(
+        self, relative_file_path: str, line: int, column: int
+    ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
+        self._ensure_ls_operational()
+        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
+            return self._ts_server.request_call_hierarchy_incoming_calls(relative_file_path, line, column)
+        return super().request_call_hierarchy_incoming_calls(relative_file_path, line, column)
 
     def _forward_edit_to_ts_server_if_needed(self, relative_file_path: str, edit_fn: Callable[[], object]) -> None:
         """

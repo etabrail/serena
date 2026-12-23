@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -9,6 +10,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from time import perf_counter
 from typing import Any, Generic, Literal, NotRequired, Self, TypedDict, TypeVar
 
@@ -35,7 +37,8 @@ from solidlsp.ls import (
 from solidlsp.ls import ReferenceInSymbol as LSPReferenceInSymbol
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
 from solidlsp.ls_types import Position, SymbolKind, UnifiedSymbolInformation
-from solidlsp.ls_utils import TextUtils
+from solidlsp.ls_utils import PathUtils, TextUtils
+from solidlsp.lsp_protocol_handler import lsp_types
 from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import (
@@ -43,12 +46,23 @@ from solidlsp.navigation import (
     AuthoritativeOutgoingResult,
     AuthoritativeReferencesResult,
     BoundPositionTarget,
+    CallEdge,
     DroppedReferenceLocation,
+    ExternalFileTargetKind,
+    ExternalNavigationTarget,
+    FileExternalTarget,
     ImplementationCoverage,
+    MetadataExternalTarget,
+    NavigationDroppedLocation,
     NavigationEntity,
     NavigationPosition,
+    NavigationRange,
+    OutgoingCallerKind,
+    OutgoingCallTargetKind,
     ReferenceCoverage,
+    ResolvedCallSite,
     ScriptTarget,
+    WorkspaceCallee,
 )
 from solidlsp.symbol_source import DiskSourceEvidence, OpenSourceEvidence, SymbolSourceSnapshot, SymbolSourceVerifier
 
@@ -1994,17 +2008,265 @@ class LanguageServerSymbolRetriever:
 
         lang_server = self.get_language_server(relative_file_path)
         nav = lang_server.get_authoritative_navigation()
-        if not isinstance(nav, AuthoritativeNavigation):
-            return AuthoritativeOutgoingResult(
-                unsupported_reason=f"Language server '{lang_server.language_id}' does not support authoritative outgoing-call analysis.",
-            )
+        if isinstance(nav, AuthoritativeNavigation):
+            if caller_kind == "script":
+                snapshot, _view = nav.capture_source_view(relative_file_path)
+                return nav.resolve_outgoing_calls(ScriptTarget(source=snapshot))
+            assert name_path is not None
+            return nav.resolve_outgoing_calls(nav.bind_name_target(relative_file_path, name_path))
 
         if caller_kind == "script":
-            snapshot, _view = nav.capture_source_view(relative_file_path)
-            return nav.resolve_outgoing_calls(ScriptTarget(source=snapshot))
-
+            return AuthoritativeOutgoingResult(
+                unsupported_reason=(
+                    f"Script-level outgoing-call analysis is only supported by authoritative language servers "
+                    f"(not {lang_server.language_id!r}); pass caller_kind='name' with a function or method name_path."
+                ),
+            )
         assert name_path is not None
-        return nav.resolve_outgoing_calls(nav.bind_name_target(relative_file_path, name_path))
+        return self._find_outgoing_calls_via_call_hierarchy(lang_server, relative_file_path, name_path)
+
+    @staticmethod
+    def _lsp_range_to_navigation_range(raw_range: lsp_types.Range | ls_types.Range) -> NavigationRange:
+        start = raw_range["start"]
+        end = raw_range["end"]
+        start_pos = NavigationPosition(line=max(0, int(start["line"])), character=max(0, int(start["character"])))
+        end_pos = NavigationPosition(line=max(0, int(end["line"])), character=max(0, int(end["character"])))
+        if (start_pos.line, start_pos.character) > (end_pos.line, end_pos.character):
+            end_pos = start_pos
+        return NavigationRange(start=start_pos, end=end_pos)
+
+    @staticmethod
+    def _symbol_kind_to_caller_kind(kind: SymbolKind) -> OutgoingCallerKind:
+        if kind == SymbolKind.Constructor:
+            return "constructor"
+        if kind == SymbolKind.Method:
+            return "method"
+        return "function"
+
+    @staticmethod
+    def _symbol_kind_to_workspace_target_kind(kind: SymbolKind) -> OutgoingCallTargetKind:
+        if kind == SymbolKind.Constructor:
+            return "constructor"
+        if kind == SymbolKind.Method:
+            return "method"
+        if kind in (SymbolKind.Class, SymbolKind.Interface, SymbolKind.Struct):
+            return "class"
+        return "function"
+
+    @staticmethod
+    def _symbol_kind_to_external_file_kind(kind: SymbolKind) -> ExternalFileTargetKind:
+        if kind == SymbolKind.Method or kind == SymbolKind.Constructor:
+            return "method"
+        if kind in (SymbolKind.Class, SymbolKind.Interface, SymbolKind.Struct):
+            return "class"
+        if kind in (SymbolKind.Property, SymbolKind.Field):
+            return "property"
+        return "function"
+
+    def _build_snapshot_for_workspace_file(self, relative_path: str, abs_path: str, uri: str) -> SymbolSourceSnapshot:
+        raw_bytes = Path(abs_path).read_bytes() if os.path.isfile(abs_path) else b""
+        sha_hex = hashlib.sha256(raw_bytes).hexdigest()
+        return SymbolSourceSnapshot(
+            uri=uri,
+            absolute_path=abs_path,
+            relative_path=relative_path,
+            evidence=DiskSourceEvidence(raw_byte_sha256=sha_hex),
+        )
+
+    def _build_entity_from_call_hierarchy_item(
+        self,
+        lang_server: SolidLanguageServer,
+        item: lsp_types.CallHierarchyItem,
+        *,
+        relative_path: str,
+        abs_path: str,
+        fallback_name_path: str | None = None,
+    ) -> NavigationEntity:
+        uri = item.get("uri") or Path(abs_path).as_uri()
+        raw_range = item["range"]
+        raw_sel = item.get("selectionRange") or raw_range
+        nav_range = self._lsp_range_to_navigation_range(raw_range)
+        nav_sel = self._lsp_range_to_navigation_range(raw_sel)
+        symbol_kind = SymbolKind(item["kind"])
+        name = item["name"]
+        name_path = fallback_name_path or name
+        container_name = str(item.get("detail") or "")
+
+        # enrich name_path from the server's document symbol when available
+        try:
+            resolved_sym = lang_server._request_symbol_at_location(
+                relative_path,
+                nav_sel.start.line,
+                nav_sel.start.character,
+                include_body=False,
+                body_factory=None,
+            )
+            if resolved_sym is not None:
+                wrapped = LanguageServerSymbol(resolved_sym)
+                resolved_np = wrapped.get_name_path()
+                if resolved_np:
+                    name_path = resolved_np
+                parent = wrapped.get_parent()
+                if parent is not None:
+                    container_name = parent.get_name_path()
+        except Exception:
+            pass
+
+        entity_id = f"ch:{relative_path}:{nav_sel.start.line}:{nav_sel.start.character}:{name}"
+        snapshot = self._build_snapshot_for_workspace_file(relative_path, abs_path, uri)
+        return NavigationEntity(
+            id=entity_id,
+            entity_kind="symbol",
+            uri=uri,
+            relative_path=relative_path,
+            absolute_path=abs_path,
+            name=name,
+            name_path=name_path,
+            container_name=container_name,
+            symbol_kind=symbol_kind,
+            range=nav_range,
+            selection_range=nav_sel,
+            source_snapshot=snapshot,
+            qualified_name=name_path,
+        )
+
+    def _find_outgoing_calls_via_call_hierarchy(
+        self,
+        lang_server: SolidLanguageServer,
+        relative_file_path: str,
+        name_path: str,
+    ) -> AuthoritativeOutgoingResult:
+        """
+        Best-effort multi-language depth-1 outgoing calls via LSP 3.17
+        ``textDocument/prepareCallHierarchy`` + ``callHierarchy/outgoingCalls``.
+        """
+        caller_symbol = self.find_unique(name_path, substring_matching=False, within_relative_path=relative_file_path)
+        if not caller_symbol.location.has_position_in_file():
+            raise ValueError(f"Symbol {name_path!r} in {relative_file_path!r} lacks a valid file position.")
+        assert caller_symbol.location.line is not None
+        assert caller_symbol.location.column is not None
+
+        prepared_item, ch_edges, supported = lang_server.request_call_hierarchy_outgoing_calls(
+            relative_file_path,
+            caller_symbol.location.line,
+            caller_symbol.location.column,
+        )
+        if not supported:
+            return AuthoritativeOutgoingResult(
+                unsupported_reason=(
+                    f"Language server '{lang_server.language_id}' does not support outgoing-call analysis "
+                    "(LSP textDocument/prepareCallHierarchy is unavailable)."
+                ),
+            )
+
+        repo_root = os.path.abspath(lang_server.repository_root_path)
+        caller_abs = os.path.abspath(os.path.join(repo_root, relative_file_path))
+        caller_uri = Path(caller_abs).as_uri()
+        if prepared_item is not None:
+            caller_entity = self._build_entity_from_call_hierarchy_item(
+                lang_server,
+                prepared_item,
+                relative_path=relative_file_path,
+                abs_path=caller_abs,
+                fallback_name_path=caller_symbol.get_name_path(),
+            )
+        else:
+            sym_range = caller_symbol.symbol_root.get("range") or caller_symbol.symbol_root["location"]["range"]
+            sel_range = caller_symbol.symbol_root.get("selectionRange") or sym_range
+            caller_parent = caller_symbol.get_parent()
+            caller_entity = NavigationEntity(
+                id=f"ch:{relative_file_path}:{caller_symbol.location.line}:{caller_symbol.location.column}:{caller_symbol.name}",
+                entity_kind="symbol",
+                uri=caller_uri,
+                relative_path=relative_file_path,
+                absolute_path=caller_abs,
+                name=caller_symbol.name,
+                name_path=caller_symbol.get_name_path(),
+                container_name=caller_parent.get_name_path() if caller_parent is not None else "",
+                symbol_kind=caller_symbol.symbol_kind,
+                range=self._lsp_range_to_navigation_range(sym_range),
+                selection_range=self._lsp_range_to_navigation_range(sel_range),
+                source_snapshot=self._build_snapshot_for_workspace_file(relative_file_path, caller_abs, caller_uri),
+                qualified_name=caller_symbol.get_name_path(),
+            )
+
+        dropped: list[NavigationDroppedLocation] = []
+        edges_by_range: OrderedDict[tuple[int, int, int, int], tuple[NavigationRange, str, list[CallEdge]]] = OrderedDict()
+
+        for ch_edge in ch_edges:
+            target_item = ch_edge.item
+            target_uri = target_item.get("uri")
+            target_name = target_item.get("name") or "<unknown>"
+            target_kind = SymbolKind(target_item["kind"])
+            if not isinstance(target_uri, str) or not target_uri:
+                dropped.append(NavigationDroppedLocation(uri="", path=None, reason="invalid_item"))
+                continue
+
+            callee: WorkspaceCallee | ExternalNavigationTarget
+            if target_uri.startswith("file://"):
+                target_abs = os.path.abspath(PathUtils.uri_to_path(target_uri))
+                if Path(target_abs).is_relative_to(repo_root) and os.path.isfile(target_abs):
+                    target_rel = os.path.relpath(target_abs, repo_root).replace("\\", "/")
+                    if self.project.is_ignored_path(target_rel) or lang_server.is_ignored_path(target_rel):
+                        dropped.append(NavigationDroppedLocation(uri=target_uri, path=None, reason="ignored_path"))
+                        continue
+                    entity = self._build_entity_from_call_hierarchy_item(
+                        lang_server,
+                        target_item,
+                        relative_path=target_rel,
+                        abs_path=target_abs,
+                    )
+                    callee = WorkspaceCallee(entity=entity, kind=self._symbol_kind_to_workspace_target_kind(target_kind))
+                else:
+                    detail = target_item.get("detail")
+                    qual = f"{detail}.{target_name}" if isinstance(detail, str) and detail.strip() else target_name
+                    callee = FileExternalTarget(
+                        qualified_name=qual,
+                        kind=self._symbol_kind_to_external_file_kind(target_kind),
+                        uri=target_uri,
+                    )
+            else:
+                detail = target_item.get("detail")
+                qual = f"{detail}.{target_name}" if isinstance(detail, str) and detail.strip() else target_name
+                meta_kind: Literal["class", "method", "property"] = (
+                    "class"
+                    if target_kind in (SymbolKind.Class, SymbolKind.Interface, SymbolKind.Struct)
+                    else "property"
+                    if target_kind in (SymbolKind.Property, SymbolKind.Field)
+                    else "method"
+                )
+                callee = MetadataExternalTarget(qualified_name=qual, kind=meta_kind)
+
+            call_edge = CallEdge(
+                callee=callee,
+                edge_kind="constructor" if target_kind == SymbolKind.Constructor else "direct_call",
+                is_virtual_dispatch=False,
+            )
+            site_ranges = (
+                [self._lsp_range_to_navigation_range(r) for r in ch_edge.from_ranges]
+                if ch_edge.from_ranges
+                else [caller_entity.selection_range]
+            )
+            for nav_r in site_ranges:
+                r_key = (nav_r.start.line, nav_r.start.character, nav_r.end.line, nav_r.end.character)
+                if r_key not in edges_by_range:
+                    edges_by_range[r_key] = (nav_r, target_name, [call_edge])
+                else:
+                    edges_by_range[r_key][2].append(call_edge)
+
+        resolved_sites = tuple(
+            ResolvedCallSite(range=nav_r, expression=expr, edges=tuple(edge_list)) for nav_r, expr, edge_list in edges_by_range.values()
+        )
+        return AuthoritativeOutgoingResult(
+            caller=caller_entity,
+            caller_kind=self._symbol_kind_to_caller_kind(caller_entity.symbol_kind),
+            sites=resolved_sites,
+            dropped_locations=tuple(dropped),
+            best_effort_note=(
+                "Best-effort LSP 3.17 callHierarchy/outgoingCalls result; "
+                "dynamic, reflective, or indirect calls may be omitted by the language server."
+            ),
+        )
 
     def get_file_diagnostics(
         self,

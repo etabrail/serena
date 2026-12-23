@@ -80,6 +80,7 @@ from solidlsp.language_servers.typescript_language_server import (
 )
 from solidlsp.language_servers.vscode_html_language_server import VsCodeHtmlLanguageServer
 from solidlsp.ls import (
+    CallHierarchyEdge,
     CodeActionItem,
     ImplementationLocationsResult,
     LanguageServerDependencyProvider,
@@ -89,7 +90,7 @@ from solidlsp.ls import (
 )
 from solidlsp.ls_config import FilenameMatcher, LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, SymbolInformation
+from solidlsp.lsp_protocol_handler.lsp_types import CallHierarchyItem, DocumentSymbol, SymbolInformation
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.navigation import ImplementationCoverage
 from solidlsp.settings import SolidLSPSettings
@@ -1019,3 +1020,19 @@ class AngularLanguageServer(SolidLanguageServer):
         ):
             return self._ts_server.resolve_code_action(item, relative_file_path=relative_file_path)
         return super().resolve_code_action(item, relative_file_path=relative_file_path)
+
+    @override
+    def request_call_hierarchy_outgoing_calls(
+        self, relative_file_path: str, line: int, column: int
+    ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
+        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
+            return self._ts_server.request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
+        return super().request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
+
+    @override
+    def request_call_hierarchy_incoming_calls(
+        self, relative_file_path: str, line: int, column: int
+    ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
+        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
+            return self._ts_server.request_call_hierarchy_incoming_calls(relative_file_path, line, column)
+        return super().request_call_hierarchy_incoming_calls(relative_file_path, line, column)

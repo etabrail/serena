@@ -933,6 +933,7 @@ class AuthoritativeOutgoingResult:
     sites: tuple[OutgoingCallSite, ...] = ()
     dropped_locations: tuple[NavigationDroppedLocation, ...] = ()
     unsupported_reason: str | None = None
+    best_effort_note: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.sites, tuple) or not isinstance(self.dropped_locations, tuple):
@@ -946,10 +947,14 @@ class AuthoritativeOutgoingResult:
                 or self.prototype is not None
                 or self.sites
                 or self.dropped_locations
+                or self.best_effort_note is not None
             ):
                 raise ValueError("An unsupported outgoing request cannot carry analysis evidence.")
-        elif self.caller is None or self.caller_kind is None:
-            raise ValueError("An analyzed outgoing request requires a caller and caller kind.")
+        else:
+            if self.caller is None or self.caller_kind is None:
+                raise ValueError("An analyzed outgoing request requires a caller and caller kind.")
+            if self.best_effort_note is not None and not self.best_effort_note.strip():
+                raise ValueError("best_effort_note must be non-blank when provided.")
 
     @cached_property
     def _unresolved_sites(self) -> tuple[UnresolvedCallSite, ...]:
@@ -962,10 +967,10 @@ class AuthoritativeOutgoingResult:
 
     @property
     def status(self) -> Literal["complete", "partial", "unsupported"]:
-        """Completeness of the retained calls, including lost targets on otherwise resolved sites."""
+        """Completeness of the retained calls, including lost targets and best-effort LSP call hierarchy."""
         if self.unsupported_reason is not None:
             return "unsupported"
-        return "partial" if self.unresolved_sites or self.dropped_locations else "complete"
+        return "partial" if self.unresolved_sites or self.dropped_locations or self.best_effort_note is not None else "complete"
 
 
 class AuthoritativeNavigation(ABC):
