@@ -90,22 +90,23 @@ Check the project's vendor exclusions before interpreting workspace counts.
 
 ## Qualify MATLAB development tasks
 
-Run `scripts/qualify_matlab_pair.py` for development. The default projects
-are `jam-da`, `jam-ba-toy` and `resell-mattress`. Select `--project jam-ba`
-explicitly for the full calibration integration run. Keep
+Run `scripts/qualify_matlab_pair.py` for development. Routine qualification runs only
+`jam-ba-toy`. Select `--project jam-da`, `--project resell-mattress` or
+`--project jam-ba` explicitly for integration work. Keep
 `scripts/probe_matlab_pair.py` for the release check.
 
 The qualification runner uses Windows, a verified profile, Git, uv,
 `matlab-mcp-server` and the MATLAB products that each project needs.
 Use the development checkout's Python environment for the driver.
-Keep the three Git checkouts under the same root. Preserve the toy's history
+Keep the toy checkout under the specified root. Preserve the toy's history
 so the runner can replay the parent of `reuse unified-tail bin scores`.
 To restore a missing checkout, run `git clone .\jam-ba-toy.bundle C:\wrk\github\jam-ba-toy`
 from the bundle directory.
 
 The toy uses empirical ranks and small arrays. It reproduces the selected
 calibration callers, private functions, dynamic startup paths and edits.
-It does not measure large-workspace performance or production signal quality.
+It also exercises nested metadata, ranked struct arrays and generated call graphs.
+It measures synthetic graph growth. Real application compatibility needs a separate release check.
 The runner builds an independent reference tree from `reference/**/*.m.in`
 in each bound trial. It passes both roots to the server through
 `MATLAB_LSP_BATCH_INPUTS`. The server reads the startup files as text.
@@ -114,8 +115,8 @@ runs the production worker after the edit. Both processes check the loaded file.
 
 The following example uses sibling development checkouts. Package the server
 once. Use a new output directory each time. The first run checks only the toy.
-The second run checks navigation in all three projects. The last run checks
-all applicable cases.
+The second run checks navigation in the toy. The last run repeats the
+routine cases on the active pair.
 
 ```powershell
 $server = (Resolve-Path ..\MATLAB-language-server).Path
@@ -124,7 +125,7 @@ $root = 'C:\wrk\github'
 npm.cmd --prefix $server run package
 & $py scripts\qualify_matlab_pair.py --root $root --server $server --output tmp\toy-01 --project jam-ba-toy --repeats 1 --jobs 4
 & $py scripts\qualify_matlab_pair.py --root $root --server $server --output tmp\trace-01 --case trace --repeats 1
-& $py scripts\qualify_matlab_pair.py --root $root --server $server --output tmp\matrix-01 --repeats 3
+& $py scripts\qualify_matlab_pair.py --root $root --output tmp\matrix-01 --repeats 3
 ```
 
 To compare a staged release, omit `--server`.
@@ -150,7 +151,23 @@ Both `tools` and `REPL` run by default.
 The calibration replay verifies the public callers, local helper, private helper
 and outgoing calls before and after editing `finalize.m`. It reproduces the
 conversion failure first. It compares the raw and prepared results for thick,
-thin and empty bins. The toy runs all 20 tests after each edit.
+thin and empty bins. The historical toy replay runs its original 20 tests.
+The current toy suite runs 28 tests per supported edit.
+
+### Routine toy cases
+
+- `fields`, `scenario`, `waveform`, `seed`, `json` and `items` check the CFO default, nested values, cache, seed, recursive recipe and ranking contract.
+- `batch` and `handle` check route references and indirect dispatch. `mitigation` adds an optional improvement count.
+- `public` checks a MATLAB file rename with two callers and a filename dependency.
+- `scale-small`, `scale-medium` and `scale-large` use depths 3, 6 and 8 with three call sites per level.
+- `chain` feeds each call into the next. `wide` selects a result with 540 paths. The full shape must fit for a pass.
+- `heap-pressure` and `map-pressure` are separate experiments. Choose one with `--jobs 1 --repeats 1`.
+  Each creates a depth-14 graph in an isolated copy. The first caps Node old space at 512 MiB.
+  The second permits 12,288 MiB. Both use a 720-second tool timeout and can terminate the child server.
+
+The runner checks the full index before an edit. A partial semantic response always blocks its case.
+Read-only diagnostics after a refusal have no authority to permit an edit. A controlled refusal passes only
+the specific safety check. A server failure fails qualification. Graph samples give lower bounds.
 
 ### Full jam-ba integration
 

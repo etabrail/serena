@@ -27,6 +27,7 @@ from mcp.types import TextContent
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from scripts import qualify_matlab_toy as toy
 from scripts.probe_matlab_pair import (
     CACHE,
     COMPILER,
@@ -66,7 +67,7 @@ class Project:
 
 
 TOY = "jam-ba-toy"
-ROUTINE_PROJECTS = ("jam-da", TOY, "resell-mattress")
+ROUTINE_PROJECTS = (TOY,)
 CALIBRATION_PROJECTS = ("jam-ba", TOY)
 TOY_WORKER = "matlab/scripts/toyParityWorker.m"
 CALIBRATION_PRIVATE = "matlab/src/+aa/+calibration/private/gpdTailQuantile.m"
@@ -99,6 +100,7 @@ PROJECTS = {
 # The toy shares the production graph and edit contract. Its full suite includes the focused tests.
 PROJECTS[TOY] = replace(PROJECTS["jam-ba"], focused=())
 PUBLIC = {
+    TOY: Rename("matlab/src/+sim/computeGoNoGo.m", "computeGoNoGo", "evaluateLaunchGates", 4),
     "jam-da": Rename(POWER, "dbToPower", "dbRatioToPower", 20),
     "resell-mattress": Rename(PROJECTS["resell-mattress"].file, "computeAnnualIrr", "computeAnnualReturn", 7),
 }
@@ -154,7 +156,7 @@ BIN_MAX = """if prepared
 else
     cleanMaxVals(b) = max(double(scores));
 end"""
-SCENARIOS = ("trace", "unbound", "fields", "refuse", "local", "public", "historical")
+SCENARIOS = ("trace", "unbound", "fields", "refuse", "local", "public", "historical", *toy.EXTRA_CASES)
 IRR_INPUT = "cf=zeros(4,53); cf(:,[1 27 53])=[-100 120 -1; -100 90 -5; -100 100 0; -100 10 -50];"
 IRR_BRACKET = """    % Select a descending NPV crossing close to a zero weekly rate.
     floorRate = max(-0.5, 10^(-100 / max(1, numWeeks - 1)) - 1);
@@ -351,6 +353,10 @@ async def open_probe(project: Path, profile: Profile, output: Path, record: dict
     record["launcher"] = str(launcher)
     environment = dict(os.environ, PYTHONIOENCODING="utf-8")
     configure_batch_inputs(project, profile, record, environment)
+    if record["case"] in toy.WORKLOADS:
+        toy.WORKLOADS[record["case"]].instrument(environment, output)
+        if record["case"] in toy.PRESSURE:
+            options += ["--tool-timeout", "720"]
     params = StdioServerParameters(
         command=sys.executable,
         args=[
@@ -408,15 +414,20 @@ class Trial:
         except IncompleteAnalysis as exc:
             answer = str(exc)
             status = "unsupported" if "unsupported" in answer else "partial" if "partial" in answer else "truncated"
-            self.record["operations"][-1].update(target=args, coverage=status, warning=answer)
+            self.record["operations"][-1].update(target=args, coverage=status, warning=answer, require_complete=True)
+            if self.project.name == TOY and self.record.get("case", "unbound") not in (*toy.SHAPES, "batch", "handle", "fields", "unbound"):
+                raise CoverageBlocked(answer) from exc
             evidence = await self.probe.call(method, **args, max_answer_chars=limit)
             self.record["operations"][-1].update(target=args, diagnostic_only=True)
             if method == "find_referencing_symbols":
                 self.record.setdefault("diagnostic_references", {})[args["name_path"]] = partial_references(evidence)
+            elif self.project.name == TOY and method in ("get_struct_shape", "find_field_path_usages", "find_outgoing_calls"):
+                self.record["toy_evidence"] = toy.describe(method, json.loads(evidence.splitlines()[-1]))
             (self.output / f"{len(self.record['operations']):02d}-{method}.txt").write_text(evidence, encoding="utf8")
             raise CoverageBlocked(answer) from exc
         row = self.record["operations"][-1]
         row["target"] = args
+        row["require_complete"] = self.strict
         (self.output / f"{len(self.record['operations']):02d}-{method}.txt").write_text(answer, encoding="utf8")
         if answer.startswith("WARNING:"):
             row.update(coverage="unsupported" if "unsupported" in answer.splitlines()[0] else "partial", warning=answer[:400])
@@ -442,7 +453,7 @@ class Trial:
             for references in group.values():
                 for ref in references:
                     marker = re.search(r"^\s*>\s*(\d+):(.*)$", ref["content_around_reference"], re.M)
-                    if marker is None or name not in marker[2]:
+                    if marker is None or name.split("/")[-1] not in marker[2]:
                         raise AssertionError(f"Review the reference to {name} in {filename}")
                     lines.append(int(marker[1]))
             sites[Path(filename).as_posix()] = sorted(lines)
@@ -456,6 +467,65 @@ class Trial:
             require(sites == {file: expected_lines}, f"Unexpected local references {sites}")
         self.record.setdefault("sites", {})[name] = sites
         self.record.setdefault("references", {})[name] = actual
+
+    async def toy_read(self, case: str) -> None:
+        """Check one independent toy contract. Keep the checkout read-only."""
+        if case == "fields":
+            await self.resolve("iqScenarioConfig", toy.CONFIG)
+            data = await self.query("find_field_path_usages", relative_path=toy.CONFIG, regex=r"cfg\.channel\.(cfoMaxCyclesPerSymbol) =")
+            facts = toy.describe("find_field_path_usages", data)
+            self.record["toy_evidence"] = facts
+            require(not facts["unresolved"] and not facts["causes"], "Incomplete CFO coverage")
+            require(all(data[k]["status"] == "complete" for k in ("producers", "readers", "existence_checks")), "Incomplete CFO roles")
+            require(facts["producers"] == [[toy.CONFIG, 1, 12, "exact"]], "Unexpected CFO default")
+            require(["matlab/tests/TestScenarioFlow.m", 19, 39, "exact"] in facts["readers"], "Missing default reader")
+        elif case in toy.SHAPES:
+            shape = toy.SHAPES[case]
+            data = await self.query("get_struct_shape", relative_path=shape.path, regex=shape.regex, max_depth=8, site_mode="counts")
+            self.record["toy_evidence"] = toy.describe("get_struct_shape", data)
+            shape.check(data)
+        elif case == "batch":
+            await self.references("RouteTable/batch", toy.ROUTES, {"TestCalibratedPolicy.m": 1})
+        elif case == "handle":
+            await self.references("methodReplay", "matlab/src/+aa/+study/methodReplay.m", {"RouteTable.m": 2})
+            calls = await self.query(
+                "find_outgoing_calls", caller_kind="name", name_path="RouteTable/batch", relative_path=toy.ROUTES, include_external=True
+            )
+            targets = sorted(c["qualified_name"] for c in calls["workspace_callees"])
+            require("aa.study.methodReplay" in targets and not calls["unresolved_sites"], "Missing batch handle binding")
+            self.record["calls"] = targets
+
+    async def mitigation(self) -> list[str]:
+        """Add an optional improvement count in a disposable checkout."""
+        before = inputs(self.project)
+        name = "mitigationStudy"
+        path = toy.STUDY
+
+        async def check() -> str:
+            result = await self.query("find_symbol", name_path_pattern=name, relative_path=path, include_body=True)
+            require(len(result) == 1, "Expected one study entry point")
+            await self.references(name, path, {"TestCalibrationPolicy.m": 1})
+            calls = await self.query("find_outgoing_calls", caller_kind="name", name_path=name, relative_path=path)
+            self.record["calls"] = sorted({c["qualified_name"] for c in calls["workspace_callees"]})
+            require(self.record["calls"] == ["aa.calibration.finalize"], "Missing threshold calculation")
+            await self.references("finalize", self.spec.local.file, FINALIZE_CALLERS)
+            require(json.loads(await self.probe.call("get_diagnostics_for_file", relative_path=path)) == {}, "Study has diagnostics")
+            return result[0]["body"]
+
+        # qualify callers and perform the entire edit through Serena
+        body = await check()
+        head = "function delta = mitigationStudy(before, after)"
+        require(body.startswith(head) and body.endswith("delta = updated.thresholds - baseline.thresholds;\nend"), "Review study body")
+        new = body.replace(head, "function [delta, nImproved] = mitigationStudy(before, after)")
+        new = new[:-3] + "if nargout > 1\n    nImproved = nnz(delta < 0);\nend\nend"
+        expected = before.copy()
+        expected[path] = before[path].replace(body.encode(), new.encode())
+        compare_inputs(before, inputs(self.project))
+        await self.probe.call("replace_symbol_body", name_path=name, relative_path=path, body=new)
+        compare_inputs(expected, inputs(self.project))
+        require(await check() == new, "Unexpected study result")
+        self.record["changed"] = [path]
+        return [path]
 
     async def trace(self) -> None:
         spec = self.spec
@@ -791,7 +861,8 @@ class Trial:
                     await self.probe.call("replace_content", relative_path=doc, **params)
                 expected[doc] = before[doc].replace(change.old.encode(), change.new.encode())
             await self.resolve(("aa." if self.project.name == "jam-da" else "sim.") + change.new, updated)
-            await self.references(change.new, updated, self.power_callers if self.project.name == "jam-da" else self.spec.references)
+            callers = toy.CALLERS if self.project.name == TOY else self.spec.references
+            await self.references(change.new, updated, self.power_callers if self.project.name == "jam-da" else callers)
         else:
             await self.references(change.new, path, {Path(path).name: change.sites - 1})
         require(self.record["sites"][change.old] == self.record["sites"][change.new], "Reference locations changed during rename")
@@ -801,7 +872,20 @@ class Trial:
         return [name for name in changed if name.endswith(".m")]
 
     async def public_dependencies(self, change: Rename, before: dict[str, bytes]) -> None:
-        if self.project.name == "jam-da":
+        if self.project.name == TOY:
+            await self.resolve("sim." + change.old, change.file)
+            await self.references(change.old, change.file, toy.CALLERS)
+            calls = await self.query("find_outgoing_calls", relative_path=change.file, name_path=change.old, caller_kind="name")
+            require(not calls["workspace_callees"], "Review launch decision dependencies")
+            matches = json.loads(
+                await self.probe.call("search_for_pattern", substring_pattern=r"\bcomputeGoNoGo\.m\b", relative_path="matlab")
+            )
+            self.record["filename_sites"] = matches
+            require(
+                [Path(k).as_posix() for k in matches] == [toy.DASHBOARD] and str(matches).count("computeGoNoGo.m") == 1,
+                "Review cached filename dependencies",
+            )
+        elif self.project.name == "jam-da":
             await self.resolve("aa." + change.old, change.file)
             await self.references(change.old, change.file, self.power_callers)
             matches = await self.probe.call("search_for_pattern", substring_pattern=change.old, relative_path="README.md")
@@ -1539,6 +1623,12 @@ def run_tests(project: Path, changed: list[str], profile: Profile, output: Path,
         path = Path(name)
         symbol = ".".join(s.lstrip("+") for s in path.with_suffix("").parts if s.startswith("+") or s == path.stem)
         commands.append(f"assert(strcmpi(which('{symbol}'),fullfile(pwd,'{name.replace('/', os.sep)}')),'{symbol}');")
+    if project.name == TOY and record["case"] == "mitigation":
+        commands.append(
+            "a=sampleState(); b=a; b.binScores={ [1;2]; 3; [9;10] }; "
+            "[d,n]=aa.study.mitigationStudy(a,b); assert(isequal(d,[-4;0;3]) && isequal(n,1)); "
+            "[~,n]=aa.study.mitigationStudy(a,a); assert(isequal(n,0));"
+        )
     if project.name == "jam-da":
         commands.append("assert(~contains(path,fullfile(pwd,'matlab','benchmarks')));")
     historical = record["case"] == "historical"
@@ -1575,7 +1665,8 @@ def run_tests(project: Path, changed: list[str], profile: Profile, output: Path,
     record["installed_products"] = json.loads(re.findall(r"Installed products (.*)", summary)[-1])
     record["tests"] = record["matlab_results"]["passed"]
     if project.name == TOY:
-        require(record["tests"] == 20, f"Expected all 20 toy tests, got {record['tests']}")
+        expected_count = 20 if historical else 28
+        require(record["tests"] == expected_count, f"Expected all {expected_count} toy tests, got {record['tests']}")
     if project.name == "jam-da" and not historical:
         expected_tests = JamDaInventory.for_project(project).tests
         require(record["tests"] == expected_tests, "Review the expected test inventory")
@@ -1619,6 +1710,9 @@ async def execute(
         project = Path(tmp) / repo.name
         checkout(repo, project, rev)
         record["matlab_files"] = git(project, "ls-files", "--", "*.m").splitlines()
+        if case in toy.WORKLOADS:
+            toy.WORKLOADS[case].prepare(project, record)
+            record["matlab_files"].append(toy.GRAPH)
         record["stage5_configured"] = bool(os.environ.get("JAM_BA_FROZEN_STAGE5"))
         if case == "trace":
             text_start = time.perf_counter()
@@ -1642,12 +1736,25 @@ async def execute(
                 record["strict"] = active_store is not None or profile.name == "development" or repo.name == TOY
                 trial = Trial(project, probe, output, record["strict"])
                 try:
+                    if repo.name == TOY:
+                        # wait for a workspace lookup before opening individual documents
+                        await trial.resolve(trial.spec.symbol, trial.spec.file)
+                        startup = log.read_text(encoding="utf8", errors="replace")
+                        record["launch"] = check_launch(startup, profile, project)
+                        counts = re.findall(r"Workspace index counts (\{.*?\})", startup)
+                        require(bool(counts), "Missing workspace index inventory")
+                        record["initial_index"] = json.loads(counts[-1])
+                        toy.check_index(record["initial_index"], len(record["matlab_files"]))
                     if case == "trace":
                         await trial.trace()
                     elif case == "unbound":
                         await trial.unbound()
                     elif case == "historical":
                         changed = await trial.historical(profile)
+                    elif case == "mitigation":
+                        changed = await trial.mitigation()
+                    elif repo.name == TOY and (case == "fields" or case in toy.EXTRA_CASES or case in toy.PRESSURE):
+                        await trial.toy_read(case)
                     elif case == "fields":
                         await trial.fields()
                     else:
@@ -1668,9 +1775,8 @@ async def execute(
             if record["status"] != "blocked":
                 record["status"] = "preflight_only" if record.get("outcome") == "preflight_only" else "passed"
         except Exception as exc:
-            record.update(
-                status="failed", failure=explain_failure(log.read_text(encoding="utf8", errors="replace") if log.exists() else "", exc)
-            )
+            details = log.read_text(encoding="utf8", errors="replace") if log.exists() else ""
+            record.update(status="failed", failure=explain_failure(details, exc))
         finally:
             record["elapsed_seconds"] = round(time.perf_counter() - start, 3)
             record["tool_calls"] = len(record["operations"])
@@ -1678,6 +1784,16 @@ async def execute(
             content = log.read_text(encoding="utf8", errors="replace") if log.exists() else ""
             record["candidate_counts"] = [json.loads(s) for s in re.findall(r"Field candidate counts (\{.*?\})", content)]
             record["workspace_index"] = [json.loads(s) for s in re.findall(r"Workspace index counts (\{.*?\})", content)]
+            if case in toy.WORKLOADS:
+                if record["status"] == "failed":
+                    record["failure"] = toy.failure(content, record["failure"])
+                record["graph_entries_observed"] = toy.Workload.measure(output)
+            if repo.name == TOY and record["status"] != "failed":
+                index = record["workspace_index"][-1] if record["workspace_index"] else {}
+                try:
+                    toy.check_index(index, len(record["matlab_files"]))
+                except RuntimeError as exc:
+                    record.update(status="failed", failure=str(exc))
             added = set(inputs(project)) - set(before)
             if added:
                 git(project, "add", "-N", "--", *sorted(added))
@@ -1722,9 +1838,9 @@ async def run_matrix(args: argparse.Namespace, profile: Profile, output: Path, a
             repo = args.root.resolve() / name
             rev = revision(repo)
             for case in args.case or SCENARIOS:
-                if case == "unbound" and name != TOY:
+                if (case == "unbound" or case in toy.EXTRA_CASES or case in toy.PRESSURE) and name != TOY:
                     continue
-                if (case == "fields" and name != "jam-da") or (case == "public" and name not in PUBLIC):
+                if (case == "fields" and name not in (TOY, "jam-da")) or (case == "public" and name not in PUBLIC):
                     continue
                 source = rev
                 if case == "historical":
@@ -1774,6 +1890,8 @@ def compare_runs(output: Path) -> list[str]:
                 "irr",
                 "oracle_revision",
                 "batch_inputs",
+                "toy_evidence",
+                "workload",
                 "private_bindings",
                 "bin_calls",
                 "field_sites",
@@ -1818,13 +1936,20 @@ def main() -> None:
         "--project",
         choices=list(PROJECTS),
         action="append",
-        help=f"Default: {', '.join(ROUTINE_PROJECTS)}. Select jam-ba explicitly for full integration.",
+        help=f"Default: {', '.join(ROUTINE_PROJECTS)}. Select other projects explicitly for integration.",
     )
     parser.add_argument("--interface", choices=INTERFACES, action="append")
-    parser.add_argument("--case", choices=SCENARIOS, action="append")
+    parser.add_argument(
+        "--case",
+        choices=(*SCENARIOS, *toy.PRESSURE),
+        action="append",
+        help="The default excludes heap-pressure and map-pressure. Run these explicitly in serial.",
+    )
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--jobs", type=int, default=1, help="Concurrent isolated sessions. Use one for timing comparisons.")
     args = parser.parse_args()
+    if args.jobs != 1 and any(case in toy.PRESSURE for case in args.case or []):
+        parser.error("Run pressure experiments with --jobs 1.")
     if args.jobs < 1 or args.repeats < 1:
         parser.error("Use a positive number of jobs and repetitions.")
     store = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "SerenaMatlab"

@@ -183,24 +183,39 @@ class Probe:
         if self.interface == "REPL" and method != "initial_instructions":
             body = ", ".join(f"{key}={value!r}" for key, value in params.items())
             tool = "serena_repl"
-            facade = {"search_for_pattern": "fs", "read_memory": "mem", "edit_memory": "mem", "replace_content": "edit"}.get(method, "lsp")
+            facade = {
+                "search_for_pattern": "fs",
+                "read_memory": "mem",
+                "edit_memory": "mem",
+                "replace_content": "edit",
+                "replace_symbol_body": "edit",
+            }.get(method, "lsp")
             args = {"session": self.session_id, "code": f"s.{facade}.{method}({body})"}
         start = time.perf_counter()
         reply = await self.session.call_tool(tool, args)
         text = "\n".join(part.text for part in reply.content if isinstance(part, TextContent))
         row = {
             "operation": method,
+            "wire": tool,
             "scope": params.get("relative_path", "workspace"),
             "seconds": round(time.perf_counter() - start, 3),
             "characters": len(text),
         }
+        if "require_complete" in params:
+            row["require_complete"] = params["require_complete"]
         if "max_answer_chars" in params:
             row["budget"] = params["max_answer_chars"]
         self.record["operations"].append(row)
         print(self.interface, row, flush=True)
         if params.get("require_complete") and "IncompleteCoverageError:" in text and not text.startswith(("{", "[")):
             raise IncompleteAnalysis(text[text.rindex("IncompleteCoverageError:") :].splitlines()[0])
-        require(not reply.is_error and not text.startswith(("Exception:", "Error executing tool", "Traceback")), text[:500])
+        require(
+            not reply.is_error
+            and not text.startswith(
+                ("Exception:", "Error executing tool", "Traceback", "AttributeError:", "SolidLSPException:", "TimeoutError:")
+            ),
+            text[:500],
+        )
         return text
 
     async def find(self, name: str, file: str, scope: str = "workspace") -> None:

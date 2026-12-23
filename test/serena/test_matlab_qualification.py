@@ -121,18 +121,54 @@ def test_prepared_bin_edit_preserves_nesting(width: int) -> None:
     ]
 
 
-@pytest.mark.parametrize("selection", [None, ["jam-ba"]])
-def test_full_calibration_requires_explicit_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selection: list[str] | None) -> None:
+@pytest.mark.parametrize("selection", [None, ["jam-ba"], ["jam-da", "resell-mattress"]])
+def test_routine_qualification_uses_only_the_toy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selection: list[str] | None) -> None:
     args = argparse.Namespace(root=tmp_path, project=selection, interface=None, case=["trace", "unbound"], repeats=1, jobs=1)
     execute = AsyncMock(return_value={"status": "passed"})
     monkeypatch.setattr("scripts.qualify_matlab_pair.execute", execute)
     monkeypatch.setattr("scripts.qualify_matlab_pair.revision", lambda repo: "current")
     asyncio.run(run_matrix(args, MagicMock(), tmp_path))
-    expected = [(name, "trace") for name in (selection or ["jam-da", TOY, "resell-mattress"])]
+    expected = [(name, "trace") for name in (selection or [TOY])]
     if selection is None:
         expected.append((TOY, "unbound"))
     assert {(c.args[0].name, c.args[4], c.args[3]) for c in execute.await_args_list} == {
         (name, case, interface) for name, case in expected for interface in ("tools", "REPL")
+    }
+
+
+def test_default_toy_tasks_cover_both_interfaces_without_pressure_or_real_repositories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = argparse.Namespace(root=tmp_path, project=None, interface=None, case=None, repeats=1, jobs=1)
+    execute = AsyncMock(return_value={"status": "passed"})
+    monkeypatch.setattr("scripts.qualify_matlab_pair.execute", execute)
+    monkeypatch.setattr("scripts.qualify_matlab_pair.revision", lambda repo: "current")
+    monkeypatch.setattr("scripts.qualify_matlab_pair.git", lambda *args: "historical")
+    asyncio.run(run_matrix(args, MagicMock(), tmp_path))
+    cases = {
+        "trace",
+        "unbound",
+        "refuse",
+        "historical",
+        "local",
+        "public",
+        "fields",
+        "seed",
+        "waveform",
+        "json",
+        "scenario",
+        "batch",
+        "handle",
+        "items",
+        "mitigation",
+        "scale-small",
+        "scale-medium",
+        "scale-large",
+        "wide",
+        "chain",
+    }
+    assert {(c.args[0].name, c.args[4], c.args[3]) for c in execute.await_args_list} == {
+        (TOY, case, interface) for case in cases for interface in ("tools", "REPL")
     }
 
 
