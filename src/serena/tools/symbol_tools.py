@@ -721,6 +721,7 @@ class FormatFileTool(Tool, ToolMarkerSymbolicEdit, ToolMarkerOptional, LspApiMix
         tab_size: int = 4,
         insert_spaces: bool = True,
         dry_run: bool = False,
+        max_answer_chars: int = -1,
     ) -> str:
         """
         Formats ``relative_path`` (or an inclusive 0-based line range) using the language server's
@@ -732,6 +733,7 @@ class FormatFileTool(Tool, ToolMarkerSymbolicEdit, ToolMarkerOptional, LspApiMix
         :param tab_size: spaces per indentation level (default 4).
         :param insert_spaces: indent using spaces instead of tabs (default True).
         :param dry_run: if True, preview the unified diff without modifying disk.
+        :param max_answer_chars: max result length; -1 for default.
         :return: summary of formatting changes (or diff preview on dry run).
         """
         relative_path = self._sanitize_input_param(relative_path)
@@ -744,6 +746,7 @@ class FormatFileTool(Tool, ToolMarkerSymbolicEdit, ToolMarkerOptional, LspApiMix
                 tab_size=tab_size,
                 insert_spaces=insert_spaces,
                 dry_run=dry_run,
+                max_answer_chars=max_answer_chars,
             )
             .represent()
         )
@@ -802,6 +805,7 @@ class ApplyCodeActionTool(Tool, ToolMarkerSymbolicEdit, ToolMarkerOptional, LspA
         end_line: int | None = None,
         only_kinds: list[str] | None = None,
         dry_run: bool = False,
+        max_answer_chars: int = -1,
     ) -> str:
         """
         Applies an LSP code action selected by ``action_id`` (preferred, from ``get_code_actions``)
@@ -814,9 +818,12 @@ class ApplyCodeActionTool(Tool, ToolMarkerSymbolicEdit, ToolMarkerOptional, LspA
         :param end_line: optional 0-based inclusive end line narrowing action lookup.
         :param only_kinds: optional list of LSP CodeActionKind filters.
         :param dry_run: if True, preview the unified diff without modifying disk.
+        :param max_answer_chars: max result length; -1 for default.
         :return: summary of applied edits (or diff preview on dry run).
         """
         relative_path = self._sanitize_input_param(relative_path)
+        action_id = self._sanitize_input_param(action_id) if action_id is not None else None
+        title = self._sanitize_input_param(title) if title is not None else None
         return (
             self._api()
             .apply_code_action(
@@ -827,6 +834,7 @@ class ApplyCodeActionTool(Tool, ToolMarkerSymbolicEdit, ToolMarkerOptional, LspA
                 end_line=end_line,
                 only_kinds=only_kinds,
                 dry_run=dry_run,
+                max_answer_chars=max_answer_chars,
             )
             .represent()
         )

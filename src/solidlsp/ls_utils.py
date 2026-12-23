@@ -298,7 +298,7 @@ class _LspTextEditBatch:
             start = edit["range"]["start"]
             end = edit["range"]["end"]
             start_idx, start_line, start_col = self._resolve_position(start["line"], start["character"])
-            end_idx, end_line, end_col = self._resolve_position(end["line"], end["character"])
+            end_idx, end_line, end_col = self._resolve_position(end["line"], end["character"], clamp_past_eof=True)
             if start_idx > end_idx:
                 raise ValueError(f"TextEdit start ({start_line}, {start_col}) is after end ({end_line}, {end_col})")
             resolved.append(_ResolvedLspTextEdit(start_idx, end_idx, original_idx, edit["newText"]))
@@ -329,14 +329,14 @@ class _LspTextEditBatch:
             else:
                 self._line_spans.append((stepper.line_start_idx, stepper.idx))
 
-    def _resolve_position(self, line: int, utf16_col: int) -> tuple[int, int, int]:
+    def _resolve_position(self, line: int, utf16_col: int, *, clamp_past_eof: bool = False) -> tuple[int, int, int]:
         """Resolve one inbound UTF-16 position to an absolute code-point index."""
-        if line < 0 or line >= len(self._line_spans):
+        if line < 0 or (line >= len(self._line_spans) and not clamp_past_eof):
             raise InvalidTextLocationError(f"{line=}, {utf16_col=}")
 
-        if line == self._past_eof_line:
+        if line == self._past_eof_line or (clamp_past_eof and line >= len(self._line_spans)):
             TextUtils.utf16_col_to_codepoint_col("", utf16_col)
-            last_line = len(self._line_spans) - 2
+            last_line = len(self._line_spans) - 2 if self._past_eof_line is not None else len(self._line_spans) - 1
             line_start, line_end = self._line_spans[last_line]
             return len(self._text), last_line, line_end - line_start
 

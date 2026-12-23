@@ -505,6 +505,13 @@ class StructShapeResult(FieldAnalysisResult):
             return True
         return any(StructShapeResult._subtree_has_consumption(child) for child in node.children.values())
 
+    @staticmethod
+    def _subtree_has_incomplete_or_truncated(node: StructShapeFieldNode) -> bool:
+        """Whether this field or any known descendant is partial/incomplete or depth-truncated."""
+        if node.status != "complete" or node.truncated_by_depth:
+            return True
+        return any(StructShapeResult._subtree_has_incomplete_or_truncated(child) for child in node.children.values())
+
     def audit_contract(self, *, include_dead_writes: bool = False) -> StructContractAudit:
         """
         Perform a strictly sound, opt-in closed-world struct contract audit.
@@ -528,19 +535,24 @@ class StructShapeResult(FieldAnalysisResult):
         consumed_complete = self.consumed_status == "complete"
         field_limit_hit = self.truncated_by_field_limit
 
-        def _walk(nodes: dict[str, StructShapeFieldNode]) -> None:
+        def _walk(nodes: dict[str, StructShapeFieldNode], *, ancestor_consumed: bool = False) -> None:
             for key in sorted(nodes.keys()):
                 node = nodes[key]
+                node_consumed_here = ancestor_consumed or node.consumed != "never" or node.has_existence_check
                 node_complete = node.status == "complete" and not node.truncated_by_depth and not field_limit_hit
                 if not node_complete:
                     skipped.append(node.path)
                     if not node.truncated_by_depth and not field_limit_hit and node.children:
-                        _walk(node.children)
+                        _walk(node.children, ancestor_consumed=node_consumed_here)
                     continue
 
+                emitted_missing_required = False
+                emitted_dead_write = False
+
                 if node.consumed == "required" and node.produced != "always":
-                    if produced_complete:
-                        if node.produced == "never":
+                    if node.produced == "never":
+                        if produced_complete:
+                            evidence_sites = tuple(node.readers) if node.readers else tuple(node.existence_checks)
                             findings.append(
                                 StructContractFinding(
                                     kind="missing_required_field",
@@ -549,10 +561,15 @@ class StructShapeResult(FieldAnalysisResult):
                                     consumed=node.consumed,
                                     has_existence_check=node.has_existence_check,
                                     reason=f"Field '{node.path}' is unconditionally read but never produced in the closed-world struct.",
-                                    sites=tuple(node.readers),
+                                    sites=evidence_sites,
                                 )
                             )
-                        elif node.produced == "conditional" and not node.has_existence_check:
+                            emitted_missing_required = True
+                        else:
+                            skipped.append(node.path)
+                    elif node.produced == "conditional" and not node.has_existence_check:
+                        if produced_complete:
+                            evidence_sites = tuple(node.readers) if node.readers else tuple(node.existence_checks)
                             findings.append(
                                 StructContractFinding(
                                     kind="unchecked_conditional_read",
@@ -564,14 +581,14 @@ class StructShapeResult(FieldAnalysisResult):
                                         f"Field '{node.path}' is only conditionally produced yet unconditionally read "
                                         "without an isfield existence check."
                                     ),
-                                    sites=tuple(node.readers),
+                                    sites=evidence_sites,
                                 )
                             )
-                    else:
-                        skipped.append(node.path)
+                        else:
+                            skipped.append(node.path)
 
-                if include_dead_writes and node.produced != "never" and not self._subtree_has_consumption(node):
-                    if consumed_complete:
+                if include_dead_writes and node.produced != "never" and not ancestor_consumed and not self._subtree_has_consumption(node):
+                    if consumed_complete and not self._subtree_has_incomplete_or_truncated(node):
                         findings.append(
                             StructContractFinding(
                                 kind="dead_write",
@@ -583,15 +600,20 @@ class StructShapeResult(FieldAnalysisResult):
                                 sites=tuple(node.producers),
                             )
                         )
+                        emitted_dead_write = True
                     else:
                         skipped.append(node.path)
 
-                if node.children:
-                    _walk(node.children)
+                if node.children and not emitted_dead_write and not emitted_missing_required:
+                    _walk(node.children, ancestor_consumed=node_consumed_here)
 
         _walk(self.fields)
         dedup_skipped = tuple(dict.fromkeys(skipped))
-        audit_status: FieldPathCompletenessStatus = "complete" if (self.status == "complete" and not dedup_skipped) else "partial"
+        audit_status: FieldPathCompletenessStatus = (
+            "complete"
+            if (self.status == "complete" and not self.truncated_by_depth and not field_limit_hit and not dedup_skipped)
+            else "partial"
+        )
         return StructContractAudit(
             status=audit_status,
             findings=tuple(findings),
@@ -810,7 +832,7 @@ class WorkspaceEditPlan:
     """An ordered workspace edit for transactional application."""
 
     workspace_edit: ls_types.WorkspaceEdit
-    expected_file_hashes: tuple[tuple[str, str], ...] = dataclasses.field(default=(), kw_only=True)
+    expected_file_hashes: tuple[tuple[str, str], ...] | None = dataclasses.field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -825,11 +847,18 @@ class CodeActionItem:
     workspace_edit: ls_types.WorkspaceEdit | None = None
     command_title: str | None = None
     command_id: str | None = None
+    disabled_reason: str | None = None
+    is_resolvable: bool = False
+    requires_confirmation: bool = False
+    confirmation_descriptions: tuple[str, ...] = ()
+    raw_action_: dict[str, Any] | None = dataclasses.field(default=None, repr=False, compare=False)
 
     @property
     def is_applicable_edit(self) -> bool:
-        """Whether this action carries a client-applicable ``WorkspaceEdit``."""
-        return self.workspace_edit is not None
+        """Whether this action can be applied via a client-side ``WorkspaceEdit``."""
+        if self.disabled_reason is not None:
+            return False
+        return self.workspace_edit is not None or self.is_resolvable
 
 
 @dataclass(frozen=True)
@@ -1420,6 +1449,16 @@ class SolidLanguageServer(ABC):
         """
         return self.supports_type_hierarchy_request()
 
+    def _is_type_hierarchy_enabled_for_session(self) -> bool:
+        """
+        Opt-out gate for ``textDocument/prepareTypeHierarchy`` requests on the running session.
+
+        Defaults to ``True`` so servers whose type-hierarchy support is probed via LSP
+        (handling ``MethodNotFound`` gracefully) are not short-circuited; servers with an
+        explicit session disable flag (such as MATLAB ``index_workspace=False``) override this.
+        """
+        return True
+
     def supports_class_implementation_request(self) -> bool:
         """
         Return whether this server natively answers ``textDocument/implementation`` for
@@ -1739,7 +1778,11 @@ class SolidLanguageServer(ABC):
         with self._published_diagnostics_condition:
             self._published_diagnostics_generation += 1
             self._published_diagnostics[key] = normalized_diagnostics
-            self._raw_published_diagnostics[key] = raw_diagnostics
+            raw_store = getattr(self, "_raw_published_diagnostics", None)
+            if raw_store is None:
+                raw_store = {}
+                self._raw_published_diagnostics = raw_store
+            raw_store[key] = raw_diagnostics
             self._published_diagnostics_generation_by_uri[key] = self._published_diagnostics_generation
             self._published_diagnostics_condition.notify_all()
 
@@ -1940,6 +1983,12 @@ class SolidLanguageServer(ABC):
         """
         return request_uri
 
+    def _prepare_open_document_for_diagnostics(self, uri: str) -> None:
+        """
+        Optional hook run inside an open document session before requesting diagnostics
+        (e.g., to trigger ``textDocument/didSave`` on flycheck-driven servers).
+        """
+
     def _supports_pull_diagnostics(self) -> bool:
         """
         Whether the language server handles ``textDocument/diagnostic`` (LSP 3.17 pull
@@ -1949,6 +1998,34 @@ class SolidLanguageServer(ABC):
         for unknown methods that crashes the process).
         """
         return True
+
+    def _supports_pull_diagnostics_for_server(self) -> bool:
+        """
+        Whether to issue ``textDocument/diagnostic`` on this running server session,
+        combining :meth:`_supports_pull_diagnostics` with negotiated ``diagnosticProvider``.
+        """
+        if not self._supports_pull_diagnostics():
+            return False
+        if self._is_pull_diagnostics_authoritative():
+            return True
+        advertised = self._capability_advertised("diagnosticProvider", "textDocument/diagnostic")
+        if advertised is not None:
+            return advertised
+        return not bool(self.get_server_capabilities())
+
+    def _clear_published_diagnostics_cache(self) -> None:
+        """Clear cached published diagnostics and generation state across server restarts."""
+        cond = getattr(self, "_published_diagnostics_condition", None)
+        if cond is None:
+            return
+        with cond:
+            if hasattr(self, "_published_diagnostics"):
+                self._published_diagnostics.clear()
+            if hasattr(self, "_raw_published_diagnostics"):
+                self._raw_published_diagnostics.clear()
+            if hasattr(self, "_published_diagnostics_generation_by_uri"):
+                self._published_diagnostics_generation_by_uri.clear()
+            self._published_diagnostics_generation = 0
 
     def _is_pull_diagnostics_authoritative(self) -> bool:
         """
@@ -5754,14 +5831,32 @@ class SolidLanguageServer(ABC):
         """Whether the language server answered a request with MethodNotFound (-32601), i.e. it does not implement it."""
         return isinstance(e.cause, LSPError) and e.cause.code == ErrorCodes.MethodNotFound
 
+    def request_type_hierarchy_subtypes_with_status(
+        self, relative_file_path: str, line: int, column: int, include_body: bool = False
+    ) -> tuple[list[ls_types.UnifiedSymbolInformation], bool]:
+        """
+        Like :meth:`request_type_hierarchy_subtypes`, returning ``(symbols, supported)`` where
+        ``supported`` is ``False`` when the session disabled type hierarchy or the server
+        answered ``MethodNotFound``.
+        """
+        return self._request_type_hierarchy_symbols_with_status(relative_file_path, line, column, subtypes=True, include_body=include_body)
+
     def _request_type_hierarchy_symbols(
         self, relative_file_path: str, line: int, column: int, *, subtypes: bool, include_body: bool
     ) -> list[ls_types.UnifiedSymbolInformation]:
+        symbols, _supported = self._request_type_hierarchy_symbols_with_status(
+            relative_file_path, line, column, subtypes=subtypes, include_body=include_body
+        )
+        return symbols
+
+    def _request_type_hierarchy_symbols_with_status(
+        self, relative_file_path: str, line: int, column: int, *, subtypes: bool, include_body: bool
+    ) -> tuple[list[ls_types.UnifiedSymbolInformation], bool]:
         if not self.server_started:
             log.error("type hierarchy requested before language server started")
             raise SolidLSPException("Language Server not started")
-        if not self.supports_type_hierarchy_request_for_server():
-            return []
+        if not self._is_type_hierarchy_enabled_for_session():
+            return [], False
 
         direction = "subtypes" if subtypes else "supertypes"
         related_items: list[TypeHierarchyItem] = []
@@ -5782,7 +5877,7 @@ class SolidLanguageServer(ABC):
             # A server without a typeHierarchyProvider answers the request with MethodNotFound; that is
             # "no hierarchy known here", not a failure of the caller's question.
             log.info("Type hierarchy (%s) not available from %s: %s", direction, self.ls_id, e)
-            return []
+            return [], False
 
         result: list[ls_types.UnifiedSymbolInformation] = []
         seen_keys: set[tuple[str, int, int, int]] = set()
@@ -5820,7 +5915,7 @@ class SolidLanguageServer(ABC):
                 continue
             seen_keys.add(symbol_key)
             result.append(symbol)
-        return result
+        return result, True
 
     def apply_text_edits_to_file(self, relative_path: str, edits: list[ls_types.TextEdit]) -> None:
         """
@@ -5865,6 +5960,7 @@ class SolidLanguageServer(ABC):
         :return: self for method chaining
         """
         log.info(f"Starting language server {self.language_server.ls_id} for {self.language_server.repository_root_path}")
+        self._clear_published_diagnostics_cache()
         self.server_started = True
         try:
             self._start_server()
@@ -5892,6 +5988,7 @@ class SolidLanguageServer(ABC):
             log.warning(f"Exception while shutting down language server: {e}")
         finally:
             self.server_started = False
+            self._clear_published_diagnostics_cache()
 
     @property
     def language_server(self) -> Self:
@@ -5944,7 +6041,8 @@ class SolidLanguageServer(ABC):
     def _get_cached_raw_published_diagnostics(self, uri: str) -> list[dict[str, Any]] | None:
         key = self._canonicalize_published_diagnostics_uri(uri)
         with self._published_diagnostics_condition:
-            raw = self._raw_published_diagnostics.get(key)
+            raw_store = getattr(self, "_raw_published_diagnostics", None)
+            raw = raw_store.get(key) if raw_store is not None else None
             return [dict(item) for item in raw] if raw is not None else None
 
     @staticmethod
@@ -5952,6 +6050,8 @@ class SolidLanguageServer(ABC):
         contents: str,
         start_line: int | None,
         end_line: int | None,
+        *,
+        exclusive_next_line: bool = True,
     ) -> ls_types.Range:
         """Build an LSP Range covering the entire document or the 0-based inclusive ``start_line..end_line``."""
         lines = contents.split("\n")
@@ -5961,7 +6061,7 @@ class SolidLanguageServer(ABC):
             last_text = lines[last_line].rstrip("\r") if lines else ""
             return {
                 "start": {"line": 0, "character": 0},
-                "end": {"line": last_line, "character": len(last_text)},
+                "end": {"line": last_line, "character": TextUtils.codepoint_col_to_utf16_col(last_text, len(last_text))},
             }
         if start_line is None or end_line is None:
             raise ValueError("start_line and end_line must either both be omitted or both be provided.")
@@ -5969,15 +6069,15 @@ class SolidLanguageServer(ABC):
             raise ValueError(f"Invalid line range: start_line={start_line}, end_line={end_line}.")
         clamped_start = min(start_line, max(0, num_lines - 1))
         clamped_end = min(end_line, max(0, num_lines - 1))
-        # Use exclusive start of next line when another line follows so range formatters
-        # (including MATLAB FormatSupportProvider, which decrements endLine when end.character == 0)
-        # format the exact inclusive [clamped_start, clamped_end] span.
         end_pos: ls_types.Position
-        if clamped_end + 1 < num_lines:
+        if exclusive_next_line and clamped_end + 1 < num_lines:
+            # Use exclusive start of next line when another line follows so range formatters
+            # (including MATLAB FormatSupportProvider, which decrements endLine when end.character == 0)
+            # format the exact inclusive [clamped_start, clamped_end] span.
             end_pos = {"line": clamped_end + 1, "character": 0}
         else:
             end_text = lines[clamped_end].rstrip("\r") if lines else ""
-            end_pos = {"line": clamped_end, "character": len(end_text)}
+            end_pos = {"line": clamped_end, "character": TextUtils.codepoint_col_to_utf16_col(end_text, len(end_text))}
         return {
             "start": {"line": clamped_start, "character": 0},
             "end": end_pos,
@@ -5986,20 +6086,74 @@ class SolidLanguageServer(ABC):
     def get_server_capabilities(self) -> dict[str, Any]:
         """Return negotiated LSP ``ServerCapabilities`` captured during ``initialize`` (empty if unavailable)."""
         server = getattr(self, "server", None)
+        getter = getattr(server, "get_server_capabilities", None)
+        if callable(getter):
+            caps = getter()
+            return dict(caps) if isinstance(caps, dict) else {}
         caps = getattr(server, "server_capabilities", None)
         return dict(caps) if isinstance(caps, dict) else {}
 
+    def _has_dynamic_registration(self, method: str) -> bool:
+        server = getattr(self, "server", None)
+        checker = getattr(server, "has_dynamic_registration", None)
+        return bool(checker(method)) if callable(checker) else False
+
+    def _get_dynamic_registration_options(self, method: str) -> list[Any]:
+        server = getattr(self, "server", None)
+        getter = getattr(server, "get_dynamic_registration_options", None)
+        if callable(getter):
+            opts = getter(method)
+            return list(opts) if isinstance(opts, list) else []
+        return []
+
+    @staticmethod
+    def _is_capability_enabled(value: Any) -> bool:
+        """Whether an LSP ``boolean | *Options`` capability value advertises support."""
+        return value is True or isinstance(value, dict)
+
+    def _capability_advertised(self, capability_key: str, dynamic_method: str) -> bool | None:
+        """
+        Evaluate static + dynamic LSP capability advertisement.
+
+        Returns ``True`` when supported (``True``, options ``dict`` including ``{}``, or
+        dynamically registered), ``False`` when explicitly disabled (``False`` and not
+        dynamically registered), or ``None`` when omitted (allowing dynamic-registration
+        servers to be probed via LSP with ``MethodNotFound`` fallback).
+        """
+        if self._has_dynamic_registration(dynamic_method):
+            return True
+        caps = self.get_server_capabilities()
+        if not caps:
+            return None
+        if capability_key in caps:
+            val = caps[capability_key]
+            if self._is_capability_enabled(val):
+                return True
+            if val is False:
+                return False
+        return None
+
+    def _supports_code_action_resolve(self) -> bool:
+        caps = self.get_server_capabilities()
+        ca_cap = caps.get("codeActionProvider")
+        if isinstance(ca_cap, dict) and bool(ca_cap.get("resolveProvider")):
+            return True
+        return any(
+            isinstance(opt, dict) and bool(opt.get("resolveProvider"))
+            for opt in self._get_dynamic_registration_options("textDocument/codeAction")
+        )
+
     def supports_document_formatting(self) -> bool:
         """Return whether the running server advertised ``documentFormattingProvider``."""
-        return bool(self.get_server_capabilities().get("documentFormattingProvider"))
+        return self._capability_advertised("documentFormattingProvider", "textDocument/formatting") is True
 
     def supports_document_range_formatting(self) -> bool:
         """Return whether the running server advertised ``documentRangeFormattingProvider``."""
-        return bool(self.get_server_capabilities().get("documentRangeFormattingProvider"))
+        return self._capability_advertised("documentRangeFormattingProvider", "textDocument/rangeFormatting") is True
 
     def supports_code_actions(self) -> bool:
         """Return whether the running server advertised ``codeActionProvider``."""
-        return bool(self.get_server_capabilities().get("codeActionProvider"))
+        return self._capability_advertised("codeActionProvider", "textDocument/codeAction") is True
 
     def request_document_formatting(
         self,
@@ -6028,19 +6182,20 @@ class SolidLanguageServer(ABC):
             raise ValueError("start_line and end_line must either both be omitted or both be provided.")
         if start_line is not None and end_line is not None and (start_line < 0 or end_line < start_line):
             raise ValueError(f"Invalid line range: start_line={start_line}, end_line={end_line}.")
-        caps = self.get_server_capabilities()
-        if caps:
-            if start_line is not None and not caps.get("documentRangeFormattingProvider"):
+        if start_line is not None:
+            if self._capability_advertised("documentRangeFormattingProvider", "textDocument/rangeFormatting") is False:
                 raise SolidLSPException(f"{type(self).__name__} does not support textDocument/rangeFormatting.")
-            if start_line is None and not caps.get("documentFormattingProvider"):
+        else:
+            if self._capability_advertised("documentFormattingProvider", "textDocument/formatting") is False:
                 raise SolidLSPException(f"{type(self).__name__} does not support textDocument/formatting.")
 
-        uri = pathlib.Path(os.path.join(self.repository_root_path, relative_file_path)).as_uri()
+        resolved_uri = self._resolve_file_uri(relative_file_path)
         options: dict[str, Any] = {"tabSize": tab_size, "insertSpaces": insert_spaces}
         try:
             with self.open_file(relative_file_path) as buf:
+                uri = getattr(buf, "uri", None) or resolved_uri
                 if start_line is not None and end_line is not None:
-                    lsp_range = self._compute_inclusive_line_range(buf.contents, start_line, end_line)
+                    lsp_range = self._compute_inclusive_line_range(buf.contents, start_line, end_line, exclusive_next_line=True)
                     raw_edits = self.server.send.range_formatting(
                         {"textDocument": {"uri": uri}, "range": lsp_range, "options": options}  # type: ignore[arg-type]
                     )
@@ -6062,14 +6217,49 @@ class SolidLanguageServer(ABC):
         diag_range = raw_diag.get("range")
         if not isinstance(diag_range, dict):
             return False
-        d_start = diag_range.get("start", {}).get("line", -1)
-        d_end = diag_range.get("end", {}).get("line", -1)
-        if not isinstance(d_start, int) or not isinstance(d_end, int):
+        raw_start = diag_range.get("start")
+        raw_end = diag_range.get("end")
+        if not isinstance(raw_start, dict) or not isinstance(raw_end, dict):
             return False
-        return d_end >= start_line and d_start <= end_line
+        d_start = raw_start.get("line")
+        d_end = raw_end.get("line")
+        if not isinstance(d_start, int) or isinstance(d_start, bool) or not isinstance(d_end, int) or isinstance(d_end, bool):
+            return False
+        return SolidLanguageServer._diagnostic_matches_range(cast(ls_types.Diagnostic, raw_diag), start_line, end_line)
 
     @staticmethod
-    def _normalize_code_action_items(raw_actions: list[Any]) -> list[CodeActionItem]:
+    def _extract_confirmation_descriptions(workspace_edit: ls_types.WorkspaceEdit | None) -> tuple[str, ...]:
+        """Collect descriptions for any ``changeAnnotations`` marked ``needsConfirmation: true``."""
+        if not isinstance(workspace_edit, dict):
+            return ()
+        annotations = workspace_edit.get("changeAnnotations")
+        if not isinstance(annotations, dict):
+            return ()
+        descriptions: list[str] = []
+        for ann_id in sorted(annotations.keys()):
+            ann = annotations[ann_id]
+            if isinstance(ann, dict) and ann.get("needsConfirmation") is True:
+                label = str(ann.get("label") or ann_id)
+                desc = ann.get("description")
+                descriptions.append(f"{label}: {desc}" if isinstance(desc, str) and desc else label)
+        return tuple(descriptions)
+
+    @classmethod
+    def _code_action_matches_kinds(cls, kind: str | None, only_kinds: Sequence[str] | None) -> bool:
+        if not only_kinds:
+            return True
+        if kind is None:
+            return False
+        return any(wanted == "" or kind == wanted or kind.startswith(f"{wanted}.") for wanted in only_kinds)
+
+    @classmethod
+    def _normalize_code_action_items(
+        cls,
+        raw_actions: list[Any],
+        *,
+        only_kinds: Sequence[str] | None = None,
+        resolve_supported: bool = False,
+    ) -> list[CodeActionItem]:
         items: list[CodeActionItem] = []
         seen_ids: dict[str, int] = {}
         for raw in raw_actions:
@@ -6083,6 +6273,8 @@ class SolidLanguageServer(ABC):
             workspace_edit: ls_types.WorkspaceEdit | None = cast(ls_types.WorkspaceEdit, raw_edit) if isinstance(raw_edit, dict) else None
             raw_kind = raw.get("kind")
             kind = raw_kind if isinstance(raw_kind, str) else None
+            if not cls._code_action_matches_kinds(kind, only_kinds):
+                continue
             is_preferred = bool(raw.get("isPreferred", False))
             raw_diags = raw.get("diagnostics")
             diag_msgs: list[str] = []
@@ -6091,22 +6283,45 @@ class SolidLanguageServer(ABC):
                     if isinstance(d, dict) and isinstance(d.get("message"), str):
                         diag_msgs.append(d["message"])
 
+            raw_disabled = raw.get("disabled")
+            disabled_reason: str | None = None
+            if isinstance(raw_disabled, dict):
+                reason_val = raw_disabled.get("reason")
+                disabled_reason = str(reason_val) if isinstance(reason_val, str) and reason_val else "disabled"
+
             cmd_title: str | None = None
             cmd_id: str | None = None
+            cmd_args: Any = None
             raw_cmd = raw.get("command")
             if isinstance(raw_cmd, str):
                 cmd_id = raw_cmd
                 cmd_title = title
+                cmd_args = raw.get("arguments")
             elif isinstance(raw_cmd, dict):
                 if isinstance(raw_cmd.get("command"), str):
                     cmd_id = raw_cmd["command"]
                 if isinstance(raw_cmd.get("title"), str):
                     cmd_title = raw_cmd["title"]
+                cmd_args = raw_cmd.get("arguments")
+
+            raw_data = raw.get("data")
+            is_resolvable = workspace_edit is None and raw_data is not None and resolve_supported and disabled_reason is None
+            confirmation_descriptions = cls._extract_confirmation_descriptions(workspace_edit)
 
             digest_payload = json.dumps(
-                {"title": title, "kind": kind, "edit": workspace_edit, "command": cmd_id},
+                {
+                    "title": title,
+                    "kind": kind,
+                    "edit": workspace_edit,
+                    "command": cmd_id,
+                    "arguments": cmd_args,
+                    "data": raw_data,
+                    "diagnostics": raw_diags,
+                    "disabled": disabled_reason,
+                },
                 sort_keys=True,
                 separators=(",", ":"),
+                default=str,
             )
             base_id = hashlib.sha256(digest_payload.encode("utf-8")).hexdigest()[:12]
             occ = seen_ids.get(base_id, 0)
@@ -6123,9 +6338,110 @@ class SolidLanguageServer(ABC):
                     workspace_edit=workspace_edit,
                     command_title=cmd_title,
                     command_id=cmd_id,
+                    disabled_reason=disabled_reason,
+                    is_resolvable=is_resolvable,
+                    requires_confirmation=bool(confirmation_descriptions),
+                    confirmation_descriptions=confirmation_descriptions,
+                    raw_action_=dict(raw) if is_resolvable else None,
                 )
             )
         return items
+
+    def resolve_code_action(self, item: CodeActionItem, *, relative_file_path: str | None = None) -> CodeActionItem:
+        """
+        Resolve a lazy ``CodeActionItem`` via ``codeAction/resolve`` to materialize its ``WorkspaceEdit``.
+        """
+        if item.workspace_edit is not None or not item.is_resolvable or item.raw_action_ is None:
+            return item
+        if not self.server_started:
+            raise SolidLSPException("Language Server not started")
+        try:
+            resolved = self.server.send.resolve_code_action(cast(lsp_types.CodeAction, item.raw_action_))
+        except SolidLSPException as exc:
+            if self._is_method_not_found(exc):
+                raise SolidLSPException(f"{type(self).__name__} does not support codeAction/resolve.", cause=exc.cause) from exc
+            raise
+        if not isinstance(resolved, dict):
+            return item
+
+        raw_edit = resolved.get("edit")
+        workspace_edit: ls_types.WorkspaceEdit | None = cast(ls_types.WorkspaceEdit, raw_edit) if isinstance(raw_edit, dict) else None
+        raw_disabled = resolved.get("disabled")
+        disabled_reason = item.disabled_reason
+        if isinstance(raw_disabled, dict):
+            reason_val = raw_disabled.get("reason")
+            disabled_reason = str(reason_val) if isinstance(reason_val, str) and reason_val else "disabled"
+
+        cmd_title = item.command_title
+        cmd_id = item.command_id
+        raw_cmd = resolved.get("command")
+        if isinstance(raw_cmd, dict):
+            if isinstance(raw_cmd.get("command"), str):
+                cmd_id = raw_cmd["command"]
+            if isinstance(raw_cmd.get("title"), str):
+                cmd_title = raw_cmd["title"]
+        confirmation_descriptions = self._extract_confirmation_descriptions(workspace_edit)
+        return CodeActionItem(
+            action_id=item.action_id,
+            title=item.title,
+            kind=item.kind,
+            is_preferred=item.is_preferred,
+            diagnostic_messages=item.diagnostic_messages,
+            workspace_edit=workspace_edit,
+            command_title=cmd_title,
+            command_id=cmd_id,
+            disabled_reason=disabled_reason,
+            is_resolvable=False,
+            requires_confirmation=bool(confirmation_descriptions),
+            confirmation_descriptions=confirmation_descriptions,
+            raw_action_=None,
+        )
+
+    def _collect_raw_diagnostics_in_open_session(
+        self,
+        relative_file_path: str,
+        uri: str,
+        published_uri: str,
+        diagnostics_before: int,
+    ) -> list[dict[str, Any]]:
+        """Collect raw LSP ``Diagnostic`` dicts inside an already-open document session."""
+        self._prepare_open_document_for_diagnostics(uri)
+        raw_diags: list[dict[str, Any]] | None = None
+        pull_failed = False
+
+        if self._supports_pull_diagnostics_for_server():
+            try:
+                pull_resp: Any = self.server.send.text_document_diagnostic(
+                    {LSPConstants.TEXT_DOCUMENT: {LSPConstants.URI: uri}}  # type: ignore[arg-type]
+                )
+            except SolidLSPException as exc:
+                if exc.is_language_server_terminated() or self._is_pull_diagnostics_authoritative():
+                    raise
+                pull_failed = True
+                pull_resp = None
+
+            if pull_resp is not None:
+                if self._is_pull_diagnostics_authoritative():
+                    if not isinstance(pull_resp, dict) or not isinstance(pull_resp.get("items"), list):
+                        raise SolidLSPException(
+                            f"Pull diagnostics response for {relative_file_path} did not include diagnostic items: {pull_resp}"
+                        )
+                raw_items = pull_resp.get("items") if isinstance(pull_resp, dict) else None
+                if isinstance(raw_items, list):
+                    pulled = [dict(d) for d in raw_items if isinstance(d, dict)]
+                    if pulled or self._is_pull_diagnostics_authoritative():
+                        raw_diags = pulled
+
+        if raw_diags is None:
+            self._wait_for_relevant_published_diagnostics(
+                published_uri,
+                after_generation=diagnostics_before,
+                timeout=self._get_published_diagnostics_wait_timeout(pull_failed),
+                allow_cached=True,
+            )
+            raw_diags = self._get_cached_raw_published_diagnostics(published_uri) or []
+
+        return raw_diags
 
     def request_code_actions(
         self,
@@ -6149,47 +6465,24 @@ class SolidLanguageServer(ABC):
             raise ValueError("start_line and end_line must either both be omitted or both be provided.")
         if start_line is not None and end_line is not None and (start_line < 0 or end_line < start_line):
             raise ValueError(f"Invalid line range: start_line={start_line}, end_line={end_line}.")
-        caps = self.get_server_capabilities()
-        if caps and not caps.get("codeActionProvider"):
+        if self._capability_advertised("codeActionProvider", "textDocument/codeAction") is False:
             raise SolidLSPException(f"{type(self).__name__} does not support textDocument/codeAction.")
 
-        uri = pathlib.Path(os.path.join(self.repository_root_path, relative_file_path)).as_uri()
-        published_uri = self._get_published_diagnostics_uri(uri)
+        resolved_uri = self._resolve_file_uri(relative_file_path)
+        published_uri = self._get_published_diagnostics_uri(resolved_uri)
         diagnostics_before = self._get_published_diagnostics_generation(published_uri)
+        resolve_supported = self._supports_code_action_resolve()
 
         with self.open_file(relative_file_path) as buf:
-            query_range = self._compute_inclusive_line_range(buf.contents, start_line, end_line)
-            raw_diags: list[dict[str, Any]] | None = None
-            pull_failed = False
-
-            if self._supports_pull_diagnostics():
-                try:
-                    pull_resp: Any = self.server.send.text_document_diagnostic(
-                        {LSPConstants.TEXT_DOCUMENT: {LSPConstants.URI: uri}}  # type: ignore[arg-type]
-                    )
-                    raw_items = pull_resp.get("items") if isinstance(pull_resp, dict) else None
-                    if isinstance(raw_items, list):
-                        pulled = [dict(d) for d in raw_items if isinstance(d, dict)]
-                        if pulled or self._is_pull_diagnostics_authoritative():
-                            raw_diags = pulled
-                except SolidLSPException as exc:
-                    if exc.is_language_server_terminated() or self._is_pull_diagnostics_authoritative():
-                        raise
-                    pull_failed = True
-
-            if raw_diags is None:
-                cached_raw = self._get_cached_raw_published_diagnostics(published_uri)
-                if cached_raw is None:
-                    self._wait_for_relevant_published_diagnostics(
-                        published_uri,
-                        after_generation=diagnostics_before,
-                        timeout=self._get_published_diagnostics_wait_timeout(pull_failed),
-                    )
-                    cached_raw = self._get_cached_raw_published_diagnostics(published_uri)
-                raw_diags = cached_raw or []
+            uri = getattr(buf, "uri", None) or resolved_uri
+            query_range = self._compute_inclusive_line_range(buf.contents, start_line, end_line, exclusive_next_line=False)
+            raw_diags = self._collect_raw_diagnostics_in_open_session(relative_file_path, uri, published_uri, diagnostics_before)
 
             context_diagnostics = [d for d in raw_diags if self._diagnostic_overlaps_lines(d, start_line, end_line)]
-            context: dict[str, Any] = {"diagnostics": context_diagnostics}
+            context: dict[str, Any] = {
+                "diagnostics": context_diagnostics,
+                "triggerKind": lsp_types.CodeActionTriggerKind.Invoked,
+            }
             if only_kinds:
                 context["only"] = list(only_kinds)
 
@@ -6206,7 +6499,11 @@ class SolidLanguageServer(ABC):
                     raise SolidLSPException(f"{type(self).__name__} does not support textDocument/codeAction.", cause=exc.cause) from exc
                 raise
 
-        return self._normalize_code_action_items(list(raw_actions or []))
+        return self._normalize_code_action_items(
+            list(raw_actions or []),
+            only_kinds=only_kinds,
+            resolve_supported=resolve_supported,
+        )
 
     def _register_content_modified_retry_methods(self, params: InitializeParams) -> None:
         """

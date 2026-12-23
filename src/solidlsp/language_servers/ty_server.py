@@ -34,6 +34,16 @@ class TyLanguageServer(SolidLanguageServer):
     def supports_implementation_request(cls) -> bool:
         return True
 
+    @override
+    def supports_implementation_request_for_server(self) -> bool:
+        """Check runtime ``implementationProvider`` so older ``ty`` versions report unsupported honestly."""
+        if not self.server_started:
+            return self.supports_implementation_request()
+        advertised = self._capability_advertised("implementationProvider", "textDocument/implementation")
+        if advertised is not None:
+            return advertised
+        return not bool(self.get_server_capabilities())
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
         Creates a TyLanguageServer instance. This class is not meant to be instantiated directly.

@@ -158,7 +158,9 @@ class LanguageServerInterface(ABC):
         maps method names to callback functions that handle notifications from the server
         """
         self._notification_observers: list[Callable[[str, Any], None]] = []
-        self.server_capabilities: dict[str, Any] = {}
+        self._capabilities_lock = threading.Lock()
+        self._server_capabilities: dict[str, Any] = {}
+        self._dynamic_registrations: dict[str, dict[str, Any]] = {}
         self._trace_log_fn = logger
         self.task_counter = 0
         self._is_stopping = False
@@ -215,11 +217,81 @@ class LanguageServerInterface(ABC):
         Checks whether the language server interface is running
         """
 
+    @property
+    def server_capabilities(self) -> dict[str, Any]:
+        """Negotiated static ``ServerCapabilities`` captured from the ``initialize`` response."""
+        with self._capabilities_lock:
+            return dict(self._server_capabilities)
+
+    @server_capabilities.setter
+    def server_capabilities(self, value: dict[str, Any]) -> None:
+        with self._capabilities_lock:
+            self._server_capabilities = dict(value) if isinstance(value, dict) else {}
+
+    def get_server_capabilities(self) -> dict[str, Any]:
+        """Return a thread-safe snapshot of negotiated static ``ServerCapabilities``."""
+        return self.server_capabilities
+
+    def has_dynamic_registration(self, method: str) -> bool:
+        """Return whether ``method`` is currently dynamically registered via ``client/registerCapability``."""
+        with self._capabilities_lock:
+            return any(reg.get("method") == method for reg in self._dynamic_registrations.values())
+
+    def get_dynamic_registration_options(self, method: str) -> list[Any]:
+        """Return all ``registerOptions`` payloads registered dynamically for ``method``."""
+        with self._capabilities_lock:
+            return [reg.get("registerOptions") for reg in self._dynamic_registrations.values() if reg.get("method") == method]
+
+    def _reset_capabilities(self) -> None:
+        with self._capabilities_lock:
+            self._server_capabilities.clear()
+            self._dynamic_registrations.clear()
+
+    def _capture_initialize_capabilities(self, method: str, payload: Any) -> None:
+        if method == "initialize" and isinstance(payload, dict):
+            raw_caps = payload.get("capabilities")
+            if isinstance(raw_caps, dict):
+                with self._capabilities_lock:
+                    self._server_capabilities = dict(raw_caps)
+
+    def _observe_capability_registration(self, method: str, params: Any) -> None:
+        if not isinstance(params, dict):
+            return
+        if method == "client/registerCapability":
+            registrations = params.get("registrations")
+            if not isinstance(registrations, list):
+                return
+            with self._capabilities_lock:
+                for reg in registrations:
+                    if not isinstance(reg, dict):
+                        continue
+                    reg_id = reg.get("id")
+                    reg_method = reg.get("method")
+                    if isinstance(reg_id, str) and isinstance(reg_method, str):
+                        self._dynamic_registrations[reg_id] = {
+                            "method": reg_method,
+                            "registerOptions": reg.get("registerOptions"),
+                        }
+        elif method == "client/unregisterCapability":
+            unregistrations = params.get("unregisterations")
+            if not isinstance(unregistrations, list):
+                unregistrations = params.get("unregistrations")
+            if not isinstance(unregistrations, list):
+                return
+            with self._capabilities_lock:
+                for unreg in unregistrations:
+                    if not isinstance(unreg, dict):
+                        continue
+                    reg_id = unreg.get("id")
+                    if isinstance(reg_id, str):
+                        self._dynamic_registrations.pop(reg_id, None)
+
     def start(self) -> None:
         """
         Starts communication with the language server
         """
         self._is_stopping = False
+        self._reset_capabilities()
         self._start()
 
     @abstractmethod
@@ -240,7 +312,10 @@ class LanguageServerInterface(ABC):
         self._is_stopping = True
 
         log.info(f"Initiating shutdown with a {timeout}s timeout...")
-        self._stop(timeout)
+        try:
+            self._stop(timeout)
+        finally:
+            self._reset_capabilities()
 
     @abstractmethod
     def _stop(self, timeout: float) -> None:
@@ -375,10 +450,7 @@ class LanguageServerInterface(ABC):
         result = self._send_request_once(method, params)
         if not result.is_error():
             log.debug("Returning result:\n%s", result.payload)
-            if method == "initialize" and isinstance(result.payload, dict):
-                raw_caps = result.payload.get("capabilities")
-                if isinstance(raw_caps, dict):
-                    self.server_capabilities = dict(raw_caps)
+            self._capture_initialize_capabilities(method, result.payload)
             return result.payload
 
         if method in self._content_modified_retry_methods:
@@ -391,6 +463,7 @@ class LanguageServerInterface(ABC):
                 result = self._send_request_once(method, params)
                 if not result.is_error():
                     log.debug("Returning result:\n%s", result.payload)
+                    self._capture_initialize_capabilities(method, result.payload)
                     return result.payload
 
         raise SolidLSPException(f"Error processing request {method} with params:\n{params}", cause=result.error) from result.error
@@ -458,7 +531,9 @@ class LanguageServerInterface(ABC):
             )
             return
         try:
-            self.send_response(request_id, handler(params))
+            response_payload = handler(params)
+            self._observe_capability_registration(method, params)
+            self.send_response(request_id, response_payload)
         except LSPError as ex:
             self.send_error_response(request_id, ex)
         except Exception as ex:

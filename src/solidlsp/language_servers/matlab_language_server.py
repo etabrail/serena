@@ -473,8 +473,30 @@ class MatlabLanguageServer(SolidLanguageServer):
                     },
                     "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
                     "signatureHelp": {"dynamicRegistration": True},
-                    "codeAction": {"dynamicRegistration": True},
+                    "codeAction": {
+                        "dynamicRegistration": True,
+                        "codeActionLiteralSupport": {
+                            "codeActionKind": {
+                                "valueSet": [
+                                    "",
+                                    "quickfix",
+                                    "refactor",
+                                    "refactor.extract",
+                                    "refactor.inline",
+                                    "refactor.rewrite",
+                                    "source",
+                                    "source.organizeImports",
+                                    "source.fixAll",
+                                ]
+                            }
+                        },
+                        "disabledSupport": True,
+                        "dataSupport": True,
+                        "resolveSupport": {"properties": ["edit"]},
+                        "honorsChangeAnnotations": True,
+                    },
                     "formatting": {"dynamicRegistration": True},
+                    "rangeFormatting": {"dynamicRegistration": True},
                     "rename": {"dynamicRegistration": True, "prepareSupport": True},
                     "diagnostic": {"dynamicRegistration": False, "relatedDocumentSupport": False},
                     "publishDiagnostics": {"relatedInformation": True},
@@ -545,6 +567,10 @@ class MatlabLanguageServer(SolidLanguageServer):
 
     def supports_type_hierarchy_request_for_server(self) -> bool:
         """Type hierarchy lookup requires enabled workspace indexing on the active MATLAB session."""
+        return self._is_index_workspace_enabled()
+
+    def _is_type_hierarchy_enabled_for_session(self) -> bool:
+        """Gate type hierarchy dispatch on workspace indexing for MATLAB sessions."""
         return self._is_index_workspace_enabled()
 
     def get_unsupported_implementation_reason(self) -> str:

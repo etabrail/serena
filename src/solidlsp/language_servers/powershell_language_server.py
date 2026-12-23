@@ -388,6 +388,16 @@ class PowerShellLanguageServer(SolidLanguageServer):
             log.info("PowerShell Editor Services initialization complete")
 
     @override
+    def _prepare_open_document_for_diagnostics(self, uri: str) -> None:
+        self.server.notify.did_save_text_document(
+            {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
+                LSPConstants.TEXT_DOCUMENT: {
+                    LSPConstants.URI: uri,
+                }
+            }
+        )
+
+    @override
     def request_text_document_diagnostics(
         self,
         relative_file_path: str,

@@ -357,13 +357,13 @@ class TestUnsupportedLanguageServerRequests:
         retriever, language_server = retriever_and_language_server
         language_server.get_authoritative_navigation.return_value = None
         language_server.supports_implementation_request_for_server.return_value = False
-        language_server.supports_type_hierarchy_request.return_value = True
+        language_server.supports_type_hierarchy_request_for_server.return_value = True
         symbol = MagicMock()
         symbol.location = LanguageServerSymbolLocation("test_repo/services.py", 1, 0)
         symbol.symbol_kind = SymbolKind.Class
         monkeypatch.setattr(retriever, "find_unique", lambda *args, **kwargs: symbol)
         subtype_dict = _make_mock_symbols(1)[0].symbol_root
-        language_server.request_type_hierarchy_subtypes.return_value = [subtype_dict]
+        language_server.request_type_hierarchy_subtypes_with_status.return_value = ([subtype_dict], True)
 
         status_result = retriever.find_implementing_symbols_with_status("BaseService", "test_repo/services.py")
 
@@ -371,7 +371,7 @@ class TestUnsupportedLanguageServerRequests:
         assert status_result.coverage.status == "complete"
         language_server.request_implementing_symbols.assert_not_called()
         language_server.request_implementing_symbols_with_status.assert_not_called()
-        language_server.request_type_hierarchy_subtypes.assert_called_once()
+        language_server.request_type_hierarchy_subtypes_with_status.assert_called_once()
 
     def test_find_implementations_leaf_class_on_type_hierarchy_only_server_is_complete(
         self, retriever_and_language_server: tuple[LanguageServerSymbolRetriever, MagicMock], monkeypatch: pytest.MonkeyPatch
@@ -379,24 +379,72 @@ class TestUnsupportedLanguageServerRequests:
         retriever, language_server = retriever_and_language_server
         language_server.get_authoritative_navigation.return_value = None
         language_server.supports_implementation_request_for_server.return_value = False
-        language_server.supports_type_hierarchy_request.return_value = True
+        language_server.supports_type_hierarchy_request_for_server.return_value = True
         symbol = MagicMock()
         symbol.location = LanguageServerSymbolLocation("test_repo/services.py", 1, 0)
         symbol.symbol_kind = SymbolKind.Class
         monkeypatch.setattr(retriever, "find_unique", lambda *args, **kwargs: symbol)
-        language_server.request_type_hierarchy_subtypes.return_value = []
+        language_server.request_type_hierarchy_subtypes_with_status.return_value = ([], True)
 
         status_result = retriever.find_implementing_symbols_with_status("LeafService", "test_repo/services.py")
 
         assert status_result.symbols == []
         assert status_result.coverage.status == "complete"
-        language_server.request_type_hierarchy_subtypes.assert_called_once()
+        language_server.request_type_hierarchy_subtypes_with_status.assert_called_once()
 
-    def test_ty_language_server_declares_implementation_support(self) -> None:
+    def test_find_implementations_type_hierarchy_method_not_found_reports_unsupported(
+        self, retriever_and_language_server: tuple[LanguageServerSymbolRetriever, MagicMock], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        retriever, language_server = retriever_and_language_server
+        language_server.get_authoritative_navigation.return_value = None
+        language_server.supports_implementation_request_for_server.return_value = False
+        language_server.supports_type_hierarchy_request_for_server.return_value = True
+        language_server.get_unsupported_implementation_reason.return_value = "Type hierarchy unavailable"
+        symbol = MagicMock()
+        symbol.location = LanguageServerSymbolLocation("test_repo/services.py", 1, 0)
+        symbol.symbol_kind = SymbolKind.Class
+        monkeypatch.setattr(retriever, "find_unique", lambda *args, **kwargs: symbol)
+        language_server.request_type_hierarchy_subtypes_with_status.return_value = ([], False)
+
+        status_result = retriever.find_implementing_symbols_with_status("LeafService", "test_repo/services.py")
+
+        assert status_result.symbols == []
+        assert status_result.coverage.status == "unsupported"
+
+    def test_find_implementations_respects_dynamic_type_hierarchy_disable(
+        self, retriever_and_language_server: tuple[LanguageServerSymbolRetriever, MagicMock], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        retriever, language_server = retriever_and_language_server
+        language_server.get_authoritative_navigation.return_value = None
+        language_server.supports_implementation_request_for_server.return_value = False
+        language_server.supports_type_hierarchy_request.return_value = True
+        language_server.supports_type_hierarchy_request_for_server.return_value = False
+        language_server.get_unsupported_implementation_reason.return_value = "Disabled for session"
+
+        status_result = retriever.find_implementing_symbols_with_status("BaseService", "test_repo/services.py")
+
+        assert status_result.symbols == []
+        assert status_result.coverage.status == "unsupported"
+        language_server.request_type_hierarchy_subtypes_with_status.assert_not_called()
+
+    def test_ty_language_server_implementation_support_checks_runtime_capability(self) -> None:
+        from types import SimpleNamespace
+
         from solidlsp.language_servers.ty_server import TyLanguageServer
 
         assert TyLanguageServer.supports_implementation_request() is True
         assert TyLanguageServer.supports_type_hierarchy_request() is True
+
+        ls = object.__new__(TyLanguageServer)
+        ls.server_started = True
+        ls.server = SimpleNamespace(get_server_capabilities=lambda: {"definitionProvider": True}, has_dynamic_registration=lambda _m: False)
+        assert ls.supports_implementation_request_for_server() is False
+
+        ls.server = SimpleNamespace(
+            get_server_capabilities=lambda: {"definitionProvider": True, "implementationProvider": {}},
+            has_dynamic_registration=lambda _m: False,
+        )
+        assert ls.supports_implementation_request_for_server() is True
 
     def test_find_implementations_skips_redundant_type_hierarchy_when_class_impl_is_native(
         self, retriever_and_language_server: tuple[LanguageServerSymbolRetriever, MagicMock], monkeypatch: pytest.MonkeyPatch

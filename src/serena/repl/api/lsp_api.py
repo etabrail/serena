@@ -52,6 +52,7 @@ from solidlsp.ls import (
     FieldSite,
     FieldSiteContext,
     FieldUsageSite,
+    StructContractAudit,
     StructShapeFieldNode,
     StructShapeResult,
     StructShapeSiteMode,
@@ -970,7 +971,7 @@ class _FieldAnswer:
         details = ", ".join([*categories, *self._summary()])
         return f"WARNING: {label} results are {res.status} ({details})"
 
-    def fit(self, budget: int, bodies: Iterator[str]) -> str:
+    def fit(self, budget: int, bodies: Iterator[str], *, extra_summary_parts: Sequence[str] = ()) -> str:
         """Give coverage facts priority over known occurrence counts."""
         res = self.result
         if res.coverage.unsupported_reason is not None:
@@ -985,6 +986,8 @@ class _FieldAnswer:
                     f"existence_checks={len(res.existence_checks)}",
                 ]
             )
+        if extra_summary_parts:
+            parts.extend(extra_summary_parts)
         warning = self._warning()
         return _AnalysisAnswer(res.status, warning, tuple(parts), standalone=warning).fit(budget, bodies)
 
@@ -1234,22 +1237,49 @@ class LspCodeActions(RepresentableViaRenderer):
 
 
 class LspCodeActionsRenderer(Renderer[LspCodeActions]):
-    """Renders available LSP code actions as compact JSON."""
+    """Renders available LSP code actions as compact JSON with progressive length reduction."""
+
+    @staticmethod
+    def _serialize_action(action: CodeActionItem, *, include_diagnostics: bool = True, minimal: bool = False) -> dict[str, Any]:
+        if minimal:
+            return {
+                "action_id": action.action_id,
+                "title": action.title,
+                "is_applicable_edit": action.is_applicable_edit,
+            }
+        entry: dict[str, Any] = {
+            "action_id": action.action_id,
+            "title": action.title,
+        }
+        if action.kind is not None:
+            entry["kind"] = action.kind
+        if action.is_preferred:
+            entry["is_preferred"] = True
+        entry["is_applicable_edit"] = action.is_applicable_edit
+        if action.is_resolvable:
+            entry["is_resolvable"] = True
+        if action.disabled_reason is not None:
+            entry["disabled_reason"] = action.disabled_reason
+        if action.requires_confirmation:
+            entry["requires_confirmation"] = True
+            if action.confirmation_descriptions:
+                entry["confirmation_descriptions"] = list(action.confirmation_descriptions)
+        if include_diagnostics and action.diagnostic_messages:
+            entry["diagnostics"] = list(action.diagnostic_messages)
+        if action.command_id is not None:
+            entry["command_id"] = action.command_id
+        return entry
 
     def render(self, obj: LspCodeActions) -> str:
-        payload = [
-            {
-                "action_id": a.action_id,
-                "title": a.title,
-                **({"kind": a.kind} if a.kind is not None else {}),
-                **({"is_preferred": True} if a.is_preferred else {}),
-                "is_applicable_edit": a.is_applicable_edit,
-                **({"diagnostics": list(a.diagnostic_messages)} if a.diagnostic_messages else {}),
-                **({"command_id": a.command_id} if a.command_id is not None and not a.is_applicable_edit else {}),
-            }
-            for a in obj.actions
-        ]
-        return self._limit_length(json.dumps(payload, indent=2))
+        full_payload = [self._serialize_action(a, include_diagnostics=True) for a in obj.actions]
+        return self._limit_length(
+            self._to_json(full_payload),
+            shortened_result_factories=[
+                lambda: self._to_json([self._serialize_action(a, include_diagnostics=False) for a in obj.actions]),
+                lambda: self._to_json([self._serialize_action(a, minimal=True) for a in obj.actions]),
+                lambda: f"{len(obj.actions)} code action(s) available; pass start_line/end_line or only_kinds to narrow.",
+            ],
+        )
 
 
 class LspFormatFileResult(RepresentableViaRenderer):
@@ -1263,7 +1293,7 @@ class LspFormatFileResult(RepresentableViaRenderer):
 
 
 class LspFormatFileRenderer(Renderer[LspFormatFileResult]):
-    """Renders formatting summary or dry-run diff."""
+    """Renders formatting summary or dry-run diff while preserving the summary header under truncation."""
 
     def render(self, obj: LspFormatFileResult) -> str:
         res = obj.result
@@ -1275,7 +1305,13 @@ class LspFormatFileRenderer(Renderer[LspFormatFileResult]):
             else f"Formatted '{res.relative_path}' ({res.num_edits} edit(s) applied)."
         )
         if res.dry_run and res.diff:
-            return self._limit_length(f"{header}\n{res.diff}")
+            return self._limit_length(
+                f"{header}\n{res.diff}",
+                shortened_result_factories=[
+                    lambda: f"{header}\n(diff omitted due to max_answer_chars; pass a larger max_answer_chars to view the full diff)",
+                    lambda: header,
+                ],
+            )
         return header
 
 
@@ -1290,19 +1326,26 @@ class LspApplyCodeActionResult(RepresentableViaRenderer):
 
 
 class LspApplyCodeActionRenderer(Renderer[LspApplyCodeActionResult]):
-    """Renders applied code-action summary or dry-run diff."""
+    """Renders applied code-action summary or dry-run diff while preserving the summary header under truncation."""
 
     def render(self, obj: LspApplyCodeActionResult) -> str:
         res = obj.result
         if not res.changed:
             return f"Code action {res.title!r} ({res.action_id}) resulted in no file changes."
+        affected_display = ", ".join(res.affected_files) or res.relative_path
         header = (
-            f"Dry-run preview for code action {res.title!r} ({res.action_id}):"
+            f"Dry-run preview for code action {res.title!r} ({res.action_id}) affecting {affected_display}:"
             if res.dry_run
-            else f"Applied code action {res.title!r} ({res.action_id}) to {', '.join(res.affected_files) or res.relative_path}."
+            else f"Applied code action {res.title!r} ({res.action_id}) to {affected_display}."
         )
         if res.dry_run and res.diff:
-            return self._limit_length(f"{header}\n{res.diff}")
+            return self._limit_length(
+                f"{header}\n{res.diff}",
+                shortened_result_factories=[
+                    lambda: f"{header}\n(diff omitted due to max_answer_chars; pass a larger max_answer_chars to view the full diff)",
+                    lambda: header,
+                ],
+            )
         return header
 
 
@@ -1362,7 +1405,49 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
             entry["children"] = {k: self._serialize_field_node(child, contexts) for k, child in node.children.items()}
         return entry
 
-    def _build_payload(self, obj: LspStructShape, *, contexts: _FieldSiteContexts | None) -> dict[str, Any]:
+    @staticmethod
+    def _serialize_contract_audit(
+        audit: StructContractAudit,
+        *,
+        contexts: _FieldSiteContexts | None,
+        compact: bool = False,
+    ) -> dict[str, Any]:
+        if compact:
+            payload: dict[str, Any] = {
+                "status": audit.status,
+                "include_dead_writes": audit.include_dead_writes,
+                "findings": [{"kind": f.kind, "path": f.path} for f in audit.findings],
+            }
+            if audit.skipped_partial_paths:
+                payload["skipped_partial_paths"] = list(audit.skipped_partial_paths)
+            return payload
+        audit_payload: dict[str, Any] = {
+            "status": audit.status,
+            "include_dead_writes": audit.include_dead_writes,
+            "findings": [
+                {
+                    "kind": f.kind,
+                    "path": f.path,
+                    "produced": f.produced,
+                    "consumed": f.consumed,
+                    "has_existence_check": f.has_existence_check,
+                    "reason": f.reason,
+                    **({"sites": [contexts.reference(s) for s in f.sites]} if contexts is not None and f.sites else {}),
+                }
+                for f in audit.findings
+            ],
+        }
+        if audit.skipped_partial_paths:
+            audit_payload["skipped_partial_paths"] = list(audit.skipped_partial_paths)
+        return audit_payload
+
+    def _build_payload(
+        self,
+        obj: LspStructShape,
+        *,
+        contexts: _FieldSiteContexts | None,
+        audit: StructContractAudit | None,
+    ) -> dict[str, Any]:
         res = obj.result
         answer = _FieldAnswer(res)
         payload: dict[str, Any] = {
@@ -1374,27 +1459,8 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
 
         # index only the sites retained in this rendering
         payload["fields"] = {k: self._serialize_field_node(v, contexts) for k, v in res.fields.items()}
-        if obj.audit_contract:
-            audit = res.audit_contract(include_dead_writes=obj.include_dead_writes)
-            audit_payload: dict[str, Any] = {
-                "status": audit.status,
-                "include_dead_writes": audit.include_dead_writes,
-                "findings": [
-                    {
-                        "kind": f.kind,
-                        "path": f.path,
-                        "produced": f.produced,
-                        "consumed": f.consumed,
-                        "has_existence_check": f.has_existence_check,
-                        "reason": f.reason,
-                        **({"sites": [contexts.reference(s) for s in f.sites]} if contexts is not None and f.sites else {}),
-                    }
-                    for f in audit.findings
-                ],
-            }
-            if audit.skipped_partial_paths:
-                audit_payload["skipped_partial_paths"] = list(audit.skipped_partial_paths)
-            payload["contract_audit"] = audit_payload
+        if audit is not None:
+            payload["contract_audit"] = self._serialize_contract_audit(audit, contexts=contexts)
         if contexts is not None:
             payload["site_contexts"] = contexts.serialize()
 
@@ -1431,32 +1497,36 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
             return 0
         return len(cls.FLAT_PREFIX) + total + (count - 1)
 
-    def _bodies(self, obj: LspStructShape, budget: int) -> Iterator[str]:
+    def _bodies(self, obj: LspStructShape, budget: int, audit: StructContractAudit | None) -> Iterator[str]:
         """Prefer the requested tree, then omit sites and flatten field paths."""
         res = obj.result
         # skip all body forms when even minimal flat entries exceed the budget
         if self._min_flat_body_chars(res.fields) > budget:
             return
         if res.site_mode == "sampled":
-            yield _FieldAnswer.to_json(self._build_payload(obj, contexts=_FieldSiteContexts()))
-            compact = _FieldAnswer.to_json(self._build_payload(obj, contexts=None))
+            yield _FieldAnswer.to_json(self._build_payload(obj, contexts=_FieldSiteContexts(), audit=audit))
+            compact = _FieldAnswer.to_json(self._build_payload(obj, contexts=None, audit=audit))
             yield f"{self.COMPACT_PREFIX}{compact}"
         else:
-            yield _FieldAnswer.to_json(self._build_payload(obj, contexts=None))
+            yield _FieldAnswer.to_json(self._build_payload(obj, contexts=None, audit=audit))
 
         flat_fields: dict[str, str] = {}
         self._flatten_fields(res.fields, flat_fields)
-        flat = {
+        flat: dict[str, Any] = {
             **_FieldAnswer(res).header(summary=True),
             "produced_status": res.produced_status,
             "consumed_status": res.consumed_status,
             "fields": flat_fields,
         }
+        if audit is not None:
+            flat["contract_audit"] = self._serialize_contract_audit(audit, contexts=None, compact=True)
         yield f"{self.FLAT_PREFIX}{_FieldAnswer.to_json(flat)}"
 
     def render(self, obj: LspStructShape) -> str:
         budget = self._get_max_answer_chars()
-        return _FieldAnswer(obj.result).fit(budget, self._bodies(obj, budget))
+        audit = obj.result.audit_contract(include_dead_writes=obj.include_dead_writes) if obj.audit_contract else None
+        extra_summary_parts = (f"audit={audit.status}[{len(audit.findings)}]",) if audit is not None else ()
+        return _FieldAnswer(obj.result).fit(budget, self._bodies(obj, budget, audit), extra_summary_parts=extra_summary_parts)
 
 
 class LspOutgoingCalls(RepresentableViaRenderer):
@@ -2362,8 +2432,14 @@ class LspApi(FacadeApi):
             and a ``context_id`` that indexes ``site_contexts``.
             The sampled result keeps the full ranges even when the answer limit hides them.
         :param max_answer_chars: max result length; -1 for default.
+        :param audit_contract: if True, attach a strictly sound closed-world contract audit identifying
+            ``missing_required_field`` and ``unchecked_conditional_read`` anomalies on complete subtrees.
+        :param include_dead_writes: if True (requires ``audit_contract=True``), also report ``dead_write``
+            fields written without any consumption or existence check anywhere in their complete subtree.
         :return: structured produced/consumed struct field tree with tri-state completeness metadata.
         """
+        if include_dead_writes and not audit_contract:
+            raise ValueError("include_dead_writes=True requires audit_contract=True.")
         StructShapeResult.validate_options(max_depth, site_mode)
         project = self._get_project()
         if not PathUtils.is_clean_relative_path(relative_path):
@@ -2659,6 +2735,28 @@ class LspApi(FacadeApi):
 
         return self._create_diagnostics(grouped_diagnostics, max_answer_chars)
 
+    @staticmethod
+    def _validate_only_kinds(only_kinds: Sequence[str] | None) -> list[str] | None:
+        if only_kinds is None:
+            return None
+        if isinstance(only_kinds, str):
+            raise ValueError("only_kinds must be a sequence of LSP CodeActionKind strings (e.g. ['quickfix']), not a single string.")
+        kinds_list = list(only_kinds)
+        for kind in kinds_list:
+            if not isinstance(kind, str):
+                raise ValueError(f"Each entry in only_kinds must be a string; got {type(kind).__name__}.")
+        return kinds_list
+
+    def _validate_lsp_file_target(self, relative_path: str) -> None:
+        project = self._get_project()
+        project.validate_relative_path(relative_path, require_not_ignored=True)
+        abs_path = os.path.join(project.project_root, relative_path)
+        if not os.path.isfile(abs_path):
+            raise FileNotFoundError(f"File not found: {relative_path}")
+        symbol_retriever = self._create_symbol_retriever()
+        if not symbol_retriever.can_analyze_file(relative_path):
+            raise ValueError(f"No configured language server supports this file: {relative_path}")
+
     @facade_method(optional=True, uses_project_server=True, corresponding_tool=GetCodeActionsTool)
     def get_code_actions(
         self,
@@ -2671,14 +2769,22 @@ class LspApi(FacadeApi):
         """
         Lists available LSP code actions (quick-fixes and refactorings) for ``relative_path``
         or an inclusive 0-based line range.
+
+        :param relative_path: repository-relative path to inspect.
+        :param start_line: optional 0-based inclusive start line.
+        :param end_line: optional 0-based inclusive end line.
+        :param only_kinds: optional sequence of LSP ``CodeActionKind`` filters (e.g. ``["quickfix"]``).
+        :param max_answer_chars: maximum result length; ``-1`` for the configured default.
+        :return: structured code actions with stable ``action_id`` handles for ``apply_code_action``.
         """
-        self._get_project().validate_relative_path(relative_path)
+        validated_kinds = self._validate_only_kinds(only_kinds)
+        self._validate_lsp_file_target(relative_path)
         self._get_project().ls_sync_file_system_changes()
         actions = self._create_ls_code_editor().get_code_actions(
             relative_path,
             start_line=start_line,
             end_line=end_line,
-            only_kinds=only_kinds,
+            only_kinds=validated_kinds,
         )
         return LspCodeActions(actions, LspCodeActionsRenderer(self._agent, max_answer_chars))
 
@@ -2693,12 +2799,22 @@ class LspApi(FacadeApi):
         tab_size: int = 4,
         insert_spaces: bool = True,
         dry_run: bool = False,
+        max_answer_chars: int = -1,
     ) -> LspFormatFileResult:
         """
         Formats ``relative_path`` (or an inclusive 0-based line range) using the language server's
-        canonical formatter, preserving uniform CRLF line endings and short-circuiting no-ops.
+        canonical formatter, preserving uniform line endings and short-circuiting no-ops.
+
+        :param relative_path: repository-relative path to format.
+        :param start_line: optional 0-based inclusive start line for range formatting.
+        :param end_line: optional 0-based inclusive end line for range formatting.
+        :param tab_size: spaces per indentation level (default 4).
+        :param insert_spaces: indent using spaces instead of tabs (default True).
+        :param dry_run: if True, preview the unified diff without modifying disk.
+        :param max_answer_chars: maximum result length; ``-1`` for the configured default.
+        :return: formatting outcome including edit count and unified diff on changes.
         """
-        self._get_project().validate_relative_path(relative_path)
+        self._validate_lsp_file_target(relative_path)
         self._get_project().ls_sync_file_system_changes()
         result = self._create_ls_code_editor().format_file(
             relative_path,
@@ -2708,7 +2824,7 @@ class LspApi(FacadeApi):
             insert_spaces=insert_spaces,
             dry_run=dry_run,
         )
-        return LspFormatFileResult(result, LspFormatFileRenderer(self._agent, -1))
+        return LspFormatFileResult(result, LspFormatFileRenderer(self._agent, max_answer_chars))
 
     @facade_method(optional=True, can_edit=True, uses_project_server=True, corresponding_tool=ApplyCodeActionTool)
     def apply_code_action(
@@ -2720,12 +2836,24 @@ class LspApi(FacadeApi):
         end_line: int | None = None,
         only_kinds: Sequence[str] | None = None,
         dry_run: bool = False,
+        max_answer_chars: int = -1,
     ) -> LspApplyCodeActionResult:
         """
         Applies a uniquely matched LSP code action's ``WorkspaceEdit`` transactionally (with
         optional ``dry_run=True`` diff preview).
+
+        :param relative_path: repository-relative path containing the diagnostic or code action.
+        :param action_id: stable ``action_id`` returned by ``get_code_actions``.
+        :param title: exact code action title (when ``action_id`` is omitted).
+        :param start_line: optional 0-based inclusive start line narrowing action lookup.
+        :param end_line: optional 0-based inclusive end line narrowing action lookup.
+        :param only_kinds: optional sequence of LSP ``CodeActionKind`` filters.
+        :param dry_run: if True, preview the unified diff without modifying disk.
+        :param max_answer_chars: maximum result length; ``-1`` for the configured default.
+        :return: applied code action summary including affected files and unified diff.
         """
-        self._get_project().validate_relative_path(relative_path)
+        validated_kinds = self._validate_only_kinds(only_kinds)
+        self._validate_lsp_file_target(relative_path)
         self._get_project().ls_sync_file_system_changes()
         result = self._create_ls_code_editor().apply_code_action(
             relative_path,
@@ -2733,10 +2861,10 @@ class LspApi(FacadeApi):
             title=title,
             start_line=start_line,
             end_line=end_line,
-            only_kinds=only_kinds,
+            only_kinds=validated_kinds,
             dry_run=dry_run,
         )
-        return LspApplyCodeActionResult(result, LspApplyCodeActionRenderer(self._agent, -1))
+        return LspApplyCodeActionResult(result, LspApplyCodeActionRenderer(self._agent, max_answer_chars))
 
     @facade_method(uses_project_server=True, can_edit=True, corresponding_tool=RenameSymbolTool)
     def rename_symbol(self, name_path: str, relative_path: str, new_name: str) -> str:

@@ -775,7 +775,9 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             decoded = body_bytes.decode("utf-8")
             updated = TextUtils.apply_lsp_text_edits(decoded, [cast(dict, e) for e in edits])
             encoded = updated.encode("utf-8")
-            return (b"\xef\xbb\xbf" + encoded) if has_bom else encoded
+            if has_bom and not encoded.startswith(b"\xef\xbb\xbf"):
+                return b"\xef\xbb\xbf" + encoded
+            return encoded
         decoded = orig_bytes.decode(self.encoding)
         updated = TextUtils.apply_lsp_text_edits(decoded, [cast(dict, e) for e in edits])
         return updated.encode(self.encoding)
@@ -982,10 +984,321 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 reason=sync_res.describe(),
             )
 
+    @dataclass(frozen=True)
+    class _WorkspaceEditSimulationResult:
+        """Virtual-filesystem result of preflighting an ordered list of workspace edit operations."""
+
+        sim_state: dict[str, tuple[Literal["absent", "file", "dir"], bytes | None, bool]]
+        initial_disk_bytes: dict[str, tuple[str, bytes]]
+        display_paths_by_norm: dict[str, str]
+        required_existing_file_norms: set[str]
+        affected_abs_paths: tuple[str, ...]
+        has_non_text_ops: bool
+
+    def _simulate_workspace_edit_ops(
+        self,
+        ops: list["_ParsedTextDocumentEdit | _ParsedDeleteFile | _ParsedRenameFile | _ParsedCreateFile"],
+        allowed_roots: list[str],
+        *,
+        strip_bom_policy: bool,
+        preserve_uniform_eol: bool = False,
+    ) -> "LanguageServerCodeEditor._WorkspaceEditSimulationResult":
+        """
+        Simulate ordered workspace edit operations against an in-memory virtual filesystem
+        without mutating disk, validating every path and text edit while recording pre-edit
+        file bytes and final simulated contents.
+        """
+        # norm_key -> (kind, bytes_if_file_else_None, is_from_disk_untouched)
+        sim_state: dict[str, tuple[Literal["absent", "file", "dir"], bytes | None, bool]] = {}
+        materialized_disk_dirs: set[str] = set()
+        required_existing_file_norms: set[str] = set()
+        initial_disk_bytes: dict[str, tuple[str, bytes]] = {}
+        display_paths_by_norm: dict[str, str] = {}
+        affected_abs_paths: list[str] = []
+        affected_norms: set[str] = set()
+        has_non_text_ops = False
+
+        def _sim_norm(abs_path: str) -> str:
+            return os.path.normcase(os.path.realpath(abs_path))
+
+        def _record_affected(abs_path: str) -> None:
+            norm = _sim_norm(abs_path)
+            if norm not in display_paths_by_norm:
+                display_paths_by_norm[norm] = os.path.abspath(abs_path)
+            if norm not in affected_norms:
+                affected_norms.add(norm)
+                affected_abs_paths.append(os.path.abspath(abs_path))
+
+        def _record_initial_disk_file(abs_path: str, raw: bytes) -> None:
+            norm = _sim_norm(abs_path)
+            if norm not in initial_disk_bytes:
+                initial_disk_bytes[norm] = (os.path.realpath(abs_path), raw)
+            if norm not in display_paths_by_norm:
+                display_paths_by_norm[norm] = os.path.abspath(abs_path)
+
+        def _sim_materialize_dir_from_disk(dir_abs: str) -> None:
+            dir_norm = _sim_norm(dir_abs)
+            if dir_norm in materialized_disk_dirs:
+                return
+            materialized_disk_dirs.add(dir_norm)
+            if not os.path.isdir(dir_abs) or os.path.islink(dir_abs):
+                return
+            if dir_norm not in sim_state:
+                sim_state[dir_norm] = ("dir", None, True)
+
+            def _raise_err(err: OSError) -> None:
+                raise err
+
+            for walk_root, walk_dirs, walk_files in os.walk(dir_abs, followlinks=False, onerror=_raise_err):
+                root_norm = _sim_norm(walk_root)
+                if root_norm not in sim_state:
+                    sim_state[root_norm] = ("dir", None, True)
+                materialized_disk_dirs.add(root_norm)
+                for dname in walk_dirs:
+                    d_abs = os.path.join(walk_root, dname)
+                    d_norm = _sim_norm(d_abs)
+                    if d_norm not in sim_state:
+                        sim_state[d_norm] = ("dir", None, True)
+                for fname in sorted(walk_files):
+                    f_abs = os.path.join(walk_root, fname)
+                    f_norm = _sim_norm(f_abs)
+                    if f_norm not in sim_state:
+                        if not os.path.islink(f_abs) and os.path.isfile(f_abs):
+                            raw_bytes = Path(f_abs).read_bytes()
+                            _record_initial_disk_file(f_abs, raw_bytes)
+                            sim_state[f_norm] = ("file", raw_bytes, True)
+                        else:
+                            sim_state[f_norm] = ("file", None, True)
+
+        def _sim_get(abs_path: str) -> tuple[Literal["absent", "file", "dir"], bytes | None, bool]:
+            norm = _sim_norm(abs_path)
+            if norm in sim_state:
+                return sim_state[norm]
+            # Check if any ancestor was deleted/overwritten in simulation without re-creating this path
+            cur = os.path.dirname(os.path.abspath(abs_path))
+            while cur:
+                cur_norm = _sim_norm(cur)
+                cur_entry = sim_state.get(cur_norm)
+                if cur_entry is not None and cur_entry[0] != "dir":
+                    return ("absent", None, False)
+                if cur_norm in materialized_disk_dirs:
+                    # Ancestor was fully materialized from disk; absence from sim_state means absent!
+                    return ("absent", None, False)
+                parent = os.path.dirname(cur)
+                if parent == cur:
+                    break
+                cur = parent
+            if not os.path.lexists(abs_path):
+                return ("absent", None, False)
+            if os.path.isdir(abs_path) and not os.path.islink(abs_path):
+                entry: tuple[Literal["absent", "file", "dir"], bytes | None, bool] = ("dir", None, True)
+                sim_state[norm] = entry
+                return entry
+            raw = Path(abs_path).read_bytes() if (not os.path.islink(abs_path) and os.path.isfile(abs_path)) else None
+            if raw is not None:
+                _record_initial_disk_file(abs_path, raw)
+            entry = ("file", raw, True)
+            sim_state[norm] = entry
+            return entry
+
+        def _sim_ensure_parent_dirs(abs_path: str) -> None:
+            ancestors: list[str] = []
+            cur = os.path.dirname(os.path.abspath(abs_path))
+            while cur:
+                ancestors.append(cur)
+                parent = os.path.dirname(cur)
+                if parent == cur:
+                    break
+                cur = parent
+            for anc in reversed(ancestors):
+                anc_kind, _, _ = _sim_get(anc)
+                if anc_kind == "file":
+                    raise NotADirectoryError(f"Cannot create parent directory because ancestor is a file: {anc!r}")
+                if anc_kind == "absent":
+                    sim_state[_sim_norm(anc)] = ("dir", None, False)
+
+        def _sim_delete_tree(abs_path: str, *, record_required_hashes: bool) -> None:
+            _sim_materialize_dir_from_disk(abs_path)
+            norm = _sim_norm(abs_path)
+            pfx = norm.rstrip(os.sep) + os.sep
+            for k in list(sim_state.keys()):
+                if k == norm or k.startswith(pfx):
+                    k_kind, k_bytes, k_from_disk = sim_state[k]
+                    if record_required_hashes and k_kind == "file" and k_from_disk and k_bytes is not None:
+                        required_existing_file_norms.add(k)
+                    sim_state[k] = ("absent", None, False)
+            materialized_disk_dirs.add(norm)
+
+        for op in ops:
+            if isinstance(op, self._ParsedTextDocumentEdit):
+                self._validate_and_canonicalize_path(op.abs_path, allowed_roots, forbid_symlink=True)
+                norm = _sim_norm(op.abs_path)
+                kind, cur_bytes, from_disk = _sim_get(op.abs_path)
+                if kind != "file" or cur_bytes is None:
+                    raise FileNotFoundError(f"TextDocumentEdit target does not exist: {op.abs_path!r}")
+                if from_disk:
+                    required_existing_file_norms.add(norm)
+                edits_to_apply = (
+                    self._normalize_edits_for_eol(op.edits, target_eol=self._detect_uniform_eol(cur_bytes))
+                    if preserve_uniform_eol
+                    else op.edits
+                )
+                updated_bytes = self._apply_text_edits_to_raw_bytes(cur_bytes, edits_to_apply, strip_utf8_bom=strip_bom_policy)
+                sim_state[norm] = ("file", updated_bytes, False)
+                _record_affected(op.abs_path)
+
+            elif isinstance(op, self._ParsedDeleteFile):
+                has_non_text_ops = True
+                self._validate_and_canonicalize_path(op.abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
+                norm = _sim_norm(op.abs_path)
+                kind, cur_bytes, from_disk = _sim_get(op.abs_path)
+                if kind == "absent":
+                    if op.ignore_if_not_exists:
+                        continue
+                    raise FileNotFoundError(f"DeleteFile target does not exist: {op.abs_path!r}")
+                _record_affected(op.abs_path)
+                if kind == "dir":
+                    _sim_materialize_dir_from_disk(op.abs_path)
+                    pfx = norm.rstrip(os.sep) + os.sep
+                    if not op.recursive:
+                        remaining_child = next(
+                            (k for k, v in sim_state.items() if k.startswith(pfx) and v[0] != "absent"),
+                            None,
+                        )
+                        if remaining_child is not None:
+                            raise OSError(
+                                f"Refusing non-recursive DeleteFile on non-empty directory {op.abs_path!r} "
+                                f"(remaining entry: {remaining_child!r})"
+                            )
+                        sim_state[norm] = ("absent", None, False)
+                    else:
+                        _sim_delete_tree(op.abs_path, record_required_hashes=True)
+                else:
+                    if from_disk and cur_bytes is not None:
+                        required_existing_file_norms.add(norm)
+                    sim_state[norm] = ("absent", None, False)
+
+            elif isinstance(op, self._ParsedRenameFile):
+                has_non_text_ops = True
+                old_canonical = self._validate_and_canonicalize_path(
+                    op.old_abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True
+                )
+                new_canonical = self._validate_and_canonicalize_path(
+                    op.new_abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True
+                )
+                old_norm = _sim_norm(old_canonical)
+                new_norm = _sim_norm(new_canonical)
+                old_kind, old_bytes, old_from_disk = _sim_get(old_canonical)
+                if old_kind == "absent":
+                    raise FileNotFoundError(f"RenameFile source does not exist: {op.old_abs_path!r}")
+                old_drive, old_tail = os.path.splitdrive(old_canonical)
+                new_drive, new_tail = os.path.splitdrive(new_canonical)
+                if old_drive.upper() == new_drive.upper() and old_tail == new_tail:
+                    continue
+                if (
+                    os.path.lexists(old_canonical)
+                    and os.path.lexists(new_canonical)
+                    and os.path.samefile(old_canonical, new_canonical)
+                    and os.path.basename(old_canonical) == os.path.basename(new_canonical)
+                    and os.path.samefile(os.path.dirname(old_canonical), os.path.dirname(new_canonical))
+                ):
+                    continue
+                is_same_file_case_only = old_norm == new_norm or (
+                    os.path.lexists(old_canonical) and os.path.lexists(new_canonical) and os.path.samefile(old_canonical, new_canonical)
+                )
+                if is_same_file_case_only:
+                    _record_affected(old_canonical)
+                    _record_affected(new_canonical)
+                    if old_kind == "file" and old_from_disk and old_bytes is not None:
+                        required_existing_file_norms.add(old_norm)
+                    elif old_kind == "dir":
+                        _sim_materialize_dir_from_disk(old_canonical)
+                        old_pfx = old_norm.rstrip(os.sep) + os.sep
+                        for k, (k_kind, k_bytes, k_from_disk) in sim_state.items():
+                            if k.startswith(old_pfx) and k_kind == "file" and k_from_disk and k_bytes is not None:
+                                required_existing_file_norms.add(k)
+                    continue
+
+                if old_kind == "dir" and new_norm.startswith(old_norm.rstrip(os.sep) + os.sep):
+                    raise OSError(f"Cannot rename directory {old_canonical!r} into its own descendant {new_canonical!r}")
+
+                new_kind, new_bytes, new_from_disk = _sim_get(new_canonical)
+                if new_kind != "absent":
+                    if op.ignore_if_exists and not op.overwrite:
+                        # Exact execution parity: skip rename completely without deleting source!
+                        continue
+                    if not op.overwrite:
+                        raise FileExistsError(f"RenameFile destination already exists: {op.new_abs_path!r}")
+                    if new_kind == "dir":
+                        _sim_delete_tree(new_canonical, record_required_hashes=True)
+                    else:
+                        if new_from_disk and new_bytes is not None:
+                            required_existing_file_norms.add(new_norm)
+                        sim_state[new_norm] = ("absent", None, False)
+
+                _record_affected(old_canonical)
+                _record_affected(new_canonical)
+                _sim_ensure_parent_dirs(new_canonical)
+                if old_kind == "dir":
+                    _sim_materialize_dir_from_disk(old_canonical)
+                    old_pfx = old_norm.rstrip(os.sep) + os.sep
+                    new_pfx = new_norm.rstrip(os.sep) + os.sep
+                    moved_entries: list[tuple[str, tuple[Literal["absent", "file", "dir"], bytes | None, bool]]] = []
+                    for k in list(sim_state.keys()):
+                        if k == old_norm or k.startswith(old_pfx):
+                            k_kind, k_bytes, k_from_disk = sim_state[k]
+                            if k_kind == "file" and k_from_disk and k_bytes is not None:
+                                required_existing_file_norms.add(k)
+                            if k_kind != "absent":
+                                rel = k[len(old_pfx) :] if k.startswith(old_pfx) else ""
+                                dest_k = new_norm if k == old_norm else (new_pfx + rel)
+                                moved_entries.append((dest_k, (k_kind, k_bytes, False)))
+                                if dest_k not in display_paths_by_norm:
+                                    display_paths_by_norm[dest_k] = new_canonical if k == old_norm else os.path.join(new_canonical, rel)
+                            sim_state[k] = ("absent", None, False)
+                    materialized_disk_dirs.add(old_norm)
+                    materialized_disk_dirs.add(new_norm)
+                    for dest_k, dest_val in moved_entries:
+                        sim_state[dest_k] = dest_val
+                else:
+                    if old_from_disk and old_bytes is not None:
+                        required_existing_file_norms.add(old_norm)
+                    sim_state[old_norm] = ("absent", None, False)
+                    sim_state[new_norm] = ("file", old_bytes, False)
+
+            elif isinstance(op, self._ParsedCreateFile):
+                has_non_text_ops = True
+                self._validate_and_canonicalize_path(op.abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
+                norm = _sim_norm(op.abs_path)
+                kind, cur_bytes, from_disk = _sim_get(op.abs_path)
+                if kind != "absent":
+                    if kind == "dir":
+                        raise IsADirectoryError(f"CreateFile destination is an existing directory: {op.abs_path!r}")
+                    if op.ignore_if_exists and not op.overwrite:
+                        continue
+                    if not op.overwrite:
+                        raise FileExistsError(f"CreateFile destination already exists: {op.abs_path!r}")
+                    if from_disk and cur_bytes is not None:
+                        required_existing_file_norms.add(norm)
+                _record_affected(op.abs_path)
+                _sim_ensure_parent_dirs(op.abs_path)
+                sim_state[norm] = ("file", b"", False)
+
+        return self._WorkspaceEditSimulationResult(
+            sim_state=sim_state,
+            initial_disk_bytes=initial_disk_bytes,
+            display_paths_by_norm=display_paths_by_norm,
+            required_existing_file_norms=required_existing_file_norms,
+            affected_abs_paths=tuple(affected_abs_paths),
+            has_non_text_ops=has_non_text_ops,
+        )
+
     def _apply_workspace_edit_plan(
         self,
         lang_server: SolidLanguageServer,
         plan: WorkspaceEditPlan,
+        *,
+        preserve_uniform_eol: bool = False,
     ) -> "LanguageServerCodeEditor.WorkspaceEditApplyResult":
         """
         Applies a typed :class:`WorkspaceEditPlan` transactionally under
@@ -1039,6 +1352,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         with tx_lock, poll_lock_ctx, lang_server.reserve_paths(exact_paths, dir_prefixes, require_no_open_buffers=True) as tx_token:
             # 1. Server-side freshness check (`validate_plan_freshness`) and optional pre-write SHA-256 verification
             expected_hashes_by_norm: dict[str, str] | None = None
+            expected_paths_by_norm: dict[str, str] = {}
             if isinstance(plan, MutationPlan):
                 freshness = lang_server.validate_plan_freshness(plan)
                 if isinstance(freshness, StalePlan):
@@ -1047,12 +1361,24 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 expected_hashes_by_norm = {}
                 for touched_uri, expected_sha in plan.plan_token.resources.file_hashes.items():
                     touched_abs = self._validate_and_resolve_uri(touched_uri, allowed_roots, forbid_symlink=True)
-                    expected_hashes_by_norm[os.path.normcase(os.path.realpath(touched_abs))] = expected_sha
-            elif plan.expected_file_hashes:
+                    norm = os.path.normcase(os.path.realpath(touched_abs))
+                    if norm in expected_hashes_by_norm and expected_hashes_by_norm[norm] != expected_sha:
+                        raise ValueError(
+                            f"Pre-write verification failed: conflicting expected SHA-256 hashes provided for {touched_abs!r}."
+                        )
+                    expected_hashes_by_norm[norm] = expected_sha
+                    expected_paths_by_norm[norm] = touched_abs
+            elif plan.expected_file_hashes is not None:
                 expected_hashes_by_norm = {}
                 for touched_uri, expected_sha in plan.expected_file_hashes:
                     touched_abs = self._validate_and_resolve_uri(touched_uri, allowed_roots, forbid_symlink=True)
-                    expected_hashes_by_norm[os.path.normcase(os.path.realpath(touched_abs))] = expected_sha
+                    norm = os.path.normcase(os.path.realpath(touched_abs))
+                    if norm in expected_hashes_by_norm and expected_hashes_by_norm[norm] != expected_sha:
+                        raise ValueError(
+                            f"Pre-write verification failed: conflicting expected SHA-256 hashes provided for {touched_abs!r}."
+                        )
+                    expected_hashes_by_norm[norm] = expected_sha
+                    expected_paths_by_norm[norm] = touched_abs
 
             strip_bom_policy = bool(
                 lang_server.strips_utf8_bom_in_document_positions()
@@ -1061,252 +1387,36 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             )
 
             # 2. Faithful ordered preflight simulation BEFORE mutating any byte on disk.
-            #    Simulates virtual file contents, path kinds (`absent`/`file`/`dir`), exact
-            #    `ignoreIfExists`/`ignoreIfNotExists` skip semantics, and full directory-tree
-            #    deletion/move/overwrite transitions across ordered `documentChanges`.
-            # norm_key -> (kind, bytes_if_file_else_None, is_from_disk_untouched)
-            sim_state: dict[str, tuple[Literal["absent", "file", "dir"], bytes | None, bool]] = {}
-            materialized_disk_dirs: set[str] = set()
-            required_existing_file_norms: set[str] = set()
+            sim_result = self._simulate_workspace_edit_ops(
+                ops,
+                allowed_roots,
+                strip_bom_policy=strip_bom_policy,
+                preserve_uniform_eol=preserve_uniform_eol,
+            )
 
-            def _sim_norm(abs_path: str) -> str:
-                return os.path.normcase(os.path.realpath(abs_path))
-
-            def _sim_materialize_dir_from_disk(dir_abs: str) -> None:
-                dir_norm = _sim_norm(dir_abs)
-                if dir_norm in materialized_disk_dirs:
-                    return
-                materialized_disk_dirs.add(dir_norm)
-                if not os.path.isdir(dir_abs) or os.path.islink(dir_abs):
-                    return
-                if dir_norm not in sim_state:
-                    sim_state[dir_norm] = ("dir", None, True)
-
-                def _raise_err(err: OSError) -> None:
-                    raise err
-
-                for walk_root, walk_dirs, walk_files in os.walk(dir_abs, followlinks=False, onerror=_raise_err):
-                    root_norm = _sim_norm(walk_root)
-                    if root_norm not in sim_state:
-                        sim_state[root_norm] = ("dir", None, True)
-                    materialized_disk_dirs.add(root_norm)
-                    for dname in walk_dirs:
-                        d_abs = os.path.join(walk_root, dname)
-                        d_norm = _sim_norm(d_abs)
-                        if d_norm not in sim_state:
-                            sim_state[d_norm] = ("dir", None, True)
-                    for fname in sorted(walk_files):
-                        f_abs = os.path.join(walk_root, fname)
-                        f_norm = _sim_norm(f_abs)
-                        if f_norm not in sim_state:
-                            if not os.path.islink(f_abs) and os.path.isfile(f_abs):
-                                sim_state[f_norm] = ("file", Path(f_abs).read_bytes(), True)
-                            else:
-                                sim_state[f_norm] = ("file", None, True)
-
-            def _sim_get(abs_path: str) -> tuple[Literal["absent", "file", "dir"], bytes | None, bool]:
-                norm = _sim_norm(abs_path)
-                if norm in sim_state:
-                    return sim_state[norm]
-                # Check if any ancestor was deleted/overwritten in simulation without re-creating this path
-                cur = os.path.dirname(os.path.abspath(abs_path))
-                while cur:
-                    cur_norm = _sim_norm(cur)
-                    cur_entry = sim_state.get(cur_norm)
-                    if cur_entry is not None and cur_entry[0] != "dir":
-                        return ("absent", None, False)
-                    if cur_norm in materialized_disk_dirs:
-                        # Ancestor was fully materialized from disk; absence from sim_state means absent!
-                        return ("absent", None, False)
-                    parent = os.path.dirname(cur)
-                    if parent == cur:
-                        break
-                    cur = parent
-                if not os.path.lexists(abs_path):
-                    return ("absent", None, False)
-                if os.path.isdir(abs_path) and not os.path.islink(abs_path):
-                    entry: tuple[Literal["absent", "file", "dir"], bytes | None, bool] = ("dir", None, True)
-                    sim_state[norm] = entry
-                    return entry
-                raw = Path(abs_path).read_bytes() if (not os.path.islink(abs_path) and os.path.isfile(abs_path)) else None
-                entry = ("file", raw, True)
-                sim_state[norm] = entry
-                return entry
-
-            def _sim_ensure_parent_dirs(abs_path: str) -> None:
-                ancestors: list[str] = []
-                cur = os.path.dirname(os.path.abspath(abs_path))
-                while cur:
-                    ancestors.append(cur)
-                    parent = os.path.dirname(cur)
-                    if parent == cur:
-                        break
-                    cur = parent
-                for anc in reversed(ancestors):
-                    anc_kind, _, _ = _sim_get(anc)
-                    if anc_kind == "file":
-                        raise NotADirectoryError(f"Cannot create parent directory because ancestor is a file: {anc!r}")
-                    if anc_kind == "absent":
-                        sim_state[_sim_norm(anc)] = ("dir", None, False)
-
-            def _sim_delete_tree(abs_path: str, *, record_required_hashes: bool) -> None:
-                _sim_materialize_dir_from_disk(abs_path)
-                norm = _sim_norm(abs_path)
-                pfx = norm.rstrip(os.sep) + os.sep
-                for k in list(sim_state.keys()):
-                    if k == norm or k.startswith(pfx):
-                        k_kind, k_bytes, k_from_disk = sim_state[k]
-                        if record_required_hashes and k_kind == "file" and k_from_disk and k_bytes is not None:
-                            required_existing_file_norms.add(k)
-                        sim_state[k] = ("absent", None, False)
-                materialized_disk_dirs.add(norm)
-
-            for op in ops:
-                if isinstance(op, self._ParsedTextDocumentEdit):
-                    self._validate_and_canonicalize_path(op.abs_path, allowed_roots, forbid_symlink=True)
-                    norm = _sim_norm(op.abs_path)
-                    kind, cur_bytes, from_disk = _sim_get(op.abs_path)
-                    if kind != "file" or cur_bytes is None:
-                        raise FileNotFoundError(f"TextDocumentEdit target does not exist: {op.abs_path!r}")
-                    if from_disk:
-                        required_existing_file_norms.add(norm)
-                    # Validate & apply edits sequentially against simulated bytes without mutating disk!
-                    updated_bytes = self._apply_text_edits_to_raw_bytes(cur_bytes, op.edits, strip_utf8_bom=strip_bom_policy)
-                    sim_state[norm] = ("file", updated_bytes, False)
-
-                elif isinstance(op, self._ParsedDeleteFile):
-                    self._validate_and_canonicalize_path(op.abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
-                    norm = _sim_norm(op.abs_path)
-                    kind, cur_bytes, from_disk = _sim_get(op.abs_path)
-                    if kind == "absent":
-                        if op.ignore_if_not_exists:
-                            continue
-                        raise FileNotFoundError(f"DeleteFile target does not exist: {op.abs_path!r}")
-                    if kind == "dir":
-                        _sim_materialize_dir_from_disk(op.abs_path)
-                        pfx = norm.rstrip(os.sep) + os.sep
-                        if not op.recursive:
-                            remaining_child = next(
-                                (k for k, v in sim_state.items() if k.startswith(pfx) and v[0] != "absent"),
-                                None,
-                            )
-                            if remaining_child is not None:
-                                raise OSError(
-                                    f"Refusing non-recursive DeleteFile on non-empty directory {op.abs_path!r} "
-                                    f"(remaining entry: {remaining_child!r})"
-                                )
-                            sim_state[norm] = ("absent", None, False)
-                        else:
-                            _sim_delete_tree(op.abs_path, record_required_hashes=True)
-                    else:
-                        if from_disk and cur_bytes is not None:
-                            required_existing_file_norms.add(norm)
-                        sim_state[norm] = ("absent", None, False)
-
-                elif isinstance(op, self._ParsedRenameFile):
-                    old_canonical = self._validate_and_canonicalize_path(
-                        op.old_abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True
-                    )
-                    new_canonical = self._validate_and_canonicalize_path(
-                        op.new_abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True
-                    )
-                    old_norm = _sim_norm(old_canonical)
-                    new_norm = _sim_norm(new_canonical)
-                    old_kind, old_bytes, old_from_disk = _sim_get(old_canonical)
-                    if old_kind == "absent":
-                        raise FileNotFoundError(f"RenameFile source does not exist: {op.old_abs_path!r}")
-                    old_drive, old_tail = os.path.splitdrive(old_canonical)
-                    new_drive, new_tail = os.path.splitdrive(new_canonical)
-                    if old_drive.upper() == new_drive.upper() and old_tail == new_tail:
-                        continue
-                    if (
-                        os.path.lexists(old_canonical)
-                        and os.path.lexists(new_canonical)
-                        and os.path.samefile(old_canonical, new_canonical)
-                        and os.path.basename(old_canonical) == os.path.basename(new_canonical)
-                        and os.path.samefile(os.path.dirname(old_canonical), os.path.dirname(new_canonical))
-                    ):
-                        continue
-                    is_same_file_case_only = old_norm == new_norm or (
-                        os.path.lexists(old_canonical) and os.path.lexists(new_canonical) and os.path.samefile(old_canonical, new_canonical)
-                    )
-                    if is_same_file_case_only:
-                        if old_kind == "file" and old_from_disk and old_bytes is not None:
-                            required_existing_file_norms.add(old_norm)
-                        elif old_kind == "dir":
-                            _sim_materialize_dir_from_disk(old_canonical)
-                            old_pfx = old_norm.rstrip(os.sep) + os.sep
-                            for k, (k_kind, k_bytes, k_from_disk) in sim_state.items():
-                                if k.startswith(old_pfx) and k_kind == "file" and k_from_disk and k_bytes is not None:
-                                    required_existing_file_norms.add(k)
-                        continue
-
-                    if old_kind == "dir" and new_norm.startswith(old_norm.rstrip(os.sep) + os.sep):
-                        raise OSError(f"Cannot rename directory {old_canonical!r} into its own descendant {new_canonical!r}")
-
-                    new_kind, new_bytes, new_from_disk = _sim_get(new_canonical)
-                    if new_kind != "absent":
-                        if op.ignore_if_exists and not op.overwrite:
-                            # Exact execution parity: skip rename completely without deleting source!
-                            continue
-                        if not op.overwrite:
-                            raise FileExistsError(f"RenameFile destination already exists: {op.new_abs_path!r}")
-                        if new_kind == "dir":
-                            _sim_delete_tree(new_canonical, record_required_hashes=True)
-                        else:
-                            if new_from_disk and new_bytes is not None:
-                                required_existing_file_norms.add(new_norm)
-                            sim_state[new_norm] = ("absent", None, False)
-
-                    _sim_ensure_parent_dirs(new_canonical)
-                    if old_kind == "dir":
-                        _sim_materialize_dir_from_disk(old_canonical)
-                        old_pfx = old_norm.rstrip(os.sep) + os.sep
-                        new_pfx = new_norm.rstrip(os.sep) + os.sep
-                        moved_entries: list[tuple[str, tuple[Literal["absent", "file", "dir"], bytes | None, bool]]] = []
-                        for k in list(sim_state.keys()):
-                            if k == old_norm or k.startswith(old_pfx):
-                                k_kind, k_bytes, k_from_disk = sim_state[k]
-                                if k_kind == "file" and k_from_disk and k_bytes is not None:
-                                    required_existing_file_norms.add(k)
-                                if k_kind != "absent":
-                                    rel = k[len(old_pfx) :] if k.startswith(old_pfx) else ""
-                                    dest_k = new_norm if k == old_norm else (new_pfx + rel)
-                                    moved_entries.append((dest_k, (k_kind, k_bytes, False)))
-                                sim_state[k] = ("absent", None, False)
-                        materialized_disk_dirs.add(old_norm)
-                        materialized_disk_dirs.add(new_norm)
-                        for dest_k, dest_val in moved_entries:
-                            sim_state[dest_k] = dest_val
-                    else:
-                        if old_from_disk and old_bytes is not None:
-                            required_existing_file_norms.add(old_norm)
-                        sim_state[old_norm] = ("absent", None, False)
-                        sim_state[new_norm] = ("file", old_bytes, False)
-
-                elif isinstance(op, self._ParsedCreateFile):
-                    self._validate_and_canonicalize_path(op.abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
-                    norm = _sim_norm(op.abs_path)
-                    kind, cur_bytes, from_disk = _sim_get(op.abs_path)
-                    if kind != "absent":
-                        if kind == "dir":
-                            raise IsADirectoryError(f"CreateFile destination is an existing directory: {op.abs_path!r}")
-                        if op.ignore_if_exists and not op.overwrite:
-                            continue
-                        if not op.overwrite:
-                            raise FileExistsError(f"CreateFile destination already exists: {op.abs_path!r}")
-                        if from_disk and cur_bytes is not None:
-                            required_existing_file_norms.add(norm)
-                    _sim_ensure_parent_dirs(op.abs_path)
-                    sim_state[norm] = ("file", b"", False)
-
-            # Enforce complete resource-inventory coverage for every existing file touched by a token-bound plan
+            # Enforce complete resource-inventory coverage for every existing file touched by a hash-bound plan
             if expected_hashes_by_norm is not None:
-                missing_hashes = required_existing_file_norms - set(expected_hashes_by_norm.keys())
+                missing_hashes = sim_result.required_existing_file_norms - set(expected_hashes_by_norm.keys())
                 if missing_hashes:
                     raise ValueError(
                         f"Pre-write verification failed: planToken.resources.files is missing {len(missing_hashes)} touched file(s)."
                     )
+                if not isinstance(plan, MutationPlan):
+                    for norm, expected_sha in expected_hashes_by_norm.items():
+                        if norm in sim_result.initial_disk_bytes:
+                            actual_bytes = sim_result.initial_disk_bytes[norm][1]
+                        else:
+                            path_to_check = expected_paths_by_norm[norm]
+                            if not os.path.isfile(path_to_check) or os.path.islink(path_to_check):
+                                raise ValueError(
+                                    f"Pre-write verification failed: expected file {path_to_check!r} no longer exists on disk."
+                                )
+                            actual_bytes = Path(path_to_check).read_bytes()
+                        if hashlib.sha256(actual_bytes).hexdigest() != expected_sha:
+                            raise ValueError(
+                                f"Pre-write content hash mismatch for {expected_paths_by_norm[norm]!r}; "
+                                "file changed externally, aborting without modifying disk."
+                            )
 
             # Active expected-current SHA-256 map: every mutation verifies against the current expected
             # digest (never suppressing later checks) and updates the expected digest after transaction-
@@ -1405,7 +1515,12 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                         target_path = self._validate_and_canonicalize_path(op.abs_path, allowed_roots, forbid_symlink=True)
                         orig_bytes = Path(target_path).read_bytes()
                         _verify_file_bytes(target_path, orig_bytes)
-                        new_bytes = self._apply_text_edits_to_raw_bytes(orig_bytes, op.edits, strip_utf8_bom=strip_bom_policy)
+                        edits_to_apply = (
+                            self._normalize_edits_for_eol(op.edits, target_eol=self._detect_uniform_eol(orig_bytes))
+                            if preserve_uniform_eol
+                            else op.edits
+                        )
+                        new_bytes = self._apply_text_edits_to_raw_bytes(orig_bytes, edits_to_apply, strip_utf8_bom=strip_bom_policy)
                         _record_initial_path(target_path)
                         # Install state-aware rollback BEFORE atomic write (immune to BaseException after syscall,
                         # and skips no-op rewrite if the write failed before modifying disk).
@@ -2092,33 +2207,73 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         diff: str = ""
 
     @staticmethod
-    def _is_uniform_crlf(raw_bytes: bytes) -> bool:
-        return b"\r\n" in raw_bytes and b"\n" not in raw_bytes.replace(b"\r\n", b"")
+    def _detect_uniform_eol(raw_bytes: bytes) -> Literal["\r\n", "\n"] | None:
+        """Detect a uniform CRLF or LF line ending style, returning ``None`` for mixed/bare-CR/single-line files."""
+        if b"\r\n" in raw_bytes:
+            without_crlf = raw_bytes.replace(b"\r\n", b"")
+            if b"\n" not in without_crlf and b"\r" not in without_crlf:
+                return "\r\n"
+            return None
+        if b"\n" in raw_bytes and b"\r" not in raw_bytes:
+            return "\n"
+        return None
 
     @staticmethod
-    def _normalize_edits_for_crlf(edits: list[ls_types.TextEdit], *, preserve_crlf: bool) -> list[ls_types.TextEdit]:
-        if not preserve_crlf:
+    def _normalize_edits_for_eol(
+        edits: list[ls_types.TextEdit],
+        *,
+        target_eol: Literal["\r\n", "\n"] | None,
+    ) -> list[ls_types.TextEdit]:
+        if target_eol is None:
             return edits
         normalized: list[ls_types.TextEdit] = []
         for edit in edits:
             copy_edit = dict(edit)
             new_text = copy_edit.get("newText")
-            if isinstance(new_text, str) and "\n" in new_text:
-                copy_edit["newText"] = new_text.replace("\r\n", "\n").replace("\n", "\r\n")
+            if isinstance(new_text, str) and ("\n" in new_text or "\r\n" in new_text):
+                lf_text = new_text.replace("\r\n", "\n")
+                copy_edit["newText"] = lf_text.replace("\n", "\r\n") if target_eol == "\r\n" else lf_text
             normalized.append(cast(ls_types.TextEdit, copy_edit))
         return normalized
 
-    def _unified_diff_bytes(self, relative_path: str, orig_bytes: bytes, updated_bytes: bytes) -> str:
+    def _unified_diff_bytes(
+        self,
+        display_path: str,
+        orig_bytes: bytes,
+        updated_bytes: bytes,
+        *,
+        existed_before: bool = True,
+        exists_after: bool = True,
+    ) -> str:
         orig_text = orig_bytes.decode(self.encoding, errors="replace")
         updated_text = updated_bytes.decode(self.encoding, errors="replace")
+        if os.path.isabs(display_path):
+            rel = PathUtils.get_relative_path(display_path, self.project_root)
+            if rel is not None:
+                norm_rel = rel.replace("\\", "/")
+                fromfile = f"a/{norm_rel}" if existed_before else "/dev/null"
+                tofile = f"b/{norm_rel}" if exists_after else "/dev/null"
+            else:
+                norm_abs = display_path.replace("\\", "/")
+                fromfile = norm_abs if existed_before else "/dev/null"
+                tofile = norm_abs if exists_after else "/dev/null"
+        else:
+            norm_rel = display_path.replace("\\", "/")
+            fromfile = f"a/{norm_rel}" if existed_before else "/dev/null"
+            tofile = f"b/{norm_rel}" if exists_after else "/dev/null"
         return "".join(
             difflib.unified_diff(
                 orig_text.splitlines(keepends=True),
                 updated_text.splitlines(keepends=True),
-                fromfile=f"a/{relative_path}",
-                tofile=f"b/{relative_path}",
+                fromfile=fromfile,
+                tofile=tofile,
             )
         )
+
+    def _assert_not_ignored_in_project(self, abs_path: str) -> None:
+        rel = PathUtils.get_relative_path(abs_path, self.project_root)
+        if rel is not None and self.project.is_ignored_path(rel):
+            raise ValueError(f"Refusing to modify ignored project path: {rel!r}")
 
     def format_file(
         self,
@@ -2132,17 +2287,22 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
     ) -> "LanguageServerCodeEditor.FormatFileResult":
         """
         Formats ``relative_path`` (or an inclusive 0-based line range) using the language server's
-        canonical formatter, preserving uniform CRLF line endings, short-circuiting no-ops,
+        canonical formatter, preserving uniform CRLF/LF line endings, short-circuiting no-ops,
         and enforcing pre-write SHA-256 TOCTOU checks under ``tx_lock``.
         """
-        abs_path = os.path.join(self.project_root, relative_path)
-        if not os.path.isfile(abs_path):
-            raise FileNotFoundError(f"Cannot format missing file: {relative_path}")
-        orig_bytes = Path(abs_path).read_bytes()
-        orig_sha = hashlib.sha256(orig_bytes).hexdigest()
-        preserve_crlf = self._is_uniform_crlf(orig_bytes)
-
         lang_server = self._symbol_retriever.get_language_server(relative_path)
+        allowed_roots = self._get_allowed_roots(lang_server)
+        canonical_path = self._validate_and_canonicalize_path(
+            os.path.join(self.project_root, relative_path),
+            allowed_roots,
+            forbid_symlink=True,
+        )
+        if not os.path.isfile(canonical_path):
+            raise FileNotFoundError(f"Cannot format missing file: {relative_path}")
+        orig_bytes = Path(canonical_path).read_bytes()
+        orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+        target_eol = self._detect_uniform_eol(orig_bytes)
+
         raw_edits = lang_server.request_document_formatting(
             relative_path,
             start_line=start_line,
@@ -2153,7 +2313,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         if not raw_edits:
             return self.FormatFileResult(relative_path=relative_path, changed=False, dry_run=dry_run, num_edits=0)
 
-        edits = self._normalize_edits_for_crlf(raw_edits, preserve_crlf=preserve_crlf)
+        edits = self._normalize_edits_for_eol(raw_edits, target_eol=target_eol)
         strip_bom_policy = bool(
             lang_server.strips_utf8_bom_in_document_positions() if hasattr(lang_server, "strips_utf8_bom_in_document_positions") else False
         )
@@ -2163,6 +2323,10 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
 
         diff = self._unified_diff_bytes(relative_path, orig_bytes, updated_bytes)
         if dry_run:
+            if not os.path.isfile(canonical_path) or os.path.islink(canonical_path):
+                raise ValueError(f"Pre-write verification failed: {relative_path!r} changed or disappeared during formatting.")
+            if hashlib.sha256(Path(canonical_path).read_bytes()).hexdigest() != orig_sha:
+                raise ValueError(f"Pre-write content hash mismatch for {relative_path!r}; file changed externally during formatting.")
             return self.FormatFileResult(
                 relative_path=relative_path,
                 changed=True,
@@ -2171,12 +2335,12 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 diff=diff,
             )
 
-        file_uri = Path(abs_path).as_uri()
+        file_uri = Path(canonical_path).as_uri()
         plan = WorkspaceEditPlan(
             workspace_edit=cast(ls_types.WorkspaceEdit, {"changes": {file_uri: edits}}),
             expected_file_hashes=((file_uri, orig_sha),),
         )
-        self._apply_workspace_edit_plan(lang_server, plan)
+        self._apply_workspace_edit_plan(lang_server, plan, preserve_uniform_eol=True)
         return self.FormatFileResult(
             relative_path=relative_path,
             changed=True,
@@ -2220,13 +2384,18 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         if not action_id and not title:
             raise ValueError("Provide either action_id or title to select a code action.")
 
-        abs_path = os.path.join(self.project_root, relative_path)
-        if not os.path.isfile(abs_path):
-            raise FileNotFoundError(f"Cannot apply code action on missing file: {relative_path}")
-        initial_target_norm = os.path.normcase(os.path.realpath(abs_path))
-        initial_target_sha = hashlib.sha256(Path(abs_path).read_bytes()).hexdigest()
-
         lang_server = self._symbol_retriever.get_language_server(relative_path)
+        allowed_roots = self._get_allowed_roots(lang_server)
+        canonical_target = self._validate_and_canonicalize_path(
+            os.path.join(self.project_root, relative_path),
+            allowed_roots,
+            forbid_symlink=True,
+        )
+        if not os.path.isfile(canonical_target):
+            raise FileNotFoundError(f"Cannot apply code action on missing file: {relative_path}")
+        initial_target_norm = os.path.normcase(os.path.realpath(canonical_target))
+        initial_target_sha = hashlib.sha256(Path(canonical_target).read_bytes()).hexdigest()
+
         actions = lang_server.request_code_actions(
             relative_path,
             start_line=start_line,
@@ -2252,83 +2421,101 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             raise ValueError(f"Multiple code actions matched in {relative_path!r}; pass an exact action_id to disambiguate: {choices}")
 
         selected = matched[0]
-        if not selected.is_applicable_edit or selected.workspace_edit is None:
+        if selected.disabled_reason is not None:
+            raise ValueError(f"Code action {selected.title!r} ({selected.action_id}) is disabled: {selected.disabled_reason}")
+        if selected.workspace_edit is None and selected.is_resolvable:
+            selected = lang_server.resolve_code_action(selected, relative_file_path=relative_path)
+            if selected.disabled_reason is not None:
+                raise ValueError(f"Code action {selected.title!r} ({selected.action_id}) is disabled: {selected.disabled_reason}")
+        if selected.workspace_edit is None:
             cmd_info = f" (server command: {selected.command_id!r})" if selected.command_id else ""
             raise ValueError(
                 f"Code action {selected.title!r} ({selected.action_id}) does not provide a client-applicable "
                 f"WorkspaceEdit{cmd_info} and cannot be applied transactionally."
             )
+        if selected.command_id is not None:
+            raise ValueError(
+                f"Code action {selected.title!r} ({selected.action_id}) requires server command {selected.command_id!r} "
+                "in addition to its WorkspaceEdit and cannot be applied partially without running the command."
+            )
+        if selected.requires_confirmation:
+            details = "; ".join(selected.confirmation_descriptions) or "server marked edits with needsConfirmation"
+            raise ValueError(
+                f"Code action {selected.title!r} ({selected.action_id}) requires explicit user confirmation ({details}) "
+                "and cannot be applied automatically."
+            )
 
-        allowed_roots = self._get_allowed_roots(lang_server)
         ops = self._parse_workspace_edit_ops(selected.workspace_edit, allowed_roots)
+        for op in ops:
+            if isinstance(op, self._ParsedTextDocumentEdit | self._ParsedDeleteFile | self._ParsedCreateFile):
+                self._assert_not_ignored_in_project(op.abs_path)
+            elif isinstance(op, self._ParsedRenameFile):
+                self._assert_not_ignored_in_project(op.old_abs_path)
+                self._assert_not_ignored_in_project(op.new_abs_path)
+
         strip_bom_policy = bool(
             lang_server.strips_utf8_bom_in_document_positions() if hasattr(lang_server, "strips_utf8_bom_in_document_positions") else False
         )
+        sim = self._simulate_workspace_edit_ops(
+            ops,
+            allowed_roots,
+            strip_bom_policy=strip_bom_policy,
+            preserve_uniform_eol=True,
+        )
 
-        # Capture pre-write SHA-256 digests and simulate unified diffs across every touched file
+        # verify anchor target has not changed on disk during codeAction/resolve before returning dry-run or committing
+        if not os.path.isfile(canonical_target) or os.path.islink(canonical_target):
+            raise ValueError(f"Pre-write verification failed: {relative_path!r} changed or disappeared during code action resolution.")
+        if hashlib.sha256(Path(canonical_target).read_bytes()).hexdigest() != initial_target_sha:
+            raise ValueError(
+                f"Pre-write content hash mismatch for {relative_path!r}; file changed externally, aborting without modifying disk."
+            )
+
+        # capture expected SHA-256 digests across all touched existing files plus the anchor file
         expected_hashes: list[tuple[str, str]] = []
         seen_hash_norms: set[str] = set()
+        for norm, (real_path, raw_bytes) in sim.initial_disk_bytes.items():
+            seen_hash_norms.add(norm)
+            sha_hex = initial_target_sha if norm == initial_target_norm else hashlib.sha256(raw_bytes).hexdigest()
+            expected_hashes.append((Path(real_path).as_uri(), sha_hex))
+        if initial_target_norm not in seen_hash_norms:
+            expected_hashes.append((Path(canonical_target).as_uri(), initial_target_sha))
 
-        def _record_expected_hash(path_str: str, raw_bytes: bytes | None = None) -> bytes:
-            canonical = os.path.realpath(path_str)
-            norm = os.path.normcase(canonical)
-            file_bytes = raw_bytes if raw_bytes is not None else Path(canonical).read_bytes()
-            if norm not in seen_hash_norms:
-                seen_hash_norms.add(norm)
-                sha_hex = initial_target_sha if norm == initial_target_norm else hashlib.sha256(file_bytes).hexdigest()
-                expected_hashes.append((Path(canonical).as_uri(), sha_hex))
-            return file_bytes
+        # derive diffs and affected paths from the ordered virtual-filesystem simulation
+        diffs: list[str] = []
+        diff_norms: list[str] = []
+        for norm in list(sim.display_paths_by_norm.keys()) + [k for k in sim.initial_disk_bytes if k not in sim.display_paths_by_norm]:
+            if norm not in diff_norms:
+                diff_norms.append(norm)
+        for norm in diff_norms:
+            existed_before = norm in sim.initial_disk_bytes
+            orig_b = sim.initial_disk_bytes[norm][1] if existed_before else b""
+            final_entry = sim.sim_state.get(norm)
+            exists_after = final_entry is not None and final_entry[0] == "file" and final_entry[1] is not None
+            next_b = final_entry[1] if (exists_after and final_entry is not None and final_entry[1] is not None) else b""
+            if existed_before == exists_after and orig_b == next_b:
+                continue
+            if not existed_before and not exists_after:
+                continue
+            display_p = sim.display_paths_by_norm.get(norm) or (sim.initial_disk_bytes[norm][0] if existed_before else norm)
+            diff_piece = self._unified_diff_bytes(
+                display_p,
+                orig_b,
+                next_b,
+                existed_before=existed_before,
+                exists_after=exists_after,
+            )
+            if diff_piece:
+                diffs.append(diff_piece)
 
-        def _record_expected_tree_hashes(path_str: str) -> None:
-            if not os.path.lexists(path_str) or os.path.islink(path_str):
-                return
-            if os.path.isfile(path_str):
-                _record_expected_hash(path_str)
-            elif os.path.isdir(path_str):
-                for desc in self._collect_descendant_file_paths_lexical(path_str):
-                    if not os.path.islink(desc) and os.path.isfile(desc):
-                        _record_expected_hash(desc)
-
-        sim_bytes_by_path: dict[str, tuple[bytes, bytes, str]] = {}
         affected_rel_paths: list[str] = []
-        for op in ops:
-            if isinstance(op, self._ParsedTextDocumentEdit):
-                if not os.path.isfile(op.abs_path):
-                    raise FileNotFoundError(f"Code action edit target does not exist: {op.abs_path!r}")
-                rel_p = PathUtils.get_relative_path(op.abs_path, self.project_root) or op.abs_path
-                if op.abs_path not in sim_bytes_by_path:
-                    orig_b = _record_expected_hash(op.abs_path)
-                    cur_b = orig_b
-                else:
-                    orig_b, cur_b, _ = sim_bytes_by_path[op.abs_path]
-                next_b = self._apply_text_edits_to_raw_bytes(cur_b, op.edits, strip_utf8_bom=strip_bom_policy)
-                sim_bytes_by_path[op.abs_path] = (orig_b, next_b, rel_p)
-                if rel_p not in affected_rel_paths:
-                    affected_rel_paths.append(rel_p)
-            elif isinstance(op, self._ParsedDeleteFile):
-                _record_expected_tree_hashes(op.abs_path)
-                rel_p = PathUtils.get_relative_path(op.abs_path, self.project_root) or op.abs_path
-                if rel_p not in affected_rel_paths:
-                    affected_rel_paths.append(rel_p)
-            elif isinstance(op, self._ParsedRenameFile):
-                _record_expected_tree_hashes(op.old_abs_path)
-                _record_expected_tree_hashes(op.new_abs_path)
-                for p_str in (op.old_abs_path, op.new_abs_path):
-                    rel_p = PathUtils.get_relative_path(p_str, self.project_root) or p_str
-                    if rel_p not in affected_rel_paths:
-                        affected_rel_paths.append(rel_p)
-            elif isinstance(op, self._ParsedCreateFile):
-                _record_expected_tree_hashes(op.abs_path)
-                rel_p = PathUtils.get_relative_path(op.abs_path, self.project_root) or op.abs_path
-                if rel_p not in affected_rel_paths:
-                    affected_rel_paths.append(rel_p)
+        for abs_p in sim.affected_abs_paths:
+            rel_p = PathUtils.get_relative_path(abs_p, self.project_root) or abs_p
+            if rel_p not in affected_rel_paths:
+                affected_rel_paths.append(rel_p)
 
-        diffs = [
-            self._unified_diff_bytes(rel_p, orig_b, next_b) for orig_b, next_b, rel_p in sim_bytes_by_path.values() if next_b != orig_b
-        ]
         combined_diff = "".join(diffs)
-        has_non_text_ops = any(not isinstance(op, self._ParsedTextDocumentEdit) for op in ops)
-        changed = bool(diffs) or has_non_text_ops
+        changed = bool(diffs) or sim.has_non_text_ops
 
         if not changed or dry_run:
             return self.ApplyCodeActionResult(
@@ -2345,7 +2532,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             workspace_edit=selected.workspace_edit,
             expected_file_hashes=tuple(expected_hashes),
         )
-        self._apply_workspace_edit_plan(lang_server, plan)
+        self._apply_workspace_edit_plan(lang_server, plan, preserve_uniform_eol=True)
         return self.ApplyCodeActionResult(
             relative_path=relative_path,
             action_id=selected.action_id,

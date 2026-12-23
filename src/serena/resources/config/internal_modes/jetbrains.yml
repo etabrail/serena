@@ -14,6 +14,10 @@ excluded_tools:
   - find_outgoing_calls
   - get_diagnostics_for_file
   - get_diagnostics_for_symbol
+  - find_type_hierarchy
+  - format_file
+  - get_code_actions
+  - apply_code_action
 included_optional_tools:
   - jet_brains_find_declaration
   - jet_brains_find_implementations

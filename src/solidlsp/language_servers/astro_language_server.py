@@ -14,7 +14,7 @@ import logging
 import os
 import pathlib
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from overrides import override
@@ -30,6 +30,7 @@ from solidlsp.language_servers.typescript_language_server import (
     prefer_non_node_modules_definition,
 )
 from solidlsp.ls import (
+    CodeActionItem,
     DocumentSymbols,
     LanguageServerDependencyProvider,
     LanguageServerDependencyProviderSinglePath,
@@ -660,6 +661,66 @@ class AstroLanguageServer(SolidLanguageServer):
             with self._ts_server.open_file(relative_file_path):
                 return self._ts_server.request_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
         return super().request_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
+
+    @override
+    def request_document_formatting(
+        self,
+        relative_file_path: str,
+        *,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        tab_size: int = 4,
+        insert_spaces: bool = True,
+    ) -> list[ls_types.TextEdit]:
+        if _is_ts_file(relative_file_path) and self._ts_server is not None:
+            return self._ts_server.request_document_formatting(
+                relative_file_path,
+                start_line=start_line,
+                end_line=end_line,
+                tab_size=tab_size,
+                insert_spaces=insert_spaces,
+            )
+        return super().request_document_formatting(
+            relative_file_path,
+            start_line=start_line,
+            end_line=end_line,
+            tab_size=tab_size,
+            insert_spaces=insert_spaces,
+        )
+
+    @override
+    def request_code_actions(
+        self,
+        relative_file_path: str,
+        *,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        only_kinds: Sequence[str] | None = None,
+    ) -> list[CodeActionItem]:
+        if _is_ts_file(relative_file_path) and self._ts_server is not None:
+            return self._ts_server.request_code_actions(
+                relative_file_path,
+                start_line=start_line,
+                end_line=end_line,
+                only_kinds=only_kinds,
+            )
+        return super().request_code_actions(
+            relative_file_path,
+            start_line=start_line,
+            end_line=end_line,
+            only_kinds=only_kinds,
+        )
+
+    @override
+    def resolve_code_action(self, item: CodeActionItem, *, relative_file_path: str | None = None) -> CodeActionItem:
+        if (
+            self._ts_server is not None
+            and (relative_file_path is None or _is_ts_file(relative_file_path))
+            and self._ts_server.server_started
+            and self._ts_server._supports_code_action_resolve()
+        ):
+            return self._ts_server.resolve_code_action(item, relative_file_path=relative_file_path)
+        return super().resolve_code_action(item, relative_file_path=relative_file_path)
 
     @override
     def _get_language_id_for_file(self, relative_file_path: str) -> str:

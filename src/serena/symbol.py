@@ -1603,7 +1603,7 @@ class LanguageServerSymbolRetriever:
 
         # gate unsupported non-authoritative servers before resolving or dispatching requests
         supports_impl = lang_server.supports_implementation_request_for_server()
-        supports_type_hierarchy = lang_server.supports_type_hierarchy_request() is True
+        supports_type_hierarchy = lang_server.supports_type_hierarchy_request_for_server() is True
         if not supports_impl and not supports_type_hierarchy:
             return ImplementingLanguageServerSymbolsResult(
                 symbols=[],
@@ -1634,13 +1634,18 @@ class LanguageServerSymbolRetriever:
             return result
 
         # fall back directly to subtypes when only type hierarchy is advertised for a class or interface
-        if symbol.symbol_kind in (SymbolKind.Class, SymbolKind.Interface) and lang_server.supports_type_hierarchy_request():
-            subtypes = self.find_subtype_symbols_by_location(
+        if symbol.symbol_kind in (SymbolKind.Class, SymbolKind.Interface) and supports_type_hierarchy:
+            subtypes, th_supported = self._find_subtype_symbols_by_location_with_status(
                 symbol.location,
                 include_body=include_body,
                 include_kinds=include_kinds,
                 exclude_kinds=exclude_kinds,
             )
+            if not th_supported:
+                return ImplementingLanguageServerSymbolsResult(
+                    symbols=[],
+                    coverage=ImplementationCoverage(unsupported_reason=lang_server.get_unsupported_implementation_reason()),
+                )
             return ImplementingLanguageServerSymbolsResult(symbols=subtypes, coverage=ImplementationCoverage())
         return ImplementingLanguageServerSymbolsResult(
             symbols=[],
@@ -1871,6 +1876,29 @@ class LanguageServerSymbolRetriever:
         return self._find_type_hierarchy_symbols_by_location(
             symbol_location, subtypes=False, include_body=include_body, include_kinds=include_kinds, exclude_kinds=exclude_kinds
         )
+
+    def _find_subtype_symbols_by_location_with_status(
+        self,
+        symbol_location: LanguageServerSymbolLocation,
+        *,
+        include_body: bool,
+        include_kinds: Sequence[SymbolKind] | None,
+        exclude_kinds: Sequence[SymbolKind] | None,
+    ) -> tuple[list[LanguageServerSymbol], bool]:
+        if not symbol_location.has_position_in_file():
+            raise ValueError("Symbol location does not contain a valid position in a file")
+        assert symbol_location.relative_path is not None
+        assert symbol_location.line is not None
+        assert symbol_location.column is not None
+        lang_server = self.get_language_server(symbol_location.relative_path)
+        related, supported = lang_server.request_type_hierarchy_subtypes_with_status(
+            symbol_location.relative_path, symbol_location.line, symbol_location.column, include_body=include_body
+        )
+        if include_kinds is not None:
+            related = [s for s in related if s["kind"] in include_kinds]
+        if exclude_kinds is not None:
+            related = [s for s in related if s["kind"] not in exclude_kinds]
+        return [LanguageServerSymbol(s) for s in related], supported
 
     def _find_type_hierarchy_symbols_by_location(
         self,

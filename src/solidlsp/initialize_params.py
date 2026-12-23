@@ -95,3 +95,37 @@ class DefaultInitializeParamsBuilder(InitializeParamsBuilder):
                 else:
                     self._params[init_options_key] = custom_init_options
                 log.info("Final initialization options: %s", self._params[init_options_key])
+
+        # advertise standard LSP 3.17 code-action, formatting, and call-hierarchy client
+        # capabilities without clobbering server-specific capability customizations
+        capabilities = self._params.setdefault("capabilities", {})
+        if isinstance(capabilities, dict):
+            text_doc = capabilities.setdefault("textDocument", {})
+            if isinstance(text_doc, dict):
+                code_action = text_doc.setdefault("codeAction", {})
+                if isinstance(code_action, dict):
+                    code_action.setdefault(
+                        "codeActionLiteralSupport",
+                        {
+                            "codeActionKind": {
+                                "valueSet": [
+                                    "",
+                                    "quickfix",
+                                    "refactor",
+                                    "refactor.extract",
+                                    "refactor.inline",
+                                    "refactor.rewrite",
+                                    "source",
+                                    "source.organizeImports",
+                                    "source.fixAll",
+                                ]
+                            }
+                        },
+                    )
+                    code_action.setdefault("disabledSupport", True)
+                    code_action.setdefault("dataSupport", True)
+                    code_action.setdefault("resolveSupport", {"properties": ["edit"]})
+                    code_action.setdefault("honorsChangeAnnotations", True)
+                text_doc.setdefault("formatting", {"dynamicRegistration": True})
+                text_doc.setdefault("rangeFormatting", {"dynamicRegistration": True})
+                text_doc.setdefault("callHierarchy", {"dynamicRegistration": True})
