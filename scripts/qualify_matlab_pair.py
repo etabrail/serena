@@ -491,9 +491,7 @@ class Trial:
             calls = await self.query(
                 "find_outgoing_calls", caller_kind="name", name_path="RouteTable/batch", relative_path=toy.ROUTES, include_external=True
             )
-            targets = sorted(c["qualified_name"] for c in calls["workspace_callees"])
-            require("aa.study.methodReplay" in targets and not calls["unresolved_sites"], "Missing batch handle binding")
-            self.record["calls"] = targets
+            self.record["calls"] = toy.handle_targets(calls)
 
     async def mitigation(self) -> list[str]:
         """Add an optional improvement count in a disposable checkout."""

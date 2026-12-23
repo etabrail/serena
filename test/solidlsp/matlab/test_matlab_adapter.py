@@ -7753,7 +7753,7 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     with pytest.raises(SolidLSPException, match="does not match requested file"):
         ls.request_struct_shape_with_status(target, site_mode="sampled")
 
-    # 7. MLS-to-Serena contract compatibility matrix: empty struct, depth rollup, 40 capped candidates, 500/501 fields, Object.prototype keys
+    # 7. MLS-to-Serena contract compatibility matrix: empty struct, depth rollup, 40 capped candidates, 1024/1025 fields, Object.prototype keys
     # 7a. Complete empty struct {}
     empty_ok = copy.deepcopy(empty_wrong_depth)
     empty_ok["maxDepth"] = 4
@@ -7833,28 +7833,28 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
     with pytest.raises(SolidLSPException, match="Invalid matlab/structShapeWithStatus response"):
         ls.request_struct_shape_with_status(target, site_mode="sampled")
 
-    # 7d. field-limit truncation requires a partial tree of 500 nodes
-    fields_500: dict[str, dict[str, Any]] = {f"f{i}": {"produced": "always"} for i in range(500)}
-    payload_500 = copy.deepcopy(empty_ok)
-    payload_500["coverageCauses"] = [{"kind": "field_limit", "affects": ["produced", "consumed"]}]
-    payload_500["fields"] = fields_500
-    mock_server.send_request.return_value = payload_500
-    res_500 = ls.request_struct_shape_with_status(target, site_mode="sampled")
-    assert res_500.status == "partial"
-    assert res_500.field_count == 500
-    assert res_500.truncated_by_field_limit is True
-    assert res_500.coverage.causes == (FieldCoverageCause(kind="field_limit", affects=("produced", "consumed")),)
+    # 7d. field-limit truncation requires a partial tree of 1024 nodes
+    fields_1024: dict[str, dict[str, Any]] = {f"f{i}": {"produced": "always"} for i in range(1024)}
+    payload_1024 = copy.deepcopy(empty_ok)
+    payload_1024["coverageCauses"] = [{"kind": "field_limit", "affects": ["produced", "consumed"]}]
+    payload_1024["fields"] = fields_1024
+    mock_server.send_request.return_value = payload_1024
+    res_1024 = ls.request_struct_shape_with_status(target, site_mode="sampled")
+    assert res_1024.status == "partial"
+    assert res_1024.field_count == 1024
+    assert res_1024.truncated_by_field_limit is True
+    assert res_1024.coverage.causes == (FieldCoverageCause(kind="field_limit", affects=("produced", "consumed")),)
 
     # an exact fit is complete, even when the tree contains the maximum number of fields
-    mock_server.send_request.return_value = {**empty_ok, "fields": fields_500}
+    mock_server.send_request.return_value = {**empty_ok, "fields": fields_1024}
     exact_fit = ls.request_struct_shape_with_status(target, site_mode="sampled")
     assert exact_fit.status == exact_fit.produced_status == exact_fit.consumed_status == "complete"
-    assert exact_fit.field_count == 500
+    assert exact_fit.field_count == 1024
     assert exact_fit.truncated_by_field_limit is False
 
     # count descendants against the same limit as root fields
-    overflow = copy.deepcopy(fields_500)
-    overflow["f0"]["children"] = {"nested": fields_500["f1"]}
+    overflow = copy.deepcopy(fields_1024)
+    overflow["f0"]["children"] = {"nested": fields_1024["f1"]}
     mock_server.send_request.return_value = {**empty_ok, "fields": overflow}
     with pytest.raises(SolidLSPException, match="Invalid matlab/structShapeWithStatus response"):
         ls.request_struct_shape_with_status(target, site_mode="sampled")

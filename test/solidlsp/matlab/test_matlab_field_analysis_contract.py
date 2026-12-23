@@ -324,15 +324,15 @@ def _check_field_path_coverage(result: FieldPathUsagesResult, size: int) -> None
 
 def _struct_shape_coverage_source(size: int) -> tuple[str, int]:
     """Build a source at the candidate or field limit and locate the selected struct."""
-    if size < 500:
+    if size < 1024:
         lines = ["function out = consumer(k)", "s = struct();", "s.value = 3;", "out = s.value;"]
         lines.extend(f"v{i} = s.(k);" for i in range(size))
         return "\n".join([*lines, "end", ""]), 3
 
-    # each of the twenty parents contributes its own field and twenty-four children
-    children = ",".join(f"'f{i}',{i}" for i in range(24))
-    parents = ",".join(f"'a{i}',{{q}}" for i in range(20))
-    if size == 501:
+    # each of the 32 parents contributes its own field and 31 children
+    children = ",".join(f"'f{i}',{i}" for i in range(31))
+    parents = ",".join(f"'a{i}',{{q}}" for i in range(32))
+    if size == 1025:
         parents += ",'z',1"
     lines = ["function out = consumer(k0,k1,k2,k3)", f"q = struct({children});", f"s = struct({parents});"]
     lines.extend(f"s.(k{i}) = {i};" for i in range(4))
@@ -345,11 +345,11 @@ def _check_struct_shape_coverage(result: StructShapeResult, size: int) -> None:
     """Check the reported totals, retained evidence and short answers for the same analysis."""
     from serena.repl.api.lsp_api import LspStructShape, LspStructShapeRenderer
 
-    expected_fields = 500 if size >= 500 else 1
-    unresolved = 5 if size >= 500 else size
+    expected_fields = 1024 if size >= 1024 else 1
+    unresolved = 5 if size >= 1024 else size
     assert result.status == "partial"
     assert result.field_count == expected_fields
-    assert result.truncated_by_field_limit is (size == 501)
+    assert result.truncated_by_field_limit is (size == 1025)
     assert result.unresolved_candidate_count == unresolved
     assert len(result.unresolved_candidates) == min(unresolved, 40)
 
@@ -363,11 +363,11 @@ def _check_struct_shape_coverage(result: StructShapeResult, size: int) -> None:
         assert f"unresolved={unresolved}" in answer
         if unresolved > 40:
             assert f"omitted={unresolved - 40}" in answer
-        if size == 501:
+        if size == 1025:
             assert "field_limit=true" in answer
 
 
-_SiteCase = Literal["flat500", "flat501", "assignments420", "assignments", "excluded_helper", "nested_prefix"]
+_SiteCase = Literal["flat1024", "flat1025", "assignments420", "assignments", "excluded_helper", "nested_prefix"]
 
 
 def _site_source(case: _SiteCase) -> str:
@@ -384,10 +384,10 @@ def _site_source(case: _SiteCase) -> str:
         count = 420 if case == "assignments420" else 500
         body = "cfg = struct();\n" + "\n".join(f"cfg.field{i} = {i};" for i in range(count))
     else:
-        count = 501 if case == "flat501" else 500
+        count = 1025 if case == "flat1025" else 1024
         args = ", ".join(f"'field{i}', {i}" for i in range(count))
         # exercise UTF-16 offsets following a non-BMP value in the same constructor
-        if case == "flat501":
+        if case == "flat1025":
             args = args.replace("'field0', 0", "'field0', '\U0001f680'")
         body = f"cfg = struct({args});"
     return f"function cfg = consumer()\n{body}\nend\n"
@@ -398,7 +398,7 @@ def _check_site_contexts(result: StructShapeResult, case: _SiteCase, source: str
     from serena.repl.api.lsp_api import LspStructShape, LspStructShapeRenderer
 
     # 420 distinct assignments with UTF-16 columns stay compact enough to retain every site
-    budget = 250_000 if case == "assignments" else 160_000 if case == "assignments420" else 150_000
+    budget = 250_000 if case == "assignments" else 160_000 if case == "assignments420" else 320_000 if case.startswith("flat") else 150_000
     answer = LspStructShape(result, LspStructShapeRenderer(MagicMock(), budget)).represent()
     assert len(answer) <= budget
     assert answer.startswith("WARNING:") == (result.status == "partial")
@@ -435,11 +435,11 @@ def _check_site_contexts(result: StructShapeResult, case: _SiteCase, source: str
             assert rendered["fields"]["value"]["readers"] == [{"context_id": 0, "line": 2, "character": 10}]
         return
 
-    field_count = 420 if case == "assignments420" else 500
+    field_count = 420 if case == "assignments420" else 500 if case == "assignments" else 1024
     assert result.field_count == len(rendered["fields"]) == field_count
-    assert result.truncated_by_field_limit is (case == "flat501")
-    assert result.status == ("partial" if case == "flat501" else "complete")
-    if case == "flat501":
+    assert result.truncated_by_field_limit is (case == "flat1025")
+    assert result.status == ("partial" if case == "flat1025" else "complete")
+    if case == "flat1025":
         assert "field_limit=true" in answer.split("\n", 1)[0]
     separate_writes = case in ("assignments420", "assignments")
     if sampled:
@@ -2529,14 +2529,14 @@ def test_runtime_matlab_field_path_coverage(tmp_path: pathlib.Path, size: int) -
     _run_coverage_size_scenario("field_path", tmp_path, size)
 
 
-@pytest.mark.parametrize("size", [39, 40, 41, 80, 500, 501], ids=str)
+@pytest.mark.parametrize("size", [39, 40, 41, 80, 1024, 1025], ids=str)
 @pytest.mark.parametrize("site_mode", ["sampled", "counts"])
 def test_runtime_matlab_struct_shape_coverage(tmp_path: pathlib.Path, site_mode: StructShapeSiteMode, size: int) -> None:
     """Preserve coverage counts across the MATLAB server, Python adapter and renderer."""
     _run_coverage_size_scenario(site_mode, tmp_path, size)
 
 
-@pytest.mark.parametrize("case", ["flat500", "flat501", "assignments420", "assignments", "excluded_helper", "nested_prefix"])
+@pytest.mark.parametrize("case", ["flat1024", "flat1025", "assignments420", "assignments", "excluded_helper", "nested_prefix"])
 @pytest.mark.parametrize("site_mode", ["sampled", "counts"])
 def test_runtime_matlab_struct_shape_sites(tmp_path: pathlib.Path, site_mode: StructShapeSiteMode, case: _SiteCase) -> None:
     """Preserve distinct field locations and publish only admitted contexts over stdio."""

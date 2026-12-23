@@ -33,6 +33,19 @@ from scripts.qualify_matlab_pair import (
     prepared_bin_edit,
     run_matrix,
 )
+from scripts.qualify_matlab_toy import handle_targets
+
+
+def test_batch_dispatch_requires_both_sites_and_complete_status() -> None:
+    binding = {"edge_kind": "function_handle", "range": {"start": {"line": 7, "character": 24}}}
+    invocation = {"edge_kind": "direct_call", "range": {"start": {"line": 8, "character": 43}}}
+    target = {"qualified_name": "aa.study.methodReplay", "sites": [binding, invocation]}
+    response = {"status": "complete", "workspace_callees": [target]}
+    assert handle_targets(response) == ["aa.study.methodReplay"]
+    assert handle_targets({**response, "unresolved_sites": []}) == ["aa.study.methodReplay"]
+    for change in ({"status": "partial"}, {"unresolved_sites": [{}]}, {"workspace_callees": [{**target, "sites": [binding]}]}):
+        with pytest.raises(RuntimeError):
+            handle_targets({**response, **change})
 
 
 def test_private_reference_evidence_retains_the_unresolved_sites() -> None:

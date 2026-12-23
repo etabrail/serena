@@ -57,7 +57,7 @@ class MatlabStructShapeDecoder:
     """Resolve context references and derive field identities in one depth-first traversal."""
 
     RPC_NAME = "matlab/structShapeWithStatus"
-    _MAX_NODE_CAP = 500
+    _MAX_NODE_CAP = 1024
     _NODE_KEYS = frozenset(
         {
             "produced",

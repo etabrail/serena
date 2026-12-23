@@ -191,6 +191,17 @@ def failure(log: str, fallback: str) -> str:
     return fallback
 
 
+def handle_targets(calls: dict) -> list[str]:
+    """Require the binding and invocation at their indexed source positions."""
+    require(calls["status"] == "complete" and calls.get("unresolved_sites", []) == [], "Incomplete batch dispatch")
+    targets = [callee["qualified_name"] for callee in calls["workspace_callees"]]
+    require(targets == ["aa.study.methodReplay"], f"Unexpected batch targets {targets}")
+    sites = calls["workspace_callees"][0]["sites"]
+    actual = [(s["edge_kind"], s["range"]["start"]["line"], s["range"]["start"]["character"]) for s in sites]
+    require(sorted(actual) == [("direct_call", 8, 43), ("function_handle", 7, 24)], f"Unexpected batch handle sites {actual}")
+    return targets
+
+
 def describe(method: str, data: dict) -> dict:
     """Return comparable facts without session-specific paths or timing data."""
     if method == "find_outgoing_calls":
