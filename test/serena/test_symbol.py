@@ -373,6 +373,54 @@ class TestUnsupportedLanguageServerRequests:
         language_server.request_implementing_symbols_with_status.assert_not_called()
         language_server.request_type_hierarchy_subtypes.assert_called_once()
 
+    def test_find_implementations_leaf_class_on_type_hierarchy_only_server_is_complete(
+        self, retriever_and_language_server: tuple[LanguageServerSymbolRetriever, MagicMock], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        retriever, language_server = retriever_and_language_server
+        language_server.get_authoritative_navigation.return_value = None
+        language_server.supports_implementation_request_for_server.return_value = False
+        language_server.supports_type_hierarchy_request.return_value = True
+        symbol = MagicMock()
+        symbol.location = LanguageServerSymbolLocation("test_repo/services.py", 1, 0)
+        symbol.symbol_kind = SymbolKind.Class
+        monkeypatch.setattr(retriever, "find_unique", lambda *args, **kwargs: symbol)
+        language_server.request_type_hierarchy_subtypes.return_value = []
+
+        status_result = retriever.find_implementing_symbols_with_status("LeafService", "test_repo/services.py")
+
+        assert status_result.symbols == []
+        assert status_result.coverage.status == "complete"
+        language_server.request_type_hierarchy_subtypes.assert_called_once()
+
+    def test_ty_language_server_declares_implementation_support(self) -> None:
+        from solidlsp.language_servers.ty_server import TyLanguageServer
+
+        assert TyLanguageServer.supports_implementation_request() is True
+        assert TyLanguageServer.supports_type_hierarchy_request() is True
+
+    def test_find_implementations_skips_redundant_type_hierarchy_when_class_impl_is_native(
+        self, retriever_and_language_server: tuple[LanguageServerSymbolRetriever, MagicMock], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        retriever, language_server = retriever_and_language_server
+        language_server.get_authoritative_navigation.return_value = None
+        language_server.supports_implementation_request_for_server.return_value = True
+        language_server.supports_class_implementation_request.return_value = True
+        language_server.supports_type_hierarchy_request.return_value = True
+        symbol = MagicMock()
+        symbol.location = LanguageServerSymbolLocation("Leaf.m", 0, 9)
+        symbol.symbol_kind = SymbolKind.Class
+        monkeypatch.setattr(retriever, "find_unique", lambda *args, **kwargs: symbol)
+        language_server.request_implementing_symbols_with_status.return_value = ImplementingSymbolsResult(
+            symbols=[],
+            coverage=ImplementationCoverage(),
+        )
+
+        status_result = retriever.find_implementing_symbols_with_status("Leaf", "Leaf.m")
+
+        assert status_result.symbols == []
+        assert status_result.coverage.status == "complete"
+        language_server.request_type_hierarchy_subtypes.assert_not_called()
+
     def test_hover_method_not_found_leaves_symbol_info_empty(
         self, retriever_and_language_server: tuple[LanguageServerSymbolRetriever, MagicMock]
     ) -> None:

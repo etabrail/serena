@@ -466,6 +466,8 @@ class GetStructShapeTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         site_mode: StructShapeSiteMode,
         max_answer_chars: int = -1,
         require_complete: bool = False,
+        audit_contract: bool = False,
+        include_dead_writes: bool = False,
     ) -> str:
         r"""
         Discovers the cross-file nested struct field tree (both produced fields with `always`/`conditional`/`never`
@@ -488,6 +490,10 @@ class GetStructShapeTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
             and a ``context_id`` that indexes ``site_contexts``.
         :param max_answer_chars: maximum answer length including warnings. Use -1 for the default.
             Incomplete results need at least 8 characters for a warning.
+        :param audit_contract: when True, include a strictly sound closed-world ``contract_audit`` section
+            reporting provable missing required fields and unchecked conditional reads on complete nodes only.
+        :param include_dead_writes: when True (alongside ``audit_contract=True``), also flag written fields
+            whose entire subtree is proven unconsumed in the closed world.
         :return: field tree, coverage causes and up to 40 unresolved examples. The total includes omitted and filtered
             candidates. Filtered sites are counted separately. Small limits return a summary.
         """
@@ -503,6 +509,8 @@ class GetStructShapeTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
                 site_mode=site_mode,
                 max_answer_chars=max_answer_chars,
                 require_complete=require_complete,
+                audit_contract=audit_contract,
+                include_dead_writes=include_dead_writes,
             )
             .represent()
         )
@@ -698,3 +706,127 @@ class SafeDeleteSymbol(Tool, ToolMarkerSymbolicEdit, LspApiMixin):
         :param relative_path: the relative path to the file containing the symbol to delete
         """
         return self._api().safe_delete_symbol(name_path_pattern, relative_path)
+
+
+class FormatFileTool(Tool, ToolMarkerSymbolicEdit, ToolMarkerOptional, LspApiMixin):
+    """
+    Formats a source file (or line range) using the language server's canonical formatter.
+    """
+
+    def apply(
+        self,
+        relative_path: str,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        tab_size: int = 4,
+        insert_spaces: bool = True,
+        dry_run: bool = False,
+    ) -> str:
+        """
+        Formats ``relative_path`` (or an inclusive 0-based line range) using the language server's
+        canonical formatter (for MATLAB, MATLAB's own ``formatCode.m``).
+
+        :param relative_path: repository-relative path to the file to format.
+        :param start_line: optional 0-based inclusive start line for range formatting.
+        :param end_line: optional 0-based inclusive end line for range formatting.
+        :param tab_size: spaces per indentation level (default 4).
+        :param insert_spaces: indent using spaces instead of tabs (default True).
+        :param dry_run: if True, preview the unified diff without modifying disk.
+        :return: summary of formatting changes (or diff preview on dry run).
+        """
+        relative_path = self._sanitize_input_param(relative_path)
+        return (
+            self._api()
+            .format_file(
+                relative_path,
+                start_line=start_line,
+                end_line=end_line,
+                tab_size=tab_size,
+                insert_spaces=insert_spaces,
+                dry_run=dry_run,
+            )
+            .represent()
+        )
+
+
+class GetCodeActionsTool(Tool, ToolMarkerSymbolicRead, ToolMarkerOptional, LspApiMixin):
+    """
+    Lists available LSP code actions (quick-fixes and refactorings) for a file or line range.
+    """
+
+    def apply(
+        self,
+        relative_path: str,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        only_kinds: list[str] | None = None,
+        max_answer_chars: int = -1,
+    ) -> str:
+        """
+        Lists available LSP code actions (e.g. MLINT ``(CAN FIX)`` quick-fixes, linter fixes,
+        or refactorings) with their stable ``action_id`` for use with ``apply_code_action``.
+
+        :param relative_path: repository-relative path to inspect.
+        :param start_line: optional 0-based inclusive start line.
+        :param end_line: optional 0-based inclusive end line.
+        :param only_kinds: optional list of LSP CodeActionKind filters (e.g. ``["quickfix"]``).
+        :param max_answer_chars: max result length; -1 for default.
+        :return: JSON summary of available code actions with ``action_id``, ``title``, ``kind``,
+            and whether each action carries a client-applicable ``WorkspaceEdit``.
+        """
+        relative_path = self._sanitize_input_param(relative_path)
+        return (
+            self._api()
+            .get_code_actions(
+                relative_path,
+                start_line=start_line,
+                end_line=end_line,
+                only_kinds=only_kinds,
+                max_answer_chars=max_answer_chars,
+            )
+            .represent()
+        )
+
+
+class ApplyCodeActionTool(Tool, ToolMarkerSymbolicEdit, ToolMarkerOptional, LspApiMixin):
+    """
+    Applies a uniquely matched LSP code action's ``WorkspaceEdit`` transactionally.
+    """
+
+    def apply(
+        self,
+        relative_path: str,
+        action_id: str | None = None,
+        title: str | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        only_kinds: list[str] | None = None,
+        dry_run: bool = False,
+    ) -> str:
+        """
+        Applies an LSP code action selected by ``action_id`` (preferred, from ``get_code_actions``)
+        or exact ``title``. Refuses ambiguous matches and command-only actions without a ``WorkspaceEdit``.
+
+        :param relative_path: repository-relative path containing the diagnostic/code action.
+        :param action_id: stable ``action_id`` returned by ``get_code_actions``.
+        :param title: exact code action title (when ``action_id`` is omitted).
+        :param start_line: optional 0-based inclusive start line narrowing action lookup.
+        :param end_line: optional 0-based inclusive end line narrowing action lookup.
+        :param only_kinds: optional list of LSP CodeActionKind filters.
+        :param dry_run: if True, preview the unified diff without modifying disk.
+        :return: summary of applied edits (or diff preview on dry run).
+        """
+        relative_path = self._sanitize_input_param(relative_path)
+        return (
+            self._api()
+            .apply_code_action(
+                relative_path,
+                action_id=action_id,
+                title=title,
+                start_line=start_line,
+                end_line=end_line,
+                only_kinds=only_kinds,
+                dry_run=dry_run,
+            )
+            .represent()
+        )

@@ -1,0 +1,315 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from serena.code_editor import LanguageServerCodeEditor
+from serena.config.serena_config import ProjectConfig, SerenaConfig
+from serena.project import Project
+from serena.symbol import LanguageServerSymbolRetriever
+from solidlsp.ls import CodeActionItem, SolidLanguageServer
+from solidlsp.ls_config import LanguageServerId
+
+
+def _make_editor_and_server(tmp_path: Path, filename: str, raw_bytes: bytes) -> tuple[LanguageServerCodeEditor, MagicMock, Path]:
+    file_path = tmp_path / filename
+    file_path.write_bytes(raw_bytes)
+
+    project = Project(
+        project_root=str(tmp_path),
+        project_config=ProjectConfig(
+            project_name="fmt_ca_test",
+            language_servers=[LanguageServerId.MATLAB],
+            ignored_paths=[],
+            read_only=False,
+            ignore_all_files_in_gitignore=False,
+        ),
+        serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False),
+    )
+
+    ls_mock = MagicMock(spec=SolidLanguageServer)
+    ls_mock.server = MagicMock()
+    ls_mock.repository_root_path = str(tmp_path)
+    ls_mock.is_running.return_value = True
+    ls_mock.server_started = True
+    ls_mock.strips_utf8_bom_in_document_positions.return_value = True
+    ls_mock._abs_workspace_folders_additional = []
+    ls_mock.sync_after_workspace_mutation.return_value = None
+
+    import threading
+
+    tx_lock = threading.RLock()
+    res_lock = threading.Lock()
+    ls_mock._ensure_reservation_state.return_value = (tx_lock, res_lock, {}, {})
+
+    @contextmanager
+    def _reserve_paths(*_args, **_kwargs):
+        yield "tx-token"
+
+    ls_mock.reserve_paths.side_effect = _reserve_paths
+
+    retriever = MagicMock(spec=LanguageServerSymbolRetriever)
+    retriever.get_language_server.return_value = ls_mock
+    retriever._project = project
+    retriever.project = project
+
+    editor = LanguageServerCodeEditor(retriever)
+    return editor, ls_mock, file_path
+
+
+def test_format_file_preserves_crlf_supports_dry_run_and_short_circuits_noop(tmp_path: Path) -> None:
+    orig_bytes = b"if true\r\nx = 1;\r\nend\r\n"
+    editor, ls_mock, file_path = _make_editor_and_server(tmp_path, "demo.m", orig_bytes)
+
+    # Server returns LF-only replacement text (simulating formatCode.m on an unpatched server)
+    ls_mock.request_document_formatting.return_value = [
+        {
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 3, "character": 0}},
+            "newText": "if true\n    x = 1;\nend\n",
+        }
+    ]
+
+    # Dry run previews diff without mutating disk
+    dry = editor.format_file("demo.m", dry_run=True)
+    assert dry.changed is True
+    assert dry.dry_run is True
+    assert "+    x = 1;" in dry.diff
+    assert file_path.read_bytes() == orig_bytes
+
+    # Apply formats and preserves uniform CRLF
+    applied = editor.format_file("demo.m", dry_run=False)
+    assert applied.changed is True
+    assert applied.dry_run is False
+    assert file_path.read_bytes() == b"if true\r\n    x = 1;\r\nend\r\n"
+
+    # Second pass with identical formatted result is a zero-write no-op
+    ls_mock.server.notify.did_change_watched_files.reset_mock()
+    noop = editor.format_file("demo.m", dry_run=False)
+    assert noop.changed is False
+    assert noop.num_edits == 0
+    ls_mock.server.notify.did_change_watched_files.assert_not_called()
+
+
+def test_format_file_rejects_toctou_disk_modification(tmp_path: Path) -> None:
+    orig_bytes = b"if true\nx = 1;\nend\n"
+    editor, ls_mock, file_path = _make_editor_and_server(tmp_path, "race.m", orig_bytes)
+
+    def _mutate_during_request(*_args, **_kwargs):
+        file_path.write_bytes(b"if true\nx = 999;\nend\n")
+        return [
+            {
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 3, "character": 0}},
+                "newText": "if true\n    x = 1;\nend\n",
+            }
+        ]
+
+    ls_mock.request_document_formatting.side_effect = _mutate_during_request
+    with pytest.raises(ValueError, match="hash|modified|mismatch|changed"):
+        editor.format_file("race.m", dry_run=False)
+    # Concurrent disk write was preserved, not clobbered!
+    assert file_path.read_bytes() == b"if true\nx = 999;\nend\n"
+
+
+def test_apply_code_action_dry_run_apply_and_refusals(tmp_path: Path) -> None:
+    orig_bytes = b"\xef\xbb\xbfx = 1\n"  # UTF-8 BOM + missing semicolon
+    editor, ls_mock, file_path = _make_editor_and_server(tmp_path, "fixme.m", orig_bytes)
+    uri = file_path.as_uri()
+
+    fix_action = CodeActionItem(
+        action_id="a1b2c3d4e5f6",
+        title="Add semicolon",
+        kind="quickfix",
+        is_preferred=True,
+        diagnostic_messages=("Terminate statement with semicolon",),
+        workspace_edit={
+            "documentChanges": [
+                {
+                    "textDocument": {"uri": uri, "version": 1},
+                    "edits": [
+                        {
+                            "range": {"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 5}},
+                            "newText": ";",
+                        }
+                    ],
+                }
+            ]
+        },
+    )
+    cmd_only_action = CodeActionItem(
+        action_id="deadbeef0001",
+        title="Suppress message NOPRT on this line",
+        kind="quickfix",
+        command_title="Suppress message NOPRT on this line",
+        command_id="matlabls.mlint.suppressOnLine",
+    )
+    dup_a = CodeActionItem(action_id="dup000000001", title="Duplicate", kind="quickfix", workspace_edit=fix_action.workspace_edit)
+    dup_b = CodeActionItem(action_id="dup000000002", title="Duplicate", kind="quickfix", workspace_edit=fix_action.workspace_edit)
+    ls_mock.request_code_actions.return_value = [fix_action, cmd_only_action, dup_a, dup_b]
+
+    # Refuses command-only action lacking WorkspaceEdit
+    with pytest.raises(ValueError, match="WorkspaceEdit"):
+        editor.apply_code_action("fixme.m", action_id="deadbeef0001")
+
+    # Refuses ambiguous title without action_id
+    with pytest.raises(ValueError, match="Multiple code actions"):
+        editor.apply_code_action("fixme.m", title="Duplicate")
+
+    # Refuses unknown action_id
+    with pytest.raises(ValueError, match="No code action matched"):
+        editor.apply_code_action("fixme.m", action_id="nonexistent")
+
+    # Dry-run previews change without touching disk
+    dry = editor.apply_code_action("fixme.m", action_id="a1b2c3d4e5f6", dry_run=True)
+    assert dry.changed is True
+    assert dry.dry_run is True
+    assert "x = 1;" in dry.diff
+    assert file_path.read_bytes() == orig_bytes
+
+    # Real apply commits transactionally and preserves UTF-8 BOM
+    applied = editor.apply_code_action("fixme.m", action_id="a1b2c3d4e5f6", dry_run=False)
+    assert applied.changed is True
+    assert applied.dry_run is False
+    assert file_path.read_bytes() == b"\xef\xbb\xbfx = 1;\n"
+
+
+def test_apply_code_action_rejects_toctou_disk_modification(tmp_path: Path) -> None:
+    orig_bytes = b"x = 1\n"
+    editor, ls_mock, file_path = _make_editor_and_server(tmp_path, "race_ca.m", orig_bytes)
+    uri = file_path.as_uri()
+    fix_action = CodeActionItem(
+        action_id="a1b2c3d4e5f6",
+        title="Add semicolon",
+        kind="quickfix",
+        workspace_edit={
+            "changes": {uri: [{"range": {"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 5}}, "newText": ";"}]}
+        },
+    )
+
+    def _mutate_during_code_actions(*_args, **_kwargs):
+        file_path.write_bytes(b"x = 999\n")
+        return [fix_action]
+
+    ls_mock.request_code_actions.side_effect = _mutate_during_code_actions
+    with pytest.raises(ValueError, match="hash|modified|mismatch|changed"):
+        editor.apply_code_action("race_ca.m", action_id="a1b2c3d4e5f6", dry_run=False)
+    assert file_path.read_bytes() == b"x = 999\n"
+
+
+class _DummyLS(SolidLanguageServer):
+    def _create_base_initialize_params(self) -> dict:
+        return {}
+
+    def _start_server(self) -> None:
+        pass
+
+
+def test_request_code_actions_pulls_raw_diagnostics_with_source_inside_same_open_file(tmp_path: Path) -> None:
+    src = "x = 1\ny = 2;\n"
+    file_path = tmp_path / "linted.m"
+    file_path.write_text(src, encoding="utf-8")
+
+    ls = object.__new__(_DummyLS)
+    ls.repository_root_path = str(tmp_path)
+    ls.server_started = True
+    ls._published_diagnostics = {}
+    ls._raw_published_diagnostics = {}
+    ls._published_diagnostics_generation_by_uri = {}
+    ls._published_diagnostics_generation = 0
+
+    import threading
+
+    ls._published_diagnostics_condition = threading.Condition()
+
+    events: list[str] = []
+    raw_diag = {
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}},
+        "severity": 2,
+        "code": "NOPRT",
+        "source": "MATLAB",
+        "message": "Terminate statement with semicolon",
+        "data": {"rule": "noprt"},
+    }
+
+    @contextmanager
+    def _open_file(rel: str):
+        events.append(f"open:{rel}")
+        yield SimpleNamespace(contents=src)
+        events.append(f"close:{rel}")
+
+    def _pull_diag(_params):
+        events.append("pull_diag")
+        return {"kind": "full", "items": [raw_diag]}
+
+    captured_code_action_params: dict = {}
+
+    def _code_action(params):
+        events.append("code_action")
+        captured_code_action_params.update(params)
+        return [
+            {
+                "title": "Add semicolon",
+                "kind": "quickfix",
+                "diagnostics": [raw_diag],
+                "edit": {
+                    "changes": {
+                        file_path.as_uri(): [
+                            {"range": {"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 5}}, "newText": ";"}
+                        ]
+                    }
+                },
+            }
+        ]
+
+    ls.open_file = _open_file
+    ls._is_pull_diagnostics_authoritative = lambda: True
+    ls.server = SimpleNamespace(
+        send=SimpleNamespace(text_document_diagnostic=_pull_diag, code_action=_code_action),
+        server_capabilities={
+            "codeActionProvider": True,
+            "diagnosticProvider": True,
+            "documentFormattingProvider": True,
+            "documentRangeFormattingProvider": True,
+        },
+    )
+
+    actions = ls.request_code_actions("linted.m", start_line=0, end_line=0)
+    assert events == ["open:linted.m", "pull_diag", "code_action", "close:linted.m"]
+    assert captured_code_action_params["context"]["diagnostics"] == [raw_diag]
+    assert captured_code_action_params["range"] == {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}}
+    assert len(actions) == 1
+    assert actions[0].title == "Add semicolon"
+    assert actions[0].is_applicable_edit is True
+
+
+def test_request_document_formatting_maps_inclusive_line_range(tmp_path: Path) -> None:
+    src = "a = 1;\nb = 2;\nc = 3;\n"
+    file_path = tmp_path / "range_fmt.m"
+    file_path.write_text(src, encoding="utf-8")
+
+    ls = object.__new__(_DummyLS)
+    ls.repository_root_path = str(tmp_path)
+    ls.server_started = True
+
+    @contextmanager
+    def _open_file(_rel: str):
+        yield SimpleNamespace(contents=src)
+
+    captured_params: dict = {}
+
+    def _range_formatting(params):
+        captured_params.update(params)
+        return []
+
+    ls.open_file = _open_file
+    ls.server = SimpleNamespace(
+        send=SimpleNamespace(range_formatting=_range_formatting),
+        server_capabilities={"documentFormattingProvider": True, "documentRangeFormattingProvider": True},
+    )
+
+    ls.request_document_formatting("range_fmt.m", start_line=1, end_line=1, tab_size=4, insert_spaces=True)
+    assert captured_params["range"] == {"start": {"line": 1, "character": 0}, "end": {"line": 2, "character": 0}}
+    assert captured_params["options"] == {"tabSize": 4, "insertSpaces": True}

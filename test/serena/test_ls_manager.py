@@ -231,6 +231,53 @@ def test_stop_all_releases_processes_of_exited_server_without_restarting_it(mana
     assert m.exited_proc.poll() is not None, "the exited server's surviving process should be stopped"
 
 
+def test_file_change_notifier_tracks_external_extensionless_shebang_scripts(tmp_path):
+    from contextlib import nullcontext
+    from pathlib import Path
+
+    from serena.ls_manager import LanguageServerFileChangeNotifier
+    from solidlsp.ls_config import FilenameMatcher
+
+    proj_root = tmp_path / "proj"
+    proj_root.mkdir()
+    ext_root = tmp_path / "ext_scripts"
+    ext_root.mkdir()
+    shebang_script = ext_root / "run_check"
+    shebang_script.write_text("#!/usr/bin/env python3\nprint('v1')\n", encoding="utf-8")
+
+    matcher = FilenameMatcher(".py", shebang_interpreters=("python", "python3"))
+    ls_mock = MagicMock()
+    ls_mock.is_running.return_value = True
+    ls_mock.repository_root_path = str(proj_root)
+    ls_mock.get_source_fn_matcher.return_value = matcher
+    ls_mock.is_ignored_dirname.return_value = False
+    ls_mock.is_ignored_path.return_value = False
+    ls_mock.is_path_reserved.return_value = False
+    ls_mock._abs_workspace_folders_additional = [str(ext_root)]
+    ls_mock.open_file.return_value = nullcontext()
+
+    project = MagicMock()
+    project.project_root = str(proj_root)
+    project.is_trusted.return_value = True
+    project.is_ignored_path.return_value = False
+    project.gather_source_files.return_value = []
+
+    ls_mgr = MagicMock()
+    ls_mgr.iter_language_servers.return_value = [ls_mock]
+
+    notifier = LanguageServerFileChangeNotifier(project, ls_mgr, initial_poll=True)
+    assert notifier._freshness_last_seen_stats is not None
+    tracked_paths = {entry.lexical_path for entry in notifier._freshness_last_seen_stats.values()}
+    assert Path(shebang_script).resolve() in {p.resolve() for p in tracked_paths}
+
+    # Creating a new extensionless shebang script under external root triggers sync notification
+    new_script = ext_root / "deploy_tool"
+    new_script.write_text("#!/usr/bin/env python3\nprint('new')\n", encoding="utf-8")
+    events_count = notifier.poll_and_notify()
+    assert events_count == 1
+    ls_mock.notify_files_created.assert_called_once()
+
+
 def test_remove_releases_processes_of_exited_server(manager_with_exited_server):
     m = manager_with_exited_server
 

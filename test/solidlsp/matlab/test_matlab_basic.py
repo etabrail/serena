@@ -3060,3 +3060,201 @@ class TestMatlabLanguageServerWave9b:
             assert leaf_res.status == "unsupported"
         finally:
             agent.on_shutdown()
+
+    def test_phase2_type_hierarchy_arguments_audit_formatting_and_code_actions(self, tmp_path: Path) -> None:
+        """
+        Live MATLAB R2026b acceptance test for Phase 2 capabilities:
+          1. LSP 3.17 type hierarchy (supertypes/subtypes + Sealed enforcement).
+          2. Modern MATLAB `arguments (Output)` return-type inference for outgoing calls
+             and `arguments` Name-Value struct (`Name=Value` + `struct(a=1)`) field-path / shape analysis.
+          3. Opt-in `get_struct_shape(..., audit_contract=True, include_dead_writes=True)` contract audit.
+          4. Transactional `format_file` (dry-run, canonical indentation, uniform CRLF preservation, no-op second pass)
+             and `get_code_actions` / `apply_code_action` on live MLINT `(CAN FIX)` diagnostics.
+        """
+        import json
+
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.project import Project
+        from serena.repl.api.lsp_api import LspApi
+        from serena.tools import GetStructShapeTool
+        from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+        from solidlsp.ls_config import LanguageServerId
+        from test.conftest import create_default_serena_config
+
+        repo_root = tmp_path / "matlab_phase2_live"
+        repo_root.mkdir(parents=True)
+
+        # 1. Type hierarchy fixtures (including Sealed enforcement)
+        (repo_root / "BaseModel.m").write_text(
+            "classdef BaseModel < handle\n    methods\n        function y = compute(~, x)\n            y = x;\n        end\n    end\nend\n",
+            encoding="utf-8",
+        )
+        (repo_root / "DerivedModel.m").write_text(
+            "classdef DerivedModel < BaseModel\n"
+            "    methods\n"
+            "        function y = compute(~, x)\n"
+            "            y = x * 2;\n"
+            "        end\n"
+            "    end\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "SealedModel.m").write_text(
+            "classdef (Sealed) SealedModel < DerivedModel\nend\n",
+            encoding="utf-8",
+        )
+        (repo_root / "IllegalSub.m").write_text(
+            "classdef IllegalSub < SealedModel\nend\n",
+            encoding="utf-8",
+        )
+
+        # 2. arguments (Output) + Name-Value struct + struct(a=1) + dead-write audit fixtures
+        (repo_root / "makeModel.m").write_text(
+            "function m = makeModel()\n    arguments (Output)\n        m (1,1) DerivedModel\n    end\n    m = DerivedModel();\nend\n",
+            encoding="utf-8",
+        )
+        (repo_root / "runWorkflow.m").write_text(
+            "function y = runWorkflow(x)\n    m = makeModel();\n    y = m.compute(x);\nend\n",
+            encoding="utf-8",
+        )
+        (repo_root / "runSolver.m").write_text(
+            "function out = runSolver(x, opts)\n"
+            "    arguments\n"
+            "        x double\n"
+            "        opts.Tol (1,1) double = 1e-6\n"
+            "        opts.MaxIter (1,1) double = 100\n"
+            "    end\n"
+            "    out = x * opts.Tol + opts.MaxIter;\n"
+            "end\n",
+            encoding="utf-8",
+        )
+        (repo_root / "callSolver.m").write_text(
+            "function out = callSolver(x)\n"
+            "    s = struct(Tol=1e-4, UnusedKnob=99);\n"
+            "    out = runSolver(x, s) + runSolver(x, Tol=1e-5);\n"
+            "end\n",
+            encoding="utf-8",
+        )
+
+        # 3. Formatting fixture (CRLF + broken indentation)
+        messy_path = repo_root / "messy.m"
+        messy_orig = b"function y = messy(x)\r\nif x > 0\r\ny = x + 1;\r\nelse\r\ny = 0;\r\nend\r\nend\r\n"
+        messy_path.write_bytes(messy_orig)
+
+        # 4. MLINT (CAN FIX) quick-fix fixture (missing semicolon NOPRT)
+        lint_path = repo_root / "lintFix.m"
+        lint_orig = "function y = lintFix(x)\n    y = x + 1\nend\n"
+        lint_path.write_text(lint_orig, encoding="utf-8")
+
+        cfg_serena = create_default_serena_config()
+        cfg_serena.ls_specific_settings = _matlab_test_ls_settings(index_workspace=True)
+        proj = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(
+                project_name="matlab_phase2_live",
+                language_servers=[LanguageServerId.MATLAB],
+            ),
+            serena_config=cfg_serena,
+        )
+        cfg_serena.projects = [RegisteredProject.from_project_instance(proj)]
+        agent = SerenaAgent(project="matlab_phase2_live", serena_config=cfg_serena)
+        try:
+            agent.execute_task(lambda: None)
+            ls = agent.get_active_project_or_raise().get_language_server_manager_or_raise().get_language_server("DerivedModel.m")
+            assert isinstance(ls, MatlabLanguageServer)
+            assert ls.supports_type_hierarchy_request_for_server() is True
+            assert ls.supports_document_formatting() is True
+            assert ls.supports_code_actions() is True
+
+            # Optional formatting & code-action tools stay out of default tool budget
+            exposed_names = {t.get_name() for t in agent.get_exposed_tool_instances()}
+            assert "format_file" not in exposed_names
+            assert "get_code_actions" not in exposed_names
+            assert "apply_code_action" not in exposed_names
+
+            api = LspApi(agent)
+            shape_tool = agent.get_tool(GetStructShapeTool)
+
+            # 1. Type hierarchy: supertypes, subtypes, and Sealed exclusion
+            supers = api.find_type_hierarchy("DerivedModel", "DerivedModel.m", direction="supertypes").symbols
+            assert [s.name for s in supers] == ["BaseModel"], [s.name for s in supers]
+
+            subs = api.find_type_hierarchy("DerivedModel", "DerivedModel.m", direction="subtypes").symbols
+            assert [s.name for s in subs] == ["SealedModel"], [s.name for s in subs]
+
+            sealed_subs = api.find_type_hierarchy("SealedModel", "SealedModel.m", direction="subtypes").symbols
+            assert sealed_subs == [], [s.name for s in sealed_subs]
+
+            # 2. arguments (Output) return-type inference for outgoing calls
+            from solidlsp.navigation import ResolvedCallSite, WorkspaceCallee
+
+            outgoing = api.find_outgoing_calls(relative_path="runWorkflow.m", caller_kind="name", name_path="runWorkflow").result
+            callee_names = {
+                edge.callee.entity.name_path
+                for site in outgoing.sites
+                if isinstance(site, ResolvedCallSite)
+                for edge in site.edges
+                if isinstance(edge.callee, WorkspaceCallee)
+            }
+            assert "makeModel" in callee_names, callee_names
+            assert "DerivedModel/compute" in callee_names, callee_names
+
+            # 3. arguments Name-Value struct + struct(a=1) + opt-in contract audit
+            opts_out_default = shape_tool.apply("runSolver.m", r"function out = runSolver\(x, (opts)\)", site_mode="counts")
+            opts_json_default = json.loads(opts_out_default)
+            assert opts_json_default["status"] == "complete", opts_json_default
+            assert "Tol" in opts_json_default["fields"]
+            assert "MaxIter" in opts_json_default["fields"]
+            assert "contract_audit" not in opts_json_default
+
+            caller_out_audit = shape_tool.apply(
+                "callSolver.m",
+                r"(s) = struct\(",
+                site_mode="counts",
+                audit_contract=True,
+                include_dead_writes=True,
+            )
+            caller_json_audit = json.loads(caller_out_audit)
+            assert caller_json_audit["status"] == "complete", caller_json_audit
+            audit = caller_json_audit["contract_audit"]
+            assert any(f["kind"] == "dead_write" and f["path"] == "UnusedKnob" for f in audit["findings"]), audit
+
+            # 4. Canonical MATLAB formatting: dry-run, apply with CRLF preservation, zero-write no-op
+            fmt_dry = api.format_file("messy.m", dry_run=True).result
+            assert fmt_dry.changed is True
+            assert fmt_dry.dry_run is True
+            assert fmt_dry.diff
+            assert messy_path.read_bytes() == messy_orig
+
+            fmt_applied = api.format_file("messy.m", dry_run=False).result
+            assert fmt_applied.changed is True
+            assert fmt_applied.dry_run is False
+            formatted_bytes = messy_path.read_bytes()
+            assert b"\r\n" in formatted_bytes
+            assert b"\n" not in formatted_bytes.replace(b"\r\n", b""), f"Mixed line endings after format: {formatted_bytes!r}"
+            assert b"    y = x + 1;\r\n" in formatted_bytes, formatted_bytes
+            assert b"    y = 0;\r\n" in formatted_bytes, formatted_bytes
+
+            fmt_noop = api.format_file("messy.m", dry_run=False).result
+            assert fmt_noop.changed is False
+            assert fmt_noop.num_edits == 0
+
+            # 5. Live MLINT pull-diagnostics quick-fix via get_code_actions + apply_code_action
+            actions = api.get_code_actions("lintFix.m", start_line=1, end_line=1).actions
+            applicable = [a for a in actions if a.is_applicable_edit]
+            assert applicable, f"Expected an applicable MLINT quick-fix for missing semicolon, got: {actions}"
+            chosen = applicable[0]
+
+            ca_dry = api.apply_code_action("lintFix.m", action_id=chosen.action_id, start_line=1, end_line=1, dry_run=True).result
+            assert ca_dry.changed is True
+            assert ca_dry.dry_run is True
+            assert lint_path.read_text(encoding="utf-8") == lint_orig
+
+            ca_applied = api.apply_code_action("lintFix.m", action_id=chosen.action_id, start_line=1, end_line=1, dry_run=False).result
+            assert ca_applied.changed is True
+            assert ca_applied.dry_run is False
+            fixed_text = lint_path.read_text(encoding="utf-8")
+            assert "y = x + 1;" in fixed_text, fixed_text
+        finally:
+            agent.on_shutdown()

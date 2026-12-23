@@ -428,7 +428,7 @@ class LanguageServerFileChangeNotifier:
                                     continue
                                 stack.append(Path(entry.path))
                             elif entry.is_file(follow_symlinks=follow_symlinks):
-                                if not any(ls.get_source_fn_matcher().is_relevant_filename(entry.name) for ls in root_servers):
+                                if not any(ls.get_source_fn_matcher().is_relevant_file(entry.path) for ls in root_servers):
                                     continue
                                 stat = entry.stat(follow_symlinks=follow_symlinks)
                                 lexical_path = Path(os.path.abspath(entry.path))
@@ -720,7 +720,7 @@ class LanguageServerFileChangeNotifier:
                     continue
                 ancestor_dirs = rel_parts[:-1]
                 if not self._has_ignored_external_ancestor(ancestor_dirs, root_servers) and any(
-                    ls.get_source_fn_matcher().is_relevant_filename(lexical_abs.name) for ls in root_servers
+                    ls.get_source_fn_matcher().is_relevant_file(str(lexical_abs)) for ls in root_servers
                 ):
                     matched_root = ext_root
                     break
@@ -1011,7 +1011,7 @@ class LanguageServerFileChangeNotifier:
                     else:
                         if not self._ls_owns_external_file(ls, tracked.lexical_path, tracked.resolved_path):
                             continue
-                        if not ls.get_source_fn_matcher().is_relevant_filename(tracked.lexical_name):
+                        if not ls.get_source_fn_matcher().is_relevant_file(str(tracked.lexical_path)):
                             continue
                     relevant_created_paths.append(tracked.open_path)
 

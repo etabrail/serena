@@ -465,6 +465,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                     "definition": {"dynamicRegistration": True},
                     "implementation": {"dynamicRegistration": True},
                     "references": {"dynamicRegistration": True},
+                    "typeHierarchy": {"dynamicRegistration": True},
                     "documentSymbol": {
                         "dynamicRegistration": True,
                         "hierarchicalDocumentSymbolSupport": True,
@@ -532,6 +533,18 @@ class MatlabLanguageServer(SolidLanguageServer):
 
     def supports_implementation_request_for_server(self) -> bool:
         """Implementation lookup requires enabled workspace indexing on the active MATLAB session."""
+        return self._is_index_workspace_enabled()
+
+    def supports_class_implementation_request(self) -> bool:
+        """MATLAB natively resolves class subclasses via authoritative implementation analysis."""
+        return True
+
+    @classmethod
+    def supports_type_hierarchy_request(cls) -> bool:
+        return True
+
+    def supports_type_hierarchy_request_for_server(self) -> bool:
+        """Type hierarchy lookup requires enabled workspace indexing on the active MATLAB session."""
         return self._is_index_workspace_enabled()
 
     def get_unsupported_implementation_reason(self) -> str:

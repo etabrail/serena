@@ -1618,7 +1618,11 @@ class LanguageServerSymbolRetriever:
                 include_kinds=include_kinds,
                 exclude_kinds=exclude_kinds,
             )
-            if not result.symbols and symbol.symbol_kind in (SymbolKind.Class, SymbolKind.Interface):
+            if (
+                not result.symbols
+                and symbol.symbol_kind in (SymbolKind.Class, SymbolKind.Interface)
+                and not lang_server.supports_class_implementation_request()
+            ):
                 # fall back to direct subtypes for servers that answer textDocument/implementation for methods only
                 subtypes = self.find_subtype_symbols_by_location(
                     symbol.location,
@@ -1630,15 +1634,14 @@ class LanguageServerSymbolRetriever:
             return result
 
         # fall back directly to subtypes when only type hierarchy is advertised for a class or interface
-        if symbol.symbol_kind in (SymbolKind.Class, SymbolKind.Interface):
+        if symbol.symbol_kind in (SymbolKind.Class, SymbolKind.Interface) and lang_server.supports_type_hierarchy_request():
             subtypes = self.find_subtype_symbols_by_location(
                 symbol.location,
                 include_body=include_body,
                 include_kinds=include_kinds,
                 exclude_kinds=exclude_kinds,
             )
-            if subtypes:
-                return ImplementingLanguageServerSymbolsResult(symbols=subtypes, coverage=ImplementationCoverage())
+            return ImplementingLanguageServerSymbolsResult(symbols=subtypes, coverage=ImplementationCoverage())
         return ImplementingLanguageServerSymbolsResult(
             symbols=[],
             coverage=ImplementationCoverage(unsupported_reason=lang_server.get_unsupported_implementation_reason()),

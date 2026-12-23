@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import codecs
+import difflib
 import hashlib
 import json
 import logging
@@ -24,6 +25,7 @@ from serena.jetbrains.jetbrains_plugin_client import JetBrainsPluginClient, Serv
 from serena.symbol import JetBrainsSymbol, LanguageServerSymbol, LanguageServerSymbolRetriever, PositionInFile, Symbol
 from solidlsp import SolidLanguageServer, ls_types
 from solidlsp.ls import (
+    CodeActionItem,
     CommittedSyncFailedError,
     DocumentTextEdit,
     LSPFileBuffer,
@@ -1035,7 +1037,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
 
         # Strict lock acquisition order: transaction_lock -> _poll_lock -> buffer_reservation_lock
         with tx_lock, poll_lock_ctx, lang_server.reserve_paths(exact_paths, dir_prefixes, require_no_open_buffers=True) as tx_token:
-            # 1. Server-side freshness check (`validate_plan_freshness`)
+            # 1. Server-side freshness check (`validate_plan_freshness`) and optional pre-write SHA-256 verification
             expected_hashes_by_norm: dict[str, str] | None = None
             if isinstance(plan, MutationPlan):
                 freshness = lang_server.validate_plan_freshness(plan)
@@ -1044,6 +1046,11 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
 
                 expected_hashes_by_norm = {}
                 for touched_uri, expected_sha in plan.plan_token.resources.file_hashes.items():
+                    touched_abs = self._validate_and_resolve_uri(touched_uri, allowed_roots, forbid_symlink=True)
+                    expected_hashes_by_norm[os.path.normcase(os.path.realpath(touched_abs))] = expected_sha
+            elif plan.expected_file_hashes:
+                expected_hashes_by_norm = {}
+                for touched_uri, expected_sha in plan.expected_file_hashes:
                     touched_abs = self._validate_and_resolve_uri(touched_uri, allowed_roots, forbid_symlink=True)
                     expected_hashes_by_norm[os.path.normcase(os.path.realpath(touched_abs))] = expected_sha
 
@@ -2061,6 +2068,293 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
 
         msg = f"Successfully renamed '{name_path}' to '{new_name}' ({num_changes} changes applied)"
         return msg
+
+    @dataclass(frozen=True, kw_only=True)
+    class FormatFileResult:
+        """Outcome of an LSP document/range formatting request (dry-run or applied)."""
+
+        relative_path: str
+        changed: bool
+        dry_run: bool
+        num_edits: int
+        diff: str = ""
+
+    @dataclass(frozen=True, kw_only=True)
+    class ApplyCodeActionResult:
+        """Outcome of applying an LSP code action WorkspaceEdit (dry-run or applied)."""
+
+        relative_path: str
+        action_id: str
+        title: str
+        changed: bool
+        dry_run: bool
+        affected_files: tuple[str, ...] = ()
+        diff: str = ""
+
+    @staticmethod
+    def _is_uniform_crlf(raw_bytes: bytes) -> bool:
+        return b"\r\n" in raw_bytes and b"\n" not in raw_bytes.replace(b"\r\n", b"")
+
+    @staticmethod
+    def _normalize_edits_for_crlf(edits: list[ls_types.TextEdit], *, preserve_crlf: bool) -> list[ls_types.TextEdit]:
+        if not preserve_crlf:
+            return edits
+        normalized: list[ls_types.TextEdit] = []
+        for edit in edits:
+            copy_edit = dict(edit)
+            new_text = copy_edit.get("newText")
+            if isinstance(new_text, str) and "\n" in new_text:
+                copy_edit["newText"] = new_text.replace("\r\n", "\n").replace("\n", "\r\n")
+            normalized.append(cast(ls_types.TextEdit, copy_edit))
+        return normalized
+
+    def _unified_diff_bytes(self, relative_path: str, orig_bytes: bytes, updated_bytes: bytes) -> str:
+        orig_text = orig_bytes.decode(self.encoding, errors="replace")
+        updated_text = updated_bytes.decode(self.encoding, errors="replace")
+        return "".join(
+            difflib.unified_diff(
+                orig_text.splitlines(keepends=True),
+                updated_text.splitlines(keepends=True),
+                fromfile=f"a/{relative_path}",
+                tofile=f"b/{relative_path}",
+            )
+        )
+
+    def format_file(
+        self,
+        relative_path: str,
+        *,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        tab_size: int = 4,
+        insert_spaces: bool = True,
+        dry_run: bool = False,
+    ) -> "LanguageServerCodeEditor.FormatFileResult":
+        """
+        Formats ``relative_path`` (or an inclusive 0-based line range) using the language server's
+        canonical formatter, preserving uniform CRLF line endings, short-circuiting no-ops,
+        and enforcing pre-write SHA-256 TOCTOU checks under ``tx_lock``.
+        """
+        abs_path = os.path.join(self.project_root, relative_path)
+        if not os.path.isfile(abs_path):
+            raise FileNotFoundError(f"Cannot format missing file: {relative_path}")
+        orig_bytes = Path(abs_path).read_bytes()
+        orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+        preserve_crlf = self._is_uniform_crlf(orig_bytes)
+
+        lang_server = self._symbol_retriever.get_language_server(relative_path)
+        raw_edits = lang_server.request_document_formatting(
+            relative_path,
+            start_line=start_line,
+            end_line=end_line,
+            tab_size=tab_size,
+            insert_spaces=insert_spaces,
+        )
+        if not raw_edits:
+            return self.FormatFileResult(relative_path=relative_path, changed=False, dry_run=dry_run, num_edits=0)
+
+        edits = self._normalize_edits_for_crlf(raw_edits, preserve_crlf=preserve_crlf)
+        strip_bom_policy = bool(
+            lang_server.strips_utf8_bom_in_document_positions() if hasattr(lang_server, "strips_utf8_bom_in_document_positions") else False
+        )
+        updated_bytes = self._apply_text_edits_to_raw_bytes(orig_bytes, edits, strip_utf8_bom=strip_bom_policy)
+        if updated_bytes == orig_bytes:
+            return self.FormatFileResult(relative_path=relative_path, changed=False, dry_run=dry_run, num_edits=0)
+
+        diff = self._unified_diff_bytes(relative_path, orig_bytes, updated_bytes)
+        if dry_run:
+            return self.FormatFileResult(
+                relative_path=relative_path,
+                changed=True,
+                dry_run=True,
+                num_edits=len(edits),
+                diff=diff,
+            )
+
+        file_uri = Path(abs_path).as_uri()
+        plan = WorkspaceEditPlan(
+            workspace_edit=cast(ls_types.WorkspaceEdit, {"changes": {file_uri: edits}}),
+            expected_file_hashes=((file_uri, orig_sha),),
+        )
+        self._apply_workspace_edit_plan(lang_server, plan)
+        return self.FormatFileResult(
+            relative_path=relative_path,
+            changed=True,
+            dry_run=False,
+            num_edits=len(edits),
+            diff=diff,
+        )
+
+    def get_code_actions(
+        self,
+        relative_path: str,
+        *,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        only_kinds: Iterable[str] | None = None,
+    ) -> list[CodeActionItem]:
+        """Retrieves available LSP code actions for ``relative_path`` (or an inclusive line range)."""
+        lang_server = self._symbol_retriever.get_language_server(relative_path)
+        return lang_server.request_code_actions(
+            relative_path,
+            start_line=start_line,
+            end_line=end_line,
+            only_kinds=list(only_kinds) if only_kinds is not None else None,
+        )
+
+    def apply_code_action(
+        self,
+        relative_path: str,
+        *,
+        action_id: str | None = None,
+        title: str | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        only_kinds: Iterable[str] | None = None,
+        dry_run: bool = False,
+    ) -> "LanguageServerCodeEditor.ApplyCodeActionResult":
+        """
+        Applies a uniquely matched LSP code action's ``WorkspaceEdit`` transactionally with
+        pre-write SHA-256 TOCTOU verification across all touched files.
+        """
+        if not action_id and not title:
+            raise ValueError("Provide either action_id or title to select a code action.")
+
+        abs_path = os.path.join(self.project_root, relative_path)
+        if not os.path.isfile(abs_path):
+            raise FileNotFoundError(f"Cannot apply code action on missing file: {relative_path}")
+        initial_target_norm = os.path.normcase(os.path.realpath(abs_path))
+        initial_target_sha = hashlib.sha256(Path(abs_path).read_bytes()).hexdigest()
+
+        lang_server = self._symbol_retriever.get_language_server(relative_path)
+        actions = lang_server.request_code_actions(
+            relative_path,
+            start_line=start_line,
+            end_line=end_line,
+            only_kinds=list(only_kinds) if only_kinds is not None else None,
+        )
+
+        matched: list[CodeActionItem] = []
+        for item in actions:
+            if action_id is not None and item.action_id != action_id:
+                continue
+            if title is not None and item.title != title:
+                continue
+            matched.append(item)
+
+        if not matched:
+            available = ", ".join(f"{a.action_id}:{a.title!r}" for a in actions) or "none"
+            raise ValueError(
+                f"No code action matched (action_id={action_id!r}, title={title!r}) in {relative_path!r}. Available actions: {available}"
+            )
+        if len(matched) > 1:
+            choices = ", ".join(f"{a.action_id}:{a.title!r}" for a in matched)
+            raise ValueError(f"Multiple code actions matched in {relative_path!r}; pass an exact action_id to disambiguate: {choices}")
+
+        selected = matched[0]
+        if not selected.is_applicable_edit or selected.workspace_edit is None:
+            cmd_info = f" (server command: {selected.command_id!r})" if selected.command_id else ""
+            raise ValueError(
+                f"Code action {selected.title!r} ({selected.action_id}) does not provide a client-applicable "
+                f"WorkspaceEdit{cmd_info} and cannot be applied transactionally."
+            )
+
+        allowed_roots = self._get_allowed_roots(lang_server)
+        ops = self._parse_workspace_edit_ops(selected.workspace_edit, allowed_roots)
+        strip_bom_policy = bool(
+            lang_server.strips_utf8_bom_in_document_positions() if hasattr(lang_server, "strips_utf8_bom_in_document_positions") else False
+        )
+
+        # Capture pre-write SHA-256 digests and simulate unified diffs across every touched file
+        expected_hashes: list[tuple[str, str]] = []
+        seen_hash_norms: set[str] = set()
+
+        def _record_expected_hash(path_str: str, raw_bytes: bytes | None = None) -> bytes:
+            canonical = os.path.realpath(path_str)
+            norm = os.path.normcase(canonical)
+            file_bytes = raw_bytes if raw_bytes is not None else Path(canonical).read_bytes()
+            if norm not in seen_hash_norms:
+                seen_hash_norms.add(norm)
+                sha_hex = initial_target_sha if norm == initial_target_norm else hashlib.sha256(file_bytes).hexdigest()
+                expected_hashes.append((Path(canonical).as_uri(), sha_hex))
+            return file_bytes
+
+        def _record_expected_tree_hashes(path_str: str) -> None:
+            if not os.path.lexists(path_str) or os.path.islink(path_str):
+                return
+            if os.path.isfile(path_str):
+                _record_expected_hash(path_str)
+            elif os.path.isdir(path_str):
+                for desc in self._collect_descendant_file_paths_lexical(path_str):
+                    if not os.path.islink(desc) and os.path.isfile(desc):
+                        _record_expected_hash(desc)
+
+        sim_bytes_by_path: dict[str, tuple[bytes, bytes, str]] = {}
+        affected_rel_paths: list[str] = []
+        for op in ops:
+            if isinstance(op, self._ParsedTextDocumentEdit):
+                if not os.path.isfile(op.abs_path):
+                    raise FileNotFoundError(f"Code action edit target does not exist: {op.abs_path!r}")
+                rel_p = PathUtils.get_relative_path(op.abs_path, self.project_root) or op.abs_path
+                if op.abs_path not in sim_bytes_by_path:
+                    orig_b = _record_expected_hash(op.abs_path)
+                    cur_b = orig_b
+                else:
+                    orig_b, cur_b, _ = sim_bytes_by_path[op.abs_path]
+                next_b = self._apply_text_edits_to_raw_bytes(cur_b, op.edits, strip_utf8_bom=strip_bom_policy)
+                sim_bytes_by_path[op.abs_path] = (orig_b, next_b, rel_p)
+                if rel_p not in affected_rel_paths:
+                    affected_rel_paths.append(rel_p)
+            elif isinstance(op, self._ParsedDeleteFile):
+                _record_expected_tree_hashes(op.abs_path)
+                rel_p = PathUtils.get_relative_path(op.abs_path, self.project_root) or op.abs_path
+                if rel_p not in affected_rel_paths:
+                    affected_rel_paths.append(rel_p)
+            elif isinstance(op, self._ParsedRenameFile):
+                _record_expected_tree_hashes(op.old_abs_path)
+                _record_expected_tree_hashes(op.new_abs_path)
+                for p_str in (op.old_abs_path, op.new_abs_path):
+                    rel_p = PathUtils.get_relative_path(p_str, self.project_root) or p_str
+                    if rel_p not in affected_rel_paths:
+                        affected_rel_paths.append(rel_p)
+            elif isinstance(op, self._ParsedCreateFile):
+                _record_expected_tree_hashes(op.abs_path)
+                rel_p = PathUtils.get_relative_path(op.abs_path, self.project_root) or op.abs_path
+                if rel_p not in affected_rel_paths:
+                    affected_rel_paths.append(rel_p)
+
+        diffs = [
+            self._unified_diff_bytes(rel_p, orig_b, next_b) for orig_b, next_b, rel_p in sim_bytes_by_path.values() if next_b != orig_b
+        ]
+        combined_diff = "".join(diffs)
+        has_non_text_ops = any(not isinstance(op, self._ParsedTextDocumentEdit) for op in ops)
+        changed = bool(diffs) or has_non_text_ops
+
+        if not changed or dry_run:
+            return self.ApplyCodeActionResult(
+                relative_path=relative_path,
+                action_id=selected.action_id,
+                title=selected.title,
+                changed=changed,
+                dry_run=dry_run,
+                affected_files=tuple(affected_rel_paths),
+                diff=combined_diff,
+            )
+
+        plan = WorkspaceEditPlan(
+            workspace_edit=selected.workspace_edit,
+            expected_file_hashes=tuple(expected_hashes),
+        )
+        self._apply_workspace_edit_plan(lang_server, plan)
+        return self.ApplyCodeActionResult(
+            relative_path=relative_path,
+            action_id=selected.action_id,
+            title=selected.title,
+            changed=True,
+            dry_run=False,
+            affected_files=tuple(affected_rel_paths),
+            diff=combined_diff,
+        )
 
 
 class JetBrainsCodeEditor(CodeEditor[JetBrainsSymbol]):

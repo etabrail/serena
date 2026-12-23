@@ -158,6 +158,7 @@ class LanguageServerInterface(ABC):
         maps method names to callback functions that handle notifications from the server
         """
         self._notification_observers: list[Callable[[str, Any], None]] = []
+        self.server_capabilities: dict[str, Any] = {}
         self._trace_log_fn = logger
         self.task_counter = 0
         self._is_stopping = False
@@ -374,6 +375,10 @@ class LanguageServerInterface(ABC):
         result = self._send_request_once(method, params)
         if not result.is_error():
             log.debug("Returning result:\n%s", result.payload)
+            if method == "initialize" and isinstance(result.payload, dict):
+                raw_caps = result.payload.get("capabilities")
+                if isinstance(raw_caps, dict):
+                    self.server_capabilities = dict(raw_caps)
             return result.payload
 
         if method in self._content_modified_retry_methods:

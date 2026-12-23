@@ -26,6 +26,7 @@ from serena.symbol import (
     format_navigation_coverage,
 )
 from serena.tools import (
+    ApplyCodeActionTool,
     FindDeclarationTool,
     FindFieldPathUsagesTool,
     FindImplementationsTool,
@@ -33,6 +34,8 @@ from serena.tools import (
     FindReferencingSymbolsTool,
     FindSymbolTool,
     FindTypeHierarchyTool,
+    FormatFileTool,
+    GetCodeActionsTool,
     GetDiagnosticsForFileTool,
     GetDiagnosticsForSymbolTool,
     GetStructShapeTool,
@@ -43,6 +46,7 @@ from serena.tools import (
 )
 from serena.util.text_utils import LineType, MatchedConsecutiveLines, TextLine, TextOutputUtils, find_text_coordinates
 from solidlsp.ls import (
+    CodeActionItem,
     FieldPathCompletenessStatus,
     FieldPathUsagesResult,
     FieldSite,
@@ -1219,14 +1223,108 @@ class LspFieldPathUsagesRenderer(Renderer[LspFieldPathUsages]):
         return _FieldAnswer(obj.result).fit(budget, self._bodies(obj, budget))
 
 
+class LspCodeActions(RepresentableViaRenderer):
+    """Available LSP code actions for a file or line range."""
+
+    actions: list[CodeActionItem]
+
+    def __init__(self, actions: list[CodeActionItem], renderer: "LspCodeActionsRenderer"):
+        super().__init__(renderer)
+        self.actions = actions
+
+
+class LspCodeActionsRenderer(Renderer[LspCodeActions]):
+    """Renders available LSP code actions as compact JSON."""
+
+    def render(self, obj: LspCodeActions) -> str:
+        payload = [
+            {
+                "action_id": a.action_id,
+                "title": a.title,
+                **({"kind": a.kind} if a.kind is not None else {}),
+                **({"is_preferred": True} if a.is_preferred else {}),
+                "is_applicable_edit": a.is_applicable_edit,
+                **({"diagnostics": list(a.diagnostic_messages)} if a.diagnostic_messages else {}),
+                **({"command_id": a.command_id} if a.command_id is not None and not a.is_applicable_edit else {}),
+            }
+            for a in obj.actions
+        ]
+        return self._limit_length(json.dumps(payload, indent=2))
+
+
+class LspFormatFileResult(RepresentableViaRenderer):
+    """Outcome of an LSP document/range formatting operation."""
+
+    result: LanguageServerCodeEditor.FormatFileResult
+
+    def __init__(self, result: LanguageServerCodeEditor.FormatFileResult, renderer: "LspFormatFileRenderer"):
+        super().__init__(renderer)
+        self.result = result
+
+
+class LspFormatFileRenderer(Renderer[LspFormatFileResult]):
+    """Renders formatting summary or dry-run diff."""
+
+    def render(self, obj: LspFormatFileResult) -> str:
+        res = obj.result
+        if not res.changed:
+            return f"No formatting changes needed for '{res.relative_path}'."
+        header = (
+            f"Dry-run formatting preview for '{res.relative_path}' ({res.num_edits} edit(s)):"
+            if res.dry_run
+            else f"Formatted '{res.relative_path}' ({res.num_edits} edit(s) applied)."
+        )
+        if res.dry_run and res.diff:
+            return self._limit_length(f"{header}\n{res.diff}")
+        return header
+
+
+class LspApplyCodeActionResult(RepresentableViaRenderer):
+    """Outcome of applying an LSP code action."""
+
+    result: LanguageServerCodeEditor.ApplyCodeActionResult
+
+    def __init__(self, result: LanguageServerCodeEditor.ApplyCodeActionResult, renderer: "LspApplyCodeActionRenderer"):
+        super().__init__(renderer)
+        self.result = result
+
+
+class LspApplyCodeActionRenderer(Renderer[LspApplyCodeActionResult]):
+    """Renders applied code-action summary or dry-run diff."""
+
+    def render(self, obj: LspApplyCodeActionResult) -> str:
+        res = obj.result
+        if not res.changed:
+            return f"Code action {res.title!r} ({res.action_id}) resulted in no file changes."
+        header = (
+            f"Dry-run preview for code action {res.title!r} ({res.action_id}):"
+            if res.dry_run
+            else f"Applied code action {res.title!r} ({res.action_id}) to {', '.join(res.affected_files) or res.relative_path}."
+        )
+        if res.dry_run and res.diff:
+            return self._limit_length(f"{header}\n{res.diff}")
+        return header
+
+
 class LspStructShape(RepresentableViaRenderer):
     """Structured cross-file struct contract (produced & consumed field tree) with completeness metadata."""
 
     result: StructShapeResult
+    audit_contract: bool
+    include_dead_writes: bool
 
-    def __init__(self, result: StructShapeResult, renderer: "LspStructShapeRenderer"):
+    def __init__(
+        self,
+        result: StructShapeResult,
+        renderer: "LspStructShapeRenderer",
+        *,
+        audit_contract: bool = False,
+        include_dead_writes: bool = False,
+    ):
         super().__init__(renderer)
         self.result = result
+        self.audit_contract = audit_contract
+        self.include_dead_writes = include_dead_writes
 
 
 class LspStructShapeRenderer(Renderer[LspStructShape]):
@@ -1276,6 +1374,27 @@ class LspStructShapeRenderer(Renderer[LspStructShape]):
 
         # index only the sites retained in this rendering
         payload["fields"] = {k: self._serialize_field_node(v, contexts) for k, v in res.fields.items()}
+        if obj.audit_contract:
+            audit = res.audit_contract(include_dead_writes=obj.include_dead_writes)
+            audit_payload: dict[str, Any] = {
+                "status": audit.status,
+                "include_dead_writes": audit.include_dead_writes,
+                "findings": [
+                    {
+                        "kind": f.kind,
+                        "path": f.path,
+                        "produced": f.produced,
+                        "consumed": f.consumed,
+                        "has_existence_check": f.has_existence_check,
+                        "reason": f.reason,
+                        **({"sites": [contexts.reference(s) for s in f.sites]} if contexts is not None and f.sites else {}),
+                    }
+                    for f in audit.findings
+                ],
+            }
+            if audit.skipped_partial_paths:
+                audit_payload["skipped_partial_paths"] = list(audit.skipped_partial_paths)
+            payload["contract_audit"] = audit_payload
         if contexts is not None:
             payload["site_contexts"] = contexts.serialize()
 
@@ -2217,6 +2336,8 @@ class LspApi(FacadeApi):
         site_mode: StructShapeSiteMode,
         max_answer_chars: int = -1,
         require_complete: bool = False,
+        audit_contract: bool = False,
+        include_dead_writes: bool = False,
     ) -> LspStructShape:
         r"""
         Returns the cross-file produced and consumed struct field shape (nested field tree) for the
@@ -2271,7 +2392,12 @@ class LspApi(FacadeApi):
                 "get_struct_shape", result.status, truncated=result.truncated_by_depth or result.truncated_by_field_limit
             )
         renderer = LspStructShapeRenderer(self._agent, max_answer_chars)
-        return LspStructShape(result, renderer)
+        return LspStructShape(
+            result,
+            renderer,
+            audit_contract=audit_contract,
+            include_dead_writes=include_dead_writes,
+        )
 
     @facade_method(uses_project_server=True, corresponding_tool=FindOutgoingCallsTool)
     def find_outgoing_calls(
@@ -2533,7 +2659,84 @@ class LspApi(FacadeApi):
 
         return self._create_diagnostics(grouped_diagnostics, max_answer_chars)
 
+    @facade_method(optional=True, uses_project_server=True, corresponding_tool=GetCodeActionsTool)
+    def get_code_actions(
+        self,
+        relative_path: str,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        only_kinds: Sequence[str] | None = None,
+        max_answer_chars: int = -1,
+    ) -> LspCodeActions:
+        """
+        Lists available LSP code actions (quick-fixes and refactorings) for ``relative_path``
+        or an inclusive 0-based line range.
+        """
+        self._get_project().validate_relative_path(relative_path)
+        self._get_project().ls_sync_file_system_changes()
+        actions = self._create_ls_code_editor().get_code_actions(
+            relative_path,
+            start_line=start_line,
+            end_line=end_line,
+            only_kinds=only_kinds,
+        )
+        return LspCodeActions(actions, LspCodeActionsRenderer(self._agent, max_answer_chars))
+
     # edit operations
+
+    @facade_method(optional=True, can_edit=True, uses_project_server=True, corresponding_tool=FormatFileTool)
+    def format_file(
+        self,
+        relative_path: str,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        tab_size: int = 4,
+        insert_spaces: bool = True,
+        dry_run: bool = False,
+    ) -> LspFormatFileResult:
+        """
+        Formats ``relative_path`` (or an inclusive 0-based line range) using the language server's
+        canonical formatter, preserving uniform CRLF line endings and short-circuiting no-ops.
+        """
+        self._get_project().validate_relative_path(relative_path)
+        self._get_project().ls_sync_file_system_changes()
+        result = self._create_ls_code_editor().format_file(
+            relative_path,
+            start_line=start_line,
+            end_line=end_line,
+            tab_size=tab_size,
+            insert_spaces=insert_spaces,
+            dry_run=dry_run,
+        )
+        return LspFormatFileResult(result, LspFormatFileRenderer(self._agent, -1))
+
+    @facade_method(optional=True, can_edit=True, uses_project_server=True, corresponding_tool=ApplyCodeActionTool)
+    def apply_code_action(
+        self,
+        relative_path: str,
+        action_id: str | None = None,
+        title: str | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        only_kinds: Sequence[str] | None = None,
+        dry_run: bool = False,
+    ) -> LspApplyCodeActionResult:
+        """
+        Applies a uniquely matched LSP code action's ``WorkspaceEdit`` transactionally (with
+        optional ``dry_run=True`` diff preview).
+        """
+        self._get_project().validate_relative_path(relative_path)
+        self._get_project().ls_sync_file_system_changes()
+        result = self._create_ls_code_editor().apply_code_action(
+            relative_path,
+            action_id=action_id,
+            title=title,
+            start_line=start_line,
+            end_line=end_line,
+            only_kinds=only_kinds,
+            dry_run=dry_run,
+        )
+        return LspApplyCodeActionResult(result, LspApplyCodeActionRenderer(self._agent, -1))
 
     @facade_method(uses_project_server=True, can_edit=True, corresponding_tool=RenameSymbolTool)
     def rename_symbol(self, name_path: str, relative_path: str, new_name: str) -> str:
