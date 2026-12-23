@@ -26,6 +26,10 @@ class TyLanguageServer(SolidLanguageServer):
     Provides Python specific instantiation of the LanguageServer class using ``ty``.
     """
 
+    @classmethod
+    def supports_type_hierarchy_request(cls) -> bool:
+        return True
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
         Creates a TyLanguageServer instance. This class is not meant to be instantiated directly.
@@ -90,6 +94,7 @@ class TyLanguageServer(SolidLanguageServer):
                     },
                     "implementation": {"dynamicRegistration": True, "linkSupport": True},
                     "publishDiagnostics": {"relatedInformation": True},
+                    "typeHierarchy": {"dynamicRegistration": True},
                 },
             },
         }

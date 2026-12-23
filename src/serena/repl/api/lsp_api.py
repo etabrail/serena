@@ -32,6 +32,7 @@ from serena.tools import (
     FindOutgoingCallsTool,
     FindReferencingSymbolsTool,
     FindSymbolTool,
+    FindTypeHierarchyTool,
     GetDiagnosticsForFileTool,
     GetDiagnosticsForSymbolTool,
     GetStructShapeTool,
@@ -2322,6 +2323,51 @@ class LspApi(FacadeApi):
         renderer = LspOutgoingCallsRenderer(self._agent, max_answer_chars)
         return LspOutgoingCalls(result, renderer, include_external=include_external)
 
+    @facade_method(uses_project_server=True, optional=True, corresponding_tool=FindTypeHierarchyTool)
+    def find_type_hierarchy(
+        self,
+        name_path: str,
+        relative_path: str,
+        direction: Literal["subtypes", "supertypes"] = "subtypes",
+        include_info: bool = False,
+        include_kinds: Sequence[int] = (),
+        exclude_kinds: Sequence[int] = (),
+        max_answer_chars: int = -1,
+    ) -> LspSymbolCollection:
+        """
+        Finds the subtypes or the supertypes of the type at the given `name_path` over the language server's
+        type hierarchy.
+
+        The direct ones per the LSP specification, though some servers (pyrefly) include the indirect ones too.
+        Types defined outside the project are not included, and the result is empty when the server provides no
+        type hierarchy.
+
+        :param name_path: the type's name path
+        :param relative_path: the relative path to the file containing the type.
+            Note that here you can't pass a directory but must pass a file.
+        :param direction: "subtypes" (the classes extending it, the types implementing it) or "supertypes"
+            (the bases it extends, the interfaces it implements)
+        :param include_info: whether to include additional info (hover-like, typically including docstring and
+            signature), about the related types.
+        :param include_kinds: (optional) limits results to the given LSP symbol kinds (integers, i.e. values of `SymbolKind`)
+        :param exclude_kinds: (optional) list of LSP symbol kinds (integers, i.e. values of `SymbolKind`) to exclude.
+        :return: the types related to the given type in the requested direction
+        """
+        self._get_project().ls_sync_file_system_changes()
+
+        symbol_retriever = self._create_symbol_retriever()
+        find = symbol_retriever.find_subtype_symbols if direction == "subtypes" else symbol_retriever.find_supertype_symbols
+        symbols = find(
+            name_path,
+            relative_file_path=relative_path,
+            include_body=False,
+            include_kinds=self._parse_kinds(include_kinds),
+            exclude_kinds=self._parse_kinds(exclude_kinds),
+        )
+        output_params = SymbolOutputParams(kind=True, relative_path=True, body_location=True, include_info=include_info)
+        renderer = LspSymbolCollectionRenderer(self._agent, max_answer_chars, output_params)
+        return LspSymbolCollection(symbols, renderer, self._request_info(symbol_retriever, symbols, output_params))
+
     @facade_method(uses_project_server=True, corresponding_tool=FindDeclarationTool)
     def find_declaration(
         self,
@@ -2422,9 +2468,11 @@ class LspApi(FacadeApi):
         :return: the grouped diagnostics for the requested file.
         """
         self._get_project().validate_relative_path(relative_path)
-        self._get_project().ls_sync_file_system_changes()
-
         symbol_retriever = self._create_symbol_retriever()
+        if not symbol_retriever.can_analyze_file(relative_path):
+            raise ValueError(f"No configured language server supports this file: {relative_path}")
+
+        self._get_project().ls_sync_file_system_changes()
         diagnostics = symbol_retriever.get_file_diagnostics(
             relative_file_path=relative_path, start_line=start_line, end_line=end_line, min_severity=min_severity
         )

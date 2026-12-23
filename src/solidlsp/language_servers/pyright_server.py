@@ -27,6 +27,10 @@ class PyrightServer(SolidLanguageServer):
 
     _TIMEOUT_FOR_INITIAL_ANALYSIS = 60.0
 
+    @classmethod
+    def supports_type_hierarchy_request(cls) -> bool:
+        return True
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
         Creates a PyrightServer instance. This class is not meant to be instantiated directly.
@@ -101,6 +105,7 @@ class PyrightServer(SolidLanguageServer):
                         "hierarchicalDocumentSymbolSupport": True,
                     },
                     "publishDiagnostics": {"relatedInformation": True},
+                    "typeHierarchy": {"dynamicRegistration": True},
                 },
             },
         }

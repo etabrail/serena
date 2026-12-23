@@ -16,11 +16,17 @@ from serena.symbol import (
     ReferencingLanguageServerSymbolsResult,
 )
 from solidlsp import ls_types
-from solidlsp.ls import ReferencingSymbolsResult
+from solidlsp.ls import ImplementingSymbolsResult, ReferencingSymbolsResult
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes, SymbolKind
 from solidlsp.lsp_protocol_handler.server import LSPError
-from solidlsp.navigation import DroppedReferenceLocation, ReferenceCoverage, SymbolQueryCoverage
+from solidlsp.navigation import (
+    AuthoritativeNavigation,
+    DroppedReferenceLocation,
+    ImplementationCoverage,
+    ReferenceCoverage,
+    SymbolQueryCoverage,
+)
 from test.solidlsp.conftest import PYTHON_BACKEND_LANGUAGES
 from test.solidlsp.matlab.field_display_helpers import expand_field_usage_payload
 
@@ -324,6 +330,48 @@ class TestUnsupportedLanguageServerRequests:
         assert status_result.coverage.reason == "Implementations unsupported."
         language_server.request_implementing_symbols.assert_not_called()
         language_server.request_implementing_symbols_with_status.assert_not_called()
+
+    def test_find_implementations_does_not_fall_back_to_type_hierarchy_for_authoritative_server(
+        self, retriever_and_language_server: tuple[LanguageServerSymbolRetriever, MagicMock]
+    ) -> None:
+        retriever, language_server = retriever_and_language_server
+        nav = MagicMock(spec=AuthoritativeNavigation)
+        nav.bind_name_target.return_value = MagicMock()
+        nav.resolve_implementations.return_value = MagicMock()
+        language_server.get_authoritative_navigation.return_value = nav
+        language_server.supports_implementation_request_for_server.return_value = True
+        language_server._project_authoritative_implementations_result.return_value = ImplementingSymbolsResult(
+            symbols=[],
+            coverage=ImplementationCoverage(coverage_causes=("workspace_discovery",)),
+        )
+
+        status_result = retriever.find_implementing_symbols_with_status("BaseClass", "BaseClass.m")
+
+        assert status_result.symbols == []
+        assert status_result.coverage.status == "partial"
+        language_server.request_type_hierarchy_subtypes.assert_not_called()
+
+    def test_find_implementations_falls_back_to_subtypes_when_only_type_hierarchy_is_supported(
+        self, retriever_and_language_server: tuple[LanguageServerSymbolRetriever, MagicMock], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        retriever, language_server = retriever_and_language_server
+        language_server.get_authoritative_navigation.return_value = None
+        language_server.supports_implementation_request_for_server.return_value = False
+        language_server.supports_type_hierarchy_request.return_value = True
+        symbol = MagicMock()
+        symbol.location = LanguageServerSymbolLocation("test_repo/services.py", 1, 0)
+        symbol.symbol_kind = SymbolKind.Class
+        monkeypatch.setattr(retriever, "find_unique", lambda *args, **kwargs: symbol)
+        subtype_dict = _make_mock_symbols(1)[0].symbol_root
+        language_server.request_type_hierarchy_subtypes.return_value = [subtype_dict]
+
+        status_result = retriever.find_implementing_symbols_with_status("BaseService", "test_repo/services.py")
+
+        assert len(status_result.symbols) == 1
+        assert status_result.coverage.status == "complete"
+        language_server.request_implementing_symbols.assert_not_called()
+        language_server.request_implementing_symbols_with_status.assert_not_called()
+        language_server.request_type_hierarchy_subtypes.assert_called_once()
 
     def test_hover_method_not_found_leaves_symbol_info_empty(
         self, retriever_and_language_server: tuple[LanguageServerSymbolRetriever, MagicMock]

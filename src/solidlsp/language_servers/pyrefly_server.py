@@ -43,6 +43,14 @@ class PyreflyLanguageServer(SolidLanguageServer):
     Provides Python specific instantiation of the LanguageServer class using ``pyrefly``.
     """
 
+    @classmethod
+    def supports_implementation_request(cls) -> bool:
+        return True
+
+    @classmethod
+    def supports_type_hierarchy_request(cls) -> bool:
+        return True
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
         Creates a PyreflyLanguageServer instance. This class is not meant to be instantiated directly.
@@ -209,6 +217,7 @@ class PyreflyLanguageServer(SolidLanguageServer):
                     },
                     "implementation": {"dynamicRegistration": True, "linkSupport": True},
                     "publishDiagnostics": {"relatedInformation": True},
+                    "typeHierarchy": {"dynamicRegistration": True},
                 },
             },
         }
