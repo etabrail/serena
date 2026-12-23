@@ -477,8 +477,10 @@ def test_apply_code_action_multi_op_create_and_edit_disabled_confirmation_and_re
     )
     ls_mock.request_code_actions.return_value = [multi_op_action, disabled_action, confirm_action, dual_action, lazy_action]
 
-    # Disabled, confirmation-requiring, and dual edit+command actions are refused
+    # Disabled, confirmation-requiring, and dual edit+command actions are refused and report is_applicable_edit=False (M4)
     assert disabled_action.is_applicable_edit is False
+    assert confirm_action.is_applicable_edit is False
+    assert dual_action.is_applicable_edit is False
     with pytest.raises(ValueError, match="disabled"):
         editor.apply_code_action("main.m", action_id="dis000000001")
     with pytest.raises(ValueError, match="confirmation"):
@@ -598,3 +600,129 @@ def test_type_hierarchy_enabled_by_default_for_non_matlab_servers(tmp_path: Path
     assert subtypes == []
     assert supported is True
     assert called["prepare"] == 1
+
+
+def test_apply_code_action_blocks_ignored_create_and_rename_destinations(tmp_path: Path) -> None:
+    # C9: CreateFile and RenameFile targeting ignored non-existent paths (.env, ignored_dir/*) must be rejected
+    orig_bytes = b"x = 1;\n"
+    file_path = tmp_path / "main.m"
+    file_path.write_bytes(orig_bytes)
+
+    project = Project(
+        project_root=str(tmp_path),
+        project_config=ProjectConfig(
+            project_name="ignore_guard_test",
+            language_servers=[LanguageServerId.MATLAB],
+            ignored_paths=[".env", "ignored_dir/**"],
+            read_only=False,
+            ignore_all_files_in_gitignore=False,
+        ),
+        serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False),
+    )
+    ls_mock = MagicMock(spec=SolidLanguageServer)
+    ls_mock.server = MagicMock()
+    ls_mock.repository_root_path = str(tmp_path)
+    ls_mock.is_running.return_value = True
+    ls_mock.server_started = True
+    ls_mock.strips_utf8_bom_in_document_positions.return_value = True
+    ls_mock._abs_workspace_folders_additional = []
+    ls_mock.sync_after_workspace_mutation.return_value = None
+
+    @contextmanager
+    def _reserve_paths(*_args, **_kwargs):
+        yield "tx-token"
+
+    ls_mock.reserve_paths.side_effect = _reserve_paths
+    retriever = MagicMock(spec=LanguageServerSymbolRetriever)
+    retriever.get_language_server.return_value = ls_mock
+    retriever._project = project
+    retriever.project = project
+    editor = LanguageServerCodeEditor(retriever)
+
+    create_env = CodeActionItem(
+        action_id="create_env_1",
+        title="Create .env",
+        kind="quickfix",
+        workspace_edit={"documentChanges": [{"kind": "create", "uri": (tmp_path / ".env").as_uri()}]},
+    )
+    rename_ignored = CodeActionItem(
+        action_id="rename_ign_1",
+        title="Move to ignored dir",
+        kind="refactor",
+        workspace_edit={
+            "documentChanges": [
+                {
+                    "kind": "rename",
+                    "oldUri": file_path.as_uri(),
+                    "newUri": (tmp_path / "ignored_dir" / "moved.m").as_uri(),
+                }
+            ]
+        },
+    )
+    ls_mock.request_code_actions.return_value = [create_env, rename_ignored]
+
+    for action_id in ("create_env_1", "rename_ign_1"):
+        for dry_run in (True, False):
+            with pytest.raises(ValueError, match="ignored"):
+                editor.apply_code_action("main.m", action_id=action_id, dry_run=dry_run)
+    assert not (tmp_path / ".env").exists()
+    assert not (tmp_path / "ignored_dir" / "moved.m").exists()
+    assert file_path.exists()
+
+
+def test_resolve_code_action_opens_file_empty_only_kinds_and_non_text_dry_run_renderer(tmp_path: Path) -> None:
+    from serena.repl.api.lsp_api import LspApplyCodeActionRenderer, LspApplyCodeActionResult
+
+    src_file = tmp_path / "demo.m"
+    src_file.write_text("x = 1\n", encoding="utf-8")
+
+    # H5: _normalize_code_action_items allows data=None for resolvable actions; L3: only_kinds=[""] matches kind=None
+    items = SolidLanguageServer._normalize_code_action_items(
+        [{"title": "Untyped lazy fix"}],
+        only_kinds=[""],
+        resolve_supported=True,
+    )
+    assert len(items) == 1
+    assert items[0].is_resolvable is True
+
+    # H5: resolve_code_action opens relative_file_path while sending codeAction/resolve
+    events: list[str] = []
+    ls = object.__new__(_DummyLS)
+    ls.repository_root_path = str(tmp_path)
+    ls.server_started = True
+
+    @contextmanager
+    def _open_file(rel: str):
+        events.append(f"open:{rel}")
+        yield SimpleNamespace(contents="x = 1\n", uri=src_file.as_uri())
+        events.append(f"close:{rel}")
+
+    def _resolve(raw: dict):
+        events.append("resolve")
+        return {**raw, "edit": {"changes": {src_file.as_uri(): []}}}
+
+    ls.open_file = _open_file
+    ls.server = SimpleNamespace(
+        send=SimpleNamespace(resolve_code_action=_resolve),
+        get_server_capabilities=lambda: {"codeActionProvider": {"resolveProvider": True}},
+        has_dynamic_registration=lambda _m: False,
+    )
+
+    resolved = ls.resolve_code_action(items[0], relative_file_path="demo.m")
+    assert events == ["open:demo.m", "resolve", "close:demo.m"]
+    assert resolved.workspace_edit is not None
+
+    # L4: non-text dry-run header has no dangling colon
+    fake_agent = SimpleNamespace(serena_config=SimpleNamespace(default_max_tool_answer_chars=20000))
+    res = LanguageServerCodeEditor.ApplyCodeActionResult(
+        relative_path="demo.m",
+        action_id="a1",
+        title="Delete file",
+        changed=True,
+        dry_run=True,
+        affected_files=("demo.m",),
+        diff="",
+    )
+    rendered = LspApplyCodeActionResult(res, LspApplyCodeActionRenderer(fake_agent, -1)).represent()
+    assert not rendered.endswith(":")
+    assert "no textual diff" in rendered

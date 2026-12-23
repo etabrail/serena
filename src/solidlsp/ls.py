@@ -863,8 +863,8 @@ class CodeActionItem:
 
     @property
     def is_applicable_edit(self) -> bool:
-        """Whether this action can be applied via a client-side ``WorkspaceEdit``."""
-        if self.disabled_reason is not None:
+        """Whether this action can be applied cleanly via a client-side ``WorkspaceEdit``."""
+        if self.disabled_reason is not None or self.command_id is not None or self.requires_confirmation:
             return False
         return self.workspace_edit is not None or self.is_resolvable
 
@@ -6124,9 +6124,9 @@ class SolidLanguageServer(ABC):
         Evaluate static + dynamic LSP capability advertisement.
 
         Returns ``True`` when supported (``True``, options ``dict`` including ``{}``, or
-        dynamically registered), ``False`` when explicitly disabled (``False`` and not
-        dynamically registered), or ``None`` when omitted (allowing dynamic-registration
-        servers to be probed via LSP with ``MethodNotFound`` fallback).
+        dynamically registered), ``False`` when explicitly disabled or omitted from a
+        non-empty ``ServerCapabilities`` dictionary without dynamic registration, or
+        ``None`` when server capabilities have not been populated (empty dict).
         """
         if self._has_dynamic_registration(dynamic_method):
             return True
@@ -6139,7 +6139,7 @@ class SolidLanguageServer(ABC):
                 return True
             if val is False:
                 return False
-        return None
+        return False
 
     def _supports_code_action_resolve(self) -> bool:
         caps = self.get_server_capabilities()
@@ -6170,6 +6170,33 @@ class SolidLanguageServer(ABC):
         """
         return self._capability_advertised("callHierarchyProvider", "textDocument/prepareCallHierarchy")
 
+    @staticmethod
+    def _is_valid_lsp_range_dict(raw: Any) -> bool:
+        if not isinstance(raw, dict):
+            return False
+        start = raw.get("start")
+        end = raw.get("end")
+        if not isinstance(start, dict) or not isinstance(end, dict):
+            return False
+        for pos in (start, end):
+            line_v = pos.get("line")
+            char_v = pos.get("character")
+            if not isinstance(line_v, int) or isinstance(line_v, bool) or not isinstance(char_v, int) or isinstance(char_v, bool):
+                return False
+        return True
+
+    @staticmethod
+    def _is_call_hierarchy_unsupported_error(exc: SolidLSPException) -> bool:
+        if SolidLanguageServer._is_method_not_found(exc):
+            return True
+        cause = getattr(exc, "cause", None)
+        return isinstance(cause, LSPError) and cause.code == ErrorCodes.InvalidRequest
+
+    @staticmethod
+    def _is_invalid_params_error(exc: SolidLSPException) -> bool:
+        cause = getattr(exc, "cause", None)
+        return isinstance(cause, LSPError) and cause.code == ErrorCodes.InvalidParams
+
     def _request_call_hierarchy_edges(
         self,
         relative_file_path: str,
@@ -6186,15 +6213,53 @@ class SolidLanguageServer(ABC):
         direction = "outgoingCalls" if outgoing else "incomingCalls"
         edges: list[CallHierarchyEdge] = []
         root_item: lsp_types.CallHierarchyItem | None = None
+        if hasattr(self, "_pre_open_for_cross_file_references") and hasattr(self, "_has_waited_for_cross_file_references"):
+            self._pre_open_for_cross_file_references()
         try:
-            with self.open_file(relative_file_path):
-                prepared = self.server.send.prepare_call_hierarchy(
+            with self.open_file(relative_file_path) as buf:
+                if hasattr(self, "_wait_for_cross_file_references_if_needed") and hasattr(self, "_has_waited_for_cross_file_references"):
+                    self._wait_for_cross_file_references_if_needed()
+                buf_uri = getattr(buf, "uri", None) or self._resolve_file_uri(relative_file_path)
+                raw_prepared: Any = self.server.send.prepare_call_hierarchy(
                     self._create_text_document_position_params(relative_file_path, line, column)
                 )
-                if not prepared:
+                if not raw_prepared:
                     return None, [], True
-                root_item = prepared[0]
-                for item in prepared:
+                if isinstance(raw_prepared, dict):
+                    prepared_items = [cast(lsp_types.CallHierarchyItem, raw_prepared)]
+                elif isinstance(raw_prepared, list):
+                    prepared_items = [cast(lsp_types.CallHierarchyItem, p) for p in raw_prepared if isinstance(p, dict)]
+                else:
+                    return None, [], True
+                if not prepared_items:
+                    return None, [], True
+
+                # Prefer the prepared item matching the requested file URI so fromRanges align with its file
+                buf_norm_path = (
+                    os.path.normcase(os.path.realpath(PathUtils.uri_to_path(buf_uri))) if buf_uri.lower().startswith("file://") else None
+                )
+
+                def _item_matches_uri(it: lsp_types.CallHierarchyItem, ref_uri: str, ref_norm: str | None) -> bool:
+                    u = it.get("uri")
+                    if not isinstance(u, str):
+                        return False
+                    if u == ref_uri:
+                        return True
+                    if ref_norm is not None and u.lower().startswith("file://"):
+                        try:
+                            return os.path.normcase(os.path.realpath(PathUtils.uri_to_path(u))) == ref_norm
+                        except (ValueError, OSError):
+                            return False
+                    return False
+
+                root_item = next((p for p in prepared_items if _item_matches_uri(p, buf_uri, buf_norm_path)), prepared_items[0])
+                root_uri = root_item.get("uri") if isinstance(root_item.get("uri"), str) else ""
+                root_norm_path = (
+                    os.path.normcase(os.path.realpath(PathUtils.uri_to_path(root_uri))) if root_uri.lower().startswith("file://") else None
+                )
+                scoped_items = [p for p in prepared_items if _item_matches_uri(p, root_uri, root_norm_path)] or [root_item]
+
+                for item in scoped_items:
                     raw_calls: list[Any] | None = (
                         self.server.send.outgoing_calls({"item": item}) if outgoing else self.server.send.incoming_calls({"item": item})
                     )
@@ -6207,7 +6272,7 @@ class SolidLanguageServer(ABC):
                             continue
                         raw_ranges = entry.get("fromRanges")
                         from_ranges = (
-                            tuple(cast(lsp_types.Range, r) for r in raw_ranges if isinstance(r, dict))
+                            tuple(cast(lsp_types.Range, r) for r in raw_ranges if self._is_valid_lsp_range_dict(r))
                             if isinstance(raw_ranges, list)
                             else ()
                         )
@@ -6218,9 +6283,12 @@ class SolidLanguageServer(ABC):
                             )
                         )
         except SolidLSPException as exc:
-            if self._is_method_not_found(exc):
+            if self._is_call_hierarchy_unsupported_error(exc):
                 log.info("Call hierarchy (%s) not available from %s: %s", direction, self.ls_id, exc)
                 return None, [], False
+            if self._is_invalid_params_error(exc):
+                log.debug("Call hierarchy (%s) returned InvalidParams for %s:%d:%d: %s", direction, relative_file_path, line, column, exc)
+                return None, [], True
             raise
         return root_item, edges, True
 
@@ -6349,9 +6417,11 @@ class SolidLanguageServer(ABC):
     def _code_action_matches_kinds(cls, kind: str | None, only_kinds: Sequence[str] | None) -> bool:
         if not only_kinds:
             return True
+        if "" in only_kinds:
+            return True
         if kind is None:
             return False
-        return any(wanted == "" or kind == wanted or kind.startswith(f"{wanted}.") for wanted in only_kinds)
+        return any(kind == wanted or kind.startswith(f"{wanted}.") for wanted in only_kinds)
 
     @classmethod
     def _normalize_code_action_items(
@@ -6406,7 +6476,9 @@ class SolidLanguageServer(ABC):
                 cmd_args = raw_cmd.get("arguments")
 
             raw_data = raw.get("data")
-            is_resolvable = workspace_edit is None and raw_data is not None and resolve_supported and disabled_reason is None
+            is_resolvable = (
+                workspace_edit is None and resolve_supported and disabled_reason is None and (raw_data is not None or cmd_id is None)
+            )
             confirmation_descriptions = cls._extract_confirmation_descriptions(workspace_edit)
 
             digest_payload = json.dumps(
@@ -6457,7 +6529,11 @@ class SolidLanguageServer(ABC):
         if not self.server_started:
             raise SolidLSPException("Language Server not started")
         try:
-            resolved = self.server.send.resolve_code_action(cast(lsp_types.CodeAction, item.raw_action_))
+            if relative_file_path is not None:
+                with self.open_file(relative_file_path):
+                    resolved = self.server.send.resolve_code_action(cast(lsp_types.CodeAction, item.raw_action_))
+            else:
+                resolved = self.server.send.resolve_code_action(cast(lsp_types.CodeAction, item.raw_action_))
         except SolidLSPException as exc:
             if self._is_method_not_found(exc):
                 raise SolidLSPException(f"{type(self).__name__} does not support codeAction/resolve.", cause=exc.cause) from exc

@@ -3336,7 +3336,9 @@ class TestMatlabLanguageServerWave9b:
             assert [(t.relative_path, t.test_symbol, t.test_kind, t.distance) for t in complete.impacted_tests] == [
                 ("WrapperTest.m", "WrapperTest/testWrapper", "unittest_method", 2)
             ], complete
-            assert complete.suggested_command == "matlab -batch \"runtests('WrapperTest.m', 'ProcedureName', 'testWrapper')\""
+            assert (
+                complete.suggested_command == "matlab -batch \"assertSuccess(runtests('WrapperTest.m', 'ProcedureName', 'testWrapper'))\""
+            )
 
             # Sole public MATLAB instance method seed -> unsupported (dynamic receivers) + require_complete refusal
             unsup = api.find_impacted_tests(relative_paths=["Worker.m"], name_paths=["Worker/compute"]).result

@@ -84,10 +84,11 @@ def _attach_mock_ls(
     *,
     supported_suffixes: tuple[str, ...],
     supports_impl: bool = True,
+    authoritative: bool = False,
 ) -> tuple[LanguageServerSymbolRetriever, MagicMock]:
     ls_mock = MagicMock(spec=SolidLanguageServer)
     ls_mock.repository_root_path = project.project_root
-    ls_mock.get_authoritative_navigation.return_value = None
+    ls_mock.get_authoritative_navigation.return_value = MagicMock() if authoritative else None
     ls_mock.supports_implementation_request_for_server.return_value = supports_impl
     ls_mock.supports_type_hierarchy_request_for_server.return_value = False
     ls_mock.supports_call_hierarchy.return_value = False
@@ -127,7 +128,7 @@ def test_matlab_multihop_testcase_impact_selection_and_command(tmp_path: Path, m
     )
 
     project = _make_project(tmp_path, [LanguageServerId.MATLAB])
-    retriever, _ls = _attach_mock_ls(project, monkeypatch, supported_suffixes=(".m",))
+    retriever, _ls = _attach_mock_ls(project, monkeypatch, supported_suffixes=(".m",), authoritative=True)
 
     sym_helper = _make_symbol(tmp_path, "helper.m", "helper", SymbolKind.Function, line=0, col=13)
     sym_wrapper = _make_symbol(tmp_path, "wrapper.m", "wrapper", SymbolKind.Function, line=0, col=13)
@@ -148,6 +149,11 @@ def test_matlab_multihop_testcase_impact_selection_and_command(tmp_path: Path, m
             symbols=[sym_helper] if rel == "helper.m" else [],
             scope_kind="file",
         ),
+    )
+    monkeypatch.setattr(
+        retriever,
+        "find_with_status",
+        lambda pattern, **_kw: LanguageServerSymbolQueryResult(symbols=[], scope_kind="file"),
     )
 
     def _refs_by_loc(loc, **_kwargs) -> ReferencingLanguageServerSymbolsResult:
@@ -177,7 +183,7 @@ def test_matlab_multihop_testcase_impact_selection_and_command(tmp_path: Path, m
     assert target.test_kind == "unittest_method"
     assert target.distance == 2
     assert target.call_chain == ("helper.m::helper", "wrapper.m::wrapper", "WrapperTest.m::WrapperTest/testWrapper")
-    assert result.suggested_command == "matlab -batch \"runtests('WrapperTest.m', 'ProcedureName', 'testWrapper')\""
+    assert result.suggested_command == "matlab -batch \"assertSuccess(runtests('WrapperTest.m', 'ProcedureName', 'testWrapper'))\""
     # Verify picklability for project-server REPL transport
     assert pickle.loads(pickle.dumps(result)) == result
 
@@ -206,7 +212,7 @@ def test_matlab_setup_method_and_base_testcase_subclass_propagation(tmp_path: Pa
     )
 
     project = _make_project(tmp_path, [LanguageServerId.MATLAB])
-    retriever, _ls = _attach_mock_ls(project, monkeypatch, supported_suffixes=(".m",))
+    retriever, _ls = _attach_mock_ls(project, monkeypatch, supported_suffixes=(".m",), authoritative=True)
 
     sym_fixture = _make_symbol(tmp_path, "fixture.m", "fixture", SymbolKind.Function, line=0, col=13)
     sym_base_cls = _make_symbol(tmp_path, "BaseTest.m", "BaseTest", SymbolKind.Class, line=0, col=9)
@@ -223,9 +229,10 @@ def test_matlab_setup_method_and_base_testcase_subclass_propagation(tmp_path: Pa
     )
     monkeypatch.setattr(
         retriever,
-        "find",
-        lambda pattern, substring_matching=False, within_relative_path=None: (
-            [sym_base_cls] if pattern == "BaseTest" and within_relative_path == "BaseTest.m" else []
+        "find_with_status",
+        lambda pattern, substring_matching=False, within_relative_path=None: LanguageServerSymbolQueryResult(
+            symbols=[sym_base_cls] if pattern == "BaseTest" and within_relative_path == "BaseTest.m" else [],
+            scope_kind="file",
         ),
     )
     monkeypatch.setattr(
@@ -261,7 +268,7 @@ def test_matlab_setup_method_and_base_testcase_subclass_propagation(tmp_path: Pa
         ("BaseTest.m", "BaseTest", "unittest_class"),
         ("SubTest.m", "SubTest", "unittest_class"),
     ]
-    assert result.suggested_command == "matlab -batch \"runtests({'BaseTest.m', 'SubTest.m'})\""
+    assert result.suggested_command == "matlab -batch \"assertSuccess(runtests({'BaseTest.m', 'SubTest.m'}))\""
 
 
 def test_python_pytest_impact_selection_and_helper_expansion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -288,8 +295,11 @@ def test_python_pytest_impact_selection_and_helper_expansion(tmp_path: Path, mon
 
     monkeypatch.setattr(
         retriever,
-        "find",
-        lambda pattern, substring_matching=False, within_relative_path=None: [sym_calc] if pattern == "calc" else [],
+        "find_with_status",
+        lambda pattern, substring_matching=False, within_relative_path=None: LanguageServerSymbolQueryResult(
+            symbols=[sym_calc] if pattern == "calc" else [],
+            scope_kind="file",
+        ),
     )
 
     def _refs(loc, **_kw) -> ReferencingLanguageServerSymbolsResult:
@@ -307,8 +317,12 @@ def test_python_pytest_impact_selection_and_helper_expansion(tmp_path: Path, mon
 
     monkeypatch.setattr(retriever, "find_referencing_symbols_with_status_by_location", _refs)
 
+    # C1: Non-authoritative Python LSP reports status="partial" with best_effort_backend gap
     result = TestImpactAnalyzer(project, retriever).analyze(relative_paths=["core.py"], name_paths=["calc"])
-    assert result.status == "complete"
+    assert result.status == "partial"
+    assert any(g.kind == "best_effort_backend" for g in result.frontier_gaps)
+    with pytest.raises(IncompleteCoverageError):
+        IncompleteCoverageError.check("find_impacted_tests", result.status)
     assert len(result.impacted_tests) == 1
     assert result.impacted_tests[0].test_symbol == "TestCalc/test_basic"
     assert result.impacted_tests[0].test_kind == "unittest_method"
@@ -390,10 +404,11 @@ def test_partial_frontier_depth_cap_node_cap_and_renderer_shortening(tmp_path: P
     assert "WARNING: Impacted-test selection is partial" in rendered_full
     parsed = json.loads(rendered_full.split("\n", 1)[1])
     assert parsed["status"] == "partial"
-    assert parsed["frontier_gaps"][0]["kind"] == "max_depth_reached"
+    assert "max_depth_reached" in {g["kind"] for g in parsed["frontier_gaps"]}
 
     rendered_short = LspImpactedTests(depth_capped, LspImpactedTestsRenderer(fake_agent, 220)).represent()
-    assert "WARNING: Impacted-test selection is partial" in rendered_short
+    assert rendered_short.startswith("WARNING:")
+    assert "max_depth_reached" in rendered_short
     assert len(rendered_short) <= 220
 
 
@@ -402,43 +417,353 @@ def test_from_git_diff_discovers_modified_tracked_files(tmp_path: Path, monkeypa
     subprocess.run(["git", "-C", str(tmp_path), "config", "user.email", "test@example.com"], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "Test User"], check=True, capture_output=True)
 
-    (tmp_path / "mod.py").write_text("def work():\n    return 1\n", encoding="utf-8")
-    (tmp_path / "README.md").write_text("# doc\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(tmp_path), "add", "mod.py", "README.md"], check=True, capture_output=True)
+    # C2: Also verify subdirectory project_root inside a git repo!
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "work.m").write_text("function y = work()\n    y = 1;\nend\n", encoding="utf-8")
+    (pkg / "WorkTest.m").write_text(
+        "classdef WorkTest < matlab.unittest.TestCase\n"
+        "    methods (Test)\n"
+        "        function testWork(tc)\n"
+        "            tc.verifyEqual(work(), 1);\n"
+        "        end\n"
+        "    end\n"
+        "end\n",
+        encoding="utf-8",
+    )
+    (pkg / "README.md").write_text("# doc\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(tmp_path), "commit", "-m", "init"], check=True, capture_output=True)
 
-    # Modify tracked code + non-code doc; also create an untracked file that should be ignored
-    (tmp_path / "mod.py").write_text("def work():\n    return 2\n", encoding="utf-8")
-    (tmp_path / "README.md").write_text("# updated\n", encoding="utf-8")
-    (tmp_path / "untracked.py").write_text("def x(): pass\n", encoding="utf-8")
+    # Clean tracked code-only edit -> status="complete" with 0 untraceable gaps
+    (pkg / "work.m").write_text("function y = work()\n    y = 2;\nend\n", encoding="utf-8")
 
-    project = _make_project(tmp_path, [LanguageServerId.PYTHON])
-    retriever, _ls = _attach_mock_ls(project, monkeypatch, supported_suffixes=(".py",), supports_impl=False)
-    sym_work = _make_symbol(tmp_path, "mod.py", "work", SymbolKind.Function, line=0, col=4)
-    sym_test = _make_symbol(tmp_path, "test_mod.py", "test_work", SymbolKind.Function, line=0, col=4)
-    (tmp_path / "test_mod.py").write_text("def test_work(): work()\n", encoding="utf-8")
+    project = _make_project(pkg, [LanguageServerId.MATLAB])
+    retriever, _ls = _attach_mock_ls(project, monkeypatch, supported_suffixes=(".m",), authoritative=True)
+    sym_work = _make_symbol(pkg, "work.m", "work", SymbolKind.Function, line=0, col=13)
+    sym_test = _make_symbol(pkg, "WorkTest.m", "testWork", SymbolKind.Method, line=2, col=17, name_path="WorkTest/testWork")
 
     monkeypatch.setattr(
         retriever,
         "get_symbol_overview_with_status",
-        lambda rel, depth=0: LanguageServerSymbolQueryResult(symbols=[sym_work] if rel == "mod.py" else [], scope_kind="file"),
+        lambda rel, depth=0: LanguageServerSymbolQueryResult(symbols=[sym_work] if rel == "work.m" else [], scope_kind="file"),
+    )
+    monkeypatch.setattr(
+        retriever,
+        "find_with_status",
+        lambda pattern, **_kw: LanguageServerSymbolQueryResult(symbols=[], scope_kind="file"),
     )
     monkeypatch.setattr(
         retriever,
         "find_referencing_symbols_with_status_by_location",
         lambda loc, **_kw: ReferencingLanguageServerSymbolsResult(
-            references=[ReferenceInLanguageServerSymbol(symbol=sym_test, line=0, character=17)] if loc.relative_path == "mod.py" else [],
+            references=[ReferenceInLanguageServerSymbol(symbol=sym_test, line=3, character=27)] if loc.relative_path == "work.m" else [],
             coverage=ReferenceCoverage(),
         ),
     )
 
-    result = TestImpactAnalyzer(project, retriever).analyze(from_git_diff=True)
-    assert result.status == "complete"
-    assert result.seed_symbols == ("mod.py::work",)
-    assert len(result.impacted_tests) == 1
-    assert result.impacted_tests[0].relative_path == "test_mod.py"
+    clean_res = TestImpactAnalyzer(project, retriever).analyze(from_git_diff=True)
+    assert clean_res.status == "complete"
+    assert clean_res.frontier_gaps == ()
+    assert clean_res.seed_symbols == ("work.m::work",)
+    assert len(clean_res.impacted_tests) == 1
+    assert clean_res.impacted_tests[0].relative_path == "WorkTest.m"
+
+    # C2: Non-code edit + untracked file emit untraceable_git_change gaps and force status="partial"
+    (pkg / "README.md").write_text("# updated\n", encoding="utf-8")
+    (pkg / "untracked.m").write_text("function x()\nend\n", encoding="utf-8")
+    mixed_res = TestImpactAnalyzer(project, retriever).analyze(from_git_diff=True)
+    assert mixed_res.status == "partial"
+    untraceable_paths = {g.relative_path for g in mixed_res.frontier_gaps if g.kind == "untraceable_git_change"}
+    assert "README.md" in untraceable_paths
+    assert "untracked.m" in untraceable_paths
 
 
 def test_find_impacted_tests_tool_is_optional() -> None:
     assert issubclass(FindImpactedTestsTool, ToolMarkerOptional)
     assert FindImpactedTestsTool.get_name_from_cls() == "find_impacted_tests"
+
+
+def test_matlab_classifier_scanner_arguments_hooks_and_command_safety(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from serena.test_impact import ImpactedTestTarget, MatlabTestClassifier, _to_posix_rel_path
+
+    # H8: leading dot in hidden directories is preserved
+    assert _to_posix_rel_path(".hidden/mod.py") == ".hidden/mod.py"
+    assert _to_posix_rel_path("./pkg/mod.py") == "pkg/mod.py"
+
+    # C6: arguments block inside methods (Test), methods(testCase) call, nested parens,
+    # TestParameter properties, TestCase constructor, nested helper inside (Test) method (H9)
+    tc_src = (
+        "classdef AdvTest < matlab.unittest.TestCase;\n"
+        "    properties (TestParameter)\n"
+        "        Scale = {1, 2}\n"
+        "    end\n"
+        "    methods\n"
+        "        function tc = AdvTest()\n"
+        "        end\n"
+        "    end\n"
+        "    methods (Description='case (1)', Test, TestTags={'front end'})\n"
+        "        function testFirst(testCase, Scale)\n"
+        "            arguments\n"
+        "                testCase (1,1) AdvTest\n"
+        "                Scale (1,1) double\n"
+        "            end\n"
+        "            m = methods(testCase); %#ok<NASGU>\n"
+        "            nestedHelper();\n"
+        "            function nestedHelper()\n"
+        "                testCase.verifyGreaterThan(Scale, 0);\n"
+        "            end\n"
+        "        end\n"
+        "        function testSecond(testCase)\n"
+        "            %{\n"
+        "              %{ nested comment with end %}\n"
+        "            %}\n"
+        "            s = 'don''t break end' ... inline comment with end\n"
+        "                ;\n"
+        "            testCase.verifyNotEmpty(s);\n"
+        "        end\n"
+        "    end\n"
+        "end\n"
+    )
+    (tmp_path / "AdvTest.m").write_text(tc_src, encoding="utf-8")
+
+    # H9: plain helper named TestUtils.m must NOT be misclassified as a test
+    (tmp_path / "TestUtils.m").write_text("function y = TestUtils(x)\n    y = x + 1;\nend\n", encoding="utf-8")
+
+    # C6: functiontests setupOnce hook
+    (tmp_path / "funcSuiteTest.m").write_text(
+        "function tests = funcSuiteTest\n"
+        "    tests = functiontests(localfunctions);\n"
+        "end\n"
+        "function setupOnce(testCase)\n"
+        "    testCase.TestData.v = 1;\n"
+        "end\n"
+        "function testOne(testCase)\n"
+        "    verifyEqual(testCase, testCase.TestData.v, 1);\n"
+        "end\n",
+        encoding="utf-8",
+    )
+
+    # H9: @Class/method.m prototype lookup in @Class/Class.m
+    cls_dir = tmp_path / "@FolderTest"
+    cls_dir.mkdir()
+    (cls_dir / "FolderTest.m").write_text(
+        "classdef FolderTest < matlab.unittest.TestCase\n    methods (Test)\n        testProto(testCase)\n    end\nend\n",
+        encoding="utf-8",
+    )
+    (cls_dir / "testProto.m").write_text("function testProto(testCase)\n    testCase.verifyTrue(true);\nend\n", encoding="utf-8")
+
+    project = _make_project(tmp_path, [LanguageServerId.MATLAB])
+    retriever, _ls = _attach_mock_ls(project, monkeypatch, supported_suffixes=(".m",), authoritative=True)
+    clf = MatlabTestClassifier()
+    cache: dict[str, str] = {}
+
+    sym_second = _make_symbol(tmp_path, "AdvTest.m", "testSecond", SymbolKind.Method, line=20, col=17, name_path="AdvTest/testSecond")
+    c_second = clf.classify_symbol(sym_second, "AdvTest.m", str(tmp_path), retriever, cache)
+    assert c_second is not None and c_second.kind == "unittest_method" and c_second.test_symbol == "AdvTest/testSecond"
+
+    sym_nested = _make_symbol(
+        tmp_path,
+        "AdvTest.m",
+        "nestedHelper",
+        SymbolKind.Function,
+        line=16,
+        col=21,
+        name_path="AdvTest/testFirst/nestedHelper",
+    )
+    c_nested = clf.classify_symbol(sym_nested, "AdvTest.m", str(tmp_path), retriever, cache)
+    assert c_nested is not None and c_nested.kind == "unittest_method" and c_nested.test_symbol == "AdvTest/testFirst"
+
+    sym_param = _make_symbol(tmp_path, "AdvTest.m", "Scale", SymbolKind.Property, line=2, col=8, name_path="AdvTest/Scale")
+    c_param = clf.classify_symbol(sym_param, "AdvTest.m", str(tmp_path), retriever, cache)
+    assert c_param is not None and c_param.kind == "unittest_class"
+
+    sym_ctor = _make_symbol(tmp_path, "AdvTest.m", "AdvTest", SymbolKind.Constructor, line=5, col=22, name_path="AdvTest/AdvTest")
+    c_ctor = clf.classify_symbol(sym_ctor, "AdvTest.m", str(tmp_path), retriever, cache)
+    assert c_ctor is not None and c_ctor.kind == "unittest_class"
+
+    sym_utils = _make_symbol(tmp_path, "TestUtils.m", "TestUtils", SymbolKind.Function, line=0, col=13)
+    assert clf.classify_symbol(sym_utils, "TestUtils.m", str(tmp_path), retriever, cache) is None
+
+    sym_setup_once = _make_symbol(tmp_path, "funcSuiteTest.m", "setupOnce", SymbolKind.Function, line=3, col=9)
+    c_setup = clf.classify_symbol(sym_setup_once, "funcSuiteTest.m", str(tmp_path), retriever, cache)
+    assert c_setup is not None and c_setup.kind == "function_test"
+
+    sym_proto = _make_symbol(tmp_path, "@FolderTest/testProto.m", "testProto", SymbolKind.Method, line=0, col=9)
+    c_proto = clf.classify_symbol(sym_proto, "@FolderTest/testProto.m", str(tmp_path), retriever, cache)
+    assert c_proto is not None and c_proto.kind == "unittest_method" and c_proto.test_symbol == "FolderTest/testProto"
+
+    # H7: Multi-file isolated procedures use TestSuite.fromFile array + assertSuccess; unsafe shell chars return None
+    multi_cmd = clf.format_suggested_command(
+        [
+            ImpactedTestTarget(
+                relative_path="ATest.m",
+                test_symbol="ATest/testA",
+                test_kind="unittest_method",
+                distance=1,
+                call_chain=(),
+            ),
+            ImpactedTestTarget(
+                relative_path="@FolderTest/testProto.m",
+                test_symbol="FolderTest/testProto",
+                test_kind="unittest_method",
+                distance=1,
+                call_chain=(),
+            ),
+        ],
+        str(tmp_path),
+    )
+    assert multi_cmd is not None
+    assert "assertSuccess(runtests([" in multi_cmd
+    assert "matlab.unittest.TestSuite.fromFile('ATest.m', 'ProcedureName', 'testA')" in multi_cmd
+    assert "matlab.unittest.TestSuite.fromFile('@FolderTest/FolderTest.m', 'ProcedureName', 'testProto')" in multi_cmd
+
+    unsafe_cmd = clf.format_suggested_command(
+        [
+            ImpactedTestTarget(
+                relative_path='bad"$(whoami)Test.m',
+                test_symbol=None,
+                test_kind="test_file",
+                distance=1,
+                call_chain=(),
+            )
+        ],
+        str(tmp_path),
+    )
+    assert unsafe_cmd is None
+
+
+def test_seeding_coverage_properties_scripts_abstract_subclass_and_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from serena.symbol import SymbolQueryCoverage
+
+    (tmp_path / "Cfg.m").write_text("classdef Cfg\n    properties\n        Rate = 1\n    end\nend\n", encoding="utf-8")
+    (tmp_path / "runScript.m").write_text("x = 1;\ny = Cfg.Rate;\n", encoding="utf-8")
+    (tmp_path / "AbstractBaseTest.m").write_text(
+        "classdef (Abstract) AbstractBaseTest < matlab.unittest.TestCase\n"
+        "    methods (Test)\n"
+        "        function testShared(tc)\n"
+        "            tc.verifyEqual(Cfg.Rate, 1);\n"
+        "        end\n"
+        "    end\n"
+        "end\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "ConcreteSubTest.m").write_text(
+        "classdef ConcreteSubTest < AbstractBaseTest\nend\n",
+        encoding="utf-8",
+    )
+
+    project = _make_project(tmp_path, [LanguageServerId.MATLAB])
+    retriever, _ls = _attach_mock_ls(project, monkeypatch, supported_suffixes=(".m",), authoritative=True)
+
+    sym_rate = _make_symbol(tmp_path, "Cfg.m", "Rate", SymbolKind.Property, line=2, col=8, name_path="Cfg/Rate")
+    sym_cfg = _make_symbol(tmp_path, "Cfg.m", "Cfg", SymbolKind.Class, line=0, col=9, children=[sym_rate.symbol_root])
+    sym_script = _make_symbol(tmp_path, "runScript.m", "runScript", SymbolKind.File, line=0, col=0)
+    sym_abs_cls = _make_symbol(tmp_path, "AbstractBaseTest.m", "AbstractBaseTest", SymbolKind.Class, line=0, col=20)
+    sym_shared_test = _make_symbol(
+        tmp_path,
+        "AbstractBaseTest.m",
+        "testShared",
+        SymbolKind.Method,
+        line=2,
+        col=17,
+        name_path="AbstractBaseTest/testShared",
+    )
+    sym_concrete = _make_symbol(tmp_path, "ConcreteSubTest.m", "ConcreteSubTest", SymbolKind.Class, line=0, col=9)
+
+    monkeypatch.setattr(
+        retriever,
+        "get_symbol_overview_with_status",
+        lambda rel, depth=0: LanguageServerSymbolQueryResult(symbols=[sym_cfg] if rel == "Cfg.m" else [], scope_kind="file"),
+    )
+    monkeypatch.setattr(
+        retriever,
+        "find_with_status",
+        lambda pattern, substring_matching=False, within_relative_path=None: LanguageServerSymbolQueryResult(
+            symbols=[sym_abs_cls] if pattern == "AbstractBaseTest" and within_relative_path == "AbstractBaseTest.m" else [],
+            scope_kind="file",
+        ),
+    )
+
+    queried_files: list[str] = []
+
+    def _refs(loc, **_kw) -> ReferencingLanguageServerSymbolsResult:
+        queried_files.append(loc.relative_path)
+        if loc.relative_path == "Cfg.m" and loc.line == 2:
+            return ReferencingLanguageServerSymbolsResult(
+                references=[
+                    ReferenceInLanguageServerSymbol(symbol=sym_script, line=1, character=4),
+                    ReferenceInLanguageServerSymbol(symbol=sym_shared_test, line=3, character=27),
+                ],
+                coverage=ReferenceCoverage(),
+            )
+        return ReferencingLanguageServerSymbolsResult(references=[], coverage=ReferenceCoverage())
+
+    monkeypatch.setattr(retriever, "find_referencing_symbols_with_status_by_location", _refs)
+    monkeypatch.setattr(
+        retriever,
+        "find_implementing_symbols_by_location_with_status",
+        lambda loc, **_kw: ImplementingLanguageServerSymbolsResult(
+            symbols=[sym_concrete] if loc.relative_path == "AbstractBaseTest.m" else [],
+            coverage=ImplementationCoverage(),
+        ),
+    )
+    monkeypatch.setattr(
+        retriever,
+        "find_supertype_symbols_by_location",
+        lambda loc: [sym_abs_cls] if loc.relative_path == "ConcreteSubTest.m" else [],
+    )
+
+    analyzer = TestImpactAnalyzer(project, retriever)
+    res = analyzer.analyze(relative_paths=["Cfg.m"])
+
+    # C3: Property `Cfg/Rate` WAS seeded (not dropped by is_low_level())!
+    assert "Cfg.m::Cfg/Rate" in res.seed_symbols
+    # C5: Non-test MATLAB script `runScript.m` emitted unsupported_symbol and was NEVER queried at (0, 0)!
+    assert "runScript.m" not in queried_files
+    assert any(g.kind == "unsupported_symbol" and g.relative_path == "runScript.m" for g in res.frontier_gaps)
+    # C7: unittest_method on AbstractBaseTest propagated to ConcreteSubTest!
+    assert any(t.relative_path == "ConcreteSubTest.m" for t in res.impacted_tests)
+
+    # C4: Partial symbol overview forces status="partial"
+    monkeypatch.setattr(
+        retriever,
+        "get_symbol_overview_with_status",
+        lambda rel, depth=0: LanguageServerSymbolQueryResult(
+            symbols=[sym_cfg],
+            scope_kind="file",
+            coverage=SymbolQueryCoverage(failed_files=("Cfg.m",)),
+        ),
+    )
+    partial_seed = analyzer.analyze(relative_paths=["Cfg.m"])
+    assert partial_seed.status == "partial"
+    assert any(g.kind == "partial_references" for g in partial_seed.frontier_gaps)
+
+    # M10: bool rejected for max_depth/max_nodes, empty name_paths rejected, Body 3 keeps unsupported_reason
+    with pytest.raises(ValueError, match="max_depth"):
+        analyzer.analyze(relative_paths=["Cfg.m"], max_depth=True)
+    with pytest.raises(ValueError, match="max_nodes"):
+        analyzer.analyze(relative_paths=["Cfg.m"], max_nodes=False)
+    with pytest.raises(ValueError, match="non-empty"):
+        analyzer.analyze(relative_paths=["Cfg.m"], name_paths=[])
+
+    from serena.test_impact import ImpactedTestsResult, TestImpactGap
+
+    unsup_res = ImpactedTestsResult(
+        status="unsupported",
+        seed_symbols=(),
+        impacted_tests=(),
+        frontier_gaps=(TestImpactGap(kind="unsupported_symbol", symbol="x", relative_path="Cfg.m", reason="detail " * 80),),
+        visited_symbol_count=0,
+        suggested_command=None,
+        unsupported_reason="All seeds unsupported",
+    )
+    fake_agent = SimpleNamespace(serena_config=SimpleNamespace(default_max_tool_answer_chars=20000))
+    rendered = LspImpactedTests(unsup_res, LspImpactedTestsRenderer(fake_agent, 350)).represent()
+    assert "All seeds unsupported" in rendered

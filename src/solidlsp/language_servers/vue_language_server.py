@@ -547,6 +547,30 @@ class VueLanguageServer(SolidLanguageServer):
         )
 
     @override
+    def supports_document_formatting(self) -> bool:
+        return super().supports_document_formatting() or (self._ts_server is not None and self._ts_server.supports_document_formatting())
+
+    @override
+    def supports_document_range_formatting(self) -> bool:
+        return super().supports_document_range_formatting() or (
+            self._ts_server is not None and self._ts_server.supports_document_range_formatting()
+        )
+
+    @override
+    def supports_code_actions(self) -> bool:
+        return super().supports_code_actions() or (self._ts_server is not None and self._ts_server.supports_code_actions())
+
+    @override
+    def supports_call_hierarchy(self) -> bool | None:
+        primary = super().supports_call_hierarchy()
+        secondary = self._ts_server.supports_call_hierarchy() if self._ts_server is not None else False
+        if primary is True or secondary is True:
+            return True
+        if primary is False and secondary is False:
+            return False
+        return None
+
+    @override
     def request_code_actions(
         self,
         relative_file_path: str,
@@ -556,7 +580,7 @@ class VueLanguageServer(SolidLanguageServer):
         only_kinds: Sequence[str] | None = None,
     ) -> list[CodeActionItem]:
         self._ensure_ls_operational()
-        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
+        if self._ts_server is not None:
             return self._ts_server.request_code_actions(
                 relative_file_path,
                 start_line=start_line,
@@ -575,7 +599,7 @@ class VueLanguageServer(SolidLanguageServer):
         self._ensure_ls_operational()
         if (
             self._ts_server is not None
-            and (relative_file_path is None or self._is_typescript_file(relative_file_path))
+            and relative_file_path is not None
             and self._ts_server.server_started
             and self._ts_server._supports_code_action_resolve()
         ):
@@ -587,7 +611,7 @@ class VueLanguageServer(SolidLanguageServer):
         self, relative_file_path: str, line: int, column: int
     ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
         self._ensure_ls_operational()
-        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
+        if self._ts_server is not None:
             return self._ts_server.request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
         return super().request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
 
@@ -596,7 +620,7 @@ class VueLanguageServer(SolidLanguageServer):
         self, relative_file_path: str, line: int, column: int
     ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
         self._ensure_ls_operational()
-        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
+        if self._ts_server is not None:
             return self._ts_server.request_call_hierarchy_incoming_calls(relative_file_path, line, column)
         return super().request_call_hierarchy_incoming_calls(relative_file_path, line, column)
 

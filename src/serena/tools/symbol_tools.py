@@ -879,8 +879,14 @@ class FindImpactedTestsTool(Tool, ToolMarkerSymbolicRead, ToolMarkerOptional, Ls
         :return: structured JSON summary of impacted tests, completeness status, frontier gaps, and
             process-isolated suggested command.
         """
-        sanitized_paths = [self._sanitize_input_param(p) for p in relative_paths] if isinstance(relative_paths, list) else relative_paths
-        sanitized_names = [self._sanitize_input_param(n) for n in name_paths] if isinstance(name_paths, list) else name_paths
+        sanitized_paths = (
+            [self._sanitize_input_param(p) if isinstance(p, str) else p for p in relative_paths]
+            if isinstance(relative_paths, list)
+            else relative_paths
+        )
+        sanitized_names = (
+            [self._sanitize_input_param(n) if isinstance(n, str) else n for n in name_paths] if isinstance(name_paths, list) else name_paths
+        )
         return (
             self._api()
             .find_impacted_tests(

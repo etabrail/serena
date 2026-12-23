@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -52,7 +53,7 @@ def parse_json_payload(answer: str) -> Any:
 
 
 def create_synthetic_workspace(root: Path) -> None:
-    """Create a deterministic synthetic MATLAB workspace exercising all Phase 2 & Phase 3 capabilities."""
+    """Create a deterministic synthetic MATLAB git workspace exercising all Phase 2 & Phase 3 capabilities."""
     root.mkdir(parents=True, exist_ok=True)
     serena_dir = root / ".serena"
     serena_dir.mkdir(exist_ok=True)
@@ -147,23 +148,46 @@ def create_synthetic_workspace(root: Path) -> None:
         encoding="utf-8",
     )
 
-    # 4. Canonical formatting fixture: CRLF + UTF-8 BOM + broken indentation
+    # 4. Canonical formatting fixtures: CRLF + UTF-8 BOM + range formatting
     (root / "messyBom.m").write_bytes(b"\xef\xbb\xbffunction y = messyBom(x)\r\nif x > 0\r\ny = x + 1;\r\nelse\r\ny = 0;\r\nend\r\nend\r\n")
+    (root / "rangeFmt.m").write_text(
+        "function y = rangeFmt(x)\nif x > 0\ny = x + 1;\nend\nif x < 0\ny = x - 1;\nend\nend\n",
+        encoding="utf-8",
+    )
 
-    # 5. Live MLINT (CAN FIX) fixtures (primary + TOCTOU refusal target)
+    # 5. Live MLINT (CAN FIX) fixtures (primary + stale-action refusal target)
     (root / "lintFix.m").write_text("function y = lintFix(x)\n    y = x + 1\nend\n", encoding="utf-8")
-    (root / "lintToctou.m").write_text("function y = lintToctou(x)\n    y = x + 2\nend\n", encoding="utf-8")
+    (root / "lintStale.m").write_text("function y = lintStale(x)\n    y = x + 2\nend\n", encoding="utf-8")
 
-    # 6. Static test-impact fixtures (complete multi-hop + partial on untyped instance method)
+    # 6. Static test-impact fixtures (complete multi-hop, arguments block inside TestCase, functiontests, untyped partial)
     (root / "helper.m").write_text("function y = helper(x)\n    y = x + 1;\nend\n", encoding="utf-8")
     (root / "wrapper.m").write_text("function y = wrapper(x)\n    y = helper(x) * 2;\nend\n", encoding="utf-8")
     (root / "WrapperTest.m").write_text(
         "classdef WrapperTest < matlab.unittest.TestCase\n"
         "    methods (Test)\n"
+        "        function testWithArgs(testCase)\n"
+        "            arguments\n"
+        "                testCase (1,1) WrapperTest\n"
+        "            end\n"
+        "            testCase.verifyTrue(true);\n"
+        "        end\n"
         "        function testWrapper(testCase)\n"
         "            testCase.verifyEqual(wrapper(2), 6);\n"
         "        end\n"
         "    end\n"
+        "end\n",
+        encoding="utf-8",
+    )
+    (root / "fnHelper.m").write_text("function v = fnHelper()\n    v = 42;\nend\n", encoding="utf-8")
+    (root / "fnSuiteTest.m").write_text(
+        "function tests = fnSuiteTest\n"
+        "    tests = functiontests(localfunctions);\n"
+        "end\n"
+        "function setupOnce(testCase)\n"
+        "    testCase.TestData.val = fnHelper();\n"
+        "end\n"
+        "function testValue(testCase)\n"
+        "    verifyEqual(testCase, testCase.TestData.val, 42);\n"
         "end\n",
         encoding="utf-8",
     )
@@ -195,6 +219,14 @@ def create_synthetic_workspace(root: Path) -> None:
         "end\n",
         encoding="utf-8",
     )
+
+    # Initialize git repo so from_git_diff=True is exercised end-to-end
+    (root / ".gitignore").write_text(".serena/\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(root), "init", "-q"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.email", "qual@example.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.name", "Qual Runner"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(root), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "initial"], check=True, capture_output=True)
 
 
 class CapabilityRunner:
@@ -261,7 +293,7 @@ class CapabilityRunner:
         require(allowed_subs == ["AllowedSub"], f"Expected AllowedSubclasses ['AllowedSub'], got {allowed_subs}")
         self.record["checks"]["type_hierarchy"] = "passed"
 
-        # 2. arguments (Output) + Name-Value struct (omitted positional, Repeating, struct(a=1))
+        # 2. arguments (Output) + Name-Value struct (omitted positional, Repeating, struct(a=1)) with cross-file assertions
         out_txt, _ = await self.call(
             "find_outgoing_calls", relative_path="runWorkflow.m", caller_kind="name", name_path="runWorkflow", require_complete=True
         )
@@ -279,16 +311,46 @@ class CapabilityRunner:
             require_complete=True,
         )
         opts_json = parse_json_payload(opts_txt)
-        require(opts_json["status"] == "complete" and "Tol" in opts_json["fields"] and "MaxIter" in opts_json["fields"], str(opts_json))
+        require(opts_json["status"] == "complete", str(opts_json))
+        tol_node = opts_json["fields"]["Tol"]
+        max_iter_node = opts_json["fields"]["MaxIter"]
+        # Both callers override Tol (struct(Tol=1e-4) + runSolver(Tol=1e-5) omitted-positional NV -> 2 producers);
+        # neither overrides MaxIter (arguments default -> 1 producer).
+        require(
+            tol_node["producer_count"] == 2 and tol_node["reader_count"] == 1,
+            f"Expected cross-file Tol producers==2 / readers==1: {tol_node}",
+        )
+        require(
+            max_iter_node["producer_count"] == 1 and max_iter_node["reader_count"] == 1,
+            f"Expected default MaxIter producers==1 / readers==1: {max_iter_node}",
+        )
+
+        # Verify omitted-positional NV call `runSolver(Tol=1e-5)` links cross-file to `runSolver.m`
+        omitted_nv_txt, _ = await self.call(
+            "find_field_path_usages",
+            relative_path="callSolver.m",
+            regex=r"runSolver\((Tol)=1e-5\)",
+            require_complete=True,
+        )
+        omitted_nv_json = parse_json_payload(omitted_nv_txt)
+        require(omitted_nv_json["status"] == "complete", str(omitted_nv_json))
+        require("runSolver.m" in omitted_nv_json["readers"]["by_file"], f"Expected omitted-positional NV reader: {omitted_nv_json}")
 
         rep_txt, _ = await self.call(
             "get_struct_shape", relative_path="runRepeat.m", regex=r"function out = runRepeat\(varargin, (opts)\)", site_mode="counts"
         )
         rep_json = parse_json_payload(rep_txt)
-        require("Scale" in rep_json["fields"], f"Expected Scale in runRepeat opts: {rep_json}")
+        scale_node = rep_json["fields"]["Scale"]
+        require(
+            scale_node["producer_count"] >= 1 and scale_node["reader_count"] == 1,
+            f"Expected Scale producers>=1 / readers==1: {scale_node}",
+        )
+        rep_usage_txt, _ = await self.call("find_field_path_usages", relative_path="callRepeat.m", regex=r"runRepeat\(1, 2, (Scale)=3\)")
+        rep_usage_json = parse_json_payload(rep_usage_txt)
+        require("runRepeat.m" in rep_usage_json["readers"]["by_file"], f"Expected repeating NV reader: {rep_usage_json}")
         self.record["checks"]["arguments_blocks"] = "passed"
 
-        # 7a. Snapshot-keyed cache reuse latency check (warm repeat + cross-file query on unchanged snapshot)
+        # 7. Snapshot-keyed cache reuse latency check (warm repeat + cross-file query on unchanged snapshot)
         _, warm_shape_s = await self.call(
             "get_struct_shape",
             relative_path="runSolver.m",
@@ -301,6 +363,7 @@ class CapabilityRunner:
         )
         usage_json = parse_json_payload(usage_txt)
         require(usage_json["status"] == "complete", str(usage_json))
+        require("runSolver.m" in usage_json["readers"]["by_file"], f"Expected cross-file reader in runSolver.m: {usage_json}")
         require(warm_shape_s < 0.5, f"Warm repeat get_struct_shape too slow: {warm_shape_s}s (cold={cold_shape_s}s)")
         require(warm_cross_s < 0.5, f"Warm cross-file find_field_path_usages too slow: {warm_cross_s}s")
         self.record["checks"]["snapshot_cache"] = {
@@ -351,7 +414,6 @@ class CapabilityRunner:
         require("deep" in trunc_audit.get("skipped_partial_paths", []), f"Expected 'deep' in skipped_partial_paths: {trunc_audit}")
         require(not any(f["kind"] == "dead_write" and f["path"] == "deep" for f in trunc_audit["findings"]), str(trunc_audit))
 
-        # Compact/flat budget fallback retains contract_audit
         flat_txt, _ = await self.call(
             "get_struct_shape",
             relative_path="auditFlow.m",
@@ -365,7 +427,7 @@ class CapabilityRunner:
         require("contract_audit" in flat_txt or "audit=" in flat_txt, f"Audit dropped under tight budget: {flat_txt}")
         self.record["checks"]["struct_contract_audit"] = "passed"
 
-        # 6. Static test-impact selection (run BEFORE mutating files on disk so workspace is clean)
+        # 6. Static test-impact selection (TestCase after arguments block, functiontests setupOnce, partial Worker.m, from_git_diff)
         imp_ok_txt, _ = await self.call("find_impacted_tests", relative_paths=["helper.m"], require_complete=True)
         imp_ok = parse_json_payload(imp_ok_txt)
         require(imp_ok["status"] == "complete", str(imp_ok))
@@ -374,7 +436,16 @@ class CapabilityRunner:
             == [("WrapperTest.m", "WrapperTest/testWrapper")],
             str(imp_ok),
         )
-        require("ProcedureName" in imp_ok.get("suggested_command", ""), str(imp_ok))
+        cmd = imp_ok.get("suggested_command", "")
+        require("assertSuccess(runtests(" in cmd and "ProcedureName" in cmd, str(imp_ok))
+
+        # functiontests(localfunctions) setupOnce hook detection
+        imp_fn_txt, _ = await self.call("find_impacted_tests", relative_paths=["fnHelper.m"], require_complete=True)
+        imp_fn = parse_json_payload(imp_fn_txt)
+        require(imp_fn["status"] == "complete", str(imp_fn))
+        require(
+            any(t["relative_path"] == "fnSuiteTest.m" and t["test_kind"] == "function_test" for t in imp_fn["impacted_tests"]), str(imp_fn)
+        )
 
         imp_partial_txt, _ = await self.call("find_impacted_tests", relative_paths=["Worker.m"])
         imp_partial = parse_json_payload(imp_partial_txt)
@@ -384,9 +455,16 @@ class CapabilityRunner:
 
         imp_strict_err, _ = await self.call("find_impacted_tests", relative_paths=["Worker.m"], require_complete=True, allow_error=True)
         require("IncompleteCoverageError" in imp_strict_err or "coverage is partial" in imp_strict_err, imp_strict_err[:300])
+
+        # from_git_diff=True on a clean tracked edit to helper.m
+        (project / "helper.m").write_text("function y = helper(x)\n    y = x + 2;\nend\n", encoding="utf-8")
+        imp_git_txt, _ = await self.call("find_impacted_tests", from_git_diff=True, require_complete=True)
+        imp_git = parse_json_payload(imp_git_txt)
+        require(imp_git["status"] == "complete", str(imp_git))
+        require(any(t["relative_path"] == "WrapperTest.m" for t in imp_git["impacted_tests"]), str(imp_git))
         self.record["checks"]["find_impacted_tests"] = "passed"
 
-        # 4. Canonical formatting: dry-run, apply preserving CRLF + single UTF-8 BOM, zero-write no-op
+        # 4. Canonical formatting: dry-run, apply preserving CRLF + single UTF-8 BOM + real indentation, no-op, and range formatting
         messy_path = project / "messyBom.m"
         orig_bytes = messy_path.read_bytes()
         fmt_dry_txt, _ = await self.call("format_file", relative_path="messyBom.m", dry_run=True)
@@ -399,12 +477,22 @@ class CapabilityRunner:
         require(new_bytes.startswith(b"\xef\xbb\xbf"), "UTF-8 BOM was lost!")
         require(not new_bytes.startswith(b"\xef\xbb\xbf\xef\xbb\xbf"), "Double UTF-8 BOM written!")
         require(b"\r\n" in new_bytes and b"\n" not in new_bytes.replace(b"\r\n", b""), f"CRLF not preserved: {new_bytes!r}")
+        require(b"    y = x + 1;\r\n" in new_bytes, f"Expected formatted indentation in messyBom.m: {new_bytes!r}")
 
         fmt_noop_txt, _ = await self.call("format_file", relative_path="messyBom.m", dry_run=False)
         require("No formatting changes needed" in fmt_noop_txt, fmt_noop_txt[:400])
+
+        # Range formatting: format lines 1..3 only, leaving lines 4..6 untouched
+        range_path = project / "rangeFmt.m"
+        range_txt, _ = await self.call("format_file", relative_path="rangeFmt.m", start_line=1, end_line=3, dry_run=False)
+        require("Formatted 'rangeFmt.m'" in range_txt, range_txt[:400])
+        range_after = range_path.read_text(encoding="utf-8")
+        require(
+            "    y = x + 1;\n" in range_after and "\ny = x - 1;\n" in range_after, f"Range formatting bled outside 1..3: {range_after!r}"
+        )
         self.record["checks"]["format_file"] = "passed"
 
-        # 5. Live MLINT quick-fix: get_code_actions, dry-run, apply, and TOCTOU refusal
+        # 5. Live MLINT quick-fix: get_code_actions, dry-run, apply, and stale action refusal
         ca_txt, _ = await self.call("get_code_actions", relative_path="lintFix.m", start_line=1, end_line=1)
         ca_list = parse_json_payload(ca_txt)
         applicable = [a for a in ca_list if a["is_applicable_edit"]]
@@ -425,23 +513,33 @@ class CapabilityRunner:
         require("Applied code action" in ca_apply_txt, ca_apply_txt[:400])
         require("y = x + 1;" in lint_path.read_text(encoding="utf-8"), lint_path.read_text(encoding="utf-8"))
 
-        # TOCTOU check: fetch action_id for lintToctou.m, modify file externally, ensure apply refuses cleanly
-        toc_txt, _ = await self.call("get_code_actions", relative_path="lintToctou.m", start_line=1, end_line=1)
-        toc_actions = [a for a in parse_json_payload(toc_txt) if a["is_applicable_edit"]]
-        require(bool(toc_actions), f"Expected MLINT action on lintToctou.m: {toc_txt}")
-        toc_id = toc_actions[0]["action_id"]
-        toc_path = project / "lintToctou.m"
-        mutated_text = "function y = lintToctou(x)\n    y = x + 99;\nend\n"
-        toc_path.write_text(mutated_text, encoding="utf-8")
-        toc_err, _ = await self.call(
-            "apply_code_action", relative_path="lintToctou.m", action_id=toc_id, start_line=1, end_line=1, allow_error=True
+        # Stale action_id refusal: fetch action_id for lintStale.m, modify file externally, ensure refusal with exact message
+        stale_txt, _ = await self.call("get_code_actions", relative_path="lintStale.m", start_line=1, end_line=1)
+        stale_actions = [a for a in parse_json_payload(stale_txt) if a["is_applicable_edit"]]
+        require(bool(stale_actions), f"Expected MLINT action on lintStale.m: {stale_txt}")
+        stale_id = stale_actions[0]["action_id"]
+        stale_path = project / "lintStale.m"
+        mutated_text = "function y = lintStale(x)\n    y = x + 99;\nend\n"
+        stale_path.write_text(mutated_text, encoding="utf-8")
+        stale_err, _ = await self.call(
+            "apply_code_action", relative_path="lintStale.m", action_id=stale_id, start_line=1, end_line=1, allow_error=True
         )
-        require(
-            "No code action matching" in toc_err or "changed on disk" in toc_err or "Error" in toc_err or "ValueError" in toc_err,
-            f"Expected stale action refusal, got: {toc_err[:300]}",
-        )
-        require(toc_path.read_text(encoding="utf-8") == mutated_text, "Stale code action corrupted modified file!")
+        require("No code action matched" in stale_err, f"Expected exact 'No code action matched' refusal, got: {stale_err[:300]}")
+        require(stale_path.read_text(encoding="utf-8") == mutated_text, "Stale code action corrupted modified file!")
         self.record["checks"]["code_actions"] = "passed"
+
+
+def _resolve_profile(args: argparse.Namespace) -> Profile:
+    if args.profile is not None:
+        return Profile.load(args.profile.resolve())
+    if args.candidate:
+        return Profile.load(args.store / "releases" / args.candidate / "profile.json")
+    active_file = args.store / "active.json"
+    require(active_file.is_file(), f"No active release file found at {active_file}")
+    active_data = json.loads(active_file.read_text(encoding="utf-8"))
+    active_name = active_data.get("active")
+    require(isinstance(active_name, str) and bool(active_name), f"Invalid active.json: {active_data}")
+    return Profile.load(args.store / "releases" / active_name / "profile.json")
 
 
 async def run_interface(args: argparse.Namespace, interface: str, output_dir: Path) -> dict[str, Any]:
@@ -501,30 +599,39 @@ async def run_interface(args: argparse.Namespace, interface: str, output_dir: Pa
                 env=env,
             )
         else:
-            profile_path = (
-                args.profile.resolve()
-                if args.profile is not None
-                else (args.store / "releases" / args.candidate / "profile.json" if args.candidate else None)
-            )
-            profile = Profile.load(profile_path) if profile_path is not None else Profile.load(args.store / "active.json")
+            profile = _resolve_profile(args)
             profile.create_home(home)
-            selector = ["--candidate", profile.name] if (args.candidate or args.profile) else []
-            params = StdioServerParameters(
-                command=sys.executable,
-                args=[
-                    str(args.store / "launch.py"),
-                    "--store",
-                    str(args.store),
-                    "launch",
-                    *selector,
-                    "--probe-home",
-                    str(home),
-                    "--",
-                    *common_opts,
-                ],
-                cwd=project,
-                env=dict(os.environ, PYTHONIOENCODING="utf-8"),
-            )
+            if args.profile is not None:
+                # Launch the explicitly pinned profile directly instead of re-resolving via --store
+                env = os.environ.copy()
+                env.pop("PYTHONPATH", None)
+                env["PYTHONIOENCODING"] = "utf-8"
+                env["SERENA_HOME"] = str(home)
+                env["PATH"] = str(Path(profile.node).parent) + os.pathsep + env.get("PATH", "")
+                params = StdioServerParameters(
+                    command=profile.launcher,
+                    args=["start-mcp-server", *common_opts],
+                    cwd=project,
+                    env=env,
+                )
+            else:
+                selector = ["--candidate", profile.name] if args.candidate else []
+                params = StdioServerParameters(
+                    command=sys.executable,
+                    args=[
+                        str(args.store / "launch.py"),
+                        "--store",
+                        str(args.store),
+                        "launch",
+                        *selector,
+                        "--probe-home",
+                        str(home),
+                        "--",
+                        *common_opts,
+                    ],
+                    cwd=project,
+                    env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+                )
 
         logfile = output_dir / f"{interface}-capability.log"
         started = time.perf_counter()
@@ -537,6 +644,10 @@ async def run_interface(args: argparse.Namespace, interface: str, output_dir: Pa
                     await runner.run_all(project)
         record["elapsed_seconds"] = round(time.perf_counter() - started, 3)
         record["status"] = "passed"
+    except BaseException as exc:
+        while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+            exc = exc.exceptions[0]
+        record["error"] = f"{type(exc).__name__}: {exc}"
     finally:
         shutil.rmtree(temp_root, ignore_errors=True)
     return record
@@ -545,7 +656,7 @@ async def run_interface(args: argparse.Namespace, interface: str, output_dir: Pa
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--store", type=Path, default=Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "SerenaMatlab")
-    parser.add_argument("--candidate", help="Staged candidate release name (e.g. r12-v54).")
+    parser.add_argument("--candidate", help="Staged candidate release name (e.g. r13-v54).")
     parser.add_argument("--profile", type=Path, help="Explicit release profile.json path.")
     parser.add_argument("--server", type=Path, help="Development MATLAB-language-server repo root (bypasses staged store).")
     parser.add_argument("--matlab", type=Path, help="MATLAB installation root (when using --server).")

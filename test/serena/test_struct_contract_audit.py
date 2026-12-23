@@ -315,3 +315,18 @@ def test_audit_contract_renderer_preserves_audit_on_flat_fallback() -> None:
     summary_renderer = LspStructShapeRenderer(fake_agent, max_answer_chars=200)
     summary = LspStructShape(shape, summary_renderer, audit_contract=True).represent()
     assert "audit=complete[1]" in summary
+
+    # M6: partial StructShapeResult tight budget fallback also preserves audit=partial[N]
+    partial_shape = StructShapeResult(
+        coverage=FieldAnalysisCoverage(causes=(FieldCoverageCause(kind="analysis_incomplete", affects=("consumed",)),)),
+        unresolved_candidate_count=1,
+        unresolved_candidates_received=0,
+        site_mode="counts",
+        max_depth=4,
+        field_count=len(fields),
+        fields=fields,
+    )
+    partial_summary = LspStructShape(
+        partial_shape, LspStructShapeRenderer(fake_agent, max_answer_chars=240), audit_contract=True
+    ).represent()
+    assert "audit=partial[" in partial_summary

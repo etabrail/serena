@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Generic, Literal, NotRequired, Self, TypedDict, TypeVar
+from urllib.parse import urlparse
 
 from sensai.util.string import ToStringMixin
 
@@ -1634,6 +1635,7 @@ class LanguageServerSymbolRetriever:
             )
             if (
                 not result.symbols
+                and result.coverage.status != "unsupported"
                 and symbol.symbol_kind in (SymbolKind.Class, SymbolKind.Interface)
                 and not lang_server.supports_class_implementation_request()
             ):
@@ -2026,14 +2028,39 @@ class LanguageServerSymbolRetriever:
         return self._find_outgoing_calls_via_call_hierarchy(lang_server, relative_file_path, name_path)
 
     @staticmethod
-    def _lsp_range_to_navigation_range(raw_range: lsp_types.Range | ls_types.Range) -> NavigationRange:
-        start = raw_range["start"]
-        end = raw_range["end"]
-        start_pos = NavigationPosition(line=max(0, int(start["line"])), character=max(0, int(start["character"])))
-        end_pos = NavigationPosition(line=max(0, int(end["line"])), character=max(0, int(end["character"])))
+    def _try_lsp_range_to_navigation_range(raw_range: Any) -> NavigationRange | None:
+        if not isinstance(raw_range, dict):
+            return None
+        start = raw_range.get("start")
+        end = raw_range.get("end")
+        if not isinstance(start, dict) or not isinstance(end, dict):
+            return None
+        sl, sc = start.get("line"), start.get("character")
+        el, ec = end.get("line"), end.get("character")
+        if any(not isinstance(v, int) or isinstance(v, bool) for v in (sl, sc, el, ec)):
+            return None
+        assert isinstance(sl, int) and isinstance(sc, int) and isinstance(el, int) and isinstance(ec, int)
+        start_pos = NavigationPosition(line=max(0, sl), character=max(0, sc))
+        end_pos = NavigationPosition(line=max(0, el), character=max(0, ec))
         if (start_pos.line, start_pos.character) > (end_pos.line, end_pos.character):
             end_pos = start_pos
         return NavigationRange(start=start_pos, end=end_pos)
+
+    @staticmethod
+    def _lsp_range_to_navigation_range(raw_range: lsp_types.Range | ls_types.Range) -> NavigationRange:
+        parsed = LanguageServerSymbolRetriever._try_lsp_range_to_navigation_range(raw_range)
+        if parsed is None:
+            return NavigationRange(start=NavigationPosition(line=0, character=0), end=NavigationPosition(line=0, character=0))
+        return parsed
+
+    @staticmethod
+    def _parse_symbol_kind_safe(raw_kind: Any) -> SymbolKind:
+        if isinstance(raw_kind, int) and not isinstance(raw_kind, bool):
+            try:
+                return SymbolKind(raw_kind)
+            except ValueError:
+                return SymbolKind.Unknown
+        return SymbolKind.Unknown
 
     @staticmethod
     def _symbol_kind_to_caller_kind(kind: SymbolKind) -> OutgoingCallerKind:
@@ -2081,16 +2108,23 @@ class LanguageServerSymbolRetriever:
         relative_path: str,
         abs_path: str,
         fallback_name_path: str | None = None,
-    ) -> NavigationEntity:
-        uri = item.get("uri") or Path(abs_path).as_uri()
-        raw_range = item["range"]
-        raw_sel = item.get("selectionRange") or raw_range
-        nav_range = self._lsp_range_to_navigation_range(raw_range)
-        nav_sel = self._lsp_range_to_navigation_range(raw_sel)
-        symbol_kind = SymbolKind(item["kind"])
-        name = item["name"]
+    ) -> NavigationEntity | None:
+        raw_uri = item.get("uri")
+        uri = raw_uri.strip() if isinstance(raw_uri, str) and raw_uri.strip() else Path(abs_path).as_uri()
+        nav_range = self._try_lsp_range_to_navigation_range(item.get("range"))
+        nav_sel = self._try_lsp_range_to_navigation_range(item.get("selectionRange")) or nav_range
+        if nav_range is None:
+            nav_range = nav_sel
+        if nav_range is None or nav_sel is None:
+            return None
+        symbol_kind = self._parse_symbol_kind_safe(item.get("kind"))
+        raw_name = item.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            return None
+        name = raw_name.strip()
         name_path = fallback_name_path or name
-        container_name = str(item.get("detail") or "")
+        raw_detail = item.get("detail")
+        container_name = raw_detail.strip() if isinstance(raw_detail, str) else ""
 
         # enrich name_path from the server's document symbol when available
         try:
@@ -2130,6 +2164,65 @@ class LanguageServerSymbolRetriever:
             qualified_name=name_path,
         )
 
+    _VIRTUAL_DROPPED_SCHEMES: frozenset[str] = frozenset({"untitled", "vscode-notebook-cell", "rust-analyzer-diagnostics-view", "output"})
+
+    def _classify_call_hierarchy_file_uri(
+        self,
+        lang_server: SolidLanguageServer,
+        target_uri: str,
+        workspace_roots_real: list[tuple[Path, str]],
+        repo_real: Path,
+    ) -> tuple[Literal["workspace", "external", "dropped"], str | None, str | None, str | None]:
+        """
+        Classify a ``file://`` URI from LSP Call Hierarchy using ``realpath`` and project trust boundaries.
+
+        Returns ``(kind, relative_path, abs_path, drop_reason)``.
+        """
+        try:
+            lexical_abs = os.path.abspath(PathUtils.uri_to_path(target_uri))
+        except (ValueError, OSError):
+            return ("dropped", None, None, "invalid_item")
+
+        lexical_path = Path(lexical_abs)
+        real_abs = os.path.realpath(lexical_abs)
+        real_path = Path(real_abs)
+
+        # Check lexical containment in repo_root first so symlink escapes inside repo_root are caught cleanly
+        repo_lexical = Path(os.path.abspath(lang_server.repository_root_path))
+        in_repo_lexically = lexical_path.is_relative_to(repo_lexical) or real_path.is_relative_to(repo_real)
+
+        # Match against realpath-canonicalized primary and additional workspace roots
+        matched_root: tuple[Path, str] | None = None
+        for root_real, root_base in workspace_roots_real:
+            if real_path.is_relative_to(root_real):
+                matched_root = (root_real, root_base)
+                break
+
+        if in_repo_lexically and matched_root is None:
+            # Symlink inside the repository pointing outside the workspace trust boundary
+            return ("dropped", None, None, "outside_repository")
+
+        if matched_root is not None:
+            root_real, _root_base = matched_root
+            if root_real == repo_real and not self.project.is_path_in_project(real_abs):
+                return ("dropped", None, None, "outside_repository")
+            target_rel = (
+                os.path.relpath(real_abs, str(repo_real)).replace("\\", "/")
+                if root_real == repo_real
+                else os.path.relpath(real_abs, str(root_real)).replace("\\", "/")
+            )
+            # Check ignore rules BEFORE os.path.isfile so non-existent ignored paths never leak as external
+            is_file_flag = os.path.isfile(real_abs) if os.path.exists(real_abs) else True
+            if (root_real == repo_real and self.project.is_ignored_path(target_rel, is_file=is_file_flag)) or lang_server.is_ignored_path(
+                target_rel
+            ):
+                return ("dropped", None, None, "ignored_path")
+            if not os.path.isfile(real_abs):
+                return ("dropped", None, None, "nonexistent_path")
+            return ("workspace", target_rel, real_abs, None)
+
+        return ("external", None, lexical_abs, None)
+
     def _find_outgoing_calls_via_call_hierarchy(
         self,
         lang_server: SolidLanguageServer,
@@ -2140,14 +2233,24 @@ class LanguageServerSymbolRetriever:
         Best-effort multi-language depth-1 outgoing calls via LSP 3.17
         ``textDocument/prepareCallHierarchy`` + ``callHierarchy/outgoingCalls``.
         """
+        repo_real = Path(os.path.realpath(lang_server.repository_root_path))
+        caller_candidate_abs = os.path.abspath(os.path.join(lang_server.repository_root_path, relative_file_path))
+        if os.path.isdir(caller_candidate_abs):
+            raise ValueError(f"relative_path must be a file, not a directory: {relative_file_path!r}")
+        if not os.path.isfile(caller_candidate_abs):
+            raise FileNotFoundError(f"File not found: {relative_file_path!r}")
+        if self.project.is_ignored_path(relative_file_path, is_file=True) or lang_server.is_ignored_path(relative_file_path):
+            raise ValueError(f"Refusing to analyze ignored path: {relative_file_path!r}")
+
         caller_symbol = self.find_unique(name_path, substring_matching=False, within_relative_path=relative_file_path)
         if not caller_symbol.location.has_position_in_file():
             raise ValueError(f"Symbol {name_path!r} in {relative_file_path!r} lacks a valid file position.")
         assert caller_symbol.location.line is not None
         assert caller_symbol.location.column is not None
+        effective_rel_path = caller_symbol.location.relative_path or relative_file_path
 
         prepared_item, ch_edges, supported = lang_server.request_call_hierarchy_outgoing_calls(
-            relative_file_path,
+            effective_rel_path,
             caller_symbol.location.line,
             caller_symbol.location.column,
         )
@@ -2158,76 +2261,106 @@ class LanguageServerSymbolRetriever:
                     "(LSP textDocument/prepareCallHierarchy is unavailable)."
                 ),
             )
-
-        repo_root = os.path.abspath(lang_server.repository_root_path)
-        caller_abs = os.path.abspath(os.path.join(repo_root, relative_file_path))
-        caller_uri = Path(caller_abs).as_uri()
-        if prepared_item is not None:
-            caller_entity = self._build_entity_from_call_hierarchy_item(
-                lang_server,
-                prepared_item,
-                relative_path=relative_file_path,
-                abs_path=caller_abs,
-                fallback_name_path=caller_symbol.get_name_path(),
+        if prepared_item is None:
+            return AuthoritativeOutgoingResult(
+                unsupported_reason=(
+                    f"Language server '{lang_server.language_id}' did not prepare a callable call-hierarchy item "
+                    f"for {name_path!r} in {effective_rel_path!r}."
+                ),
             )
-        else:
-            sym_range = caller_symbol.symbol_root.get("range") or caller_symbol.symbol_root["location"]["range"]
-            sel_range = caller_symbol.symbol_root.get("selectionRange") or sym_range
-            caller_parent = caller_symbol.get_parent()
-            caller_entity = NavigationEntity(
-                id=f"ch:{relative_file_path}:{caller_symbol.location.line}:{caller_symbol.location.column}:{caller_symbol.name}",
-                entity_kind="symbol",
-                uri=caller_uri,
-                relative_path=relative_file_path,
-                absolute_path=caller_abs,
-                name=caller_symbol.name,
-                name_path=caller_symbol.get_name_path(),
-                container_name=caller_parent.get_name_path() if caller_parent is not None else "",
-                symbol_kind=caller_symbol.symbol_kind,
-                range=self._lsp_range_to_navigation_range(sym_range),
-                selection_range=self._lsp_range_to_navigation_range(sel_range),
-                source_snapshot=self._build_snapshot_for_workspace_file(relative_file_path, caller_abs, caller_uri),
-                qualified_name=caller_symbol.get_name_path(),
+
+        workspace_roots_real: list[tuple[Path, str]] = [(repo_real, str(repo_real))]
+        extra_roots = getattr(lang_server, "_abs_workspace_folders_all", None) or ()
+        for extra in extra_roots:
+            extra_real = Path(os.path.realpath(str(extra)))
+            if extra_real != repo_real and all(r != extra_real for r, _ in workspace_roots_real):
+                workspace_roots_real.append((extra_real, str(extra_real)))
+
+        # Resolve caller entity's true path from prepared_item URI (handles cross-file prepared items safely)
+        caller_rel = effective_rel_path
+        caller_abs = os.path.realpath(os.path.join(lang_server.repository_root_path, effective_rel_path))
+        raw_prep_uri = prepared_item.get("uri")
+        if isinstance(raw_prep_uri, str) and urlparse(raw_prep_uri.strip()).scheme.lower() == "file":
+            cls_kind, prep_rel, prep_abs, _drop = self._classify_call_hierarchy_file_uri(
+                lang_server, raw_prep_uri.strip(), workspace_roots_real, repo_real
+            )
+            if cls_kind == "workspace" and prep_rel is not None and prep_abs is not None:
+                caller_rel = prep_rel
+                caller_abs = prep_abs
+
+        caller_entity = self._build_entity_from_call_hierarchy_item(
+            lang_server,
+            prepared_item,
+            relative_path=caller_rel,
+            abs_path=caller_abs,
+            fallback_name_path=caller_symbol.get_name_path(),
+        )
+        if caller_entity is None:
+            return AuthoritativeOutgoingResult(
+                unsupported_reason=(
+                    f"Language server '{lang_server.language_id}' returned a malformed call-hierarchy item "
+                    f"for {name_path!r} in {effective_rel_path!r}."
+                ),
             )
 
         dropped: list[NavigationDroppedLocation] = []
         edges_by_range: OrderedDict[tuple[int, int, int, int], tuple[NavigationRange, str, list[CallEdge]]] = OrderedDict()
+        fallback_sites: list[ResolvedCallSite] = []
+        seen_site_edges: set[tuple[tuple[int, int, int, int] | None, CallEdge]] = set()
 
         for ch_edge in ch_edges:
             target_item = ch_edge.item
-            target_uri = target_item.get("uri")
-            target_name = target_item.get("name") or "<unknown>"
-            target_kind = SymbolKind(target_item["kind"])
-            if not isinstance(target_uri, str) or not target_uri:
+            if not isinstance(target_item, dict):
                 dropped.append(NavigationDroppedLocation(uri="", path=None, reason="invalid_item"))
                 continue
+            raw_uri = target_item.get("uri")
+            if not isinstance(raw_uri, str) or not raw_uri.strip():
+                dropped.append(NavigationDroppedLocation(uri="", path=None, reason="invalid_item"))
+                continue
+            target_uri = raw_uri.strip()
+            raw_name = target_item.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                dropped.append(NavigationDroppedLocation(uri=target_uri, path=None, reason="invalid_item"))
+                continue
+            target_name = raw_name.strip()
+            target_kind = self._parse_symbol_kind_safe(target_item.get("kind"))
+            scheme = urlparse(target_uri).scheme.lower()
 
             callee: WorkspaceCallee | ExternalNavigationTarget
-            if target_uri.startswith("file://"):
-                target_abs = os.path.abspath(PathUtils.uri_to_path(target_uri))
-                if Path(target_abs).is_relative_to(repo_root) and os.path.isfile(target_abs):
-                    target_rel = os.path.relpath(target_abs, repo_root).replace("\\", "/")
-                    if self.project.is_ignored_path(target_rel) or lang_server.is_ignored_path(target_rel):
-                        dropped.append(NavigationDroppedLocation(uri=target_uri, path=None, reason="ignored_path"))
-                        continue
+            if scheme == "file":
+                cls_kind, target_rel, target_abs, drop_reason = self._classify_call_hierarchy_file_uri(
+                    lang_server, target_uri, workspace_roots_real, repo_real
+                )
+                if cls_kind == "dropped":
+                    dropped.append(NavigationDroppedLocation(uri=target_uri, path=None, reason=drop_reason or "invalid_item"))
+                    continue
+                if cls_kind == "workspace" and target_rel is not None and target_abs is not None:
                     entity = self._build_entity_from_call_hierarchy_item(
                         lang_server,
                         target_item,
                         relative_path=target_rel,
                         abs_path=target_abs,
                     )
+                    if entity is None:
+                        dropped.append(NavigationDroppedLocation(uri=target_uri, path=None, reason="invalid_item"))
+                        continue
                     callee = WorkspaceCallee(entity=entity, kind=self._symbol_kind_to_workspace_target_kind(target_kind))
                 else:
                     detail = target_item.get("detail")
-                    qual = f"{detail}.{target_name}" if isinstance(detail, str) and detail.strip() else target_name
+                    qual = f"{detail.strip()}.{target_name}" if isinstance(detail, str) and detail.strip() else target_name
+                    norm_file_uri = "file://" + target_uri[7:] if target_uri[:7].lower() == "file://" else target_uri
                     callee = FileExternalTarget(
                         qualified_name=qual,
                         kind=self._symbol_kind_to_external_file_kind(target_kind),
-                        uri=target_uri,
+                        uri=norm_file_uri,
                     )
             else:
+                if scheme in self._VIRTUAL_DROPPED_SCHEMES:
+                    dropped.append(NavigationDroppedLocation(uri=target_uri, path=None, reason="outside_repository"))
+                    continue
                 detail = target_item.get("detail")
-                qual = f"{detail}.{target_name}" if isinstance(detail, str) and detail.strip() else target_name
+                base_qual = f"{detail.strip()}.{target_name}" if isinstance(detail, str) and detail.strip() else target_name
+                qual = f"{base_qual} ({target_uri})"
                 meta_kind: Literal["class", "method", "property"] = (
                     "class"
                     if target_kind in (SymbolKind.Class, SymbolKind.Interface, SymbolKind.Struct)
@@ -2242,20 +2375,29 @@ class LanguageServerSymbolRetriever:
                 edge_kind="constructor" if target_kind == SymbolKind.Constructor else "direct_call",
                 is_virtual_dispatch=False,
             )
-            site_ranges = (
-                [self._lsp_range_to_navigation_range(r) for r in ch_edge.from_ranges]
-                if ch_edge.from_ranges
-                else [caller_entity.selection_range]
-            )
-            for nav_r in site_ranges:
+            valid_ranges = [r for raw in ch_edge.from_ranges if (r := self._try_lsp_range_to_navigation_range(raw)) is not None]
+            if not valid_ranges:
+                # Keep empty-fromRanges callees in separate sites so their expressions never overwrite one another
+                dedup_key = (None, call_edge)
+                if dedup_key not in seen_site_edges:
+                    seen_site_edges.add(dedup_key)
+                    fallback_sites.append(ResolvedCallSite(range=caller_entity.selection_range, expression=target_name, edges=(call_edge,)))
+                continue
+
+            for nav_r in valid_ranges:
                 r_key = (nav_r.start.line, nav_r.start.character, nav_r.end.line, nav_r.end.character)
+                dedup_key = (r_key, call_edge)
+                if dedup_key in seen_site_edges:
+                    continue
+                seen_site_edges.add(dedup_key)
                 if r_key not in edges_by_range:
                     edges_by_range[r_key] = (nav_r, target_name, [call_edge])
                 else:
                     edges_by_range[r_key][2].append(call_edge)
 
-        resolved_sites = tuple(
-            ResolvedCallSite(range=nav_r, expression=expr, edges=tuple(edge_list)) for nav_r, expr, edge_list in edges_by_range.values()
+        resolved_sites = (
+            *(ResolvedCallSite(range=nav_r, expression=expr, edges=tuple(edge_list)) for nav_r, expr, edge_list in edges_by_range.values()),
+            *fallback_sites,
         )
         return AuthoritativeOutgoingResult(
             caller=caller_entity,

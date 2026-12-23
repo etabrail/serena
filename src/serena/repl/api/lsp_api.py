@@ -991,7 +991,11 @@ class _FieldAnswer:
         if extra_summary_parts:
             parts.extend(extra_summary_parts)
         warning = self._warning()
-        return _AnalysisAnswer(res.status, warning, tuple(parts), standalone=warning).fit(budget, bodies)
+        standalone = warning
+        if warning is not None and extra_summary_parts:
+            extra_str = ", ".join(extra_summary_parts)
+            standalone = f"{warning[:-1]}, {extra_str})" if warning.endswith(")") else f"{warning} ({extra_str})"
+        return _AnalysisAnswer(res.status, warning, tuple(parts), standalone=standalone).fit(budget, bodies)
 
 
 class _FieldSiteContexts:
@@ -1336,7 +1340,11 @@ class LspApplyCodeActionRenderer(Renderer[LspApplyCodeActionResult]):
             return f"Code action {res.title!r} ({res.action_id}) resulted in no file changes."
         affected_display = ", ".join(res.affected_files) or res.relative_path
         header = (
-            f"Dry-run preview for code action {res.title!r} ({res.action_id}) affecting {affected_display}:"
+            (
+                f"Dry-run preview for code action {res.title!r} ({res.action_id}) affecting {affected_display}:"
+                if res.diff
+                else f"Dry-run preview for code action {res.title!r} ({res.action_id}) affecting {affected_display} (non-text file operation; no textual diff)."
+            )
             if res.dry_run
             else f"Applied code action {res.title!r} ({res.action_id}) to {affected_display}."
         )
@@ -1848,6 +1856,8 @@ class LspImpactedTestsRenderer(Renderer[LspImpactedTests]):
             "impacted_test_files": list(dict.fromkeys(t.relative_path for t in res.impacted_tests)),
             "impacted_tests_count": len(res.impacted_tests),
             "frontier_gaps_count": len(res.frontier_gaps),
+            **({"gap_kinds": dict(sorted(Counter(g.kind for g in res.frontier_gaps).items()))} if res.frontier_gaps else {}),
+            **({"unsupported_reason": res.unsupported_reason} if res.unsupported_reason is not None else {}),
             **({"suggested_command": res.suggested_command} if res.suggested_command is not None else {}),
         }
         yield self._to_json(summary)
@@ -2614,7 +2624,7 @@ class LspApi(FacadeApi):
         else:
             raise ValueError(f"caller_kind must be 'name' or 'script', got {caller_kind!r}.")
 
-        self._get_project().validate_relative_path(relative_path)
+        self._get_project().validate_relative_path(relative_path, require_not_ignored=True)
         self._get_project().ls_sync_file_system_changes()
         symbol_retriever = self._create_symbol_retriever()
         result = symbol_retriever.find_outgoing_calls(
@@ -2657,6 +2667,7 @@ class LspApi(FacadeApi):
         :param exclude_kinds: (optional) list of LSP symbol kinds (integers, i.e. values of `SymbolKind`) to exclude.
         :return: the types related to the given type in the requested direction
         """
+        self._validate_lsp_file_target(relative_path)
         self._get_project().ls_sync_file_system_changes()
 
         symbol_retriever = self._create_symbol_retriever()

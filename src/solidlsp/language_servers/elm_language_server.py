@@ -219,6 +219,15 @@ class ElmLanguageServer(SolidLanguageServer):
         return 1.0
 
     @override
+    def _supports_pull_diagnostics(self) -> bool:
+        return False
+
+    @override
+    def _get_published_diagnostics_wait_timeout(self, pull_diagnostics_failed: bool) -> float:
+        del pull_diagnostics_failed
+        return 10.0
+
+    @override
     def request_text_document_diagnostics(
         self,
         relative_file_path: str,

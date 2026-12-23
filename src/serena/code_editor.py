@@ -2236,6 +2236,20 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             normalized.append(cast(ls_types.TextEdit, copy_edit))
         return normalized
 
+    def _project_relative_if_within(self, abs_path: str) -> str | None:
+        """Return POSIX project-relative path only when ``abs_path`` is contained within ``self.project_root``."""
+        try:
+            proj_real = os.path.realpath(self.project_root)
+            target_real = os.path.realpath(abs_path)
+            if not Path(target_real).is_relative_to(Path(proj_real)):
+                return None
+            rel = os.path.relpath(target_real, proj_real)
+        except ValueError:
+            return None
+        if rel == "." or rel.startswith("..") or os.path.isabs(rel):
+            return None
+        return rel.replace("\\", "/")
+
     def _unified_diff_bytes(
         self,
         display_path: str,
@@ -2248,11 +2262,10 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         orig_text = orig_bytes.decode(self.encoding, errors="replace")
         updated_text = updated_bytes.decode(self.encoding, errors="replace")
         if os.path.isabs(display_path):
-            rel = PathUtils.get_relative_path(display_path, self.project_root)
+            rel = self._project_relative_if_within(display_path)
             if rel is not None:
-                norm_rel = rel.replace("\\", "/")
-                fromfile = f"a/{norm_rel}" if existed_before else "/dev/null"
-                tofile = f"b/{norm_rel}" if exists_after else "/dev/null"
+                fromfile = f"a/{rel}" if existed_before else "/dev/null"
+                tofile = f"b/{rel}" if exists_after else "/dev/null"
             else:
                 norm_abs = display_path.replace("\\", "/")
                 fromfile = norm_abs if existed_before else "/dev/null"
@@ -2270,10 +2283,19 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             )
         )
 
-    def _assert_not_ignored_in_project(self, abs_path: str) -> None:
-        rel = PathUtils.get_relative_path(abs_path, self.project_root)
-        if rel is not None and self.project.is_ignored_path(rel):
+    def _assert_not_ignored_in_project(self, abs_path: str, *, is_file: bool | None = None) -> None:
+        rel = self._project_relative_if_within(abs_path)
+        if rel is None:
+            return
+        eff_is_file = is_file if is_file is not None else (os.path.isfile(abs_path) if os.path.exists(abs_path) else True)
+        if self.project.is_ignored_path(rel, is_file=eff_is_file):
             raise ValueError(f"Refusing to modify ignored project path: {rel!r}")
+        # Also verify every parent directory prefix (e.g. .git/hooks/pre-commit or ignored_dir/new.py)
+        parts = rel.split("/")
+        for depth in range(1, len(parts)):
+            parent_rel = "/".join(parts[:depth])
+            if self.project.is_ignored_path(parent_rel, is_file=False):
+                raise ValueError(f"Refusing to modify path inside ignored project directory: {rel!r}")
 
     def format_file(
         self,
@@ -2447,11 +2469,14 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
 
         ops = self._parse_workspace_edit_ops(selected.workspace_edit, allowed_roots)
         for op in ops:
-            if isinstance(op, self._ParsedTextDocumentEdit | self._ParsedDeleteFile | self._ParsedCreateFile):
+            if isinstance(op, self._ParsedCreateFile):
+                self._assert_not_ignored_in_project(op.abs_path, is_file=True)
+            elif isinstance(op, self._ParsedTextDocumentEdit | self._ParsedDeleteFile):
                 self._assert_not_ignored_in_project(op.abs_path)
             elif isinstance(op, self._ParsedRenameFile):
-                self._assert_not_ignored_in_project(op.old_abs_path)
-                self._assert_not_ignored_in_project(op.new_abs_path)
+                old_is_file = not os.path.isdir(op.old_abs_path) if os.path.exists(op.old_abs_path) else True
+                self._assert_not_ignored_in_project(op.old_abs_path, is_file=old_is_file)
+                self._assert_not_ignored_in_project(op.new_abs_path, is_file=old_is_file)
 
         strip_bom_policy = bool(
             lang_server.strips_utf8_bom_in_document_positions() if hasattr(lang_server, "strips_utf8_bom_in_document_positions") else False
@@ -2462,6 +2487,9 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             strip_bom_policy=strip_bom_policy,
             preserve_uniform_eol=True,
         )
+        # Re-verify every materialized source & destination path (catches recursive directory deletes/renames)
+        for materialized_path in set(sim.display_paths_by_norm.values()):
+            self._assert_not_ignored_in_project(materialized_path, is_file=True)
 
         # verify anchor target has not changed on disk during codeAction/resolve before returning dry-run or committing
         if not os.path.isfile(canonical_target) or os.path.islink(canonical_target):

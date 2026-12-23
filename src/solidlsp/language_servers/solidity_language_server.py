@@ -20,6 +20,7 @@ from solidlsp import ls_types
 from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
 from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, LSPConstants, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
+from solidlsp.ls_utils import PathUtils
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
@@ -338,6 +339,31 @@ class SolidityLanguageServer(SolidLanguageServer):
             log.info("No .sol files found; skipping indexing wait")
 
         log.info("Solidity language server initialization complete")
+
+    @override
+    def _supports_pull_diagnostics(self) -> bool:
+        return False
+
+    @override
+    def _get_published_diagnostics_uri(self, request_uri: str) -> str:
+        # Match SolidityLanguageServer's validation URI normalization for raw published diagnostics
+        rel = PathUtils.get_relative_path(PathUtils.uri_to_path(request_uri), self.repository_root_path)
+        if rel is not None and not PathUtils.has_parent_segment(rel):
+            return self._get_validation_document_uri(rel)
+        return request_uri
+
+    @override
+    def _collect_raw_diagnostics_in_open_session(
+        self,
+        relative_file_path: str,
+        uri: str,
+        published_uri: str,
+        diagnostics_before: int,
+    ) -> list[dict[str, Any]]:
+        del uri, diagnostics_before
+        # Reuse Solidity's synthetic didChange validation trigger so raw published diagnostics are fresh
+        self.request_text_document_diagnostics(relative_file_path)
+        return self._get_cached_raw_published_diagnostics(published_uri) or []
 
     @override
     def request_text_document_diagnostics(

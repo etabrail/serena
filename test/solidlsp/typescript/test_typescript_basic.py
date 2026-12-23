@@ -150,3 +150,27 @@ class TestTypescriptLanguageServer:
                 f"Found malformed symbols: {[format_symbol_for_assert(sym) for sym in malformed_symbols]}",
                 pytrace=False,
             )
+
+    @pytest.mark.parametrize("language_server", [LanguageServerId.TYPESCRIPT], indirect=True)
+    def test_call_hierarchy_outgoing_and_incoming_calls_live(self, language_server: SolidLanguageServer) -> None:
+        """Live LSP 3.17 Call Hierarchy check against real TypeScriptLanguageServer (Phase 3 H12)."""
+        repo_path = get_repo_path(LanguageServerId.TYPESCRIPT)
+        helper_pos = find_identifier_position(repo_path / "index.ts", "helperFunction")
+        assert helper_pos is not None
+        print_pos = find_identifier_position(repo_path / "index.ts", "printValue")
+        assert print_pos is not None
+
+        assert language_server.supports_call_hierarchy() is True
+
+        root_out, out_edges, out_supported = language_server.request_call_hierarchy_outgoing_calls("index.ts", *helper_pos)
+        assert out_supported is True
+        assert root_out is not None and root_out["name"] == "helperFunction"
+        callee_names = {edge.item["name"] for edge in out_edges}
+        assert "printValue" in callee_names, callee_names
+        assert "formatGreeting" in callee_names, callee_names
+
+        root_in, in_edges, in_supported = language_server.request_call_hierarchy_incoming_calls("index.ts", *print_pos)
+        assert in_supported is True
+        assert root_in is not None and root_in["name"] == "printValue"
+        caller_names = {edge.item["name"] for edge in in_edges}
+        assert "helperFunction" in caller_names, caller_names

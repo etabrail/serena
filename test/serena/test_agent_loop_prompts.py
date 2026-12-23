@@ -7,8 +7,9 @@ from jinja2 import Template
 
 from serena.agent import SerenaAgent
 from serena.config.context_mode import SerenaAgentMode
-from serena.config.serena_config import AgentInterface, SerenaConfig
+from serena.config.serena_config import AgentInterface, ProjectConfig, RegisteredProject, SerenaConfig
 from serena.language_backend import BuiltinLanguageBackend
+from serena.project import Project
 from serena.tools import LspApiMixin, ToolRegistry
 
 _HEADING_RE = re.compile(r"^\*\*[^*]+\*\*\s*$")
@@ -59,6 +60,7 @@ def test_editing_mode_prompt_conditionals_and_no_orphan_headings() -> None:
     assert "get_struct_shape" in rendered_default
     assert "audit_contract=True" in rendered_default
     assert "require_complete=True" in rendered_default
+    assert "authoritative" in rendered_default
     assert "format_file" not in rendered_default
     assert "get_code_actions" not in rendered_default
     assert "apply_code_action" not in rendered_default
@@ -113,7 +115,6 @@ def test_jetbrains_mode_excludes_every_lsp_api_mixin_tool() -> None:
 
 
 def test_system_prompt_rendering_across_tools_repl_planning_and_jetbrains(tmp_path: Path) -> None:
-    del tmp_path
     # 1. Tools interface with optional Phase 2/3 tools enabled
     cfg_tools = SerenaConfig(
         gui_log_window=False,
@@ -201,3 +202,55 @@ def test_system_prompt_rendering_across_tools_repl_planning_and_jetbrains(tmp_pa
         _assert_no_jinja_leaks_or_orphan_headings(prompt_jb)
     finally:
         agent_jb.on_shutdown()
+
+    # 5. M11: ProjectConfig(read_only=True) with editing.yml on Tools & REPL excludes edit tools cleanly
+    for iface in (AgentInterface.TOOLS, AgentInterface.REPL):
+        ro_cfg = SerenaConfig(
+            gui_log_window=False,
+            web_dashboard=False,
+            agent_interface=iface,
+            default_modes=["editing", "interactive"],
+            included_optional_tools=["format_file", "get_code_actions", "apply_code_action", "find_impacted_tests"],
+            included_apis=["lsp.format_file", "lsp.get_code_actions", "lsp.apply_code_action", "lsp.find_impacted_tests"],
+        )
+        ro_proj = Project(
+            project_root=str(tmp_path),
+            project_config=ProjectConfig(
+                project_name=f"ro_prompt_{iface.value}",
+                language_servers=[],
+                read_only=True,
+                ignore_all_files_in_gitignore=False,
+            ),
+            serena_config=ro_cfg,
+        )
+        ro_cfg.projects = [RegisteredProject.from_project_instance(ro_proj)]
+        ro_agent = SerenaAgent(project=f"ro_prompt_{iface.value}", serena_config=ro_cfg)
+        try:
+            prompt_ro = ro_agent.create_system_prompt()
+            _assert_no_jinja_leaks_or_orphan_headings(prompt_ro)
+            assert "format_file" not in prompt_ro
+            assert "apply_code_action" not in prompt_ro
+            assert "get_code_actions" in prompt_ro
+        finally:
+            ro_agent.on_shutdown()
+
+    # 6. M11: Planning & JetBrains on REPL interface
+    for extra_kwargs in (
+        {"default_modes": ["planning", "interactive"]},
+        {"language_backend": BuiltinLanguageBackend.JETBRAINS.get_instance()},
+    ):
+        repl_cfg = SerenaConfig(
+            gui_log_window=False,
+            web_dashboard=False,
+            agent_interface=AgentInterface.REPL,
+            included_apis=["lsp.format_file", "lsp.get_code_actions", "lsp.apply_code_action", "lsp.find_impacted_tests"],
+            **extra_kwargs,
+        )
+        repl_agent = SerenaAgent(serena_config=repl_cfg)
+        try:
+            prompt_r = repl_agent.create_system_prompt()
+            _assert_no_jinja_leaks_or_orphan_headings(prompt_r)
+            assert "lsp.format_file" not in prompt_r
+            assert "lsp.apply_code_action" not in prompt_r
+        finally:
+            repl_agent.on_shutdown()

@@ -522,6 +522,13 @@ class LanguageServerInterface(ABC):
         request_id = response.get("id")
         handler = self.on_request_handlers.get(method)
         if not handler:
+            if method in ("client/registerCapability", "client/unregisterCapability"):
+                try:
+                    self._observe_capability_registration(method, params)
+                    self.send_response(request_id, None)
+                except Exception as ex:
+                    self.send_error_response(request_id, LSPError(ErrorCodes.InternalError, str(ex)))
+                return
             self.send_error_response(
                 request_id,
                 LSPError(
