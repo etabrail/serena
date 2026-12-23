@@ -2531,7 +2531,9 @@ class TestMatlabLanguageServerWave10:
             "function y = dynamicCaller(u, dynName)\n"
             "    h = @pkg.defaultGain;\n"
             "    a = h();\n"
-            "    b = u.compute(a);\n"
+            "    cb = @(x) x + 1;\n"
+            "    d = cb(a);\n"
+            "    b = u.compute(d);\n"
             "    c = feval(dynName, b);\n"
             "    y = c;\n"
             "end\n",
@@ -2604,7 +2606,7 @@ class TestMatlabLanguageServerWave10:
             assert any(s["edge_kind"] == "arguments_validator" for s in ext_by_name["mustBeFinite"]["sites"])
             assert "zeros" not in ext_by_name, f"Nested function callee leaked to outer caller: {ext_by_name}"
 
-            # 3. Dynamic caller reports partial with WARNING and all 3 unresolved issues
+            # 3. Dynamic caller resolves captured named handle `h()` and reports partial with all 3 unresolved issues
             dyn_out = tool.apply(
                 relative_path="+pkg/dynamicCaller.m",
                 caller_kind="name",
@@ -2613,6 +2615,9 @@ class TestMatlabLanguageServerWave10:
             )
             assert dyn_out.startswith("WARNING: Outgoing-calls results are partial"), dyn_out
             dyn_data = json.loads(dyn_out.split("\n", 1)[1])
+            dyn_ws = {c["qualified_name"]: c for c in dyn_data["workspace_callees"]}
+            assert "pkg.defaultGain" in dyn_ws, dyn_ws
+            assert {s["edge_kind"] for s in dyn_ws["pkg.defaultGain"]["sites"]} == {"direct_call", "function_handle"}
             unresolved_issues = {u["issue"] for u in dyn_data["unresolved_sites"]}
             assert {"indirect_handle_call", "untyped_receiver", "dynamic_dispatch"}.issubset(unresolved_issues), dyn_data
 
