@@ -472,6 +472,35 @@ class _MatlabScanner:
         return None, []
 
     @classmethod
+    def is_abstract_classdef(cls, text: str) -> bool:
+        """Return True if ``text`` declares ``classdef (Abstract)`` (and not ``Abstract = false``)."""
+        for _start, _end, stmt in cls.logical_statements(text, preserve_strings=True):
+            s = stmt.strip()
+            if not s:
+                continue
+            m = re.match(r"^classdef\b", s)
+            if not m:
+                return False
+            pos = m.end()
+            while pos < len(s) and s[pos].isspace():
+                pos += 1
+            if pos >= len(s) or s[pos] != "(":
+                return False
+            bal = cls._extract_balanced_parens(s, pos)
+            if bal is None:
+                return False
+            attrs, _next = bal
+            for part in cls._split_top_level_commas(attrs):
+                if "=" in part:
+                    key, val = part.split("=", 1)
+                    if key.strip().lower() == "abstract":
+                        return val.strip().lower() in ("true", "1")
+                elif part.strip().lower() == "abstract":
+                    return True
+            return False
+        return False
+
+    @classmethod
     def is_script_file(cls, text: str) -> bool:
         """Return True if the first executable statement in ``text`` is neither ``function`` nor ``classdef``."""
         for _start, _end, stmt in cls.logical_statements(text, preserve_strings=False):
@@ -857,9 +886,23 @@ class MatlabTestClassifier(TestClassifier):
         per_file_whole: dict[str, bool] = {}
         per_file_procs: dict[str, list[str]] = {}
         file_order: list[str] = []
+        abstract_cache: dict[str, bool] = {}
 
         for target in targets:
             rel = self._resolve_classdef_rel_path(target.relative_path, project_root)
+            if rel not in abstract_cache:
+                abs_path = os.path.join(project_root, rel)
+                if os.path.isfile(abs_path):
+                    try:
+                        with open(abs_path, encoding="utf-8", errors="replace") as f:
+                            abstract_cache[rel] = _MatlabScanner.is_abstract_classdef(f.read())
+                    except OSError:
+                        abstract_cache[rel] = False
+                else:
+                    abstract_cache[rel] = False
+            if abstract_cache[rel]:
+                # Skip Abstract TestCase base classes (cannot be instantiated directly by runtests)
+                continue
             if rel not in per_file_whole:
                 per_file_whole[rel] = False
                 per_file_procs[rel] = []
@@ -870,6 +913,9 @@ class MatlabTestClassifier(TestClassifier):
                     per_file_procs[rel].append(proc)
             else:
                 per_file_whole[rel] = True
+
+        if not file_order:
+            return None
 
         # Single file case
         if len(file_order) == 1:
@@ -1064,9 +1110,36 @@ class JsTsTestClassifier(TestClassifier):
 class DefaultTestClassifier(TestClassifier):
     """Fallback classifier for Go, Rust, Java, Kotlin, C#, and generic ``*Test.*`` files."""
 
+    _RUST_TEST_ATTR_RE = re.compile(r"#\[\s*(?:[A-Za-z_]\w*::)*(?:test|rstest|wasm_bindgen_test)\b")
+    _RUST_CFG_TEST_RE = re.compile(r"#\[\s*cfg\s*\([^)]*\btest\b[^)]*\)\s*\]")
+
     def supports_path(self, relative_path: str) -> bool:
         del relative_path
         return True
+
+    @staticmethod
+    def _is_rust_integration_helper(relative_path: str) -> bool:
+        p = PurePosixPath(_to_posix_rel_path(relative_path))
+        return p.suffix == ".rs" and "tests" in p.parts and ("common" in p.parts or p.name == "mod.rs")
+
+    @staticmethod
+    def _rust_preceding_attrs(text: str, line: int) -> list[str]:
+        lines = text.splitlines()
+        if line <= 0 or line > len(lines):
+            return []
+        attrs: list[str] = []
+        idx = line - 1
+        while idx >= 0:
+            stripped = lines[idx].strip()
+            if not stripped or stripped.startswith("//"):
+                idx -= 1
+                continue
+            if stripped.startswith("#[") or (stripped.endswith("]") and any("#[" in lines[j] for j in range(max(0, idx - 3), idx + 1))):
+                attrs.append(stripped)
+                idx -= 1
+                continue
+            break
+        return attrs
 
     @staticmethod
     def _is_test_file(relative_path: str) -> bool:
@@ -1091,18 +1164,37 @@ class DefaultTestClassifier(TestClassifier):
         file_cache: dict[str, str],
         encoding: str = "utf-8",
     ) -> TestClassification | None:
-        del project_root, retriever, file_cache, encoding
+        del retriever
         posix_rel = _to_posix_rel_path(relative_path)
+        name_path = symbol.get_name_path()
+
+        # Rust: support inline `#[cfg(test)]` modules and `#[test]` / `#[tokio::test]` functions inside `src/*.rs`
+        if posix_rel.endswith(".rs"):
+            if self._is_rust_integration_helper(posix_rel):
+                return None
+            if symbol.location.line is not None:
+                text = _read_text_cached(project_root, posix_rel, file_cache, encoding)
+                attrs = self._rust_preceding_attrs(text, symbol.location.line)
+                if symbol.symbol_kind in (SymbolKind.Function, SymbolKind.Method) and any(self._RUST_TEST_ATTR_RE.search(a) for a in attrs):
+                    kind: TestKind = "unittest_method" if "/" in name_path else "function_test"
+                    return TestClassification(kind=kind, test_symbol=name_path)
+                if symbol.symbol_kind in (SymbolKind.Module, SymbolKind.Namespace) and any(self._RUST_CFG_TEST_RE.search(a) for a in attrs):
+                    return TestClassification(kind="unittest_class", test_symbol=name_path)
+            if not self._is_test_file(posix_rel):
+                return None
+            if symbol.symbol_kind in (SymbolKind.File, SymbolKind.Module):
+                return TestClassification(kind="test_file", test_symbol=None)
+            return None
+
         if not self._is_test_file(posix_rel):
             return None
-        name_path = symbol.get_name_path()
         if posix_rel.endswith("_test.go") and symbol.symbol_kind == SymbolKind.Function and symbol.name.startswith("Test"):
             return TestClassification(kind="function_test", test_symbol=name_path)
         if symbol.symbol_kind == SymbolKind.Class:
             return TestClassification(kind="unittest_class", test_symbol=name_path)
         if symbol.symbol_kind in (SymbolKind.Method, SymbolKind.Function) and symbol.name.lower().startswith("test"):
-            kind: TestKind = "unittest_method" if "/" in name_path else "function_test"
-            return TestClassification(kind=kind, test_symbol=name_path)
+            kind_gen: TestKind = "unittest_method" if "/" in name_path else "function_test"
+            return TestClassification(kind=kind_gen, test_symbol=name_path)
         if symbol.symbol_kind in (SymbolKind.File, SymbolKind.Module):
             return TestClassification(kind="test_file", test_symbol=None)
         return None
@@ -1131,6 +1223,19 @@ class DefaultTestClassifier(TestClassifier):
                 if pkg not in pkgs:
                     pkgs.append(pkg)
             return "go test " + " ".join(_quote_cli_arg(p) for p in pkgs)
+        if all(t.relative_path.endswith(".rs") for t in targets):
+            if len(targets) == 1:
+                t0 = targets[0]
+                p0 = PurePosixPath(_to_posix_rel_path(t0.relative_path))
+                is_int_test = "tests" in p0.parts and p0.parent.name == "tests"
+                flt = "::".join(part for part in (t0.test_symbol or "").split("/") if part)
+                if is_int_test and flt:
+                    return f"cargo test --test {_quote_cli_arg(p0.stem)} {_quote_cli_arg(flt)}"
+                if is_int_test:
+                    return f"cargo test --test {_quote_cli_arg(p0.stem)}"
+                if flt:
+                    return f"cargo test {_quote_cli_arg(flt)}"
+            return "cargo test"
         return None
 
 

@@ -728,8 +728,48 @@ def test_seeding_coverage_properties_scripts_abstract_subclass_and_validation(
     # C5: Non-test MATLAB script `runScript.m` emitted unsupported_symbol and was NEVER queried at (0, 0)!
     assert "runScript.m" not in queried_files
     assert any(g.kind == "unsupported_symbol" and g.relative_path == "runScript.m" for g in res.frontier_gaps)
-    # C7: unittest_method on AbstractBaseTest propagated to ConcreteSubTest!
+    # C7: unittest_method on AbstractBaseTest propagated to ConcreteSubTest AND AbstractBaseTest excluded from command!
     assert any(t.relative_path == "ConcreteSubTest.m" for t in res.impacted_tests)
+    assert res.suggested_command == "matlab -batch \"assertSuccess(runtests('ConcreteSubTest.m'))\""
+
+    # Sole AbstractBaseTest target (no concrete subclasses) -> returns None; Abstract=false is NOT skipped
+    from serena.test_impact import ImpactedTestTarget, MatlabTestClassifier
+
+    mclf = MatlabTestClassifier()
+    assert (
+        mclf.format_suggested_command(
+            [
+                ImpactedTestTarget(
+                    relative_path="AbstractBaseTest.m",
+                    test_symbol="AbstractBaseTest/testShared",
+                    test_kind="unittest_method",
+                    distance=1,
+                    call_chain=(),
+                )
+            ],
+            str(tmp_path),
+        )
+        is None
+    )
+    (tmp_path / "ConcreteAttrTest.m").write_text(
+        "classdef (Abstract = false) ConcreteAttrTest < matlab.unittest.TestCase\nend\n",
+        encoding="utf-8",
+    )
+    assert (
+        mclf.format_suggested_command(
+            [
+                ImpactedTestTarget(
+                    relative_path="ConcreteAttrTest.m",
+                    test_symbol="ConcreteAttrTest",
+                    test_kind="unittest_class",
+                    distance=1,
+                    call_chain=(),
+                )
+            ],
+            str(tmp_path),
+        )
+        == "matlab -batch \"assertSuccess(runtests('ConcreteAttrTest.m'))\""
+    )
 
     # C4: Partial symbol overview forces status="partial"
     monkeypatch.setattr(
@@ -767,3 +807,83 @@ def test_seeding_coverage_properties_scripts_abstract_subclass_and_validation(
     fake_agent = SimpleNamespace(serena_config=SimpleNamespace(default_max_tool_answer_chars=20000))
     rendered = LspImpactedTests(unsup_res, LspImpactedTestsRenderer(fake_agent, 350)).represent()
     assert "All seeds unsupported" in rendered
+
+
+def test_rust_inline_cfg_test_and_integration_helper_handling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from serena.test_impact import DefaultTestClassifier, ImpactedTestTarget
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests" / "common").mkdir(parents=True)
+    lib_rs = tmp_path / "src" / "lib.rs"
+    lib_rs.write_text(
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"
+        "\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    use super::*;\n"
+        "    #[test]\n"
+        "    fn it_adds() {\n"
+        "        assert_eq!(add(1, 2), 3);\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "common" / "mod.rs").write_text("pub fn setup() {}\n", encoding="utf-8")
+    (tmp_path / "tests" / "integration.rs").write_text("#[tokio::test]\nasync fn runs_flow() {}\n", encoding="utf-8")
+
+    project = _make_project(tmp_path, [LanguageServerId.RUST])
+    retriever, _ls = _attach_mock_ls(project, monkeypatch, supported_suffixes=(".rs",))
+    clf = DefaultTestClassifier()
+    cache: dict[str, str] = {}
+
+    sym_inline_test = _make_symbol(tmp_path, "src/lib.rs", "it_adds", SymbolKind.Function, line=6, col=7, name_path="tests/it_adds")
+    c_inline = clf.classify_symbol(sym_inline_test, "src/lib.rs", str(tmp_path), retriever, cache)
+    assert c_inline is not None and c_inline.kind == "unittest_method" and c_inline.test_symbol == "tests/it_adds"
+
+    sym_cfg_mod = _make_symbol(tmp_path, "src/lib.rs", "tests", SymbolKind.Module, line=3, col=4, name_path="tests")
+    c_mod = clf.classify_symbol(sym_cfg_mod, "src/lib.rs", str(tmp_path), retriever, cache)
+    assert c_mod is not None and c_mod.kind == "unittest_class" and c_mod.test_symbol == "tests"
+
+    # Plain production function in src/lib.rs is NOT classified as a test
+    sym_prod = _make_symbol(tmp_path, "src/lib.rs", "add", SymbolKind.Function, line=0, col=7)
+    assert clf.classify_symbol(sym_prod, "src/lib.rs", str(tmp_path), retriever, cache) is None
+
+    # Shared integration helper tests/common/mod.rs is NOT classified as a test
+    sym_common = _make_symbol(tmp_path, "tests/common/mod.rs", "setup", SymbolKind.Function, line=0, col=7)
+    assert clf.classify_symbol(sym_common, "tests/common/mod.rs", str(tmp_path), retriever, cache) is None
+
+    # Integration test #[tokio::test] in tests/integration.rs -> cargo test --test integration runs_flow
+    sym_int = _make_symbol(tmp_path, "tests/integration.rs", "runs_flow", SymbolKind.Function, line=1, col=9)
+    c_int = clf.classify_symbol(sym_int, "tests/integration.rs", str(tmp_path), retriever, cache)
+    assert c_int is not None and c_int.kind == "function_test"
+
+    assert (
+        clf.format_suggested_command(
+            [
+                ImpactedTestTarget(
+                    relative_path="src/lib.rs",
+                    test_symbol="tests/it_adds",
+                    test_kind="unittest_method",
+                    distance=1,
+                    call_chain=(),
+                )
+            ],
+            str(tmp_path),
+        )
+        == "cargo test tests::it_adds"
+    )
+    assert (
+        clf.format_suggested_command(
+            [
+                ImpactedTestTarget(
+                    relative_path="tests/integration.rs",
+                    test_symbol="runs_flow",
+                    test_kind="function_test",
+                    distance=1,
+                    call_chain=(),
+                )
+            ],
+            str(tmp_path),
+        )
+        == "cargo test --test integration runs_flow"
+    )
