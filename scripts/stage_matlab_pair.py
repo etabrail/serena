@@ -42,9 +42,18 @@ def _is_reparse_link(path: Path) -> bool:
     return bool(isjunction is not None and isjunction(path))
 
 
+def _extended_windows_path(path: Path) -> str:
+    text = str(path.resolve())
+    if os.name != "nt" or text.startswith("\\\\?\\"):
+        return text
+    if text.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + text[2:]
+    return "\\\\?\\" + text
+
+
 def _dir_size(root: Path) -> int:
     total = 0
-    stack = [root]
+    stack: list[str] = [_extended_windows_path(root)]
     while stack:
         current = stack.pop()
         try:
@@ -53,9 +62,8 @@ def _dir_size(root: Path) -> int:
                     if entry.is_symlink():
                         continue
                     if entry.is_dir(follow_symlinks=False):
-                        entry_path = Path(entry.path)
-                        if not _is_reparse_link(entry_path):
-                            stack.append(entry_path)
+                        if not _is_reparse_link(Path(entry.path)):
+                            stack.append(entry.path)
                     else:
                         total += entry.stat(follow_symlinks=False).st_size
         except OSError:
@@ -74,8 +82,9 @@ def _remove_tree(path: Path) -> None:
             raise exc
         raise PermissionError(target)
 
+    target_root = _extended_windows_path(path)
     if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=_retry_readonly)
+        shutil.rmtree(target_root, onexc=_retry_readonly)
     else:
 
         def _retry_readonly_legacy(
@@ -85,7 +94,7 @@ def _remove_tree(path: Path) -> None:
         ) -> None:
             _retry_readonly(func, target, exc_info[1])
 
-        shutil.rmtree(path, onerror=_retry_readonly_legacy)
+        shutil.rmtree(target_root, onerror=_retry_readonly_legacy)
 
 
 def _format_bytes(size_bytes: int) -> str:

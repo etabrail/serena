@@ -320,3 +320,25 @@ def test_sync_launcher_copies_atomically_and_skips_self(tmp_path: Path) -> None:
 
     # running from launch.py itself is a no-op
     assert store.sync_launcher(store.launcher_path) is False
+
+
+def test_prune_removes_deeply_nested_paths_exceeding_legacy_max_path(tmp_path: Path) -> None:
+    old = candidate(tmp_path, "r1-long-candidate-name")
+    _set_profile_mtime(tmp_path, "r1-long-candidate-name", 1_700_000_100)
+    candidate(tmp_path, "r2-v54")
+    _set_profile_mtime(tmp_path, "r2-v54", 1_700_000_200)
+    pair.write_json(tmp_path / "active.json", {"active": "r2-v54", "previous": None})
+
+    # create a nested file whose path exceeds Windows legacy 260-character MAX_PATH
+    deep_root = Path(pair._extended_windows_path(old.directory))
+    deep_dir = deep_root / ("segment_0123456789_" * 3) / ("nested_abcdefghij_" * 3) / ("leaf_klmnopqrst_" * 3)
+    deep_dir.mkdir(parents=True, exist_ok=True)
+    deep_file = deep_dir / ("payload_" + "x" * 60 + ".txt")
+    deep_file.write_bytes(b"longpath" * 32)
+    assert len(str(deep_file)) > 260
+
+    result = pair.ReleaseStore(tmp_path).prune(keep=0, include_sizes=True)
+    assert result.failures == ()
+    assert [r.name for r in result.removed] == ["r1-long-candidate-name"]
+    assert result.reclaimed_bytes is not None and result.reclaimed_bytes >= 256
+    assert not old.directory.exists()
