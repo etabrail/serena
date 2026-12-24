@@ -353,3 +353,19 @@ Restart both clients. Repeat the smoke command with a fresh output directory.
 Compare the reported paths with the previous profile. On the first deployment
 there is no previous verified pair. Stop using the pilot if its smoke test fails.
 The pilot leaves the global Serena configuration unchanged.
+
+## List and prune releases
+
+Each staged candidate owns its own Python environment and Node bundle (~650 MB).
+Inspect staged releases and reclaim superseded ones without affecting `active` or `previous`:
+
+```powershell
+python "$store\launch.py" list --sizes
+python "$store\launch.py" prune --keep 0 --dry-run --sizes
+python "$store\launch.py" prune --keep 0 --sizes
+```
+
+- `list` shows each release's selector role (`active`, `previous`, or `-`), verification state (`verified`, `paired-only`, `staged`, or `incomplete`), protocol version, MATLAB release, and staging timestamp (`--sizes` adds disk usage; `--json` emits machine-readable output).
+- `prune` unconditionally protects the `active` and `previous` releases recorded in `active.json`, plus the `--keep N` newest releases (default `2`) and any release pinned via `--keep-release NAME`.
+- Pass `--dry-run` first to preview the kept and removable releases without deleting files.
+- `prune` fails closed if `active.json` is malformed or if a `--keep-release` name does not exist, and ignores symlinks, junctions, and non-directory entries under `releases/`.

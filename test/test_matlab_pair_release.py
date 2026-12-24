@@ -4,6 +4,8 @@
 
 import asyncio
 import json
+import os
+import stat
 from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -178,3 +180,143 @@ def test_partial_workspace_and_file_lookup() -> None:
     assert first["coverage"] == "partial" and first["warning"] == warning
     assert "confirmed" not in first
     assert second["coverage"] == "complete" and second["scope"] == second["resolved_file"] == CACHE
+
+
+def _set_profile_mtime(store: Path, name: str, timestamp: float) -> None:
+    target = store / "releases" / name / "profile.json"
+    if not target.exists():
+        target = store / "releases" / name
+    os.utime(target, (timestamp, timestamp))
+
+
+def test_list_reports_roles_verification_states_and_sizes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # create releases covering all verification states in known chronological order
+    candidate(tmp_path, "r1-v54")
+    _set_profile_mtime(tmp_path, "r1-v54", 1_700_000_100)
+
+    paired_only = candidate(tmp_path, "r2-v54")
+    (paired_only.directory / "live.json").unlink()
+    _set_profile_mtime(tmp_path, "r2-v54", 1_700_000_200)
+
+    staged = candidate(tmp_path, "r3-v54")
+    (staged.directory / "paired.json").unlink()
+    (staged.directory / "live.json").unlink()
+    _set_profile_mtime(tmp_path, "r3-v54", 1_700_000_300)
+
+    incomplete_dir = tmp_path / "releases" / "r4-broken"
+    incomplete_dir.mkdir(parents=True)
+    (incomplete_dir / "payload.bin").write_bytes(b"x" * 2048)
+    _set_profile_mtime(tmp_path, "r4-broken", 1_700_000_400)
+
+    candidate(tmp_path, "r5-v54")
+    _set_profile_mtime(tmp_path, "r5-v54", 1_700_000_500)
+
+    pair.write_json(tmp_path / "active.json", {"active": "r5-v54", "previous": "r1-v54"})
+
+    monkeypatch.setattr(pair.sys, "argv", ["stage_matlab_pair.py", "--store", str(tmp_path), "list", "--sizes", "--json"])
+    assert pair.main() == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["active"] == "r5-v54"
+    assert payload["previous"] == "r1-v54"
+    by_name = {entry["name"]: entry for entry in payload["releases"]}
+    assert [entry["name"] for entry in payload["releases"]] == ["r5-v54", "r4-broken", "r3-v54", "r2-v54", "r1-v54"]
+    assert by_name["r5-v54"]["role"] == "active" and by_name["r5-v54"]["verification"] == "verified"
+    assert by_name["r1-v54"]["role"] == "previous" and by_name["r1-v54"]["verification"] == "verified"
+    assert by_name["r2-v54"]["verification"] == "paired-only"
+    assert by_name["r3-v54"]["verification"] == "staged"
+    assert by_name["r4-broken"]["verification"] == "incomplete" and by_name["r4-broken"]["size_bytes"] == 2048
+
+
+def test_prune_protects_active_previous_pins_and_handles_readonly_files(tmp_path: Path) -> None:
+    for idx, name in enumerate(["r1-v54", "r2-v54", "r3-v54", "r4-v54", "r5-v54"], start=1):
+        prof = candidate(tmp_path, name)
+        git_obj = prof.directory / "serena" / ".git" / "objects" / "pack" / "sample.pack"
+        git_obj.parent.mkdir(parents=True, exist_ok=True)
+        git_obj.write_bytes(b"packdata" * 128)
+        os.chmod(git_obj, stat.S_IREAD)
+        _set_profile_mtime(tmp_path, name, 1_700_000_000 + idx * 100)
+
+    # active is newest, previous is oldest (must remain protected even with keep=0)
+    pair.write_json(tmp_path / "active.json", {"active": "r5-v54", "previous": "r1-v54"})
+    store = pair.ReleaseStore(tmp_path)
+
+    # dry-run keeps newest 2 + previous and touches nothing on disk
+    dry = store.prune(keep=2, dry_run=True, include_sizes=True)
+    assert dry.dry_run is True
+    assert [r.name for r in dry.kept] == ["r5-v54", "r4-v54", "r1-v54"]
+    assert [r.name for r in dry.removable] == ["r3-v54", "r2-v54"]
+    assert dry.removed == ()
+    assert dry.reclaimed_bytes is not None and dry.reclaimed_bytes > 0
+    assert (tmp_path / "releases" / "r2-v54").exists()
+
+    # actual prune with keep=0 and explicit pin removes only unpinned non-protected releases including read-only files
+    result = store.prune(keep=0, keep_releases=["r3-v54"], dry_run=False, include_sizes=True)
+    assert result.failures == ()
+    assert [r.name for r in result.kept] == ["r5-v54", "r3-v54", "r1-v54"]
+    assert [r.name for r in result.removed] == ["r4-v54", "r2-v54"]
+    assert sorted(p.name for p in (tmp_path / "releases").iterdir()) == ["r1-v54", "r3-v54", "r5-v54"]
+
+
+def test_prune_fails_closed_on_corrupt_selector_or_invalid_options(tmp_path: Path) -> None:
+    candidate(tmp_path, "r1-v54")
+    (tmp_path / "active.json").write_text("{corrupt", encoding="utf-8")
+    store = pair.ReleaseStore(tmp_path)
+
+    with pytest.raises(RuntimeError, match="Cannot read selector"):
+        store.prune(keep=0)
+    assert (tmp_path / "releases" / "r1-v54").exists()
+
+    pair.write_json(tmp_path / "active.json", {"active": "r1-v54", "previous": None})
+    with pytest.raises(ValueError, match="non-negative"):
+        store.prune(keep=-1)
+    with pytest.raises(ValueError, match="does not exist"):
+        store.prune(keep=0, keep_releases=["r99-v54"])
+    assert (tmp_path / "releases" / "r1-v54").exists()
+
+
+def test_prune_ignores_stray_files_and_symlinks(tmp_path: Path) -> None:
+    candidate(tmp_path, "r1-v54")
+    _set_profile_mtime(tmp_path, "r1-v54", 1_700_000_100)
+    candidate(tmp_path, "r2-v54")
+    _set_profile_mtime(tmp_path, "r2-v54", 1_700_000_200)
+    pair.write_json(tmp_path / "active.json", {"active": "r2-v54", "previous": None})
+
+    stray_file = tmp_path / "releases" / "README.txt"
+    stray_file.write_text("keep me", encoding="utf-8")
+
+    external = tmp_path / "outside-dir"
+    external.mkdir()
+    (external / "important.txt").write_text("do not delete", encoding="utf-8")
+    link = tmp_path / "releases" / "r0-link"
+    created_symlink = False
+    try:
+        link.symlink_to(external, target_is_directory=True)
+        created_symlink = True
+    except OSError:
+        pass
+
+    result = pair.ReleaseStore(tmp_path).prune(keep=0)
+    assert result.failures == ()
+    assert [r.name for r in result.removed] == ["r1-v54"]
+    assert stray_file.exists()
+    assert (external / "important.txt").exists()
+    if created_symlink:
+        assert link.is_symlink()
+
+
+def test_sync_launcher_copies_atomically_and_skips_self(tmp_path: Path) -> None:
+    store = pair.ReleaseStore(tmp_path)
+    source = tmp_path / "src_script.py"
+    source.write_text("# v1\n", encoding="utf-8")
+    assert store.sync_launcher(source) is True
+    assert store.launcher_path.read_text(encoding="utf-8") == "# v1\n"
+
+    # updating from external source refreshes launch.py
+    source.write_text("# v2\n", encoding="utf-8")
+    assert store.sync_launcher(source) is True
+    assert store.launcher_path.read_text(encoding="utf-8") == "# v2\n"
+
+    # running from launch.py itself is a no-op
+    assert store.sync_launcher(store.launcher_path) is False
