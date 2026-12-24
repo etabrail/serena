@@ -5886,10 +5886,10 @@ class SolidLanguageServer(ABC):
         self.server_started = True
         try:
             self._start_server()
-        except Exception:
+        except BaseException:
             # `_start_server()` may raise after already spawning the underlying process (a
-            # capability assertion or an initialize() timeout firing post-spawn). Stop it here
-            # so a failed start never leaves an orphaned process behind, regardless of caller.
+            # capability assertion, initialize() timeout, or cancellation firing post-spawn). Stop it here
+            # so a failed or cancelled start never leaves an orphaned process behind, regardless of caller.
             if self.is_running():
                 self.stop()
             else:

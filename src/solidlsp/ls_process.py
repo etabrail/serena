@@ -7,7 +7,9 @@ import socket
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from queue import Empty, Queue
 from typing import IO, Any, AnyStr
@@ -70,14 +72,136 @@ class LanguageServerTerminatedException(Exception):
         return f"LanguageServerTerminatedException: {self.message}" + (f"; Cause: {self.cause}" if self.cause else "")
 
 
+class RequestCancelledError(BaseException):
+    """
+    Raised when an in-flight language server request is cancelled via a ``RequestCancellationToken``.
+
+    Inherits from ``BaseException`` so broad ``except Exception:`` handlers cannot swallow cancellation.
+    """
+
+
+class RequestCancellationToken:
+    """
+    Thread-safe cooperative cancellation token for in-flight language server requests.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._event = threading.Event()
+        self._callbacks: dict[int, Callable[[], None]] = {}
+        self._next_callback_id = 1
+
+    @property
+    def is_cancelled(self) -> bool:
+        """
+        :return: whether cancellation has been requested
+        """
+        return self._event.is_set()
+
+    def cancel(self) -> None:
+        """
+        Marks the token as cancelled and invokes any registered callbacks outside the lock.
+        """
+        with self._lock:
+            if self._event.is_set():
+                return
+            self._event.set()
+            callbacks = list(self._callbacks.values())
+            self._callbacks.clear()
+
+        for cb in callbacks:
+            try:
+                cb()
+            except Exception as e:
+                log.debug("Cancellation callback raised %s: %s", type(e).__name__, e)
+
+    def register(self, callback: Callable[[], None]) -> int | None:
+        """
+        Registers a callback to be invoked upon cancellation.
+
+        If the token is already cancelled, invokes the callback immediately outside the lock and returns ``None``.
+
+        :param callback: zero-argument callback to invoke on cancellation
+        :return: registration identifier for :meth:`unregister`, or ``None`` if invoked immediately
+        """
+        with self._lock:
+            if not self._event.is_set():
+                reg_id = self._next_callback_id
+                self._next_callback_id += 1
+                self._callbacks[reg_id] = callback
+                return reg_id
+
+        try:
+            callback()
+        except Exception as e:
+            log.debug("Immediate cancellation callback raised %s: %s", type(e).__name__, e)
+        return None
+
+    def unregister(self, reg_id: int | None) -> None:
+        """
+        Removes a previously registered callback if it has not yet fired.
+
+        :param reg_id: registration identifier returned by :meth:`register`
+        """
+        if reg_id is None:
+            return
+        with self._lock:
+            self._callbacks.pop(reg_id, None)
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """
+        Waits until the token is cancelled or the timeout elapses.
+
+        :param timeout: maximum wait duration in seconds, or ``None`` to wait indefinitely
+        :return: ``True`` if cancelled, ``False`` if the timeout elapsed
+        """
+        return self._event.wait(timeout=timeout)
+
+
+_CURRENT_REQUEST_CANCELLATION_TOKEN: ContextVar[RequestCancellationToken | None] = ContextVar(
+    "solidlsp_current_request_cancellation_token",
+    default=None,
+)
+
+
+@contextmanager
+def request_cancellation_scope(token: RequestCancellationToken | None) -> Iterator[None]:
+    """
+    Binds a cancellation token (or ``None`` to isolate cleanup/sync operations) to the current context.
+
+    :param token: cancellation token to activate, or ``None`` to clear the active token
+    """
+    reset_token = _CURRENT_REQUEST_CANCELLATION_TOKEN.set(token)
+    try:
+        yield
+    finally:
+        _CURRENT_REQUEST_CANCELLATION_TOKEN.reset(reset_token)
+
+
+def get_current_request_cancellation_token() -> RequestCancellationToken | None:
+    """
+    :return: the active ``RequestCancellationToken`` for the current context, or ``None``
+    """
+    return _CURRENT_REQUEST_CANCELLATION_TOKEN.get()
+
+
+def is_current_request_cancelled() -> bool:
+    """
+    :return: whether the active context has a cancelled ``RequestCancellationToken``
+    """
+    token = _CURRENT_REQUEST_CANCELLATION_TOKEN.get()
+    return token is not None and token.is_cancelled
+
+
 class Request(ToStringMixin):
     @dataclass
     class Result:
         payload: PayloadLike | None = None
         error: Exception | None = None
+        cancelled_error: RequestCancelledError | None = None
 
         def is_error(self) -> bool:
-            return self.error is not None
+            return self.error is not None or self.cancelled_error is not None
 
     def __init__(self, request_id: int, method: str) -> None:
         self._request_id = request_id
@@ -100,6 +224,15 @@ class Request(ToStringMixin):
         """
         self._status = "error"
         self._result_queue.put(Request.Result(error=err))
+
+    def on_cancelled(self) -> None:
+        """
+        Marks the request as cancelled and wakes any thread blocked in :meth:`get_result`.
+        """
+        self._status = "cancelled"
+        self._result_queue.put(
+            Request.Result(cancelled_error=RequestCancelledError(f"Request {self._method} ({self._request_id}) was cancelled"))
+        )
 
     def get_result(self, timeout: float | None = None) -> Result:
         try:
@@ -420,6 +553,10 @@ class LanguageServerInterface(ABC):
         """
         Sends a single request to the server (no retries) and waits for its response.
         """
+        cancel_token = _CURRENT_REQUEST_CANCELLATION_TOKEN.get()
+        if cancel_token is not None and cancel_token.is_cancelled:
+            raise RequestCancelledError(f"Request {method} was cancelled before sending")
+
         with self._request_id_lock:
             request_id = self.request_id
             self.request_id += 1
@@ -430,12 +567,41 @@ class LanguageServerInterface(ABC):
         with self._response_handlers_lock:
             self._pending_requests[request_id] = request
 
-        self._send_payload(make_request(method, request_id, params))
+        reg_id: int | None = None
+        sent = False
+        try:
+            if cancel_token is not None:
+                reg_id = cancel_token.register(request.on_cancelled)
+                if cancel_token.is_cancelled:
+                    raise RequestCancelledError(f"Request {method} ({request_id}) was cancelled before sending")
 
-        log.debug("Waiting for response to request %s with params:\n%s", method, params)
-        result = request.get_result(timeout=self._request_timeout)
-        log.debug("Completed: %s", request)
-        return result
+            self._send_payload(make_request(method, request_id, params))
+            sent = True
+
+            log.debug("Waiting for response to request %s with params:\n%s", method, params)
+            result = request.get_result(timeout=self._request_timeout)
+            if result.cancelled_error is not None:
+                raise result.cancelled_error
+            if cancel_token is not None and cancel_token.is_cancelled:
+                raise RequestCancelledError(f"Request {method} ({request_id}) was cancelled")
+            log.debug("Completed: %s", request)
+            return result
+        except (TimeoutError, RequestCancelledError):
+            with self._response_handlers_lock:
+                removed = self._pending_requests.pop(request_id, None)
+            if sent and removed is not None:
+                try:
+                    self.notify.cancel_request({"id": request_id})
+                except Exception as cancel_err:
+                    log.debug("Failed to send $/cancelRequest for %s (%s): %s", method, request_id, cancel_err)
+            raise
+        except BaseException:
+            with self._response_handlers_lock:
+                self._pending_requests.pop(request_id, None)
+            raise
+        finally:
+            if cancel_token is not None:
+                cancel_token.unregister(reg_id)
 
     def send_request(self, method: str, params: dict | None = None) -> PayloadLike:
         """
@@ -459,7 +625,12 @@ class LanguageServerInterface(ABC):
                 if not is_content_modified:
                     break
                 log.info("Request %s got ContentModified (-32801); retrying (%d/%d)", method, attempt, self._content_modified_max_attempts)
-                time.sleep(_CONTENT_MODIFIED_RETRY_DELAY)
+                cancel_token = _CURRENT_REQUEST_CANCELLATION_TOKEN.get()
+                if cancel_token is not None:
+                    if cancel_token.wait(_CONTENT_MODIFIED_RETRY_DELAY):
+                        raise RequestCancelledError(f"Request {method} was cancelled during ContentModified retry delay")
+                else:
+                    time.sleep(_CONTENT_MODIFIED_RETRY_DELAY)
                 result = self._send_request_once(method, params)
                 if not result.is_error():
                     log.debug("Returning result:\n%s", result.payload)

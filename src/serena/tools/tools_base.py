@@ -24,6 +24,7 @@ from serena.util.class_decorators import singleton
 from serena.util.inspection import iter_subclasses
 from serena.util.text_utils import TextOutputUtils
 from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.ls_process import RequestCancelledError, is_current_request_cancelled
 
 if TYPE_CHECKING:
     from serena.agent import SerenaAgent
@@ -347,6 +348,8 @@ class Tool(Component):
                 try:
                     result = apply_fn(**apply_kwargs)
                 except SolidLSPException as e:
+                    if is_current_request_cancelled():
+                        raise RequestCancelledError(f"Tool {self.__class__.__name__} was cancelled") from e
                     if e.is_language_server_terminated():
                         affected_language = e.get_affected_language()
                         if affected_language is not None:

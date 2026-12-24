@@ -45,6 +45,7 @@ from solidlsp.ls import (
     WorkspaceEditRollbackError,
 )
 from solidlsp.ls_exceptions import StaleSymbolSourceError
+from solidlsp.ls_process import request_cancellation_scope
 from solidlsp.ls_utils import PathUtils, TextStepper, TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType, FileEvent
 from solidlsp.navigation import BoundNameTarget
@@ -1041,7 +1042,8 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             else:
                 ls_manager.update_file_change_baseline(list(mutated_abs_paths))
 
-        sync_res = lang_server.sync_after_workspace_mutation(list(final_changes.changed_uris))
+        with request_cancellation_scope(None):
+            sync_res = lang_server.sync_after_workspace_mutation(list(final_changes.changed_uris))
         if isinstance(sync_res, MutationSyncFailure):
             raise CommittedSyncFailedError(
                 executed_operations=[],

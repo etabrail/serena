@@ -124,3 +124,70 @@ def test_task_executor_cancellation_via_task_info(executor):
         pass
     end_time = time.time()
     assert (end_time - start_time) < 9, "Cancelled task did not stop in time"
+
+
+def test_task_executor_timeout_cancels_cooperative_token_before_next_task(executor):
+    """
+    Tests that when a running task exceeds its timeout, its cooperative cancellation token is
+    signaled so the worker unwinds before the next queued task starts.
+    """
+    from solidlsp.ls_process import RequestCancelledError, get_current_request_cancellation_token
+
+    events: list[str] = []
+
+    def cooperative_slow_task():
+        token = get_current_request_cancellation_token()
+        assert token is not None
+        events.append("task1_start")
+        try:
+            if token.wait(timeout=5.0):
+                raise RequestCancelledError("cancelled")
+        except Exception:
+            events.append("swallowed_exception")
+        finally:
+            events.append("task1_unwind")
+        return "unreachable"
+
+    def follow_up_task():
+        events.append("task2_run")
+        return "ok"
+
+    task1 = executor.issue_task(cooperative_slow_task, name="coop_slow", timeout=0.1)
+    task2 = executor.issue_task(follow_up_task, name="follow_up", timeout=5.0)
+
+    with pytest.raises(TimeoutError):
+        task1.result(timeout=0.1)
+    assert task2.result(timeout=5.0) == "ok"
+    assert "swallowed_exception" not in events
+    assert events.index("task1_unwind") < events.index("task2_run")
+
+
+def test_task_info_cancel_signals_cooperative_token(executor):
+    """
+    Tests that cancelling a running task via TaskInfo.cancel() signals its RequestCancellationToken.
+    """
+    from solidlsp.ls_process import get_current_request_cancellation_token
+
+    started = time.monotonic()
+    token_cancelled_at: list[float] = []
+
+    def wait_for_token():
+        token = get_current_request_cancellation_token()
+        assert token is not None
+        if token.wait(timeout=5.0):
+            token_cancelled_at.append(time.monotonic() - started)
+
+    task = executor.issue_task(wait_for_token, name="wait_token", timeout=5.0)
+    time.sleep(0.15)
+    infos = executor.get_current_tasks()
+    assert len(infos) == 1
+    infos[0].cancel()
+
+    # Wait briefly for worker thread to observe the cancellation event
+    deadline = time.monotonic() + 2.0
+    while not token_cancelled_at and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    assert len(token_cancelled_at) == 1
+    assert token_cancelled_at[0] < 1.5
+    assert task.future.cancelled()

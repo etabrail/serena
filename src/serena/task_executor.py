@@ -5,13 +5,15 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import Thread
 from typing import Generic, TypeVar
 
 from sensai.util import logging
 from sensai.util.logging import LogTime
 from sensai.util.string import ToStringMixin
+
+from solidlsp.ls_process import RequestCancellationToken, RequestCancelledError, request_cancellation_scope
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -46,6 +48,8 @@ class TaskExecutor:
             self.logged = logged
             self.timeout = timeout
             self._function = function
+            self._cancel_token = RequestCancellationToken()
+            self._thread: Thread | None = None
 
         def _tostring_includes(self) -> list[str]:
             return ["name"]
@@ -54,6 +58,10 @@ class TaskExecutor:
             """
             Executes the task in a separate thread, setting the result or exception on the future.
             """
+            if self.future.done():
+                if self.logged:
+                    log.info(f"Task {self.name} was already completed/cancelled; skipping execution")
+                return
 
             def run_task() -> None:
                 try:
@@ -61,16 +69,23 @@ class TaskExecutor:
                         if self.logged:
                             log.info(f"Task {self.name} was already completed/cancelled; skipping execution")
                         return
-                    with LogTime(self.name, logger=log, enabled=self.logged):
-                        result = self._function()
-                        if not self.future.done():
-                            self.future.set_result(result)
+                    with request_cancellation_scope(self._cancel_token):
+                        with LogTime(self.name, logger=log, enabled=self.logged):
+                            result = self._function()
+                            if not self.future.done():
+                                self.future.set_result(result)
+                except RequestCancelledError:
+                    if not self.future.done():
+                        self.future.cancel()
+                    if self.logged:
+                        log.info(f"Task {self.name} unwound cleanly after cancellation")
                 except Exception as e:
                     if not self.future.done():
                         log.error(f"Error during execution of {self.name}: {e}", exc_info=e)
                         self.future.set_exception(e)
 
             thread = Thread(target=run_task, name=self.name)
+            self._thread = thread
             thread.start()
 
         def is_done(self) -> bool:
@@ -103,10 +118,11 @@ class TaskExecutor:
         def cancel(self) -> None:
             """
             Cancels the task. If it has not yet started, it will not be executed.
-            If it has already started, its future will be marked as cancelled and will raise a CancelledError
-            when its result is requested.
+            If it has already started, its future is marked cancelled and its cancellation token
+            is signaled so any in-flight language server requests abort cooperatively.
             """
             self.future.cancel()
+            self._cancel_token.cancel()
 
         def wait_until_done(self) -> bool:
             """
@@ -143,12 +159,24 @@ class TaskExecutor:
 
             # wait for task completion
             is_done = task.wait_until_done()
-            if not is_done:
+            was_timed_out = not is_done
+            if was_timed_out:
                 log.warning("Task %s did not complete within the timeout of %s seconds; continuing ...", task.name, task.timeout)
+                task.cancel()
+            elif task.future.cancelled():
+                task._cancel_token.cancel()
+
             with self._task_executor_lock:
                 self._task_executor_current_task = None
                 if task.logged:
                     self._task_executor_last_executed_task_info = self.TaskInfo.from_task(task, is_running=False)
+
+            if (
+                (was_timed_out or task.future.cancelled() or task._cancel_token.is_cancelled)
+                and task._thread is not None
+                and task._thread.is_alive()
+            ):
+                task._thread.join(timeout=1.0)
 
             # call the task completion callback if provided
             if self._task_completion_callback is not None:
@@ -170,16 +198,27 @@ class TaskExecutor:
         unique identifier of the task
         """
         logged: bool
+        _cancel_fn: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
         def finished_successfully(self) -> bool:
             return self.future.done() and not self.future.cancelled() and self.future.exception() is None
 
         @staticmethod
         def from_task(task: "TaskExecutor.Task", is_running: bool) -> "TaskExecutor.TaskInfo":
-            return TaskExecutor.TaskInfo(name=task.name, is_running=is_running, future=task.future, task_id=id(task), logged=task.logged)
+            return TaskExecutor.TaskInfo(
+                name=task.name,
+                is_running=is_running,
+                future=task.future,
+                task_id=id(task),
+                logged=task.logged,
+                _cancel_fn=task.cancel,
+            )
 
         def cancel(self) -> None:
-            self.future.cancel()
+            if self._cancel_fn is not None:
+                self._cancel_fn()
+            else:
+                self.future.cancel()
 
     def get_current_tasks(self) -> list[TaskInfo]:
         """

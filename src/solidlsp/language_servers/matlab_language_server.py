@@ -1076,7 +1076,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                 self.server_ready.set()
             else:
                 log.info("MATLAB server initialization complete")
-        except Exception:
+        except BaseException:
             self._protocol_session = None
             self.server_ready.clear()
             raise
