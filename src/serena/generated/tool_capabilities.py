@@ -2,11 +2,13 @@
 
 EDIT_CAPABLE_TOOL_NAMES: frozenset[str] = frozenset(
     {
+        "apply_code_action",
         "create_text_file",
         "delete_lines",
         "delete_memory",
         "edit_memory",
         "execute_shell_command",
+        "format_file",
         "insert_after_symbol",
         "insert_at_line",
         "insert_before_symbol",

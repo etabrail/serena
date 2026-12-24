@@ -1724,11 +1724,27 @@ async def execute(
         try:
             async with open_probe(project, profile, output, record, active_store) as probe:
                 ready = inputs(project)
-                # Serena initializes these two files when the checkout has no project settings.
+                # Serena initializes these two files when the checkout has no project settings,
+                # and may append missing schema-default keys when loading a tracked project.yml.
                 if not git(project, "ls-files", "--", ".serena/project.yml"):
                     for key in (".serena/project.yml", ".serena/.gitignore"):
                         if key in ready:
                             before[key] = ready[key]
+                elif (
+                    ".serena/project.yml" in before
+                    and ".serena/project.yml" in ready
+                    and before[".serena/project.yml"] != ready[".serena/project.yml"]
+                ):
+                    import yaml
+
+                    old_cfg = yaml.safe_load(before[".serena/project.yml"].decode("utf-8"))
+                    new_cfg = yaml.safe_load(ready[".serena/project.yml"].decode("utf-8"))
+                    if (
+                        isinstance(old_cfg, dict)
+                        and isinstance(new_cfg, dict)
+                        and all(k in new_cfg and new_cfg[k] == v for k, v in old_cfg.items())
+                    ):
+                        before[".serena/project.yml"] = ready[".serena/project.yml"]
                 compare_inputs(before, ready)
                 (output / "project.yml").write_bytes((project / ".serena/project.yml").read_bytes())
                 record["strict"] = active_store is not None or profile.name == "development" or repo.name == TOY

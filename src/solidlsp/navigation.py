@@ -11,7 +11,7 @@ import dataclasses
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
 from functools import cached_property
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Self
 
 from sensai.util.string import ToStringMixin
 
@@ -43,6 +43,37 @@ class SymbolBody(ToStringMixin):
 
     def _tostring_excludes(self) -> list[str]:
         return ["_lines"]
+
+    @staticmethod
+    def _coordinates_from_symbol(symbol: ls_types.UnifiedSymbolInformation) -> tuple[int, int, int, int]:
+        if "location" not in symbol:
+            raise ValueError("Symbol does not have a location; cannot extract coordinates")
+        loc_range = symbol["location"]["range"]
+        return (
+            loc_range["start"]["line"],
+            loc_range["start"]["character"],
+            loc_range["end"]["line"],
+            loc_range["end"]["character"],
+        )
+
+    @classmethod
+    def from_symbol(cls, lines: Sequence[str], symbol: ls_types.UnifiedSymbolInformation) -> Self:
+        start_line, start_col, end_line, end_col = cls._coordinates_from_symbol(symbol)
+        return cls(lines, start_line, start_col, end_line, end_col)
+
+    def update_coordinates(self, symbol: ls_types.UnifiedSymbolInformation) -> None:
+        """
+        Updates the coordinates of the symbol body based on changed symbol information.
+        This method is designed to be called *only* during high-level symbol creation,
+        i.e. during (an override of) `_build_document_symbols_from_raw_symbols`.
+
+        :param symbol: the updated symbol information with updated location.
+        """
+        start_line, start_col, end_line, end_col = self._coordinates_from_symbol(symbol)
+        self._start_line = start_line
+        self._start_col = start_col
+        self._end_line = end_line
+        self._end_col = end_col
 
     def get_text(self) -> str:
         end_line = self._end_line

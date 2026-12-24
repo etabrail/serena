@@ -6,6 +6,7 @@ import os.path
 import sys
 import threading
 import time
+from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -14,7 +15,7 @@ from typing import TYPE_CHECKING
 
 from sensai.util.logging import LogTime
 
-from serena.config.serena_config import ProjectConfig, SerenaPaths
+from serena.config.serena_config import LanguageServerFileSystemSyncStrategy, ProjectConfig, SerenaPaths
 from serena.util.file_system import is_symlink_or_junction
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerIdLike
@@ -83,6 +84,9 @@ class LanguageServerFactory:
 class LanguageServerManager:
     """
     Manages one or more language servers for a project.
+
+    Lock ordering invariant (strictly acyclic across all threads):
+    ``tx_lock -> _poll_lock -> ls_manager._lock -> (_buffer_reservation_lock | _published_diagnostics_condition)``
     """
 
     _CACHE_SAVE_INTERVAL = 30.0
@@ -90,11 +94,17 @@ class LanguageServerManager:
     the minimum time, in seconds, between two cache saves triggered by tool calls (see `save_all_caches_if_due`)
     """
 
+    _IDLE_CHECK_INTERVAL = 60.0
+    """
+    the time, in seconds, between two checks for language servers that have been idle for longer than the idle shutdown timeout
+    """
+
     def __init__(
         self,
         language_servers: dict[LanguageServerIdLike, SolidLanguageServer],
         language_server_factory: LanguageServerFactory,
         project: "Project",
+        idle_shutdown_timeout: float | None = None,
     ) -> None:
         """
         :param language_servers: a mapping from language to language server; the servers are assumed to be already started.
@@ -102,11 +112,24 @@ class LanguageServerManager:
             All servers are assumed to serve the same project root.
         :param language_server_factory: factory for language server creation; if None, dynamic (re)creation of language servers
             is not supported
+        :param project: the project for which the language servers are managed
+        :param idle_shutdown_timeout: the time, in seconds, after which a language server that has not been used is stopped
+            (saving its cache); it is restarted when it is next used. No server is stopped while the servers are marked
+            as in use (see `in_use`). If None, language servers are never stopped for being idle.
         """
         self._language_servers = language_servers
         self._language_server_factory = language_server_factory
         self._last_cache_save_time: float | None = None
+        self._lock = threading.RLock()
         self._file_change_notifier = LanguageServerFileChangeNotifier(project, self)
+
+        self._idle_shutdown_timeout = idle_shutdown_timeout
+        self._last_usage_times: dict[LanguageServerIdLike, float] = {ls_id: time.monotonic() for ls_id in language_servers}
+        self._num_uses_in_progress = 0
+        self._stopped = threading.Event()
+
+        if idle_shutdown_timeout is not None:
+            threading.Thread(target=self._stop_idle_language_servers_periodically, name="LSIdleShutdown", daemon=True).start()
 
     @property
     def _default_language_server(self) -> SolidLanguageServer:
@@ -116,7 +139,10 @@ class LanguageServerManager:
 
     @staticmethod
     def from_languages(
-        languages: list[LanguageServerIdLike], factory: LanguageServerFactory, project: "Project"
+        languages: list[LanguageServerIdLike],
+        factory: LanguageServerFactory,
+        project: "Project",
+        idle_shutdown_timeout: float | None = None,
     ) -> "LanguageServerManager":
         """
         Creates a manager with language servers for the given languages using the given factory.
@@ -125,6 +151,7 @@ class LanguageServerManager:
         :param languages: the languages for which to spawn language servers
         :param factory: the factory for language server creation
         :param project: the project for which the language servers are created
+        :param idle_shutdown_timeout: see the constructor
         :return: the instance
         """
 
@@ -177,31 +204,67 @@ class LanguageServerManager:
             failure_messages = "\n".join([f"{ls_id.get_key()}: {e}" for ls_id, e in exceptions.items()])
             raise LanguageServerManagerInitialisationError(f"Failed to start {len(exceptions)} language server(s):\n{failure_messages}")
 
-        return LanguageServerManager(language_servers, factory, project)
+        return LanguageServerManager(language_servers, factory, project, idle_shutdown_timeout=idle_shutdown_timeout)
 
     def _ensure_functional_ls(self, ls: SolidLanguageServer) -> SolidLanguageServer:
-        if not ls.is_running():
-            log.warning(f"Language server for language {ls.ls_id} is not running; restarting ...")
-            ls = self.restart_language_server(ls.ls_id)
-        return ls
+        with self._lock:
+            if not ls.is_running():
+                log.info(f"Language server for language {ls.ls_id} is not running; restarting ...")
+                ls = self.restart_language_server(ls.ls_id)
+            self._last_usage_times[ls.ls_id] = time.monotonic()
+            return ls
+
+    @contextmanager
+    def in_use(self) -> Iterator[None]:
+        """
+        Marks the managed language servers as in use for the duration of the context, during which none of them
+        is stopped for being idle (e.g. while a tool is being executed). The servers used within the context are
+        considered last used when it ends.
+        """
+        with self._lock:
+            self._num_uses_in_progress += 1
+            start_time = time.monotonic()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._num_uses_in_progress -= 1
+                end_time = time.monotonic()
+                for ls_id, last_usage_time in self._last_usage_times.items():
+                    if last_usage_time >= start_time:
+                        self._last_usage_times[ls_id] = end_time
+
+    def _stop_idle_language_servers_periodically(self) -> None:
+        assert self._idle_shutdown_timeout is not None
+        while not self._stopped.wait(self._IDLE_CHECK_INTERVAL):
+            with self._lock:
+                if self._num_uses_in_progress > 0:
+                    continue
+                for ls_id, ls in list(self._language_servers.items()):
+                    if ls.is_running() and time.monotonic() - self._last_usage_times[ls_id] > self._idle_shutdown_timeout:
+                        log.info(f"Language server for language {ls_id} has been idle for more than {self._idle_shutdown_timeout} s")
+                        self._stop_language_server(ls, save_cache=True)
 
     def _get_suitable_language_server(self, relative_path: str) -> SolidLanguageServer | None:
         """:param relative_path: relative path to a file"""
-        for candidate in self._language_servers.values():
+        with self._lock:
+            candidates = list(self._language_servers.values())
+        for candidate in candidates:
             if not candidate.is_ignored_path(relative_path, ignore_unsupported_files=True):
                 return candidate
         return None
 
     def get_language_server(self, relative_path: str) -> SolidLanguageServer:
         """:param relative_path: relative path to a file"""
-        ls: SolidLanguageServer | None = None
-        if len(self._language_servers) > 1:
-            if os.path.isdir(relative_path):
-                raise ValueError(f"Expected a file path, but got a directory: {relative_path}")
-            ls = self._get_suitable_language_server(relative_path)
-        if ls is None:
-            ls = self._default_language_server
-        return self._ensure_functional_ls(ls)
+        with self._lock:
+            ls: SolidLanguageServer | None = None
+            if len(self._language_servers) > 1:
+                if os.path.isdir(relative_path):
+                    raise ValueError(f"Expected a file path, but got a directory: {relative_path}")
+                ls = self._get_suitable_language_server(relative_path)
+            if ls is None:
+                ls = self._default_language_server
+            return self._ensure_functional_ls(ls)
 
     def _create_and_start_language_server(self, ls_id: LanguageServerIdLike) -> SolidLanguageServer:
         if self._language_server_factory is None:
@@ -209,6 +272,7 @@ class LanguageServerManager:
         language_server = self._language_server_factory.create_language_server(ls_id)
         language_server.start()
         self._language_servers[ls_id] = language_server
+        self._last_usage_times[ls_id] = time.monotonic()
         return language_server
 
     def restart_language_server(self, ls_id: LanguageServerIdLike) -> SolidLanguageServer:
@@ -219,15 +283,16 @@ class LanguageServerManager:
         :param ls_id: the language server identifier
         :return: the newly created language server
         """
-        if ls_id not in self._language_servers:
-            raise ValueError(f"No language server for language {ls_id.get_key()} present; cannot restart")
+        with self._lock:
+            if ls_id not in self._language_servers:
+                raise ValueError(f"No language server for language {ls_id.get_key()} present; cannot restart")
 
-        # keep the cache entries of the replaced server, which the new server loads from disk
-        self._language_servers[ls_id].save_cache()
+            # keep the cache entries of the replaced server, which the new server loads from disk
+            self._language_servers[ls_id].save_cache()
 
-        self._stop_language_server(self._language_servers[ls_id])
+            self._stop_language_server(self._language_servers[ls_id])
 
-        return self._create_and_start_language_server(ls_id)
+            return self._create_and_start_language_server(ls_id)
 
     def add_language_server(self, ls_id: LanguageServerIdLike) -> SolidLanguageServer:
         """
@@ -236,9 +301,10 @@ class LanguageServerManager:
         :param ls_id: the language server to add
         :return: the newly created language server
         """
-        if ls_id in self._language_servers:
-            raise ValueError(f"Language server {ls_id.get_key()} already present")
-        return self._create_and_start_language_server(ls_id)
+        with self._lock:
+            if ls_id in self._language_servers:
+                raise ValueError(f"Language server {ls_id.get_key()} already present")
+            return self._create_and_start_language_server(ls_id)
 
     def remove_language_server(self, ls_id: LanguageServerIdLike, save_cache: bool = False) -> None:
         """
@@ -246,10 +312,12 @@ class LanguageServerManager:
 
         :param ls_id: the language
         """
-        if ls_id not in self._language_servers:
-            raise ValueError(f"No language server for language {ls_id.get_key()} present; cannot remove")
-        ls = self._language_servers.pop(ls_id)
-        self._stop_language_server(ls, save_cache=save_cache)
+        with self._lock:
+            if ls_id not in self._language_servers:
+                raise ValueError(f"No language server for language {ls_id.get_key()} present; cannot remove")
+            ls = self._language_servers.pop(ls_id)
+            self._last_usage_times.pop(ls_id, None)
+            self._stop_language_server(ls, save_cache=save_cache)
 
     def get_active_language_server_ids(self) -> list[LanguageServerIdLike]:
         """
@@ -257,7 +325,8 @@ class LanguageServerManager:
 
         :return: list of languages
         """
-        return list(self._language_servers.keys())
+        with self._lock:
+            return list(self._language_servers.keys())
 
     @staticmethod
     def _stop_language_server(ls: SolidLanguageServer, save_cache: bool = False, timeout: float = 2.0) -> None:
@@ -267,27 +336,48 @@ class LanguageServerManager:
         ls.stop(shutdown_timeout=timeout)
 
     def iter_language_servers(self) -> Iterator[SolidLanguageServer]:
-        for ls in self._language_servers.values():
+        with self._lock:
+            servers = list(self._language_servers.values())
+        for ls in servers:
             yield self._ensure_functional_ls(ls)
 
-    def stop_all(self, save_cache: bool = False, timeout: float = 2.0) -> None:
+    def iter_configured_language_servers(self) -> Iterator[SolidLanguageServer]:
         """
-        Stops all managed language servers.
+        Iterates over all configured language servers without restarting any that are stopped.
+        """
+        with self._lock:
+            servers = list(self._language_servers.values())
+        yield from servers
+
+    def iter_running_language_servers(self) -> Iterator[SolidLanguageServer]:
+        """
+        Iterates over the managed language servers that are currently running, without restarting any that are not.
+        """
+        with self._lock:
+            running = [ls for ls in self._language_servers.values() if ls.is_running()]
+        yield from running
+
+    def shutdown(self, save_cache: bool = False, timeout: float = 2.0) -> None:
+        """
+        Shuts down this manager, stopping all language servers and releasing their resources.
+        The manager must not be used again after shutdown.
 
         :param save_cache: whether to save the cache before stopping
         :param timeout: timeout for shutdown of each language server
         """
-        for ls in self._language_servers.values():
-            self._stop_language_server(ls, save_cache=save_cache, timeout=timeout)
+        self._stopped.set()
+        with self._lock:
+            for ls in list(self._language_servers.values()):
+                self._stop_language_server(ls, save_cache=save_cache, timeout=timeout)
 
     def save_all_caches(self) -> None:
         """
-        Saves the caches of all managed language servers.
+        Saves the caches of all running language servers.
         """
-        for ls in self.iter_language_servers():
-            if ls.is_running():
+        with self._lock:
+            for ls in self.iter_running_language_servers():
                 ls.save_cache()
-        self._last_cache_save_time = time.monotonic()
+            self._last_cache_save_time = time.monotonic()
 
     def save_all_caches_if_due(self) -> None:
         """
@@ -310,18 +400,23 @@ class LanguageServerManager:
 
         :return: the number of individual file change events detected (0 if nothing changed).
         """
-        log.info("Polling file system for changes to source files ...")
-        num_changes = self._file_change_notifier.poll_and_notify()
-        log.info(f"File system polling complete; {num_changes} change events sent to language servers.")
-        return num_changes
+        with LogTime("File system synchronization", logger=log):
+            return self._file_change_notifier.poll_and_notify()
+
+    def send_project_file_events(self, events: list["LanguageServerFileChangeEvent"]) -> None:
+        """
+        Notifies managed language servers of the given events, which are assumed to have happened in the project.
+
+        :param events: the file change events to send
+        """
+        self._file_change_notifier.notify_external_events(events)
 
     @contextmanager
     def hold_file_change_poll_lock(self) -> Iterator[None]:
         """
         Holds the file-change notifier's ``_poll_lock`` across a transactional workspace edit
-        (strictly obeying ``transaction_lock -> _poll_lock -> buffer_reservation_lock``) so a
-        concurrent poll cannot publish a stale ``didChangeWatchedFiles`` batch while paths are
-        reserved and being mutated.
+        (strictly obeying ``tx_lock -> _poll_lock -> ls_manager._lock -> buffer_reservation_lock``)
+        so a concurrent poll or external file event cannot race while paths are reserved and mutated.
         """
         with self._file_change_notifier._poll_lock:
             yield
@@ -333,6 +428,19 @@ class LanguageServerManager:
         watched-file notifications on the next poll.
         """
         self._file_change_notifier.update_baseline_for_paths(abs_paths, _poll_lock_held=_poll_lock_held)
+
+
+@dataclass
+class LanguageServerFileChangeEvent:
+    """
+    Represents a file-related event that occurred in the project and should be sent to the language servers.
+    """
+
+    relative_path: str
+    """
+    the relative path within the project that changed
+    """
+    change_type: FileChangeType
 
 
 @dataclass(frozen=True)
@@ -354,13 +462,29 @@ class LanguageServerFileChangeNotifier:
     def __init__(self, project: "Project", language_server_manager: LanguageServerManager, initial_poll: bool = True) -> None:
         self._project = project
         self._language_server_manager = language_server_manager
-        self._freshness_last_seen_stats: dict[str, _TrackedSourceFile] | None = None
         self._poll_lock = threading.Lock()
+        if project.ls_file_system_sync_strategy == LanguageServerFileSystemSyncStrategy.FULL:
+            self._event_detector: LanguageServerFileChangeEventDetector = LanguageServerFileChangeEventDetectorFullTraversal(project, self)
+        elif project.ls_file_system_sync_strategy == LanguageServerFileSystemSyncStrategy.NONE:
+            self._event_detector = LanguageServerFileChangeEventDetectorNone()
+        else:
+            raise ValueError(f"Unsupported language-server file-system synchronization strategy: {project.ls_file_system_sync_strategy}")
 
         if initial_poll:
-            # Establish the baseline for the first poll; no notifications are sent on the first call.
-            with LogTime("Initialising file change notifier (polling for baseline)"):
+            # initialize change detection; full synchronization establishes its baseline on the first call
+            with LogTime("Initialising file change notifier"):
                 self.poll_and_notify()
+
+    @property
+    def _freshness_last_seen_stats(self) -> dict[str, _TrackedSourceFile] | None:
+        if isinstance(self._event_detector, LanguageServerFileChangeEventDetectorFullTraversal):
+            return self._event_detector._freshness_last_seen_stats
+        return None
+
+    @_freshness_last_seen_stats.setter
+    def _freshness_last_seen_stats(self, value: dict[str, _TrackedSourceFile] | None) -> None:
+        if isinstance(self._event_detector, LanguageServerFileChangeEventDetectorFullTraversal):
+            self._event_detector._freshness_last_seen_stats = value
 
     _STAGING_PREFIXES: tuple[str, ...] = (".serena_rollback_", ".serena_caserename_", ".serena_caseundo_")
 
@@ -627,7 +751,11 @@ class LanguageServerFileChangeNotifier:
                 return True
         return False
 
-    def _update_baseline_for_paths_locked(self, abs_paths: Sequence[Path | str]) -> None:
+    def _update_baseline_for_paths_locked(
+        self,
+        abs_paths: Sequence[Path | str],
+        configured_servers: Sequence[SolidLanguageServer] | None = None,
+    ) -> None:
         stats = self._freshness_last_seen_stats
         if stats is None:
             return
@@ -636,7 +764,11 @@ class LanguageServerFileChangeNotifier:
             return
         project_root_lexical = Path(os.path.abspath(project_root_raw))
         project_root_resolved = Path(project_root_raw).resolve()
-        language_servers = list(self._language_server_manager.iter_language_servers())
+        language_servers = (
+            list(configured_servers)
+            if configured_servers is not None
+            else list(self._language_server_manager.iter_configured_language_servers())
+        )
         is_trusted_fn = getattr(self._project, "is_trusted", None)
         follow_symlinks = bool(is_trusted_fn()) if callable(is_trusted_fn) else True
         external_roots_to_servers = self._build_external_roots_to_servers(project_root_resolved, language_servers)
@@ -851,180 +983,284 @@ class LanguageServerFileChangeNotifier:
     def poll_and_notify(self) -> int:
         """
         Detects source files that were changed, created or deleted on disk since the last call
-        and notifies every language server managed for this project via the LSP
+        and notifies every running language server managed for this project via the LSP
         ``workspace/didChangeWatchedFiles`` notification (plus open-buffer ``didChange`` resync
         for changed files that remain open in a language server).
 
-        This exists because Serena's own file and symbol tools notify the language server inline
-        (via didOpen/didChange/didClose) when they edit a file, but edits made through any other
-        channel (another editor, a second agent, a git checkout, a build step) are otherwise
-        invisible to a warm language server, causing symbolic queries to answer from a stale index.
-
         Tracks source files under ``project_root`` (via :meth:`gather_source_files`, which covers
         in-repo ``ls_additional_workspace_folders``) as well as external out-of-repo
-        ``ls_additional_workspace_folders`` configured on active language servers.
-        Change detection compares the O(1) ``os.stat`` signature ``(st_mtime_ns, st_size)``,
-        catching forward mtime updates, reverted mtimes, sub-second writes, and same-timestamp
-        size changes (in-place edits that preserve both exact ``st_mtime_ns`` and byte length
-        remain outside O(1)-stat polling).
+        ``ls_additional_workspace_folders`` configured on managed language servers.
         The entire scan, diff, baseline swap, and LSP notification sequence is serialized under
-        ``_poll_lock`` so concurrent callers cannot commit out-of-order snapshots or emit phantom
-        deletions.
+        ``_poll_lock`` so concurrent callers cannot commit out-of-order snapshots or race with
+        active workspace-edit transactions.
 
         :return: the number of change events sent (0 if nothing changed, if no language server is
-            running yet, or on the first call, which only establishes the baseline).
+            running yet, or while full synchronization establishes its baseline).
         """
         with self._poll_lock:
-            language_servers = list(self._language_server_manager.iter_language_servers())
-            project_root_raw = getattr(self._project, "project_root", None)
-            if not project_root_raw:
-                if self._freshness_last_seen_stats is None:
-                    self._freshness_last_seen_stats = {}
-                return 0
-            project_root_resolved = Path(project_root_raw).resolve()
-
-            current: dict[str, _TrackedSourceFile] = {}
-            for source_file in self._project.gather_source_files():
-                if self._path_has_staging_component(Path(source_file.rel_path).parts):
-                    continue
-                try:
-                    stat = source_file.dir_entry.stat()
-                    lexical_path = Path(os.path.abspath(os.path.join(self._project.project_root, source_file.rel_path)))
-                    resolved_path = lexical_path.resolve()
-                    norm_key = os.path.normcase(str(resolved_path))
-                    candidate = _TrackedSourceFile(
-                        resolved_path=resolved_path,
-                        lexical_path=lexical_path,
-                        open_path=source_file.rel_path,
-                        lexical_name=os.path.basename(source_file.rel_path),
-                        is_project_file=True,
-                        external_root=None,
-                        stat_sig=(stat.st_mtime_ns, stat.st_size),
-                    )
-                    if self._should_prefer_tracked_candidate(current.get(norm_key), candidate):
-                        current[norm_key] = candidate
-                except OSError:
-                    continue
-
-            self._collect_external_additional_folder_stats(project_root_resolved, language_servers, current)
-
-            previous = self._freshness_last_seen_stats
-            if previous is None:
-                self._freshness_last_seen_stats = current
-                return 0
-
-            # Lock ordering: `_poll_lock -> buffer_reservation_lock` (never call `open_file()`
-            # on paths currently reserved by an active workspace edit transaction!).
-            # Check BOTH lexical and resolved identities so symlinked descendants inside a
-            # reserved directory never escape reservation filtering.
-            def _is_reserved_in_any_ls(tracked_file: _TrackedSourceFile) -> bool:
-                return any(
-                    ls.is_path_reserved(tracked_file.resolved_path, ignore_owner=True) is True
-                    or ls.is_path_reserved(tracked_file.lexical_path, ignore_owner=True) is True
-                    for ls in language_servers
-                )
-
-            # compute the set of individual events (created, changed, deleted), skipping any
-            # paths currently reserved by an active transaction (preserving their previous
-            # baseline entry so the transaction updates it atomically on commit/rollback).
-            # Compare exact lexical path strings (not Path equality or normcase) so external
-            # Windows case-only renames (`Foo.m -> foo.m`) and symlink alias switches (`a.m -> b.m`)
-            # emit Deleted(old_lexical) + Created(new_lexical) even with identical stat_sig!
-            events: list[tuple[_TrackedSourceFile, FileChangeType]] = []
-            next_baseline = dict(current)
-            for norm_key, tracked in current.items():
-                prev_entry = previous.get(norm_key)
-                if _is_reserved_in_any_ls(tracked) or (prev_entry is not None and _is_reserved_in_any_ls(prev_entry)):
-                    if prev_entry is not None:
-                        next_baseline[norm_key] = prev_entry
-                    else:
-                        next_baseline.pop(norm_key, None)
-                    continue
-                if prev_entry is None:
-                    events.append((tracked, FileChangeType.Created))
-                elif str(tracked.lexical_path) != str(prev_entry.lexical_path):
-                    events.append((prev_entry, FileChangeType.Deleted))
-                    events.append((tracked, FileChangeType.Created))
-                elif tracked.stat_sig != prev_entry.stat_sig:
-                    events.append((tracked, FileChangeType.Changed))
-            for norm_key, prev_tracked in previous.items():
-                if norm_key not in current:
-                    if _is_reserved_in_any_ls(prev_tracked):
-                        next_baseline[norm_key] = prev_tracked
-                        continue
-                    events.append((prev_tracked, FileChangeType.Deleted))
-
-            self._freshness_last_seen_stats = next_baseline
-
+            configured_servers = list(self._language_server_manager.iter_configured_language_servers())
+            events = self._event_detector.detect_events(configured_servers)
             if not events:
                 return 0
-
-            # Emit watched-file notifications from lexical_path URIs (Deleted before Created before Changed)
-            # so deleting a symlink alias emits Deleted(alias) rather than Deleted(outside_target).
-            ordered_events = [
-                *[item for item in events if item[1] == FileChangeType.Deleted],
-                *[item for item in events if item[1] == FileChangeType.Created],
-                *[item for item in events if item[1] == FileChangeType.Changed],
-            ]
-            changes: list[FileEvent] = [
-                {"uri": tracked.lexical_path.as_uri(), "type": change_type} for tracked, change_type in ordered_events
-            ]
-            params: DidChangeWatchedFilesParams = {"changes": changes}
-            created_entries = [tracked for tracked, change_type in ordered_events if change_type == FileChangeType.Created]
-            changed_entries = [tracked for tracked, change_type in ordered_events if change_type == FileChangeType.Changed]
-
-            for ls in language_servers:
-                # send the didChangeWatchedFiles notification to the language server
-                try:
-                    ls.server.notify.did_change_watched_files(params)
-                except Exception as e:
-                    log.error("Failed to notify language server of watched file changes", exc_info=e)
-
-                # Resync any open buffers whose backing files changed externally so servers that keep
-                # open documents authoritative over watched-file events (e.g. MATLAB LS, pyright)
-                # immediately receive textDocument/didChange.
-                for tracked_changed in changed_entries:
-                    if (
-                        ls.is_path_reserved(tracked_changed.resolved_path, ignore_owner=True) is True
-                        or ls.is_path_reserved(tracked_changed.lexical_path, ignore_owner=True) is True
-                    ):
-                        continue
-                    try:
-                        ls.resync_open_buffer_for_path(tracked_changed.resolved_path)
-                    except Exception as e:
-                        log.error(f"Failed to resync open buffer for changed file {tracked_changed.resolved_path!r}", exc_info=e)
-
-                # A didChangeWatchedFiles(Created) notification alone is not enough for every backend
-                # (observed with pyright) to fold a brand-new file into its cross-file reference graph;
-                # an open/close cycle forces the parse+bind that Serena's own file tools trigger via
-                # SolidLanguageServer.open_file().
-                relevant_created_paths: list[str] = []
-                for tracked in created_entries:
-                    if (
-                        ls.is_path_reserved(tracked.resolved_path, ignore_owner=True) is True
-                        or ls.is_path_reserved(tracked.lexical_path, ignore_owner=True) is True
-                    ):
-                        continue
-                    if tracked.is_project_file:
-                        if ls.is_ignored_path(tracked.open_path, ignore_unsupported_files=True):
-                            continue
-                    else:
-                        if not self._ls_owns_external_file(ls, tracked.lexical_path, tracked.resolved_path):
-                            continue
-                        if not ls.get_source_fn_matcher().is_relevant_file(str(tracked.lexical_path)):
-                            continue
-                    relevant_created_paths.append(tracked.open_path)
-
-                if relevant_created_paths:
-                    try:
-                        ls.notify_files_created(relevant_created_paths)
-                    except Exception as e:
-                        log.error("Failed to notify language server of newly created files", exc_info=e)
-                for open_path in relevant_created_paths:
-                    try:
-                        with ls.open_file(open_path):
-                            pass
-                    except Exception as e:
-                        log.error(f"Failed to refresh newly created file {open_path!r} in language server", exc_info=e)
-
+            self._notify_tracked_events(events)
             return len(events)
+
+    def notify_external_events(self, events: list[LanguageServerFileChangeEvent]) -> None:
+        """
+        Notifies running language servers of file changes explicitly reported outside polling
+        (for example, file creation/overwrite through ``CodeEditor``), serialized under ``_poll_lock``.
+        """
+        with self._poll_lock:
+            if not events:
+                return
+            configured_servers = list(self._language_server_manager.iter_configured_language_servers())
+            self._event_detector.register_external_events(events, configured_servers)
+            tracked_events = self._build_tracked_external_events(events, configured_servers)
+            if tracked_events:
+                self._notify_tracked_events(tracked_events)
+
+    def _build_tracked_external_events(
+        self,
+        events: Sequence[LanguageServerFileChangeEvent],
+        configured_servers: Sequence[SolidLanguageServer],
+    ) -> list[tuple[_TrackedSourceFile, FileChangeType]]:
+        project_root_raw = getattr(self._project, "project_root", None)
+        if not project_root_raw:
+            return []
+        tracked_events: list[tuple[_TrackedSourceFile, FileChangeType]] = []
+        for event in events:
+            lexical_path = Path(os.path.abspath(os.path.join(project_root_raw, event.relative_path)))
+            try:
+                resolved_path = lexical_path.resolve()
+            except OSError:
+                resolved_path = lexical_path
+            if any(
+                ls.is_path_reserved(resolved_path, ignore_owner=True) is True
+                or ls.is_path_reserved(lexical_path, ignore_owner=True) is True
+                for ls in configured_servers
+            ):
+                continue
+            try:
+                stat = os.stat(lexical_path)
+                stat_sig = (stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                stat_sig = (0, 0)
+            tracked_events.append(
+                (
+                    _TrackedSourceFile(
+                        resolved_path=resolved_path,
+                        lexical_path=lexical_path,
+                        open_path=event.relative_path,
+                        lexical_name=lexical_path.name,
+                        is_project_file=True,
+                        external_root=None,
+                        stat_sig=stat_sig,
+                    ),
+                    event.change_type,
+                )
+            )
+        return tracked_events
+
+    def _notify_tracked_events(self, events: Sequence[tuple[_TrackedSourceFile, FileChangeType]]) -> None:
+        # Emit watched-file notifications from lexical_path URIs (Deleted before Created before Changed)
+        # so deleting a symlink alias emits Deleted(alias) rather than Deleted(outside_target).
+        ordered_events = [
+            *[item for item in events if item[1] == FileChangeType.Deleted],
+            *[item for item in events if item[1] == FileChangeType.Created],
+            *[item for item in events if item[1] == FileChangeType.Changed],
+        ]
+        changes: list[FileEvent] = [{"uri": tracked.lexical_path.as_uri(), "type": change_type} for tracked, change_type in ordered_events]
+        params: DidChangeWatchedFilesParams = {"changes": changes}
+        created_entries = [tracked for tracked, change_type in ordered_events if change_type == FileChangeType.Created]
+        changed_entries = [tracked for tracked, change_type in ordered_events if change_type == FileChangeType.Changed]
+
+        for ls in self._language_server_manager.iter_running_language_servers():
+            # send the didChangeWatchedFiles notification to the language server
+            try:
+                ls.server.notify.did_change_watched_files(params)
+            except Exception as e:
+                log.error("Failed to notify language server of watched file changes", exc_info=e)
+
+            # Resync any open buffers whose backing files changed externally so servers that keep
+            # open documents authoritative over watched-file events (e.g. MATLAB LS, pyright)
+            # immediately receive textDocument/didChange.
+            for tracked_changed in changed_entries:
+                if (
+                    ls.is_path_reserved(tracked_changed.resolved_path, ignore_owner=True) is True
+                    or ls.is_path_reserved(tracked_changed.lexical_path, ignore_owner=True) is True
+                ):
+                    continue
+                try:
+                    ls.resync_open_buffer_for_path(tracked_changed.resolved_path)
+                except Exception as e:
+                    log.error(f"Failed to resync open buffer for changed file {tracked_changed.resolved_path!r}", exc_info=e)
+
+            # A didChangeWatchedFiles(Created) notification alone is not enough for every backend
+            # (observed with pyright) to fold a brand-new file into its cross-file reference graph;
+            # an open/close cycle forces the parse+bind that Serena's own file tools trigger via
+            # SolidLanguageServer.open_file().
+            relevant_created_paths: list[str] = []
+            for tracked in created_entries:
+                if (
+                    ls.is_path_reserved(tracked.resolved_path, ignore_owner=True) is True
+                    or ls.is_path_reserved(tracked.lexical_path, ignore_owner=True) is True
+                ):
+                    continue
+                if tracked.is_project_file:
+                    if ls.is_ignored_path(tracked.open_path, ignore_unsupported_files=True):
+                        continue
+                else:
+                    if not self._ls_owns_external_file(ls, tracked.lexical_path, tracked.resolved_path):
+                        continue
+                    if not ls.get_source_fn_matcher().is_relevant_file(str(tracked.lexical_path)):
+                        continue
+                relevant_created_paths.append(tracked.open_path)
+
+            if relevant_created_paths:
+                try:
+                    ls.notify_files_created(relevant_created_paths)
+                except Exception as e:
+                    log.error("Failed to notify language server of newly created files", exc_info=e)
+            for open_path in relevant_created_paths:
+                try:
+                    with ls.open_file(open_path):
+                        pass
+                except Exception as e:
+                    log.error(f"Failed to refresh newly created file {open_path!r} in language server", exc_info=e)
+
+
+class LanguageServerFileChangeEventDetector(ABC):
+    """Detects source-file changes made outside Serena."""
+
+    @abstractmethod
+    def detect_events(self, configured_servers: Sequence[SolidLanguageServer]) -> list[tuple[_TrackedSourceFile, FileChangeType]]:
+        """
+        Detects file changes since the previous call.
+
+        :param configured_servers: configured language servers (not restarted if idle)
+        :return: list of tracked file change events
+        """
+
+    @abstractmethod
+    def register_external_events(
+        self,
+        events: Sequence[LanguageServerFileChangeEvent],
+        configured_servers: Sequence[SolidLanguageServer],
+    ) -> None:
+        """
+        Registers file changes that were reported externally, updating internal baseline state.
+
+        :param events: the file change events to register
+        :param configured_servers: configured language servers (not restarted if idle)
+        """
+
+
+class LanguageServerFileChangeEventDetectorFullTraversal(LanguageServerFileChangeEventDetector):
+    """
+    Detects source file changes by comparing full file system snapshots across project files
+    and external additional workspace folders.
+    """
+
+    def __init__(self, project: "Project", notifier: LanguageServerFileChangeNotifier) -> None:
+        self._project = project
+        self._notifier = notifier
+        self._freshness_last_seen_stats: dict[str, _TrackedSourceFile] | None = None
+
+    def detect_events(self, configured_servers: Sequence[SolidLanguageServer]) -> list[tuple[_TrackedSourceFile, FileChangeType]]:
+        project_root_raw = getattr(self._project, "project_root", None)
+        if not project_root_raw:
+            if self._freshness_last_seen_stats is None:
+                self._freshness_last_seen_stats = {}
+            return []
+        project_root_resolved = Path(project_root_raw).resolve()
+
+        current: dict[str, _TrackedSourceFile] = {}
+        for source_file in self._project.gather_source_files():
+            if self._notifier._path_has_staging_component(Path(source_file.rel_path).parts):
+                continue
+            try:
+                stat = source_file.dir_entry.stat()
+                lexical_path = Path(os.path.abspath(os.path.join(self._project.project_root, source_file.rel_path)))
+                resolved_path = lexical_path.resolve()
+                norm_key = os.path.normcase(str(resolved_path))
+                candidate = _TrackedSourceFile(
+                    resolved_path=resolved_path,
+                    lexical_path=lexical_path,
+                    open_path=source_file.rel_path,
+                    lexical_name=os.path.basename(source_file.rel_path),
+                    is_project_file=True,
+                    external_root=None,
+                    stat_sig=(stat.st_mtime_ns, stat.st_size),
+                )
+                if self._notifier._should_prefer_tracked_candidate(current.get(norm_key), candidate):
+                    current[norm_key] = candidate
+            except OSError:
+                continue
+
+        self._notifier._collect_external_additional_folder_stats(project_root_resolved, configured_servers, current)
+
+        previous = self._freshness_last_seen_stats
+        if previous is None:
+            self._freshness_last_seen_stats = current
+            return []
+
+        def _is_reserved_in_any_ls(tracked_file: _TrackedSourceFile) -> bool:
+            return any(
+                ls.is_path_reserved(tracked_file.resolved_path, ignore_owner=True) is True
+                or ls.is_path_reserved(tracked_file.lexical_path, ignore_owner=True) is True
+                for ls in configured_servers
+            )
+
+        events: list[tuple[_TrackedSourceFile, FileChangeType]] = []
+        next_baseline = dict(current)
+        for norm_key, tracked in current.items():
+            prev_entry = previous.get(norm_key)
+            if _is_reserved_in_any_ls(tracked) or (prev_entry is not None and _is_reserved_in_any_ls(prev_entry)):
+                if prev_entry is not None:
+                    next_baseline[norm_key] = prev_entry
+                else:
+                    next_baseline.pop(norm_key, None)
+                continue
+            if prev_entry is None:
+                events.append((tracked, FileChangeType.Created))
+            elif str(tracked.lexical_path) != str(prev_entry.lexical_path):
+                events.append((prev_entry, FileChangeType.Deleted))
+                events.append((tracked, FileChangeType.Created))
+            elif tracked.stat_sig != prev_entry.stat_sig:
+                events.append((tracked, FileChangeType.Changed))
+        for norm_key, prev_tracked in previous.items():
+            if norm_key not in current:
+                if _is_reserved_in_any_ls(prev_tracked):
+                    next_baseline[norm_key] = prev_tracked
+                    continue
+                events.append((prev_tracked, FileChangeType.Deleted))
+
+        self._freshness_last_seen_stats = next_baseline
+        return events
+
+    def register_external_events(
+        self,
+        events: Sequence[LanguageServerFileChangeEvent],
+        configured_servers: Sequence[SolidLanguageServer],
+    ) -> None:
+        project_root_raw = getattr(self._project, "project_root", None)
+        if not project_root_raw:
+            return
+        abs_paths = [Path(os.path.abspath(os.path.join(project_root_raw, event.relative_path))) for event in events]
+        self._notifier._update_baseline_for_paths_locked(abs_paths, configured_servers=configured_servers)
+
+
+class LanguageServerFileChangeEventDetectorNone(LanguageServerFileChangeEventDetector):
+    """
+    A dummy detector, which does not detect any changes and does not maintain any state.
+    """
+
+    def detect_events(self, configured_servers: Sequence[SolidLanguageServer]) -> list[tuple[_TrackedSourceFile, FileChangeType]]:
+        return []
+
+    def register_external_events(
+        self,
+        events: Sequence[LanguageServerFileChangeEvent],
+        configured_servers: Sequence[SolidLanguageServer],
+    ) -> None:
+        pass

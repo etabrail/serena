@@ -306,17 +306,19 @@ def test_svelte_references_with_status_companion_unavailable_and_malformed_aux_r
     svelte_any.open_file = open_file
     svelte_any.is_ignored_path = lambda _rel, **_kw: False
 
-    # 1. TS file with unavailable companion + valid empty $/getFileReferences -> partial
+    # 1. TS file with unavailable companion + valid empty $/getFileReferences -> partial (and svelteserver never queried directly)
     server.send_request.return_value = []
     ts_unavail = svelte.request_references_with_status("util.ts", 0, 13)
     assert ts_unavail.coverage.status == "partial"
     assert "Companion TypeScript server is unavailable" in (ts_unavail.coverage.reason or "")
+    server.send.references.assert_not_called()
 
     # 2. TS file with malformed $/getFileReferences (non-list dict) -> partial mentioning $/getFileReferences
     server.send_request.return_value = {"unexpected": True}
     ts_bad_aux = svelte.request_references_with_status("util.ts", 0, 13)
     assert ts_bad_aux.coverage.status == "partial"
     assert "$/getFileReferences" in (ts_bad_aux.coverage.reason or "")
+    server.send.references.assert_not_called()
 
     # 3. .svelte file with malformed $/getComponentReferences (non-list string) -> partial mentioning $/getComponentReferences
     server.send_request.return_value = "not-a-list"

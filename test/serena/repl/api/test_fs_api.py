@@ -3,13 +3,14 @@ Tests for the file system facade API.
 """
 
 import os
+from collections.abc import Iterator
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 
+from serena.agent import SerenaAgent
 from serena.analytics import ReplFacadeMethodUsageStats
-from serena.config.serena_config import SerenaConfig
+from serena.config.serena_config import LineEnding, SerenaConfig
 from serena.project import Project
 from serena.repl.api.fs_api import FsApi
 from serena.repl.facade import ApiScope, Facade
@@ -25,11 +26,13 @@ def project(tmp_path: Path) -> Project:
 
 
 @pytest.fixture
-def api(project: Project) -> FsApi:
-    agent = MagicMock()
-    agent.get_active_project_or_raise.return_value = project
-    agent.serena_config.default_max_tool_answer_chars = 10000
-    return FsApi(agent)
+def api(project: Project) -> Iterator[FsApi]:
+    agent = SerenaAgent(serena_config=project.serena_config)
+    try:
+        with agent.active_project_context(project):
+            yield FsApi(agent)
+    finally:
+        agent.on_shutdown()
 
 
 def test_facade_exposes_file_operations(api: FsApi) -> None:
@@ -63,14 +66,16 @@ def test_read_file_of_utf16_file_uses_detected_encoding(api: FsApi, project: Pro
     assert api.read_file("src/utf16.py").text == "# utf-16 file\nx = 3\n"
 
 
-def test_create_text_file(api: FsApi, project: Project) -> None:
+def test_create_text_file(file_editing_agent: SerenaAgent, tmp_path: Path) -> None:
+    api = FsApi(file_editing_agent)
     result = api.create_text_file("sub/new.txt", "hello\n")
     assert "new.txt" in result
-    assert (Path(project.project_root) / "sub" / "new.txt").read_text(encoding="utf-8") == "hello\n"
-    assert (Path(project.project_root) / "sub" / "new.txt").read_bytes() == f"hello{os.linesep}".encode()
+    assert (tmp_path / "sub" / "new.txt").read_text(encoding="utf-8") == "hello\n"
+    assert (tmp_path / "sub" / "new.txt").read_bytes() == f"hello{os.linesep}".encode()
 
     result = api.create_text_file("sub/new.txt", "changed\n")
     assert "Overwrote" in result
+    assert (tmp_path / "sub" / "new.txt").read_text(encoding="utf-8") == "changed\n"
 
     with pytest.raises(ValueError, match="outside the project root"):
         api.create_text_file("../outside.txt", "nope")
@@ -84,6 +89,40 @@ def test_create_text_file_preserves_existing_line_endings(api: FsApi, project: P
     api.create_text_file("src/existing.txt", "after\n")
 
     assert source.read_bytes() == f"after{existing_newline}".encode()
+
+
+def test_create_text_file_works_without_ls_manager_and_without_waking_unsuitable_ls(api: FsApi, project: Project) -> None:
+    """LSP projects without an initialized LS manager can still create and overwrite text files atomically."""
+    assert project.language_server_manager is None
+    result = api.create_text_file("docs/note.md", "line1\r\nline2\n")
+    assert "docs/note.md" in result
+    assert (Path(project.project_root) / "docs" / "note.md").read_text(encoding="utf-8") == "line1\nline2\n"
+
+    overwrite = api.create_text_file("README.md", "# updated\n")
+    assert "Overwrote" in overwrite
+    assert (Path(project.project_root) / "README.md").read_text(encoding="utf-8") == "# updated\n"
+
+
+def test_create_text_file_preserves_existing_content_on_encode_error(file_editing_agent: SerenaAgent, tmp_path: Path) -> None:
+    api = FsApi(file_editing_agent)
+    target = tmp_path / "existing.txt"
+    target.write_text("original content\n", encoding="latin-1")
+    file_editing_agent.get_active_project_or_raise().project_config.encoding = "latin-1"
+
+    with pytest.raises(UnicodeEncodeError):
+        api.create_text_file("existing.txt", "hello \u2014 world\n")
+
+    assert target.read_text(encoding="latin-1") == "original content\n"
+
+
+def test_create_text_file_crlf_does_not_double_cr(file_editing_agent: SerenaAgent, tmp_path: Path) -> None:
+    api = FsApi(file_editing_agent)
+    file_editing_agent.get_active_project_or_raise().line_ending = LineEnding.CRLF
+    api.create_text_file("crlf.txt", "a\r\nb\r\n")
+
+    target = tmp_path / "crlf.txt"
+    assert target.read_bytes() == b"a\r\nb\r\n"
+    assert api.read_file("crlf.txt").text == "a\nb\n"
 
 
 def test_list_dir_and_find_file(api: FsApi) -> None:

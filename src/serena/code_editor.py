@@ -54,6 +54,7 @@ from solidlsp.symbol_source import (
     VerifiedSourceView,
 )
 
+from .ls_manager import LanguageServerFileChangeEvent
 from .project import Project
 from .util.file_proxy import FileProxy
 from .util.file_system import normalize_platform_path, write_bytes_atomic, write_file_atomic
@@ -69,7 +70,40 @@ class CodeEditor(Generic[TSymbol], ABC):
         self.encoding = project.project_config.encoding
         self.line_ending = project.line_ending
 
+    def create_file(self, relative_path: str, contents: str) -> None:
+        """
+        Creates a new file with the given contents.
+
+        :param relative_path: the relative path of the file to create
+        :param contents: the contents of the file to create
+        """
+        abs_path = os.path.join(self.project_root, relative_path)
+        if not os.path.exists(abs_path):
+            # create parent directory if it doesn't exist
+            parent_dir = os.path.dirname(abs_path)
+            os.makedirs(parent_dir, exist_ok=True)
+            # write the file atomically to avoid partial writes
+            newline = self.line_ending.get_newline_str_for_write(abs_path)
+            write_file_atomic(abs_path, contents, encoding=self.encoding, newline=newline)
+            self._on_file_created(relative_path)
+        else:
+            # file exists, so treat it as an edit
+            with self.edited_file_context(relative_path) as edited_file:
+                edited_file.set_contents(contents)
+
+    @abstractmethod
+    def _on_file_created(self, relative_path: str) -> None:
+        """
+        Notifies the language backend that a new file has been created if necessary.
+
+        :param relative_path: the relative path of the file that was created
+        """
+
     class EditedFile(ABC):
+        """
+        Represents an existing file being edited
+        """
+
         def __init__(self, relative_path: str) -> None:
             self.relative_path = relative_path
 
@@ -98,7 +132,7 @@ class CodeEditor(Generic[TSymbol], ABC):
     @contextmanager
     def _open_file_context(self, relative_path: str) -> Iterator["CodeEditor.EditedFile"]:
         """
-        Context manager for opening a file
+        Context manager for opening an exiting file
         """
         raise NotImplementedError("This method must be overridden for each subclass")
 
@@ -121,7 +155,11 @@ class CodeEditor(Generic[TSymbol], ABC):
     @contextmanager
     def edited_file_context(self, relative_path: str) -> Iterator["CodeEditor.EditedFile"]:
         """
-        Context manager for editing a file.
+        Context manager for editing an existing file.
+
+        :param relative_path: the relative path of the file to edit
+        :yield: an EditedFile instance representing the file being edited. Apply edits to this instance,
+            and they will be saved when the context is exited.
         """
         if FileProxy.is_external_path(relative_path, self.project):
             raise ValueError(f"Cannot edit external file: {relative_path}")
@@ -391,6 +429,33 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
     def __init__(self, symbol_retriever: LanguageServerSymbolRetriever):
         super().__init__(project=symbol_retriever.project)
         self._symbol_retriever = symbol_retriever
+
+    def create_file(self, relative_path: str, contents: str) -> None:
+        """
+        Creates or overwrites a project file atomically without waking idle or unsuitable
+        language servers, notifying suitable running servers via explicit project file events.
+        """
+        abs_path = os.path.join(self.project_root, relative_path)
+        existed = os.path.exists(abs_path)
+        parent_dir = os.path.dirname(abs_path)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        newline = self.line_ending.get_newline_str_for_write(abs_path)
+        write_file_atomic(abs_path, contents, encoding=self.encoding, newline=newline)
+
+        ls_manager = self._symbol_retriever.get_ls_manager()
+        if not ls_manager.has_suitable_ls_for_file(relative_path):
+            return
+        change_type = FileChangeType.Changed if existed else FileChangeType.Created
+        ls_manager.send_project_file_events([LanguageServerFileChangeEvent(relative_path, change_type)])
+
+    def _on_file_created(self, relative_path: str) -> None:
+        # notify language servers of the new file so they can index it
+        ls_manager = self._symbol_retriever.get_ls_manager()
+        if not ls_manager.has_suitable_ls_for_file(relative_path):
+            return
+        events = [LanguageServerFileChangeEvent(relative_path, FileChangeType.Created)]
+        ls_manager.send_project_file_events(events)
 
     def _get_language_server(self, relative_path: str) -> SolidLanguageServer:
         return self._symbol_retriever.get_language_server(relative_path)
@@ -2577,6 +2642,9 @@ class JetBrainsCodeEditor(CodeEditor[JetBrainsSymbol]):
         self._project = project
         super().__init__(project)
 
+    def _on_file_created(self, relative_path: str) -> None:
+        self._refresh_file_in_ide(relative_path)
+
     class EditedFile(CodeEditor.EditedFile):
         def __init__(self, relative_path: str, project: Project):
             super().__init__(relative_path)
@@ -2602,13 +2670,16 @@ class JetBrainsCodeEditor(CodeEditor[JetBrainsSymbol]):
     def _open_file_context(self, relative_path: str) -> Iterator["CodeEditor.EditedFile"]:
         yield self.EditedFile(relative_path, self._project)
 
-    def _save_edited_file(self, edited_file: "CodeEditor.EditedFile") -> None:
-        super()._save_edited_file(edited_file)
+    def _refresh_file_in_ide(self, relative_path: str):
         try:
             with JetBrainsPluginClient.from_project(self._project) as client:
-                client.refresh_file(edited_file.relative_path)
+                client.refresh_file(relative_path)
         except ServerNotFoundError:
-            log.debug("JetBrains plugin server not found; file refresh skipped for %s", edited_file.relative_path)
+            log.debug("JetBrains plugin server not found; file refresh skipped for %s", relative_path)
+
+    def _save_edited_file(self, edited_file: "CodeEditor.EditedFile") -> None:
+        super()._save_edited_file(edited_file)
+        self._refresh_file_in_ide(edited_file.relative_path)
 
     def _find_unique_symbol(self, name_path: str, relative_file_path: str) -> JetBrainsSymbol:
         with JetBrainsPluginClient.from_project(self._project) as client:

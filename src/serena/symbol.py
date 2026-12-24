@@ -827,6 +827,9 @@ class LanguageServerSymbolRetriever:
         self._ls_manager: LanguageServerManager = project.get_language_server_manager_or_raise()
         self.project = project
 
+    def get_ls_manager(self) -> LanguageServerManager:
+        return self._ls_manager
+
     @staticmethod
     def _extract_hover_info(hover_info: ls_types.Hover | None) -> str | None:
         if hover_info is None:

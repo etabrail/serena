@@ -210,17 +210,21 @@ class FsApi(FacadeApi):
         """
         project = self._get_project()
         project_root = Path(project.project_root)
-        # the destination is resolved up front, so that the path which is validated is the path which is written
         abs_path = (project_root / relative_path).resolve()
         will_overwrite_existing = abs_path.exists()
 
-        # validate the destination path; the validation resolves symlinks, thus covering abs_path
+        # validate the destination path
         project.validate_relative_path(relative_path)
 
-        # write the file
-        abs_path.parent.mkdir(parents=True, exist_ok=True)
-        newline = project.line_ending.get_newline_str_for_write(str(abs_path))
-        write_file_atomic(str(abs_path), content, encoding=project.project_config.encoding, newline=newline)
+        # write the file and avoid double-translating existing CRLF
+        # sequences when newline translation (e.g. line_ending=crlf) is active
+        normalized_content = content.replace("\r\n", "\n")
+        if self._agent.get_language_backend().is_lsp() and project.language_server_manager is None:
+            abs_path.parent.mkdir(parents=True, exist_ok=True)
+            newline = project.line_ending.get_newline_str_for_write(str(abs_path))
+            write_file_atomic(str(abs_path), normalized_content, encoding=project.project_config.encoding, newline=newline)
+        else:
+            self._create_code_editor().create_file(relative_path, normalized_content)
         answer = f"File created: {relative_path}."
         if will_overwrite_existing:
             answer += " Overwrote existing file."

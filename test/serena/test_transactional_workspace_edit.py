@@ -16,7 +16,7 @@ import pathspec
 import pytest
 
 from serena.code_editor import LanguageServerCodeEditor
-from serena.config.serena_config import LineEnding
+from serena.config.serena_config import LanguageServerFileSystemSyncStrategy, LineEnding
 from serena.ls_manager import LanguageServerFileChangeNotifier
 from serena.repl.api.lsp_api import LspApi
 from solidlsp import SolidLanguageServer, ls_types
@@ -45,6 +45,7 @@ from solidlsp.ls_exceptions import InvalidTextLocationError, SolidLSPException
 from solidlsp.ls_utils import FileUtils, TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType
 from solidlsp.navigation import BoundPositionTarget, NavigationPosition
+from solidlsp.util.cache import RelativePathCache
 
 
 def _inventory(hashes: dict[str, str] | None = None, directories: list[str] | None = None) -> MutationResourceInventory:
@@ -109,10 +110,12 @@ def _make_dummy_ls(tmp_path: pathlib.Path, extra_roots: list[str] | None = None)
     ls._encoding = "utf-8"
     ls.language_id = "matlab"
     ls.server = server
-    ls._raw_document_symbols_cache = {}
-    ls._raw_document_symbols_cache_is_modified = False
-    ls._document_symbols_cache = {}
-    ls._document_symbols_cache_is_modified = False
+    ls._raw_document_symbols_cache = RelativePathCache(
+        tmp_path / ".serena_raw_cache.pkl", "raw document symbol cache", (2, 0), loader=ls._cache_loader, root_path=str(tmp_path)
+    )
+    ls._document_symbols_cache = RelativePathCache(
+        tmp_path / ".serena_doc_cache.pkl", "document symbol cache", (6, (2, 0)), loader=ls._cache_loader, root_path=str(tmp_path)
+    )
     ls._published_diagnostics = {}
     ls._published_diagnostics_generation_by_uri = {}
     ls._published_diagnostics_generation = 0
@@ -282,9 +285,11 @@ def test_path_reservations_block_external_open_and_notifier_skips_reserved(tmp_p
 
         project = MagicMock()
         project.project_root = str(tmp_path)
+        project.ls_file_system_sync_strategy = LanguageServerFileSystemSyncStrategy.FULL
         project.gather_source_files.side_effect = lambda: [_Entry(cls_file)] if cls_file.exists() else []
         ls_mgr = MagicMock()
-        ls_mgr.iter_language_servers.return_value = [ls]
+        ls_mgr.iter_configured_language_servers.return_value = [ls]
+        ls_mgr.iter_running_language_servers.return_value = [ls]
 
         notifier = LanguageServerFileChangeNotifier(project, ls_mgr, initial_poll=True)
         cls_file.write_text("classdef Demo\n    % modified during tx\nend\n", encoding="utf-8")
@@ -583,6 +588,12 @@ def _make_started_matlab_ls(
     ls._encoding = "utf-8"
     ls.language_id = "matlab"
     ls.server = server
+    ls._raw_document_symbols_cache = RelativePathCache(
+        tmp_path / ".serena_matlab_raw_cache.pkl", "raw document symbol cache", (2, 3), loader=ls._cache_loader, root_path=str(tmp_path)
+    )
+    ls._document_symbols_cache = RelativePathCache(
+        tmp_path / ".serena_matlab_doc_cache.pkl", "document symbol cache", (6, (2, 3)), loader=ls._cache_loader, root_path=str(tmp_path)
+    )
     ls.server_ready = threading.Event()
     ls.server_ready.set()
     ls._create_initialize_params = MagicMock(return_value={})
@@ -1400,12 +1411,14 @@ def test_review_r2_external_ignored_ancestor_baseline_and_poll_lock_serializatio
 
     project = MagicMock()
     project.project_root = str(project_root)
+    project.ls_file_system_sync_strategy = LanguageServerFileSystemSyncStrategy.FULL
     project.is_trusted.return_value = True
     project.gather_source_files.return_value = []
     project.is_ignored_path.return_value = False
 
     ls_manager = MagicMock()
-    ls_manager.iter_language_servers.return_value = [ls]
+    ls_manager.iter_configured_language_servers.return_value = [ls]
+    ls_manager.iter_running_language_servers.return_value = [ls]
 
     notifier = LanguageServerFileChangeNotifier(project, ls_manager, initial_poll=True)
     assert notifier._freshness_last_seen_stats is not None
@@ -1450,8 +1463,6 @@ def test_review_r3_bom_coordinates_generic_vs_matlab_and_safedelete_op_whitelist
 
     # High #1: MATLAB LS strips UTF-8 BOM in document positions (so col 0..1 replaces 'a' -> BOM+"Xbc")
     ls_matlab, matlab_server = _make_started_matlab_ls(tmp_path, index_workspace=True)
-    ls_matlab._raw_document_symbols_cache = {}
-    ls_matlab._document_symbols_cache = {}
     ls_matlab._published_diagnostics = {}
     ls_matlab._published_diagnostics_generation_by_uri = {}
     ls_matlab._published_diagnostics_generation = 0
@@ -1710,12 +1721,14 @@ def test_review_r3_symlink_descendant_reservations_and_nested_external_roots(tmp
 
     project = MagicMock()
     project.project_root = str(proj_root)
+    project.ls_file_system_sync_strategy = LanguageServerFileSystemSyncStrategy.FULL
     project.is_trusted.return_value = True
     project.gather_source_files.return_value = []
     project.is_ignored_path.return_value = False
 
     ls_manager = MagicMock()
-    ls_manager.iter_language_servers.return_value = [ls1, ls2]
+    ls_manager.iter_configured_language_servers.return_value = [ls1, ls2]
+    ls_manager.iter_running_language_servers.return_value = [ls1, ls2]
 
     notifier = LanguageServerFileChangeNotifier(project, ls_manager, initial_poll=True)
     new_py = ext_nested / "fresh.py"
@@ -1901,12 +1914,14 @@ def test_review_r4_polling_case_rename_alias_uris_multi_buffer_resync_and_post_c
 
         project = MagicMock()
         project.project_root = str(proj)
+        project.ls_file_system_sync_strategy = LanguageServerFileSystemSyncStrategy.FULL
         project.is_trusted.return_value = True
         project.gather_source_files.side_effect = lambda: [
             _FakeEntry(name, proj / name) for name in os.listdir(proj) if name.endswith(".m")
         ]
         ls_mgr = MagicMock()
-        ls_mgr.iter_language_servers.return_value = [ls_poll]
+        ls_mgr.iter_configured_language_servers.return_value = [ls_poll]
+        ls_mgr.iter_running_language_servers.return_value = [ls_poll]
 
         notifier = LanguageServerFileChangeNotifier(project, ls_mgr, initial_poll=True)
         # External case-only rename keeping identical stat_sig!
@@ -2214,12 +2229,14 @@ def test_review_r5_baseline_alias_retarget_order_and_windows_ancestor_case(tmp_p
 
     project = MagicMock()
     project.project_root = str(proj)
+    project.ls_file_system_sync_strategy = LanguageServerFileSystemSyncStrategy.FULL
     project.is_trusted.return_value = True
     project.gather_source_files.side_effect = _gather_m_files
     project.is_ignored_path.side_effect = lambda rel: not str(rel).endswith(".m")
 
     ls_mgr = MagicMock()
-    ls_mgr.iter_language_servers.return_value = [ls_mock]
+    ls_mgr.iter_configured_language_servers.return_value = [ls_mock]
+    ls_mgr.iter_running_language_servers.return_value = [ls_mock]
 
     # High #2b: Renamed symlink/junction directory `[newlink, oldlink]` (new BEFORE old) leaves ZERO spurious poll events!
     ext_dir = outside / "shared_dir"
@@ -2367,6 +2384,7 @@ def test_review_r5_baseline_alias_retarget_order_and_windows_ancestor_case(tmp_p
 
     untrusted_project = MagicMock()
     untrusted_project.project_root = str(untrusted_proj)
+    untrusted_project.ls_file_system_sync_strategy = LanguageServerFileSystemSyncStrategy.FULL
     untrusted_project.is_trusted.return_value = False
     untrusted_project.gather_source_files.side_effect = _gather_untrusted
     untrusted_project.is_ignored_path.side_effect = lambda rel: not str(rel).endswith(".m")
@@ -2378,7 +2396,8 @@ def test_review_r5_baseline_alias_retarget_order_and_windows_ancestor_case(tmp_p
     ls_untrusted.server.notify.did_change_watched_files = MagicMock()
     ls_untrusted.notify_files_created = MagicMock()
     ls_mgr_untrusted = MagicMock()
-    ls_mgr_untrusted.iter_language_servers.return_value = [ls_untrusted]
+    ls_mgr_untrusted.iter_configured_language_servers.return_value = [ls_untrusted]
+    ls_mgr_untrusted.iter_running_language_servers.return_value = [ls_untrusted]
 
     notifier_untrusted = LanguageServerFileChangeNotifier(untrusted_project, ls_mgr_untrusted, initial_poll=True)
     assert notifier_untrusted.poll_and_notify() == 0

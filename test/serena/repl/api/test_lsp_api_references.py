@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from serena.code_editor import LanguageServerCodeEditor
+from serena.config.serena_config import LanguageServerFileSystemSyncStrategy
 from serena.ls_manager import LanguageServerFileChangeNotifier
 from serena.repl.api.lsp_api import LspApi, LspReferenceCollection, LspReferenceCollectionRenderer
 from serena.repl.facade import SUCCESS_RESULT
@@ -691,13 +692,15 @@ def test_file_change_notifier_detects_reverted_mtime_and_same_mtime_size_change(
 
     project = MagicMock()
     project.project_root = str(tmp_path)
+    project.ls_file_system_sync_strategy = LanguageServerFileSystemSyncStrategy.FULL
     project.gather_source_files.side_effect = lambda: [_SourceEntry(source_file)] if source_file.exists() else []
 
     ls = MagicMock()
     ls._abs_workspace_folders_additional = []
     ls.is_ignored_path.return_value = False
     ls_manager = MagicMock()
-    ls_manager.iter_language_servers.return_value = [ls]
+    ls_manager.iter_configured_language_servers.return_value = [ls]
+    ls_manager.iter_running_language_servers.return_value = [ls]
 
     notifier = LanguageServerFileChangeNotifier(project, ls_manager, initial_poll=True)
     ls.server.notify.did_change_watched_files.assert_not_called()
@@ -748,6 +751,7 @@ def test_file_change_notifier_concurrent_polls_never_emit_phantom_deletion(tmp_p
 
     project = MagicMock()
     project.project_root = str(tmp_path)
+    project.ls_file_system_sync_strategy = LanguageServerFileSystemSyncStrategy.FULL
     project.gather_source_files.side_effect = gather_sources
 
     all_events: list[dict] = []
@@ -758,7 +762,8 @@ def test_file_change_notifier_concurrent_polls_never_emit_phantom_deletion(tmp_p
     ls.server.notify.did_change_watched_files.side_effect = lambda params: all_events.extend(params["changes"])
 
     ls_manager = MagicMock()
-    ls_manager.iter_language_servers.return_value = [ls]
+    ls_manager.iter_configured_language_servers.return_value = [ls]
+    ls_manager.iter_running_language_servers.return_value = [ls]
 
     notifier = LanguageServerFileChangeNotifier(project, ls_manager, initial_poll=True)
 
@@ -796,6 +801,7 @@ def test_file_change_notifier_tracks_external_additional_workspace_folders(tmp_p
 
     project = MagicMock()
     project.project_root = str(project_root)
+    project.ls_file_system_sync_strategy = LanguageServerFileSystemSyncStrategy.FULL
     project.is_trusted.return_value = True
     project.gather_source_files.return_value = []
 
@@ -807,7 +813,8 @@ def test_file_change_notifier_tracks_external_additional_workspace_folders(tmp_p
     ls.open_file.return_value = nullcontext()
 
     ls_manager = MagicMock()
-    ls_manager.iter_language_servers.return_value = [ls]
+    ls_manager.iter_configured_language_servers.return_value = [ls]
+    ls_manager.iter_running_language_servers.return_value = [ls]
 
     notifier = LanguageServerFileChangeNotifier(project, ls_manager, initial_poll=True)
     ls.server.notify.did_change_watched_files.assert_not_called()
@@ -853,6 +860,7 @@ def test_file_change_notifier_refreshes_cross_drive_created_file_with_absolute_p
 
     project = MagicMock()
     project.project_root = str(project_root)
+    project.ls_file_system_sync_strategy = LanguageServerFileSystemSyncStrategy.FULL
     project.is_trusted.return_value = True
     project.gather_source_files.return_value = []
 
@@ -863,7 +871,8 @@ def test_file_change_notifier_refreshes_cross_drive_created_file_with_absolute_p
     ls.open_file.return_value = nullcontext()
 
     ls_manager = MagicMock()
-    ls_manager.iter_language_servers.return_value = [ls]
+    ls_manager.iter_configured_language_servers.return_value = [ls]
+    ls_manager.iter_running_language_servers.return_value = [ls]
 
     monkeypatch.setattr("serena.ls_manager.PathUtils.get_relative_path", lambda _path, _base: None)
 
@@ -910,6 +919,7 @@ def test_file_change_notifier_refreshes_created_files_through_trusted_symlinks(t
 
     project = MagicMock()
     project.project_root = str(project_root)
+    project.ls_file_system_sync_strategy = LanguageServerFileSystemSyncStrategy.FULL
     project.is_trusted.return_value = True
     project.gather_source_files.side_effect = gather_project_sources
 
@@ -921,7 +931,8 @@ def test_file_change_notifier_refreshes_created_files_through_trusted_symlinks(t
     ls.open_file.return_value = nullcontext()
 
     ls_manager = MagicMock()
-    ls_manager.iter_language_servers.return_value = [ls]
+    ls_manager.iter_configured_language_servers.return_value = [ls]
+    ls_manager.iter_running_language_servers.return_value = [ls]
 
     notifier = LanguageServerFileChangeNotifier(project, ls_manager, initial_poll=True)
 

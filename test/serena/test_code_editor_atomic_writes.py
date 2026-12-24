@@ -1,26 +1,60 @@
-"""Tests that saving an edited source file cannot destroy the previous content (issue #1958).
-
-``CodeEditor._save_edited_file`` is the third of the three direct ``open(path, "w")`` writes the
-issue lists; the two in ``MemoryManager`` were addressed in #1969, which is also where
-``write_file_atomic`` comes from.
-
-The editor is exercised through a stub subclass so that the inherited save path can be driven
-without a language server.
-"""
+"""File integrity guarantees for edits through Serena's code editor."""
 
 import os
 import stat
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from serena.agent import SerenaAgent
 from serena.code_editor import CodeEditor
 from serena.config.serena_config import LineEnding
 from serena.language_backend import BuiltinLanguageBackend
+from serena.repl.api.edit_api import EditApi
 from serena.util import file_system
+
+
+def test_save_writes_through_a_symlinked_source_file(file_editing_agent: SerenaAgent, tmp_path: Path) -> None:
+    target = tmp_path / "shared.py"
+    target.write_text("old\n", encoding="utf-8")
+    link = tmp_path / "module.py"
+    try:
+        link.symlink_to(target)
+    except OSError as e:
+        pytest.skip(f"Cannot create symlinks on this platform: {e}")
+
+    EditApi(file_editing_agent).replace_content("module.py", "old", "new", mode="literal")
+
+    assert link.is_symlink()
+    assert target.read_text(encoding="utf-8") == "new\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows does not model POSIX permission bits")
+def test_save_preserves_the_executable_bit(file_editing_agent: SerenaAgent, tmp_path: Path) -> None:
+    script = tmp_path / "run.sh"
+    script.write_text("#!/bin/sh\necho old\n", encoding="utf-8")
+    script.chmod(0o755)
+
+    EditApi(file_editing_agent).replace_content("run.sh", "old", "new", mode="literal")
+
+    assert stat.S_IMODE(script.stat().st_mode) == 0o755
+
+
+def test_save_respects_encoding_and_line_endings(file_editing_agent: SerenaAgent, tmp_path: Path) -> None:
+    project = file_editing_agent.get_active_project_or_raise()
+    project.project_config.encoding = "latin-1"
+    project.line_ending = LineEnding.CRLF
+    source = tmp_path / "pkg" / "module.py"
+    source.parent.mkdir()
+    source.write_bytes(b"old\n")
+
+    EditApi(file_editing_agent).replace_content("pkg/module.py", "old", "café", mode="literal")
+
+    assert source.read_bytes() == "café\r\n".encode("latin-1")
 
 
 class _InMemoryEditedFile(CodeEditor.EditedFile):
@@ -58,6 +92,9 @@ class _StubCodeEditor(CodeEditor[Any]):
         self.encoding = encoding
         self.line_ending = line_ending
 
+    def _on_file_created(self, relative_path: str) -> None:
+        pass
+
     @contextmanager
     def _open_file_context(self, relative_path: str) -> Iterator[CodeEditor.EditedFile]:
         abs_path = os.path.join(self.project_root, relative_path)
@@ -77,13 +114,7 @@ class TestSourceFileSaveIsAtomic:
         return _StubCodeEditor(str(tmp_path), **kwargs)
 
     def test_interrupted_save_keeps_the_previous_file_content(self, tmp_path, monkeypatch):
-        """A crash partway through the write must leave the file holding its old content.
-
-        The crash is injected into the temp-file write that ``write_file_atomic`` performs, so on
-        a non-atomic implementation nothing raises at all and this fails with ``DID NOT RAISE``,
-        which is exactly the state the issue describes: the real file is truncated first and there
-        is no intermediate copy to fall back to.
-        """
+        """A crash partway through the write must leave the file holding its old content."""
         source = tmp_path / "module.py"
         original = "def original():\n    return 1\n" * 40
         source.write_text(original, encoding="utf-8")
@@ -113,7 +144,6 @@ class TestSourceFileSaveIsAtomic:
         assert list(tmp_path.iterdir()) == [source], "the partial temp file must not be left behind"
 
     def test_successful_save_writes_the_new_content(self, tmp_path):
-        """Control: the ordinary path still writes what was asked for."""
         source = tmp_path / "module.py"
         source.write_text("old\n", encoding="utf-8")
 
@@ -123,59 +153,6 @@ class TestSourceFileSaveIsAtomic:
 
         assert source.read_text(encoding="utf-8") == "new\n"
         assert list(tmp_path.iterdir()) == [source]
-
-    def test_save_into_a_subdirectory(self, tmp_path):
-        """Every other test writes at the project root; the relative path is joined and resolved,
-        so a nested file has to work the same way.
-        """
-        package = tmp_path / "pkg" / "sub"
-        package.mkdir(parents=True)
-        source = package / "module.py"
-        source.write_text("old\n", encoding="utf-8")
-
-        editor = self._editor(tmp_path)
-        with editor.edited_file_context("pkg/sub/module.py") as edited:
-            edited.set_contents("new\n")
-
-        assert source.read_text(encoding="utf-8") == "new\n"
-        assert list(package.iterdir()) == [source], "no temp file may be left beside the source"
-
-    def test_save_writes_through_a_symlinked_source_file(self, tmp_path):
-        """A symlinked source file must keep being written through to its target, as
-        ``open(path, "w")`` did; the link itself must not be replaced by a regular file.
-        """
-        target_dir = tmp_path / "shared"
-        target_dir.mkdir()
-        target = target_dir / "shared.py"
-        target.write_text("old\n", encoding="utf-8")
-        project = tmp_path / "project"
-        project.mkdir()
-        link = project / "module.py"
-        try:
-            link.symlink_to(target)
-        except OSError as e:
-            pytest.skip(f"cannot create symlinks on this platform/permissions: {e}")
-
-        editor = self._editor(project)
-        with editor.edited_file_context("module.py") as edited:
-            edited.set_contents("new\n")
-
-        assert link.is_symlink(), "the source file's symlink must survive the edit"
-        assert target.read_text(encoding="utf-8") == "new\n", "the edit must reach the link's target"
-
-    @pytest.mark.skipif(
-        sys.platform == "win32", reason="Windows does not model POSIX permission bits; chmod only toggles the read-only flag"
-    )
-    def test_save_preserves_the_executable_bit(self, tmp_path):
-        script = tmp_path / "run.sh"
-        script.write_text("#!/bin/sh\necho old\n", encoding="utf-8")
-        os.chmod(script, 0o755)
-
-        editor = self._editor(tmp_path)
-        with editor.edited_file_context("run.sh") as edited:
-            edited.set_contents("#!/bin/sh\necho new\n")
-
-        assert stat.S_IMODE(os.stat(script).st_mode) == 0o755
 
     @pytest.mark.parametrize("existing_newline", ["\n", "\r\n"])
     def test_save_preserves_the_existing_newline_in_native_mode(self, tmp_path, existing_newline: str):
@@ -202,14 +179,3 @@ class TestSourceFileSaveIsAtomic:
             edited.set_contents("a\nb\n")
 
         assert source.read_bytes() == f"a{expected_newline}b{expected_newline}".encode()
-
-    def test_save_respects_the_configured_encoding(self, tmp_path):
-        source = tmp_path / "module.py"
-        source.write_text("alt\n", encoding="latin-1")
-
-        # newline is pinned so this test is about the encoding alone
-        editor = self._editor(tmp_path, encoding="latin-1", line_ending=LineEnding.LF)
-        with editor.edited_file_context("module.py") as edited:
-            edited.set_contents("café\n")
-
-        assert source.read_bytes() == "café\n".encode("latin-1")

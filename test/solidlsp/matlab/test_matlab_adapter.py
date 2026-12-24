@@ -407,12 +407,16 @@ def test_pull_diagnostics_without_items_raises() -> None:
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows path separator behavior")
-def test_windows_symbol_caches_share_forward_and_backslash_paths() -> None:
+def test_windows_symbol_caches_share_forward_and_backslash_paths(tmp_path: pathlib.Path) -> None:
+    from solidlsp.util.cache import RelativePathCache
+
     language_server = object.__new__(MatlabLanguageServer)
-    language_server._raw_document_symbols_cache = {}
-    language_server._raw_document_symbols_cache_is_modified = False
-    language_server._document_symbols_cache = {}
-    language_server._document_symbols_cache_is_modified = False
+    language_server._raw_document_symbols_cache = RelativePathCache(
+        tmp_path / "raw.pkl", "raw document symbol cache", (2, 3), loader=language_server._cache_loader, root_path=str(tmp_path)
+    )
+    language_server._document_symbols_cache = RelativePathCache(
+        tmp_path / "doc.pkl", "document symbol cache", (6, (2, 3)), loader=language_server._cache_loader, root_path=str(tmp_path)
+    )
     file_data = Mock(content_hash="content-hash")
 
     @contextmanager
@@ -432,8 +436,8 @@ def test_windows_symbol_caches_share_forward_and_backslash_paths() -> None:
 
     language_server._request_raw_document_symbols.assert_called_once_with("matlab/src/f.m", file_data=file_data)
     language_server._build_document_symbols_from_raw_symbols.assert_called_once_with("matlab/src/f.m", file_buffer=file_data)
-    assert set(language_server._raw_document_symbols_cache) == {"matlab/src/f.m"}
-    assert set(language_server._document_symbols_cache) == {"matlab/src/f.m"}
+    assert language_server._raw_document_symbols_cache.get_value(r"matlab\src\f.m", "content-hash") == raw_symbols
+    assert language_server._document_symbols_cache.get_value(r"matlab\src\f.m", "content-hash") is document_symbols
 
 
 def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_retry() -> None:

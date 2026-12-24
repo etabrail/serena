@@ -397,7 +397,7 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
                     check_symbol_references=True,
                 )
         finally:
-            project.get_language_server_manager_or_raise().stop_all()
+            project.get_language_server_manager_or_raise().shutdown()
 
     def test_script_variable_conflict_cause_and_refusal(self, tmp_path: Path) -> None:
         """Live MATLAB check that a script-injected variable reports script_variable_conflict in search, rename and delete."""
