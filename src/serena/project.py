@@ -87,6 +87,7 @@ class Project(ToStringMixin):
             self._serena_data_folder,
             read_only_memory_patterns=read_only_memory_patterns,
             ignored_memory_patterns=ignored_memory_patterns,
+            is_trusted=self.is_trusted(),
         )
 
         # resolve line ending (project -> global)
@@ -444,6 +445,8 @@ class Project(ToStringMixin):
         :param require_file: whether to return True only if the path exists and is a file
         :return: True if the path exists, False otherwise
         """
+        if not self.is_path_in_project(relative_path):
+            return False
         abs_path = Path(self.project_root) / relative_path
         exists = abs_path.exists()
         if require_file:

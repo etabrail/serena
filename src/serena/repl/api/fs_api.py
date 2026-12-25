@@ -209,12 +209,11 @@ class FsApi(FacadeApi):
         :return: a message indicating success
         """
         project = self._get_project()
+        # validate the destination path BEFORE any filesystem probe
+        project.validate_relative_path(relative_path)
         project_root = Path(project.project_root)
         abs_path = (project_root / relative_path).resolve()
         will_overwrite_existing = abs_path.exists()
-
-        # validate the destination path
-        project.validate_relative_path(relative_path)
 
         # write the file and avoid double-translating existing CRLF
         # sequences when newline translation (e.g. line_ending=crlf) is active
@@ -243,9 +242,9 @@ class FsApi(FacadeApi):
         :return: the listing
         """
         project = self._get_project()
+        project.validate_relative_path(relative_path)
         if not project.relative_path_exists(relative_path):
             raise FileNotFoundError(f"Directory not found: {relative_path} (check if the path is correct relative to the project root)")
-        project.validate_relative_path(relative_path)
 
         scan_result = project.scan_directory(relative_path, recursive=recursive, skip_ignored_paths=skip_ignored_files)
         return DirectoryListing(scan_result.directories, scan_result.files, DirectoryListingRenderer(self._agent, max_answer_chars))

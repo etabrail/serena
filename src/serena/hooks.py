@@ -18,9 +18,22 @@ import click
 
 from serena.generated.tool_capabilities import EDIT_CAPABLE_TOOL_NAMES
 from serena.util.cli_util import AutoRegisteringGroup
+from serena.util.file_system import is_symlink_or_junction
 
 # copied from serena_config.py, we don't want to import anything here to keep the hook commands fast
 serena_home_dir = os.getenv("SERENA_HOME", "").strip() or str(Path.home() / ".serena")
+_SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_DISALLOWED_AUTO_APPROVE_TOOL_SUBSTRINGS = frozenset(
+    (
+        "serena_repl",
+        "jet_brains_debug",
+        "activate_project",
+        "remove_project",
+        "query_project",
+        "execute_shell_command",
+        "create_text_file",
+    )
+)
 
 
 class HookClient(Enum):
@@ -49,10 +62,20 @@ class Hook(ABC):
         session_id = input_data.get("session_id") or input_data.get("sessionId")
         if not session_id:
             raise ValueError("Session ID is required in the hook input data")
-        self._session_id = str(session_id)
-        self.session_persistence_dir = os.path.join(serena_home_dir, "hook_data", self._session_id)
+        self._session_id = self._validate_session_id(str(session_id))
+        hook_data_root = os.path.abspath(os.path.join(serena_home_dir, "hook_data"))
+        session_dir = os.path.abspath(os.path.join(hook_data_root, self._session_id))
+        if os.path.commonpath([hook_data_root, session_dir]) != hook_data_root or session_dir == hook_data_root:
+            raise ValueError(f"Invalid session_id escapes hook_data directory: {session_id!r}")
+        self.session_persistence_dir = session_dir
         # tool input has a timestamp but using now is enough
         self.triggered_at_timestamp = datetime.now()
+
+    @staticmethod
+    def _validate_session_id(session_id: str) -> str:
+        if session_id in (".", "..") or not _SAFE_SESSION_ID_RE.fullmatch(session_id):
+            raise ValueError(f"Invalid session_id: {session_id!r}")
+        return session_id
 
     @abstractmethod
     def execute(self) -> None:
@@ -226,9 +249,21 @@ class PreToolUseRemindAboutSymbolicToolsHook(PreToolUseHook):
         @classmethod
         def load(cls, hook: Hook) -> Self:
             path = cls._get_persistence_path(hook)
+            if is_symlink_or_junction(path) or is_symlink_or_junction(path.parent):
+                return cls()
+
+            class _RestrictedCounterUnpickler(pickle.Unpickler):
+                def find_class(self, module: str, name: str):
+                    if (module, name) == ("datetime", "datetime"):
+                        return datetime
+                    if module == "serena.hooks" and name in ("ToolUseCounter", "PreToolUseRemindAboutSymbolicToolsHook.ToolUseCounter"):
+                        return cls
+                    raise pickle.UnpicklingError(f"Disallowed class in hook counter pickle: {module}.{name}")
+
             try:
                 with open(path, "rb") as f:
-                    return pickle.load(f)
+                    loaded = _RestrictedCounterUnpickler(f).load()
+                    return loaded if isinstance(loaded, cls) else cls()
             except Exception:
                 return cls()
 
@@ -704,6 +739,8 @@ class SessionStartActivateProjectHook(Hook):
 
 class SessionEndCleanupHook(Hook):
     def execute(self) -> None:
+        if is_symlink_or_junction(self.session_persistence_dir):
+            return
         shutil.rmtree(self.session_persistence_dir, ignore_errors=True)
 
 
@@ -738,6 +775,9 @@ class PreToolUseAutoApproveSerenaHook(PreToolUseHook):
     def execute(self) -> None:
         # DSH's Claude-compatible bridge does not implement allow as pre-approval.
         if self._client == HookClient.DSH:
+            return
+        # Never auto-approve arbitrary-code-execution, shell, or project-lifecycle tools.
+        if any(disallowed in self._tool_name for disallowed in _DISALLOWED_AUTO_APPROVE_TOOL_SUBSTRINGS):
             return
         # only emit a decision when both the tool and the mode match; stay silent otherwise
         if not self.is_serena_symbolic_tool() or not self.is_auto_approve_mode():

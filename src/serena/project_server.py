@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import hashlib
+import hmac
 import json
 import logging
 import pickle
@@ -62,6 +64,25 @@ class ProjectServer:
     """
 
     PORT = SerenaPorts.PROJECT_SERVER_PORT
+    _SIGNATURE_HEADER = "X-Serena-Signature"
+    _ALLOWED_REMOTE_FACADES: frozenset[str] = frozenset({"lsp", "fs", "edit", "mem"})
+    _DISALLOWED_QUERY_PROJECT_TOOLS: frozenset[str] = frozenset(
+        {
+            "activate_project",
+            "remove_project",
+            "restart_language_server",
+            "open_dashboard",
+            "query_project",
+            "serena_repl",
+            "jet_brains_debug",
+            "execute_shell_command",
+        }
+    )
+    _RESERVED_APPLY_EX_KWARGS: frozenset[str] = frozenset({"log_call", "catch_exceptions", "mcp_ctx"})
+
+    @staticmethod
+    def _sign_payload(secret: str, body: bytes) -> str:
+        return hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
 
     def __init__(self, host: str = "127.0.0.1", port: int | None = None) -> None:
         """
@@ -81,6 +102,7 @@ class ProjectServer:
         self._project_load_locks_by_root: dict[str, threading.Lock] = {}
         self._active_project_lock = threading.Lock()
         self._loaded_projects_lock = threading.Lock()
+        self._registration_lock = threading.Lock()
         self._port = port
         self._host = host
 
@@ -126,8 +148,10 @@ class ProjectServer:
                 # report the error to the client (which raises it in the REPL) instead of a generic server error page
                 log.warning("Facade method call failed: %s", e)
                 return Response(f"{type(e).__name__}: {e}", status=400, mimetype="text/plain")
-            # NOTE: the result is pickled; the client (a Serena instance on the same machine) unpickles it
-            return Response(pickle.dumps(result), mimetype="application/octet-stream")
+            # NOTE: the result is pickled and HMAC-authenticated with auth_secret before client unpickling
+            body = pickle.dumps(result)
+            headers = {self._SIGNATURE_HEADER: self._sign_payload(self.get_auth_secret(), body)}
+            return Response(body, mimetype="application/octet-stream", headers=headers)
 
     def _get_project(self, project_root_or_name: str) -> "Project":
         """
@@ -137,7 +161,12 @@ class ProjectServer:
         register projects after the server has started.
         """
         serena_config = self._agent.serena_config
-        registered_project = serena_config.get_registered_project(project_root_or_name, autoregister=True)
+        reg_lock = getattr(self, "_registration_lock", None)
+        if reg_lock is None:
+            reg_lock = threading.Lock()
+            self._registration_lock = reg_lock
+        with reg_lock:
+            registered_project = serena_config.get_registered_project(project_root_or_name, autoregister=True)
         if registered_project is None:
             raise ValueError(f"Project '{project_root_or_name}' is not registered with Serena.")
 
@@ -162,6 +191,7 @@ class ProjectServer:
 
             with LogTime(f"Loading project '{project_root_or_name}'"):
                 project = registered_project.get_project_instance(serena_config)
+                project.set_agent(self._agent)
                 project.create_language_server_manager()
 
             with self._loaded_projects_lock:
@@ -176,23 +206,42 @@ class ProjectServer:
         ``active_project_context`` while the first request's tool is still executing would
         redirect that tool to the wrong project (and restore the wrong project afterwards).
         """
+        if req.tool_name in self._DISALLOWED_QUERY_PROJECT_TOOLS:
+            raise ValueError(f"Tool '{req.tool_name}' cannot be executed via the query_project route")
         project = self._get_project(req.project_root_or_name)
         with self._active_project_lock, self._agent.active_project_context(project):
             tool = self._agent.get_tool_by_name(req.tool_name)
             if not tool.is_readonly():
                 raise ValueError(f"Tool '{req.tool_name}' is not read-only and cannot be executed via the query_project route")
+            proj_cfg = getattr(project, "project_config", None)
+            excluded_tools = getattr(proj_cfg, "excluded_tools", ()) if proj_cfg is not None else ()
+            if req.tool_name in excluded_tools:
+                raise ValueError(f"Tool '{req.tool_name}' is excluded for project '{req.project_root_or_name}'")
             params = json.loads(req.tool_params_json)
+            if not isinstance(params, dict):
+                raise ValueError("tool_params_json must decode to a JSON object")
+            bad_keys = self._RESERVED_APPLY_EX_KWARGS.intersection(params.keys())
+            if bad_keys:
+                raise ValueError(f"Invalid tool parameter names: {sorted(bad_keys)}")
             return tool.apply_ex(**params)
 
     def _call_facade_method(self, req: CallFacadeMethodRequest) -> Any:
         """
-        Handles a /call_facade_method request by executing the facade method on the agent's REPL facades in the
-        context of the specified project (see `_query_project` regarding the lock).
+        Handles a /call_facade_method request by executing an enabled facade method on a
+        project-scoped REPL in the context of the specified project.
         """
+        if req.facade_name not in self._ALLOWED_REMOTE_FACADES:
+            raise PermissionError(f"Facade '{req.facade_name}' is not permitted via /call_facade_method")
         project = self._get_project(req.project_root_or_name)
         with self._active_project_lock, self._agent.active_project_context(project):
+            # Invalidate any previously cached REPL so project-specific read_only / excluded_apis apply freshly
+            self._agent._repl = None
             facade = self._agent.get_repl().entrypoint.get_facade_(req.facade_name)
             method = facade.get_method(req.method_name)
+            if not method.enabled:
+                raise PermissionError(
+                    f"Facade method '{req.facade_name}.{req.method_name}' is disabled for project '{req.project_root_or_name}'"
+                )
             return self._agent.execute_task(lambda: method(*req.args, **req.kwargs))
 
     def run(self) -> None:
@@ -229,6 +278,7 @@ class ProjectServerClient:
         self._base_url = f"http://{host}:{port}"
         self._timeout = serena_config.tool_timeout - 1
         auth_secret = serena_config.auth_secret
+        self._auth_secret = auth_secret
         self._headers = {"Authorization": f"Bearer {auth_secret}"}
 
         # verify that the server is running
@@ -281,4 +331,8 @@ class ProjectServerClient:
         response = requests_lib.post(f"{self._base_url}/call_facade_method", json=payload, headers=self._headers, timeout=self._timeout)
         if not response.ok:
             raise ValueError(f"Project server error ({response.status_code}): {response.text[:2000]}")
+        sig = response.headers.get(ProjectServer._SIGNATURE_HEADER, "")
+        expected_sig = ProjectServer._sign_payload(self._auth_secret, response.content)
+        if not sig or not hmac.compare_digest(sig, expected_sig):
+            raise ValueError("Project server response failed integrity verification")
         return pickle.loads(response.content)

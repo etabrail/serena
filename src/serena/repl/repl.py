@@ -346,7 +346,7 @@ class SerenaRepl:
         self._entrypoint.set_current_session_(session, namespace)
         try:
             result = self._run(code, namespace)
-        except Exception as e:
+        except (Exception, SystemExit) as e:
             return self._format_error(e, code)
         finally:
             self._entrypoint.set_current_session_(None, None)
@@ -375,7 +375,7 @@ class SerenaRepl:
             return eval(compile(ast.Expression(body=trailing_expression), self.SOURCE_NAME, "eval"), namespace)
         return None
 
-    def _format_error(self, e: Exception, code: str) -> str:
+    def _format_error(self, e: BaseException, code: str) -> str:
         """
         :param e: the exception raised during execution
         :param code: the code that was executed

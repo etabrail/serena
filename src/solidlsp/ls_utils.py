@@ -24,7 +24,7 @@ from enum import Enum
 from itertools import pairwise
 from pathlib import Path, PurePath
 from typing import Literal, cast
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import urljoin, urlparse
 from urllib.request import url2pathname
 
 import charset_normalizer
@@ -700,9 +700,7 @@ class PathUtils:
         netloc = parsed.netloc
         is_local_authority = netloc == "" or netloc.lower() == "localhost"
         path = parsed.path
-        if parsed.scheme.lower() != "file":
-            path = unquote(path)
-        elif os.name == "nt":
+        if parsed.scheme.lower() == "file" and os.name == "nt":
             # url2pathname identifies the drive before it decodes the path
             path = re.sub(r"^/([a-zA-Z])%3[aA](?=/|$)", r"/\1:", path)
             if not is_local_authority and re.match(r"^/[a-zA-Z]:(?=/|$)", path):
@@ -1008,8 +1006,8 @@ class FileUtils:
         ):
             raise SolidLSPException(f"Unsafe archive member '{member_name}': path traversal is not allowed")
 
-        absolute_target_path = os.path.abspath(target_path)
-        absolute_member_path = os.path.abspath(os.path.join(absolute_target_path, member_name))
+        absolute_target_path = os.path.realpath(target_path)
+        absolute_member_path = os.path.realpath(os.path.join(absolute_target_path, member_name))
         try:
             common = os.path.commonpath([os.path.normcase(absolute_target_path), os.path.normcase(absolute_member_path)])
         except ValueError as exc:

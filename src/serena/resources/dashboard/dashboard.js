@@ -59,6 +59,30 @@ function updateThemeAwareImage($img, theme=null) {
  * buttons are hidden.  When false (the current default), a random initial
  * banner is shown and the user navigates manually via arrow buttons.
  */
+function sanitizeHtmlFragment(rawHtml) {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(String(rawHtml || ''), 'text/html');
+    const blockedTags = 'script,iframe,object,embed,applet,style,link,base,meta,form,svg,math';
+    doc.body.querySelectorAll(blockedTags).forEach(function (el) { el.remove(); });
+    doc.body.querySelectorAll('*').forEach(function (el) {
+        Array.from(el.attributes).forEach(function (attr) {
+            const name = attr.name.toLowerCase();
+            const val = (attr.value || '').trim();
+            if (name.startsWith('on') || name === 'srcdoc') {
+                el.removeAttribute(attr.name);
+            } else if ((name === 'href' || name === 'src' || name === 'action' || name === 'formaction') &&
+                       !/^(https?:|\/|#)/i.test(val)) {
+                el.removeAttribute(attr.name);
+            }
+        });
+    });
+    return doc.body.innerHTML;
+}
+
+function isSafeHttpUrl(url) {
+    return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
+}
+
 class BannerRotation {
     constructor() {
         this.automaticRotationEnabled = false;
@@ -111,23 +135,25 @@ class BannerRotation {
                             }
                             try {
                                 const html = await $.ajax({url: banner.html, dataType: 'html'});
-                                $content = $('<div class="banner-html"></div>').html(html);
+                                $content = $('<div class="banner-html"></div>').html(sanitizeHtmlFragment(html));
                             } catch (error) {
                                 console.error('Error loading HTML banner:', banner.html, error);
                                 return null;
                             }
                         } else {
-                            $content = $('<img class="banner-image">').attr({src: banner.image, alt: banner.alt});
-                            if (banner.image_dark) {
+                            const safeImg = isSafeHttpUrl(banner.image) ? banner.image : '';
+                            $content = $('<img class="banner-image">').attr({src: safeImg, alt: banner.alt || ''});
+                            if (banner.image_dark && isSafeHttpUrl(banner.image_dark)) {
                                 $content.addClass('theme-aware-img');
                                 $content.attr('data-src-dark', banner.image_dark);
-                                $content.attr('data-src-light', banner.image);
+                                $content.attr('data-src-light', safeImg);
                                 updateThemeAwareImage($content);
                             }
                         }
 
                         // wrap either content type in the manifest's destination link
-                        const $anchor = $('<a target="_blank" rel="noopener noreferrer"></a>').attr('href', banner.link);
+                        const safeLink = isSafeHttpUrl(banner.link) ? banner.link : '#';
+                        const $anchor = $('<a target="_blank" rel="noopener noreferrer"></a>').attr('href', safeLink);
                         $anchor.append($content);
                         const $banner = $('<div></div>').addClass(className + '-slide').attr('data-banner', index + 1);
                         $banner.append($anchor);
@@ -722,12 +748,13 @@ class Dashboard {
             const wasFunctionsExpanded = $('#functions-content').is(':visible');
             const wasMemoriesExpanded = $existingMemoriesContent.is(':visible');
 
+            const esc = this.escapeHtml.bind(this);
             let html = '<div class="config-grid">';
 
-            html += '<div class="config-label">Version:</div><div class="config-value">' + config.serena_version;
+            html += '<div class="config-label">Version:</div><div class="config-value">' + esc(config.serena_version);
             if (config.newer_serena_version) {
                 html += ' <a class="newer-version-badge" href="https://github.com/oraios/serena/releases" target="_blank" rel="noopener">'
-                    + 'newer version available: ' + config.newer_serena_version + '</a>';
+                    + 'newer version available: ' + esc(config.newer_serena_version) + '</a>';
             }
             html += '</div>';
 
@@ -736,9 +763,9 @@ class Dashboard {
             html += '<div class="config-value">';
             if (config.active_project.name && config.active_project.path) {
                 const configPath = config.active_project.path + '/.serena/project.yml';
-                html += '<span title="Project configuration in ' + this.escapeHtml(configPath) + '">' + this.escapeHtml(config.active_project.name) + '</span>';
+                html += '<span title="Project configuration in ' + esc(configPath) + '">' + esc(config.active_project.name) + '</span>';
             } else {
-                html += this.escapeHtml(config.active_project.name || 'None');
+                html += esc(config.active_project.name || 'None');
             }
             if (config.active_project.name && config.active_project.is_trusted === false) {
                 html += ' <span class="project-trust-indicator">'
@@ -753,10 +780,10 @@ class Dashboard {
             html += '</div>';
 
             html += '<div class="config-label">Interface:</div>';
-            html += '<div class="config-value">' + config.agent_interface + '</div>';
+            html += '<div class="config-value">' + esc(config.agent_interface) + '</div>';
 
             html += '<div class="config-label">Backend:</div>';
-            html += '<div class="config-value">' + config.language_backend + '</div>';
+            html += '<div class="config-value">' + esc(config.language_backend) + '</div>';
 
             if (!this.jetbrainsMode) {
                 html += '<div class="config-label">Language Servers:</div>';
@@ -765,10 +792,11 @@ class Dashboard {
                     html += '<div class="languages-container">';
                     config.languages.forEach(function (language, index) {
                         const isRemovable = config.languages.length > 1;
+                        const safeLang = esc(language);
                         html += '<div class="language-badge' + (isRemovable ? ' removable' : '') + '">';
-                        html += language;
+                        html += safeLang;
                         if (isRemovable) {
-                            html += '<span class="language-remove" data-language="' + language + '">&times;</span>';
+                            html += '<span class="language-remove" data-language="' + safeLang + '">&times;</span>';
                         }
                         html += '</div>';
                     });
@@ -793,14 +821,14 @@ class Dashboard {
 
             // Context info
             html += '<div class="config-label">Context:</div>';
-            html += '<div class="config-value"><span title="' + config.context.path + '">' + config.context.name + '</span></div>';
+            html += '<div class="config-value"><span title="' + esc(config.context.path) + '">' + esc(config.context.name) + '</span></div>';
 
             // Modes info
             html += '<div class="config-label">Active Modes:</div>';
             html += '<div class="config-value">';
             if (config.modes.length > 0) {
                 const modeSpans = config.modes.map(function (mode) {
-                    return '<span title="' + mode.path + '">' + mode.name + '</span>';
+                    return '<span title="' + esc(mode.path) + '">' + esc(mode.name) + '</span>';
                 });
                 html += modeSpans.join(', ');
             } else {
@@ -810,7 +838,7 @@ class Dashboard {
 
             // File Encoding info
             html += '<div class="config-label">File Encoding:</div>';
-            html += '<div class="config-value">' + (config.encoding || 'N/A') + '</div>';
+            html += '<div class="config-value">' + esc(config.encoding || 'N/A') + '</div>';
 
             html += '</div>';
 
@@ -822,7 +850,8 @@ class Dashboard {
             html += '</h3>';
             html += '<div class="collapsible-content tools-grid" id="tools-content" style="' + (wasToolsExpanded ? '' : 'display:none;') + ' margin-top: 10px;">';
             config.active_tools.forEach(function (tool) {
-                html += '<div class="tool-item" title="' + tool + '">' + tool + '</div>';
+                const safeTool = esc(tool);
+                html += '<div class="tool-item" title="' + safeTool + '">' + safeTool + '</div>';
             });
             html += '</div>';
             html += '</div>';
@@ -840,11 +869,11 @@ class Dashboard {
                 html += '<div class="collapsible-content" id="functions-content" style="' + (wasFunctionsExpanded ? '' : 'display:none;') + ' margin-top: 10px;">';
                 config.facades.forEach(function (facade) {
                     html += '<div class="facade-block">';
-                    html += '<div class="facade-name' + (facade.is_enabled ? '' : ' disabled') + '">s.' + facade.name + '</div>';
+                    html += '<div class="facade-name' + (facade.is_enabled ? '' : ' disabled') + '">s.' + esc(facade.name) + '</div>';
                     html += '<div class="tools-grid">';
                     facade.methods.forEach(function (method) {
-                        const title = facade.name + '.' + method.name + (method.is_enabled ? '' : ' (disabled)');
-                        html += '<div class="tool-item' + (method.is_enabled ? '' : ' disabled') + '" title="' + title + '">' + method.name + '</div>';
+                        const title = esc(facade.name + '.' + method.name + (method.is_enabled ? '' : ' (disabled)'));
+                        html += '<div class="tool-item' + (method.is_enabled ? '' : ' disabled') + '" title="' + title + '">' + esc(method.name) + '</div>';
                     });
                     html += '</div>';
                     html += '</div>';
@@ -864,9 +893,10 @@ class Dashboard {
                 html += '<div class="collapsible-content memories-container" id="memories-content" style="' + (wasMemoriesExpanded ? '' : 'display:none;') + ' margin-top: 10px;">';
                 if (config.available_memories && config.available_memories.length > 0) {
                     config.available_memories.forEach(function (memory) {
-                        html += '<div class="memory-item removable" data-memory="' + memory + '">';
-                        html += memory;
-                        html += '<span class="memory-remove" data-memory="' + memory + '">&times;</span>';
+                        const safeMem = esc(memory);
+                        html += '<div class="memory-item removable" data-memory="' + safeMem + '">';
+                        html += safeMem;
+                        html += '<span class="memory-remove" data-memory="' + safeMem + '">&times;</span>';
                         html += '</div>';
                     });
                 }
@@ -956,13 +986,14 @@ class Dashboard {
             });
         } catch (error) {
             console.error('Error in displayConfig:', error);
-            this.$configDisplay.html('<div class="error-message">Error displaying configuration: ' + error.message + '</div>');
+            this.$configDisplay.html('<div class="error-message">Error displaying configuration: ' + this.escapeHtml(error.message) + '</div>');
         }
     }
 
     displayBasicStats(stats, $display, emptyMessage) {
+        const esc = this.escapeHtml.bind(this);
         if (Object.keys(stats).length === 0) {
-            $display.html('<div class="no-stats-message">' + emptyMessage + '</div>');
+            $display.html('<div class="no-stats-message">' + esc(emptyMessage) + '</div>');
             return;
         }
 
@@ -977,13 +1008,14 @@ class Dashboard {
         sortedTools.forEach(function (toolName) {
             const count = stats[toolName].num_calls;
             const percentage = maxCalls > 0 ? (count / maxCalls * 100) : 0;
+            const safeTool = esc(toolName);
 
             html += '<div class="stat-bar-container">';
-            html += '<div class="stat-tool-name" title="' + toolName + '">' + toolName + '</div>';
+            html += '<div class="stat-tool-name" title="' + safeTool + '">' + safeTool + '</div>';
             html += '<div class="bar-wrapper">';
             html += '<div class="bar" style="width: ' + percentage + '%"></div>';
             html += '</div>';
-            html += '<div class="stat-count">' + count + '</div>';
+            html += '<div class="stat-count">' + esc(count) + '</div>';
             html += '</div>';
         });
 
@@ -991,6 +1023,7 @@ class Dashboard {
     }
 
     displayProjects(projects) {
+        const esc = this.escapeHtml.bind(this);
         if (!projects || projects.length === 0) {
             this.$projectsDisplay.html('<div class="no-stats-message">No projects registered.</div>');
             return;
@@ -999,9 +1032,11 @@ class Dashboard {
         let html = '';
         projects.forEach(function (project) {
             const activeClass = project.is_active ? ' active' : '';
+            const safeName = esc(project.name);
+            const safePath = esc(project.path);
             html += '<div class="project-item' + activeClass + '">';
-            html += '<div class="project-name" title="' + project.name + '">' + project.name + '</div>';
-            html += '<div class="project-path" title="' + project.path + '">' + project.path + '</div>';
+            html += '<div class="project-name" title="' + safeName + '">' + safeName + '</div>';
+            html += '<div class="project-path" title="' + safePath + '">' + safePath + '</div>';
             html += '</div>';
         });
 
@@ -1009,6 +1044,7 @@ class Dashboard {
     }
 
     displayAvailableTools(tools) {
+        const esc = this.escapeHtml.bind(this);
         if (!tools || tools.length === 0) {
             this.$availableToolsDisplay.html('<div class="no-stats-message">All tools are active.</div>');
             return;
@@ -1016,7 +1052,8 @@ class Dashboard {
 
         let html = '';
         tools.forEach(function (tool) {
-            html += '<div class="info-item" title="' + tool.name + '"><code>' + tool.name + '</code></div>';
+            const safeName = esc(tool.name);
+            html += '<div class="info-item" title="' + safeName + '"><code>' + safeName + '</code></div>';
         });
 
         this.$availableToolsDisplay.html(html);
@@ -2411,9 +2448,9 @@ class Dashboard {
                 console.warn('No news content found for ID ' + newsId);
                 return;
             }
-            // Wrap the HTML in a container with a button
+            // Wrap sanitized HTML in a container with a button
             let $newsContainer = $('<div class="news-container">').attr('data-news-id', newsId);
-            let $newsContent = $(html);
+            let $newsContent = $('<div class="news-body"></div>').html(sanitizeHtmlFragment(html));
 
             // Add button for marking as read
             let $markRead = $('<div class="news-mark-read">');

@@ -3,6 +3,7 @@
 import json
 import multiprocessing
 import os
+import secrets
 import subprocess
 import sys
 import threading
@@ -13,12 +14,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 import psutil
-from flask import Flask, request
+from flask import Flask, abort, request
 from PIL import Image
 from sensai.util import logging
 
+from serena.config.serena_config import SerenaConfig
 from serena.config.serena_paths import SerenaPaths
 from serena.constants import SERENA_DASHBOARD_DIR, SerenaPorts
 from serena.dashboard.dashboard_viewer import SerenaDashboardViewer, open_url_in_browser
@@ -71,12 +74,13 @@ class SerenaDashboardTrayManager:
     ALIVE_CHECK_INTERVAL_SECONDS = 3
     """interval in seconds between alive checks of registered instances"""
 
-    def __init__(self) -> None:
+    def __init__(self, auth_secret: str | None = None) -> None:
         """
         NOTE: This constructor is called in `ensure_running` (string execution)
         """
         import pystray
 
+        self._auth_secret = auth_secret if auth_secret is not None else self._load_auth_secret()
         self._instances: dict[int, TrayManagedInstance] = {}
         self._lock = threading.Lock()
         self._tray_icon: Optional["pystray.Icon"] = None
@@ -96,7 +100,36 @@ class SerenaDashboardTrayManager:
         """
         self._setup_routes()
 
+    @staticmethod
+    def _load_auth_secret() -> str:
+        try:
+            return SerenaConfig.from_config_file(generate_if_missing=False).auth_secret
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _validate_dashboard_url(dashboard_url: Any, expected_port: Any) -> str:
+        if not isinstance(expected_port, int) or isinstance(expected_port, bool) or not (1 <= expected_port <= 65535):
+            raise ValueError("Invalid dashboard port")
+        if not isinstance(dashboard_url, str):
+            raise ValueError("Invalid dashboard URL")
+        parsed = urlparse(dashboard_url.strip())
+        if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost") or parsed.port != expected_port:
+            raise ValueError(f"Refusing non-loopback or mismatched dashboard URL: {dashboard_url!r}")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("Dashboard URL must not contain credentials")
+        return dashboard_url.strip()
+
     def _setup_routes(self) -> None:
+        @self._app.before_request
+        def authenticate() -> None:
+            if request.path == "/health" and request.method == "GET":
+                return
+            secret = self._auth_secret
+            provided = request.headers.get("Authorization", "")
+            if not secret or not secrets.compare_digest(provided.encode("utf-8"), f"Bearer {secret}".encode()):
+                abort(401)
+
         @self._app.route("/health", methods=["GET"])
         def health() -> dict[str, str]:
             return {"status": "alive"}
@@ -104,10 +137,16 @@ class SerenaDashboardTrayManager:
         @self._app.route("/register", methods=["POST"])
         def register() -> dict[str, str]:
             data = request.get_json()
+            if not isinstance(data, dict):
+                abort(400)
+            try:
+                validated_url = self._validate_dashboard_url(data.get("dashboard_url"), data.get("port"))
+            except ValueError:
+                abort(400)
             instance = TrayManagedInstance(
                 port=data["port"],
                 parent_process=psutil.Process(data["pid"]),
-                dashboard_url=data["dashboard_url"],
+                dashboard_url=validated_url,
                 project=data.get("project"),
                 started_at=data["started_at"],
             )
@@ -215,16 +254,17 @@ class SerenaDashboardTrayManager:
 
     def _open_dashboard(self, instance: TrayManagedInstance) -> None:
         """Opens the dashboard of the given instance."""
+        validated_url = self._validate_dashboard_url(instance.dashboard_url, instance.port)
         if self._use_pywebview:
             # spawn pywebview process showing the dashboard
             process = multiprocessing.Process(
                 target=self._run_viewer,
-                args=(instance.dashboard_url,),
+                args=(validated_url,),
                 daemon=True,
             )
             process.start()
         else:
-            open_url_in_browser(instance.dashboard_url)
+            open_url_in_browser(validated_url)
 
     @staticmethod
     def _run_viewer(url: str) -> None:
@@ -269,7 +309,8 @@ class SerenaDashboardTrayManager:
                         try:
                             url = f"http://127.0.0.1:{port}/heartbeat"
                             req = urllib.request.Request(url, method="GET")
-                            urllib.request.urlopen(req, timeout=1)
+                            with urllib.request.urlopen(req, timeout=1):
+                                pass
                         except Exception:
                             dead_ports.append(port)
 
@@ -363,7 +404,8 @@ class SerenaDashboardTrayManager:
         try:
             url = f"http://{cls.HOST}:{cls.PORT}/health"
             req = urllib.request.Request(url, method="GET")
-            urllib.request.urlopen(req, timeout=2)
+            with urllib.request.urlopen(req, timeout=2):
+                pass
             return True
         except Exception:
             return False
@@ -409,6 +451,14 @@ class SerenaDashboardTrayManager:
         log.warning("Dashboard tray manager did not start within the expected time")
 
     @classmethod
+    def _auth_headers(cls) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        secret = cls._load_auth_secret()
+        if secret:
+            headers["Authorization"] = f"Bearer {secret}"
+        return headers
+
+    @classmethod
     def register_instance(cls, port: int, dashboard_url: str, project: str | None, started_at: str, open_viewer: bool = False) -> None:
         """Register a dashboard instance with the running tray manager.
 
@@ -429,9 +479,10 @@ class SerenaDashboardTrayManager:
                 "open_viewer": open_viewer,
             }
         ).encode()
-        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+        req = urllib.request.Request(url, data=data, headers=cls._auth_headers(), method="POST")
         try:
-            urllib.request.urlopen(req, timeout=2)
+            with urllib.request.urlopen(req, timeout=2):
+                pass
         except Exception as e:
             log.warning("Failed to register with tray manager: %s", e)
 
@@ -444,9 +495,10 @@ class SerenaDashboardTrayManager:
         """
         url = f"http://{cls.HOST}:{cls.PORT}/update_project"
         data = json.dumps({"port": port, "project": project}).encode()
-        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+        req = urllib.request.Request(url, data=data, headers=cls._auth_headers(), method="POST")
         try:
-            urllib.request.urlopen(req, timeout=2)
+            with urllib.request.urlopen(req, timeout=2):
+                pass
         except Exception as e:
             log.warning("Failed to update project with tray manager: %s", e)
 
@@ -458,8 +510,9 @@ class SerenaDashboardTrayManager:
         """
         url = f"http://{cls.HOST}:{cls.PORT}/unregister"
         data = json.dumps({"port": port}).encode()
-        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+        req = urllib.request.Request(url, data=data, headers=cls._auth_headers(), method="POST")
         try:
-            urllib.request.urlopen(req, timeout=2)
+            with urllib.request.urlopen(req, timeout=2):
+                pass
         except Exception as e:
             log.warning("Failed to unregister from tray manager: %s", e)

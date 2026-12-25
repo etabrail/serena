@@ -918,3 +918,46 @@ class TestMissingTopicDoesNotCreateDirectories:
 
         manager.save_memory("nested/ok", "hello", is_tool_context=True)
         assert manager.load_memory("nested/ok") == "hello"
+
+
+class TestMemoryManagerSecurityHardening:
+    def test_rejects_dot_segments_and_topic_traversal(self, tmp_path, monkeypatch) -> None:
+        manager = MemoryManager(
+            serena_data_folder=tmp_path,
+            read_only_memory_patterns=["global/rules"],
+            ignored_memory_patterns=["global/secret"],
+            is_trusted=False,
+        )
+        global_dir = tmp_path / "global"
+        global_dir.mkdir()
+        (global_dir / "rules.md").write_text("immutable", encoding="utf-8")
+        (global_dir / "secret.md").write_text("hidden", encoding="utf-8")
+        monkeypatch.setattr(manager, "_global_memory_dir", global_dir)
+
+        with pytest.raises(ValueError, match=r"'\.'"):
+            manager.load_memory("global/./secret")
+        with pytest.raises(ValueError, match=r"'\.'"):
+            manager.save_memory("global/./rules", "overwritten", is_tool_context=True)
+        with pytest.raises(ValueError, match="Memory topic"):
+            manager.list_memories(topic="../../../..")
+        with pytest.raises(ValueError, match="Memory topic"):
+            manager.list_memories(topic="global/../../etc")
+
+    def test_untrusted_project_rejects_memory_symlinks(self, tmp_path) -> None:
+        outside = tmp_path / "outside.md"
+        outside.write_text("secret", encoding="utf-8")
+        serena_dir = tmp_path / "proj" / ".serena"
+        manager = MemoryManager(serena_data_folder=serena_dir, is_trusted=False)
+        assert manager._project_memory_dir is not None
+        link = manager._project_memory_dir / "escape.md"
+        try:
+            link.symlink_to(outside)
+        except OSError as e:
+            pytest.skip(f"Cannot create symlinks on this platform: {e}")
+
+        assert "escape" not in manager.list_project_memories().get_full_list()
+        with pytest.raises(ValueError, match="symlink"):
+            manager.load_memory("escape")
+        with pytest.raises(ValueError, match="symlink"):
+            manager.save_memory("escape", "pwned", is_tool_context=True)
+        assert outside.read_text(encoding="utf-8") == "secret"

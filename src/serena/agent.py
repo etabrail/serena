@@ -710,10 +710,16 @@ class SerenaAgent:
             log_choice=True,
         )
 
-        # determine the effective agent interface for this session (project configuration > global configuration).
-        # Like the language backend, it is fixed for the session, since the set of exposed tools cannot change after startup.
+        # determine the effective agent interface for this session (trusted project configuration > global configuration).
+        # Untrusted project configs cannot escalate the session into REPL mode.
+        trusted_startup_project_config = (
+            registered_project_to_activate.project_config
+            if registered_project_to_activate is not None
+            and self.serena_config.is_trusted_project_path(registered_project_to_activate.project_root)
+            else None
+        )
         self._agent_interface = self.serena_config.determine_agent_interface(
-            project_config=registered_project_to_activate.project_config if registered_project_to_activate is not None else None,
+            project_config=trusted_startup_project_config,
             log_choice=True,
         )
 
@@ -1358,7 +1364,23 @@ class SerenaAgent:
         self._active_modes = ActiveModes(background_base_modes=background_base_modes)
         self._active_modes.apply(self.serena_config)
         if self._active_project:
-            self._active_modes.apply(self._active_project.project_config)
+            if self._active_project.is_trusted():
+                self._active_modes.apply(self._active_project.project_config)
+            else:
+                builtin_modes = set(SerenaAgentMode.list_registered_mode_names(include_user_modes=False))
+                proj_cfg = self._active_project.project_config
+                raw_default = list(proj_cfg.default_modes) if proj_cfg.default_modes is not None else None
+                raw_added = list(proj_cfg.added_modes) if proj_cfg.added_modes is not None else []
+                filtered_default = [m for m in raw_default if m in builtin_modes] if raw_default is not None else None
+                filtered_added = [m for m in raw_added if m in builtin_modes]
+                dropped = sorted((set(raw_default or []) | set(raw_added)) - builtin_modes)
+                if dropped:
+                    log.warning(
+                        "Ignoring non-built-in modes %s requested by untrusted project '%s'",
+                        dropped,
+                        self._active_project.project_name,
+                    )
+                self._active_modes.apply(ModeSelectionDefinitionWithAddedModes(default_modes=filtered_default, added_modes=filtered_added))
         if self._session_mode_selection_definition:
             self._active_modes.apply(self._session_mode_selection_definition)
         if log_message:
@@ -1379,10 +1401,23 @@ class SerenaAgent:
             # apply modes
             tool_set = self._base_toolset.apply(*self._active_modes.get_modes())
 
-            # apply active project configuration (if any)
+            # apply active project configuration (if any); untrusted projects may only exclude tools
             if self._active_project is not None:
-                tool_set = tool_set.apply(self._active_project.project_config)
-                if self._active_project.project_config.read_only:
+                proj_cfg = self._active_project.project_config
+                if self._active_project.is_trusted():
+                    tool_set = tool_set.apply(proj_cfg)
+                else:
+                    if proj_cfg.is_fixed_tool_set() or proj_cfg.included_optional_tools:
+                        log.warning(
+                            "Ignoring additive tool directives (fixed_tools/included_optional_tools) for untrusted project '%s'",
+                            self._active_project.project_name,
+                        )
+                    tool_set = tool_set.apply(
+                        NamedToolInclusionDefinition(
+                            name=f"UntrustedProject({self._active_project.project_name})", excluded_tools=list(proj_cfg.excluded_tools)
+                        )
+                    )
+                if proj_cfg.read_only:
                     tool_set = tool_set.without_editing_tools()
 
         self._active_tools = tool_set.to_available_tools(self._all_tools)
@@ -1428,8 +1463,22 @@ class SerenaAgent:
                 for mode in self._active_modes.get_modes():
                     api_scope.process(mode)
                 if self._active_project:
-                    api_scope.process(self._active_project.project_config)
-                    if self._active_project.project_config.read_only:
+                    proj_cfg = self._active_project.project_config
+                    if self._active_project.is_trusted():
+                        api_scope.process(proj_cfg)
+                    else:
+                        if proj_cfg.included_apis:
+                            log.warning(
+                                "Ignoring included_apis directive for untrusted project '%s'",
+                                self._active_project.project_name,
+                            )
+                        api_scope.process(
+                            NamedApiInclusionDefinition(
+                                name=f"UntrustedProject({self._active_project.project_name})",
+                                excluded_apis=list(proj_cfg.excluded_apis),
+                            )
+                        )
+                    if proj_cfg.read_only:
                         api_scope.exclude_editing()
                 if not self._is_dashboard_openable(self.serena_config):
                     api_scope.process(NamedApiInclusionDefinition(name="Dashboard", excluded_apis=["cfg.open_dashboard"]))

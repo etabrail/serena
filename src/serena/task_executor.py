@@ -79,12 +79,12 @@ class TaskExecutor:
                         self.future.cancel()
                     if self.logged:
                         log.info(f"Task {self.name} unwound cleanly after cancellation")
-                except Exception as e:
+                except BaseException as e:
                     if not self.future.done():
                         log.error(f"Error during execution of {self.name}: {e}", exc_info=e)
                         self.future.set_exception(e)
 
-            thread = Thread(target=run_task, name=self.name)
+            thread = Thread(target=run_task, name=self.name, daemon=True)
             self._thread = thread
             thread.start()
 

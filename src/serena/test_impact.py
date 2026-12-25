@@ -1734,7 +1734,10 @@ class TestImpactAnalyzer:
             return None
         from solidlsp.ls_utils import PathUtils
 
-        abs_path = PathUtils.uri_to_path(uri)
+        try:
+            abs_path = PathUtils.uri_to_path(uri)
+        except (ValueError, OSError):
+            return None
         if not abs_path:
             return None
         try:

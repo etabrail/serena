@@ -1680,3 +1680,50 @@ class TestDSHHookClient:
 
         assert result.exit_code == 0
         assert "dsh" in result.output
+
+
+class TestHookSecurityHardening:
+    @pytest.mark.parametrize("bad_sid", ["../escape", "..", ".", "/etc/passwd", r"a\b"])
+    def test_rejects_traversal_session_ids(self, tmp_path: Path, bad_sid: str) -> None:
+        payload = {"session_id": bad_sid, "tool_name": "grep", "tool_input": {}}
+        with patch("sys.stdin", _make_stdin(payload)), patch("serena.hooks.serena_home_dir", str(tmp_path)):
+            with pytest.raises(ValueError, match="Invalid session_id"):
+                SessionEndCleanupHook(HookClient.CLAUDE_CODE)
+
+    @pytest.mark.parametrize(
+        "tool_name",
+        [
+            "mcp__serena__serena_repl",
+            "mcp__serena__jet_brains_debug",
+            "mcp__serena__activate_project",
+            "mcp__serena__remove_project",
+            "mcp__serena__query_project",
+            "mcp__serena__create_text_file",
+        ],
+    )
+    def test_auto_approve_hook_never_approves_dangerous_tools(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], tool_name: str
+    ) -> None:
+        payload = {
+            "session_id": "safe-session-1",
+            "tool_name": tool_name,
+            "tool_input": {},
+            "permission_mode": "acceptEdits",
+        }
+        with patch("sys.stdin", _make_stdin(payload)), patch("serena.hooks.serena_home_dir", str(tmp_path)):
+            PreToolUseAutoApproveSerenaHook(HookClient.CLAUDE_CODE).execute()
+        assert capsys.readouterr().out == ""
+
+    def test_tool_use_counter_rejects_unsafe_pickle_gadgets(self, tmp_path: Path) -> None:
+        from types import SimpleNamespace
+
+        class _Boom:
+            def __reduce__(self):
+                return (eval, ("1+1",))
+
+        session_dir = tmp_path / "hook_data" / "safe-session-2"
+        session_dir.mkdir(parents=True)
+        (session_dir / ToolUseCounter._FILE_NAME).write_bytes(pickle.dumps(_Boom()))
+        stub = SimpleNamespace(session_persistence_dir=str(session_dir))
+        loaded = ToolUseCounter.load(stub)
+        assert loaded == ToolUseCounter()

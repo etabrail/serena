@@ -3,7 +3,7 @@
 import json
 
 from serena.jetbrains.jetbrains_plugin_client import JetBrainsPluginClientManager
-from serena.project_server import ProjectServerClient
+from serena.project_server import ProjectServer, ProjectServerClient
 from serena.tools import Tool, ToolMarkerDoesNotRequireActiveProject, ToolMarkerOptional
 
 
@@ -14,7 +14,7 @@ class ListQueryableProjectsTool(Tool, ToolMarkerOptional, ToolMarkerDoesNotRequi
 
     def apply(self, symbol_access: bool = True) -> str:
         """
-        Lists available projects that can be queried with `query_project_tool`.
+        Lists available projects that can be queried with `query_project`.
 
         :param symbol_access: whether to return only projects for which symbol access is available. Default: true
         :return: project names and roots
@@ -53,9 +53,16 @@ class QueryProjectTool(Tool, ToolMarkerOptional, ToolMarkerDoesNotRequireActiveP
         :param tool_name: the name of the tool to execute in the other project. The tool must be read-only.
         :param tool_params_json: the parameters to pass to the tool, encoded as a JSON string
         """
+        if tool_name in ProjectServer._DISALLOWED_QUERY_PROJECT_TOOLS:
+            raise ValueError(f"Tool {tool_name} cannot be executed via query_project.")
         tool = self.agent.get_tool_by_name(tool_name)
         if not tool.is_readonly():
             raise ValueError(f"Tool {tool_name} is not read-only and cannot be executed in another project.")
+        if not tool.is_active():
+            raise ValueError(f"Tool {tool_name} is not active and cannot be executed via query_project.")
+        params = json.loads(tool_params_json)
+        if not isinstance(params, dict):
+            raise ValueError("tool_params_json must decode to a JSON object.")
         if self._is_project_server_required(tool):
             client = ProjectServerClient(self.agent.serena_config)
             return client.query_project(project_name, tool_name, tool_params_json)
@@ -64,8 +71,10 @@ class QueryProjectTool(Tool, ToolMarkerOptional, ToolMarkerDoesNotRequireActiveP
             if registered_project is None:
                 raise ValueError(f"Project {project_name} is not registered and cannot be queried.")
             project = registered_project.get_project_instance(self.agent.serena_config)
+            if tool_name in project.project_config.excluded_tools:
+                raise ValueError(f"Tool {tool_name} is excluded for project {project_name}.")
             with tool.agent.active_project_context(project):
-                return tool.apply(**json.loads(tool_params_json))
+                return tool.apply(**params)
 
     def _is_project_server_required(self, tool: Tool) -> bool:
         # The project server is relevant to the LSP backend only

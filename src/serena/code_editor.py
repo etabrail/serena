@@ -636,9 +636,16 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         if forbid_symlink and is_symlink_or_junction(abs_path):
             raise ValueError(f"Refusing workspace mutation on symbolic link: {abs_path!r}")
         if sys.platform == "win32":
-            base_name = os.path.basename(abs_path.rstrip("\\/"))
-            if _WINDOWS_RESERVED_DEVICE_NAME_RE.match(base_name):
+            isreserved_fn = getattr(os.path, "isreserved", None)
+            if callable(isreserved_fn) and isreserved_fn(abs_path):
                 raise ValueError(f"Refusing workspace mutation on reserved Windows device name: {abs_path!r}")
+            _drive, tail = os.path.splitdrive(abs_path)
+            for comp in re.split(r"[\\/]+", tail):
+                if not comp:
+                    continue
+                cleaned = comp.rstrip(" .")
+                if cleaned and _WINDOWS_RESERVED_DEVICE_NAME_RE.match(cleaned):
+                    raise ValueError(f"Refusing workspace mutation on reserved Windows device name: {abs_path!r}")
         # Check every existing ancestor component for symlink/reparse substitution
         real_path = os.path.realpath(abs_path)
         parent_dir = os.path.dirname(abs_path) or abs_path
@@ -895,6 +902,18 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             cur = os.path.join(cur, part)
         return True
 
+    @classmethod
+    def _path_identity_key(cls, abs_path: str) -> str:
+        """
+        Return a canonical identity key aligned across Windows, macOS APFS (case-insensitive or
+        case-sensitive), and Linux so simulation state and expected SHA-256 maps always agree
+        with on-disk casing resolution.
+        """
+        resolved = os.path.realpath(abs_path)
+        if sys.platform == "darwin":
+            resolved = cls._resolve_actual_on_disk_casing(resolved, preserve_basename=False)
+        return os.path.normcase(resolved)
+
     @staticmethod
     def _resolve_actual_on_disk_casing(lex_path: str, *, preserve_basename: bool = False) -> str:
         """
@@ -1092,7 +1111,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         has_non_text_ops = False
 
         def _sim_norm(abs_path: str) -> str:
-            return os.path.normcase(os.path.realpath(abs_path))
+            return self._path_identity_key(abs_path)
 
         def _record_affected(abs_path: str) -> None:
             norm = _sim_norm(abs_path)
@@ -1123,6 +1142,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 raise err
 
             for walk_root, walk_dirs, walk_files in os.walk(dir_abs, followlinks=False, onerror=_raise_err):
+                walk_dirs[:] = [d for d in walk_dirs if not is_symlink_or_junction(os.path.join(walk_root, d))]
                 root_norm = _sim_norm(walk_root)
                 if root_norm not in sim_state:
                     sim_state[root_norm] = ("dir", None, True)
@@ -1277,7 +1297,11 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 ):
                     continue
                 is_same_file_case_only = old_norm == new_norm or (
-                    os.path.lexists(old_canonical) and os.path.lexists(new_canonical) and os.path.samefile(old_canonical, new_canonical)
+                    os.path.lexists(old_canonical)
+                    and os.path.lexists(new_canonical)
+                    and os.path.samefile(old_canonical, new_canonical)
+                    and os.path.samefile(os.path.dirname(old_canonical), os.path.dirname(new_canonical))
+                    and os.path.basename(old_canonical).casefold() == os.path.basename(new_canonical).casefold()
                 )
                 if is_same_file_case_only:
                     _record_affected(old_canonical)
@@ -1458,7 +1482,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 expected_hashes_by_norm = {}
                 for touched_uri, expected_sha in plan.plan_token.resources.file_hashes.items():
                     touched_abs = self._validate_and_resolve_uri(touched_uri, allowed_roots, forbid_symlink=True)
-                    norm = os.path.normcase(os.path.realpath(touched_abs))
+                    norm = self._path_identity_key(touched_abs)
                     if norm in expected_hashes_by_norm and expected_hashes_by_norm[norm] != expected_sha:
                         raise ValueError(
                             f"Pre-write verification failed: conflicting expected SHA-256 hashes provided for {touched_abs!r}."
@@ -1469,7 +1493,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 expected_hashes_by_norm = {}
                 for touched_uri, expected_sha in plan.expected_file_hashes:
                     touched_abs = self._validate_and_resolve_uri(touched_uri, allowed_roots, forbid_symlink=True)
-                    norm = os.path.normcase(os.path.realpath(touched_abs))
+                    norm = self._path_identity_key(touched_abs)
                     if norm in expected_hashes_by_norm and expected_hashes_by_norm[norm] != expected_sha:
                         raise ValueError(
                             f"Pre-write verification failed: conflicting expected SHA-256 hashes provided for {touched_abs!r}."
@@ -1522,7 +1546,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 actual_sha = hashlib.sha256(raw_bytes).hexdigest()
                 if current_expected_hashes is None:
                     return actual_sha
-                norm = os.path.normcase(os.path.realpath(abs_path))
+                norm = self._path_identity_key(abs_path)
                 expected_sha = current_expected_hashes.get(norm)
                 if expected_sha is None:
                     raise ValueError(f"Pre-write verification failed: no expected SHA-256 hash recorded for {abs_path!r}.")
@@ -1535,12 +1559,12 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             def _set_expected_hash(abs_path: str, sha_hex: str) -> None:
                 if current_expected_hashes is None:
                     return
-                current_expected_hashes[os.path.normcase(os.path.realpath(abs_path))] = sha_hex
+                current_expected_hashes[self._path_identity_key(abs_path)] = sha_hex
 
             def _clear_expected_hash(abs_path: str, *, is_dir: bool = False) -> None:
                 if current_expected_hashes is None:
                     return
-                norm = os.path.normcase(os.path.realpath(abs_path))
+                norm = self._path_identity_key(abs_path)
                 current_expected_hashes.pop(norm, None)
                 if is_dir:
                     pfx = norm.rstrip(os.sep) + os.sep
@@ -1608,6 +1632,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 for op in ops:
                     if isinstance(op, self._ParsedTextDocumentEdit):
                         target_path = self._validate_and_canonicalize_path(op.abs_path, allowed_roots, forbid_symlink=True)
+                        target_path = _record_initial_path(target_path)
                         orig_bytes = Path(target_path).read_bytes()
                         _verify_file_bytes(target_path, orig_bytes)
                         edits_to_apply = (
@@ -1616,7 +1641,6 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                             else op.edits
                         )
                         new_bytes = self._apply_text_edits_to_raw_bytes(orig_bytes, edits_to_apply, strip_utf8_bom=strip_bom_policy)
-                        target_path = _record_initial_path(target_path)
                         # Install state-aware rollback BEFORE atomic write (immune to BaseException after syscall,
                         # and skips no-op rewrite if the write failed before modifying disk).
                         rollback_actions.append(lambda p=target_path, b=orig_bytes: self._restore_file_bytes_if_changed(p, b))

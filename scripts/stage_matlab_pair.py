@@ -346,6 +346,8 @@ class Profile:
             raise RuntimeError("Paired verification receipt must reside inside the candidate release directory.")
         gate = json.loads(receipt_path.read_text(encoding="utf-8"))
         live = json.loads((self.directory / "live.json").read_text(encoding="utf-8"))
+        if not isinstance(gate, dict) or not isinstance(live, dict):
+            raise RuntimeError("Verification receipt JSON files must contain JSON objects.")
         if gate.get("status") != "passed" or gate.get("protocol_version") != self.protocol:
             raise RuntimeError("Paired verification did not pass for this protocol.")
         if (
@@ -362,6 +364,7 @@ class Profile:
             repo_gate = gate.get(key)
             if (
                 not isinstance(repo_gate, dict)
+                or not isinstance(repo_gate.get("path"), str)
                 or Path(repo_gate["path"]).resolve() != root
                 or repo_gate.get("clean_before") is not True
                 or repo_gate.get("clean_after") is not True
@@ -506,7 +509,16 @@ class ReleaseStore:
     def select(self, name: str) -> None:
         """Switch the shared selector only after both verification layers pass."""
         release_name = _validate_release_name(name)
-        release_dir = (self.releases_dir / release_name).resolve()
+        raw_release_dir = self.releases_dir / release_name
+        resolved_releases_dir = self.releases_dir.resolve()
+        release_dir = raw_release_dir.resolve()
+        if (
+            _is_reparse_link(raw_release_dir)
+            or not raw_release_dir.is_dir()
+            or release_dir.parent != resolved_releases_dir
+            or release_dir.name != release_name
+        ):
+            raise RuntimeError(f"Refusing to select symlink, junction, or out-of-store release directory: {raw_release_dir}")
         profile = Profile.load(release_dir / "profile.json")
         if profile.name != release_name or profile.directory.resolve() != release_dir:
             raise RuntimeError(f"Profile metadata in {release_dir} does not match release {release_name!r}.")
@@ -654,8 +666,6 @@ class ReleaseStore:
         gate: dict[str, Any] | None = None
         if receipt_path.is_file() and receipt_path.resolve().parent == entry.resolve():
             gate = _read_json_dict(receipt_path)
-        if gate is None:
-            gate = _read_json_dict(entry / "paired.json")
         serena_gate = gate.get("serena") if gate is not None else None
         server_gate = gate.get("server") if gate is not None else None
         paired_ok = (

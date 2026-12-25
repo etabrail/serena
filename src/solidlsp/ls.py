@@ -3239,6 +3239,22 @@ class SolidLanguageServer(ABC):
                 self.dropped_locations.append(DroppedReferenceLocation(uri=str(uri), reason="invalid_item"))
                 return None
 
+            parsed_uri = urlparse(uri)
+            uri_netloc = parsed_uri.netloc
+            if (
+                parsed_uri.scheme.lower() == "file"
+                and uri_netloc
+                and uri_netloc.lower() != "localhost"
+                and uri_netloc.lower() not in self.language_server._get_configured_unc_authorities()
+            ):
+                log.warning(
+                    "Found a %s in an unconfigured remote URI authority %r. Skipping location.",
+                    self.request_name,
+                    uri_netloc,
+                )
+                self.dropped_locations.append(DroppedReferenceLocation(uri=uri, reason="outside_repository"))
+                return None
+
             try:
                 abs_path = PathUtils.uri_to_path(uri)
             except (ValueError, OSError) as exc:
@@ -5885,25 +5901,21 @@ class SolidLanguageServer(ABC):
 
         result: list[ls_types.UnifiedSymbolInformation] = []
         seen_keys: set[tuple[str, int, int, int]] = set()
-        repository_root = os.path.abspath(self.repository_root_path)
-        resolved_repository_root = str(Path(repository_root).resolve())
         for item in related_items:
-            abs_path = os.path.abspath(PathUtils.uri_to_path(item["uri"]))
-            # a supertype from the standard library or an installed package (pyrefly answers `ABC` from its bundled
-            # typeshed, say) is not a symbol of this repository -- and on Windows it can live on another drive than
-            # the repository, where os.path.commonpath raises instead of answering
-            if not os.path.isfile(abs_path):
-                log.info("typeHierarchy/%s found a non-file target, skipping: %s", direction, abs_path)
+            raw_uri = item.get("uri")
+            abs_path, rel_path, drop_reason = self._normalize_workspace_file_uri(
+                raw_uri if isinstance(raw_uri, str) else "",
+                require_exists=True,
+                skip_ignored=True,
+            )
+            if drop_reason is not None or abs_path is None or rel_path is None:
+                log.info("typeHierarchy/%s skipping target %r (%s)", direction, raw_uri, drop_reason)
                 continue
-            if self._is_path_within_folder(abs_path, repository_root):
-                rel_path = os.path.relpath(abs_path, repository_root)
-            elif self._is_path_within_folder(abs_path, resolved_repository_root):
-                rel_path = os.path.relpath(abs_path, resolved_repository_root)
-            else:
+            if os.path.isabs(rel_path) or PathUtils.has_parent_segment(rel_path):
                 log.info("typeHierarchy/%s found a type outside the repository, skipping: %s", direction, abs_path)
                 continue
-            if self.is_ignored_path(rel_path):
-                log.info("typeHierarchy/%s found a type in ignored path, skipping: %s", direction, rel_path)
+            if not os.path.isfile(abs_path):
+                log.info("typeHierarchy/%s found a non-file target, skipping: %s", direction, abs_path)
                 continue
             selection_range = item.get("selectionRange") or item["range"]
             symbol = self._request_symbol_at_location(

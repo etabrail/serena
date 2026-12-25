@@ -2094,7 +2094,7 @@ class LspApi(FacadeApi):
         self,
         name_path_pattern: str,
         depth: int = 0,
-        relative_path: str = "",
+        relative_path: str | None = "",
         include_body: bool = False,
         include_info: bool = False,
         include_kinds: Sequence[int] = (),
@@ -2149,6 +2149,7 @@ class LspApi(FacadeApi):
              which allows refining the search. -1 (default) means no limit. Set to 1 to search for a unique symbol.
         :return: the symbols (with locations) matching the name path pattern
         """
+        relative_path = relative_path or ""
         if relative_path:
             self._get_project().validate_relative_path(relative_path)
 
@@ -2157,7 +2158,8 @@ class LspApi(FacadeApi):
 
         if include_body:
             depth = 0  # ignore user-specified depth if include_body is True
-        assert max_matches != 0, "max_matches must be > 0 or equal to -1."
+        if max_matches == 0:
+            raise ValueError("max_matches must be > 0 or equal to -1.")
         symbol_retriever = self._create_symbol_retriever()
         query_result = symbol_retriever.find_with_status(
             name_path_pattern,

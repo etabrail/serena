@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, cast
 
 from sensai.util.helper import mark_used
 
-from serena.tools import Tool, ToolMarkerDoesNotRequireActiveProject, ToolMarkerOptional
+from serena.tools import Tool, ToolMarkerCanEdit, ToolMarkerDoesNotRequireActiveProject, ToolMarkerOptional
 
 if TYPE_CHECKING:
     from serena.repl.api.cfg_api import ConfigApi
@@ -55,7 +55,7 @@ class ActivateProjectTool(Tool, ToolMarkerDoesNotRequireActiveProject):
         return result
 
 
-class RemoveProjectTool(Tool, ToolMarkerDoesNotRequireActiveProject, ToolMarkerOptional):
+class RemoveProjectTool(Tool, ToolMarkerCanEdit, ToolMarkerDoesNotRequireActiveProject, ToolMarkerOptional):
     """
     Removes a project from the Serena configuration.
     """

@@ -647,19 +647,13 @@ def match_path(relative_path: str, path_spec: PathSpec, root_path: str = "", is_
 
     posix_raw = raw_str.replace("\\", "/")
     had_trailing_slash = posix_raw.endswith("/")
-    normalized_path = posixpath.normpath(posix_raw)
-    if normalized_path in {"", ".", "/"}:
+    normalized_raw = posixpath.normpath(posix_raw)
+    rel_clean = normalized_raw.lstrip("/")
+    if rel_clean in {"", "."}:
         return False
+    normalized_path = "/" + rel_clean
     if had_trailing_slash and not normalized_path.endswith("/"):
         normalized_path = normalized_path + "/"
-
-    # We can have patterns like /src/..., which would only match corresponding paths from the repo root
-    # Unfortunately, pathspec can't know whether a relative path is relative to the repo root or not,
-    # so it will never match src/...
-    # The fix is to just always assume that the input path is relative to the repo root and to
-    # prefix it with /.
-    if not normalized_path.startswith("/"):
-        normalized_path = "/" + normalized_path
 
     # pathspec can't handle the matching of directories if they don't end with a slash!
     # see https://github.com/cpburnz/python-pathspec/issues/89
@@ -667,7 +661,7 @@ def match_path(relative_path: str, path_spec: PathSpec, root_path: str = "", is_
     # directory check is irrelevant for it (this is the hot path of gitignore discovery).
     if not normalized_path.endswith("/"):
         if is_dir is None:
-            abs_path = os.path.abspath(os.path.join(root_path, relative_path))
+            abs_path = os.path.abspath(os.path.join(root_path, rel_clean))
             is_dir = os.path.isdir(abs_path)
         if is_dir:
             normalized_path = normalized_path + "/"

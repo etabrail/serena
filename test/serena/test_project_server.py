@@ -243,3 +243,62 @@ def test_concurrent_queries_serialize_active_project_context(project_server: Pro
 
         assert first_future.result(timeout=1) == "first"
         assert second_future.result(timeout=1) == "second"
+
+
+def test_project_server_blocks_disallowed_facades_disabled_methods_and_unsafe_query_tools(project_server: ProjectServer) -> None:
+    from serena.project_server import CallFacadeMethodRequest
+
+    # Disallowed facades like shell/cfg/ext are rejected before accessing any project
+    for bad_facade in ("shell", "cfg", "ext"):
+        with pytest.raises(PermissionError, match="not permitted"):
+            project_server._call_facade_method(
+                CallFacadeMethodRequest(
+                    project_root_or_name="proj",
+                    facade_name=bad_facade,
+                    method_name="execute_shell_command",
+                    args=["id"],
+                    kwargs={},
+                )
+            )
+
+    # Disabled methods (e.g. read_only project) are rejected even on allowed facades
+    disabled_method = MagicMock()
+    disabled_method.enabled = False
+    facade = MagicMock()
+    facade.get_method.return_value = disabled_method
+    repl = MagicMock()
+    repl.entrypoint.get_facade_.return_value = facade
+
+    @contextmanager
+    def _ctx(_proj: Any) -> Iterator[None]:
+        yield
+
+    server = cast(Any, project_server)
+    server._get_project = MagicMock(return_value=MagicMock(project_config=MagicMock(excluded_tools=())))
+    agent = cast(Any, project_server._agent)
+    agent.active_project_context.side_effect = _ctx
+    agent.get_repl.return_value = repl
+
+    with pytest.raises(PermissionError, match="disabled"):
+        project_server._call_facade_method(
+            CallFacadeMethodRequest(
+                project_root_or_name="proj",
+                facade_name="edit",
+                method_name="replace_content",
+                args=[],
+                kwargs={},
+            )
+        )
+
+    # Disallowed tools and reserved apply_ex kwargs are rejected in _query_project
+    for bad_tool in ("activate_project", "remove_project", "query_project", "serena_repl", "jet_brains_debug"):
+        with pytest.raises(ValueError, match="cannot be executed"):
+            project_server._query_project(QueryProjectRequest(project_root_or_name="proj", tool_name=bad_tool, tool_params_json="{}"))
+
+    ok_tool = MagicMock()
+    ok_tool.is_readonly.return_value = True
+    agent.get_tool_by_name.return_value = ok_tool
+    with pytest.raises(ValueError, match="Invalid tool parameter names"):
+        project_server._query_project(
+            QueryProjectRequest(project_root_or_name="proj", tool_name="read_file", tool_params_json='{"log_call": false}')
+        )

@@ -256,6 +256,10 @@ def test_uri_to_path_authority_and_clean_relative_path_guards() -> None:
     for good_rel in ("foo.m", "pkg/sub/foo.m"):
         assert PathUtils.is_clean_relative_path(good_rel), f"Expected {good_rel!r} to be accepted"
 
+    # Non-file URIs must not be double-unquoted by url2pathname
+    non_file_path = PathUtils.uri_to_path("untitled:///C:/repo/100%2520ok.m" if os.name == "nt" else "untitled:///repo/100%2520ok.m")
+    assert "100%20ok.m" in non_file_path
+
 
 def test_extract_tar_archive_rejects_symlinks_and_content_length_rejects_negative(tmp_path: Path) -> None:
     """Tar extraction refuses symlink members and LSP header parsing rejects negative or malformed Content-Length."""

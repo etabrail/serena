@@ -86,7 +86,7 @@ class FindSymbolTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         self,
         name_path_pattern: str,
         depth: int = 0,
-        relative_path: str = "",
+        relative_path: str | None = "",
         include_body: bool = False,
         include_info: bool = False,
         include_kinds: list[int] = [],  # noqa: B006
@@ -136,7 +136,7 @@ class FindSymbolTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         :param exclude_kinds: (optional) list of LSP symbol kinds (integers) to exclude.
         :param substring_matching: If True, use substring matching for the last segment of `name_path_pattern`
             (i.e. the name of the symbol, e.g. "foo" in "Class/foo" or "my_method" in "my_method").
-        :param max_matches: Maximum number of permitted matches. If exceeded, a shortened result is returned
+        :param max_matches: Maximum number of permitted matches. If exceeded, an error containing a shortened result is raised
              which allows refining the search. -1 (default) means no limit. Set to 1 to search for a unique symbol.
         :param max_answer_chars: max result length; -1 for default
         :return: symbols (with locations) matching the name.

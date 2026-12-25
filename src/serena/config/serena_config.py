@@ -1276,8 +1276,11 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
     def add_registered_project(self, registered_project: RegisteredProject) -> None:
         """
-        Adds a registered project, persisting the updated project list
+        Adds a registered project (deduplicated by resolved root path), persisting the updated project list
         """
+        for existing in self.projects:
+            if existing.matches_root_path(str(registered_project.project_root)):
+                return
         self.projects.append(registered_project)
         self._persist_projects()
 

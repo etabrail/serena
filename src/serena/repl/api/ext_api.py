@@ -48,8 +48,9 @@ class ExternalProjectContextManager:
         self._active_project_context = self._agent.active_project_context(project)
         self._active_project_context.__enter__()
 
-        # switch the facades to the external project
-        entrypoint.set_external_project_(ExternalProjectExecution(str(registered_project.project_root), self._read_only, self._agent))
+        # switch the facades to the external project, always honoring read_only project configs
+        effective_read_only = self._read_only or project.project_config.read_only
+        entrypoint.set_external_project_(ExternalProjectExecution(str(registered_project.project_root), effective_read_only, self._agent))
 
     def __exit__(self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None) -> None:
         self._agent.get_repl().entrypoint.set_external_project_(None)
@@ -87,7 +88,7 @@ class ExternalProjectsApi(FacadeApi):
         instead of the active one, with read-only access.
 
         Example:
-        `with s.ext.project_context("other"): result = s.lsp.find_symbol("Foo")`
+        `with s.ext.read_project_context("other"): result = s.lsp.find_symbol("Foo")`
 
         Results obtained within the context can be used after it (they are self-contained).
 
@@ -104,7 +105,7 @@ class ExternalProjectsApi(FacadeApi):
         instead of the active one (read and write operations are possible).
 
         Example:
-        `with s.ext.project_context("other"): result = s.lsp.find_symbol("Foo")`
+        `with s.ext.read_project_context("other"): result = s.lsp.find_symbol("Foo")`
 
         Results obtained within the context can be used after it (they are self-contained).
 

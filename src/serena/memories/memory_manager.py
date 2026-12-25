@@ -12,7 +12,7 @@ from serena.config.serena_config import (
     SerenaPaths,
 )
 from serena.constants import SERENA_FILE_ENCODING
-from serena.util.file_system import write_file_atomic
+from serena.util.file_system import is_symlink_or_junction, write_bytes_atomic, write_file_atomic
 from serena.util.text_utils import ContentReplacer
 
 from .memory_reference_analysis import (
@@ -35,6 +35,7 @@ class MemoryManager:
         serena_data_folder: str | Path | None,
         read_only_memory_patterns: Sequence[str] = (),
         ignored_memory_patterns: Sequence[str] = (),
+        is_trusted: bool = True,
     ):
         """
         :param serena_data_folder: the absolute path to the project's .serena data folder
@@ -42,7 +43,10 @@ class MemoryManager:
         :param ignored_memory_patterns: regex patterns for memories to completely exclude from listing, reading, and writing.
             Matching memories will not appear in list_memories or activate_project output and cannot be accessed
             via read_memory or write_memory. Use read_file on the raw path to access ignored memory files.
+        :param is_trusted: whether the owning project is trusted (untrusted projects forbid symlinks/junctions inside
+            the project's memories directory)
         """
+        self._is_trusted = is_trusted
         self._project_memory_dir: Path | None = None
         if serena_data_folder is not None:
             self._project_memory_dir = Path(serena_data_folder) / "memories"
@@ -150,18 +154,21 @@ class MemoryManager:
         # use a callable replacement to avoid backreference interpretation of characters in ref_new
         return re.subn(pattern, lambda _m: ref_new, content)
 
-    def _resolve_memory_path(self, base_dir: Path, parts: Sequence[str]) -> Path:
+    @staticmethod
+    def _validate_relative_segments(name: str, *, label: str = "Memory name") -> list[str]:
+        parts = name.split("/")
+        if os.path.isabs(name) or "" in parts or ".." in parts or "." in parts:
+            raise ValueError(f"{label} cannot be absolute or contain empty, '.', or '..' segments. Got: {name}")
+        return parts
+
+    def _resolve_memory_path(self, base_dir: Path, parts: Sequence[str], *, forbid_symlinks: bool = False) -> Path:
         """
         Builds the ``*.md`` path for ``parts`` under ``base_dir`` without creating
         directories on disk, and guarantees the result stays inside ``base_dir``.
 
-        The containment check is a defense-in-depth backstop for :meth:`get_memory_file_path`'s
-        up-front segment validation: even if a crafted name slipped through, the built path must
-        never escape the memories sandbox (which would let an agent read/write/delete arbitrary
-        files). It is deliberately *lexical* (``normpath``, no symlink
-        resolution): directory symlinks placed inside the memories folder are a supported way to
-        share memories (e.g. a monorepo symlinking each submodule's memory dir), and those must
-        keep resolving to their targets at I/O time.
+        When ``forbid_symlinks`` is ``True`` (untrusted projects), every path component under
+        ``base_dir`` is checked against symlinks and NTFS junctions, and the resolved realpath
+        must stay contained within ``base_dir``.
         """
         filename = f"{parts[-1]}.md"
         subdir = base_dir if len(parts) == 1 else base_dir.joinpath(*parts[:-1])
@@ -169,20 +176,20 @@ class MemoryManager:
         base_norm = Path(os.path.normpath(base_dir))
         if not Path(os.path.normpath(candidate)).is_relative_to(base_norm):
             raise ValueError(f"Memory name resolves outside the memories directory. Got: {'/'.join(parts)}")
+        if forbid_symlinks:
+            cur = base_dir
+            for comp in (*parts[:-1], filename):
+                cur = cur / comp
+                if is_symlink_or_junction(cur):
+                    raise ValueError(f"Refusing symlink/junction in untrusted project memory path: {'/'.join(parts)}")
+            base_real = Path(os.path.realpath(base_dir))
+            if not Path(os.path.realpath(candidate)).is_relative_to(base_real):
+                raise ValueError(f"Memory path escapes untrusted project memories directory: {'/'.join(parts)}")
         return candidate
 
     def get_memory_file_path(self, name: str) -> Path:
         name = self._sanitize_name(name)
-        parts = name.split("/")
-
-        if ".." in parts:
-            raise ValueError(f"Memory name cannot contain '..' segments. Got: {name}")
-
-        # Reject absolute names and empty path segments: pathlib discards the base directory when
-        # joined with an absolute path (e.g. "/etc/cron.d/backdoor" would reset to "/etc/cron.d"),
-        # letting a memory name escape the sandbox. A leading "/" produces an empty first segment.
-        if os.path.isabs(name) or "" in parts:
-            raise ValueError(f"Memory name cannot be absolute or contain empty path segments. Got: {name}")
+        parts = self._validate_relative_segments(name)
 
         if self._is_global(name):
             if name == self.GLOBAL_TOPIC:
@@ -191,11 +198,11 @@ class MemoryManager:
                 )
             # Strip "global/" prefix and resolve against global dir
             sub_name = name[len(self.GLOBAL_TOPIC) + 1 :]
-            return self._resolve_memory_path(self._global_memory_dir, sub_name.split("/"))
+            return self._resolve_memory_path(self._global_memory_dir, sub_name.split("/"), forbid_symlinks=False)
 
         # Project-local memory
         assert self._project_memory_dir is not None, "Project dir was not passed at initialization"
-        return self._resolve_memory_path(self._project_memory_dir, parts)
+        return self._resolve_memory_path(self._project_memory_dir, parts, forbid_symlinks=not self._is_trusted)
 
     def _check_write_access(self, name: str, is_tool_context: bool) -> None:
         # in tool context, memories can be read-only
@@ -204,8 +211,8 @@ class MemoryManager:
 
     def load_memory(self, name: str) -> str:
         name = self._sanitize_name(name)
-        self._check_not_ignored(name)
         memory_file_path = self.get_memory_file_path(name)
+        self._check_not_ignored(name)
         if not memory_file_path.exists():
             raise FileNotFoundError(f"Memory named '{name}' not found")
         with open(memory_file_path, encoding=self._encoding) as f:
@@ -213,11 +220,14 @@ class MemoryManager:
 
     def save_memory(self, name: str, content: str, is_tool_context: bool) -> str:
         name = self._sanitize_name(name)
+        memory_file_path = self.get_memory_file_path(name)
         self._check_not_ignored(name)
         self._check_write_access(name, is_tool_context)
-        memory_file_path = self.get_memory_file_path(name)
         memory_file_path.parent.mkdir(parents=True, exist_ok=True)
-        write_file_atomic(str(memory_file_path), content, encoding=self._encoding)
+        if not self._is_global(name) and not self._is_trusted:
+            write_bytes_atomic(str(memory_file_path), content.encode(self._encoding), forbid_symlink=True)
+        else:
+            write_file_atomic(str(memory_file_path), content, encoding=self._encoding)
         return f"Memory {name} written."
 
     class MemoriesList:
@@ -250,26 +260,66 @@ class MemoryManager:
             return sorted(self.memories + self.read_only_memories)
 
     @staticmethod
-    def _iter_memory_files(search_dir: Path) -> Iterator[Path]:
-        """Yields every ``*.md`` file under ``search_dir``, descending into symlinked directories.
+    def _iter_memory_files(search_dir: Path, *, follow_symlinks: bool = True) -> Iterator[Path]:
+        """Yields every ``*.md`` file under ``search_dir`` with cycle protection and optional symlink refusal."""
+        visited_dirs: set[tuple[int, int]] = set()
+        try:
+            root_st = os.stat(search_dir)
+            if root_st.st_ino != 0:
+                visited_dirs.add((root_st.st_dev, root_st.st_ino))
+        except OSError:
+            return
 
-        Directory symlinks must be followed so that memories shared via symlink are discovered
-        (e.g. a monorepo whose ``.serena/memories`` folder symlinks each submodule's memory
-        directory, making them addressable as ``<submodule>/<name>``). ``Path.rglob`` only
-        follows symlinked directories from Python 3.13 onwards, via ``recurse_symlinks``; on
-        3.11/3.12 it silently skips them, so we fall back to ``os.walk(followlinks=True)`` there.
-        ``rglob`` is preferred when available as it is faster than ``os.walk``.
-        """
-        for root, _dirs, files in os.walk(search_dir, followlinks=True):
+        for root, dirs, files in os.walk(search_dir, followlinks=follow_symlinks):
+            if not follow_symlinks:
+                dirs[:] = [d for d in dirs if not is_symlink_or_junction(os.path.join(root, d))]
+            else:
+                kept_dirs: list[str] = []
+                for d in dirs:
+                    d_path = os.path.join(root, d)
+                    try:
+                        st = os.stat(d_path)
+                    except OSError:
+                        continue
+                    dir_id = (st.st_dev, st.st_ino)
+                    if st.st_ino != 0 and dir_id in visited_dirs:
+                        continue
+                    if st.st_ino != 0:
+                        visited_dirs.add(dir_id)
+                    kept_dirs.append(d)
+                dirs[:] = kept_dirs
+
             for filename in files:
-                if filename.endswith(".md"):
-                    yield Path(root) / filename
+                if not filename.endswith(".md"):
+                    continue
+                file_path = Path(root) / filename
+                if not follow_symlinks and is_symlink_or_junction(file_path):
+                    continue
+                yield file_path
 
-    def _list_memories(self, search_dir: Path, base_dir: Path, prefix: str = "") -> MemoriesList:
+    def _resolve_topic_dir(self, base_dir: Path, topic: str, *, forbid_symlinks: bool) -> Path:
+        clean_topic = topic.replace("\\", "/").strip("/")
+        if not clean_topic:
+            return base_dir
+        parts = self._validate_relative_segments(clean_topic, label="Memory topic")
+        dir_path = base_dir.joinpath(*parts)
+        if not Path(os.path.normpath(dir_path)).is_relative_to(Path(os.path.normpath(base_dir))):
+            raise ValueError(f"Memory topic resolves outside the memories directory. Got: {topic}")
+        if forbid_symlinks:
+            cur = base_dir
+            for comp in parts:
+                cur = cur / comp
+                if is_symlink_or_junction(cur):
+                    raise ValueError(f"Refusing symlink/junction in untrusted project memory topic: {topic}")
+            if not Path(os.path.realpath(dir_path)).is_relative_to(Path(os.path.realpath(base_dir))):
+                raise ValueError(f"Memory topic escapes untrusted project memories directory: {topic}")
+        return dir_path
+
+    def _list_memories(self, search_dir: Path, base_dir: Path, prefix: str = "", *, follow_symlinks: bool = True) -> MemoriesList:
         result = self.MemoriesList()
         if not search_dir.exists():
             return result
-        for md_file in self._iter_memory_files(search_dir):
+        for md_file in self._iter_memory_files(search_dir, follow_symlinks=follow_symlinks):
             rel = str(md_file.relative_to(base_dir).with_suffix("")).replace(os.sep, "/")
             memory_name = prefix + rel
             if self._is_ignored_memory(memory_name):
@@ -278,17 +328,19 @@ class MemoryManager:
         return result
 
     def list_global_memories(self, subtopic: str = "") -> MemoriesList:
-        dir_path = self._global_memory_dir
-        if subtopic:
-            dir_path = dir_path / subtopic.replace("/", os.sep)
-        return self._list_memories(dir_path, self._global_memory_dir, self.GLOBAL_TOPIC + "/")
+        dir_path = (
+            self._resolve_topic_dir(self._global_memory_dir, subtopic, forbid_symlinks=False) if subtopic else self._global_memory_dir
+        )
+        return self._list_memories(dir_path, self._global_memory_dir, self.GLOBAL_TOPIC + "/", follow_symlinks=True)
 
     def list_project_memories(self, topic: str = "") -> MemoriesList:
         assert self._project_memory_dir is not None, "Project dir was not passed at initialization"
-        dir_path = self._project_memory_dir
-        if topic:
-            dir_path = dir_path / topic.replace("/", os.sep)
-        return self._list_memories(dir_path, self._project_memory_dir)
+        dir_path = (
+            self._resolve_topic_dir(self._project_memory_dir, topic, forbid_symlinks=not self._is_trusted)
+            if topic
+            else self._project_memory_dir
+        )
+        return self._list_memories(dir_path, self._project_memory_dir, follow_symlinks=self._is_trusted)
 
     def list_memories(self, topic: str = "") -> MemoriesList:
         """
@@ -312,9 +364,9 @@ class MemoryManager:
 
     def delete_memory(self, name: str, is_tool_context: bool) -> str:
         name = self._sanitize_name(name)
+        memory_file_path = self.get_memory_file_path(name)
         self._check_not_ignored(name)
         self._check_write_access(name, is_tool_context)
-        memory_file_path = self.get_memory_file_path(name)
         if not memory_file_path.exists():
             return f"Memory {name} not found."
         memory_file_path.unlink()
@@ -327,13 +379,12 @@ class MemoryManager:
         """
         old_name = self._sanitize_name(old_name)
         new_name = self._sanitize_name(new_name)
+        old_path = self.get_memory_file_path(old_name)
+        new_path = self.get_memory_file_path(new_name)
         self._check_not_ignored(old_name)
         self._check_not_ignored(new_name)
         self._check_write_access(old_name, is_tool_context)
         self._check_write_access(new_name, is_tool_context)
-
-        old_path = self.get_memory_file_path(old_name)
-        new_path = self.get_memory_file_path(new_name)
 
         if not old_path.exists():
             raise FileNotFoundError(f"Memory {old_name} not found.")
@@ -402,9 +453,9 @@ class MemoryManager:
         :param regex_multiline: whether to apply multi-line regex matching, enabling the flags re.DOTALL and re.MULTILINE
         """
         name = self._sanitize_name(name)
+        memory_file_path = self.get_memory_file_path(name)
         self._check_not_ignored(name)
         self._check_write_access(name, is_tool_context)
-        memory_file_path = self.get_memory_file_path(name)
         if not memory_file_path.exists():
             raise FileNotFoundError(f"Memory {name} not found.")
         with open(memory_file_path, encoding=self._encoding) as f:

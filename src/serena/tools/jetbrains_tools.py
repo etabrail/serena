@@ -4,7 +4,7 @@ import logging
 from typing import TYPE_CHECKING, Literal, cast
 
 from serena.symbol import SymbolDictGrouper
-from serena.tools import Tool, ToolMarkerOptional, ToolMarkerSymbolicEdit, ToolMarkerSymbolicRead
+from serena.tools import Tool, ToolMarkerCanEdit, ToolMarkerOptional, ToolMarkerSymbolicEdit, ToolMarkerSymbolicRead
 
 if TYPE_CHECKING:
     from serena.repl.api.jb_api import JetBrainsApi
@@ -378,7 +378,7 @@ class JetBrainsRenameTool(Tool, ToolMarkerSymbolicEdit, ToolMarkerOptional, JetB
         return self._api().rename(relative_path, new_name, name_path, rename_in_comments, rename_in_text_occurrences).represent()
 
 
-class JetBrainsDebugTool(Tool, ToolMarkerOptional, JetBrainsApiMixin):
+class JetBrainsDebugTool(Tool, ToolMarkerCanEdit, ToolMarkerOptional, JetBrainsApiMixin):
     """
     Provides debugging functionality (run configs, breakpoints, stepping, inspection, and evaluation)
     via a persistent debug REPL connected to the JetBrains IDE.
@@ -386,7 +386,7 @@ class JetBrainsDebugTool(Tool, ToolMarkerOptional, JetBrainsApiMixin):
 
     def apply(
         self,
-        expression: str,
+        expression: str | None = None,
         repl_key: str = "default",
     ) -> str:
         """
@@ -400,7 +400,7 @@ class JetBrainsDebugTool(Tool, ToolMarkerOptional, JetBrainsApiMixin):
         :param repl_key: identifier for the REPL instance. State persists across calls with the same key.
         :return: string representation of the result
         """
-        return self._api().debug_eval(expression, repl_key)
+        return self._api().debug_eval(expression or "", repl_key)
 
 
 class JetBrainsRunInspectionsTool(Tool, ToolMarkerSymbolicRead, ToolMarkerOptional, JetBrainsApiMixin):

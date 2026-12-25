@@ -1237,5 +1237,12 @@ def test_gitignore_and_match_path_normalize_dot_segments_and_handle_root_or_esca
     spec = PathSpec.from_lines("gitwildmatch", ["/.env"])
     assert match_path("./.env", spec, str(tmp_path))
     assert match_path("a/../.env", spec, str(tmp_path))
+    assert match_path("//.env", spec, str(tmp_path))
+    assert match_path(r"\\.env", spec, str(tmp_path))
     assert not match_path("", spec, str(tmp_path))
     assert not match_path(".", spec, str(tmp_path))
+
+    (tmp_path / "secrets").mkdir()
+    dir_spec = PathSpec.from_lines("gitwildmatch", ["secrets/"])
+    assert match_path("/secrets", dir_spec, str(tmp_path))
+    assert match_path("//secrets", dir_spec, str(tmp_path))

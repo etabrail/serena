@@ -304,6 +304,7 @@ class JetBrainsApi(FacadeApi):
             if "reference_line_no" in symbol_dict:
                 ref_line = symbol_dict["reference_line_no"]
                 if not SymbolDTOUtil.is_external_symbol(symbol_dict) and ref_line is not None and ref_line >= 0:
+                    project.validate_relative_path(symbol_dict["relative_path"])
                     content_around_ref = project.retrieve_content_around_line(
                         relative_file_path=symbol_dict["relative_path"], line=ref_line, context_lines_before=1, context_lines_after=1
                     )
@@ -621,8 +622,8 @@ class JetBrainsApi(FacadeApi):
         """
         return self._agent.prompt_factory.create_info_jet_brains_debug_repl()
 
-    @facade_method(corresponding_tool=JetBrainsDebugTool)
-    def debug_eval(self, expression: str, repl_key: str = "default") -> str:
+    @facade_method(can_edit=True, corresponding_tool=JetBrainsDebugTool)
+    def debug_eval(self, expression: str | None = None, repl_key: str = "default") -> str:
         """
         Provides debugging functionality (run configs, breakpoints, stepping, inspection, and evaluation)
         via a persistent debug REPL connected to the JetBrains IDE.

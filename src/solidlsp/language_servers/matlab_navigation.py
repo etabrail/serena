@@ -1272,11 +1272,23 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         parsed_sites = decoded.sites
 
         # the submitted file can be the prototype of a method implemented in a separate file
-        req_key = MatlabSourceTable.file_key(submitted_target.source.uri)
-        caller_key = MatlabSourceTable.file_key(files.entity_uri(caller_id))
-        proto_key = MatlabSourceTable.file_key(files.entity_uri(prototype_id)) if prototype_id is not None else None
+        req_uri = submitted_target.source.uri
+        caller_uri_raw = files.entity_uri(caller_id)
+        proto_uri_raw = files.entity_uri(prototype_id) if prototype_id is not None else None
+        req_key = MatlabSourceTable.file_key(req_uri)
+        caller_key = MatlabSourceTable.file_key(caller_uri_raw)
+        proto_key = MatlabSourceTable.file_key(proto_uri_raw) if proto_uri_raw is not None else None
         if req_key != caller_key and req_key != proto_key:
-            raise proto_err(method, "outgoing response caller/prototype URI does not match the requested file URI.")
+            try:
+                req_real = os.path.normcase(os.path.realpath(PathUtils.uri_to_path(req_uri)))
+                caller_real = os.path.normcase(os.path.realpath(PathUtils.uri_to_path(caller_uri_raw)))
+                proto_real = os.path.normcase(os.path.realpath(PathUtils.uri_to_path(proto_uri_raw))) if proto_uri_raw is not None else None
+            except (ValueError, OSError):
+                req_real = ""
+                caller_real = "__mismatch__"
+                proto_real = None
+            if req_real != caller_real and req_real != proto_real:
+                raise proto_err(method, "outgoing response caller/prototype URI does not match the requested file URI.")
 
         # evaluate project admission on all local source URIs
         admission = self._admit_sources(files.sources)

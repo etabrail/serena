@@ -194,6 +194,31 @@ class MatlabSymbolQuery:
             raise ValueError(f"scope_relative_path is required when scope_kind is {query.scope_kind!r}.")
 
         scope_abs_path = os.path.normpath(os.path.join(ls.repository_root_path, query.scope_relative_path))
+        unc_authority = ls._extract_unc_authority(scope_abs_path)
+        if unc_authority is not None and unc_authority not in ls._get_configured_unc_authorities():
+            raise ValueError(f"Path {scope_abs_path} is outside of configured workspaces.")
+
+        matched_folder = next((folder for folder in self._all_folders if ls._is_path_within_folder(scope_abs_path, folder)), None)
+        if matched_folder is None:
+            matched_folder, scope_abs_path = ls._match_workspace_folder(scope_abs_path)
+        if matched_folder is None:
+            raise ValueError(f"Path {scope_abs_path} is outside of configured workspaces.")
+
+        # Align scope_abs_path onto the matched folder's canonical resolved root so symlinked OS
+        # ancestors (macOS /var -> /private/var) and Windows 8.3 short paths agree with self._all_folders.
+        resolved_matched_folder = str(pathlib.Path(matched_folder).resolve())
+        try:
+            rel_in_folder = os.path.relpath(scope_abs_path, matched_folder)
+        except ValueError:
+            rel_in_folder = ""
+        if rel_in_folder and rel_in_folder != "." and not PathUtils.has_parent_segment(rel_in_folder):
+            scope_abs_path = os.path.normpath(os.path.join(resolved_matched_folder, rel_in_folder))
+        elif rel_in_folder == ".":
+            scope_abs_path = resolved_matched_folder
+
+        if not self._trusted and ls._has_symlink_or_junction_on_path(resolved_matched_folder, scope_abs_path, include_root=True):
+            raise ValueError(f"Path {scope_abs_path} is outside of configured workspaces or traverses a symlink/junction.")
+
         if not os.path.exists(scope_abs_path):
             raise FileNotFoundError(f"Target path does not exist: {scope_abs_path}")
 
@@ -202,34 +227,21 @@ class MatlabSymbolQuery:
         if query.scope_kind == "directory" and not os.path.isdir(scope_abs_path):
             raise ValueError(f"Expected directory path for directory-scoped symbol query, got: {query.scope_relative_path}")
 
-        matched_folder = next((folder for folder in self._all_folders if ls._is_path_within_folder(scope_abs_path, folder)), None)
-        if matched_folder is None:
-            matched_folder, scope_abs_path = ls._match_workspace_folder(scope_abs_path)
-        if not self._trusted:
-            if matched_folder is None or ls._has_symlink_or_junction_on_path(matched_folder, scope_abs_path, include_root=True):
-                raise ValueError(f"Path {scope_abs_path} is outside of configured workspaces or traverses a symlink/junction.")
-            ls.PathWorkspaceStatus.from_abs_resolved_path(pathlib.Path(scope_abs_path).resolve(), ls).check_within_workspace_or_raise()
-        else:
-            if matched_folder is None:
-                raise ValueError(f"Path {scope_abs_path} is outside of configured workspaces.")
-            ls.PathWorkspaceStatus.from_abs_resolved_path(pathlib.Path(scope_abs_path).resolve(), ls).check_within_workspace_or_raise()
+        ls.PathWorkspaceStatus.from_abs_resolved_path(pathlib.Path(scope_abs_path).resolve(), ls).check_within_workspace_or_raise()
 
         rel_check = query.scope_relative_path
         if rel_check not in ("", "."):
-            if ls._is_path_within_folder(scope_abs_path, ls.repository_root_path):
-                try:
-                    repo_rel = os.path.relpath(scope_abs_path, ls.repository_root_path)
-                except ValueError:
-                    repo_rel = rel_check
+            repo_rel, outside_repo = self._repo_relative_path(scope_abs_path)
+            if not outside_repo and repo_rel is not None:
                 if repo_rel != "." and ls.is_ignored_path(repo_rel, check_path_for_ignored_dirnames=True):
                     raise ValueError(f"Path is ignored: {query.scope_relative_path}")
-            elif matched_folder is not None:
+            else:
                 try:
-                    ws_rel = os.path.relpath(scope_abs_path, matched_folder)
+                    ws_rel = os.path.relpath(scope_abs_path, resolved_matched_folder)
                 except ValueError:
                     ws_rel = ""
                 if ws_rel and ws_rel != "." and not PathUtils.has_parent_segment(ws_rel):
-                    if ls.is_ignored_path(ws_rel, check_path_for_ignored_dirnames=True, root_path=matched_folder):
+                    if ls.is_ignored_path(ws_rel, check_path_for_ignored_dirnames=True, root_path=resolved_matched_folder):
                         raise ValueError(f"Path is ignored: {query.scope_relative_path}")
 
         scope_uri = pathlib.Path(scope_abs_path).as_uri()
@@ -443,23 +455,43 @@ class MatlabSymbolQuery:
             source_table=source_table,
         )
 
+    def _canonicalize_for_scope(self, path: str) -> str:
+        """Align a path under an OS-symlinked or 8.3-short workspace root to its resolved root."""
+        ls = self._ls
+        if any(ls._is_path_within_folder(path, f) for f in self._all_folders):
+            return path
+        matched, aligned = ls._match_workspace_folder(path)
+        if matched is None:
+            return path
+        resolved_matched = str(pathlib.Path(matched).resolve())
+        try:
+            rel = os.path.relpath(aligned, matched)
+        except ValueError:
+            return aligned
+        if rel == ".":
+            return resolved_matched
+        if not PathUtils.has_parent_segment(rel):
+            return os.path.normpath(os.path.join(resolved_matched, rel))
+        return aligned
+
     def _scope_folder(self, path: str) -> str | None:
         """Find the configured folder that permits this file in the requested view."""
         ls = self._ls
+        canonical_path = self._canonicalize_for_scope(path)
         if self._query.scope_kind == "workspace":
-            return next((f for f in self._indexed_folders if ls._is_path_within_folder(path, f)), None)
+            return next((f for f in self._indexed_folders if ls._is_path_within_folder(canonical_path, f)), None)
 
         scope = self._scope_path
         assert scope is not None
         if self._query.scope_kind == "directory":
-            if not ls._is_path_within_folder(path, scope):
+            if not ls._is_path_within_folder(canonical_path, scope):
                 return None
-        elif ls._norm_platform_path(path) != ls._norm_platform_path(scope):
-            if self._query.view != "logical" or ls._norm_platform_path(os.path.dirname(path)) != ls._norm_platform_path(
+        elif ls._norm_platform_path(canonical_path) != ls._norm_platform_path(scope):
+            if self._query.view != "logical" or ls._norm_platform_path(os.path.dirname(canonical_path)) != ls._norm_platform_path(
                 os.path.dirname(scope)
             ):
                 return None
-        return next((f for f in self._all_folders if ls._is_path_within_folder(path, f)), None)
+        return next((f for f in self._all_folders if ls._is_path_within_folder(canonical_path, f)), None)
 
     def _repo_relative_path(self, abs_path: str) -> tuple[str | None, bool]:
         """Compute repository-relative path accounting for OS-level symlinked repository root ancestors."""
@@ -601,7 +633,7 @@ class MatlabSymbolQuery:
                 continue
             if self._query.scope_kind == "file" and norm_scope_abs is not None:
                 root_uri = decoded.symbol_uri_by_id[rid]
-                root_abs = admitted_sources[root_uri].absolute_path
+                root_abs = self._canonicalize_for_scope(admitted_sources[root_uri].absolute_path)
                 if self._ls._norm_platform_path(root_abs) != norm_scope_abs:
                     dropped_locations.append(DroppedReferenceLocation(uri=root_uri, path=root_abs, reason="outside_repository"))
                     continue

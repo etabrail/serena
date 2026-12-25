@@ -3,14 +3,18 @@
 import json
 import os
 import pickle
+import re
 import socket
 import threading
 import urllib.error
 import urllib.request
 from html import escape
 from typing import TYPE_CHECKING, Any, Self
+from urllib.parse import urlparse
 
-from flask import Flask, Response, redirect, request, send_from_directory
+import yaml
+from filelock import FileLock
+from flask import Flask, Response, abort, redirect, request, send_from_directory
 from pydantic import BaseModel
 from sensai.util import logging
 from sensai.util.pickle import dump_pickle
@@ -20,6 +24,7 @@ from serena.config.serena_config import SerenaConfig, SerenaPaths
 from serena.constants import SERENA_DASHBOARD_DIR, SerenaPorts
 from serena.task_executor import TaskExecutor
 from serena.tools import ReadMemoryTool
+from serena.util.file_system import write_file_atomic
 from serena.util.logging import MemoryLogHandler
 from serena.util.pypi import PyPIPackageInfo
 from serena.util.version import Version
@@ -267,6 +272,18 @@ class SerenaDashboardAPI:
             log.info("Failed to check for newer Serena version on PyPI: %s", e)
 
     def _setup_routes(self) -> None:
+        @self._app.before_request
+        def enforce_same_origin() -> None:
+            # Block cross-site CSRF and cross-origin browser reads/mutations on dashboard routes
+            sec_fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch_site == "cross-site" and (request.method not in ("GET", "HEAD") or request.path == "/get_serena_config"):
+                abort(403)
+            origin = request.headers.get("Origin")
+            if origin is not None:
+                parsed_origin = urlparse(origin)
+                if parsed_origin.scheme not in ("http", "https") or (parsed_origin.netloc or "").lower() != (request.host or "").lower():
+                    abort(403)
+
         @self._app.route("/")
         def redirect_to_dashboard() -> Response:
             return redirect("/dashboard/")  # type: ignore[return-value]
@@ -470,7 +487,7 @@ class SerenaDashboardAPI:
                 return {
                     "status": "success",
                     "was_cancelled": False,
-                    "message": f"Task with id {escape(request_data.get('task_id'))} not found, maybe execution was already finished",
+                    "message": f"Task with id {escape(str(request_cancel_task.task_id))} not found, maybe execution was already finished",
                 }
             except Exception as e:
                 return {"status": "error", "message": str(e), "was_cancelled": False}
@@ -748,6 +765,9 @@ class SerenaDashboardAPI:
 
         return self._agent.execute_task(run, logged=True, name="RenameMemory")
 
+    _AUTH_SECRET_LINE_RE = re.compile(r"^([ \t]*auth_secret\s*:\s*).*$", re.MULTILINE)
+    _REDACTED_AUTH_SECRET = "<redacted>"
+
     def _get_serena_config(self) -> ResponseGetSerenaConfig:
         config_path = self._agent.serena_config.config_file_path
         if config_path is None or not os.path.exists(config_path):
@@ -756,7 +776,9 @@ class SerenaDashboardAPI:
         with open(config_path, encoding="utf-8") as f:
             content = f.read()
 
-        return ResponseGetSerenaConfig(content=content)
+        # Redact auth_secret so browser-side consumers cannot exfiltrate ProjectServer/tray credentials
+        redacted = self._AUTH_SECRET_LINE_RE.sub(rf"\g<1>{self._REDACTED_AUTH_SECRET}", content)
+        return ResponseGetSerenaConfig(content=redacted)
 
     def _save_serena_config(self, request_save_config: RequestSaveSerenaConfig) -> None:
         def run() -> None:
@@ -764,8 +786,26 @@ class SerenaDashboardAPI:
             if config_path is None:
                 raise ValueError("Serena config file path not set")
 
-            with open(config_path, "w", encoding="utf-8") as f:
-                f.write(request_save_config.content)
+            parsed = yaml.safe_load(request_save_config.content)
+            if not isinstance(parsed, dict):
+                raise ValueError("Serena config must be a valid YAML mapping")
+
+            content_to_write = request_save_config.content
+            if parsed.get("auth_secret") == self._REDACTED_AUTH_SECRET:
+                real_secret = self._agent.serena_config.auth_secret
+                if real_secret:
+                    content_to_write = self._AUTH_SECRET_LINE_RE.sub(
+                        lambda m: f"{m.group(1)}{real_secret}",
+                        content_to_write,
+                    )
+
+            with FileLock(f"{config_path}.lock"):
+                write_file_atomic(config_path, content_to_write, encoding="utf-8")
+                if os.name == "posix":
+                    try:
+                        os.chmod(config_path, 0o600)
+                    except OSError:
+                        pass
 
         self._agent.execute_task(run, logged=True, name="SaveSerenaConfig")
 

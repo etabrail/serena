@@ -301,6 +301,7 @@ class LanguageServerInterface(ABC):
         Flag indicating whether the interface is in the process of stopping (or already stopped).
         Exception handlers should check this flag to avoid logging errors that are caused by the interface being stopped.
         """
+        self._transport_closed = False
         self._incoming_messages_queue: Queue[bytes] = Queue()
         self._request_timeout = request_timeout
 
@@ -424,6 +425,8 @@ class LanguageServerInterface(ABC):
         Starts communication with the language server
         """
         self._is_stopping = False
+        with self._response_handlers_lock:
+            self._transport_closed = False
         self._reset_capabilities()
         self._start()
 
@@ -448,7 +451,7 @@ class LanguageServerInterface(ABC):
         try:
             self._stop(timeout)
         finally:
-            self._cancel_pending_requests(LanguageServerTerminatedException("Language server stopped", self.ls_id))
+            self._mark_transport_closed_and_cancel(LanguageServerTerminatedException("Language server stopped", self.ls_id))
             self._reset_capabilities()
 
     @abstractmethod
@@ -539,6 +542,16 @@ class LanguageServerInterface(ABC):
         """
         self._send_payload(make_error_response(request_id, err))
 
+    def _mark_transport_closed_and_cancel(self, exception: Exception) -> None:
+        """Atomically mark the transport closed and fail all pending requests under the response lock."""
+        with self._response_handlers_lock:
+            self._transport_closed = True
+            log.info("Cancelling %d pending language server requests", len(self._pending_requests))
+            for request in self._pending_requests.values():
+                log.info("Cancelling %s", request)
+                request.on_error(exception)
+            self._pending_requests.clear()
+
     def _cancel_pending_requests(self, exception: Exception) -> None:
         """
         Cancel all pending requests by setting their results to an error
@@ -566,6 +579,8 @@ class LanguageServerInterface(ABC):
         log.debug("Starting: %s", request)
 
         with self._response_handlers_lock:
+            if self._transport_closed:
+                raise LanguageServerTerminatedException("Language server transport is closed", self.ls_id)
             self._pending_requests[request_id] = request
 
         reg_id: int | None = None
@@ -777,6 +792,8 @@ class StdioLanguageServer(LanguageServerInterface):
         self._process: ManagedSubprocess[bytes] | None = None
         self._start_independent_lsp_process = start_independent_lsp_process
         self._stdin_lock = threading.Lock()
+        self._stdout_thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
 
     def is_running(self) -> bool:
         return self._process is not None and self._process.poll() is None
@@ -798,16 +815,18 @@ class StdioLanguageServer(LanguageServerInterface):
             raise RuntimeError(f"Process terminated immediately with code {process.returncode}. Error: {error_message}")
 
         # start threads to read stdout and stderr of the process
-        threading.Thread(
+        self._stdout_thread = threading.Thread(
             target=self._read_ls_process_stdout,
             name=f"LSP-stdout-reader:{self.ls_id.get_key()}",
             daemon=True,
-        ).start()
-        threading.Thread(
+        )
+        self._stdout_thread.start()
+        self._stderr_thread = threading.Thread(
             target=self._read_ls_process_stderr,
             name=f"LSP-stderr-reader:{self.ls_id.get_key()}",
             daemon=True,
-        ).start()
+        )
+        self._stderr_thread.start()
 
     def _stop(self, timeout: float) -> None:
         process = self._process
@@ -815,12 +834,18 @@ class StdioLanguageServer(LanguageServerInterface):
             log.debug("Server process is None, cannot shutdown.")
             return
 
+        stdin_closed = False
         try:
-            # send LSP shutdown and close stdin to signal no more input
+            # send LSP shutdown and close stdin to signal no more input (without blocking on a wedged writer)
             try:
                 if self.is_running():
                     self._send_shutdown_in_thread()
-                self._safely_close_pipe(process.stdin)
+                if self._stdin_lock.acquire(blocking=False):
+                    try:
+                        self._safely_close_pipe(process.stdin)
+                        stdin_closed = True
+                    finally:
+                        self._stdin_lock.release()
             except Exception as e:
                 log.debug(f"Exception during graceful shutdown: {e}")
                 # Ignore errors here, we are proceeding to terminate anyway.
@@ -828,8 +853,20 @@ class StdioLanguageServer(LanguageServerInterface):
             process.terminate(timeout=timeout)
         finally:
             self._process = None
-            self._safely_close_pipe(process.stdout)
-            self._safely_close_pipe(process.stderr)
+            if not stdin_closed and self._stdin_lock.acquire(blocking=False):
+                try:
+                    self._safely_close_pipe(process.stdin)
+                finally:
+                    self._stdin_lock.release()
+            # Reader threads own closing stdout/stderr in their own finally blocks so _stop()
+            # never deadlocks on CPython's BufferedReader internal lock while readline() is blocked.
+            for reader_thread, pipe in ((self._stdout_thread, process.stdout), (self._stderr_thread, process.stderr)):
+                if reader_thread is not None:
+                    reader_thread.join(timeout=0.2)
+                    if not reader_thread.is_alive():
+                        self._safely_close_pipe(pipe)
+            self._stdout_thread = None
+            self._stderr_thread = None
 
     @staticmethod
     def _safely_close_pipe(pipe: IO[AnyStr] | None) -> None:
@@ -897,12 +934,17 @@ class StdioLanguageServer(LanguageServerInterface):
             exception = LanguageServerTerminatedException(
                 "Unexpected error while reading stdout from language server process", self.ls_id, cause=e
             )
+        finally:
+            self._safely_close_pipe(stdout)
         log.info("Language server stdout reader thread has terminated")
         if not self._is_stopping:
             if exception is None:
                 exception = LanguageServerTerminatedException("Language server stdout read process terminated unexpectedly", self.ls_id)
             log.error(str(exception))
-            self._cancel_pending_requests(exception)
+            self._mark_transport_closed_and_cancel(exception)
+        else:
+            with self._response_handlers_lock:
+                self._transport_closed = True
 
     def _read_ls_process_stderr(self) -> None:
         """
@@ -925,6 +967,8 @@ class StdioLanguageServer(LanguageServerInterface):
                 log.error("Error while reading stderr from language server process: %s", e, exc_info=e)
         except Exception as e:
             log.error("Error while reading stderr from language server process: %s", e, exc_info=e)
+        finally:
+            self._safely_close_pipe(stderr)
         if not self._is_stopping:
             log.error("Language server stderr reader thread terminated unexpectedly")
         else:
@@ -936,9 +980,9 @@ class StdioLanguageServer(LanguageServerInterface):
         # than the one that was checked.
         process = self._process
         stdin = process.stdin if process else None
-        if not stdin:
+        if not stdin or self._transport_closed:
             if "id" in payload and "method" in payload:
-                self._cancel_pending_requests(LanguageServerTerminatedException("Stdio server is not running", self.ls_id))
+                self._mark_transport_closed_and_cancel(LanguageServerTerminatedException("Stdio server is not running", self.ls_id))
             return
         self._trace("solidlsp", "ls", payload)
         msg = create_message(payload)
@@ -955,7 +999,7 @@ class StdioLanguageServer(LanguageServerInterface):
                 # stranding the just-registered request until its timeout (#2004).
                 # Mirrors TCPLanguageServer.
                 log.error(f"Failed to write to stdin: {e}")
-                self._cancel_pending_requests(LanguageServerTerminatedException("Stdio send error", self.ls_id, cause=e))
+                self._mark_transport_closed_and_cancel(LanguageServerTerminatedException("Stdio send error", self.ls_id, cause=e))
                 return
 
 
@@ -1054,9 +1098,9 @@ class TCPLanguageServer(LanguageServerInterface):
 
     def _send_payload(self, payload: StringDict) -> None:
         sock = self._sock
-        if sock is None:
+        if sock is None or self._transport_closed:
             if "id" in payload and "method" in payload:
-                self._cancel_pending_requests(LanguageServerTerminatedException("TCP server is not connected", self.ls_id))
+                self._mark_transport_closed_and_cancel(LanguageServerTerminatedException("TCP server is not connected", self.ls_id))
             return
         self._trace("solidlsp", "ls", payload)
         data = b"".join(create_message(payload))
@@ -1067,7 +1111,7 @@ class TCPLanguageServer(LanguageServerInterface):
                 log.error("Failed to write to TCP language server: %s", e)
                 self._sock = None
                 self._file = None
-                self._cancel_pending_requests(LanguageServerTerminatedException("TCP send error", self.ls_id, cause=e))
+                self._mark_transport_closed_and_cancel(LanguageServerTerminatedException("TCP send error", self.ls_id, cause=e))
 
     def _read_loop(self) -> None:
         """Read Content-Length-framed LSP messages from the TCP socket and dispatch them."""
@@ -1111,12 +1155,15 @@ class TCPLanguageServer(LanguageServerInterface):
         except Exception as exc:
             exception = LanguageServerTerminatedException("Unexpected error in TCP language server read loop", self.ls_id, cause=exc)
         log.info("TCP language server read loop has terminated")
+        # Clear the socket and mark transport closed BEFORE cancelling pending requests so no
+        # concurrent send_request() can register into _pending_requests after EOF.
+        self._sock = None
+        self._file = None
         if not self._is_stopping:
             if exception is None:
                 exception = LanguageServerTerminatedException("TCP language server read loop terminated unexpectedly", self.ls_id)
             log.error(str(exception))
-            self._cancel_pending_requests(exception)
-            # Clear the socket so is_running() returns False, allowing _ensure_functional_ls
-            # to detect the broken connection and restart the language server.
-            self._sock = None
-            self._file = None
+            self._mark_transport_closed_and_cancel(exception)
+        else:
+            with self._response_handlers_lock:
+                self._transport_closed = True

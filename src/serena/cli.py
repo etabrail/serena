@@ -950,6 +950,7 @@ class ProjectCommands(AutoRegisteringGroup):
         lvl = logging.getLevelNamesMapping()[log_level.upper()]
         logging.configure(level=lvl)
         serena_config = SerenaConfig.from_config_file()
+        serena_config.tool_timeout = timeout
         proj = registered_project.get_project_instance(serena_config=serena_config)
         click.echo(f"Indexing symbols in {proj} …")
         ls_mgr = proj.create_language_server_manager()
@@ -967,6 +968,7 @@ class ProjectCommands(AutoRegisteringGroup):
                 rel_path = project_file.rel_path
                 try:
                     ls = ls_mgr.get_language_server(rel_path)
+                    ls.server.set_request_timeout(timeout)
                     ls.request_document_symbols(rel_path)
                     language_file_counts[ls.ls_id] += 1
                 except Exception as e:

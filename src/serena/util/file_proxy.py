@@ -48,6 +48,7 @@ class LocalProjectFileProxy(FileProxy):
         # local import, because solidlsp imports this module via serena.util.text_utils
         from solidlsp.ls_utils import FileUtils
 
+        self._project.validate_relative_path(self._relative_path)
         abs_path = os.path.join(self._project.project_root, self._relative_path)
         return FileUtils.read_file(abs_path, encoding=self._project.project_config.encoding)
 
