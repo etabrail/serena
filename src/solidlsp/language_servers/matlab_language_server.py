@@ -287,8 +287,11 @@ class MatlabLanguageServer(SolidLanguageServer):
             raw_script = self._custom_settings.get("server_script")
             if not isinstance(raw_script, str) or not raw_script.strip():
                 raise ValueError(
-                    "MATLAB language server requires 'ls_specific_settings.matlab.server_script' to be set to the "
-                    "absolute path of the built maintained MATLAB Language Server entry script (e.g. out/index.js)."
+                    "MATLAB language server requires 'ls_specific_settings.matlab.server_script' in "
+                    "~/.serena/serena_config.yml (or .serena/project.yml) to point to the absolute path of a "
+                    f"built MATLAB Language Server entry script supporting Analysis Protocol v{MATLAB_ANALYSIS_PROTOCOL_VERSION} "
+                    "(run `npm run package` in the MATLAB-language-server checkout, then point to out/index.js). "
+                    "See docs/03-special-guides/matlab_quickstart.md for setup instructions."
                 )
             expanded_script = os.path.expanduser(raw_script)
             if not os.path.isabs(expanded_script):

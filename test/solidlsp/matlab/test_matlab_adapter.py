@@ -144,7 +144,7 @@ def test_matlab_dependency_provider_rejects_invalid_and_obsolete_settings(monkey
     monkeypatch.setattr("solidlsp.language_servers.matlab_language_server.shutil.which", lambda _name: None)
 
     invalid_cases: list[tuple[Any, str]] = [
-        ({}, "server_script"),
+        ({}, r"server_script.*serena_config\.yml.*matlab_quickstart\.md"),
         ({"server_script": ""}, "server_script"),
         ({"server_script": "   "}, "server_script"),
         ({"server_script": 123}, "server_script"),

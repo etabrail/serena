@@ -134,7 +134,10 @@ Some languages require additional installations or setup steps, as noted.
   supporting Analysis Protocol v55; provides authoritative workspace symbols, references, implementations, type hierarchy,
   outgoing calls, cross-file struct field-path/shape analysis with opt-in contract auditing and `arguments` block support,
   transactional rename/safe-delete, canonical `formatCode.m` formatting, MLINT quick-fixes, and static test-impact selection.
-  See [MATLAB configuration](../02-usage/050_configuration.md#matlab) and [MATLAB pair guide](../03-special-guides/matlab_pair.md).)
+  See [MATLAB configuration](../02-usage/050_configuration.md#matlab) and the
+  [MATLAB quickstart guide](../03-special-guides/matlab_quickstart.md)
+  (for internal Windows release staging and qualification, see
+  [MATLAB pair staging & qualification](../03-special-guides/matlab_pair.md)).)
 * **mSL** (mIRC Scripting Language)  
   (auto-installed; no external dependencies required — uses a custom pygls-based LSP server shipped with Serena;
   supports document symbols, workspace symbols, references, and go-to-definition for aliases, events, menus, dialogs, and CTCP handlers in `.mrc` files)

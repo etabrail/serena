@@ -2,7 +2,6 @@
 
 import collections
 import glob
-import json
 import os
 import shutil
 import signal
@@ -12,6 +11,7 @@ import tempfile
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from functools import partial
 from logging import Logger
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -1074,10 +1074,9 @@ class ProjectCommands(AutoRegisteringGroup):
 
         :param project: path to the project directory, defaults to the current working directory.
         """
-        # NOTE: completely written by Claude Code, only functionality was reviewed, not implementation
         from serena.agent import SerenaAgent
         from serena.project import Project
-        from serena.repl.api.lsp_api import LspApi
+        from serena.repl.api.lsp_api import LspApi, LspSymbolCollection
 
         logging.configure(level=logging.INFO)
         project_path = os.path.abspath(project)
@@ -1085,7 +1084,7 @@ class ProjectCommands(AutoRegisteringGroup):
         serena_config.set_builtin_language_backend(BuiltinLanguageBackend.LSP)
         proj = Project.load(project_path, serena_config=serena_config)
 
-        # Create log file with timestamp
+        # create log file with timestamp
         timestamp = datetime_tag()
         log_dir = os.path.join(project_path, ".serena", "logs", "health-checks")
         os.makedirs(log_dir, exist_ok=True)
@@ -1093,50 +1092,70 @@ class ProjectCommands(AutoRegisteringGroup):
 
         # the check's verdict: the explanation of the failure, or None if the check passed (see below)
         failure_reason: str | None = None
+        agent: SerenaAgent | None = None
 
         with FileLoggerContext(log_file, append=False, enabled=True):
             log.info("Starting health check for project: %s", project_path)
 
             try:
-                # Create SerenaAgent with dashboard disabled
+                # create agent with dashboard disabled
                 log.info("Creating SerenaAgent with disabled dashboard...")
-
                 agent = SerenaAgent(project=project_path, serena_config=serena_config)
                 log.info("SerenaAgent created successfully")
 
-                # Find first non-empty file that can be analyzed
+                # gather readable non-empty source files, preferring files larger than 1000 bytes first
                 log.info("Searching for analyzable files...")
                 files = proj.gather_source_files()
-                target_rel_path = None
-
+                large_candidates: list[str] = []
+                small_candidates: list[str] = []
                 for source_file in files:
                     try:
-                        full_path = source_file.dir_entry.path
-                        if os.path.getsize(full_path) > 1000:
-                            target_rel_path = source_file.rel_path
-                            log.info("Found analyzable file: %s", target_rel_path)
-                            break
-                    except (OSError, FileNotFoundError):
+                        file_size = os.path.getsize(source_file.dir_entry.path)
+                    except OSError:
                         continue
+                    if file_size > 1000:
+                        large_candidates.append(source_file.rel_path)
+                    elif file_size > 0:
+                        small_candidates.append(source_file.rel_path)
 
-                if not target_rel_path:
+                candidates = large_candidates + small_candidates
+                if not candidates:
                     raise ProjectCommands._HealthCheckFailure("No analyzable files found")
 
                 api = LspApi(agent)
 
-                # Test 1: symbols overview
-                log.info("Testing get_symbols_overview on file: %s", target_rel_path)
-                overview = agent.execute_task(lambda: api.get_symbols_overview(target_rel_path))
-                log.info(f"get_symbols_overview returned: {overview.represent()}")
+                # test 1: find the first candidate file that yields symbols in get_symbols_overview
+                max_analyzed_candidates = 10
+                max_total_probes = 100
+                analyzed_candidates = 0
+                probed_candidates = 0
+                target_rel_path: str | None = None
+                overview: LspSymbolCollection | None = None
+                for candidate_rel_path in candidates[:max_total_probes]:
+                    probed_candidates += 1
+                    log.info("Testing get_symbols_overview on file: %s", candidate_rel_path)
+                    candidate_overview = agent.execute_task(partial(api.get_symbols_overview, candidate_rel_path))
+                    log.info("get_symbols_overview returned: %s", candidate_overview.represent())
+                    if len(candidate_overview) > 0:
+                        target_rel_path = candidate_rel_path
+                        overview = candidate_overview
+                        break
+                    # do not burn the analyzed-file budget on non-indexed/unsupported files (e.g. MATLAB .mlx/.mlapp)
+                    query_result = getattr(candidate_overview, "query_result", None)
+                    coverage = getattr(query_result, "coverage", None)
+                    if getattr(coverage, "status", None) != "unsupported":
+                        analyzed_candidates += 1
+                        if analyzed_candidates >= max_analyzed_candidates:
+                            break
 
-                if len(overview) == 0:
-                    raise ProjectCommands._HealthCheckFailure(f"No symbols found in target file {target_rel_path}")
+                if target_rel_path is None or overview is None:
+                    raise ProjectCommands._HealthCheckFailure(
+                        f"No symbols found in analyzed source files (probed {probed_candidates} file(s))"
+                    )
 
-                # Extract suitable symbol (prefer class or function over variables)
+                # select a representative symbol, preferring classes and functions over variables
                 preferred_kinds = {SymbolKind.Class, SymbolKind.Function, SymbolKind.Method, SymbolKind.Constructor}
                 selected_symbol = next((s for s in overview.symbols if s.symbol_kind in preferred_kinds), None)
-
-                # If no preferred symbol found, use first available
                 if selected_symbol is None:
                     selected_symbol = overview.symbols[0]
                     log.info("No class or function found, using first available symbol")
@@ -1144,16 +1163,15 @@ class ProjectCommands(AutoRegisteringGroup):
                 symbol_name = selected_symbol.name
                 log.info("Using symbol for testing: %s (kind: %s)", symbol_name, selected_symbol.symbol_kind_name)
 
-                # Test 2: find_symbol
+                # test 2: look up the selected symbol with find_symbol and verify non-empty matches
                 log.info("Testing find_symbol for symbol: %s", symbol_name)
-                with LspApi.find_symbol_dict_grouper_.disabled_context():
-                    find_symbol_result = agent.execute_task(
-                        lambda: api.find_symbol(symbol_name, relative_path=target_rel_path, include_body=True).represent()
-                    )
-                find_symbol_data = json.loads(find_symbol_result)
-                log.info("find_symbol found %d matches for symbol %s", len(find_symbol_data), symbol_name)
-                if not find_symbol_data:
-                    raise ProjectCommands._HealthCheckFailure("FindSymbolTool returned no results")
+                find_symbol_result = agent.execute_task(
+                    partial(api.find_symbol, symbol_name, relative_path=target_rel_path, include_body=True)
+                )
+                log.info("find_symbol returned: %s", find_symbol_result.represent())
+                log.info("find_symbol found %d matches for symbol %s", len(find_symbol_result), symbol_name)
+                if len(find_symbol_result) == 0:
+                    raise ProjectCommands._HealthCheckFailure(f"find_symbol returned no results for symbol {symbol_name}")
 
                 log.info("Health check completed successfully")
 
@@ -1164,6 +1182,11 @@ class ProjectCommands(AutoRegisteringGroup):
                 failure_reason = str(e)
 
             finally:
+                try:
+                    if agent is not None:
+                        agent.on_shutdown()
+                except Exception:
+                    log.exception("Failed to shut down SerenaAgent cleanly during health check")
                 click.echo(f"Log saved to: {log_file}")
 
         # the verdict is reported outside the checked region, so that a failure to write the report

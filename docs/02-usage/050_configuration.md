@@ -1005,8 +1005,9 @@ Rename refusals report caller-site captures as `RenameSiteConflict` (`site_confl
 Both peers require Node.js `>=26.0.0`; Serena verifies `node --version` before launching the server and rejects older releases.
 Update both checkouts together and run `npm run package` in the server checkout.
 Set `server_script` to the absolute path of the resulting `out/index.js`.
-The command `serena project download-ls-dependencies matlab` checks the configuration and prerequisites.
+The command `serena download-ls-dependencies matlab` validates `server_script`, Node.js `>=26.0.0`, and MATLAB installation discovery without downloading a server binary; run `serena project health-check` inside your MATLAB project to verify end-to-end symbol discovery.
 Serena does not discover installed VS Code extensions or download VSIX packages.
+For step-by-step setup and capability usage, see the [MATLAB Quickstart Guide](../03-special-guides/matlab_quickstart.md).
 
 Symbol searches and file overviews expose `result.coverage` in the Python retrieval API.
 In the REPL, use `collection.query_result.coverage`.

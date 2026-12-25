@@ -1,4 +1,7 @@
-# Run a verified MATLAB pair on Windows
+# MATLAB Pair Staging & Internal Qualification (Windows)
+
+> For general, repository-agnostic MATLAB setup, configuration, and capability usage, see the [MATLAB Quickstart Guide](matlab_quickstart.md).
+> This guide documents internal Windows release staging (`stage_matlab_pair.py`), selector management, and qualification against private pilot repositories.
 
 Use a clean client checkout and the matching MATLAB-language-server fork.
 Install Git, uv, Python 3.13 and Node.js 26 with npm.
@@ -294,51 +297,13 @@ The driver checks scripted actions. It does not certify autonomous tool selectio
 
 ### Require complete coverage
 
-Set `require_complete=True` on `find_symbol`, `find_referencing_symbols`,
-`find_implementations`, `find_outgoing_calls`, `find_field_path_usages`,
-`get_struct_shape`, and `find_impacted_tests` for required queries. MCP tools and `s.lsp` use the
-same check. For example, the following query requests the callers of the
-local cache helper.
+See [Fail-closed completeness](matlab_quickstart.md#fail-closed-completeness) in the MATLAB Quickstart Guide for the full list of coverage-aware tools and recovery policy. In internal qualification runs, every required query must pass with `require_complete=True` before editing, and if synchronization fails after a commit, reopen the session and inspect the changed files before taking further action.
 
-```python
-refs = s.lsp.find_referencing_symbols(
-    name_path="findKeyIndex",
-    relative_path="matlab/src/+aa/+internal/cache.m",
-    require_complete=True,
-)
-```
+### Phase 2 & Phase 3 capability qualification on staged candidates
 
-The check uses the typed analysis result before formatting it.
-It rejects partial and unsupported analysis.
-For structure queries it also rejects depth and field limits.
-The check applies to the requested scope. A successful file search cannot
-establish workspace coverage. A shorter display can omit sites from a complete
-analysis. Retrieve the necessary sites before editing.
+See [Capabilities](matlab_quickstart.md#capabilities) for the full Phase 2 & Phase 3 feature list (and cross-language LSP 3.17 Call Hierarchy support for `find_outgoing_calls` on non-MATLAB servers, which returns `status="partial"` so `require_complete=True` fails closed).
 
-On `IncompleteCoverageError`, stop the dependent operation.
-Repeat the original query without the flag only to diagnose the limitation.
-Keep its scope intact. Resume only after a complete result on the current
-source. Respect rename and deletion refusals. Do not substitute a text edit.
-After a write, inspect the diff and repeat the required queries on the new state.
-If synchronization fails after a commit, reopen the session and inspect the
-changed files before taking any further action.
-
-The flag defaults to false for existing clients. It provides a query check.
-It does not lock independent editing tools or shell access.
-
-### Phase 2 & Phase 3 capabilities and public qualification
-
-Beyond core navigation and refactoring, the verified MATLAB pair (Protocol v55) supports:
-
-- **Class & Type Hierarchy (`find_type_hierarchy` / `lsp.find_type_hierarchy`, enabled by default):** direct supertypes and legal direct subtypes respecting `Sealed` and `AllowedSubclasses`.
-- **Modern `arguments` block analysis:** `arguments (Output)` return-type inference for outgoing calls and receiver resolution, plus `arguments` Name-Value struct parameters (`Name=Value`, omitted optional positional arguments, `arguments (Repeating)`, and `struct(a=1)`).
-- **Snapshot-keyed field-graph caching:** repeat and cross-file `find_field_path_usages` / `get_struct_shape` queries on an unchanged workspace snapshot reuse the frozen field solve.
-- **Opt-in struct contract auditing (`get_struct_shape(..., audit_contract=True)`):** closed-world reporting of `missing_required_field`, `unchecked_conditional_read`, and opt-in `dead_write` (`include_dead_writes=True`) while abstaining soundly on partial or depth-truncated subtrees.
-- **Canonical formatting and transactional code actions (`format_file`, `get_code_actions`, `apply_code_action` / `lsp.*`, enabled by default):** MATLAB `formatCode.m` formatting with CRLF and single UTF-8 BOM preservation, plus live MLINT `(CAN FIX)` quick-fixes with dry-run previews and TOCTOU verification.
-- **Process-isolated static test-impact selection (`find_impacted_tests` / `lsp.find_impacted_tests`, enabled by default):** server-owned MATLAB test classification and bounded reverse caller/subtype traversal (`matlab/resolveTestImpact`) across `matlab.unittest.TestCase`/`matlab.perftest.TestCase`/`matlab.uitest.TestCase` classes/methods/parameters and confirmed `functiontests` suites (plus generic traversal for Python/JS/TS/Go/Rust), emitting a process-isolated `matlab -batch "assertSuccess(runtests(...))"` command without executing user tests inside the LSP MVM. On authoritative MATLAB workspaces, clean traversals return `status="complete"`; on non-authoritative LSP backends or when dynamic/config/fixture/script/untracked gaps exist, `status="partial"` is returned so `require_complete=True` fails closed.
-- **Cross-language LSP 3.17 Call Hierarchy:** `find_outgoing_calls` also works on non-MATLAB LSP 3.17 servers that implement `textDocument/prepareCallHierarchy` (e.g. Python `pyright`, TypeScript, Rust, Go, Java, C++, C#, Swift, Kotlin, Haskell) as best-effort (`status="partial"`, failing closed when `require_complete=True`).
-
-To qualify all Phase 2 & Phase 3 capabilities on any machine without private repositories, run:
+To qualify all Phase 2 & Phase 3 capabilities on a staged candidate without private repositories, run:
 
 ```powershell
 & $python scripts\qualify_matlab_capabilities.py --candidate $name --output "$pair\capabilities"

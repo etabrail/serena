@@ -1,0 +1,120 @@
+# MATLAB Quickstart Guide
+
+Serena integrates with MATLAB through a matched [MATLAB Language Server](https://github.com/etabrail/MATLAB-language-server) implementing **MATLAB Analysis Protocol v55** (`experimental.matlabAnalysisProtocol: { "version": 55 }`).
+
+For detailed protocol settings and refusal/coverage semantics, see [MATLAB configuration](../02-usage/050_configuration.md#matlab). For internal Windows release staging and private benchmark qualification, see [MATLAB Pair Staging & Internal Qualification](matlab_pair.md).
+
+## Prerequisites
+
+- **MATLAB R2021b or later** installed and licensed locally (R2024a+ recommended for modern `arguments` blocks and class metadata).
+- **Node.js `>=26.0.0`** on `PATH` (both Serena and the server reject Node.js 25 and earlier).
+- **Python 3.11–3.14** (or `uv`) with Serena installed.
+- **Matching MATLAB Language Server checkout** built for Analysis Protocol v55.
+
+## 1. Build the MATLAB Language Server
+
+Clone and package the matching server checkout:
+
+```bash
+git clone https://github.com/etabrail/MATLAB-language-server.git
+cd MATLAB-language-server
+npm ci
+npm run package
+```
+
+This produces `out/index.js`, which runs alongside the checkout's `matlab/` helper directory and `node_modules/` (`chokidar`).
+
+To verify the production bundle against your local MATLAB installation before wiring up Serena:
+
+```bash
+# Set MATLAB_PATH if `matlab` is not already on PATH
+node build/checkBundle.cjs --live
+```
+
+A healthy build prints `Bundle OK, protocol v55, ...`.
+
+## 2. Configure Serena
+
+Add `ls_specific_settings.matlab` to your global `~/.serena/serena_config.yml` so it applies across all MATLAB repositories and git worktrees:
+
+```yaml
+ls_specific_settings:
+  matlab:
+    server_script: /absolute/path/to/MATLAB-language-server/out/index.js
+    # matlab_path: /path/to/MATLAB   # optional; overrides MATLAB_PATH and PATH discovery
+    index_workspace: true
+```
+
+On Windows, use forward slashes or escaped backslashes (for example `C:/path/to/MATLAB-language-server/out/index.js`).
+
+> **Note:** Setting `ls_specific_settings.matlab` inside a repository's `.serena/project.yml` replaces the global `matlab` block wholesale rather than merging keys, so any project-level override must repeat `server_script`.
+
+## 3. Validate setup and run a health check
+
+Verify prerequisites and configuration without starting a full MCP session:
+
+```bash
+serena download-ls-dependencies matlab
+```
+
+This checks `server_script`, Node.js `>=26.0.0`, and MATLAB installation discovery (Serena does not download or discover VS Code MATLAB extensions).
+
+Then register your MATLAB repository and run the end-to-end health check:
+
+```bash
+cd /path/to/your-matlab-project
+serena project create --language matlab
+serena project health-check
+```
+
+## Choosing an MCP interface (`tools` vs `REPL`)
+
+- **`tools` interface (default):** Exposes individual MCP tools and enforces strict read-only / mode-level tool filtering.
+- **`REPL` interface (`--agent-interface REPL`):** Exposes `initial_instructions` and `serena_repl` (`s.lsp.*`), reducing upfront tool-schema overhead by ~10x and allowing Python-side batching/filtering of large reference or struct-shape results. Per [Security](../02-usage/070_security.md), REPL restrictions are steering-only and do not sandbox Python privileges; use `tools` or OS/container isolation when strict read-only confinement is required.
+
+### Operational expectations
+
+- **Cold startup:** Expect ~10–15 seconds on first connection while the local MATLAB engine (MVM) starts and attaches. If your MCP client uses a short startup timeout, raise it (for example `MCP_TIMEOUT`).
+- **Memory footprint:** Each live Serena MATLAB session spawns a local MATLAB backend (~2+ GiB RSS). Keep concurrent MATLAB sessions bounded on developer laptops and use separate sessions for repositories that share `+package` names.
+
+## Capabilities
+
+All Phase 2 and Phase 3 semantic tools are enabled by default in both `tools` and `REPL` (`s.lsp.*`):
+
+- **Authoritative symbol catalog (`find_symbol`, `get_symbols_overview`):** Supports `+package` and `@Class` dotted selectors (for example `pkg.Class.method` or `pkg.fn/localHelper`), source-revision SHA-256 verification, and explicit coverage diagnostics.
+- **Navigation & type hierarchy (`find_declaration`, `find_referencing_symbols`, `find_implementations`, `find_type_hierarchy`, `find_outgoing_calls`):** Classifies reference roles (`declaration`, `identifier`, `import`, `metaclass`, `string_dispatch`, `run_script`), enforces MATLAB `Sealed` and `AllowedSubclasses`, infers `arguments (Output)` return types, and resolves verified external files, class metadata, and MATLAB built-ins (with `include_info=True` help enrichment).
+- **Cross-file struct dataflow (`find_field_path_usages`, `get_struct_shape`):** Traces producers, readers, and `isfield` guards across functions, `arguments` Name-Value blocks, and persistent caches with snapshot-keyed caching and opt-in closed-world contract auditing (`audit_contract=True`, `include_dead_writes=True`).
+- **Transactional refactoring (`rename_symbol`, `safe_delete_symbol`):** Plans edits against server-owned file-hash and directory-tree inventories, supports primary-function file moves and `@Class` folder renames, catches MATLAB shadowing conflicts before modifying disk, and fails closed if files change between planning and apply.
+- **Diagnostics, formatting, and quick-fixes (`get_diagnostics_for_file`, `get_diagnostics_for_symbol`, `format_file`, `get_code_actions`, `apply_code_action`):** Authoritative pull diagnostics, canonical `formatCode.m` formatting preserving CRLF and UTF-8 BOM, and TOCTOU-checked MLINT `(CAN FIX)` quick-fixes with dry-run previews.
+- **Process-isolated static test-impact selection (`find_impacted_tests`):** Classifies `matlab.unittest.TestCase` / `perftest` / `uitest` classes and `functiontests` suites and traces reverse callers/subtypes (including `from_git_diff=True`), returning a `matlab -batch "assertSuccess(runtests(...))"` command without executing user tests inside the LSP MVM.
+
+## Fail-closed completeness
+
+Pass `require_complete=True` on safety-critical queries across all seven coverage-aware tools:
+`find_symbol`, `find_referencing_symbols`, `find_implementations`, `find_outgoing_calls`, `find_field_path_usages`, `get_struct_shape`, and `find_impacted_tests`.
+
+```python
+refs = s.lsp.find_referencing_symbols(
+    name_path="computeGain",
+    relative_path="src/+signal/computeGain.m",
+    require_complete=True,
+)
+```
+
+- `require_complete=True` validates the typed analysis result before formatting and raises `IncompleteCoverageError` on `partial` or `unsupported` coverage (and on depth or field truncation for struct queries).
+- On `IncompleteCoverageError`, stop the dependent edit and re-run without `require_complete=True` only to inspect the limitation (`failed_files`, `skipped_files`, `unresolved_candidates`, or truncation diagnostics).
+- Respect `rename_symbol` and `safe_delete_symbol` refusals rather than falling back to blind text replacements.
+- `require_complete` defaults to `False` for backward compatibility and applies only to the requested scope (a file-scoped query cannot prove workspace completeness).
+
+## Self-check capability qualification
+
+To verify all Phase 2 and Phase 3 capabilities end-to-end against a self-contained synthetic workspace on your machine (no private repositories required), run from a Serena checkout using `uv run python` (or the Python executable inside the virtual environment where `serena` is installed):
+
+```bash
+uv run python scripts/qualify_matlab_capabilities.py \
+  --server /path/to/MATLAB-language-server \
+  --matlab "$MATLAB_PATH" \
+  --output tmp/cap-qual
+```
+
+This exercises both `tools` and `REPL` interfaces against live MATLAB and writes a structured summary under `tmp/cap-qual`.

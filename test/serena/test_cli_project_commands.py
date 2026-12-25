@@ -389,6 +389,185 @@ class TestFindProjectRoot:
             os.chdir(original_cwd)
 
 
+class TestProjectHealthCheck:
+    """Tests for 'project health-check' command."""
+
+    def test_health_check_succeeds_on_small_project_and_shuts_down_agent(
+        self, cli_runner, temp_project_dir_with_python_file, monkeypatch
+    ) -> None:
+        from serena.agent import SerenaAgent
+
+        create_result = cli_runner.invoke(ProjectCommands.create, [temp_project_dir_with_python_file, "--language", "python"])
+        assert create_result.exit_code == 0, create_result.output
+
+        shutdown_calls = 0
+        original_on_shutdown = SerenaAgent.on_shutdown
+
+        def tracking_on_shutdown(self, timeout: float = 2.0) -> None:
+            nonlocal shutdown_calls
+            shutdown_calls += 1
+            original_on_shutdown(self, timeout=timeout)
+
+        monkeypatch.setattr(SerenaAgent, "on_shutdown", tracking_on_shutdown)
+
+        result = cli_runner.invoke(ProjectCommands.health_check, [temp_project_dir_with_python_file])
+        assert result.exit_code == 0, result.output
+        assert "Health check passed" in result.output
+        assert shutdown_calls >= 1
+
+    def test_health_check_handles_warning_prefixed_find_symbol_and_skips_symbolless_files(
+        self, cli_runner, temp_project_dir, monkeypatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        from solidlsp.ls_types import SymbolKind
+
+        Path(temp_project_dir, "comments_only.py").write_text("# " + ("comment " * 200) + "\n", encoding="utf-8")
+        Path(temp_project_dir, "small_fn.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+        create_result = cli_runner.invoke(ProjectCommands.create, [temp_project_dir, "--language", "python"])
+        assert create_result.exit_code == 0, create_result.output
+
+        shutdown_calls = 0
+
+        class _StubCollection:
+            def __init__(self, symbols: list[SimpleNamespace], rendered: str) -> None:
+                self.symbols = symbols
+                self._rendered = rendered
+
+            def __len__(self) -> int:
+                return len(self.symbols)
+
+            def represent(self) -> str:
+                return self._rendered
+
+        class _StubAgent:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def execute_task(self, task):
+                return task()
+
+            def on_shutdown(self, timeout: float = 2.0) -> None:
+                nonlocal shutdown_calls
+                shutdown_calls += 1
+
+        class _StubLspApi:
+            def __init__(self, _agent) -> None:
+                pass
+
+            def get_symbols_overview(self, relative_path: str) -> _StubCollection:
+                if relative_path.endswith("comments_only.py"):
+                    return _StubCollection([], "[]")
+                sym = SimpleNamespace(name="greet", symbol_kind=SymbolKind.Function, symbol_kind_name="Function")
+                return _StubCollection([sym], '[{"name": "greet"}]')
+
+            def find_symbol(self, name_path_pattern: str, relative_path: str = "", include_body: bool = False) -> _StubCollection:
+                sym = SimpleNamespace(name=name_path_pattern, symbol_kind=SymbolKind.Function, symbol_kind_name="Function")
+                # Simulates a partial-coverage warning line prepended before the JSON payload
+                return _StubCollection(
+                    [sym],
+                    'WARNING: Symbol results are partial (scope: file)\n[{"name": "greet"}]',
+                )
+
+        monkeypatch.setattr("serena.agent.SerenaAgent", _StubAgent)
+        monkeypatch.setattr("serena.repl.api.lsp_api.LspApi", _StubLspApi)
+
+        result = cli_runner.invoke(ProjectCommands.health_check, [temp_project_dir])
+        assert result.exit_code == 0, result.output
+        assert "Health check passed" in result.output
+        assert shutdown_calls == 1
+
+    def test_health_check_skips_many_unsupported_files_before_valid_source(self, cli_runner, temp_project_dir, monkeypatch) -> None:
+        from types import SimpleNamespace
+
+        from solidlsp.ls_types import SymbolKind
+
+        for idx in range(12):
+            Path(temp_project_dir, f"a_unsupported_{idx:02d}.py").write_text("# " + ("x" * 1200) + "\n", encoding="utf-8")
+        Path(temp_project_dir, "z_valid.py").write_text("def compute():\n    return 42\n", encoding="utf-8")
+        create_result = cli_runner.invoke(ProjectCommands.create, [temp_project_dir, "--language", "python"])
+        assert create_result.exit_code == 0, create_result.output
+
+        shutdown_calls = 0
+
+        class _StubCollection:
+            def __init__(self, symbols: list[SimpleNamespace], rendered: str, coverage_status: str = "complete") -> None:
+                self.symbols = symbols
+                self._rendered = rendered
+                self.query_result = SimpleNamespace(coverage=SimpleNamespace(status=coverage_status))
+
+            def __len__(self) -> int:
+                return len(self.symbols)
+
+            def represent(self) -> str:
+                return self._rendered
+
+        class _StubAgent:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def execute_task(self, task):
+                return task()
+
+            def on_shutdown(self, timeout: float = 2.0) -> None:
+                nonlocal shutdown_calls
+                shutdown_calls += 1
+
+        class _StubLspApi:
+            def __init__(self, _agent) -> None:
+                pass
+
+            def get_symbols_overview(self, relative_path: str) -> _StubCollection:
+                if "unsupported_" in relative_path:
+                    return _StubCollection([], "[]", coverage_status="unsupported")
+                sym = SimpleNamespace(name="compute", symbol_kind=SymbolKind.Function, symbol_kind_name="Function")
+                return _StubCollection([sym], '[{"name": "compute"}]')
+
+            def find_symbol(self, name_path_pattern: str, relative_path: str = "", include_body: bool = False) -> _StubCollection:
+                sym = SimpleNamespace(name=name_path_pattern, symbol_kind=SymbolKind.Function, symbol_kind_name="Function")
+                return _StubCollection([sym], '[{"name": "compute"}]')
+
+        monkeypatch.setattr("serena.agent.SerenaAgent", _StubAgent)
+        monkeypatch.setattr("serena.repl.api.lsp_api.LspApi", _StubLspApi)
+
+        result = cli_runner.invoke(ProjectCommands.health_check, [temp_project_dir])
+        assert result.exit_code == 0, result.output
+        assert "Health check passed" in result.output
+        assert shutdown_calls == 1
+
+    def test_health_check_shuts_down_agent_on_failure(self, cli_runner, temp_project_dir_with_python_file, monkeypatch) -> None:
+        create_result = cli_runner.invoke(ProjectCommands.create, [temp_project_dir_with_python_file, "--language", "python"])
+        assert create_result.exit_code == 0, create_result.output
+
+        shutdown_calls = 0
+
+        class _StubAgent:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def execute_task(self, task):
+                return task()
+
+            def on_shutdown(self, timeout: float = 2.0) -> None:
+                nonlocal shutdown_calls
+                shutdown_calls += 1
+
+        class _FailingLspApi:
+            def __init__(self, _agent) -> None:
+                pass
+
+            def get_symbols_overview(self, _relative_path: str):
+                raise RuntimeError("language server unavailable")
+
+        monkeypatch.setattr("serena.agent.SerenaAgent", _StubAgent)
+        monkeypatch.setattr("serena.repl.api.lsp_api.LspApi", _FailingLspApi)
+
+        result = cli_runner.invoke(ProjectCommands.health_check, [temp_project_dir_with_python_file])
+        assert result.exit_code == 1
+        assert "Health check failed: language server unavailable" in result.output
+        assert shutdown_calls == 1
+
+
 class TestProjectFromCwdMutualExclusivity:
     """Tests for --project-from-cwd mutual exclusivity."""
 

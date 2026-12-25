@@ -137,31 +137,37 @@ Given its large scope, Serena adapts to your needs by offering a multi-layered c
 Serena's retrieval tools allow agents to explore codebases at the symbol level, understanding structure and relationships
 without reading entire files.
 
-| Capability                       | Language Servers | JetBrains Plugin |
-|----------------------------------|------------------|------------------|
-| find symbol                      | yes              | yes              |
-| symbol overview (file outline)   | yes              | yes              |
-| find referencing symbols         | yes              | yes              |
-| search in project dependencies   | --               | yes              |
-| type hierarchy                   | --               | yes              |
-| find declaration                 | yes*             | yes              |
-| find implementations             | yes**            | yes              |
-| query external projects          | yes              | yes              |
-| diagnostics/inspections          | yes              | yes              |
+| Capability                         | Language Servers | JetBrains Plugin |
+|------------------------------------|------------------|------------------|
+| find symbol                        | yes              | yes              |
+| symbol overview (file outline)     | yes              | yes              |
+| find referencing symbols           | yes              | yes              |
+| search in project dependencies     | --               | yes              |
+| type hierarchy                     | yes**            | yes              |
+| find declaration                   | yes*             | yes              |
+| find implementations               | yes**            | yes              |
+| find outgoing calls                | yes**            | --               |
+| field-path usages & struct shape   | yes**            | --               |
+| static test-impact selection       | yes**            | --               |
+| inspect code actions (quick fixes) | yes**            | --               |
+| query external projects            | yes              | yes              |
+| diagnostics/inspections            | yes              | yes              |
 
-*: Will generally not work for declarations in external dependencies. <br>
+*: Will generally not work for declarations in external dependencies (MATLAB resolves verified external files, class metadata, and built-ins). <br>
 **: Only available for some languages, limited by the language server functionality.
 
 ### Refactoring
 
 Without precise refactoring tools, agents are forced to resort to unreliable and expensive search and replace operations.
 
-| Capability                                | Language Servers   | JetBrains Plugin                  |
-|-------------------------------------------|--------------------|-----------------------------------|
-| rename                                    | yes (only symbols) | yes (symbols, files, directories) |
-| move (symbol, file, directory)            | --                 | yes                               |
-| inline                                    | --                 | yes                               |
-| propagate deletions (remove unused code)  | --                 | yes                               |
+| Capability                                | Language Servers                 | JetBrains Plugin                  |
+|-------------------------------------------|----------------------------------|-----------------------------------|
+| rename                                    | yes (symbols; files/folders**)   | yes (symbols, files, directories) |
+| format file                               | yes**                            | --                                |
+| apply code action / quick fix             | yes**                            | --                                |
+| move (symbol, file, directory)            | --                               | yes                               |
+| inline                                    | --                               | yes                               |
+| propagate deletions (remove unused code)  | --                               | yes                               |
 
 ### Symbolic Editing
 
