@@ -18,7 +18,9 @@ import pytest
 from serena.repl.api.lsp_api import LspApi, LspSymbolCollection
 from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
+from solidlsp.ls_utils import PathUtils
 from solidlsp.settings import SolidLSPSettings
+from test.solidlsp.matlab.contract_stdio import resolve_paired_stdio_server
 from test.solidlsp.matlab.test_matlab_navigation_contract import _make_script_code_info
 
 
@@ -149,13 +151,8 @@ def test_runtime_matlab_symbol_coverage(tmp_path: Path, failed: tuple[str, ...],
 
 
 def test_runtime_matlab_non_m_file_query_unsupported(tmp_path: Path) -> None:
-    """Reject .mlx and .mlapp file overviews as unsupported without indexing or degrading .m queries."""
-    script = os.environ.get("SERENA_TEST_MATLAB_SERVER_SCRIPT")
-    if script is None:
-        pytest.skip("SERENA_TEST_MATLAB_SERVER_SCRIPT is not set")
-    server_repo = Path(script).resolve().parent.parent
-    harness = server_repo / "tests" / "helpers" / "querySymbolsHarness.ts"
-    tsx = server_repo / "node_modules" / "tsx" / "dist" / "cli.mjs"
+    """Reject .mlx and .mlapp file overviews over framed stdio without disk indexing or degrading .m queries."""
+    paired_server = resolve_paired_stdio_server("symbols")
 
     root = tmp_path / "repo"
     root.mkdir()
@@ -165,51 +162,22 @@ def test_runtime_matlab_non_m_file_query_unsupported(tmp_path: Path) -> None:
     (root / "notebook.mlx").write_bytes(b"PK\x03\x04fake-mlx-payload")
     (root / "designer.mlapp").write_bytes(b"PK\x03\x04fake-mlapp-payload")
 
+    digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
     code_info = _make_script_code_info([])
     code_info["sections"] = [{"name": "Healthy", "range": [0, 0, 1, 6], "isExplicit": True}]
-    fixture = {
-        "op": "init",
-        "workspaceFolderUris": [root.as_uri()],
-        "files": [
-            {
-                "uri": m_file.as_uri(),
-                "codeInfo": code_info,
-                "normalizedSourceText": source,
-                "rawByteSha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
-            }
-        ],
-    }
-
-    def send_request(method: str, params: dict[str, Any]) -> dict[str, Any]:
-        assert method == "matlab/querySymbols"
-        query = {"op": "query", "params": params}
-        process = subprocess.run(
-            ["node", str(tsx), str(harness)],
-            input=f"{json.dumps(fixture)}\n{json.dumps(query)}\n",
-            cwd=server_repo,
-            capture_output=True,
-            encoding="utf-8",
-            timeout=30,
-            check=True,
-        )
-        init, answer = map(json.loads, process.stdout.splitlines())
-        assert init["ok"], init
-        assert answer["ok"], answer
-        return answer["result"]
-
-    ls = MatlabLanguageServer(
-        LanguageServerConfig(ls_id=LanguageServerId.MATLAB),
-        str(root),
-        SolidLSPSettings(
-            solidlsp_dir=str(tmp_path / "solidlsp"),
-            project_data_path=str(tmp_path / "data"),
-            ls_specific_settings={LanguageServerId.MATLAB: {"server_script": script, "matlab_path": str(tmp_path)}},
-        ),
+    snapshot = {"codeInfo": code_info, "normalizedSourceText": source, "rawByteSha256": digest}
+    launcher = paired_server.write_launcher(
+        tmp_path,
+        {
+            "workspaceRootUri": root.as_uri(),
+            "indexWorkspace": False,
+            "file": {"uri": m_file.as_uri(), "initial": snapshot, "current": snapshot},
+            "indexResults": ["ok"],
+            "defaultIndexResult": "ok",
+        },
     )
-    ls.server_started = True
-    ls._protocol_session = ls._MatlabAnalysisProtocolSession(version=MATLAB_ANALYSIS_PROTOCOL_VERSION, index_workspace=True)
-    ls.server = Mock()
-    ls.server.send_request.side_effect = send_request
+    ls = launcher.create_language_server(root, index_workspace=False)
+
     agent = Mock()
     project = agent.get_active_project_or_raise.return_value
     project.project_root = str(root)
@@ -219,15 +187,32 @@ def test_runtime_matlab_non_m_file_query_unsupported(tmp_path: Path) -> None:
     agent.serena_config.default_max_tool_answer_chars = 10_000
     api = LspApi(agent)
 
-    for rel_path in ("notebook.mlx", "designer.mlapp"):
-        overview = api.get_symbols_overview(rel_path)
-        assert overview.symbols == []
-        assert overview.query_result is not None
-        assert overview.query_result.coverage.status == "unsupported"
-        assert overview.query_result.coverage.unsupported_codes == ("not_indexed",)
-        assert "The requested file is not in the index." in overview.represent()
+    try:
+        ls.start()
 
-    healthy = api.get_symbols_overview("healthy.m")
-    assert healthy.query_result is not None
-    assert healthy.query_result.coverage.status == "complete"
-    assert [symbol.name for symbol in healthy.symbols] == ["Healthy"]
+        # query both non-.m files on one persistent server without triggering disk indexing
+        for rel_path in ("notebook.mlx", "designer.mlapp"):
+            overview = api.get_symbols_overview(rel_path)
+            assert overview.symbols == []
+            assert overview.query_result is not None
+            assert overview.query_result.coverage.status == "unsupported"
+            assert overview.query_result.coverage.unsupported_codes == ("not_indexed",)
+            assert "The requested file is not in the index." in overview.represent()
+
+        mid_stats = json.loads(launcher.stats_path.read_text(encoding="utf-8"))
+        assert mid_stats["queryRequestCount"] == 2
+        assert mid_stats["indexRefreshes"] == []
+
+        # verify the same live server still serves a subsequent .m file overview cleanly
+        healthy = api.get_symbols_overview("healthy.m")
+        assert healthy.query_result is not None
+        assert healthy.query_result.coverage.status == "complete"
+        assert [symbol.name for symbol in healthy.symbols] == ["Healthy"]
+
+        final_stats = json.loads(launcher.stats_path.read_text(encoding="utf-8"))
+        assert final_stats["queryRequestCount"] == 3
+        assert len(final_stats["indexRefreshes"]) == 1
+        assert final_stats["indexRefreshes"][0]["status"] == "ok"
+        assert Path(PathUtils.uri_to_path(final_stats["indexRefreshes"][0]["uri"])).resolve() == m_file.resolve()
+    finally:
+        ls.stop()

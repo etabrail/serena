@@ -3369,7 +3369,18 @@ class TestMatlabLanguageServerWave9b:
         repo_root = tmp_path / "matlab_builtin_decl_live"
         repo_root.mkdir()
         (repo_root / "demo.m").write_text(
-            "function y = demo(x)\n    y = sin(x);\n    f = @cos;\nend\n",
+            "function y = demo(x, obj)\n"
+            "    arguments\n"
+            "        x (1,1) double\n"
+            "        obj (1,1) sin\n"
+            "    end\n"
+            "    y = sin(x);\n"
+            "    f = @cos;\n"
+            "    s = sin.foo(x);\n"
+            "end\n"
+            "function y = shadowParam(sin)\n"
+            "    y = sin(1);\n"
+            "end\n",
             encoding="utf-8",
         )
 
@@ -3403,6 +3414,26 @@ class TestMatlabLanguageServerWave9b:
             assert "Symbol 'cos' is declared outside the repository (external MATLAB built-in)." in cos_msg, cos_msg
             assert "\n\nInfo:\n" in cos_msg, cos_msg
             assert "cosine" in cos_msg.lower(), cos_msg
+
+            # Built-in class metadata in arguments type annotation stays metadata class, while built-in function stays not_found
+            with pytest.raises(ValueError) as double_exc:
+                api.find_declaration("demo.m", r"x \(1,1\) (double)", include_info=True)
+            assert "external MATLAB metadata class" in str(double_exc.value), str(double_exc.value)
+
+            with pytest.raises(ValueError) as type_sin_exc:
+                api.find_declaration("demo.m", r"obj \(1,1\) (sin)", include_info=True)
+            assert "No symbol declaration found" in str(type_sin_exc.value), str(type_sin_exc.value)
+
+            # Dotted prefix `sin` in `sin.foo(x)` must not falsely resolve to bare built-in `sin`
+            with pytest.raises(ValueError) as dotted_sin_exc:
+                api.find_declaration("demo.m", r"s = (sin)\.foo\(x\);", include_info=True)
+            assert "No symbol declaration found" in str(dotted_sin_exc.value), str(dotted_sin_exc.value)
+
+            # Local parameter named `sin` shadows built-in `sin`
+            shadow_decl = api.find_declaration("demo.m", r"y = (sin)\(1\);", include_info=False)
+            assert shadow_decl.symbol.name == "sin"
+            assert shadow_decl.symbol.relative_path == "demo.m"
+            assert shadow_decl.symbol.line == 9
         finally:
             agent.on_shutdown()
 
@@ -3448,6 +3479,9 @@ class TestMatlabLanguageServerWave9b:
                 assert overview.query_result.coverage.status == "unsupported"
                 assert overview.query_result.coverage.unsupported_codes == ("not_indexed",)
                 assert "The requested file is not in the index." in overview.represent()
+
+            # Even opening and closing a .mlx file via diagnostics must not poison subsequent mutations
+            api.get_diagnostics_for_file("notebook.mlx")
 
             rename_msg = api.rename_symbol("helper", "demo.m", "renamedHelper")
             assert "Successfully renamed" in rename_msg, rename_msg
