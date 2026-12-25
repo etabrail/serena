@@ -320,8 +320,8 @@ class MatlabNavigationFiles:
         parsed_owner: str | MatlabUnresolvedOwner
         if keys == _RESOLVED_REFERENCE_SITE_KEYS:
             owner_id = item["ownerId"]
-            if not isinstance(owner_id, str):
-                raise proto_err(method, f"{context}.ownerId must be a string.")
+            if not isinstance(owner_id, str) or not owner_id:
+                raise proto_err(method, f"{context}.ownerId must be a non-empty string.")
             parsed_owner = owner_id
         else:
             issue = item["ownerIssue"]

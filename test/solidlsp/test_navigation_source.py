@@ -21,7 +21,7 @@ from serena.symbol import (
     ReferencingLanguageServerSymbolsResult,
 )
 from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabLanguageServer
-from solidlsp.ls import LSPFileBuffer
+from solidlsp.ls import FieldPathUnresolvedCandidate, LSPFileBuffer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes, SymbolKind
@@ -772,6 +772,16 @@ def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dr
             superclass_name="Base",
             reason="Missing base.",
             cause=cast(Any, "bogus_cause"),
+        )
+    with pytest.raises(ValueError, match="Invalid FieldPathUnresolvedCandidate.kind"):
+        FieldPathUnresolvedCandidate(
+            uri=caller_snap.uri,
+            relative_path=caller_snap.relative_path,
+            range={"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+            expression="s.(k)",
+            category="reader",
+            kind=cast(Any, "bogus_kind"),
+            reason="Dynamic field access.",
         )
 
 

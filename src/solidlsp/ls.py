@@ -281,6 +281,10 @@ FieldPathUnresolvedKind = Literal[
 ]
 
 
+_VALID_FIELD_PATH_UNRESOLVED_KINDS: frozenset[str] = frozenset(get_args(FieldPathUnresolvedKind))
+_VALID_FIELD_PATH_CANDIDATE_CATEGORIES: frozenset[str] = frozenset({"producer", "reader", "existence_check", "all"})
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class FieldPathUnresolvedCandidate:
     """An unresolved dynamic, aggregate, or unknown-origin site that may affect struct field-path completeness."""
@@ -292,6 +296,14 @@ class FieldPathUnresolvedCandidate:
     category: Literal["producer", "reader", "existence_check", "all"]
     kind: FieldPathUnresolvedKind
     reason: str
+
+    def __post_init__(self) -> None:
+        if self.category not in _VALID_FIELD_PATH_CANDIDATE_CATEGORIES:
+            raise ValueError(f"Invalid FieldPathUnresolvedCandidate.category: {self.category!r}.")
+        if self.kind not in _VALID_FIELD_PATH_UNRESOLVED_KINDS:
+            raise ValueError(f"Invalid FieldPathUnresolvedCandidate.kind: {self.kind!r}.")
+        if not isinstance(self.reason, str) or not self.reason.strip():
+            raise ValueError("FieldPathUnresolvedCandidate.reason must be a non-blank string.")
 
 
 FieldCoverageCauseKind = Literal[
