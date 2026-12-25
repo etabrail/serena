@@ -395,6 +395,19 @@ def test_matlab_verified_server_archive_installation_and_fail_closed_validation(
             info.size = len(payload)
             tf.addfile(info, io.BytesIO(payload))
     dup_tar_sha = hashlib.sha256(dup_tar.read_bytes()).hexdigest()
+    dir_file_collision_tar = tmp_path / "collision.tar.gz"
+    with tarfile.open(dir_file_collision_tar, "w:gz") as tf:
+        dir_info = tarfile.TarInfo(name="out/index.js")
+        dir_info.type = tarfile.DIRTYPE
+        tf.addfile(dir_info)
+        for name, payload in valid_files.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+    dir_file_collision_sha = hashlib.sha256(dir_file_collision_tar.read_bytes()).hexdigest()
+    corrupt_tar = tmp_path / "corrupt.tar.gz"
+    corrupt_tar.write_bytes(b"not-a-valid-gzip-stream")
+    corrupt_tar_sha = hashlib.sha256(corrupt_tar.read_bytes()).hexdigest()
 
     for bad_archive, bad_sha, match_text in [
         (wrong_proto_tar, wrong_proto_sha, f"exact version {MATLAB_ANALYSIS_PROTOCOL_VERSION}"),
@@ -405,6 +418,8 @@ def test_matlab_verified_server_archive_installation_and_fail_closed_validation(
         (symlink_zip, symlink_zip_sha, "Refusing symlink zip entry"),
         (fifo_zip, fifo_zip_sha, "Refusing non-regular zip entry"),
         (dup_tar, dup_tar_sha, "Refusing duplicate archive file entry"),
+        (dir_file_collision_tar, dir_file_collision_sha, "Refusing archive file colliding with directory"),
+        (corrupt_tar, corrupt_tar_sha, "Failed to extract MATLAB server archive"),
     ]:
         prov = MatlabLanguageServer.DependencyProvider(
             SolidLSPSettings.CustomLSSettings({"server_archive": str(bad_archive), "server_archive_sha256": bad_sha}),

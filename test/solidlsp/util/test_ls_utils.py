@@ -78,7 +78,7 @@ def test_download_file_verified_validates_redirects_and_max_bytes(tmp_path: Path
     def _allowed_redirect(url: str, **_kwargs):
         requested_urls.append(url)
         if url.startswith("https://github.com/"):
-            return _FakeResponse(b"", url, status_code=302, headers={"Location": "https://objects.githubusercontent.com/file.tar.gz"})
+            return _FakeResponse(b"", url, status_code=302, headers={"LOCATION": " https://objects.githubusercontent.com/file.tar.gz "})
         return _FakeResponse(payload, url)
 
     ok_target = tmp_path / "ok.tar.gz"

@@ -1036,7 +1036,8 @@ class SerenaAgent:
         """
         :return: the active modes
         """
-        return self._active_modes
+        with self._prompt_lock:
+            return self._active_modes
 
     @dataclass
     class PromptParams:
@@ -1627,13 +1628,15 @@ class SerenaAgent:
         """
         :return: the list of names of the active tools for the current project, sorted alphabetically
         """
-        return self._active_tools.tool_names
+        with self._prompt_lock:
+            return self._active_tools.tool_names
 
     def get_active_tools(self) -> AvailableTools:
         """
         :return: the set of active tools
         """
-        return self._active_tools
+        with self._prompt_lock:
+            return self._active_tools
 
     def is_tool_function_available(self, tool_class: type[Tool]) -> bool:
         """
@@ -1643,13 +1646,14 @@ class SerenaAgent:
         :param tool_class: the tool class
         :return: whether the function is available
         """
-        is_active_tool = self._active_tools.contains_tool_class(tool_class)
-        if self._agent_interface == AgentInterface.TOOLS:
-            return is_active_tool
-        elif self._agent_interface == AgentInterface.REPL:
-            return is_active_tool or self.get_repl().entrypoint.is_tool_function_available(tool_class)
-        else:
-            raise NotImplementedError
+        with self._prompt_lock:
+            is_active_tool = self._active_tools.contains_tool_class(tool_class)
+            if self._agent_interface == AgentInterface.TOOLS:
+                return is_active_tool
+            elif self._agent_interface == AgentInterface.REPL:
+                return is_active_tool or self.get_repl().entrypoint.is_tool_function_available(tool_class)
+            else:
+                raise NotImplementedError
 
     def get_current_config_overview(self) -> str:
         """
@@ -1751,10 +1755,12 @@ class SerenaAgent:
         if self._dashboard_manager:
             self._dashboard_manager.shutdown()
             self._dashboard_manager = None
-        if self._active_project is not None:
-            log.info(f"Shutting down active project '{self._active_project.project_name}' ...")
-            self._active_project.shutdown(timeout=timeout)
+        with self._prompt_lock:
+            active_project = self._active_project
             self._active_project = None
+        if active_project is not None:
+            log.info(f"Shutting down active project '{active_project.project_name}' ...")
+            active_project.shutdown(timeout=timeout)
 
     def shutdown(self) -> None:
         """

@@ -796,6 +796,8 @@ class FileUtils:
         """
         Downloads a file from ``url`` to ``target_path`` with optional integrity, host, and size validation.
         """
+        if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0):
+            raise ValueError(f"max_bytes must be a positive integer, got {max_bytes!r}.")
         # validating the requested URL scheme and host before opening any connection
         initial_scheme = urlparse(url).scheme.lower()
         if initial_scheme not in ("http", "https"):
@@ -813,7 +815,8 @@ class FileUtils:
             for hop in range(max_redirects + 1):
                 response = requests.get(current_url, stream=True, timeout=60, allow_redirects=False)
                 if response.status_code in (301, 302, 303, 307, 308):
-                    location = response.headers.get("location") or response.headers.get("Location")
+                    raw_location = next((val for key, val in response.headers.items() if key.lower() == "location"), None)
+                    location = raw_location.strip() if isinstance(raw_location, str) else ""
                     response.close()
                     response = None
                     if not location or hop >= max_redirects:
