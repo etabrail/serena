@@ -2243,6 +2243,42 @@ def test_matlab_implementations_with_status_malformed_payload_raises(tmp_path: p
             "files": [base_group],
             "failedFiles": [],
             "skippedFiles": [],
+            "unresolvedSuperclasses": [
+                {
+                    "subclassUri": f"{sub_file.as_uri()}?query=1",
+                    "subclassName": "Sub",
+                    "superclassName": "MissingBase",
+                    "cause": "not_found",
+                }
+            ],
+            "cycles": [],
+        },
+        {
+            "outcome": "analyzed",
+            "limitations": [],
+            "target": {"kind": "entity", "entityId": "ent_base"},
+            "implementationIds": [],
+            "files": [base_group],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedSuperclasses": [
+                {
+                    "subclassUri": sub_file.as_uri(),
+                    "subclassName": "   ",
+                    "superclassName": "MissingBase",
+                    "cause": "not_found",
+                }
+            ],
+            "cycles": [],
+        },
+        {
+            "outcome": "analyzed",
+            "limitations": [],
+            "target": {"kind": "entity", "entityId": "ent_base"},
+            "implementationIds": [],
+            "files": [base_group],
+            "failedFiles": [],
+            "skippedFiles": [],
             "unresolvedSuperclasses": [],
             "cycles": [{"classes": [], "uris": []}],
         },
@@ -5060,6 +5096,27 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
         {**base_payload, "siteContexts": [{**base_payload["siteContexts"][0], "syntaxKind": "bogus_syntax"}]},
         {**base_payload, "producers": [{**base_payload["producers"][0], "originLabel": None}]},
         {**base_payload, "producers": [{**base_payload["producers"][0], "matchRole": "bogus_role"}]},
+        {
+            **base_payload,
+            "unresolvedCandidateCount": 2,
+            "coverageCauses": [reader_cause],
+            "unresolvedCandidates": [
+                {
+                    "sourceId": 0,
+                    "range": valid_range,
+                    "expression": "c.(k)",
+                    "category": "reader",
+                    "kind": "dynamic_field_access",
+                },
+                {
+                    "sourceId": 0,
+                    "range": valid_range,
+                    "expression": "c.(k)",
+                    "category": "reader",
+                    "kind": "dynamic_field_access",
+                },
+            ],
+        },
         {
             **base_payload,
             "unresolvedCandidateCount": 1,

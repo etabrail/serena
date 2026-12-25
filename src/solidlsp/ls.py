@@ -261,6 +261,26 @@ class FieldUsageSite(FieldSite):
     snippet: str | None = None
 
 
+FieldPathUnresolvedKind = Literal[
+    "dynamic_field_access",
+    "fieldnames_introspection",
+    "dynamic_rmfield",
+    "dynamic_setfield_getfield",
+    "non_scalar_indexing",
+    "unresolved_call_edge",
+    "unknown_origin_access",
+    "eval_or_assignin_taint",
+    "nested_shared_mutation",
+    "recursive_cycle",
+    "fixed_point_not_converged",
+    "mutated_persistent_storage",
+    "loop_carried_taint",
+    "try_catch_ambiguous",
+    "unsupported_syntax",
+    "unbound_param",
+]
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class FieldPathUnresolvedCandidate:
     """An unresolved dynamic, aggregate, or unknown-origin site that may affect struct field-path completeness."""
@@ -270,7 +290,7 @@ class FieldPathUnresolvedCandidate:
     range: ls_types.Range
     expression: str
     category: Literal["producer", "reader", "existence_check", "all"]
-    kind: str
+    kind: FieldPathUnresolvedKind
     reason: str
 
 

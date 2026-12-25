@@ -106,21 +106,6 @@ if TYPE_CHECKING:
 _VALID_SYMBOL_SCOPES = frozenset(get_args(ReferenceSymbolScope))
 _BASE_NAVIGATION_LIMITATIONS = frozenset({"workspace_discovery", "release_unavailable"})
 _IMPLEMENTATION_NAVIGATION_LIMITATIONS = _BASE_NAVIGATION_LIMITATIONS | {"unverified_implementation"}
-_OWNER_ISSUE_REASONS: dict[ReferenceOwnerIssue, str] = {
-    "source_unavailable": "Committed source or AST was unavailable for physical owner attribution.",
-    "parse_error": "The file has parse errors preventing physical owner attribution.",
-    "out_of_bounds": "The reference range lies outside committed file bounds.",
-    "ambiguous_callable": "Multiple enclosing callable ranges conflict for this reference.",
-    "ambiguous_section": "Multiple enclosing script section ranges conflict for this reference.",
-    "ambiguous_class": "Multiple enclosing class ranges conflict for this reference.",
-    "boundary_straddle": "The reference straddles an enclosing symbol boundary.",
-}
-_UNRESOLVED_SUPERCLASS_REASONS: dict[UnresolvedSuperclassCause, str] = {
-    "failed_file": "The superclass file failed to index or was skipped.",
-    "not_found": "The superclass could not be found in the workspace or MATLAB class metadata.",
-    "metadata_error": "External MATLAB class metadata lookup failed for the superclass.",
-    "metadata_unavailable": "External MATLAB class metadata is unavailable for the superclass.",
-}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -179,6 +164,21 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     METHOD_REFERENCES: ClassVar[str] = "matlab/referencesWithStatus"
     METHOD_IMPLEMENTATIONS: ClassVar[str] = "matlab/resolveImplementations"
     METHOD_OUTGOING_CALLS: ClassVar[str] = "matlab/resolveOutgoingCalls"
+    _OWNER_ISSUE_REASONS: ClassVar[dict[ReferenceOwnerIssue, str]] = {
+        "source_unavailable": "Committed source or AST was unavailable for physical owner attribution.",
+        "parse_error": "The file has parse errors preventing physical owner attribution.",
+        "out_of_bounds": "The reference range lies outside committed file bounds.",
+        "ambiguous_callable": "Multiple enclosing callable ranges conflict for this reference.",
+        "ambiguous_section": "Multiple enclosing script section ranges conflict for this reference.",
+        "ambiguous_class": "Multiple enclosing class ranges conflict for this reference.",
+        "boundary_straddle": "The reference straddles an enclosing symbol boundary.",
+    }
+    _UNRESOLVED_SUPERCLASS_REASONS: ClassVar[dict[UnresolvedSuperclassCause, str]] = {
+        "failed_file": "The superclass file failed to index or was skipped.",
+        "not_found": "The superclass could not be found in the workspace or MATLAB class metadata.",
+        "metadata_error": "External MATLAB class metadata lookup failed for the superclass.",
+        "metadata_unavailable": "External MATLAB class metadata is unavailable for the superclass.",
+    }
 
     def __init__(self, language_server: MatlabLanguageServer) -> None:
         self._ls = language_server
@@ -511,15 +511,18 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             cause = item["cause"]
             if (
                 not isinstance(subclass_uri, str)
-                or not subclass_uri.lower().startswith("file://")
                 or not isinstance(subclass_name, str)
-                or not subclass_name
+                or not subclass_name.strip()
                 or not isinstance(superclass_name, str)
-                or not superclass_name
+                or not superclass_name.strip()
                 or not isinstance(cause, str)
-                or cause not in _UNRESOLVED_SUPERCLASS_REASONS
+                or cause not in cls._UNRESOLVED_SUPERCLASS_REASONS
             ):
                 raise proto_err(method, f"unresolvedSuperclasses[{idx}] has invalid field values.")
+            try:
+                MatlabSourceTable.checked_file_key(subclass_uri)
+            except (ValueError, OSError) as exc:
+                raise proto_err(method, f"unresolvedSuperclasses[{idx}].subclassUri invalid: {exc}") from exc
             typed_cause = cast(UnresolvedSuperclassCause, cause)
             out.append(
                 NavigationUnresolvedSuperclass(
@@ -527,7 +530,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                     subclass_name=subclass_name,
                     superclass_name=superclass_name,
                     cause=typed_cause,
-                    reason=_UNRESOLVED_SUPERCLASS_REASONS[typed_cause],
+                    reason=cls._UNRESOLVED_SUPERCLASS_REASONS[typed_cause],
                 )
             )
         return out
@@ -544,11 +547,14 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             if set(item.keys()) != {"classes", "uris"}:
                 raise proto_err(method, f"cycles[{idx}] has invalid keys {sorted(item.keys())}.")
             classes = tuple(parse_string_list(item["classes"], method, f"cycles[{idx}].classes"))
-            if not classes or any(not c for c in classes):
-                raise proto_err(method, f"cycles[{idx}].classes must be a non-empty list of non-empty strings.")
+            if not classes or any(not c.strip() for c in classes):
+                raise proto_err(method, f"cycles[{idx}].classes must be a non-empty list of non-blank strings.")
             uris = tuple(parse_string_list(item["uris"], method, f"cycles[{idx}].uris"))
-            if any(not u.lower().startswith("file://") for u in uris):
-                raise proto_err(method, f"cycles[{idx}].uris must contain file:// URIs.")
+            for uidx, uri in enumerate(uris):
+                try:
+                    MatlabSourceTable.checked_file_key(uri)
+                except (ValueError, OSError) as exc:
+                    raise proto_err(method, f"cycles[{idx}].uris[{uidx}] invalid: {exc}") from exc
             out.append(NavigationHierarchyCycle(classes=classes, uris=uris))
         return out
 
@@ -1011,7 +1017,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                     owner = owners[site.owner]
                 else:
                     unresolved_issue = site.owner.issue
-                    unresolved_reason = _OWNER_ISSUE_REASONS[site.owner.issue]
+                    unresolved_reason = self._OWNER_ISSUE_REASONS[site.owner.issue]
                 occurrences_out.append(
                     AuthoritativeReferenceOccurrence(
                         uri=group.uri,

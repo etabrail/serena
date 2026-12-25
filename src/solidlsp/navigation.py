@@ -557,6 +557,19 @@ ReferenceOwnerIssue = Literal[
 ]
 
 
+_VALID_REFERENCE_OWNER_ISSUES = frozenset(
+    {
+        "source_unavailable",
+        "parse_error",
+        "out_of_bounds",
+        "ambiguous_callable",
+        "ambiguous_section",
+        "ambiguous_class",
+        "boundary_straddle",
+    }
+)
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class AuthoritativeReferenceOccurrence:
     """
@@ -572,6 +585,16 @@ class AuthoritativeReferenceOccurrence:
     owner: NavigationEntity | None = None
     unresolved_owner_issue: ReferenceOwnerIssue | None = None
     unresolved_owner_reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.owner is not None and (self.unresolved_owner_issue is not None or self.unresolved_owner_reason is not None):
+            raise ValueError("A reference occurrence with a resolved owner cannot carry unresolved owner metadata.")
+        if self.unresolved_owner_issue is not None and self.unresolved_owner_issue not in _VALID_REFERENCE_OWNER_ISSUES:
+            raise ValueError(f"Invalid unresolved_owner_issue: {self.unresolved_owner_issue!r}.")
+        if self.unresolved_owner_reason is not None and (
+            not isinstance(self.unresolved_owner_reason, str) or not self.unresolved_owner_reason.strip()
+        ):
+            raise ValueError("unresolved_owner_reason must be a non-blank string when provided.")
 
 
 ReferenceCandidateCause = Literal[
@@ -798,6 +821,16 @@ UnresolvedSuperclassCause = Literal[
 ]
 
 
+_VALID_UNRESOLVED_SUPERCLASS_CAUSES = frozenset(
+    {
+        "failed_file",
+        "not_found",
+        "metadata_error",
+        "metadata_unavailable",
+    }
+)
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class NavigationUnresolvedSuperclass:
     """
@@ -810,6 +843,14 @@ class NavigationUnresolvedSuperclass:
     reason: str
     cause: UnresolvedSuperclassCause | None = None
     subclass_relative_path: str | None = None
+
+    def __post_init__(self) -> None:
+        _require_non_blank_str(self.subclass_uri, "subclass_uri")
+        _require_non_blank_str(self.subclass_name, "subclass_name")
+        _require_non_blank_str(self.superclass_name, "superclass_name")
+        _require_non_blank_str(self.reason, "reason")
+        if self.cause is not None and self.cause not in _VALID_UNRESOLVED_SUPERCLASS_CAUSES:
+            raise ValueError(f"Invalid NavigationUnresolvedSuperclass.cause: {self.cause!r}.")
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

@@ -1107,7 +1107,28 @@ def test_runtime_matlab_test_impact_two_suite_command_and_v54_rejection(tmp_path
                 seed_source_ids=(0,),
                 max_nodes=128,
             )
-        # v56 forbids wire reason strings on TestImpactGap
+        # v56 forbids wire reason strings and duplicate (stage, code, anchor) entries on TestImpactGap
+        with pytest.raises(SolidLSPException, match="duplicate gap"):
+            provider._decode_and_admit_response(  # type: ignore[attr-defined]
+                {
+                    "outcome": "analyzed",
+                    "files": [valid_file_group],
+                    "seedResults": [{"seedIndex": 0, "rootIds": ["e0"]}],
+                    "selections": [],
+                    "visitedSymbolCount": 1,
+                    "analyzedNonTestCount": 0,
+                    "gaps": [
+                        {"stage": "classification", "code": "unknown_hierarchy_legality", "entityId": "e0"},
+                        {"stage": "classification", "code": "unknown_hierarchy_legality", "entityId": "e0"},
+                    ],
+                    "limitations": [],
+                    "failedFiles": [],
+                    "skippedFiles": [],
+                },
+                submitted_snapshots=(inv_snap,),
+                seed_source_ids=(0,),
+                max_nodes=128,
+            )
         with pytest.raises(SolidLSPException, match="invalid keys"):
             provider._decode_and_admit_response(  # type: ignore[attr-defined]
                 {

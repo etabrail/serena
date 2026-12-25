@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, cast, get_args
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, TypeVar, cast, get_args
 
 from solidlsp import ls_types
 from solidlsp.language_servers.matlab_diagnostics import MatlabFileDiagnostics
@@ -21,6 +21,7 @@ from solidlsp.ls import (
     FieldCoverageDimension,
     FieldExclusionCount,
     FieldPathUnresolvedCandidate,
+    FieldPathUnresolvedKind,
     FieldPathUsagesResult,
     FieldSelection,
     FieldSite,
@@ -174,7 +175,7 @@ class MatlabFieldAnalysisDecoder:
             "helper_write",
         }
     )
-    _UNRESOLVED_KIND_REASONS: dict[str, str] = {
+    _UNRESOLVED_KIND_REASONS: ClassVar[dict[FieldPathUnresolvedKind, str]] = {
         "dynamic_field_access": "Dynamic field access cannot be statically resolved to a literal field name.",
         "fieldnames_introspection": "Dynamic struct field introspection via fieldnames() cannot be statically enumerated.",
         "dynamic_rmfield": "Dynamic rmfield() call removes field names that cannot be statically determined.",
@@ -491,6 +492,7 @@ class MatlabFieldAnalysisDecoder:
 
     def _parse_unresolved_candidates(self, raw_candidates: list[Any]) -> list[FieldPathUnresolvedCandidate]:
         parsed: list[FieldPathUnresolvedCandidate] = []
+        seen: set[tuple[int, int, int, int, int, str, str, str]] = set()
         for raw_item in raw_candidates:
             if not isinstance(raw_item, dict) or raw_item.keys() != self._CANDIDATE_KEYS:
                 self._fail("malformed unresolved candidate")
@@ -508,17 +510,32 @@ class MatlabFieldAnalysisDecoder:
                 self._fail(f"malformed unresolved candidate {item!r}")
             valid_range = self._validate_range(item.get("range"), "unresolvedCandidates")
             source = self._location(item["sourceId"], valid_range)
+            source_id = cast(int, item["sourceId"])
+            key = (
+                source_id,
+                valid_range["start"]["line"],
+                valid_range["start"]["character"],
+                valid_range["end"]["line"],
+                valid_range["end"]["character"],
+                expression,
+                category,
+                kind,
+            )
+            if key in seen:
+                self._fail("duplicate unresolved candidate.")
+            seen.add(key)
             if source is None:
                 continue
+            typed_kind = cast(FieldPathUnresolvedKind, kind)
             parsed.append(
                 FieldPathUnresolvedCandidate(
                     uri=source.uri,
                     relative_path=source.relative_path,
                     range=valid_range,
                     expression=expression,
-                    category=category,
-                    kind=kind,
-                    reason=self._UNRESOLVED_KIND_REASONS[kind],
+                    category=cast(Literal["producer", "reader", "existence_check", "all"], category),
+                    kind=typed_kind,
+                    reason=self._UNRESOLVED_KIND_REASONS[typed_kind],
                 )
             )
         return parsed

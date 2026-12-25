@@ -60,55 +60,6 @@ _REQUIRED_GAP_KEYS = frozenset({"stage", "code"})
 _GAP_ANCHOR_KEYS = frozenset({"seedIndex", "entityId", "uri"})
 _ALLOWED_GAP_KEYS = _REQUIRED_GAP_KEYS | _GAP_ANCHOR_KEYS
 
-_UNSUPPORTED_REASONS: dict[AuthoritativeTestImpactUnsupportedCode, str] = {
-    "matlab_unavailable": "MATLAB is unavailable; find_impacted_tests requires an active MATLAB analysis session.",
-    "indexing_disabled": "MATLAB workspace indexing (index_workspace) is disabled; find_impacted_tests is unavailable.",
-}
-
-# Static path-free explanations for gaps anchored to admitted project files or symbols.
-_ADMITTED_GAP_REASONS: dict[AuthoritativeTestImpactGapCode, str] = {
-    "unresolved_seed": "No symbol matching the requested seed selector was found.",
-    "no_symbols_in_file": "No named symbols were found in the seed file; callers cannot be statically traced.",
-    "seed_failed": "The seed file failed to index.",
-    "seed_skipped_size_limit": "The seed file exceeded the MATLAB analysis size limit.",
-    "unsupported_script": "MATLAB scripts cannot be statically traced for top-level callers.",
-    "unknown_class_attribute": "The MATLAB test class has undetermined classdef attributes.",
-    "unknown_member_attribute": "The MATLAB class member has undetermined block attributes.",
-    "unresolved_superclass": "A superclass could not be resolved in the workspace or MATLAB class metadata.",
-    "hierarchy_cycle": "An inheritance cycle was detected in the class hierarchy.",
-    "unknown_hierarchy_legality": "Subclass edge legality could not be proven in the class hierarchy.",
-    "unresolved_function_test_dispatch": "Dynamic dispatch or non-primary functiontests usage prevents proving function-based test discovery.",
-    "unsupported_symbol": "Cross-file reference analysis is unsupported for this symbol.",
-    "unresolved_candidate": "MATLAB could not verify a reference candidate during reverse traversal.",
-    "unresolved_owner": "MATLAB could not attribute a reference occurrence to a physical symbol owner.",
-    "unsupported_implementation": "Implementation analysis is unsupported for this symbol.",
-    "unverified_implementation": "An implementation or subclass declaration could not be verified.",
-    "max_depth_reached": "Reverse traversal stopped at the configured max_depth limit.",
-    "max_nodes_reached": "Reverse traversal stopped at the configured max_nodes limit.",
-}
-
-# Static path-free explanations used whenever a server gap is unanchored or its anchor fails project admission.
-_REDACTED_GAP_REASONS: dict[AuthoritativeTestImpactGapCode, str] = {
-    "unresolved_seed": "A requested seed symbol could not be resolved in an omitted file.",
-    "no_symbols_in_file": "No named symbols were found in an omitted file.",
-    "seed_failed": "An omitted seed file failed to index.",
-    "seed_skipped_size_limit": "An omitted seed file exceeded the MATLAB analysis size limit.",
-    "unsupported_script": "An omitted MATLAB script cannot be statically traced for top-level callers.",
-    "unknown_class_attribute": "A MATLAB test class in an omitted file has undetermined classdef attributes.",
-    "unknown_member_attribute": "A MATLAB class member in an omitted file has undetermined block attributes.",
-    "unresolved_superclass": "A superclass could not be resolved for a class in an omitted file.",
-    "hierarchy_cycle": "An inheritance cycle involves a class in an omitted file.",
-    "unknown_hierarchy_legality": "Subclass edge legality could not be proven for a class in an omitted file.",
-    "unresolved_function_test_dispatch": "Dynamic dispatch in an omitted function file prevents proving function-based test discovery.",
-    "unsupported_symbol": "Cross-file reference analysis is unsupported for a symbol in an omitted file.",
-    "unresolved_candidate": "MATLAB could not verify a reference candidate in an omitted file.",
-    "unresolved_owner": "MATLAB could not attribute a reference occurrence in an omitted file to a physical symbol owner.",
-    "unsupported_implementation": "Implementation analysis is unsupported for a symbol in an omitted file.",
-    "unverified_implementation": "An implementation declaration in an omitted file could not be verified.",
-    "max_depth_reached": "Reverse traversal stopped at the configured max_depth limit on a symbol in an omitted file.",
-    "max_nodes_reached": "Reverse traversal stopped at the configured max_nodes limit on a symbol in an omitted file.",
-}
-
 
 @dataclass(frozen=True, kw_only=True)
 class _ParsedSeedResult:
@@ -143,6 +94,52 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
     METHOD: ClassVar[str] = "matlab/resolveTestImpact"
     MAX_ALLOWED_DEPTH: ClassVar[int] = 12
     MAX_ALLOWED_NODES: ClassVar[int] = 1024
+    _UNSUPPORTED_REASONS: ClassVar[dict[AuthoritativeTestImpactUnsupportedCode, str]] = {
+        "matlab_unavailable": "MATLAB is unavailable; find_impacted_tests requires an active MATLAB analysis session.",
+        "indexing_disabled": "MATLAB workspace indexing (index_workspace) is disabled; find_impacted_tests is unavailable.",
+    }
+    # static path-free explanations for gaps anchored to admitted project files or symbols
+    _ADMITTED_GAP_REASONS: ClassVar[dict[AuthoritativeTestImpactGapCode, str]] = {
+        "unresolved_seed": "No symbol matching the requested seed selector was found.",
+        "no_symbols_in_file": "No named symbols were found in the seed file; callers cannot be statically traced.",
+        "seed_failed": "The seed file failed to index.",
+        "seed_skipped_size_limit": "The seed file exceeded the MATLAB analysis size limit.",
+        "unsupported_script": "MATLAB scripts cannot be statically traced for top-level callers.",
+        "unknown_class_attribute": "The MATLAB test class has undetermined classdef attributes.",
+        "unknown_member_attribute": "The MATLAB class member has undetermined block attributes.",
+        "unresolved_superclass": "A superclass could not be resolved in the workspace or MATLAB class metadata.",
+        "hierarchy_cycle": "An inheritance cycle was detected in the class hierarchy.",
+        "unknown_hierarchy_legality": "Subclass edge legality could not be proven in the class hierarchy.",
+        "unresolved_function_test_dispatch": "Dynamic dispatch or non-primary functiontests usage prevents proving function-based test discovery.",
+        "unsupported_symbol": "Cross-file reference analysis is unsupported for this symbol.",
+        "unresolved_candidate": "MATLAB could not verify a reference candidate during reverse traversal.",
+        "unresolved_owner": "MATLAB could not attribute a reference occurrence to a physical symbol owner.",
+        "unsupported_implementation": "Implementation analysis is unsupported for this symbol.",
+        "unverified_implementation": "An implementation or subclass declaration could not be verified.",
+        "max_depth_reached": "Reverse traversal stopped at the configured max_depth limit.",
+        "max_nodes_reached": "Reverse traversal stopped at the configured max_nodes limit.",
+    }
+    # static path-free explanations used whenever a server gap is unanchored or its anchor fails project admission
+    _REDACTED_GAP_REASONS: ClassVar[dict[AuthoritativeTestImpactGapCode, str]] = {
+        "unresolved_seed": "A requested seed symbol could not be resolved in an omitted file.",
+        "no_symbols_in_file": "No named symbols were found in an omitted file.",
+        "seed_failed": "An omitted seed file failed to index.",
+        "seed_skipped_size_limit": "An omitted seed file exceeded the MATLAB analysis size limit.",
+        "unsupported_script": "An omitted MATLAB script cannot be statically traced for top-level callers.",
+        "unknown_class_attribute": "A MATLAB test class in an omitted file has undetermined classdef attributes.",
+        "unknown_member_attribute": "A MATLAB class member in an omitted file has undetermined block attributes.",
+        "unresolved_superclass": "A superclass could not be resolved for a class in an omitted file.",
+        "hierarchy_cycle": "An inheritance cycle involves a class in an omitted file.",
+        "unknown_hierarchy_legality": "Subclass edge legality could not be proven for a class in an omitted file.",
+        "unresolved_function_test_dispatch": "Dynamic dispatch in an omitted function file prevents proving function-based test discovery.",
+        "unsupported_symbol": "Cross-file reference analysis is unsupported for a symbol in an omitted file.",
+        "unresolved_candidate": "MATLAB could not verify a reference candidate in an omitted file.",
+        "unresolved_owner": "MATLAB could not attribute a reference occurrence in an omitted file to a physical symbol owner.",
+        "unsupported_implementation": "Implementation analysis is unsupported for a symbol in an omitted file.",
+        "unverified_implementation": "An implementation declaration in an omitted file could not be verified.",
+        "max_depth_reached": "Reverse traversal stopped at the configured max_depth limit on a symbol in an omitted file.",
+        "max_nodes_reached": "Reverse traversal stopped at the configured max_nodes limit on a symbol in an omitted file.",
+    }
 
     def __init__(self, language_server: MatlabLanguageServer, navigation: MatlabAuthoritativeNavigation) -> None:
         self._ls = language_server
@@ -167,7 +164,7 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
             return AuthoritativeTestImpactResult(
                 outcome="unsupported",
                 unsupported_code="indexing_disabled",
-                unsupported_reason=_UNSUPPORTED_REASONS["indexing_disabled"],
+                unsupported_reason=self._UNSUPPORTED_REASONS["indexing_disabled"],
             )
 
         # Deduplicate sources by canonical file key without opening closed files
@@ -250,7 +247,7 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
             return AuthoritativeTestImpactResult(
                 outcome="unsupported",
                 unsupported_code=typed_code,
-                unsupported_reason=_UNSUPPORTED_REASONS[typed_code],
+                unsupported_reason=self._UNSUPPORTED_REASONS[typed_code],
             )
 
         if outcome != "analyzed":
@@ -371,7 +368,7 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
                     AuthoritativeTestImpactGap(
                         stage=gap.stage,
                         code=gap.code,
-                        reason=_ADMITTED_GAP_REASONS[gap.code],
+                        reason=self._ADMITTED_GAP_REASONS[gap.code],
                         seed_index=gap.seed_index,
                         relative_path=seed_snap.relative_path,
                     )
@@ -383,7 +380,7 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
                         AuthoritativeTestImpactGap(
                             stage=gap.stage,
                             code=gap.code,
-                            reason=_ADMITTED_GAP_REASONS[gap.code],
+                            reason=self._ADMITTED_GAP_REASONS[gap.code],
                             entity=ent,
                             relative_path=ent.relative_path,
                         )
@@ -393,7 +390,7 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
                         AuthoritativeTestImpactGap(
                             stage=gap.stage,
                             code=gap.code,
-                            reason=_REDACTED_GAP_REASONS[gap.code],
+                            reason=self._REDACTED_GAP_REASONS[gap.code],
                         )
                     )
             elif gap.uri is not None:
@@ -403,7 +400,7 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
                         AuthoritativeTestImpactGap(
                             stage=gap.stage,
                             code=gap.code,
-                            reason=_ADMITTED_GAP_REASONS[gap.code],
+                            reason=self._ADMITTED_GAP_REASONS[gap.code],
                             relative_path=decision.relative_path,
                         )
                     )
@@ -412,16 +409,16 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
                         AuthoritativeTestImpactGap(
                             stage=gap.stage,
                             code=gap.code,
-                            reason=_REDACTED_GAP_REASONS[gap.code],
+                            reason=self._REDACTED_GAP_REASONS[gap.code],
                         )
                     )
             else:
-                # Unanchored gaps cannot be verified against project admission, so always use path-free static text.
+                # unanchored gaps cannot be verified against project admission, so always use path-free static text
                 admitted_gaps.append(
                     AuthoritativeTestImpactGap(
                         stage=gap.stage,
                         code=gap.code,
-                        reason=_REDACTED_GAP_REASONS[gap.code],
+                        reason=self._REDACTED_GAP_REASONS[gap.code],
                     )
                 )
 
@@ -536,6 +533,7 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
         if not isinstance(raw, list):
             raise proto_err(method, "'gaps' must be a list.")
         out: list[_ParsedGap] = []
+        seen_gaps: set[tuple[str, str, int | None, str | None, str | None]] = set()
         for idx, raw_item in enumerate(raw):
             ctx = f"gaps[{idx}]"
             if not isinstance(raw_item, dict):
@@ -561,6 +559,7 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
             seed_index: int | None = None
             entity_id: str | None = None
             uri: str | None = None
+            uri_key: str | None = None
 
             if "seedIndex" in item:
                 si = item["seedIndex"]
@@ -581,10 +580,15 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
                 if not isinstance(raw_uri, str):
                     raise proto_err(method, f"{ctx}.uri must be a file:// URI string.")
                 try:
-                    MatlabSourceTable.checked_file_key(raw_uri)
+                    uri_key = MatlabSourceTable.checked_file_key(raw_uri)
                 except (ValueError, OSError) as exc:
                     raise proto_err(method, f"{ctx}.uri invalid: {exc}") from exc
                 uri = raw_uri
+
+            dedup_key = (stage, code, seed_index, entity_id, uri_key)
+            if dedup_key in seen_gaps:
+                raise proto_err(method, f"duplicate gap at {ctx}.")
+            seen_gaps.add(dedup_key)
 
             out.append(
                 _ParsedGap(

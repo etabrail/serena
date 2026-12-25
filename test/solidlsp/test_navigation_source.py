@@ -34,6 +34,7 @@ from solidlsp.navigation import (
     NavigationEntity,
     NavigationPosition,
     NavigationRange,
+    NavigationUnresolvedSuperclass,
     ReferenceCoverage,
 )
 from solidlsp.settings import SolidLSPSettings
@@ -749,6 +750,29 @@ def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dr
     assert [(occ.relative_path, occ.unresolved_owner_issue, occ.unresolved_owner_reason) for occ in res.occurrences] == [
         ("caller.m", "ambiguous_section", "Multiple enclosing script section ranges conflict for this reference.")
     ]
+
+    # dataclass invariants reject contradictory resolved/unresolved states and invalid closed codes
+    resolved_entity = res.target
+    assert resolved_entity is not None
+    with pytest.raises(ValueError, match="resolved owner cannot carry unresolved"):
+        AuthoritativeReferenceOccurrence(
+            uri=caller_snap.uri,
+            relative_path=caller_snap.relative_path,
+            absolute_path=caller_snap.absolute_path,
+            range=NavigationRange(start=NavigationPosition(line=0, character=0), end=NavigationPosition(line=0, character=1)),
+            role="identifier",
+            source_snapshot=caller_snap,
+            owner=resolved_entity,
+            unresolved_owner_issue="ambiguous_section",
+        )
+    with pytest.raises(ValueError, match="Invalid NavigationUnresolvedSuperclass.cause"):
+        NavigationUnresolvedSuperclass(
+            subclass_uri=caller_snap.uri,
+            subclass_name="Sub",
+            superclass_name="Base",
+            reason="Missing base.",
+            cause=cast(Any, "bogus_cause"),
+        )
 
 
 def test_implementation_symbol_snapshots_survive_filtering_pickling_and_verify_bodies(tmp_path: pathlib.Path) -> None:

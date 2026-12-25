@@ -918,6 +918,7 @@ def test_runtime_matlab_referencing_symbols_contract(tmp_path: pathlib.Path) -> 
         assert all(r.get_relative_path() != "straddle_owner.m" for r in refs_res.references)
         (site,) = refs_res.coverage.unresolved_owners
         assert (site.relative_path, site.range.start.line, site.range.start.character) == ("straddle_owner.m", 1, 4)
+        assert site.unresolved_owner_issue == "ambiguous_section"
         assert site.unresolved_owner_reason
         assert site.source_snapshot.evidence == DiskSourceEvidence(raw_byte_sha256=hashlib.sha256(bad_owner_file.read_bytes()).hexdigest())
         assert refs_res.coverage.unresolved_candidates == ()
@@ -1863,7 +1864,7 @@ def test_runtime_matlab_implementations_contract(tmp_path: pathlib.Path, monkeyp
         assert len(flaky_res.coverage.unresolved_superclasses) == 1
         diagnostic = flaky_res.coverage.unresolved_superclasses[0]
         assert pathlib.Path(PathUtils.uri_to_path(diagnostic.subclass_uri)).resolve() == flaky_sub.resolve()
-        assert (diagnostic.subclass_name, diagnostic.superclass_name) == ("FlakySub", "FlakyExt")
+        assert (diagnostic.subclass_name, diagnostic.superclass_name, diagnostic.cause) == ("FlakySub", "FlakyExt", "metadata_error")
         assert diagnostic.reason.strip()
 
         # retain the admitted subclass path even when the lookup produces no symbols
