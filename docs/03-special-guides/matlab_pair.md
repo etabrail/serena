@@ -1,7 +1,7 @@
-# MATLAB Pair Staging & Internal Qualification (Windows)
+# MATLAB Pair Staging & Internal Qualification
 
 > For general, repository-agnostic MATLAB setup, configuration, and capability usage, see the [MATLAB Quickstart Guide](matlab_quickstart.md).
-> This guide documents internal Windows release staging (`stage_matlab_pair.py`), selector management, and qualification against private pilot repositories.
+> This guide documents release staging (`stage_matlab_pair.py`, supported on Windows, macOS, and Linux), selector management, and internal qualification against private pilot repositories (PowerShell examples below reflect the Windows pilot workstation; on macOS/Linux the default store is `~/Library/Application Support/SerenaMatlab` or `$XDG_DATA_HOME/SerenaMatlab`, and `.venv/bin/python` replaces `.venv\Scripts\python.exe`).
 
 Use a clean client checkout and the matching MATLAB-language-server fork.
 Install Git, uv, Python 3.13 and Node.js 26 with npm.

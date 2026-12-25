@@ -1003,9 +1003,8 @@ Both peers reject versions 45, 46, 47, 48, 49, 50, 51, 52, 53 and 54.
 Outgoing-call responses store unresolved issue evidence once per response and reference it from each physical site. Struct-shape nodes use sparse defaults for metadata, child maps, sampled roles, and omission counts; Serena restores the complete Python result. Static MATLAB test-impact selection uses one server-owned `matlab/resolveTestImpact` request per admitted workspace. Only matched v55 peers are supported.
 Rename refusals report caller-site captures as `RenameSiteConflict` (`site_conflict` with an exact range and `cause`) and destination shadowing as `RenameDestinationConflict` (`destination_conflict` with a `cause` and no range), counting each physical call site and destination once per rename attempt. Exact and wildcard import precedence is resolved once per scope; independent scopes in the same file keep their own findings in server emission order.
 Both peers require Node.js `>=26.0.0`; Serena verifies `node --version` before launching the server and rejects older releases.
-Update both checkouts together and run `npm run package` in the server checkout.
-Set `server_script` to the absolute path of the resulting `out/index.js`.
-The command `serena download-ls-dependencies matlab` validates `server_script`, Node.js `>=26.0.0`, and MATLAB installation discovery without downloading a server binary; run `serena project health-check` inside your MATLAB project to verify end-to-end symbol discovery.
+Either build the server checkout (`npm run package` -> `out/index.js`) and set `server_script`, or build/obtain a self-contained v55 release archive (`npm run package-release` -> `matlab-language-server-v55-*.tar.gz`) and set `server_archive` + `server_archive_sha256`.
+The command `serena download-ls-dependencies matlab` installs and SHA-256-verifies `server_archive` (when configured) and validates `server_script`, Node.js `>=26.0.0`, and MATLAB installation discovery; run `serena project health-check` inside your MATLAB project to verify end-to-end symbol discovery.
 Serena does not discover installed VS Code extensions or download VSIX packages.
 For step-by-step setup and capability usage, see the [MATLAB Quickstart Guide](../03-special-guides/matlab_quickstart.md).
 
@@ -1066,11 +1065,14 @@ rendered, with all causes shown on each resource conflict line.
 
 | Setting | Default | Description |
 |---|---|---|
-| `server_script` | **required** | Absolute path to the built maintained MATLAB Language Server entry script (for example `.../MATLAB-language-server/out/index.js`). A leading `~` is expanded. |
+| `server_script` | required unless `server_archive` is set | Absolute path to the built maintained MATLAB Language Server entry script (for example `.../MATLAB-language-server/out/index.js`). A leading `~` is expanded. Mutually exclusive with `server_archive`. |
+| `server_archive` | `null` | Absolute local path (leading `~` expanded) or `https://` URL to a self-contained v55 release archive (`.tar.gz`, `.tgz`, or `.zip`) produced by `npm run package-release`. Mutually exclusive with `server_script`. |
+| `server_archive_sha256` | required with `server_archive` | Expected 64-character hexadecimal SHA-256 digest for `server_archive`. Serena verifies the checksum and the archive's `release-manifest.json` (`protocolVersion == 55`) before caching it under Serena's managed LS directory. |
+| `server_archive_allowed_hosts` | GitHub release hosts | Optional list of allowed HTTPS hostnames when `server_archive` is an `https://` URL (defaults to `github.com`, `release-assets.githubusercontent.com`, and `objects.githubusercontent.com`). |
 | `matlab_path` | auto-detected | Path to the local MATLAB installation directory (overrides `MATLAB_PATH`, `matlab` on `PATH`, and platform auto-detection). A leading `~` is expanded. |
 | `index_workspace` | `true` | Boolean controlling MATLAB workspace indexing. When `false`, on-demand operations (`find_declaration`, `find_outgoing_calls(relative_path=..., caller_kind="name", name_path=...)`, `find_outgoing_calls(relative_path=..., caller_kind="script")`) still work while workspace-dependent analysis and mutation operations report their documented limit. |
 
-Example (recommended in global `~/.serena/serena_config.yml` so it applies across all MATLAB projects and worktrees):
+Example using a local build (recommended in global `~/.serena/serena_config.yml` so it applies across all MATLAB projects and worktrees):
 
 ```yaml
 ls_specific_settings:
@@ -1079,7 +1081,17 @@ ls_specific_settings:
     index_workspace: true
 ```
 
-Note that setting `ls_specific_settings.matlab` in a project's `.serena/project.yml` replaces the global `matlab` block completely (per-language replacement rather than per-key merge), so any project-level override must repeat `server_script`.
+Or using a SHA-256-verified self-contained v55 release archive (local path or `https://` URL):
+
+```yaml
+ls_specific_settings:
+  matlab:
+    server_archive: https://github.com/etabrail/MATLAB-language-server/releases/download/<tag>/matlab-language-server-v55-1.3.17.tar.gz
+    server_archive_sha256: <64-char-hex-sha256>
+    index_workspace: true
+```
+
+Note that setting `ls_specific_settings.matlab` in a project's `.serena/project.yml` replaces the global `matlab` block completely (per-language replacement rather than per-key merge), so any project-level override must repeat `server_script` (or `server_archive` + `server_archive_sha256`).
 
 #### Nix
 

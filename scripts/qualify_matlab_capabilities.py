@@ -23,7 +23,7 @@ from mcp.types import TextContent
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.stage_matlab_pair import Profile, write_json
+from scripts.stage_matlab_pair import Profile, default_store_dir, write_json
 
 
 def require(ok: bool, message: str) -> None:
@@ -740,7 +740,7 @@ async def run_interface(args: argparse.Namespace, interface: str, output_dir: Pa
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--store", type=Path, default=Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "SerenaMatlab")
+    parser.add_argument("--store", type=Path, default=default_store_dir())
     parser.add_argument("--candidate", help="Staged candidate release name (e.g. r13-v55).")
     parser.add_argument("--profile", type=Path, help="Explicit release profile.json path.")
     parser.add_argument("--server", type=Path, help="Development MATLAB-language-server repo root (bypasses staged store).")

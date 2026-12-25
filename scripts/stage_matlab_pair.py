@@ -1,4 +1,4 @@
-"""Stage, select, inspect, prune and launch matched Serena and MATLAB server releases on Windows."""
+"""Stage, select, inspect, prune and launch matched Serena and MATLAB server releases."""
 
 # SPDX-License-Identifier: MIT
 
@@ -17,6 +17,45 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+
+def default_store_dir() -> Path:
+    """Return the platform-appropriate default release store directory."""
+    if sys.platform == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        return (Path(local_app_data) if local_app_data else Path.home()) / "SerenaMatlab"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "SerenaMatlab"
+    xdg_data_home = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg_data_home) if xdg_data_home else (Path.home() / ".local" / "share")
+    return base / "SerenaMatlab"
+
+
+def find_npm() -> str | None:
+    """Locate the npm executable across Windows, macOS, and Linux."""
+    if sys.platform == "win32":
+        return shutil.which("npm.cmd") or shutil.which("npm")
+    return shutil.which("npm")
+
+
+def venv_executable(venv_dir: Path, name: str) -> Path:
+    """Return the platform-appropriate path to an executable inside a Python virtual environment."""
+    if sys.platform == "win32":
+        return venv_dir / "Scripts" / f"{name}.exe"
+    return venv_dir / "bin" / name
+
+
+def detect_matlab_release(matlab: Path) -> str:
+    """Read the MATLAB release tag from VersionInfo.xml, falling back to the directory name."""
+    version_xml = matlab / "VersionInfo.xml"
+    if version_xml.is_file():
+        try:
+            release = ET.parse(version_xml).findtext("release")
+            if release and release.strip():
+                return release.strip()
+        except (OSError, ET.ParseError):
+            pass
+    return matlab.name
 
 
 def revision(root: Path) -> str:
@@ -155,7 +194,7 @@ class Profile:
         client = dest / "serena"
         server = dest / "MATLAB-language-server"
         node = shutil.which("node")
-        npm = shutil.which("npm.cmd")
+        npm = find_npm()
         if node is None or npm is None:
             raise RuntimeError("Install Node.js 26 or later and npm before staging.")
         if client.exists():
@@ -182,11 +221,11 @@ class Profile:
             str(dest),
             revision(client),
             revision(server),
-            str(client / ".venv/Scripts/serena.exe"),
+            str(venv_executable(client / ".venv", "serena")),
             str(server / "out/index.js"),
             node,
             str(matlab),
-            ET.parse(matlab / "VersionInfo.xml").findtext("release") or matlab.name,
+            detect_matlab_release(matlab),
             protocol,
             str(dest / "paired.json"),
         )
@@ -220,7 +259,9 @@ class Profile:
         env = os.environ.copy()
         env.pop("PYTHONPATH", None)
         env["SERENA_HOME"] = str(home or self.directory / "home")
-        env["PATH"] = str(Path(self.node).parent) + os.pathsep + env["PATH"]
+        existing_path = env.get("PATH", "")
+        node_dir = str(Path(self.node).parent)
+        env["PATH"] = f"{node_dir}{os.pathsep}{existing_path}" if existing_path else node_dir
         print(f"MATLAB profile {self.name} ({self.matlab_release}) from {self.directory}", file=sys.stderr, flush=True)
         return subprocess.call([self.launcher, "start-mcp-server", *options], env=env)
 
@@ -233,9 +274,9 @@ class Profile:
         if live["status"] != "passed" or live["profile"] != asdict(self) or live["suite"] != "release":
             raise RuntimeError("Run both interfaces and both rename trials for this profile.")
         for key, folder in (("serena", "serena"), ("server", "MATLAB-language-server")):
-            root = self.directory / folder
+            root = (self.directory / folder).resolve()
             if (
-                Path(gate[key]["path"]) != root
+                Path(gate[key]["path"]).resolve() != root
                 or gate[key]["head_after"] != getattr(self, key)
                 or revision(root) != getattr(self, key)
                 or subprocess.check_output(["git", "status", "--porcelain"], cwd=root)
@@ -591,7 +632,7 @@ def _render_prune_summary(result: PruneResult) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--store", type=Path, default=Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "SerenaMatlab")
+    parser.add_argument("--store", type=Path, default=default_store_dir())
     commands = parser.add_subparsers(dest="action", required=True)
     stage = commands.add_parser("stage")
     stage.add_argument("name")

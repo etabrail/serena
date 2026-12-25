@@ -27,9 +27,14 @@ import platform
 import re
 import shutil
 import subprocess
+import tarfile
+import tempfile
 import threading
+import zipfile
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, ClassVar, Final, cast
+from typing import Any, ClassVar, Final, Literal, cast
+from urllib.parse import urlparse
 
 from serena.util.file_system import is_symlink_or_junction
 from solidlsp import ls_types
@@ -67,6 +72,7 @@ from solidlsp.ls import (
 )
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
+from solidlsp.ls_utils import FileUtils
 from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, SymbolInformation
 from solidlsp.navigation import (
     AuthoritativeMutations,
@@ -90,6 +96,14 @@ log = logging.getLogger(__name__)
 MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
 MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 55
 MINIMUM_NODE_MAJOR: Final = 26
+DEFAULT_SERVER_ARCHIVE_ALLOWED_HOSTS: Final[tuple[str, ...]] = (
+    "github.com",
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+)
+# Optional pinned v55 release archive for zero-config managed downloads once a GitHub Release is published.
+DEFAULT_SERVER_ARCHIVE_URL: str | None = None
+DEFAULT_SERVER_ARCHIVE_SHA256: str | None = None
 
 
 class MatlabLanguageServer(SolidLanguageServer):
@@ -100,11 +114,20 @@ class MatlabLanguageServer(SolidLanguageServer):
     Requirements:
         - MATLAB R2021b or later installed on the system
         - Node.js 26.0.0 or later installed on PATH
-        - ``ls_specific_settings["matlab"]["server_script"]`` configured to the built server entry script
+        - Either ``ls_specific_settings["matlab"]["server_script"]`` pointing to a built server
+          entry script, or ``server_archive`` + ``server_archive_sha256`` pointing to a
+          self-contained v55 release archive (``.tar.gz`` or ``.zip``)
 
     Supported entries in ``ls_specific_settings["matlab"]``:
-        - ``server_script`` (required): Absolute path to the maintained MATLAB Language Server script
+        - ``server_script`` (optional): Absolute path to the maintained MATLAB Language Server script
           (e.g. ``/path/to/MATLAB-language-server/out/index.js``; leading ``~`` is expanded).
+        - ``server_archive`` (optional): Absolute local path or ``https://`` URL to a self-contained
+          v55 release archive produced by ``npm run package-release`` (mutually exclusive with
+          ``server_script``).
+        - ``server_archive_sha256`` (required with ``server_archive``): Expected 64-character
+          hexadecimal SHA-256 digest of ``server_archive``.
+        - ``server_archive_allowed_hosts`` (optional): List of allowed HTTPS hostnames when
+          downloading ``server_archive`` (defaults to GitHub release hosts).
         - ``matlab_path`` (optional): Path to MATLAB installation directory (overrides ``MATLAB_PATH``
           and auto-detection; leading ``~`` is expanded).
         - ``index_workspace`` (optional, default ``True``): Boolean controlling MATLAB workspace
@@ -239,13 +262,293 @@ class MatlabLanguageServer(SolidLanguageServer):
 
     class DependencyProvider(LanguageServerDependencyProvider):
         _ALLOWED_SETTINGS: ClassVar[frozenset[str]] = frozenset(
-            {"server_script", "matlab_path", "index_workspace", "initializationOptions"}
+            {
+                "server_script",
+                "server_archive",
+                "server_archive_sha256",
+                "server_archive_allowed_hosts",
+                "matlab_path",
+                "index_workspace",
+                "initializationOptions",
+            }
         )
         _OBSOLETE_SETTINGS: ClassVar[frozenset[str]] = frozenset({"matlab_extension_version"})
+        _SHA256_RE: ClassVar[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{64}$")
+        _VERIFIED_MARKER: ClassVar[str] = ".verified.json"
+        _MAX_ARCHIVE_EXTRACTED_BYTES: ClassVar[int] = 256 * 1024 * 1024
 
         def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str):
             super().__init__(custom_settings, ls_resources_dir)
             self._matlab_path: str | None = None
+
+        @classmethod
+        def _validate_sha256(cls, raw_sha256: object, setting_name: str = "server_archive_sha256") -> str:
+            if not isinstance(raw_sha256, str) or not cls._SHA256_RE.fullmatch(raw_sha256.strip()):
+                raise ValueError(
+                    f"ls_specific_settings.matlab.{setting_name} must be a 64-character hexadecimal SHA-256 digest; got {raw_sha256!r}."
+                )
+            return raw_sha256.strip().lower()
+
+        @staticmethod
+        def _validate_allowed_hosts(raw_hosts: object) -> tuple[str, ...]:
+            if raw_hosts is None:
+                return DEFAULT_SERVER_ARCHIVE_ALLOWED_HOSTS
+            if isinstance(raw_hosts, str | bytes) or not isinstance(raw_hosts, Sequence) or len(raw_hosts) == 0:
+                raise ValueError(
+                    f"ls_specific_settings.matlab.server_archive_allowed_hosts must be a non-empty list of hostnames; got {raw_hosts!r}."
+                )
+            hosts: list[str] = []
+            for host in raw_hosts:
+                if not isinstance(host, str) or not host.strip():
+                    raise ValueError(
+                        "ls_specific_settings.matlab.server_archive_allowed_hosts must be a non-empty list of hostnames; "
+                        f"got {raw_hosts!r}."
+                    )
+                hosts.append(host.strip().lower())
+            return tuple(hosts)
+
+        @staticmethod
+        def _detect_archive_kind(path_or_url_path: str) -> Literal["gztar", "zip"]:
+            lower = path_or_url_path.lower()
+            if lower.endswith((".tar.gz", ".tgz")):
+                return "gztar"
+            if lower.endswith(".zip"):
+                return "zip"
+            raise ValueError(
+                f"Unsupported MATLAB server archive format for {path_or_url_path!r}; expected a .tar.gz, .tgz, or .zip archive."
+            )
+
+        @staticmethod
+        def _resolve_contained_path(root: pathlib.Path, rel_path: str) -> pathlib.Path:
+            # reject absolute paths, Windows drive prefixes, backslashes, and parent traversal
+            normalized = rel_path.replace("\\", "/")
+            if not normalized or normalized.startswith("/") or ":" in normalized.split("/", 1)[0]:
+                raise SolidLSPException(f"Unsafe archive member path: {rel_path!r}")
+            parts = [part for part in normalized.split("/") if part not in ("", ".")]
+            if not parts or any(part == ".." for part in parts):
+                raise SolidLSPException(f"Unsafe archive member path: {rel_path!r}")
+            resolved_root = root.resolve()
+            target = (resolved_root / pathlib.PurePosixPath(*parts)).resolve()
+            if target != resolved_root and resolved_root not in target.parents:
+                raise SolidLSPException(f"Archive member escapes extraction root: {rel_path!r}")
+            return target
+
+        @classmethod
+        def _copy_bounded(cls, src: Any, out_file: Any, total_written: int, member_name: str) -> int:
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    return total_written
+                total_written += len(chunk)
+                if total_written > cls._MAX_ARCHIVE_EXTRACTED_BYTES:
+                    raise SolidLSPException(
+                        f"MATLAB server archive exceeds maximum uncompressed size of "
+                        f"{cls._MAX_ARCHIVE_EXTRACTED_BYTES} bytes while extracting {member_name!r}."
+                    )
+                out_file.write(chunk)
+
+        @classmethod
+        def _extract_archive_strict(
+            cls, archive_path: pathlib.Path, target_dir: pathlib.Path, archive_kind: Literal["gztar", "zip"]
+        ) -> None:
+            """Extract only regular files and directories, rejecting symlinks, hardlinks, devices, and path traversal."""
+            total_written = 0
+            if archive_kind == "gztar":
+                with tarfile.open(archive_path, "r:gz") as tar_ref:
+                    for member in tar_ref.getmembers():
+                        if not (member.isfile() or member.isdir()):
+                            raise SolidLSPException(f"Refusing non-regular tar entry {member.name!r} (type={member.type!r}).")
+                        if member.isdir() and member.name.strip("./") == "":
+                            continue
+                        dest = cls._resolve_contained_path(target_dir, member.name)
+                        if member.isdir():
+                            dest.mkdir(parents=True, exist_ok=True)
+                        else:
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            src = tar_ref.extractfile(member)
+                            if src is None:
+                                raise SolidLSPException(f"Could not read tar entry {member.name!r}.")
+                            with src, open(dest, "wb") as out_file:
+                                total_written = cls._copy_bounded(src, out_file, total_written, member.name)
+                return
+
+            with zipfile.ZipFile(archive_path, "r") as zip_ref:
+                for info in zip_ref.infolist():
+                    mode = (info.external_attr >> 16) & 0o170000
+                    if mode == 0o120000:
+                        raise SolidLSPException(f"Refusing symlink zip entry {info.filename!r}.")
+                    if info.is_dir():
+                        if info.filename.strip("./") == "":
+                            continue
+                        cls._resolve_contained_path(target_dir, info.filename).mkdir(parents=True, exist_ok=True)
+                        continue
+                    dest = cls._resolve_contained_path(target_dir, info.filename)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with zip_ref.open(info, "r") as src, open(dest, "wb") as out_file:
+                        total_written = cls._copy_bounded(src, out_file, total_written, info.filename)
+
+        @classmethod
+        def _validate_extracted_layout(cls, root: pathlib.Path) -> pathlib.Path:
+            """Verify release-manifest.json protocol v55 agreement and required runtime files."""
+            manifest_path = root / "release-manifest.json"
+            if not manifest_path.is_file():
+                raise SolidLSPException(f"MATLAB server archive is missing required release-manifest.json at {manifest_path}.")
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise SolidLSPException(f"Malformed MATLAB release-manifest.json at {manifest_path}: {exc}") from exc
+            if not isinstance(manifest, dict):
+                raise SolidLSPException("MATLAB release-manifest.json must contain a JSON object.")
+
+            protocol_version = manifest.get("protocolVersion")
+            if type(protocol_version) is not int or protocol_version != MATLAB_ANALYSIS_PROTOCOL_VERSION:
+                raise SolidLSPException(
+                    f"MATLAB server archive implements protocol version {protocol_version!r}; "
+                    f"Serena requires exact version {MATLAB_ANALYSIS_PROTOCOL_VERSION}."
+                )
+
+            raw_entry = manifest.get("entryScript", "out/index.js")
+            if not isinstance(raw_entry, str) or not raw_entry.strip():
+                raise SolidLSPException(f"MATLAB release-manifest.json has invalid entryScript: {raw_entry!r}.")
+            entry_path = cls._resolve_contained_path(root, raw_entry)
+            if not entry_path.is_file():
+                raise SolidLSPException(f"MATLAB server archive is missing entry script {raw_entry!r} at {entry_path}.")
+
+            matlab_init = cls._resolve_contained_path(root, "matlab/initmatlabls.m")
+            if not matlab_init.is_file():
+                raise SolidLSPException(f"MATLAB server archive is missing MATLAB runtime helpers at {matlab_init}.")
+
+            # verify declared external runtime packages (e.g. chokidar) were bundled into node_modules
+            raw_externals = manifest.get("externals")
+            if raw_externals is not None:
+                if not isinstance(raw_externals, list) or not all(isinstance(ext, str) and ext.strip() for ext in raw_externals):
+                    raise SolidLSPException(f"MATLAB release-manifest.json has invalid externals list: {raw_externals!r}.")
+                for ext in raw_externals:
+                    ext_pkg = cls._resolve_contained_path(root, f"node_modules/{ext.strip()}/package.json")
+                    if not ext_pkg.is_file():
+                        raise SolidLSPException(f"MATLAB server archive is missing required external runtime package {ext!r} at {ext_pkg}.")
+            return entry_path
+
+        @classmethod
+        def _validated_installed_entry(cls, install_dir: pathlib.Path, expected_sha256: str) -> pathlib.Path | None:
+            marker_path = install_dir / cls._VERIFIED_MARKER
+            if not marker_path.is_file():
+                return None
+            try:
+                marker = json.loads(marker_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return None
+            if (
+                not isinstance(marker, dict)
+                or marker.get("archive_sha256") != expected_sha256
+                or marker.get("protocol_version") != MATLAB_ANALYSIS_PROTOCOL_VERSION
+            ):
+                return None
+            try:
+                return cls._validate_extracted_layout(install_dir)
+            except SolidLSPException:
+                return None
+
+        def _resolve_verified_server_archive(
+            self,
+            raw_archive: object,
+            raw_sha256: object,
+            raw_allowed_hosts: object,
+        ) -> str:
+            """Verify, install if needed, and return the entry script from a self-contained v55 server archive."""
+            if not isinstance(raw_archive, str) or not raw_archive.strip():
+                raise ValueError(
+                    f"ls_specific_settings.matlab.server_archive must be a non-empty path or https:// URL; got {raw_archive!r}."
+                )
+            archive_source = raw_archive.strip()
+            expected_sha256 = self._validate_sha256(raw_sha256)
+            allowed_hosts = self._validate_allowed_hosts(raw_allowed_hosts)
+
+            parsed_url = urlparse(archive_source)
+            is_url = parsed_url.scheme != "" and not (len(parsed_url.scheme) == 1 and archive_source[1:2] == ":")
+            local_archive_path: pathlib.Path | None = None
+            if is_url:
+                if parsed_url.scheme.lower() != "https" or not parsed_url.hostname:
+                    raise ValueError(
+                        f"ls_specific_settings.matlab.server_archive URL must use https:// with a valid host; got {archive_source!r}."
+                    )
+                archive_kind = self._detect_archive_kind(parsed_url.path)
+            else:
+                expanded = os.path.expanduser(archive_source)
+                if not os.path.isabs(expanded):
+                    raise ValueError(
+                        f"ls_specific_settings.matlab.server_archive local path must be absolute; got relative path {archive_source!r}."
+                    )
+                local_archive_path = pathlib.Path(os.path.normpath(expanded))
+                if not local_archive_path.is_file():
+                    raise ValueError(f"Configured MATLAB server archive does not exist or is not a file: {local_archive_path}")
+                archive_kind = self._detect_archive_kind(local_archive_path.name)
+
+            releases_dir = pathlib.Path(self._ls_resources_dir) / "releases"
+            install_dir = releases_dir / f"v{MATLAB_ANALYSIS_PROTOCOL_VERSION}-{expected_sha256[:24]}"
+            if is_symlink_or_junction(str(install_dir)):
+                raise SolidLSPException(f"Refusing symlink or junction at MATLAB archive install directory: {install_dir}")
+            existing_entry = self._validated_installed_entry(install_dir, expected_sha256)
+            if existing_entry is not None:
+                return str(existing_entry)
+
+            releases_dir.mkdir(parents=True, exist_ok=True)
+            staging_dir = pathlib.Path(tempfile.mkdtemp(prefix=f".staging-{expected_sha256[:12]}-", dir=str(releases_dir)))
+            download_tmp_dir: pathlib.Path | None = None
+            try:
+                if is_url:
+                    download_tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="matlab_archive_dl_"))
+                    downloaded_file = download_tmp_dir / ("archive.tar.gz" if archive_kind == "gztar" else "archive.zip")
+                    log.info("Downloading verified MATLAB Language Server archive from %s ...", archive_source)
+                    FileUtils.download_file_verified(
+                        archive_source,
+                        str(downloaded_file),
+                        expected_sha256=expected_sha256,
+                        allowed_hosts=allowed_hosts,
+                    )
+                    archive_to_extract = downloaded_file
+                else:
+                    assert local_archive_path is not None
+                    actual_sha256 = FileUtils.calculate_sha256(str(local_archive_path))
+                    if actual_sha256.lower() != expected_sha256:
+                        raise SolidLSPException(
+                            f"Checksum verification failed for MATLAB server archive '{local_archive_path}': "
+                            f"expected {expected_sha256}, got {actual_sha256}."
+                        )
+                    archive_to_extract = local_archive_path
+
+                self._extract_archive_strict(archive_to_extract, staging_dir, archive_kind)
+                self._validate_extracted_layout(staging_dir)
+                marker_payload = {
+                    "archive_sha256": expected_sha256,
+                    "protocol_version": MATLAB_ANALYSIS_PROTOCOL_VERSION,
+                    "source": archive_source,
+                }
+                (staging_dir / self._VERIFIED_MARKER).write_text(json.dumps(marker_payload, indent=2) + "\n", encoding="utf-8")
+
+                # promote staging directory atomically, tolerating concurrent installation of the same archive
+                if is_symlink_or_junction(str(install_dir)):
+                    raise SolidLSPException(f"Refusing symlink or junction at MATLAB archive install directory: {install_dir}")
+                if install_dir.exists():
+                    winner_entry = self._validated_installed_entry(install_dir, expected_sha256)
+                    if winner_entry is not None:
+                        return str(winner_entry)
+                    shutil.rmtree(install_dir)
+                try:
+                    staging_dir.rename(install_dir)
+                except OSError:
+                    winner_entry = self._validated_installed_entry(install_dir, expected_sha256)
+                    if winner_entry is not None:
+                        return str(winner_entry)
+                    raise
+                installed_entry = self._validate_extracted_layout(install_dir)
+                log.info("Installed verified MATLAB Language Server v%d at %s", MATLAB_ANALYSIS_PROTOCOL_VERSION, install_dir)
+                return str(installed_entry)
+            finally:
+                if staging_dir.exists():
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+                if download_tmp_dir is not None and download_tmp_dir.exists():
+                    shutil.rmtree(download_tmp_dir, ignore_errors=True)
 
         def _validate_and_resolve_server_script(self) -> str:
             """Validate MATLAB settings and return the normalized absolute ``server_script`` path."""
@@ -267,7 +570,8 @@ class MatlabLanguageServer(SolidLanguageServer):
             if unknown_keys:
                 raise ValueError(
                     f"Unsupported MATLAB setting(s) in ls_specific_settings.matlab: {', '.join(unknown_keys)}. "
-                    "Supported settings: server_script, matlab_path, index_workspace."
+                    "Supported settings: server_script, server_archive, server_archive_sha256, "
+                    "server_archive_allowed_hosts, matlab_path, index_workspace."
                 )
 
             # validate optional settings eagerly
@@ -283,14 +587,41 @@ class MatlabLanguageServer(SolidLanguageServer):
                 if not isinstance(raw_matlab_path, str) or not raw_matlab_path.strip():
                     raise ValueError(f"ls_specific_settings.matlab.matlab_path must be a non-empty string path; got {raw_matlab_path!r}.")
 
+            has_server_script = raw_settings.get("server_script") is not None
+            has_server_archive = raw_settings.get("server_archive") is not None
+            has_archive_options = (
+                raw_settings.get("server_archive_sha256") is not None or raw_settings.get("server_archive_allowed_hosts") is not None
+            )
+            if has_server_script and (has_server_archive or has_archive_options):
+                raise ValueError(
+                    "Configure either 'ls_specific_settings.matlab.server_script' or "
+                    "'ls_specific_settings.matlab.server_archive' (with 'server_archive_sha256'), not both."
+                )
+
+            if has_server_archive:
+                return self._resolve_verified_server_archive(
+                    raw_settings["server_archive"],
+                    raw_settings.get("server_archive_sha256"),
+                    raw_settings.get("server_archive_allowed_hosts"),
+                )
+
+            if not has_server_script and DEFAULT_SERVER_ARCHIVE_URL is not None and DEFAULT_SERVER_ARCHIVE_SHA256 is not None:
+                return self._resolve_verified_server_archive(
+                    DEFAULT_SERVER_ARCHIVE_URL,
+                    DEFAULT_SERVER_ARCHIVE_SHA256,
+                    raw_settings.get("server_archive_allowed_hosts"),
+                )
+
             # validate required server_script path
             raw_script = self._custom_settings.get("server_script")
             if not isinstance(raw_script, str) or not raw_script.strip():
                 raise ValueError(
-                    "MATLAB language server requires 'ls_specific_settings.matlab.server_script' in "
-                    "~/.serena/serena_config.yml (or .serena/project.yml) to point to the absolute path of a "
-                    f"built MATLAB Language Server entry script supporting Analysis Protocol v{MATLAB_ANALYSIS_PROTOCOL_VERSION} "
-                    "(run `npm run package` in the MATLAB-language-server checkout, then point to out/index.js). "
+                    "MATLAB language server requires 'ls_specific_settings.matlab.server_script' (or "
+                    "'server_archive' + 'server_archive_sha256') in ~/.serena/serena_config.yml "
+                    "(or .serena/project.yml) pointing to a MATLAB Language Server build supporting "
+                    f"Analysis Protocol v{MATLAB_ANALYSIS_PROTOCOL_VERSION} "
+                    "(run `npm run package` in the MATLAB-language-server checkout for out/index.js, "
+                    "or `npm run package-release` for a self-contained archive). "
                     "See docs/03-special-guides/matlab_quickstart.md for setup instructions."
                 )
             expanded_script = os.path.expanduser(raw_script)

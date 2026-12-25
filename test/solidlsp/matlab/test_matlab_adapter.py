@@ -182,6 +182,205 @@ def test_matlab_dependency_provider_rejects_invalid_and_obsolete_settings(monkey
         ok_provider.create_launch_command()
 
 
+def test_matlab_verified_server_archive_installation_and_fail_closed_validation(monkeypatch, tmp_path) -> None:
+    import hashlib
+    import io
+    import json
+    import shutil
+    import tarfile
+    import zipfile
+    from pathlib import Path
+
+    from solidlsp.language_servers import matlab_language_server as mls_mod
+
+    def _make_tar_gz(dest: Path, files: dict[str, bytes], *, symlink_entry: tuple[str, str] | None = None) -> str:
+        with tarfile.open(dest, "w:gz") as tf:
+            for name, payload in files.items():
+                info = tarfile.TarInfo(name=name)
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+            if symlink_entry is not None:
+                link_name, link_target = symlink_entry
+                sym = tarfile.TarInfo(name=link_name)
+                sym.type = tarfile.SYMTYPE
+                sym.linkname = link_target
+                tf.addfile(sym)
+        return hashlib.sha256(dest.read_bytes()).hexdigest()
+
+    def _make_zip(dest: Path, files: dict[str, bytes], *, symlink_entry: str | None = None) -> str:
+        with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name, payload in files.items():
+                zf.writestr(name, payload)
+            if symlink_entry is not None:
+                zi = zipfile.ZipInfo(symlink_entry)
+                zi.external_attr = 0o120777 << 16
+                zf.writestr(zi, "target")
+        return hashlib.sha256(dest.read_bytes()).hexdigest()
+
+    valid_files = {
+        "release-manifest.json": json.dumps(
+            {"protocolVersion": MATLAB_ANALYSIS_PROTOCOL_VERSION, "entryScript": "out/index.js", "externals": ["chokidar"]}
+        ).encode("utf-8"),
+        "out/index.js": b"// verified server entry\n",
+        "matlab/initmatlabls.m": b"function initmatlabls()\nend\n",
+        "node_modules/chokidar/package.json": b'{"name": "chokidar"}\n',
+        "node_modules/chokidar/index.js": b"module.exports = {};\n",
+    }
+
+    tar_archive = tmp_path / "mls-v55.tar.gz"
+    tar_sha = _make_tar_gz(tar_archive, valid_files)
+    zip_archive = tmp_path / "mls-v55.zip"
+    zip_sha = _make_zip(zip_archive, valid_files)
+
+    # Stub node lookup + version check so create_launch_command returns the resolved command
+    monkeypatch.setattr(
+        "solidlsp.language_servers.matlab_language_server.shutil.which", lambda name: "/usr/bin/node" if name == "node" else None
+    )
+    monkeypatch.setattr(MatlabLanguageServer.DependencyProvider, "_check_node_version", staticmethod(lambda _path: None))
+
+    # 1. Local .tar.gz verified install
+    resources_dir = tmp_path / "ls-resources"
+    tar_provider = MatlabLanguageServer.DependencyProvider(
+        SolidLSPSettings.CustomLSSettings({"server_archive": str(tar_archive), "server_archive_sha256": tar_sha.upper()}),
+        str(resources_dir),
+    )
+    tar_cmd = tar_provider.create_launch_command()
+    assert tar_cmd[0] == "/usr/bin/node" and tar_cmd[2] == "--stdio"
+    installed_tar_entry = Path(tar_cmd[1])
+    assert installed_tar_entry.is_file()
+    assert (installed_tar_entry.parent.parent / "matlab" / "initmatlabls.m").is_file()
+    assert (installed_tar_entry.parent.parent / "node_modules" / "chokidar" / "index.js").is_file()
+
+    # 2. Local .zip verified install
+    zip_provider = MatlabLanguageServer.DependencyProvider(
+        SolidLSPSettings.CustomLSSettings({"server_archive": str(zip_archive), "server_archive_sha256": zip_sha}),
+        str(resources_dir),
+    )
+    zip_cmd = zip_provider.create_launch_command()
+    assert Path(zip_cmd[1]).is_file()
+    assert zip_cmd[1] != tar_cmd[1]
+
+    # 3. HTTPS verified download caches across invocations and forwards allowed_hosts + expected_sha256
+    download_calls: list[tuple[str, str | None, tuple[str, ...] | None]] = []
+
+    def _fake_download(url: str, target_path: str, expected_sha256: str | None = None, allowed_hosts=None) -> None:
+        download_calls.append((url, expected_sha256, tuple(allowed_hosts) if allowed_hosts is not None else None))
+        shutil.copyfile(tar_archive, target_path)
+
+    monkeypatch.setattr(mls_mod.FileUtils, "download_file_verified", staticmethod(_fake_download))
+    https_resources = tmp_path / "https-resources"
+    https_url = "https://artifacts.example.com/matlab-language-server-v55-1.3.17.tar.gz"
+    https_provider = MatlabLanguageServer.DependencyProvider(
+        SolidLSPSettings.CustomLSSettings(
+            {
+                "server_archive": https_url,
+                "server_archive_sha256": tar_sha,
+                "server_archive_allowed_hosts": ["artifacts.example.com"],
+            }
+        ),
+        str(https_resources),
+    )
+    first_cmd = https_provider.create_launch_command()
+    second_cmd = https_provider.create_launch_command()
+    assert first_cmd == second_cmd
+    assert len(download_calls) == 1
+    assert download_calls[0] == (https_url, tar_sha, ("artifacts.example.com",))
+
+    # 4. Zero-config default pin works when DEFAULT_SERVER_ARCHIVE_URL and DEFAULT_SERVER_ARCHIVE_SHA256 are set
+    default_resources = tmp_path / "default-resources"
+    default_url = "https://github.com/etabrail/MATLAB-language-server/releases/download/v55/matlab-language-server-v55-1.3.17.tar.gz"
+    monkeypatch.setattr(mls_mod, "DEFAULT_SERVER_ARCHIVE_URL", default_url)
+    monkeypatch.setattr(mls_mod, "DEFAULT_SERVER_ARCHIVE_SHA256", tar_sha)
+    default_provider = MatlabLanguageServer.DependencyProvider(
+        SolidLSPSettings.CustomLSSettings({}),
+        str(default_resources),
+    )
+    default_cmd = default_provider.create_launch_command()
+    assert Path(default_cmd[1]).is_file()
+    assert len(download_calls) == 2
+    assert download_calls[1] == (default_url, tar_sha, mls_mod.DEFAULT_SERVER_ARCHIVE_ALLOWED_HOSTS)
+
+    # Reset defaults before negative tests
+    monkeypatch.setattr(mls_mod, "DEFAULT_SERVER_ARCHIVE_URL", None)
+    monkeypatch.setattr(mls_mod, "DEFAULT_SERVER_ARCHIVE_SHA256", None)
+
+    # 5. Fail-closed setting validations
+    bad_settings: list[tuple[dict[str, Any], type[Exception], str]] = [
+        (
+            {"server_script": str(installed_tar_entry), "server_archive": str(tar_archive), "server_archive_sha256": tar_sha},
+            ValueError,
+            "not both",
+        ),
+        (
+            {"server_script": str(installed_tar_entry), "server_archive_sha256": tar_sha},
+            ValueError,
+            "not both",
+        ),
+        ({"server_archive": str(tar_archive)}, ValueError, "64-character hexadecimal"),
+        ({"server_archive": str(tar_archive), "server_archive_sha256": "not-hex"}, ValueError, "64-character hexadecimal"),
+        ({"server_archive": "http://example.com/a.tar.gz", "server_archive_sha256": tar_sha}, ValueError, "https://"),
+        ({"server_archive": "relative/a.tar.gz", "server_archive_sha256": tar_sha}, ValueError, "must be absolute"),
+        ({"server_archive": str(tmp_path / "missing.tar.gz"), "server_archive_sha256": tar_sha}, ValueError, "does not exist"),
+        (
+            {"server_archive": str(tar_archive), "server_archive_sha256": tar_sha, "server_archive_allowed_hosts": []},
+            ValueError,
+            "non-empty list",
+        ),
+        ({"server_archive": str(tar_archive), "server_archive_sha256": "0" * 64}, SolidLSPException, "Checksum verification failed"),
+    ]
+    bad_ext = tmp_path / "mls.rar"
+    bad_ext.write_bytes(b"rar")
+    bad_settings.append(
+        ({"server_archive": str(bad_ext), "server_archive_sha256": "a" * 64}, ValueError, "Unsupported MATLAB server archive format")
+    )
+
+    for settings_dict, exc_type, match_text in bad_settings:
+        prov = MatlabLanguageServer.DependencyProvider(
+            SolidLSPSettings.CustomLSSettings(settings_dict),
+            str(tmp_path / "bad-resources"),
+        )
+        with pytest.raises(exc_type, match=match_text):
+            prov.create_launch_command()
+
+    # 6. Fail-closed archive content validations: wrong protocol, missing matlab helpers, traversal, tar symlink, zip symlink
+    wrong_proto_tar = tmp_path / "wrong-proto.tar.gz"
+    wrong_proto_sha = _make_tar_gz(
+        wrong_proto_tar,
+        {**valid_files, "release-manifest.json": json.dumps({"protocolVersion": 54, "entryScript": "out/index.js"}).encode("utf-8")},
+    )
+    missing_matlab_tar = tmp_path / "no-matlab.tar.gz"
+    missing_matlab_sha = _make_tar_gz(
+        missing_matlab_tar,
+        {k: v for k, v in valid_files.items() if not k.startswith("matlab/")},
+    )
+    missing_external_tar = tmp_path / "no-chokidar.tar.gz"
+    missing_external_sha = _make_tar_gz(
+        missing_external_tar,
+        {k: v for k, v in valid_files.items() if not k.startswith("node_modules/chokidar/")},
+    )
+    traversal_tar = tmp_path / "traversal.tar.gz"
+    traversal_sha = _make_tar_gz(traversal_tar, {**valid_files, "../escape.js": b"bad"})
+    symlink_tar = tmp_path / "symlink.tar.gz"
+    symlink_tar_sha = _make_tar_gz(symlink_tar, valid_files, symlink_entry=("out/link.js", "/etc/passwd"))
+    symlink_zip = tmp_path / "symlink.zip"
+    symlink_zip_sha = _make_zip(symlink_zip, valid_files, symlink_entry="out/link.js")
+
+    for bad_archive, bad_sha, match_text in [
+        (wrong_proto_tar, wrong_proto_sha, f"exact version {MATLAB_ANALYSIS_PROTOCOL_VERSION}"),
+        (missing_matlab_tar, missing_matlab_sha, "missing MATLAB runtime helpers"),
+        (missing_external_tar, missing_external_sha, "missing required external runtime package 'chokidar'"),
+        (traversal_tar, traversal_sha, "Unsafe archive member path"),
+        (symlink_tar, symlink_tar_sha, "Refusing non-regular tar entry"),
+        (symlink_zip, symlink_zip_sha, "Refusing symlink zip entry"),
+    ]:
+        prov = MatlabLanguageServer.DependencyProvider(
+            SolidLSPSettings.CustomLSSettings({"server_archive": str(bad_archive), "server_archive_sha256": bad_sha}),
+            str(tmp_path / "reject-resources"),
+        )
+        with pytest.raises(SolidLSPException, match=match_text):
+            prov.create_launch_command()
+
+
 def test_matlab_find_installation_discovers_windows_and_path_installations(monkeypatch, tmp_path) -> None:
     win_root = tmp_path / "MATLAB" / "R2026b"
     (win_root / "bin").mkdir(parents=True)

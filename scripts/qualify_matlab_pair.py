@@ -45,7 +45,7 @@ from scripts.probe_matlab_pair import (
     explain_failure,
     require,
 )
-from scripts.stage_matlab_pair import Profile, revision, write_json
+from scripts.stage_matlab_pair import Profile, default_store_dir, revision, venv_executable, write_json
 
 
 @dataclass(frozen=True)
@@ -277,7 +277,7 @@ def development_profile(server: Path, base: Profile, client: Path | None = None)
         root=str(client.parent),
         serena=revision(client),
         server=revision(server),
-        launcher=str(client / ".venv/Scripts/serena.exe"),
+        launcher=str(venv_executable(client / ".venv", "serena")),
         server_script=str(server / "out/index.js"),
         protocol=protocol,
         receipt="",
@@ -1969,7 +1969,7 @@ def main() -> None:
         parser.error("Run pressure experiments with --jobs 1.")
     if args.jobs < 1 or args.repeats < 1:
         parser.error("Use a positive number of jobs and repetitions.")
-    store = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "SerenaMatlab"
+    store = default_store_dir()
     active_store = store if args.profile is None and args.server is None else None
     profile = Profile.load(args.profile) if args.profile is not None else active_profile(store)
     if args.server:

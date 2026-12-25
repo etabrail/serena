@@ -114,7 +114,7 @@ def test_development_profile_reads_server_protocol_version(tmp_path: Path, monke
     assert dev.protocol == 55
     assert dev.serena == "client-dev"
     assert dev.server == "server-dev"
-    assert dev.launcher == str(client.resolve() / ".venv/Scripts/serena.exe")
+    assert dev.launcher == str(pair.venv_executable(client.resolve() / ".venv", "serena"))
     assert dev.server_script == str(server.resolve() / "out/index.js")
     assert dev.receipt == ""
 
@@ -367,3 +367,46 @@ def test_prune_removes_deeply_nested_paths_exceeding_legacy_max_path(tmp_path: P
     assert [r.name for r in result.removed] == ["r1-long-candidate-name"]
     assert result.reclaimed_bytes is not None and result.reclaimed_bytes >= 256
     assert not old.directory.exists()
+
+
+def test_cross_platform_staging_helpers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # default_store_dir resolves per OS convention
+    monkeypatch.setattr(pair.sys, "platform", "win32")
+    monkeypatch.setattr(pair.Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "LocalAppData"))
+    assert pair.default_store_dir() == tmp_path / "LocalAppData" / "SerenaMatlab"
+    monkeypatch.setenv("LOCALAPPDATA", "   ")
+    assert pair.default_store_dir() == tmp_path / "home" / "SerenaMatlab"
+
+    monkeypatch.setattr(pair.sys, "platform", "darwin")
+    assert pair.default_store_dir() == tmp_path / "home" / "Library" / "Application Support" / "SerenaMatlab"
+
+    monkeypatch.setattr(pair.sys, "platform", "linux")
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    assert pair.default_store_dir() == tmp_path / "home" / ".local" / "share" / "SerenaMatlab"
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    assert pair.default_store_dir() == tmp_path / "xdg" / "SerenaMatlab"
+
+    # venv_executable and find_npm resolve platform-specific executable layouts
+    venv_dir = tmp_path / ".venv"
+    monkeypatch.setattr(pair.sys, "platform", "linux")
+    assert pair.venv_executable(venv_dir, "serena") == venv_dir / "bin" / "serena"
+    monkeypatch.setattr(pair.shutil, "which", lambda name: "/usr/bin/npm" if name == "npm" else None)
+    assert pair.find_npm() == "/usr/bin/npm"
+
+    monkeypatch.setattr(pair.sys, "platform", "win32")
+    assert pair.venv_executable(venv_dir, "serena") == venv_dir / "Scripts" / "serena.exe"
+    monkeypatch.setattr(pair.shutil, "which", lambda name: "C:/nodejs/npm.cmd" if name == "npm.cmd" else None)
+    assert pair.find_npm() == "C:/nodejs/npm.cmd"
+
+    # detect_matlab_release parses VersionInfo.xml and falls back gracefully when missing or malformed
+    matlab_dir = tmp_path / "MATLAB_R2026b.app"
+    matlab_dir.mkdir()
+    assert pair.detect_matlab_release(matlab_dir) == "MATLAB_R2026b.app"
+    (matlab_dir / "VersionInfo.xml").write_text("<not valid xml", encoding="utf-8")
+    assert pair.detect_matlab_release(matlab_dir) == "MATLAB_R2026b.app"
+    (matlab_dir / "VersionInfo.xml").write_text(
+        "<MathWorks_version_info><release>R2026b</release></MathWorks_version_info>", encoding="utf-8"
+    )
+    assert pair.detect_matlab_release(matlab_dir) == "R2026b"

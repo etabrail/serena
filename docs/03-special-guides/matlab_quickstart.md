@@ -11,7 +11,9 @@ For detailed protocol settings and refusal/coverage semantics, see [MATLAB confi
 - **Python 3.11–3.14** (or `uv`) with Serena installed.
 - **Matching MATLAB Language Server checkout** built for Analysis Protocol v55.
 
-## 1. Build the MATLAB Language Server
+## 1. Build or obtain the MATLAB Language Server
+
+### Option A: Build from a source checkout
 
 Clone and package the matching server checkout:
 
@@ -24,18 +26,28 @@ npm run package
 
 This produces `out/index.js`, which runs alongside the checkout's `matlab/` helper directory and `node_modules/` (`chokidar`).
 
+To build a portable, self-contained v55 release archive (~1 MB `.tar.gz` bundling `out/index.js`, `matlab/`, and `chokidar`'s pure-JS runtime closure plus `.sha256` and `.manifest.json`) that can be copied to other machines without cloning the repository or running `npm ci`:
+
+```bash
+npm run package-release
+```
+
 To verify the production bundle against your local MATLAB installation before wiring up Serena:
 
 ```bash
 # Set MATLAB_PATH if `matlab` is not already on PATH
 node build/checkBundle.cjs --live
+# Or verify an extracted standalone archive:
+node build/checkBundle.cjs --entry /path/to/extracted/out/index.js --live
 ```
 
 A healthy build prints `Bundle OK, protocol v55, ...`.
 
 ## 2. Configure Serena
 
-Add `ls_specific_settings.matlab` to your global `~/.serena/serena_config.yml` so it applies across all MATLAB repositories and git worktrees:
+Add `ls_specific_settings.matlab` to your global `~/.serena/serena_config.yml` so it applies across all MATLAB repositories and git worktrees.
+
+**From a local source build (`server_script`):**
 
 ```yaml
 ls_specific_settings:
@@ -45,19 +57,30 @@ ls_specific_settings:
     index_workspace: true
 ```
 
+**From a SHA-256-verified self-contained release archive (`server_archive`):**
+
+```yaml
+ls_specific_settings:
+  matlab:
+    server_archive: /absolute/path/to/matlab-language-server-v55-1.3.17.tar.gz # or https:// URL
+    server_archive_sha256: <64-char-hex-sha256-from-.sha256-file>
+    # server_archive_allowed_hosts: [artifacts.example.com] # optional for private HTTPS mirrors
+    index_workspace: true
+```
+
 On Windows, use forward slashes or escaped backslashes (for example `C:/path/to/MATLAB-language-server/out/index.js`).
 
-> **Note:** Setting `ls_specific_settings.matlab` inside a repository's `.serena/project.yml` replaces the global `matlab` block wholesale rather than merging keys, so any project-level override must repeat `server_script`.
+> **Note:** Setting `ls_specific_settings.matlab` inside a repository's `.serena/project.yml` replaces the global `matlab` block wholesale rather than merging keys, so any project-level override must repeat `server_script` (or `server_archive` + `server_archive_sha256`).
 
 ## 3. Validate setup and run a health check
 
-Verify prerequisites and configuration without starting a full MCP session:
+Install/verify a configured `server_archive` and validate prerequisites without starting a full MCP session:
 
 ```bash
 serena download-ls-dependencies matlab
 ```
 
-This checks `server_script`, Node.js `>=26.0.0`, and MATLAB installation discovery (Serena does not download or discover VS Code MATLAB extensions).
+This extracts and verifies `server_archive` (checking SHA-256 and `release-manifest.json` protocol `v55`) if configured, and validates `server_script`, Node.js `>=26.0.0`, and MATLAB installation discovery (Serena does not download or discover VS Code MATLAB extensions).
 
 Then register your MATLAB repository and run the end-to-end health check:
 

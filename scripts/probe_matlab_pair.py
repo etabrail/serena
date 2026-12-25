@@ -24,7 +24,7 @@ from mcp.types import TextContent
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.stage_matlab_pair import Profile, revision, write_json
+from scripts.stage_matlab_pair import Profile, default_store_dir, revision, write_json
 
 COMPILER = "matlab/src/+aa/+scenario/compile.m"
 CACHE = "matlab/src/+aa/+internal/cache.m"
@@ -449,7 +449,7 @@ def explain_failure(log: str, exc: BaseException) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--store", type=Path, default=Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "SerenaMatlab")
+    parser.add_argument("--store", type=Path, default=default_store_dir())
     parser.add_argument("--candidate", help="Omit to verify the selected profile.")
     parser.add_argument("--repository", required=True, type=Path)
     parser.add_argument("--interface", choices=["tools", "REPL", "both"], default="both")
