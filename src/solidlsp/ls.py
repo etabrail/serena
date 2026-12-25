@@ -2036,6 +2036,13 @@ class SolidLanguageServer(ABC):
                 self._published_diagnostics_generation_by_uri.clear()
             self._published_diagnostics_generation = 0
 
+    def is_pull_diagnostics_authoritative(self) -> bool:
+        """
+        Whether a successful pull-diagnostics response (including an empty report) is authoritative
+        on its own without waiting for asynchronous ``publishDiagnostics`` notifications.
+        """
+        return self._is_pull_diagnostics_authoritative()
+
     def _is_pull_diagnostics_authoritative(self) -> bool:
         """
         Whether a successful pull-diagnostics response (including an empty report) is

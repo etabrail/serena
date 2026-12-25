@@ -526,6 +526,69 @@ def test_safe_delete_symbol_accepts_name_path_alias() -> None:
     api.safe_delete_symbol.assert_called_once_with("unused", "unused.m")
 
 
+def test_get_diagnostics_for_symbol_accepts_relative_path_alias() -> None:
+    from serena.tools.symbol_tools import GetDiagnosticsForSymbolTool
+
+    assert GetDiagnosticsForSymbolTool.get_param_aliases() == {"relative_path": "reference_file"}
+
+    agent = MagicMock()
+    agent.is_using_language_server.return_value = True
+    agent.get_context.return_value = SerenaAgentContext.load_default()
+    agent.is_single_project.return_value = False
+    agent.issue_task.side_effect = lambda fn, *_args, **_kwargs: MagicMock(result=lambda *_a, **_kw: fn())
+    tool = GetDiagnosticsForSymbolTool(agent)
+    api = MagicMock()
+    api.get_diagnostics_for_symbol.return_value.represent.return_value = "{}"
+    tool._api = MagicMock(return_value=api)
+
+    mcp_tool = make_tool(tool, openai_tool_compatible=True)
+    context = _client_context(Implementation(name="example-client", version="1.0"))
+    res = asyncio.run(mcp_tool.run({"name_path": "myFn", "relative_path": "src/myFn.m"}, context))
+    assert res == "{}"
+    api.get_diagnostics_for_symbol.assert_called_once_with(
+        "myFn",
+        reference_file="src/myFn.m",
+        check_symbol_references=False,
+        min_severity=4,
+        max_answer_chars=-1,
+    )
+
+
+def test_initial_instructions_does_not_block_behind_queued_task_executor_work() -> None:
+    import threading
+    import time
+
+    from serena.agent import SerenaAgent
+    from serena.config.serena_config import SerenaConfig
+    from serena.tools.workflow_tools import InitialInstructionsTool
+
+    config = SerenaConfig(gui_log_window=False, web_dashboard=False)
+    agent = SerenaAgent(serena_config=config)
+    started = threading.Event()
+    release = threading.Event()
+    try:
+
+        def slow_startup() -> None:
+            started.set()
+            release.wait(timeout=10.0)
+
+        bg_task = agent.issue_task(slow_startup, name="SimulatedSlowLSStartup")
+        assert started.wait(timeout=5.0), "Background task did not start on task executor"
+
+        tool = agent.get_tool(InitialInstructionsTool)
+        t0 = time.monotonic()
+        prompt = tool.apply_ex(log_call=False, catch_exceptions=False)
+        elapsed = time.monotonic() - t0
+
+        assert "<serena>" in prompt
+        assert "Your Serena session id is" in prompt
+        assert elapsed < 2.0, f"InitialInstructionsTool blocked behind task executor ({elapsed:.2f}s)"
+        assert not bg_task.is_done(), "Background task should still be running while initial_instructions returned"
+    finally:
+        release.set()
+        agent.on_shutdown()
+
+
 def test_all_registered_tools_produce_valid_openai_schemas() -> None:
     registry = ToolRegistry()
     mock_agent = MockAgent()

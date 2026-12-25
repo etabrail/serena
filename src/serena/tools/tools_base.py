@@ -299,6 +299,14 @@ class Tool(Component):
         """
         return {}
 
+    def _runs_on_task_executor(self) -> bool:
+        """
+        :return: whether this tool must be serialized through the agent's single-lane FIFO task executor.
+            Override to return ``False`` only for thread-safe prompt/metadata tools that do not depend on
+            language-server startup or project mutations.
+        """
+        return True
+
     def apply_ex(self, log_call: bool = True, catch_exceptions: bool = True, mcp_ctx: Context | None = None, **kwargs) -> str:
         """
         Applies the tool with logging and exception handling, using the given keyword arguments.
@@ -321,7 +329,7 @@ class Tool(Component):
             except Exception as e:
                 log.info(f"Failed to get client info: {e}.")
 
-        def task() -> str:
+        def task(save_ls_caches: bool = True) -> str:
             apply_fn = self.get_apply_fn()
 
             try:
@@ -379,32 +387,45 @@ class Tool(Component):
             if log_call:
                 log.info(f"Result: {result}")
 
-            try:
-                ls_manager = self.agent.get_language_server_manager()
-                if ls_manager is not None:
-                    ls_manager.save_all_caches_if_due()
-            except Exception as e:
-                log.error(f"Error saving language server cache: {e}")
+            if save_ls_caches:
+                try:
+                    ls_manager = self.agent.get_language_server_manager()
+                    if ls_manager is not None:
+                        ls_manager.save_all_caches_if_due()
+                except Exception as e:
+                    log.error(f"Error saving language server cache: {e}")
 
             return result
 
-        # execute the tool in the agent's task executor, with timeout
-        # (task timeout bounds task execution in the dispatcher once it runs, result timeout limits the time we wait)
+        # execute directly when the tool does not depend on task-executor serialization (e.g. initial_instructions
+        # returning immediately while a slow language server starts asynchronously in the background)
         tool_call_error: ToolCallError
-        timeout = self.agent.serena_config.tool_timeout
-        try:
-            task_exec = self.agent.issue_task(task, name=self.__class__.__name__, timeout=timeout)
-            return task_exec.result(timeout=timeout)
-        except ToolCallError as e:
-            tool_call_error = e
-        except TimeoutError:
-            msg = f"Tool execution timed out after {timeout} seconds. "
-            log.error(msg)
-            tool_call_error = ToolCallError(msg)
-        except Exception as e:  # unexpected errors (exceptions in the task itself are caught and forwarded as ToolCallError)
-            msg = f"{e.__class__.__name__}: {e}"
-            log.error(msg)
-            tool_call_error = ToolCallError(msg)
+        if not self._runs_on_task_executor():
+            try:
+                return task(save_ls_caches=False)
+            except ToolCallError as e:
+                tool_call_error = e
+            except Exception as e:
+                msg = f"{e.__class__.__name__}: {e}"
+                log.error(msg)
+                tool_call_error = ToolCallError(msg)
+        else:
+            # execute the tool in the agent's task executor, with timeout
+            # (task timeout bounds task execution in the dispatcher once it runs, result timeout limits the time we wait)
+            timeout = self.agent.serena_config.tool_timeout
+            try:
+                task_exec = self.agent.issue_task(task, name=self.__class__.__name__, timeout=timeout)
+                return task_exec.result(timeout=timeout)
+            except ToolCallError as e:
+                tool_call_error = e
+            except TimeoutError:
+                msg = f"Tool execution timed out after {timeout} seconds. "
+                log.error(msg)
+                tool_call_error = ToolCallError(msg)
+            except Exception as e:  # unexpected errors (exceptions in the task itself are caught and forwarded as ToolCallError)
+                msg = f"{e.__class__.__name__}: {e}"
+                log.error(msg)
+                tool_call_error = ToolCallError(msg)
         if catch_exceptions:
             return tool_call_error.get_error_message()
         else:

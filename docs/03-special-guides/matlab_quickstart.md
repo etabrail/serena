@@ -97,8 +97,14 @@ serena project health-check
 
 ### Operational expectations
 
-- **Cold startup:** Expect ~10–15 seconds on first connection while the local MATLAB engine (MVM) starts and attaches. If your MCP client uses a short startup timeout, raise it (for example `MCP_TIMEOUT`).
-- **Memory footprint:** Each live Serena MATLAB session spawns a local MATLAB backend (~2+ GiB RSS). Keep concurrent MATLAB sessions bounded on developer laptops and use separate sessions for repositories that share `+package` names.
+- **Cold startup:** `initial_instructions` returns immediately while the local MATLAB engine (MVM) boots asynchronously in the background (~10–15 seconds on first semantic query). If your MCP client enforces a short per-tool timeout on the first semantic call, raise it (for example `MCP_TIMEOUT`).
+- **Memory footprint & idle reclamation:** Each live Serena MATLAB session spawns an isolated local MATLAB backend (~2+ GiB RSS) so concurrent workspaces never share a MATLAB search path or class cache. To automatically reclaim RAM across multiple worktrees or repositories, set `ls_idle_shutdown_minutes` in global `~/.serena/serena_config.yml` (or per-project `.serena/project.yml`):
+
+```yaml
+ls_idle_shutdown_minutes: 10
+```
+
+Idle MATLAB sessions shut down cleanly after the configured timeout and restart transparently on the next semantic call. Keep concurrent active sessions bounded on developer laptops and use separate sessions for repositories that share `+package` names.
 
 ## Capabilities
 

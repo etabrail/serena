@@ -559,6 +559,10 @@ class GetDiagnosticsForSymbolTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
     Gets diagnostics for a symbol and, optionally, for symbols that reference it.
     """
 
+    @classmethod
+    def get_param_aliases(cls) -> dict[str, str]:
+        return {"relative_path": "reference_file"}
+
     def apply(
         self,
         name_path: str,

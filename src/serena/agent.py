@@ -620,6 +620,7 @@ class SerenaAgent:
         self._dashboard_manager: DashboardManager | None = None
         self._project_prompt_status = ProjectPromptProvisionStatus()
         self._session_registry = SessionRegistry()
+        self._prompt_lock = threading.RLock()
         self._session_mode_selection_definition = modes
         self.version = serena_version()
         self._config_changed_callbacks: list[Callable[[], None]] = []
@@ -1212,103 +1213,109 @@ class SerenaAgent:
 
         :return: the prompt
         """
-        # establish a Serena session
-        serena_session = self.create_session()
-        session_id = serena_session.session_id
+        with self._prompt_lock:
+            # establish a Serena session
+            serena_session = self.create_session()
+            session_id = serena_session.session_id
 
-        global_memories = self._create_global_memory_manager().list_global_memories()
-        global_memories_str = dict_string(global_memories.to_dict()) if len(global_memories) > 0 else ""
+            global_memories = self._create_global_memory_manager().list_global_memories()
+            global_memories_str = dict_string(global_memories.to_dict()) if len(global_memories) > 0 else ""
 
-        # determine modes for which prompts must (still) be provided, excluding modes that were already provided in a
-        # previously provided project activation message (if any)
-        relevant_modes = []
-        for mode in self.get_active_modes().get_modes(include_background_base_modes=True):
-            if mode.has_prompt():
-                if not self._project_prompt_status.is_mode_prompt_already_provided(mode.name, session_id):
-                    relevant_modes.append(mode)
-        self._project_prompt_status.mark_mode_prompts_as_provided(session_id)
+            # determine modes for which prompts must (still) be provided, excluding modes that were already provided in a
+            # previously provided project activation message (if any)
+            relevant_modes = []
+            for mode in self.get_active_modes().get_modes(include_background_base_modes=True):
+                if mode.has_prompt():
+                    if not self._project_prompt_status.is_mode_prompt_already_provided(mode.name, session_id):
+                        relevant_modes.append(mode)
+            self._project_prompt_status.mark_mode_prompts_as_provided(session_id)
 
-        prompt_params = self._get_prompt_params()
-        system_prompt = self.prompt_factory.create_system_prompt(
-            context_system_prompt=self._render_prompt(self._context.prompt, tag="context"),
-            mode_system_prompts=[self._render_prompt(mode.prompt, tag="mode", tag_name_attr=mode.name) for mode in relevant_modes],
-            available_tools=prompt_params.available_tools,
-            available_markers=prompt_params.available_markers,
-            global_memories_list=global_memories_str,
-            tool_names=prompt_params.tool_names_mapping,
-        )
+            prompt_params = self._get_prompt_params()
+            system_prompt = self.prompt_factory.create_system_prompt(
+                context_system_prompt=self._render_prompt(self._context.prompt, tag="context"),
+                mode_system_prompts=[self._render_prompt(mode.prompt, tag="mode", tag_name_attr=mode.name) for mode in relevant_modes],
+                available_tools=prompt_params.available_tools,
+                available_markers=prompt_params.available_markers,
+                global_memories_list=global_memories_str,
+                tool_names=prompt_params.tool_names_mapping,
+            )
 
-        # provide the project activation message if it hasn't yet been provided
-        if self._active_project is not None and not self._project_prompt_status.is_project_activation_message_already_provided(session_id):
-            system_prompt += "\n\n" + self._format_prompt_tag(self.get_project_activation_message(session_id), tag="active-project")
-        elif self._project_activation_error:
-            system_prompt += f"\n\nNo project is active ({self._project_activation_error})."
+            # provide the project activation message if it hasn't yet been provided
+            if self._active_project is not None and not self._project_prompt_status.is_project_activation_message_already_provided(
+                session_id
+            ):
+                system_prompt += "\n\n" + self._format_prompt_tag(self.get_project_activation_message(session_id), tag="active-project")
+            elif self._project_activation_error:
+                system_prompt += f"\n\nNo project is active ({self._project_activation_error})."
 
-        # inform about the session id
-        system_prompt += "\n\n" + self._format_prompt_tag(
-            f"Your Serena session id is `{session_id}`. Pass it as the `session` parameter to tools which require it.",
-            tag="session",
-        )
+            # inform about the session id
+            system_prompt += "\n\n" + self._format_prompt_tag(
+                f"Your Serena session id is `{session_id}`. Pass it as the `session` parameter to tools which require it.",
+                tag="session",
+            )
 
-        return self._format_prompt_tag(system_prompt, tag="serena")
+            return self._format_prompt_tag(system_prompt, tag="serena")
 
     def get_project_activation_message(self, session_id: str) -> str:
         """
         :return: a message providing information about the project upon activation (e.g. programming language, memories, initial prompt)
         :raise: AssertionError if no project is active
         """
-        proj = self._active_project
-        assert proj is not None, "A project must be active before calling this."
+        with self._prompt_lock:
+            proj = self._active_project
+            assert proj is not None, "A project must be active before calling this."
 
-        prompt_params = self._get_prompt_params()
+            prompt_params = self._get_prompt_params()
 
-        # Note: The activation message is always returned in full, even if it was already provided in the current session,
-        #   because some clients (e.g. Claude Desktop) will use the same session across multiple chats.
-        #   So while we don't want the activation message to be additionally included in the system prompt
-        #   (initial_instructions), an explicit project activation should always return it.
-        # (The check below deliberately left in place for documentation purposes, preventing a regression)
-        if self._project_prompt_status.is_project_activation_message_already_provided(session_id):
-            pass  # no special handling
+            # Note: The activation message is always returned in full, even if it was already provided in the current session,
+            #   because some clients (e.g. Claude Desktop) will use the same session across multiple chats.
+            #   So while we don't want the activation message to be additionally included in the system prompt
+            #   (initial_instructions), an explicit project activation should always return it.
+            # (The check below deliberately left in place for documentation purposes, preventing a regression)
+            if self._project_prompt_status.is_project_activation_message_already_provided(session_id):
+                pass  # no special handling
 
-        # provide basic project information (name, location, languages, encoding)
-        if proj.is_newly_created:
-            msg = f"Created and activated a new project with name '{proj.project_name}' at {proj.project_root}.\n"
-        else:
-            msg = f"The project with name '{proj.project_name}' at {proj.project_root} is activated.\n"
-        msg += self._language_backend.get_project_activation_statement(proj)
-        msg += f"File encoding: {proj.project_config.encoding}.\n"
+            # provide basic project information (name, location, languages, encoding)
+            if proj.is_newly_created:
+                msg = f"Created and activated a new project with name '{proj.project_name}' at {proj.project_root}.\n"
+            else:
+                msg = f"The project with name '{proj.project_name}' at {proj.project_root} is activated.\n"
+            msg += self._language_backend.get_project_activation_statement(proj)
+            msg += f"File encoding: {proj.project_config.encoding}.\n"
 
-        # add list of memories (if memories are enabled)
-        include_memories = self.is_tool_function_available(ReadMemoryTool)
-        if include_memories:
-            project_memories = proj.memory_manager.list_project_memories()
-            if project_memories:
+            # add list of memories (if memories are enabled)
+            include_memories = self.is_tool_function_available(ReadMemoryTool)
+            if include_memories:
+                project_memories = proj.memory_manager.list_project_memories()
+                if project_memories:
+                    msg += (
+                        f"{json.dumps(project_memories.to_dict())}\n"
+                        + f"Use `{prompt_params.get_function_name(ReadMemoryTool)}` to read these memories later if they are relevant to the task.\n"
+                    )
+                elif self.is_tool_function_available(OnboardingTool):
+                    msg += f"Onboarding has not been performed yet. Ask the user whether to perform onboarding and if so, call `{prompt_params.get_function_name(OnboardingTool)}`.\n"
+
+            # add prompts for modes that were dynamically activated by the project
+            modes_with_prompts = self._project_prompt_status.get_modes_with_prompts_to_be_provided_for_project_activation(session_id)
+            if modes_with_prompts:
+                for mode in modes_with_prompts:
+                    msg += self._render_prompt(mode.prompt, tag="mode", tag_name_attr=mode.name) + "\n"
+            self._project_prompt_status.mark_mode_prompts_as_provided(session_id)
+
+            # add the project's prompt (if any)
+            if proj.project_config.initial_prompt:
+                msg += "\n" + self._render_prompt(proj.project_config.initial_prompt, tag="project-instructions")
+
+            # when the REPL is active, add information on available facades if the agent is not in single-project mode
+            # (for single-project mode where the facades can't change, they are provided in the tool's description)
+            if self._active_tools.contains_tool_class(SerenaReplTool) and not self.is_single_project():
                 msg += (
-                    f"{json.dumps(project_memories.to_dict())}\n"
-                    + f"Use `{prompt_params.get_function_name(ReadMemoryTool)}` to read these memories later if they are relevant to the task.\n"
+                    f"\n\nAvailable facades for the `{SerenaReplTool.get_name_from_cls()}` tool:\n" + self.get_repl().entrypoint.overview()
                 )
-            elif self.is_tool_function_available(OnboardingTool):
-                msg += f"Onboarding has not been performed yet. Ask the user whether to perform onboarding and if so, call `{prompt_params.get_function_name(OnboardingTool)}`.\n"
 
-        # add prompts for modes that were dynamically activated by the project
-        modes_with_prompts = self._project_prompt_status.get_modes_with_prompts_to_be_provided_for_project_activation(session_id)
-        if modes_with_prompts:
-            for mode in modes_with_prompts:
-                msg += self._render_prompt(mode.prompt, tag="mode", tag_name_attr=mode.name) + "\n"
-        self._project_prompt_status.mark_mode_prompts_as_provided(session_id)
+            self._project_prompt_status.mark_project_activation_message_as_provided(session_id)
 
-        # add the project's prompt (if any)
-        if proj.project_config.initial_prompt:
-            msg += "\n" + self._render_prompt(proj.project_config.initial_prompt, tag="project-instructions")
-
-        # when the REPL is active, add information on available facades if the agent is not in single-project mode
-        # (for single-project mode where the facades can't change, they are provided in the tool's description)
-        if self._active_tools.contains_tool_class(SerenaReplTool) and not self.is_single_project():
-            msg += f"\n\nAvailable facades for the `{SerenaReplTool.get_name_from_cls()}` tool:\n" + self.get_repl().entrypoint.overview()
-
-        self._project_prompt_status.mark_project_activation_message_as_provided(session_id)
-
-        return msg
+            return msg
 
     def _update_active_modes(self, log_message: bool = True) -> None:
         """
@@ -1512,20 +1519,21 @@ class SerenaAgent:
             log.info(f"Shutting down previously active project '{self._active_project.project_name}' before switching")
             self._active_project.shutdown()
 
-        self._active_project = project
-        project.set_agent(self)
+        with self._prompt_lock:
+            self._active_project = project
+            project.set_agent(self)
 
-        if update_active_modes:
-            active_mode_names_before = set(self._active_modes.get_mode_names())
-            self._update_active_modes()
-            newly_activated_mode_names = set(self._active_modes.get_mode_names()) - active_mode_names_before
-        else:
-            newly_activated_mode_names = None
+            if update_active_modes:
+                active_mode_names_before = set(self._active_modes.get_mode_names())
+                self._update_active_modes()
+                newly_activated_mode_names = set(self._active_modes.get_mode_names()) - active_mode_names_before
+            else:
+                newly_activated_mode_names = None
 
-        self._project_prompt_status = ProjectPromptProvisionStatus(newly_activated_mode_names=newly_activated_mode_names)
+            self._project_prompt_status = ProjectPromptProvisionStatus(newly_activated_mode_names=newly_activated_mode_names)
 
-        if update_active_tools:
-            self._update_active_tools()
+            if update_active_tools:
+                self._update_active_tools()
 
         def init_project_services() -> None:
             self._run_project_activation_command(project)

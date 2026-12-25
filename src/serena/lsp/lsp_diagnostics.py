@@ -72,10 +72,13 @@ class PublishedDiagnosticsSnapshot:
                 edited_file_path.after_relative_path
             )
 
-            cached_diagnostics = language_server.get_cached_published_text_document_diagnostics(
-                edited_file_path.before_relative_path,
-                min_severity=2,
-            )
+            if language_server.is_pull_diagnostics_authoritative():
+                cached_diagnostics = None
+            else:
+                cached_diagnostics = language_server.get_cached_published_text_document_diagnostics(
+                    edited_file_path.before_relative_path,
+                    min_severity=2,
+                )
             if cached_diagnostics is None:
                 try:
                     cached_diagnostics = language_server.request_text_document_diagnostics(
@@ -160,24 +163,34 @@ class DiagnosticsDiff:
         for edited_file_path in edited_files:
             try:
                 language_server = symbol_retriever.get_language_server(edited_file_path.after_relative_path)
-            except:
+            except Exception:
                 continue
 
-            published_diagnostics = language_server.request_published_text_document_diagnostics(
-                relative_file_path=edited_file_path.after_relative_path,
-                after_generation=before_snapshot.generation_by_after_path.get(edited_file_path.after_relative_path, -1),
-                timeout=2.5,
-                min_severity=2,
-                allow_cached=True,
-            )
-            if not published_diagnostics:
+            if language_server.is_pull_diagnostics_authoritative():
+                # pull diagnostics are authoritative on their own; avoid waiting 2.5s for push notifications
                 try:
                     published_diagnostics = language_server.request_text_document_diagnostics(
                         edited_file_path.after_relative_path,
                         min_severity=2,
                     )
-                except:
+                except Exception:
                     published_diagnostics = None
+            else:
+                published_diagnostics = language_server.request_published_text_document_diagnostics(
+                    relative_file_path=edited_file_path.after_relative_path,
+                    after_generation=before_snapshot.generation_by_after_path.get(edited_file_path.after_relative_path, -1),
+                    timeout=2.5,
+                    min_severity=2,
+                    allow_cached=True,
+                )
+                if not published_diagnostics:
+                    try:
+                        published_diagnostics = language_server.request_text_document_diagnostics(
+                            edited_file_path.after_relative_path,
+                            min_severity=2,
+                        )
+                    except Exception:
+                        published_diagnostics = None
             if published_diagnostics is None:
                 continue
 
