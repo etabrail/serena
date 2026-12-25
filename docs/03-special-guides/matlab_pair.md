@@ -37,8 +37,12 @@ Keep the two checkouts and their dependencies in this directory.
 The executable refers to its local Python environment.
 The server needs its MATLAB handlers and installed Node dependencies.
 Use `--compare-bytes` on the contract check to compare the full bundle
-and lockfiles in memory. The receipt records whether each file stayed unchanged.
-Review the test summary for skips. Inspect `paired.json` and `live.json`.
+and lockfiles in memory. The receipt records whether each file stayed unchanged,
+along with runner settings and per-phase timings. By default the gate builds
+the three focused stdio test harnesses once into a disposable directory under
+Serena's ignored `tmp/` and runs pytest with `min(6, CPU count)` workstealing
+workers; pass `--workers 1`, `--harness-mode source`, or `--scratch-parent` to
+override. Review the test summary for skips. Inspect `paired.json` and `live.json`.
 Use a clean checkout of the qualified commit for the release probe.
 The release probe clones the recorded revision for each interface.
 Each clone has its own Serena home. The integration tests read the Git

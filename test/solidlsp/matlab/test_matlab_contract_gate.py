@@ -60,6 +60,7 @@ def _create_fake_paired_repos(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pat
     server_repo = tmp_path / "MATLAB-language-server"
 
     (serena_repo / "scripts").mkdir(parents=True)
+    (serena_repo / ".gitignore").write_text("tmp/\n", encoding="utf-8")
     (serena_repo / "scripts" / "verify_matlab_contract.py").write_text("# placeholder\n", encoding="utf-8")
     (serena_repo / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     client_package = serena_repo / "src" / "solidlsp"
@@ -76,6 +77,8 @@ def _create_fake_paired_repos(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pat
     (server_repo / ".gitignore").write_text("out\nnode_modules\n", encoding="utf-8")
     (server_repo / "package.json").write_text('{"name": "matlab-language-server"}\n', encoding="utf-8")
     (server_repo / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+    (server_repo / "build").mkdir(parents=True)
+    (server_repo / "build" / "buildPairedHarnesses.cjs").write_text("// harness builder\n", encoding="utf-8")
     (server_repo / "tests" / "helpers").mkdir(parents=True)
     (server_repo / "tests" / "helpers" / "querySymbolsHarness.ts").write_text("export {}\n", encoding="utf-8")
     (server_repo / "tests" / "helpers" / "querySymbolsStdioHarness.ts").write_text("export {}\n", encoding="utf-8")
@@ -92,6 +95,8 @@ def _create_fake_paired_repos(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pat
     (server_repo / "out" / "index.js").write_text("// pre-existing stale bundle\n", encoding="utf-8")
     (server_repo / "node_modules" / "tsx" / "dist").mkdir(parents=True)
     (server_repo / "node_modules" / "tsx" / "dist" / "cli.mjs").write_text("// tsx cli\n", encoding="utf-8")
+    (server_repo / "node_modules" / "esbuild").mkdir(parents=True)
+    (server_repo / "node_modules" / "esbuild" / "package.json").write_text('{"name":"esbuild"}\n', encoding="utf-8")
 
     serena_head = _init_clean_git_repo(serena_repo)
     server_head = _init_clean_git_repo(server_repo)
@@ -132,14 +137,25 @@ def _install_fake_process_boundary(
     server_repo: pathlib.Path,
     build_handler: Callable[[list[str]], subprocess.CompletedProcess[str]],
     pytest_handler: Callable[[list[str], pathlib.Path, dict[str, str]], subprocess.CompletedProcess[str]],
+    harness_build_handler: Callable[[list[str], pathlib.Path], subprocess.CompletedProcess[str]] | None = None,
 ) -> None:
+    def _default_harness_build(cmd: list[str], out_dir: pathlib.Path) -> subprocess.CompletedProcess[str]:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("field", "navigation", "symbols"):
+            (out_dir / f"{name}.cjs").write_text(f"// fake {name} harness\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
     def fake_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
         cmd_list = [str(c) for c in cmd]
         exe_name = pathlib.Path(cmd_list[0]).name.lower()
         if exe_name == "git":
             return _REAL_SUBPROCESS_RUN(cmd, *args, **kwargs)
         if exe_name in ("node", "node.exe") and "--version" in cmd_list:
-            return subprocess.CompletedProcess(cmd_list, 0, stdout="v22.12.0\n", stderr="")
+            return subprocess.CompletedProcess(cmd_list, 0, stdout="v26.15.1\n", stderr="")
+        if exe_name in ("node", "node.exe") and len(cmd_list) >= 3 and pathlib.Path(cmd_list[1]).name == "buildPairedHarnesses.cjs":
+            assert pathlib.Path(kwargs["cwd"]).resolve() == server_repo.resolve()
+            handler = harness_build_handler or _default_harness_build
+            return handler(cmd_list, pathlib.Path(cmd_list[2]))
         if exe_name in ("npm", "npm.cmd") and "package" in cmd_list:
             assert pathlib.Path(kwargs["cwd"]).resolve() == server_repo.resolve()
             return build_handler(cmd_list)
@@ -472,7 +488,9 @@ def test_matlab_contract_gate_writes_full_node_id_receipt(tmp_path: pathlib.Path
     assert receipt["protocol_version"] == MATLAB_ANALYSIS_PROTOCOL_VERSION
     assert receipt["status"] == "passed"
     assert receipt["failure_reason"] is None
-    assert receipt["node_version"] == "v22.12.0"
+    assert receipt["node_version"] == "v26.15.1"
+    assert receipt["runner"] == {"workers": gate._default_workers(), "harness_mode": "split"}
+    assert set(receipt["timings_seconds"]) == {"preflight", "package", "harness_build", "pytest", "assess", "total"}
     assert receipt["serena"]["head_before"] == serena_head
     assert receipt["serena"]["head_after"] == serena_head
     assert receipt["serena"]["clean_before"] is True
@@ -528,3 +546,196 @@ def test_matlab_contract_gate_requires_shared_fixtures_and_exact_version(
             assert gate.main(["--server-repo", str(server_repo), "--receipt", str(receipt_path)]) != 0
             receipt = _assert_not_passing_receipt(receipt_path)
             assert "protocolVersion" in receipt["failure_reason"]
+
+
+def test_matlab_contract_suite_accepts_reordered_parallel_junit_results(tmp_path: pathlib.Path) -> None:
+    """Parallel xdist workers can finish out of manifest order while still passing every required ID once."""
+    gate = _load_gate_module()
+    case_file = tmp_path / "paired_cases.txt"
+    case_file.write_text("\n".join(_EXAMPLE_NODE_IDS) + "\n", encoding="utf-8")
+    junit_path = tmp_path / "junit.xml"
+    _write_junit(junit_path, tuple(reversed(_EXAMPLE_NODE_IDS)))
+
+    result = gate.MatlabContractSuite(case_file).assess_junit(junit_path)
+
+    assert result.failure_reason is None
+    assert result.executed_node_ids == tuple(sorted(_EXAMPLE_NODE_IDS))
+    assert result.passed_count == result.required_count == len(_EXAMPLE_NODE_IDS)
+
+
+def test_matlab_contract_gate_configures_parallel_workers_scratch_dir_and_split_harnesses(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate builds split harnesses into a disposable run dir under Serena's ignored tmp/ and configures xdist."""
+    serena_repo, server_repo, _, _ = _create_fake_paired_repos(tmp_path)
+    gate = _load_gate_module()
+    monkeypatch.setattr(gate, "__file__", str(serena_repo / "scripts" / "verify_matlab_contract.py"))
+    receipt_path = tmp_path / "receipt-parallel.json"
+    observed: dict[str, Any] = {}
+
+    def pytest_parallel(cmd: list[str], junit_path: pathlib.Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        observed["cmd"] = list(cmd)
+        observed["harness_dir"] = env.get("SERENA_TEST_MATLAB_PAIRED_HARNESS_DIR")
+        basetemp_arg = next(a for a in cmd if a.startswith("--basetemp="))
+        observed["basetemp"] = pathlib.Path(basetemp_arg.split("=", 1)[1])
+        observed["junit"] = junit_path
+        assert observed["basetemp"].parent == junit_path.parent
+        assert observed["basetemp"].parent.parent == (serena_repo / "tmp").resolve()
+        assert pathlib.Path(observed["harness_dir"]).parent == junit_path.parent
+        for name in ("field", "navigation", "symbols"):
+            assert (pathlib.Path(observed["harness_dir"]) / f"{name}.cjs").is_file()
+        _write_junit(junit_path, tuple(reversed(_EXAMPLE_NODE_IDS)))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    _install_fake_process_boundary(
+        gate,
+        monkeypatch,
+        server_repo=server_repo,
+        build_handler=lambda cmd: subprocess.CompletedProcess(cmd, 0),
+        pytest_handler=pytest_parallel,
+    )
+
+    assert gate.main(["--server-repo", str(server_repo), "--workers", "6", "--receipt", str(receipt_path)]) == 0
+    assert "-n" in observed["cmd"]
+    n_index = observed["cmd"].index("-n")
+    assert observed["cmd"][n_index + 1] == "6"
+    assert "--dist=worksteal" in observed["cmd"]
+    assert observed["cmd"][-1] == "@test/solidlsp/matlab/paired_cases.txt"
+    assert not observed["junit"].parent.exists(), "Disposable gate run directory must be cleaned up"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["status"] == "passed"
+    assert receipt["runner"] == {"workers": 6, "harness_mode": "split"}
+
+
+def test_matlab_contract_gate_serial_source_mode_skips_xdist_and_harness_build(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Serial source mode omits xdist flags and does not invoke the esbuild harness builder."""
+    serena_repo, server_repo, _, _ = _create_fake_paired_repos(tmp_path)
+    gate = _load_gate_module()
+    monkeypatch.setattr(gate, "__file__", str(serena_repo / "scripts" / "verify_matlab_contract.py"))
+    receipt_path = tmp_path / "receipt-serial.json"
+    harness_built = False
+
+    def fail_if_harness_built(cmd: list[str], _out_dir: pathlib.Path) -> subprocess.CompletedProcess[str]:
+        nonlocal harness_built
+        harness_built = True
+        return subprocess.CompletedProcess(cmd, 1)
+
+    def pytest_serial(cmd: list[str], junit_path: pathlib.Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        assert "-n" not in cmd
+        assert "--dist=worksteal" not in cmd
+        assert "SERENA_TEST_MATLAB_PAIRED_HARNESS_DIR" not in env
+        _write_junit(junit_path, _EXAMPLE_NODE_IDS)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    _install_fake_process_boundary(
+        gate,
+        monkeypatch,
+        server_repo=server_repo,
+        build_handler=lambda cmd: subprocess.CompletedProcess(cmd, 0),
+        pytest_handler=pytest_serial,
+        harness_build_handler=fail_if_harness_built,
+    )
+
+    assert (
+        gate.main(
+            [
+                "--server-repo",
+                str(server_repo),
+                "--workers",
+                "1",
+                "--harness-mode",
+                "source",
+                "--receipt",
+                str(receipt_path),
+            ]
+        )
+        == 0
+    )
+    assert harness_built is False
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["runner"] == {"workers": 1, "harness_mode": "source"}
+    assert receipt["timings_seconds"]["harness_build"] == 0.0
+
+
+def test_matlab_contract_gate_fails_when_harness_build_fails_or_workers_invalid(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate fails closed when the harness builder exits nonzero or --workers is invalid."""
+    serena_repo, server_repo, _, _ = _create_fake_paired_repos(tmp_path)
+    gate = _load_gate_module()
+    monkeypatch.setattr(gate, "__file__", str(serena_repo / "scripts" / "verify_matlab_contract.py"))
+    pytest_invoked = False
+
+    def unexpected_pytest(cmd: list[str], _junit_path: pathlib.Path, _env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        nonlocal pytest_invoked
+        pytest_invoked = True
+        return subprocess.CompletedProcess(cmd, 0)
+
+    _install_fake_process_boundary(
+        gate,
+        monkeypatch,
+        server_repo=server_repo,
+        build_handler=lambda cmd: subprocess.CompletedProcess(cmd, 0),
+        pytest_handler=unexpected_pytest,
+        harness_build_handler=lambda cmd, _out_dir: subprocess.CompletedProcess(cmd, 2, stderr="esbuild failed"),
+    )
+
+    fail_receipt = tmp_path / "receipt-harness-fail.json"
+    assert gate.main(["--server-repo", str(server_repo), "--receipt", str(fail_receipt)]) == 2
+    assert pytest_invoked is False
+    receipt = _assert_not_passing_receipt(fail_receipt)
+    assert "buildPairedHarnesses.cjs" in receipt["failure_reason"]
+
+    bad_workers_receipt = tmp_path / "receipt-bad-workers.json"
+    assert gate.main(["--server-repo", str(server_repo), "--workers", "0", "--receipt", str(bad_workers_receipt)]) != 0
+    bad_receipt = _assert_not_passing_receipt(bad_workers_receipt)
+    assert "--workers" in bad_receipt["failure_reason"]
+
+
+def test_contract_stdio_selects_prebuilt_bundle_or_focused_source_entrypoint(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Paired stdio resolver uses prebuilt bundles without tsx when configured and falls back to focused source files."""
+    from test.solidlsp.matlab.contract_stdio import PAIRED_HARNESS_DIR_ENV, resolve_paired_stdio_server
+
+    server_repo = tmp_path / "MATLAB-language-server"
+    (server_repo / "out").mkdir(parents=True)
+    bundle = server_repo / "out" / "index.js"
+    bundle.write_text("// bundle\n", encoding="utf-8")
+    (server_repo / "package.json").write_text('{"name":"matlab-language-server"}\n', encoding="utf-8")
+    (server_repo / "tests" / "helpers").mkdir(parents=True)
+    (server_repo / "tests" / "helpers" / "fieldAnalysisStdioHarness.ts").write_text("export {}\n", encoding="utf-8")
+    monkeypatch.setenv("SERENA_TEST_MATLAB_SERVER_SCRIPT", str(bundle))
+    monkeypatch.delenv(PAIRED_HARNESS_DIR_ENV, raising=False)
+
+    # source fallback selects the focused harness file rather than the eager dispatcher
+    source_server = resolve_paired_stdio_server("field")
+    assert source_server.prebuilt is False
+    assert source_server.entrypoint.name == "fieldAnalysisStdioHarness.ts"
+    source_launcher = source_server.write_launcher(tmp_path / "src_scenario", {"ok": True})
+    source_js = source_launcher.launcher_path.read_text(encoding="utf-8")
+    assert "tsx/cjs" in source_js
+    assert "startFieldAnalysisStdioHarness" in source_js
+    assert "pairedStdioHarness" not in source_js
+
+    # prebuilt mode requires the matching bundle and omits tsx
+    prebuilt_dir = tmp_path / "prebuilt"
+    prebuilt_dir.mkdir()
+    monkeypatch.setenv(PAIRED_HARNESS_DIR_ENV, str(prebuilt_dir))
+    with pytest.raises(AssertionError, match="Prebuilt paired MATLAB stdio harness missing"):
+        resolve_paired_stdio_server("field")
+
+    (prebuilt_dir / "field.cjs").write_text("module.exports = { startPairedStdioHarness() {} };\n", encoding="utf-8")
+    prebuilt_server = resolve_paired_stdio_server("field")
+    assert prebuilt_server.prebuilt is True
+    prebuilt_launcher = prebuilt_server.write_launcher(tmp_path / "prebuilt_scenario", {"ok": True})
+    prebuilt_js = prebuilt_launcher.launcher_path.read_text(encoding="utf-8")
+    assert "tsx/cjs" not in prebuilt_js
+    assert "startPairedStdioHarness" in prebuilt_js
+    assert "field.cjs" in prebuilt_js

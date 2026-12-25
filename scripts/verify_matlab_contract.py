@@ -11,6 +11,7 @@ a truthful JSON verification receipt.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import datetime
 import hashlib
@@ -18,11 +19,14 @@ import json
 import os
 import pathlib
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
-from typing import Any
+from collections.abc import Callable, Iterator
+from time import perf_counter
+from typing import Any, Literal
 
 # load the client and test data from this checkout when invoked as a script
 if __name__ == "__main__":
@@ -31,8 +35,12 @@ if __name__ == "__main__":
 
 from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION as PROTOCOL_VERSION
 from test.solidlsp.matlab.contract_fixtures import MatlabContractFixture
+from test.solidlsp.matlab.contract_stdio import PAIRED_HARNESS_DIR_ENV
 
 _PAIRED_CASES_REL_PATH = "test/solidlsp/matlab/paired_cases.txt"
+_DEFAULT_MAX_WORKERS = 6
+_HARNESS_NAMES = ("field", "navigation", "symbols")
+_HarnessMode = Literal["split", "source"]
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -182,6 +190,58 @@ def _sha256_file(path: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
+def _remove_tree(path: pathlib.Path) -> None:
+    """Remove a disposable directory tree, clearing read-only attributes on Windows."""
+
+    def _retry_readonly(func: Callable[[str], object], target: str, exc: object) -> None:
+        if isinstance(exc, PermissionError) and not os.path.islink(target):
+            mode = stat.S_IRWXU if os.path.isdir(target) else stat.S_IWRITE
+            os.chmod(target, mode)
+            func(target)
+            return
+        if isinstance(exc, BaseException):
+            raise exc
+        raise PermissionError(target)
+
+    if not path.exists():
+        return
+    shutil.rmtree(path, onexc=_retry_readonly)
+
+
+@contextlib.contextmanager
+def _disposable_run_dir(scratch_parent: pathlib.Path | None, prefix: str) -> Iterator[pathlib.Path]:
+    """Create a unique per-run scratch directory and remove it cleanly on exit."""
+    created = pathlib.Path(tempfile.mkdtemp(prefix=prefix, dir=str(scratch_parent) if scratch_parent is not None else None))
+    try:
+        yield created
+    finally:
+        _remove_tree(created)
+
+
+def _resolve_scratch_parent(serena_root: pathlib.Path, requested: pathlib.Path | None) -> pathlib.Path | None:
+    """Choose the scratch parent, preferring Serena's git-ignored ``tmp`` directory when available."""
+    if requested is not None:
+        resolved = requested.resolve()
+        resolved.mkdir(parents=True, exist_ok=True)
+        return resolved
+
+    ignored = subprocess.run(
+        ["git", "-C", str(serena_root), "check-ignore", "-q", "tmp/"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if ignored.returncode == 0:
+        tmp_dir = serena_root / "tmp"
+        tmp_dir.mkdir(exist_ok=True)
+        return tmp_dir
+    return None
+
+
+def _default_workers() -> int:
+    return min(_DEFAULT_MAX_WORKERS, max(1, os.cpu_count() or 1))
+
+
 def _capture_repo_snapshot(repo_path: pathlib.Path, lockfile_rel_path: str, *, compare_bytes: bool = False) -> _RepoSnapshot:
     sha_proc = subprocess.run(
         ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
@@ -225,7 +285,13 @@ def _resolve_npm_executable() -> str:
     raise RuntimeError(f"Required npm executable ({', '.join(candidates)}) not found on PATH.")
 
 
-def _validate_prerequisites(serena_root: pathlib.Path, server_repo: pathlib.Path, suite: MatlabContractSuite) -> tuple[str, str, str]:
+def _validate_prerequisites(
+    serena_root: pathlib.Path,
+    server_repo: pathlib.Path,
+    suite: MatlabContractSuite,
+    *,
+    harness_mode: _HarnessMode,
+) -> tuple[str, str, str]:
     if not serena_root.is_dir():
         raise RuntimeError(f"Serena repository root does not exist: {serena_root}")
     if not server_repo.is_dir():
@@ -241,14 +307,20 @@ def _validate_prerequisites(serena_root: pathlib.Path, server_repo: pathlib.Path
 
     npm_path = _resolve_npm_executable()
 
-    required_server_files = (
+    required_server_files: list[tuple[str, pathlib.Path]] = [
         ("TypeScript producer harness", server_repo / "tests" / "helpers" / "querySymbolsHarness.ts"),
-        ("TypeScript paired stdio entry point", server_repo / "tests" / "helpers" / "pairedStdioHarness.ts"),
         ("TypeScript symbol-query stdio harness", server_repo / "tests" / "helpers" / "querySymbolsStdioHarness.ts"),
         ("TypeScript field-analysis stdio harness", server_repo / "tests" / "helpers" / "fieldAnalysisStdioHarness.ts"),
         ("TypeScript navigation stdio harness", server_repo / "tests" / "helpers" / "navigationStdioHarness.ts"),
         ("tsx CLI", server_repo / "node_modules" / "tsx" / "dist" / "cli.mjs"),
-    )
+    ]
+    if harness_mode == "split":
+        required_server_files.extend(
+            [
+                ("paired stdio harness builder", server_repo / "build" / "buildPairedHarnesses.cjs"),
+                ("esbuild package", server_repo / "node_modules" / "esbuild" / "package.json"),
+            ]
+        )
     for label, path in required_server_files:
         if not path.is_file():
             raise RuntimeError(f"Required {label} missing at {path}.")
@@ -256,7 +328,7 @@ def _validate_prerequisites(serena_root: pathlib.Path, server_repo: pathlib.Path
     for fixture in MatlabContractFixture:
         fixture.load(server_repo)
 
-    # Resolve each required test module path directly from its node ID.
+    # resolve each required test module path directly from its node ID
     seen_test_files: set[pathlib.Path] = set()
     for node_id in suite.node_ids:
         rel_test_file = node_id.split("::", 1)[0]
@@ -293,8 +365,27 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional output path for the JSON verification receipt.",
     )
     parser.add_argument("--compare-bytes", action="store_true", help="Compare the complete bundle and lockfile bytes in memory.")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=_default_workers(),
+        help="Number of pytest workers (default: min(6, CPU count); use 1 for serial execution).",
+    )
+    parser.add_argument(
+        "--scratch-parent",
+        type=pathlib.Path,
+        default=None,
+        help="Parent directory for the disposable gate run directory (defaults to Serena's ignored tmp/ when available).",
+    )
+    parser.add_argument(
+        "--harness-mode",
+        choices=("split", "source"),
+        default="split",
+        help="Build focused CommonJS stdio harnesses once ('split', default) or load TypeScript harnesses per process ('source').",
+    )
     args = parser.parse_args(argv)
 
+    total_start = perf_counter()
     serena_root = pathlib.Path(__file__).resolve().parent.parent
     raw_server_repo = args.server_repo or (
         pathlib.Path(os.environ["SERENA_MATLAB_SERVER_REPO"]) if os.environ.get("SERENA_MATLAB_SERVER_REPO") else None
@@ -304,6 +395,7 @@ def main(argv: list[str] | None = None) -> int:
     server_repo = raw_server_repo.resolve()
     receipt_path = args.receipt.resolve() if args.receipt is not None else None
     bundle_path = (server_repo / "out" / "index.js").resolve()
+    harness_mode: _HarnessMode = args.harness_mode
 
     serena_record: dict[str, Any] = {
         "path": str(serena_root),
@@ -339,12 +431,18 @@ def main(argv: list[str] | None = None) -> int:
         "skipped_count": 0,
         "total_count": 0,
     }
+    timings: dict[str, float] = {}
     record: dict[str, Any] = {
         "protocol_version": PROTOCOL_VERSION,
         "status": "failed",
         "failure_reason": None,
         "timestamp_utc": datetime.datetime.now(datetime.UTC).isoformat(),
         "node_version": None,
+        "runner": {
+            "workers": args.workers,
+            "harness_mode": harness_mode,
+        },
+        "timings_seconds": timings,
         "serena": serena_record,
         "server": server_record,
         "bundle": bundle_record,
@@ -352,6 +450,7 @@ def main(argv: list[str] | None = None) -> int:
     }
 
     def fail(reason: str, exit_code: int = 1) -> int:
+        timings["total"] = round(perf_counter() - total_start, 3)
         record["status"] = "failed"
         record["failure_reason"] = reason
         record["timestamp_utc"] = datetime.datetime.now(datetime.UTC).isoformat()
@@ -360,10 +459,18 @@ def main(argv: list[str] | None = None) -> int:
         return exit_code
 
     try:
-        # 1. Validate tools, files, and initial clean committed state.
+        # 1. Validate runner options, tools, files, and initial clean committed state.
+        preflight_start = perf_counter()
+        if args.workers < 1:
+            return fail(f"--workers must be >= 1; got {args.workers}.")
         suite = MatlabContractSuite(serena_root / _PAIRED_CASES_REL_PATH)
         tests_record["required_node_ids"] = list(suite.node_ids)
-        _node_path, node_version, npm_path = _validate_prerequisites(serena_root, server_repo, suite)
+        node_path, node_version, npm_path = _validate_prerequisites(
+            serena_root,
+            server_repo,
+            suite,
+            harness_mode=harness_mode,
+        )
         record["node_version"] = node_version
         if args.compare_bytes:
             record["comparison"] = "byte-for-byte"
@@ -376,6 +483,7 @@ def main(argv: list[str] | None = None) -> int:
         record["server"]["head_before"] = server_before.head
         record["server"]["clean_before"] = server_before.clean
         record["server"]["package_lock_sha256_before"] = server_before.lockfile_sha256
+        timings["preflight"] = round(perf_counter() - preflight_start, 3)
 
         if not serena_before.clean:
             return fail(f"Serena checkout is not clean before gate execution: {list(serena_before.dirty_entries)}")
@@ -385,9 +493,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Serena checkout:                 {serena_root} @ {serena_before.head} (clean)")
         print(f"MATLAB-language-server checkout: {server_repo} @ {server_before.head} (clean)")
         print(f"Node.js version:                 {node_version}")
+        print(f"Runner:                          {args.workers} worker(s), {harness_mode} harnesses")
 
         # 2. Build the selected server bundle fresh from committed source.
+        package_start = perf_counter()
         build_proc = subprocess.run([npm_path, "run", "package"], cwd=str(server_repo), check=False)
+        timings["package"] = round(perf_counter() - package_start, 3)
         if build_proc.returncode != 0:
             return fail(f"Server bundle build ('npm run package') failed with exit code {build_proc.returncode}.", build_proc.returncode)
 
@@ -400,16 +511,37 @@ def main(argv: list[str] | None = None) -> int:
             record["bundle"]["sha256_before"] = bundle_before
         print(f"Built bundle:                    {bundle_path}")
 
-        # 4. Execute all required paired tests against the built bundle.
+        # 4. Build disposable test harnesses (when in split mode) and execute all required paired tests.
         # prefer the checkout recorded in the receipt over any other editable installation
         env = os.environ.copy()
         client_src = str(serena_root / "src")
         inherited_path = env.get("PYTHONPATH")
         env["PYTHONPATH"] = os.pathsep.join((client_src, inherited_path)) if inherited_path else client_src
         env["SERENA_TEST_MATLAB_SERVER_SCRIPT"] = str(bundle_path)
+        env.pop(PAIRED_HARNESS_DIR_ENV, None)
 
-        with tempfile.TemporaryDirectory(prefix=f"serena-matlab-v{PROTOCOL_VERSION}-gate-") as tmp_dir:
-            junit_path = pathlib.Path(tmp_dir) / "junit.xml"
+        scratch_parent = _resolve_scratch_parent(serena_root, args.scratch_parent)
+        with _disposable_run_dir(scratch_parent, prefix=f"serena-matlab-v{PROTOCOL_VERSION}-gate-") as run_dir:
+            harness_start = perf_counter()
+            if harness_mode == "split":
+                harnesses_dir = run_dir / "harnesses"
+                builder = server_repo / "build" / "buildPairedHarnesses.cjs"
+                harness_proc = subprocess.run([node_path, str(builder), str(harnesses_dir)], cwd=str(server_repo), check=False)
+                timings["harness_build"] = round(perf_counter() - harness_start, 3)
+                if harness_proc.returncode != 0:
+                    return fail(
+                        f"Paired stdio harness build ('build/buildPairedHarnesses.cjs') failed with exit code {harness_proc.returncode}.",
+                        harness_proc.returncode,
+                    )
+                missing_bundles = [name for name in _HARNESS_NAMES if not (harnesses_dir / f"{name}.cjs").is_file()]
+                if missing_bundles:
+                    return fail(f"Paired stdio harness build missed expected bundles: {missing_bundles}")
+                env[PAIRED_HARNESS_DIR_ENV] = str(harnesses_dir)
+            else:
+                timings["harness_build"] = 0.0
+
+            junit_path = run_dir / "junit.xml"
+            basetemp_dir = run_dir / "base"
             cmd = [
                 sys.executable,
                 "-B",
@@ -419,12 +551,20 @@ def main(argv: list[str] | None = None) -> int:
                 "no:cacheprovider",
                 "-o",
                 "addopts=",
-                "-v",
+                "-q",
+                "--tb=short",
+                f"--basetemp={basetemp_dir}",
                 f"--junitxml={junit_path}",
-                f"@{_PAIRED_CASES_REL_PATH}",
             ]
-            test_proc = subprocess.run(cmd, cwd=str(serena_root), env=env, check=False)
+            if args.workers > 1:
+                cmd.extend(["-n", str(args.workers), "--dist=worksteal"])
+            cmd.append(f"@{_PAIRED_CASES_REL_PATH}")
 
+            pytest_start = perf_counter()
+            test_proc = subprocess.run(cmd, cwd=str(serena_root), env=env, check=False)
+            timings["pytest"] = round(perf_counter() - pytest_start, 3)
+
+            assess_start = perf_counter()
             junit_result: MatlabContractResult | None = None
             if junit_path.is_file():
                 junit_result = suite.assess_junit(junit_path)
@@ -435,6 +575,7 @@ def main(argv: list[str] | None = None) -> int:
                 record["tests"]["error_count"] = junit_result.error_count
                 record["tests"]["skipped_count"] = junit_result.skipped_count
                 record["tests"]["total_count"] = junit_result.total_count
+            timings["assess"] = round(perf_counter() - assess_start, 3)
 
             if test_proc.returncode != 0:
                 return fail(f"Pytest exited with code {test_proc.returncode}.", test_proc.returncode)
@@ -484,10 +625,16 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         return fail(str(exc))
 
+    timings["total"] = round(perf_counter() - total_start, 3)
     record["status"] = "passed"
     record["failure_reason"] = None
     record["timestamp_utc"] = datetime.datetime.now(datetime.UTC).isoformat()
     _write_receipt(receipt_path, record)
+    print(
+        f"Timings (s):                     preflight={timings['preflight']:.2f}, package={timings['package']:.2f}, "
+        f"harnesses={timings['harness_build']:.2f}, pytest={timings['pytest']:.2f}, "
+        f"assess={timings['assess']:.2f}, total={timings['total']:.2f}"
+    )
     print(
         f"Paired MATLAB analysis protocol v{PROTOCOL_VERSION} release gate PASSED "
         f"(all {len(suite.node_ids)} required tests executed with 0 skips)."
