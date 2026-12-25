@@ -71,6 +71,7 @@ class QueryProjectTool(Tool, ToolMarkerOptional, ToolMarkerDoesNotRequireActiveP
             if registered_project is None:
                 raise ValueError(f"Project {project_name} is not registered and cannot be queried.")
             project = registered_project.get_project_instance(self.agent.serena_config)
+            project.set_agent(self.agent)
             if tool_name in project.project_config.excluded_tools:
                 raise ValueError(f"Tool {tool_name} is excluded for project {project_name}.")
             with tool.agent.active_project_context(project):

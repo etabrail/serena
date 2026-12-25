@@ -14,7 +14,7 @@ from flask import Flask, Response, abort, request
 from pydantic import BaseModel
 from sensai.util.logging import LogTime
 
-from serena.config.serena_config import SerenaConfig
+from serena.config.serena_config import AgentInterface, NamedToolInclusionDefinition, SerenaConfig
 from serena.constants import SerenaPorts
 from serena.language_backend import BuiltinLanguageBackend
 
@@ -96,6 +96,8 @@ class ProjectServer:
 
         serena_config = SerenaConfig.from_config_file().with_headless_mode_overrides()
         serena_config.set_builtin_language_backend(BuiltinLanguageBackend.LSP)
+        # ProjectServer serves classic read-only tools via /query_project alongside REPL facades via /call_facade_method.
+        serena_config.agent_interface = AgentInterface.TOOLS
 
         self._agent = SerenaAgent(serena_config=serena_config)
         self._loaded_projects_by_root: dict[str, "Project"] = {}
@@ -214,9 +216,25 @@ class ProjectServer:
             if not tool.is_readonly():
                 raise ValueError(f"Tool '{req.tool_name}' is not read-only and cannot be executed via the query_project route")
             proj_cfg = getattr(project, "project_config", None)
-            excluded_tools = getattr(proj_cfg, "excluded_tools", ()) if proj_cfg is not None else ()
-            if req.tool_name in excluded_tools:
-                raise ValueError(f"Tool '{req.tool_name}' is excluded for project '{req.project_root_or_name}'")
+            if proj_cfg is not None:
+                from serena.agent import ToolSet
+
+                base_toolset = getattr(self._agent, "_base_toolset", None) or ToolSet.default()
+                is_trusted_fn = getattr(project, "is_trusted", None)
+                is_trusted = bool(is_trusted_fn()) if callable(is_trusted_fn) else False
+                if is_trusted:
+                    effective_toolset = base_toolset.apply(proj_cfg)
+                elif getattr(proj_cfg, "excluded_tools", ()):
+                    effective_toolset = base_toolset.apply(
+                        NamedToolInclusionDefinition(
+                            name=f"ProjectServerExclusions[{getattr(project, 'project_name', req.project_root_or_name)}]",
+                            excluded_tools=list(proj_cfg.excluded_tools),
+                        )
+                    )
+                else:
+                    effective_toolset = base_toolset
+                if not effective_toolset.includes_name(req.tool_name):
+                    raise ValueError(f"Tool '{req.tool_name}' is excluded for project '{req.project_root_or_name}'")
             params = json.loads(req.tool_params_json)
             if not isinstance(params, dict):
                 raise ValueError("tool_params_json must decode to a JSON object")

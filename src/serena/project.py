@@ -20,7 +20,15 @@ from serena.language_backend import LanguageBackend
 from serena.ls_manager import LanguageServerFactory, LanguageServerManager
 from serena.memories.memory_manager import MemoryManager
 from serena.util.file_proxy import FileCollection, FileProxy
-from serena.util.file_system import GitignoreParser, ScanResult, dir_entry_from_path, match_path, walk_dir_entries
+from serena.util.file_system import (
+    GitignoreParser,
+    ScanResult,
+    dir_entry_from_path,
+    is_symlink_or_junction,
+    match_path,
+    walk_dir_entries,
+    write_bytes_atomic,
+)
 from serena.util.text_utils import MatchedConsecutiveLines, search_files
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerIdLike
@@ -88,6 +96,7 @@ class Project(ToStringMixin):
             read_only_memory_patterns=read_only_memory_patterns,
             ignored_memory_patterns=ignored_memory_patterns,
             is_trusted=self.is_trusted(),
+            project_root=self.project_root,
         )
 
         # resolve line ending (project -> global)
@@ -101,12 +110,24 @@ class Project(ToStringMixin):
 
         # create .gitignore file in the project's Serena data folder if not yet present
         serena_data_gitignore_path = os.path.join(self._serena_data_folder, ".gitignore")
-        if not os.path.exists(serena_data_gitignore_path):
+        gitignore_content = f"/{SolidLanguageServer.CACHE_FOLDER_NAME}\n/{ProjectConfig.SERENA_LOCAL_PROJECT_FILE}\n"
+        if not self.is_trusted():
+            if is_symlink_or_junction(self._serena_data_folder) or is_symlink_or_junction(serena_data_gitignore_path):
+                log.warning(
+                    "Skipping .gitignore creation because %s is a symlink/junction in an untrusted project", self._serena_data_folder
+                )
+            elif not os.path.exists(serena_data_gitignore_path):
+                os.makedirs(self._serena_data_folder, exist_ok=True)
+                if Path(os.path.realpath(self._serena_data_folder)).is_relative_to(Path(os.path.realpath(self.project_root))):
+                    log.info(f"Creating .gitignore file in {serena_data_gitignore_path}")
+                    write_bytes_atomic(serena_data_gitignore_path, gitignore_content.encode("utf-8"), forbid_symlink=True)
+                else:
+                    log.warning("Skipping .gitignore creation because %s resolves outside untrusted project root", self._serena_data_folder)
+        elif not os.path.exists(serena_data_gitignore_path):
             os.makedirs(os.path.dirname(serena_data_gitignore_path), exist_ok=True)
             log.info(f"Creating .gitignore file in {serena_data_gitignore_path}")
             with open(serena_data_gitignore_path, "w", encoding="utf-8") as f:
-                f.write(f"/{SolidLanguageServer.CACHE_FOLDER_NAME}\n")
-                f.write(f"/{ProjectConfig.SERENA_LOCAL_PROJECT_FILE}\n")
+                f.write(gitignore_content)
 
         # prepare ignore spec asynchronously, ensuring immediate project activation.
         self.__ignored_patterns: list[str] | None = None
@@ -454,7 +475,7 @@ class Project(ToStringMixin):
         else:
             return exists
 
-    def validate_relative_path(self, relative_path: str, require_not_ignored: bool = False) -> None:
+    def validate_relative_path(self, relative_path: str, require_not_ignored: bool = False, *, allow_external: bool = False) -> None:
         """
         Validates that the given relative path is within the project directory
         (and, optionally, not ignored according to the project's ignore settings),
@@ -462,9 +483,12 @@ class Project(ToStringMixin):
 
         :param relative_path: the path to validate, relative to the project root
         :param require_not_ignored: if True, the path must not be ignored according to the project's ignore settings
+        :param allow_external: if True, permits read-only backend external paths (e.g. JetBrains ``<ext:...>`` handles)
         """
         if FileProxy.is_external_path(relative_path, self):
-            return
+            if allow_external:
+                return
+            raise ValueError(f"External path is not allowed for this operation: {relative_path}")
 
         if not self.is_path_in_project(relative_path):
             raise ValueError(f"{relative_path=} points outside the project root ({self.project_root})")

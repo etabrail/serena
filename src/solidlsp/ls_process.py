@@ -1066,11 +1066,12 @@ class TCPLanguageServer(LanguageServerInterface):
                 )
                 time.sleep(min(self._connection_info.retry_interval, remaining))
 
-        threading.Thread(
+        self._reader_thread: threading.Thread | None = threading.Thread(
             target=self._read_loop,
             name=f"LSP-tcp-reader:{self.ls_id.get_key()}",
             daemon=True,
-        ).start()
+        )
+        self._reader_thread.start()
 
     def _stop(self, timeout: float) -> None:
         # Close the socket first — this unblocks any readline() in the reader thread.
@@ -1090,6 +1091,9 @@ class TCPLanguageServer(LanguageServerInterface):
                 sock.close()
             except Exception:
                 pass
+        reader = getattr(self, "_reader_thread", None)
+        if reader is not None and reader.is_alive() and reader is not threading.current_thread():
+            reader.join(timeout=min(timeout, 2.0))
         if f:
             try:
                 f.close()
@@ -1154,11 +1158,22 @@ class TCPLanguageServer(LanguageServerInterface):
                 self._handle_body(body)
         except Exception as exc:
             exception = LanguageServerTerminatedException("Unexpected error in TCP language server read loop", self.ls_id, cause=exc)
+        finally:
+            sock = self._sock
+            self._sock = None
+            f = self._file
+            self._file = None
+            if f is not None:
+                try:
+                    f.close()
+                except Exception:
+                    pass
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
         log.info("TCP language server read loop has terminated")
-        # Clear the socket and mark transport closed BEFORE cancelling pending requests so no
-        # concurrent send_request() can register into _pending_requests after EOF.
-        self._sock = None
-        self._file = None
         if not self._is_stopping:
             if exception is None:
                 exception = LanguageServerTerminatedException("TCP language server read loop terminated unexpectedly", self.ls_id)

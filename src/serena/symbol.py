@@ -2181,6 +2181,11 @@ class LanguageServerSymbolRetriever:
 
         Returns ``(kind, relative_path, abs_path, drop_reason)``.
         """
+        parsed_uri = urlparse(target_uri)
+        uri_netloc = parsed_uri.netloc.lower()
+        if uri_netloc and uri_netloc != "localhost" and uri_netloc not in lang_server._get_configured_unc_authorities():
+            return ("dropped", None, None, "outside_repository")
+
         try:
             lexical_abs = os.path.abspath(PathUtils.uri_to_path(target_uri))
         except (ValueError, OSError):
@@ -2818,9 +2823,9 @@ class JetBrainsSymbol(Symbol):
 
     def get_file_content(self) -> str:
         if self._cached_file_content is None:
-            path = os.path.join(self._project.project_root, self.get_relative_path())
-            with open(path, encoding=self._project.project_config.encoding) as f:
-                self._cached_file_content = f.read()
+            rel_path = self.get_relative_path()
+            self._project.validate_relative_path(rel_path, allow_external=True)
+            self._cached_file_content = self._project.read_file(rel_path)
         return self._cached_file_content
 
     def is_position_in_file_available(self) -> bool:

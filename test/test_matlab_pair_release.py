@@ -473,3 +473,46 @@ def test_cross_platform_staging_helpers(tmp_path: Path, monkeypatch: pytest.Monk
         "<MathWorks_version_info><release>R2026b</release></MathWorks_version_info>", encoding="utf-8"
     )
     assert pair.detect_matlab_release(matlab_dir) == "R2026b"
+
+
+def test_stage_clones_detached_head_repositories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    def _init_detached_repo(repo_dir: Path, files: dict[str, str]) -> str:
+        repo_dir.mkdir(parents=True)
+        for rel, content in files.items():
+            p = repo_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo_dir, check=True)
+        subprocess.run(["git", "add", "-A"], cwd=repo_dir, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=repo_dir, check=True)
+        head_rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_dir, text=True).strip()
+        subprocess.run(["git", "checkout", "-q", "--detach", head_rev], cwd=repo_dir, check=True)
+        return head_rev
+
+    client_src = tmp_path / "src-serena"
+    server_src = tmp_path / "src-mls"
+    client_rev = _init_detached_repo(client_src, {"README.md": "serena\n"})
+    server_rev = _init_detached_repo(server_src, {"tests/fixtures/matlab-navigation.json": '{"protocolVersion": 56}\n'})
+
+    matlab_dir = tmp_path / "MATLAB"
+    matlab_dir.mkdir()
+    real_run = subprocess.run
+
+    def _stubbed_run(cmd: list[str], *args, **kwargs):
+        if cmd and cmd[0] == "git":
+            return real_run(cmd, *args, **kwargs)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(pair.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(pair, "find_npm", lambda: "/usr/bin/npm")
+    monkeypatch.setattr(pair.subprocess, "run", _stubbed_run)
+
+    dest = tmp_path / "staged" / "r-detached"
+    profile = pair.Profile.stage(dest, client_src, server_src, matlab_dir, "3.13")
+    assert profile.serena == client_rev
+    assert profile.server == server_rev
+    assert profile.protocol == 56

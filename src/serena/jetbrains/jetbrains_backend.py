@@ -60,7 +60,10 @@ class JetBrainsLanguageBackend(LanguageBackend):
         project = agent.get_active_project_or_raise()
         client = launch_coordinator.find_plugin_server(project)
         if client is not None:
-            log.info("Found Serena JetBrains Plugin server: %s", client)
+            try:
+                log.info("Found Serena JetBrains Plugin server: %s", client)
+            finally:
+                client.close()
         else:
             self._init_project_ide_launch(agent)
 
@@ -80,7 +83,13 @@ class JetBrainsLanguageBackend(LanguageBackend):
 
     @override
     def is_external_path(self, relative_path: str) -> bool:
-        return relative_path.startswith(jb.JB_EXTERNAL_FILE_PREFIX)
+        return (
+            relative_path.startswith(jb.JB_EXTERNAL_FILE_PREFIX)
+            and "/" not in relative_path
+            and "\\" not in relative_path
+            and ".." not in relative_path
+            and "\x00" not in relative_path
+        )
 
     @override
     def create_file_proxy(self, relative_path: str, project: "Project") -> FileProxy:
@@ -102,8 +111,8 @@ class JetBrainsFileProxy(FileProxy):
     def get_contents(self) -> str:
         from serena.jetbrains.jetbrains_plugin_client import JetBrainsPluginClient
 
-        client = JetBrainsPluginClient.from_project(self._project)
-        return client.read_file(self._relative_path)
+        with JetBrainsPluginClient.from_project(self._project) as client:
+            return client.read_file(self._relative_path)
 
     def get_relative_path(self) -> str:
         return self._relative_path

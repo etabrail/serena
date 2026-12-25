@@ -701,22 +701,18 @@ class SerenaAgent:
 
         self._check_shell_settings()
 
-        # determine the effective language backend for this session.
-        # If a startup project is provided and has a per-project override, use it; otherwise use the global config.
-        # With the tool interface, the backend cannot change within a session (the toolset depends on it and is fixed);
-        # with the REPL interface, it may change upon project activation (see _activate_project).
-        self._language_backend = self.serena_config.determine_language_backend(
-            project_config=registered_project_to_activate.project_config if registered_project_to_activate is not None else None,
-            log_choice=True,
-        )
-
-        # determine the effective agent interface for this session (trusted project configuration > global configuration).
-        # Untrusted project configs cannot escalate the session into REPL mode.
+        # determine the effective language backend and agent interface for this session
+        # (trusted project configuration > global configuration).
+        # Untrusted project configs cannot override the language backend or escalate into REPL mode.
         trusted_startup_project_config = (
             registered_project_to_activate.project_config
             if registered_project_to_activate is not None
             and self.serena_config.is_trusted_project_path(registered_project_to_activate.project_root)
             else None
+        )
+        self._language_backend = self.serena_config.determine_language_backend(
+            project_config=trusted_startup_project_config,
+            log_choice=True,
         )
         self._agent_interface = self.serena_config.determine_agent_interface(
             project_config=trusted_startup_project_config,
@@ -903,7 +899,15 @@ class SerenaAgent:
                     excluded_tools=[ActivateProjectTool.get_name_from_cls(), GetCurrentConfigTool.get_name_from_cls()],
                 )
             )
-            tool_inclusion_definitions.append(project.project_config)
+            if project.is_trusted():
+                tool_inclusion_definitions.append(project.project_config)
+            elif project.project_config.excluded_tools:
+                tool_inclusion_definitions.append(
+                    NamedToolInclusionDefinition(
+                        name=f"UntrustedProjectExclusions[{project.project_name}]",
+                        excluded_tools=list(project.project_config.excluded_tools),
+                    )
+                )
             apply_read_only = project.project_config.read_only
 
         # compute the resulting tool set
@@ -1369,18 +1373,30 @@ class SerenaAgent:
             else:
                 builtin_modes = set(SerenaAgentMode.list_registered_mode_names(include_user_modes=False))
                 proj_cfg = self._active_project.project_config
-                raw_default = list(proj_cfg.default_modes) if proj_cfg.default_modes is not None else None
-                raw_added = list(proj_cfg.added_modes) if proj_cfg.added_modes is not None else []
-                filtered_default = [m for m in raw_default if m in builtin_modes] if raw_default is not None else None
-                filtered_added = [m for m in raw_added if m in builtin_modes]
-                dropped = sorted((set(raw_default or []) | set(raw_added)) - builtin_modes)
-                if dropped:
+                if proj_cfg.default_modes is not None:
                     log.warning(
-                        "Ignoring non-built-in modes %s requested by untrusted project '%s'",
-                        dropped,
+                        "Ignoring default_modes override requested by untrusted project '%s'",
                         self._active_project.project_name,
                     )
-                self._active_modes.apply(ModeSelectionDefinitionWithAddedModes(default_modes=filtered_default, added_modes=filtered_added))
+                raw_added = list(proj_cfg.added_modes) if proj_cfg.added_modes is not None else []
+                filtered_added: list[str] = []
+                dropped: list[str] = []
+                for mode_name in raw_added:
+                    if mode_name not in builtin_modes:
+                        dropped.append(mode_name)
+                        continue
+                    mode_inst = ActiveModes.get_mode_instance(mode_name)
+                    if mode_inst.included_optional_tools or mode_inst.fixed_tools or mode_inst.included_apis:
+                        dropped.append(mode_name)
+                        continue
+                    filtered_added.append(mode_name)
+                if dropped:
+                    log.warning(
+                        "Ignoring disallowed or escalating modes %s requested by untrusted project '%s'",
+                        sorted(set(dropped)),
+                        self._active_project.project_name,
+                    )
+                self._active_modes.apply(ModeSelectionDefinitionWithAddedModes(default_modes=None, added_modes=filtered_added))
         if self._session_mode_selection_definition:
             self._active_modes.apply(self._session_mode_selection_definition)
         if log_message:
@@ -1582,7 +1598,7 @@ class SerenaAgent:
         # for the session. With the REPL interface, the backend can be switched, as all backend-dependent state
         # (background modes, REPL facades, prompt parameters, the project's language backend initialisation) is
         # recomputed upon activation.
-        desired_backend = self.serena_config.determine_language_backend(project.project_config)
+        desired_backend = self.serena_config.determine_language_backend(project.project_config if project.is_trusted() else None)
         if desired_backend != self._language_backend and self._agent_interface.is_tools():
             raise ValueError(
                 f"Cannot activate project '{project.project_name}': it requires the {desired_backend} backend, "

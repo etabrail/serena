@@ -30,6 +30,7 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 import zipfile
 import zlib
 from collections.abc import Sequence
@@ -1355,6 +1356,23 @@ class MatlabLanguageServer(SolidLanguageServer):
         response = self.server.send_request(policy.SYNC, {"changedUris": list(changed_uris)})
         return policy.decode_sync(response)
 
+    _SERVER_READY_TIMEOUT_S: ClassVar[float] = 60.0
+    _SERVER_READY_POLL_INTERVAL_S: ClassVar[float] = 0.25
+
+    def _wait_for_server_ready(self) -> bool:
+        """Wait up to ``_SERVER_READY_TIMEOUT_S`` for MVM readiness, failing fast if the server exits."""
+        if self.server_ready.is_set():
+            return True
+        deadline = time.monotonic() + self._SERVER_READY_TIMEOUT_S
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return self.server_ready.wait(timeout=0.0)
+            if self.server_ready.wait(timeout=min(self._SERVER_READY_POLL_INTERVAL_S, remaining)):
+                return True
+            if not self.is_running():
+                raise SolidLSPException("MATLAB language server terminated before becoming ready.")
+
     def stop(self, shutdown_timeout: float = 2.0) -> None:
         """Stop the MATLAB language server process and clear protocol readiness."""
         try:
@@ -1457,9 +1475,9 @@ class MatlabLanguageServer(SolidLanguageServer):
 
             self.server.notify.initialized({})
 
-            # wait for MATLAB MVM readiness with bounded timeout
+            # wait for MATLAB MVM readiness with bounded timeout, failing fast if the server exits
             log.info("Waiting for MATLAB language server to be ready (this may take up to 60 seconds)...")
-            if not self.server_ready.wait(timeout=60.0):
+            if not self._wait_for_server_ready():
                 log.warning("Timeout waiting for MATLAB server ready signal after 60s; proceeding anyway")
                 self.server_ready.set()
             else:

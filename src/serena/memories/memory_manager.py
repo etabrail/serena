@@ -36,6 +36,7 @@ class MemoryManager:
         read_only_memory_patterns: Sequence[str] = (),
         ignored_memory_patterns: Sequence[str] = (),
         is_trusted: bool = True,
+        project_root: str | Path | None = None,
     ):
         """
         :param serena_data_folder: the absolute path to the project's .serena data folder
@@ -45,15 +46,55 @@ class MemoryManager:
             via read_memory or write_memory. Use read_file on the raw path to access ignored memory files.
         :param is_trusted: whether the owning project is trusted (untrusted projects forbid symlinks/junctions inside
             the project's memories directory)
+        :param project_root: optional root directory of the owning project used to enforce symlink confinement
+            for ``.serena`` and ``.serena/memories`` itself in untrusted projects
         """
         self._is_trusted = is_trusted
+        self._serena_data_folder: Path | None = Path(serena_data_folder) if serena_data_folder is not None else None
+        self._project_root: Path | None = (
+            Path(project_root)
+            if project_root is not None
+            else (self._serena_data_folder.parent if self._serena_data_folder is not None else None)
+        )
         self._project_memory_dir: Path | None = None
-        if serena_data_folder is not None:
-            self._project_memory_dir = Path(serena_data_folder) / "memories"
-            self._project_memory_dir.mkdir(parents=True, exist_ok=True)
+        if self._serena_data_folder is not None:
+            self._project_memory_dir = self._serena_data_folder / "memories"
+            if self._is_trusted or self._is_project_memory_root_safe():
+                self._project_memory_dir.mkdir(parents=True, exist_ok=True)
+            else:
+                log.warning(
+                    "Refusing to create or use symlinked memories directory '%s' in untrusted project",
+                    self._project_memory_dir,
+                )
         self._encoding = SERENA_FILE_ENCODING
         self._read_only_memory_patterns = [re.compile(pattern) for pattern in set(read_only_memory_patterns)]
         self._ignored_memory_patterns = [re.compile(pattern) for pattern in set(ignored_memory_patterns)]
+
+    def _is_project_memory_root_safe(self) -> bool:
+        """Return whether ``.serena`` and ``.serena/memories`` are free of symlinks/junctions and stay inside ``project_root``."""
+        if self._project_memory_dir is None or self._serena_data_folder is None or self._project_root is None:
+            return False
+        try:
+            rel_data = Path(os.path.normpath(self._serena_data_folder)).relative_to(Path(os.path.normpath(self._project_root)))
+        except ValueError:
+            # custom data folder outside project root: at minimum forbid symlinks on data folder and memories dir
+            if is_symlink_or_junction(self._serena_data_folder) or is_symlink_or_junction(self._project_memory_dir):
+                return False
+            return Path(os.path.realpath(self._project_memory_dir)).is_relative_to(Path(os.path.realpath(self._serena_data_folder)))
+
+        cur = self._project_root
+        for part in (*rel_data.parts, "memories"):
+            cur = cur / part
+            if is_symlink_or_junction(cur):
+                return False
+        root_real = Path(os.path.realpath(self._project_root))
+        if not Path(os.path.realpath(self._serena_data_folder)).is_relative_to(root_real):
+            return False
+        return Path(os.path.realpath(self._project_memory_dir)).is_relative_to(root_real)
+
+    def _assert_project_memory_root_safe(self) -> None:
+        if not self._is_project_memory_root_safe():
+            raise ValueError("Refusing project memory access through symlink/junction or path outside untrusted project root")
 
     def _is_read_only_memory(self, name: str) -> bool:
         for pattern in self._read_only_memory_patterns:
@@ -177,6 +218,7 @@ class MemoryManager:
         if not Path(os.path.normpath(candidate)).is_relative_to(base_norm):
             raise ValueError(f"Memory name resolves outside the memories directory. Got: {'/'.join(parts)}")
         if forbid_symlinks:
+            self._assert_project_memory_root_safe()
             cur = base_dir
             for comp in (*parts[:-1], filename):
                 cur = cur / comp
@@ -185,6 +227,10 @@ class MemoryManager:
             base_real = Path(os.path.realpath(base_dir))
             if not Path(os.path.realpath(candidate)).is_relative_to(base_real):
                 raise ValueError(f"Memory path escapes untrusted project memories directory: {'/'.join(parts)}")
+            if self._project_root is not None and not Path(os.path.realpath(candidate)).is_relative_to(
+                Path(os.path.realpath(self._project_root))
+            ):
+                raise ValueError(f"Memory path escapes untrusted project root: {'/'.join(parts)}")
         return candidate
 
     def get_memory_file_path(self, name: str) -> Path:
@@ -306,6 +352,7 @@ class MemoryManager:
         if not Path(os.path.normpath(dir_path)).is_relative_to(Path(os.path.normpath(base_dir))):
             raise ValueError(f"Memory topic resolves outside the memories directory. Got: {topic}")
         if forbid_symlinks:
+            self._assert_project_memory_root_safe()
             cur = base_dir
             for comp in parts:
                 cur = cur / comp
@@ -313,6 +360,10 @@ class MemoryManager:
                     raise ValueError(f"Refusing symlink/junction in untrusted project memory topic: {topic}")
             if not Path(os.path.realpath(dir_path)).is_relative_to(Path(os.path.realpath(base_dir))):
                 raise ValueError(f"Memory topic escapes untrusted project memories directory: {topic}")
+            if self._project_root is not None and not Path(os.path.realpath(dir_path)).is_relative_to(
+                Path(os.path.realpath(self._project_root))
+            ):
+                raise ValueError(f"Memory topic escapes untrusted project root: {topic}")
         return dir_path
 
     def _list_memories(self, search_dir: Path, base_dir: Path, prefix: str = "", *, follow_symlinks: bool = True) -> MemoriesList:
@@ -335,6 +386,10 @@ class MemoryManager:
 
     def list_project_memories(self, topic: str = "") -> MemoriesList:
         assert self._project_memory_dir is not None, "Project dir was not passed at initialization"
+        if not self._is_trusted and not self._is_project_memory_root_safe():
+            if topic:
+                self._assert_project_memory_root_safe()
+            return self.MemoriesList()
         dir_path = (
             self._resolve_topic_dir(self._project_memory_dir, topic, forbid_symlinks=not self._is_trusted)
             if topic
@@ -463,7 +518,12 @@ class MemoryManager:
             newline = f.newlines if isinstance(f.newlines, str) else None
         replacer = ContentReplacer(mode=mode, allow_multiple_occurrences=allow_multiple_occurrences, regex_multiline=regex_multiline)
         updated_content = replacer.replace(original_content, needle, repl)
-        write_file_atomic(str(memory_file_path), updated_content, encoding=self._encoding, newline=newline)
+        if not self._is_global(name) and not self._is_trusted:
+            effective_newline = newline if newline is not None else os.linesep
+            serialized = updated_content.replace("\n", effective_newline) if effective_newline != "\n" else updated_content
+            write_bytes_atomic(str(memory_file_path), serialized.encode(self._encoding), forbid_symlink=True)
+        else:
+            write_file_atomic(str(memory_file_path), updated_content, encoding=self._encoding, newline=newline)
         return f"Memory {name} edited successfully."
 
     def validate_referential_integrity(

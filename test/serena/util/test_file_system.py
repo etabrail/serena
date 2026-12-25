@@ -723,7 +723,7 @@ build/
         assert "build/" in patterns
 
     def test_escaped_characters(self):
-        """Test escaped special characters."""
+        """Test escaped special characters match literal leading `#` and `!` filenames."""
         test_dir = self.repo_path / "test_escaped"
         test_dir.mkdir()
 
@@ -740,8 +740,11 @@ build/
         assert len(specs) == 1
         patterns = specs[0].patterns
 
-        assert "#not-a-comment.txt" in patterns
-        assert "!not-negation.txt" in patterns
+        assert "\\#not-a-comment.txt" in patterns
+        assert "\\!not-negation.txt" in patterns
+        assert parser.should_ignore("#not-a-comment.txt")
+        assert parser.should_ignore("!not-negation.txt")
+        assert not parser.should_ignore("not-negation.txt")
 
     def test_escaped_negation_patterns(self):
         test_dir = self.repo_path / "test_escaped_negation"
@@ -761,19 +764,36 @@ build/
         assert len(specs) == 1
         patterns = specs[0].patterns
 
-        # Key assertions: escaped exclamation becomes literal, real negation preserved
-        assert "!not-negation.log" in patterns  # escaped -> literal
+        # Key assertions: escaped exclamation stays escaped for literal matching, real negation preserved
+        assert "\\!not-negation.log" in patterns  # escaped -> literal
         assert "!actual-negation.log" in patterns  # real negation preserved
 
         # Test the actual behavioral difference between escaped and real negation:
         # *.log pattern should ignore test.log
         assert parser.should_ignore("test.log")
 
-        # Escaped negation file should still be ignored by *.log pattern
+        # Escaped negation file should still be ignored (even without *.log, it matches literally)
         assert parser.should_ignore("!not-negation.log")
 
         # Actual negation should override the *.log pattern
         assert not parser.should_ignore("actual-negation.log")
+
+    def test_nested_interior_slash_anchoring_and_cross_file_negation(self):
+        """Nested interior-slash patterns stay anchored to their .gitignore dir and nested negations override root."""
+        test_dir = self.repo_path / "test_nested_rules"
+        (test_dir / "sub" / "a").mkdir(parents=True)
+        (test_dir / "sub" / "nested" / "a").mkdir(parents=True)
+
+        (test_dir / ".gitignore").write_text("*.log\n")
+        (test_dir / "sub" / ".gitignore").write_text("a/only_direct.txt\n!keep.log\n")
+
+        parser = GitignoreParser(str(test_dir))
+
+        assert parser.should_ignore("sub/a/only_direct.txt")
+        assert not parser.should_ignore("sub/nested/a/only_direct.txt")
+        assert parser.should_ignore("root.log")
+        assert parser.should_ignore("sub/drop.log")
+        assert not parser.should_ignore("sub/keep.log")
 
     def test_glob_patterns(self):
         """Test various glob patterns work correctly."""

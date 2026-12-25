@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from serena.tools import CreateTextFileTool, FindFileTool, ListDirTool, ReadFileTool, SearchForPatternTool
+from serena.util.file_proxy import FileProxy
 from serena.util.file_system import write_file_atomic
 from serena.util.text_utils import MatchedConsecutiveLines
 from solidlsp.ls_utils import TextUtils
@@ -189,7 +190,7 @@ class FsApi(FacadeApi):
         :return: the content
         """
         project = self._get_project()
-        project.validate_relative_path(relative_path)
+        project.validate_relative_path(relative_path, allow_external=True)
 
         # read lines, using the same (LSP-compliant) notion of line breaks as the line-based editing operations
         lines = TextUtils.split_lines(project.read_file(relative_path))
@@ -209,6 +210,8 @@ class FsApi(FacadeApi):
         :return: a message indicating success
         """
         project = self._get_project()
+        if FileProxy.is_external_path(relative_path, project):
+            raise ValueError(f"Cannot create external file: {relative_path}")
         # validate the destination path BEFORE any filesystem probe
         project.validate_relative_path(relative_path)
         project_root = Path(project.project_root)

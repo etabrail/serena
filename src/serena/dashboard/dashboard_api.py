@@ -24,7 +24,7 @@ from serena.config.serena_config import SerenaConfig, SerenaPaths
 from serena.constants import SERENA_DASHBOARD_DIR, SerenaPorts
 from serena.task_executor import TaskExecutor
 from serena.tools import ReadMemoryTool
-from serena.util.file_system import write_file_atomic
+from serena.util.file_system import is_symlink_or_junction, write_file_atomic
 from serena.util.logging import MemoryLogHandler
 from serena.util.pypi import PyPIPackageInfo
 from serena.util.version import Version
@@ -177,12 +177,25 @@ class ReadNews:
                 return last_read_news_id
 
         class RemappingUnpickler(pickle.Unpickler):
+            _ALLOWED = frozenset(
+                {
+                    ("serena.dashboard", "ReadNews"),
+                    ("serena.dashboard.dashboard_api", "ReadNews"),
+                    ("builtins", "set"),
+                    ("builtins", "frozenset"),
+                }
+            )
+
             def find_class(self, module, name):
-                if (module, name) == ("serena.dashboard", "ReadNews"):
+                if (module, name) not in self._ALLOWED:
+                    raise pickle.UnpicklingError(f"Disallowed class in ReadNews cache: {module}.{name}")
+                if (module, name) in {("serena.dashboard", "ReadNews"), ("serena.dashboard.dashboard_api", "ReadNews")}:
                     return ReadNews
                 return super().find_class(module, name)
 
         if os.path.exists(read_news_path):
+            if is_symlink_or_junction(read_news_path):
+                raise ValueError(f"Refusing to unpickle symlink/junction news cache: {read_news_path}")
             with open(read_news_path, "rb") as f:
                 return RemappingUnpickler(f).load()
         else:
@@ -768,6 +781,25 @@ class SerenaDashboardAPI:
     _AUTH_SECRET_LINE_RE = re.compile(r"^([ \t]*auth_secret\s*:\s*).*$", re.MULTILINE)
     _REDACTED_AUTH_SECRET = "<redacted>"
 
+    @classmethod
+    def _rewrite_yaml_auth_secret(cls, content: str, replacement: str) -> str | None:
+        """Structurally rewrite top-level ``auth_secret`` using ``ruamel.yaml`` while preserving comments."""
+        from io import StringIO
+
+        from ruamel.yaml import YAML
+
+        ryaml = YAML()
+        ryaml.preserve_quotes = True
+        data = ryaml.load(content)
+        if not isinstance(data, dict):
+            return None
+        if "auth_secret" not in data:
+            return content
+        data["auth_secret"] = replacement
+        buf = StringIO()
+        ryaml.dump(data, buf)
+        return buf.getvalue()
+
     def _get_serena_config(self) -> ResponseGetSerenaConfig:
         config_path = self._agent.serena_config.config_file_path
         if config_path is None or not os.path.exists(config_path):
@@ -776,8 +808,14 @@ class SerenaDashboardAPI:
         with open(config_path, encoding="utf-8") as f:
             content = f.read()
 
-        # Redact auth_secret so browser-side consumers cannot exfiltrate ProjectServer/tray credentials
-        redacted = self._AUTH_SECRET_LINE_RE.sub(rf"\g<1>{self._REDACTED_AUTH_SECRET}", content)
+        # Redact auth_secret structurally (handles quoted, flow, and multiline YAML scalars)
+        redacted: str | None = None
+        try:
+            redacted = self._rewrite_yaml_auth_secret(content, self._REDACTED_AUTH_SECRET)
+        except Exception:
+            redacted = None
+        if redacted is None:
+            redacted = self._AUTH_SECRET_LINE_RE.sub(rf"\g<1>{self._REDACTED_AUTH_SECRET}", content)
         return ResponseGetSerenaConfig(content=redacted)
 
     def _save_serena_config(self, request_save_config: RequestSaveSerenaConfig) -> None:
@@ -794,10 +832,9 @@ class SerenaDashboardAPI:
             if parsed.get("auth_secret") == self._REDACTED_AUTH_SECRET:
                 real_secret = self._agent.serena_config.auth_secret
                 if real_secret:
-                    content_to_write = self._AUTH_SECRET_LINE_RE.sub(
-                        lambda m: f"{m.group(1)}{real_secret}",
-                        content_to_write,
-                    )
+                    rewritten = self._rewrite_yaml_auth_secret(content_to_write, real_secret)
+                    if rewritten is not None:
+                        content_to_write = rewritten
 
             with FileLock(f"{config_path}.lock"):
                 write_file_atomic(config_path, content_to_write, encoding="utf-8")

@@ -5903,7 +5903,7 @@ def test_outgoing_calls_decoding_validation_and_stale_source(tmp_path: pathlib.P
         "local_symbol_edge_with_builtin_target_kind": "cannot have targetKind 'builtin'",
         "workspace_file_presented_as_external": "configured workspace folder",
         "external_legacy_fspath_rejected": "do not match exact 'file' externalTarget keys",
-        "external_relative_uri_rejected": "file://",
+        "external_relative_uri_rejected": "canonical file URI",
     }
     assert set(expected_fragments) == {name for name, _ in bad_payloads}
 
@@ -6661,6 +6661,20 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
                 "view": "logical",
                 "matchedRootIds": ["s1"],
                 "files": [make_file(valid_file, [{**make_sym("s1", "compile"), "childIds": None}])],
+                "failedFiles": [],
+                "skippedFiles": [],
+            },
+            "must not contain null field values",
+        ),
+        (
+            ws_depth1_query,
+            {
+                "outcome": "analyzed",
+                "limitations": [],
+                "scopeKind": "workspace",
+                "view": "logical",
+                "matchedRootIds": ["s1"],
+                "files": [make_file(valid_file, [{**make_sym("s1", "compile"), "childIds": "not-a-list"}])],
                 "failedFiles": [],
                 "skippedFiles": [],
             },
@@ -10402,11 +10416,22 @@ def test_matlab_filename_matcher_includes_uppercase_m_and_timeout_logs_warning(
     )
     assert language_server.server_ready.is_set()
 
-    # Re-run _start_server with an instant wait timeout to verify warning-level logging
+    # Re-run _start_server with a zero readiness budget to verify warning-level timeout logging
     language_server.server_ready.clear()
     with (
         caplog.at_level(logging.WARNING, logger="solidlsp.language_servers.matlab_language_server"),
-        patch.object(language_server.server_ready, "wait", return_value=False),
+        patch.object(MatlabLanguageServer, "_SERVER_READY_TIMEOUT_S", 0.0),
     ):
         language_server._start_server()
     assert any("Timeout waiting for MATLAB server ready signal" in rec.message for rec in caplog.records), caplog.records
+
+    # If the server process exits before becoming ready, startup fails fast instead of waiting out the full timeout
+    language_server.server_ready.clear()
+    _server.is_running.return_value = False
+    with (
+        patch.object(MatlabLanguageServer, "_SERVER_READY_TIMEOUT_S", 10.0),
+        patch.object(MatlabLanguageServer, "_SERVER_READY_POLL_INTERVAL_S", 0.01),
+        pytest.raises(SolidLSPException, match="terminated before becoming ready"),
+    ):
+        language_server._start_server()
+    assert not language_server.server_ready.is_set()

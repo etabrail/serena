@@ -80,6 +80,9 @@ class CodeEditor(Generic[TSymbol], ABC):
         :param relative_path: the relative path of the file to create
         :param contents: the contents of the file to create
         """
+        if FileProxy.is_external_path(relative_path, self.project):
+            raise ValueError(f"Cannot create external file: {relative_path}")
+        self.project.validate_relative_path(relative_path)
         abs_path = os.path.join(self.project_root, relative_path)
         if not os.path.exists(abs_path):
             # create parent directory if it doesn't exist
@@ -944,6 +947,14 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 matched = next((name for name in entries if name.casefold() == part_cf), None)
                 if matched is None:
                     return os.path.join(cur, *parts[idx:])
+                if sys.platform == "darwin":
+                    candidate_part = os.path.join(cur, part)
+                    candidate_matched = os.path.join(cur, matched)
+                    try:
+                        if not (os.path.lexists(candidate_part) and os.path.samefile(candidate_part, candidate_matched)):
+                            return os.path.join(cur, *parts[idx:])
+                    except OSError:
+                        return os.path.join(cur, *parts[idx:])
                 cur = os.path.join(cur, matched)
         return cur
 

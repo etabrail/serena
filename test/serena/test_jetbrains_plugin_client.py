@@ -18,3 +18,14 @@ class TestSerenaJetBrainsPluginClient:
     )
     def test_path_matching(self, serena_path, plugin_path) -> None:
         assert JetBrainsPluginClient._paths_match(serena_path, plugin_path)
+
+    @pytest.mark.parametrize(
+        "serena_path, plugin_path",
+        [
+            ("/tmp/a/app", "/tmp/b/app"),
+            ("/work/repo1/src", "/work/repo2/src"),
+            ("/home/alice/project", "/home/bob/project"),
+        ],
+    )
+    def test_path_matching_rejects_unrelated_same_suffix_paths(self, serena_path, plugin_path) -> None:
+        assert not JetBrainsPluginClient._paths_match(serena_path, plugin_path)

@@ -956,14 +956,27 @@ class LanguageServerFileChangeNotifier:
                         if not self._has_ignored_external_ancestor(rel_parts, root_servers):
                             self._walk_external_dir_into(lexical_obj, ext_root, root_servers, follow_symlinks, stats)
                 else:
+                    visited_real_dirs: set[str] = set()
                     for walk_root, dirs, files in os.walk(lexical_obj, followlinks=follow_symlinks):
-                        dirs[:] = [
-                            d
-                            for d in dirs
-                            if not self._is_staging_name(d)
-                            and (follow_symlinks or not is_symlink_or_junction(Path(walk_root, d)))
-                            and (not language_servers or not all(ls.is_ignored_dirname(d) for ls in language_servers))
-                        ]
+                        if follow_symlinks:
+                            real_root = os.path.normcase(os.path.realpath(walk_root))
+                            if real_root in visited_real_dirs:
+                                dirs[:] = []
+                                continue
+                            visited_real_dirs.add(real_root)
+                        kept_dirs: list[str] = []
+                        for d in dirs:
+                            if self._is_staging_name(d):
+                                continue
+                            d_path = Path(walk_root, d)
+                            if not follow_symlinks and is_symlink_or_junction(d_path):
+                                continue
+                            if language_servers and all(ls.is_ignored_dirname(d) for ls in language_servers):
+                                continue
+                            if follow_symlinks and os.path.normcase(os.path.realpath(d_path)) in visited_real_dirs:
+                                continue
+                            kept_dirs.append(d)
+                        dirs[:] = kept_dirs
                         for fname in files:
                             _record_file_if_eligible(Path(walk_root, fname))
             elif os.path.isfile(lexical_obj):

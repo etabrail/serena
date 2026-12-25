@@ -44,3 +44,15 @@ def test_execute_shell_command(api: ShellApi, tmp_path: Path) -> None:
     assert Path(api.execute_shell_command(print_cwd, cwd="sub").stdout.strip()).resolve() == (tmp_path / "sub").resolve()
     with pytest.raises(FileNotFoundError):
         api.execute_shell_command(print_cwd, cwd="missing")
+
+
+def test_execute_shell_command_preserves_stdout_when_grandchild_inherits_pipe(api: ShellApi) -> None:
+    """Chunked draining retains parent stdout even if a spawned child keeps the stdout handle open briefly."""
+    script = (
+        "import subprocess, sys; "
+        "sys.stdout.write('parent-output\\n'); sys.stdout.flush(); "
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.4)'])"
+    )
+    output = api.execute_shell_command(f'"{sys.executable}" -c "{script}"')
+    assert output.return_code == 0
+    assert "parent-output" in output.stdout

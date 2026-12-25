@@ -203,3 +203,37 @@ class TestTrustedProjectsKeepSymlinkAccess:
         listing = api.list_dir(".", recursive=True)
         assert "inner_link.txt" in listing.files
         assert "innocent.txt" in listing.files
+
+
+class TestExternalPathPrefixConfinement:
+    """JetBrains `<ext:` paths must be validated strictly and rejected for non-read operations."""
+
+    def test_ext_prefix_is_rejected_by_default_and_for_writes(self, project_root: Path) -> None:
+        jb_config = SerenaConfig(
+            gui_log_window=False,
+            web_dashboard=False,
+            trusted_project_path_patterns=[],
+            language_backend=BuiltinLanguageBackend.JETBRAINS.get_instance(),
+        )
+        jb_project = Project.load(str(project_root), serena_config=jb_config)
+        jb_backend = BuiltinLanguageBackend.JETBRAINS.get_instance()
+
+        assert jb_backend.is_external_path("<ext:Library.java") is True
+        jb_project.validate_relative_path("<ext:Library.java", allow_external=True)
+
+        for bad_ext in ("<ext:../evil.txt", "<ext:a/b.txt", "<ext:a\\b.txt", "<ext:bad\x00name.txt", "<ext:.."):
+            assert jb_backend.is_external_path(bad_ext) is False
+        with pytest.raises(ValueError, match="outside the project root"):
+            jb_project.validate_relative_path("<ext:../../../outside/secret.txt", allow_external=True)
+
+        # Default validation and writes refuse even syntactically valid <ext: paths
+        with pytest.raises(ValueError, match="External path is not allowed"):
+            jb_project.validate_relative_path("<ext:Library.java")
+
+        fs_api = FsApi(_agent(jb_project))
+        with pytest.raises(ValueError, match="Cannot create external file"):
+            fs_api.create_text_file("<ext:Library.java", "content")
+
+        editor = _edit_api(jb_project)._create_code_editor()
+        with pytest.raises(ValueError, match="Cannot create external file"):
+            editor.create_file("<ext:Library.java", "content")

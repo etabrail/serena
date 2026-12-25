@@ -837,3 +837,25 @@ def test_matlab_contract_gate_preflight_requires_builder_esbuild_and_xdist_and_c
         != 0
     )
     assert "pytest-xdist" in _assert_not_passing_receipt(xdist_receipt)["failure_reason"]
+
+
+def test_matlab_contract_suite_parses_class_based_junit_node_ids(tmp_path: pathlib.Path) -> None:
+    """Class-based pytest JUnit entries map to ``file.py::ClassName::test_name`` node IDs."""
+    gate = _load_gate_module()
+    expected_id = "test/solidlsp/matlab/test_demo.py::TestMatlabSuite::test_case[param]"
+    case_file = tmp_path / "paired_cases.txt"
+    case_file.write_text(expected_id + "\n", encoding="utf-8")
+    junit_path = tmp_path / "junit.xml"
+    junit_path.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<testsuite name="pytest" tests="1">'
+        '<testcase classname="test.solidlsp.matlab.test_demo.TestMatlabSuite" name="test_case[param]" />'
+        "</testsuite>",
+        encoding="utf-8",
+    )
+
+    result = gate.MatlabContractSuite(case_file).assess_junit(junit_path)
+
+    assert result.failure_reason is None
+    assert result.executed_node_ids == (expected_id,)
+    assert result.passed_count == 1

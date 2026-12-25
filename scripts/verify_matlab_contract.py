@@ -116,10 +116,12 @@ class MatlabContractSuite:
 
     @staticmethod
     def _case_from_node_id(node_id: str) -> _CaseKey:
-        module_path, separator, name = node_id.partition("::")
-        if not separator or not module_path.endswith(".py") or not name:
+        parts = node_id.split("::")
+        if len(parts) < 2 or not parts[0].endswith(".py") or any(not p for p in parts):
             raise ValueError(f"Invalid paired pytest node ID: {node_id}")
-        return MatlabContractSuite._CaseKey(classname=module_path.removesuffix(".py").replace("/", "."), name=name)
+        module_class = parts[0].removesuffix(".py").replace("/", ".")
+        classname = ".".join([module_class, *parts[1:-1]])
+        return MatlabContractSuite._CaseKey(classname=classname, name=parts[-1])
 
     def _node_id_for_case(self, case: _CaseKey) -> str:
         unexpected_node_id = f"{case.classname.replace('.', '/')}.py::{case.name}"

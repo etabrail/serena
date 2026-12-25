@@ -961,3 +961,25 @@ class TestMemoryManagerSecurityHardening:
         with pytest.raises(ValueError, match="symlink"):
             manager.save_memory("escape", "pwned", is_tool_context=True)
         assert outside.read_text(encoding="utf-8") == "secret"
+
+    def test_untrusted_project_rejects_symlinked_memories_root_directory(self, tmp_path) -> None:
+        outside_dir = tmp_path / "outside_memories"
+        outside_dir.mkdir()
+        (outside_dir / "secret.md").write_text("external secret", encoding="utf-8")
+
+        proj_root = tmp_path / "proj"
+        serena_dir = proj_root / ".serena"
+        serena_dir.mkdir(parents=True)
+        memories_link = serena_dir / "memories"
+        try:
+            memories_link.symlink_to(outside_dir, target_is_directory=True)
+        except OSError as e:
+            pytest.skip(f"Cannot create directory symlinks on this platform: {e}")
+
+        manager = MemoryManager(serena_data_folder=serena_dir, project_root=proj_root, is_trusted=False)
+        assert manager.list_project_memories().get_full_list() == []
+        with pytest.raises(ValueError, match="symlink"):
+            manager.load_memory("secret")
+        with pytest.raises(ValueError, match="symlink"):
+            manager.save_memory("new_note", "pwned", is_tool_context=True)
+        assert not (outside_dir / "new_note.md").exists()

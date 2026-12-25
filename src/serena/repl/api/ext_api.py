@@ -45,6 +45,7 @@ class ExternalProjectContextManager:
         if registered_project is None:
             raise ValueError(f"Project '{self._project_name_or_root}' is not registered and cannot be queried")
         project = registered_project.get_project_instance(self._agent.serena_config)
+        project.set_agent(self._agent)
         self._active_project_context = self._agent.active_project_context(project)
         self._active_project_context.__enter__()
 
@@ -98,7 +99,7 @@ class ExternalProjectsApi(FacadeApi):
         """
         return ExternalProjectContextManager(self._agent, project_name, read_only=True)
 
-    @facade_method(optional=True)
+    @facade_method(optional=True, can_edit=True)
     def project_context(self, project_name: str) -> ExternalProjectContextManager:
         """
         Provides a context (for use in a `with` statement) within which all facades operate on the given external project

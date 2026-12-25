@@ -2,6 +2,9 @@
 
 import logging
 import os
+import tempfile
+import threading
+import time
 import typing
 from collections.abc import Callable
 from pathlib import Path
@@ -31,7 +34,26 @@ def load_cache(path: str, version: Any, loader: SafePickleLoader | None = None) 
 
 def save_cache(path: str, version: Any, obj: Any) -> None:
     data = {"__cache_version": version, "obj": obj}
-    dump_pickle(data, path)
+    parent_dir = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".cache_", suffix=".tmp", dir=parent_dir)
+    os.close(fd)
+    try:
+        dump_pickle(data, tmp_path)
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 TValue = typing.TypeVar("TValue")
@@ -56,6 +78,7 @@ class RelativePathCache(typing.Generic[TValue]):
         self._version = version
         self._loader = loader
         self._root_path = root_path
+        self._lock = threading.RLock()
         self._data: dict[str, tuple[str, TValue]] = {}
         self._is_modified = False
         if self._storage_file_path.exists():
@@ -77,8 +100,9 @@ class RelativePathCache(typing.Generic[TValue]):
         try:
             data = load_cache(path_str, self._version, loader=self._loader)
             if data is not None:
-                self._data = {self._normalise_relative_path(rel_path): v for rel_path, v in data.items()}
-                self._is_modified = False
+                with self._lock:
+                    self._data = {self._normalise_relative_path(rel_path): v for rel_path, v in data.items()}
+                    self._is_modified = False
                 log.info("Loaded %d entries from %s.", len(data), self._name)
         except Exception as e:
             # cache can become corrupt, so just skip loading it
@@ -90,29 +114,35 @@ class RelativePathCache(typing.Generic[TValue]):
 
     def save(self) -> None:
         path_str = str(self._storage_file_path)
-        if not self._is_modified:
-            log.debug("No changes to %s, skipping save", self._name)
-            return
+        with self._lock:
+            if not self._is_modified:
+                log.debug("No changes to %s, skipping save", self._name)
+                return
+            snapshot = dict(self._data)
+            self._is_modified = False
 
         log.info("Saving updated %s to %s", self._name, path_str)
         try:
-            save_cache(path_str, self._version, self._data)
-            self._is_modified = False
+            save_cache(path_str, self._version, snapshot)
         except Exception as e:
+            with self._lock:
+                self._is_modified = True
             log.error(
-                "Failed to save document symbols cache to %s (%s). Note: this may have resulted in a corrupted cache file.",
+                "Failed to save document symbols cache to %s (%s).",
                 path_str,
                 e,
             )
 
     def put(self, relative_path: str, file_hash: str, value: TValue) -> None:
         relative_path = self._normalise_relative_path(relative_path)
-        self._data[relative_path] = (file_hash, value)
-        self._is_modified = True
+        with self._lock:
+            self._data[relative_path] = (file_hash, value)
+            self._is_modified = True
 
     def get_value(self, relative_path: str, file_hash: str) -> Optional[TValue]:
         relative_path = self._normalise_relative_path(relative_path)
-        entry = self._data.get(relative_path)
+        with self._lock:
+            entry = self._data.get(relative_path)
         if entry is None:
             return None
         stored_hash, value = entry
@@ -123,18 +153,20 @@ class RelativePathCache(typing.Generic[TValue]):
     def remove_matching(self, predicate: Callable[[str], bool]) -> int:
         """Remove entries whose cached relative path satisfies predicate."""
         removed = 0
-        for key in list(self._data):
-            if predicate(key) and self._data.pop(key, None) is not None:
-                removed += 1
-        if removed:
-            self._is_modified = True
+        with self._lock:
+            for key in list(self._data):
+                if predicate(key) and self._data.pop(key, None) is not None:
+                    removed += 1
+            if removed:
+                self._is_modified = True
         return removed
 
     def clear(self) -> None:
         """Remove all entries from the cache."""
-        if self._data:
-            self._data.clear()
-            self._is_modified = True
+        with self._lock:
+            if self._data:
+                self._data.clear()
+                self._is_modified = True
 
     def prune_stale_entries(self, valid_relative_paths: set[str]) -> None:
         """
@@ -142,12 +174,20 @@ class RelativePathCache(typing.Generic[TValue]):
         and whose corresponding files do not exist on disk.
         """
         normalised_valid_paths = {self._normalise_relative_path(p) for p in valid_relative_paths}
-        potentially_stale_relative_paths = [key for key in list(self._data) if key not in normalised_valid_paths]
-        num_removed_entries = 0
-        for relative_path in potentially_stale_relative_paths:
-            absolute_path = os.path.join(self._root_path, relative_path)
-            if not os.path.isfile(absolute_path) and self._data.pop(relative_path, None) is not None:
-                num_removed_entries += 1
-        if num_removed_entries > 0:
-            log.info("Removed %d stale entries from %s", num_removed_entries, self._name)
-            self._is_modified = True
+        with self._lock:
+            potentially_stale_relative_paths = [key for key in list(self._data) if key not in normalised_valid_paths]
+        stale_to_remove = [
+            relative_path
+            for relative_path in potentially_stale_relative_paths
+            if not os.path.isfile(os.path.join(self._root_path, relative_path))
+        ]
+        if stale_to_remove:
+            num_removed_entries = 0
+            with self._lock:
+                for relative_path in stale_to_remove:
+                    if self._data.pop(relative_path, None) is not None:
+                        num_removed_entries += 1
+                if num_removed_entries > 0:
+                    self._is_modified = True
+            if num_removed_entries > 0:
+                log.info("Removed %d stale entries from %s", num_removed_entries, self._name)

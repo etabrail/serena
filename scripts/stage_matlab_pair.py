@@ -260,7 +260,9 @@ class Profile:
                 raise RuntimeError(f"Commit the selected changes before staging {source}.")
             if source == target:
                 continue
-            subprocess.run(["git", "clone", "--no-hardlinks", str(source), str(target)], check=True)
+            source_rev = revision(source)
+            subprocess.run(["git", "clone", "--no-hardlinks", "--no-checkout", str(source), str(target)], check=True)
+            subprocess.run(["git", "checkout", "--detach", source_rev], cwd=target, check=True)
 
         # create launchers at their permanent paths
         subprocess.run(["uv", "sync", "--locked", "--extra", "dev", "--python", python], cwd=client, check=True)

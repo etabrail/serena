@@ -87,3 +87,11 @@ def test_get_text_end_line_past_eof_with_nonzero_col_raises() -> None:
     body = _factory().create_symbol_body(_symbol(0, 0, len(LINES), 5))
     with pytest.raises(InvalidTextLocationError):
         body.get_text()
+
+
+def test_get_text_from_symbol_converts_non_bmp_utf16_columns() -> None:
+    """LSP character offsets are UTF-16 code units; surrogate pairs must not shift symbol slices."""
+    line = "x = '😀'; y = 1"  # '😀' is 1 Python code point but 2 UTF-16 code units; 'y' is at UTF-16 col 10
+    factory = SymbolBodyFactory(_StubBuffer([line]))
+    body = factory.create_symbol_body(_symbol(0, 10, 0, 15))
+    assert body.get_text() == "y = 1"

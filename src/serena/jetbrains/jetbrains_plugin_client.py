@@ -113,12 +113,17 @@ class JetBrainsPluginClientManager:
         :return: the instance
         """
         plugin_paths_found = []
+        matched_client: JetBrainsPluginClient | None = None
         for future in self._submit_scan():
             client = future.result()
-            if client.matches(project_root):
-                return client
-            elif client.project_root is not None:
-                plugin_paths_found.append(client.project_root)
+            if matched_client is None and client.matches(project_root):
+                matched_client = client
+            else:
+                if client.project_root is not None:
+                    plugin_paths_found.append(client.project_root)
+                client.close()
+        if matched_client is not None:
+            return matched_client
 
         if log_warning:
             log.warning(
@@ -140,14 +145,20 @@ class JetBrainsPluginClientManager:
         :param registered_projects: the list of registered projects to match plugin instances against
         :return: the list of matched clients with their corresponding registered project
         """
+        for prev in self._matched_clients:
+            prev.client.close()
         matched_clients = []
         for future in self._submit_scan():
             client = future.result()
+            matched = False
             if client.project_root is not None:
                 for rp in registered_projects:
                     if client.matches(Path(rp.project_root)):
                         matched_clients.append(MatchedClient(client, rp))
+                        matched = True
                         break
+            if not matched:
+                client.close()
         self._matched_clients = matched_clients
         return matched_clients
 
@@ -233,6 +244,7 @@ class JetBrainsPluginClient(ToStringMixin):
             client = JetBrainsPluginClient(cls._last_port)
             if client.matches(resolved_path):
                 return client
+            client.close()
 
         client = JetBrainsPluginClientManager().find_client(resolved_path, log_warning=log_warning)
         cls._last_port = client._port
@@ -266,16 +278,31 @@ class JetBrainsPluginClient(ToStringMixin):
         except:
             pass
 
-        def normalise_wsl_mnt(path_str: str) -> str:
-            # normalise WSL /mnt/c/ to c:/ for comparison
-            return re.sub(r"/mnt/([a-z])/", r"\1:/", path_str, flags=re.IGNORECASE)
+        def normalise(path_str: str) -> str:
+            # normalise separators, trailing slashes, and WSL /mnt/<drive>/ to <drive>:/
+            s = path_str.replace("\\", "/")
+            s = re.sub(r"^/mnt/([a-z])(?:/|$)", r"\1:/", s, flags=re.IGNORECASE)
+            if len(s) > 1 and not re.fullmatch(r"[a-zA-Z]:/", s):
+                s = s.rstrip("/")
+            return s.lower()
 
-        # standardise paths for comparison: normalise WSL /mnt/ to Windows paths and ignore case
-        std_serena_path = normalise_wsl_mnt(str(resolved_serena_path)).lower()
-        std_plugin_path = normalise_wsl_mnt(str(plugin_path)).lower()
+        std_serena_path = normalise(str(resolved_serena_path))
+        std_plugin_path = normalise(str(plugin_path))
 
-        # At this point, the plugin path may still contain prefixes, so we check if the Serena path is a suffix of the plugin path
-        return std_plugin_path.endswith(std_serena_path)
+        if std_plugin_path == std_serena_path:
+            return True
+
+        # Strip recognized WSL UNC prefixes (//wsl.localhost/<distro> or //wsl$/<distro>)
+        wsl_stripped = re.sub(r"^//(?:wsl\.localhost|wsl\$)/[^/]+(?=/|$)", "", std_plugin_path)
+        if wsl_stripped != std_plugin_path and wsl_stripped == std_serena_path:
+            return True
+
+        # Allow container/workspace mount prefixes before a Windows drive-rooted path
+        # (e.g. /workspaces/serena/c:/users/user/projects/my-app vs c:/users/user/projects/my-app)
+        if re.match(r"^[a-z]:/", std_serena_path) and std_plugin_path.endswith("/" + std_serena_path):
+            return True
+
+        return False
 
     def matches(self, resolved_path: Path) -> bool:
         """

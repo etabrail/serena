@@ -10,6 +10,7 @@ from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlparse
 
 from solidlsp import ls_types
 from solidlsp.language_servers.matlab_diagnostics import MatlabFileDiagnostics
@@ -61,13 +62,27 @@ class MatlabSymbolQuery:
     _CODES = ("matlab_unavailable", "indexing_disabled", "outside_workspace", "not_indexed")
     _LIMITATIONS = ("workspace_discovery", "indexing_failed", "indexing_timeout")
 
+    @staticmethod
+    def _normalize_workspace_folders(folders: Sequence[str]) -> list[str]:
+        normalized: list[str] = []
+        for folder in folders:
+            try:
+                normalized.append(str(pathlib.Path(folder).resolve()))
+            except OSError:
+                normalized.append(os.path.normpath(folder))
+        return normalized
+
     def __init__(self, ls: MatlabLanguageServer, query: SymbolQuery) -> None:
         self._ls = ls
         self._query = query
         self._depth = max(0, int(query.depth))
-        self._all_folders = list(getattr(ls, "_abs_workspace_folders_all", None) or [ls.repository_root_path])
-        self._indexed_folders = list(getattr(ls, "_abs_workspace_folders_indexed", None) or [ls.repository_root_path])
-        self._additional_folders = list(getattr(ls, "_abs_workspace_folders_additional", None) or [])
+        self._all_folders = self._normalize_workspace_folders(
+            list(getattr(ls, "_abs_workspace_folders_all", None) or [ls.repository_root_path])
+        )
+        self._indexed_folders = self._normalize_workspace_folders(
+            list(getattr(ls, "_abs_workspace_folders_indexed", None) or [ls.repository_root_path])
+        )
+        self._additional_folders = self._normalize_workspace_folders(list(getattr(ls, "_abs_workspace_folders_additional", None) or []))
         self._trusted = bool(getattr(ls.config, "is_project_trusted", False))
         self._scope, self._scope_path = self._validate_and_resolve_query_scope()
 
@@ -518,20 +533,21 @@ class MatlabSymbolQuery:
     def diagnostic_rejection(self, absolute_path: str, relative_path: str) -> DroppedLocationReason | None:
         """Apply scope and project ignore rules to a normalized diagnostic path."""
         ls = self._ls
-        folder = self._scope_folder(absolute_path)
+        canonical_path = self._canonicalize_for_scope(absolute_path)
+        folder = self._scope_folder(canonical_path)
         if folder is None:
             return "outside_repository"
-        repo_rel, outside_repository = self._repo_relative_path(absolute_path)
+        repo_rel, outside_repository = self._repo_relative_path(canonical_path)
         if self._query.scope_kind == "workspace" and outside_repository:
             return "outside_repository"
-        if not self._trusted and ls._has_symlink_or_junction_on_path(folder, absolute_path, include_root=True):
+        if not self._trusted and ls._has_symlink_or_junction_on_path(folder, canonical_path, include_root=True):
             return "outside_repository"
         if not outside_repository and repo_rel is not None:
             if ls.is_ignored_path(repo_rel):
                 return "ignored_path"
             return None
         try:
-            ws_rel = os.path.relpath(absolute_path, folder)
+            ws_rel = os.path.relpath(canonical_path, folder)
         except ValueError:
             return "outside_repository"
         if ws_rel and ws_rel != "." and not PathUtils.has_parent_segment(ws_rel):
@@ -542,39 +558,50 @@ class MatlabSymbolQuery:
     def _admit_sources(self, source_table: MatlabSourceTable) -> tuple[dict[str, SymbolSourceSnapshot], list[DroppedReferenceLocation]]:
         """Filter sources before projecting the retained symbols and child links."""
         ls = self._ls
+        configured_unc = ls._get_configured_unc_authorities()
         admitted_sources: dict[str, SymbolSourceSnapshot] = {}
         dropped_locations: list[DroppedReferenceLocation] = []
         for src_uri in source_table.uris:
-            abs_path = PathUtils.uri_to_path(src_uri)
-            matched_folder = self._scope_folder(abs_path)
+            parsed_uri = urlparse(src_uri)
+            uri_netloc = parsed_uri.netloc.lower()
+            if uri_netloc and uri_netloc != "localhost" and uri_netloc not in configured_unc:
+                dropped_locations.append(DroppedReferenceLocation(uri=src_uri, reason="outside_repository"))
+                continue
+            try:
+                raw_abs_path = PathUtils.uri_to_path(src_uri)
+            except (ValueError, OSError):
+                dropped_locations.append(DroppedReferenceLocation(uri=src_uri, reason="invalid_item"))
+                continue
+            canonical_path = self._canonicalize_for_scope(raw_abs_path)
+            matched_folder = self._scope_folder(canonical_path)
             if matched_folder is None:
                 # additional-only folders are outside a workspace search by design
                 if self._query.scope_kind == "workspace" and any(
-                    ls._is_path_within_folder(abs_path, folder) for folder in self._additional_folders
+                    ls._is_path_within_folder(canonical_path, folder) for folder in self._additional_folders
                 ):
                     continue
                 dropped_locations.append(DroppedReferenceLocation(uri=src_uri, reason="outside_repository"))
                 continue
 
             if not self._trusted:
-                if ls._has_symlink_or_junction_on_path(matched_folder, abs_path, include_root=True):
-                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
+                if ls._has_symlink_or_junction_on_path(matched_folder, canonical_path, include_root=True):
+                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=canonical_path, reason="outside_repository"))
                     continue
                 try:
-                    resolved_abs = str(pathlib.Path(abs_path).resolve())
+                    resolved_abs = str(pathlib.Path(canonical_path).resolve())
                     resolved_folder = str(pathlib.Path(matched_folder).resolve())
                     if not ls._is_path_within_folder(resolved_abs, resolved_folder):
-                        dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
+                        dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=canonical_path, reason="outside_repository"))
                         continue
                 except OSError:
-                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="nonexistent_path"))
+                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=canonical_path, reason="nonexistent_path"))
                     continue
             else:
                 # even in trusted projects, enforce workspace containment on the resolved target
                 try:
-                    resolved_abs = str(pathlib.Path(abs_path).resolve())
+                    resolved_abs = str(pathlib.Path(canonical_path).resolve())
                 except OSError:
-                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="nonexistent_path"))
+                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=canonical_path, reason="nonexistent_path"))
                     continue
                 in_any_workspace = False
                 for folder in self._all_folders:
@@ -586,16 +613,16 @@ class MatlabSymbolQuery:
                         in_any_workspace = True
                         break
                 if not in_any_workspace:
-                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
+                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=canonical_path, reason="outside_repository"))
                     continue
 
-            rel_path, outside_repository = self._repo_relative_path(abs_path)
+            rel_path, outside_repository = self._repo_relative_path(canonical_path)
             if rel_path is None:
-                dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
+                dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=canonical_path, reason="outside_repository"))
                 continue
 
             if self._query.scope_kind == "workspace" and outside_repository:
-                dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
+                dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=canonical_path, reason="outside_repository"))
                 continue
 
             if not outside_repository:
@@ -604,7 +631,7 @@ class MatlabSymbolQuery:
                     continue
             elif matched_folder is not None:
                 try:
-                    ws_rel_path = os.path.relpath(abs_path, matched_folder)
+                    ws_rel_path = os.path.relpath(canonical_path, matched_folder)
                 except ValueError:
                     ws_rel_path = ""
                 if ws_rel_path and not PathUtils.has_parent_segment(ws_rel_path):
@@ -612,7 +639,7 @@ class MatlabSymbolQuery:
                         dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=ws_rel_path, reason="ignored_path"))
                         continue
 
-            admitted_sources[src_uri] = source_table.admit(src_uri, abs_path, rel_path)
+            admitted_sources[src_uri] = source_table.admit(src_uri, canonical_path, rel_path)
 
         return admitted_sources, dropped_locations
 

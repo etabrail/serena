@@ -87,7 +87,9 @@ def launch_and_wait_for_plugin_server(
     lock = FileLock(str(_lock_path_for_launch_command(launch_command)), timeout=lock_acquire_timeout)
     try:
         with lock:
-            if find_plugin_server(project) is not None:
+            existing_client = find_plugin_server(project)
+            if existing_client is not None:
+                existing_client.close()
                 # another session launched the IDE while we were waiting for the lock
                 return
 
@@ -105,7 +107,9 @@ def launch_and_wait_for_plugin_server(
 
             deadline = time.monotonic() + plugin_server_wait_timeout
             while True:
-                if find_plugin_server(project) is not None:
+                ready_client = find_plugin_server(project)
+                if ready_client is not None:
+                    ready_client.close()
                     return
                 if time.monotonic() >= deadline:
                     log.warning(

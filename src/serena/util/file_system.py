@@ -169,6 +169,7 @@ def scan_directory(
     is_ignored_file: Callable[[str], bool] | None = None,
     *,
     follow_symlinks: bool = False,
+    _visited_real_dirs: set[str] | None = None,
 ) -> ScanResult:
     """
     :param path: the path to scan
@@ -189,6 +190,14 @@ def scan_directory(
 
     abs_path = os.path.abspath(path)
     rel_base = os.path.abspath(relative_to) if relative_to else None
+
+    if follow_symlinks:
+        if _visited_real_dirs is None:
+            _visited_real_dirs = set()
+        real_dir = os.path.normcase(os.path.realpath(abs_path))
+        if real_dir in _visited_real_dirs:
+            return ScanResult([], [])
+        _visited_real_dirs.add(real_dir)
 
     try:
         with os.scandir(abs_path) as entries:
@@ -221,6 +230,7 @@ def scan_directory(
                                     is_ignored_dir=is_ignored_dir,
                                     is_ignored_file=is_ignored_file,
                                     follow_symlinks=follow_symlinks,
+                                    _visited_real_dirs=_visited_real_dirs,
                                 )
                                 files.extend(sub_result.files)
                                 directories.extend(sub_result.directories)
@@ -280,7 +290,13 @@ def is_symlink_or_junction(path_or_entry: Path | str | os.DirEntry[str]) -> bool
 
 
 def walk_dir_entries(
-    top, topdown=True, onerror=None, followlinks=False, recursive=True, is_ignored_dir: Callable[[os.DirEntry], bool] = lambda x: False
+    top,
+    topdown=True,
+    onerror=None,
+    followlinks=False,
+    recursive=True,
+    is_ignored_dir: Callable[[os.DirEntry], bool] = lambda x: False,
+    _visited_real_dirs: set[str] | None = None,
 ) -> Iterator[tuple[str, list[os.DirEntry], list[os.DirEntry]]]:
     """
     Variant of os.walk which yields os.DirEntry objects instead of strings.
@@ -298,6 +314,14 @@ def walk_dir_entries(
         the directory should be ignored
     :return: an iterator yielding tuples of (directory path, list of subdirectory entries, list of file entries)
     """
+    if followlinks:
+        if _visited_real_dirs is None:
+            _visited_real_dirs = set()
+        real_top = os.path.normcase(os.path.realpath(str(top)))
+        if real_top in _visited_real_dirs:
+            return
+        _visited_real_dirs.add(real_top)
+
     try:
         with os.scandir(top) as it:
             entries = list(it)
@@ -311,13 +335,16 @@ def walk_dir_entries(
 
     for entry in entries:
         try:
-            is_dir = entry.is_dir()
+            is_dir = entry.is_dir(follow_symlinks=followlinks)
         except OSError:
             is_dir = False
 
         if not is_dir:
             files.append(entry)
         elif (followlinks or not is_symlink_or_junction(entry)) and not is_ignored_dir(entry):
+            if followlinks and _visited_real_dirs is not None:
+                if os.path.normcase(os.path.realpath(entry.path)) in _visited_real_dirs:
+                    continue
             dirs.append(entry)
 
     if topdown:
@@ -325,7 +352,14 @@ def walk_dir_entries(
 
     if recursive:
         for entry in dirs:
-            yield from walk_dir_entries(entry.path, topdown, onerror, followlinks, is_ignored_dir=is_ignored_dir)
+            yield from walk_dir_entries(
+                entry.path,
+                topdown,
+                onerror,
+                followlinks,
+                is_ignored_dir=is_ignored_dir,
+                _visited_real_dirs=_visited_real_dirs,
+            )
 
     if not topdown:
         yield top, dirs, files
@@ -353,6 +387,8 @@ class GitignoreSpec:
     """List of patterns from the gitignore file.
     The patterns are adjusted based on the gitignore file location.
     """
+    repo_root: str | None = None
+    """Repository root against which adjusted patterns are rooted."""
     pathspec: PathSpec = field(init=False)
     """Compiled PathSpec object for pattern matching."""
 
@@ -367,7 +403,7 @@ class GitignoreSpec:
         :param relative_path: Path to check (should be relative to repo root)
         :return: True if path matches any pattern
         """
-        return match_path(relative_path, self.pathspec, root_path=os.path.dirname(self.file_path))
+        return match_path(relative_path, self.pathspec, root_path=self.repo_root or os.path.dirname(self.file_path))
 
 
 class GitignoreParser:
@@ -388,6 +424,7 @@ class GitignoreParser:
         self.repo_root = os.path.abspath(repo_root)
         self.ignore_specs: list[GitignoreSpec] = []
         self._specs_by_directory: dict[str, list[GitignoreSpec]] = {}
+        self._combined_spec_cache: dict[str, PathSpec | None] = {}
         self._indexed_specs_count = 0
         self._prune_spec = prune_spec
         self._load_gitignore_files()
@@ -402,6 +439,7 @@ class GitignoreParser:
                     self.ignore_specs.append(spec)
                     rel_dir = os.path.relpath(os.path.dirname(gitignore_path), self.repo_root).replace(os.sep, "/")
                     self._specs_by_directory.setdefault("" if rel_dir == "." else rel_dir, []).append(spec)
+                    self._combined_spec_cache.clear()
                     self._indexed_specs_count = len(self.ignore_specs)
 
     def _iter_gitignore_files(self, follow_symlinks: bool = False) -> Iterator[str]:
@@ -412,8 +450,16 @@ class GitignoreParser:
         :return: an iterator yielding paths to .gitignore files (top-down)
         """
         queue: deque[str] = deque([self.repo_root])
+        visited_real_dirs: set[str] = set()
 
         def scan(abs_path: str | None) -> Iterator[str]:
+            if abs_path is None:
+                return
+            if follow_symlinks:
+                real_dir = os.path.normcase(os.path.realpath(abs_path))
+                if real_dir in visited_real_dirs:
+                    return
+                visited_real_dirs.add(real_dir)
             try:
                 entries = os.scandir(abs_path)
             except PermissionError as ex:
@@ -461,12 +507,12 @@ class GitignoreParser:
                 content = f.read()
         except (OSError, UnicodeDecodeError):
             # If we can't read the file, return an empty spec
-            return GitignoreSpec(gitignore_file_path, [])
+            return GitignoreSpec(gitignore_file_path, [], repo_root=self.repo_root)
 
         gitignore_dir = os.path.dirname(gitignore_file_path)
         patterns = self._parse_gitignore_content(content, gitignore_dir)
 
-        return GitignoreSpec(gitignore_file_path, patterns)
+        return GitignoreSpec(gitignore_file_path, patterns, repo_root=self.repo_root)
 
     # Backport of upstream #1806: keep filesystem names literal in patterns.
     def _parse_gitignore_content(self, content: str, gitignore_dir: str) -> list[str]:
@@ -498,11 +544,11 @@ class GitignoreParser:
             # Strip trailing whitespace (but preserve leading whitespace for now)
             line = line.rstrip()
 
-            # Skip empty lines and comments
+            # Skip empty lines and unescaped comments
             if not line or line.lstrip().startswith("#"):
                 continue
 
-            # Store whether this is a negation pattern
+            # Store whether this is an unescaped negation pattern
             is_negation = line.startswith("!")
             if is_negation:
                 line = line[1:]
@@ -513,14 +559,18 @@ class GitignoreParser:
             if not line:
                 continue
 
-            # Handle escaped characters at the beginning
-            if line.startswith(("\\#", "\\!")):
+            # Remember if the pattern begins with an escaped `#` or `!`; keep the backslash when
+            # emitting a root unanchored pattern so GitWildMatchPattern does not reinterpret it.
+            escaped_leading_special = line.startswith(("\\#", "\\!"))
+            if escaped_leading_special:
                 line = line[1:]
 
-            # Determine if pattern is anchored to the gitignore directory and remove leading slash for processing
-            is_anchored = line.startswith("/")
-            if is_anchored:
+            # A leading `/` OR any interior `/` (ignoring a trailing directory `/`) anchors the
+            # pattern to the directory containing the `.gitignore` file.
+            has_leading_slash = line.startswith("/")
+            if has_leading_slash:
                 line = line[1:]
+            is_anchored = has_leading_slash or ("/" in line.rstrip("/"))
 
             # Adjust pattern based on gitignore file location. Joined with a literal "/",
             # never os.path.join/os.sep: gitignore patterns are always POSIX-style, and on
@@ -532,21 +582,18 @@ class GitignoreParser:
                     adjusted_pattern = f"{rel_dir_pattern}/{line}"
                 else:
                     # Non-anchored patterns can match anywhere below the gitignore directory
-                    # We need to preserve this behavior
                     if line.startswith("**/"):
-                        # Even if pattern starts with **, it should still be scoped to the subdirectory
                         adjusted_pattern = f"{rel_dir_pattern}/{line}"
                     else:
-                        # Add the directory prefix but also allow matching in subdirectories
                         adjusted_pattern = f"{rel_dir_pattern}/**/{line}"
             else:
-                if is_anchored:
-                    # Anchored patterns in root should only match at root level
-                    # Add leading slash back to indicate root-only matching
+                if has_leading_slash:
+                    # Explicit leading slash in root stays root-anchored
                     adjusted_pattern = "/" + line
                 else:
-                    # Non-anchored patterns can match anywhere
-                    adjusted_pattern = line
+                    # Non-leading-slash patterns (including interior-slash patterns already anchored by
+                    # GitWildMatchPattern) keep escaping on leading `#`/`!` so they match literally.
+                    adjusted_pattern = ("\\" + line) if escaped_leading_special else line
 
             # Re-add negation if needed
             if is_negation:
@@ -563,9 +610,10 @@ class GitignoreParser:
         :param path: Path to check (absolute or relative to repo_root)
         :return: True if the path should be ignored, False otherwise
         """
-        # The public list is authoritative; refresh the derived cache after length changes.
+        # The public list is authoritative; refresh the derived caches after length changes.
         if self._indexed_specs_count != len(self.ignore_specs):
             self._specs_by_directory.clear()
+            self._combined_spec_cache: dict[str, PathSpec | None] = {}
             for spec in self.ignore_specs:
                 rel_dir = os.path.relpath(os.path.dirname(spec.file_path), self.repo_root).replace(os.sep, "/")
                 self._specs_by_directory.setdefault("" if rel_dir == "." else rel_dir, []).append(spec)
@@ -602,16 +650,30 @@ class GitignoreParser:
         if os.path.exists(abs_path) and os.path.isdir(abs_path) and not rel_path.endswith("/"):
             rel_path = rel_path + "/"
 
-        # Escaped directory prefixes restrict specs to their own subtrees. Walk from
-        # root to parent (including a directory itself) in the original discovery order.
-        directory = ""
-        for component in ["", *rel_path.split("/")[:-1]]:
-            directory = f"{directory}/{component}" if directory else component
-            for spec in self._specs_by_directory.get(directory, []):
-                if spec.matches(rel_path):
-                    return True
+        # Combine applicable patterns from root down to the path's parent directory so later
+        # negation rules (e.g. `!keep.log` in a nested .gitignore) override parent ignore rules.
+        parent_components = rel_path.split("/")[:-1]
+        parent_key = "/".join(parent_components)
+        combined_cache = getattr(self, "_combined_spec_cache", None)
+        if combined_cache is None:
+            combined_cache = {}
+            self._combined_spec_cache = combined_cache
 
-        return False
+        if parent_key not in combined_cache:
+            ordered_patterns: list[str] = []
+            directory = ""
+            for component in ["", *parent_components]:
+                directory = f"{directory}/{component}" if directory else component
+                for spec in self._specs_by_directory.get(directory, []):
+                    ordered_patterns.extend(spec.patterns)
+            combined_cache[parent_key] = (
+                PathSpec.from_lines(pathspec.patterns.GitWildMatchPattern, ordered_patterns) if ordered_patterns else None
+            )
+
+        combined_spec = combined_cache[parent_key]
+        if combined_spec is None:
+            return False
+        return match_path(rel_path, combined_spec, root_path=self.repo_root)
 
     def get_ignore_specs(self) -> list[GitignoreSpec]:
         """
@@ -625,6 +687,7 @@ class GitignoreParser:
         """Reload all gitignore files from the repository."""
         self.ignore_specs.clear()
         self._specs_by_directory.clear()
+        self._combined_spec_cache.clear()
         self._indexed_specs_count = 0
         self._load_gitignore_files()
 

@@ -50,7 +50,11 @@ def execute_shell_command(command: str, cwd: str | None = None, capture_stderr: 
 
     def _drain(stream: IO[str], bucket: list[str]) -> None:
         try:
-            bucket.append(stream.read())
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                bucket.append(chunk)
         except Exception:
             pass
         finally:

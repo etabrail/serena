@@ -1215,9 +1215,8 @@ class LSPFileBuffer:
         if not self.language_server.can_open_in_ls(self):
             return
         if not self._is_open_in_ls:
-            self._is_open_in_ls = True
             current_contents = self.contents
-            self._read_file_stat_passed_to_ls = self._read_file_stat
+            read_stat = self._read_file_stat
             self.language_server.server.notify.did_open_text_document(
                 {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
                     LSPConstants.TEXT_DOCUMENT: {
@@ -1228,6 +1227,8 @@ class LSPFileBuffer:
                     }
                 }
             )
+            self._is_open_in_ls = True
+            self._read_file_stat_passed_to_ls = read_stat
         else:
             # file already open: check if contents have changed and notify if so
             current_contents = self.contents
@@ -2223,10 +2224,11 @@ class SolidLanguageServer(ABC):
         pull_diagnostics_authoritative = False
 
         with self.open_file(relative_file_path):
+            self._prepare_open_document_for_diagnostics(uri)
             response: Any = None
             # only send pull diagnostics when the server actually supports it; some servers
             # (e.g. Julia's LanguageServer.jl) hard-error and crash the process on unknown methods
-            if self._supports_pull_diagnostics():
+            if self._supports_pull_diagnostics_for_server():
                 try:
                     response = self.server.send.text_document_diagnostic(
                         {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
@@ -3066,38 +3068,41 @@ class SolidLanguageServer(ABC):
             raise SolidLSPException("Language Server not started")
 
         uri = self._resolve_file_uri(relative_file_path)
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
 
-        # Ensure the file is open
-        assert uri in self.open_file_buffers
+        with res_lock:
+            # Ensure the file is open
+            assert uri in self.open_file_buffers
 
-        file_buffer = self.open_file_buffers[uri]
-        old_contents = file_buffer.contents
-        abs_idx, _eff_line, _eff_cp, lsp_line, lsp_col, needs_leading_newline = TextUtils.canonicalize_codepoint_position(
-            old_contents, line, column, allow_past_eof_append=True
-        )
-        effective_text = ("\n" + text_to_be_inserted) if needs_leading_newline else text_to_be_inserted
-        new_contents = old_contents[:abs_idx] + effective_text + old_contents[abs_idx:]
-        new_l, new_c = TextUtils.get_line_col_from_index(new_contents, abs_idx + len(effective_text))
+            file_buffer = self.open_file_buffers[uri]
+            old_contents = file_buffer.contents
+            abs_idx, _eff_line, _eff_cp, lsp_line, lsp_col, needs_leading_newline = TextUtils.canonicalize_codepoint_position(
+                old_contents, line, column, allow_past_eof_append=True
+            )
+            effective_text = ("\n" + text_to_be_inserted) if needs_leading_newline else text_to_be_inserted
+            new_contents = old_contents[:abs_idx] + effective_text + old_contents[abs_idx:]
+            new_l, new_c = TextUtils.get_line_col_from_index(new_contents, abs_idx + len(effective_text))
 
-        file_buffer.version += 1
-        file_buffer.contents = new_contents
-        self.server.notify.did_change_text_document(
-            {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
-                LSPConstants.TEXT_DOCUMENT: {
-                    LSPConstants.VERSION: file_buffer.version,
-                    LSPConstants.URI: file_buffer.uri,
-                },
-                LSPConstants.CONTENT_CHANGES: [
-                    {
-                        LSPConstants.RANGE: {
-                            "start": {"line": lsp_line, "character": lsp_col},
-                            "end": {"line": lsp_line, "character": lsp_col},
+            file_buffer.version += 1
+            file_buffer.contents = new_contents
+            if file_buffer.is_open_in_ls:
+                self.server.notify.did_change_text_document(
+                    {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
+                        LSPConstants.TEXT_DOCUMENT: {
+                            LSPConstants.VERSION: file_buffer.version,
+                            LSPConstants.URI: file_buffer.uri,
                         },
-                        "text": effective_text,
+                        LSPConstants.CONTENT_CHANGES: [
+                            {
+                                LSPConstants.RANGE: {
+                                    "start": {"line": lsp_line, "character": lsp_col},
+                                    "end": {"line": lsp_line, "character": lsp_col},
+                                },
+                                "text": effective_text,
+                            }
+                        ],
                     }
-                ],
-            }
-        )
+                )
         return ls_types.Position(line=new_l, character=new_c)
 
     def delete_text_between_positions(
@@ -3114,43 +3119,46 @@ class SolidLanguageServer(ABC):
             raise SolidLSPException("Language Server not started")
 
         uri = self._resolve_file_uri(relative_file_path)
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
 
-        # Ensure the file is open
-        assert uri in self.open_file_buffers
+        with res_lock:
+            # Ensure the file is open
+            assert uri in self.open_file_buffers
 
-        file_buffer = self.open_file_buffers[uri]
-        old_contents = file_buffer.contents
-        start_idx, start_line, start_cp, lsp_start_line, lsp_start_col, _ = TextUtils.canonicalize_codepoint_position(
-            old_contents, start["line"], start["character"]
-        )
-        end_idx, end_line, end_cp, lsp_end_line, lsp_end_col, _ = TextUtils.canonicalize_codepoint_position(
-            old_contents, end["line"], end["character"]
-        )
-        if start_idx > end_idx:
-            raise ValueError(f"Start position ({start_line=}, {start_cp=}) is after end position ({end_line=}, {end_cp=})")
+            file_buffer = self.open_file_buffers[uri]
+            old_contents = file_buffer.contents
+            start_idx, start_line, start_cp, lsp_start_line, lsp_start_col, _ = TextUtils.canonicalize_codepoint_position(
+                old_contents, start["line"], start["character"]
+            )
+            end_idx, end_line, end_cp, lsp_end_line, lsp_end_col, _ = TextUtils.canonicalize_codepoint_position(
+                old_contents, end["line"], end["character"]
+            )
+            if start_idx > end_idx:
+                raise ValueError(f"Start position ({start_line=}, {start_cp=}) is after end position ({end_line=}, {end_cp=})")
 
-        deleted_text = old_contents[start_idx:end_idx]
-        new_contents = old_contents[:start_idx] + old_contents[end_idx:]
+            deleted_text = old_contents[start_idx:end_idx]
+            new_contents = old_contents[:start_idx] + old_contents[end_idx:]
 
-        file_buffer.version += 1
-        file_buffer.contents = new_contents
-        self.server.notify.did_change_text_document(
-            {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
-                LSPConstants.TEXT_DOCUMENT: {
-                    LSPConstants.VERSION: file_buffer.version,
-                    LSPConstants.URI: file_buffer.uri,
-                },
-                LSPConstants.CONTENT_CHANGES: [
-                    {
-                        LSPConstants.RANGE: {
-                            "start": {"line": lsp_start_line, "character": lsp_start_col},
-                            "end": {"line": lsp_end_line, "character": lsp_end_col},
+            file_buffer.version += 1
+            file_buffer.contents = new_contents
+            if file_buffer.is_open_in_ls:
+                self.server.notify.did_change_text_document(
+                    {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
+                        LSPConstants.TEXT_DOCUMENT: {
+                            LSPConstants.VERSION: file_buffer.version,
+                            LSPConstants.URI: file_buffer.uri,
                         },
-                        "text": "",
+                        LSPConstants.CONTENT_CHANGES: [
+                            {
+                                LSPConstants.RANGE: {
+                                    "start": {"line": lsp_start_line, "character": lsp_start_col},
+                                    "end": {"line": lsp_end_line, "character": lsp_end_col},
+                                },
+                                "text": "",
+                            }
+                        ],
                     }
-                ],
-            }
-        )
+                )
         return deleted_text
 
     def _send_definition_request(self, definition_params: DefinitionParams) -> Definition | list[LocationLink] | None:
@@ -4307,19 +4315,22 @@ class SolidLanguageServer(ABC):
 
         body_factory = SymbolBodyFactory(file_buffer)
 
-        def convert_to_unified_symbol(original_symbol_dict: RawDocumentSymbol) -> ls_types.UnifiedSymbolInformation:
+        def convert_to_unified_symbol(original_symbol_dict: RawDocumentSymbol, normalized_name: str) -> ls_types.UnifiedSymbolInformation:
             """
             Converts the given symbol dictionary to the unified representation, ensuring
-            that all required fields are present (except 'children' which is handled separately).
+            that all required fields are present (except 'children' which is handled separately)
+            without mutating cached raw symbol dictionaries in place.
 
             :param original_symbol_dict: the item to augment
+            :param normalized_name: the normalized symbol name to assign on the new dict
             :return: the augmented item (new object)
             """
             # noinspection PyInvalidCast
             item = cast(ls_types.UnifiedSymbolInformation, dict(original_symbol_dict))
+            item["name"] = normalized_name
             absolute_path = os.path.join(self.repository_root_path, relative_file_path)
 
-            # handle missing location and path entries
+            # handle missing location and path entries without mutating cached raw dicts
             if "location" not in item:
                 uri = pathlib.Path(absolute_path).as_uri()
                 assert "range" in item
@@ -4330,11 +4341,13 @@ class SolidLanguageServer(ABC):
                     relativePath=relative_file_path,
                 )
                 item["location"] = tree_location
-            location = item["location"]
-            if "absolutePath" not in location:
-                location["absolutePath"] = absolute_path
-            if "relativePath" not in location:
-                location["relativePath"] = relative_file_path
+            else:
+                location = cast(ls_types.Location, dict(item["location"]))
+                if "absolutePath" not in location:
+                    location["absolutePath"] = absolute_path
+                if "relativePath" not in location:
+                    location["relativePath"] = relative_file_path
+                item["location"] = location
 
             item["body"] = self.create_symbol_body(item, factory=body_factory)
 
@@ -4355,11 +4368,12 @@ class SolidLanguageServer(ABC):
             Converts the given symbols into UnifiedSymbolInformation with proper parent-child relationships,
             adding overload indices for symbols with the same name under the same parent.
             """
-            # apply name normalization and count occurrences of each symbol name
+            # apply name normalization and count occurrences of each symbol name without mutating raw cache entries
             total_name_counts: dict[str, int] = defaultdict(lambda: 0)
+            normalized_names: list[str] = []
             for symbol in symbols:
                 name = self._normalize_symbol_name(symbol, relative_file_path=relative_file_path)
-                symbol["name"] = name
+                normalized_names.append(name)
                 total_name_counts[name] += 1
 
             # convert symbols to the unified representation and
@@ -4367,8 +4381,8 @@ class SolidLanguageServer(ABC):
             #  * ensure that the "parent" field is set correctly
             name_counts: dict[str, int] = defaultdict(lambda: 0)
             unified_symbols = []
-            for symbol in symbols:
-                usymbol = convert_to_unified_symbol(symbol)
+            for symbol, normalized_name in zip(symbols, normalized_names, strict=True):
+                usymbol = convert_to_unified_symbol(symbol, normalized_name)
                 if total_name_counts[usymbol["name"]] > 1:
                     usymbol["overload_idx"] = name_counts[usymbol["name"]]
                 name_counts[usymbol["name"]] += 1
@@ -4404,15 +4418,28 @@ class SolidLanguageServer(ABC):
         :return: A list of root symbols representing the top-level packages/modules in the project.
         """
         all_relative_file_paths: set[str] | None = None
+        visited_real_dirs: set[str] = set()
+        resolved_repo_root = os.path.realpath(self.repository_root_path)
+
+        def _rel_to_repo_root(abs_target: str) -> str | None:
+            for root in (self.repository_root_path, resolved_repo_root):
+                try:
+                    rel = os.path.relpath(abs_target, root)
+                except ValueError:
+                    continue
+                if not PathUtils.has_parent_segment(rel):
+                    return rel
+            return None
 
         # Helper function to recursively process directories
         def process_directory(abs_dir_path: str) -> list[ls_types.UnifiedSymbolInformation]:
-            rel_dir_path: str | None
-            try:
-                rel_dir_path = str(Path(abs_dir_path).relative_to(self.repository_root_path))
-            except ValueError:  # not relative to repository root
-                rel_dir_path = None
-            if rel_dir_path and self.is_ignored_path(rel_dir_path):
+            real_dir = os.path.normcase(os.path.realpath(abs_dir_path))
+            if real_dir in visited_real_dirs:
+                return []
+            visited_real_dirs.add(real_dir)
+
+            rel_dir_path = _rel_to_repo_root(abs_dir_path)
+            if rel_dir_path and rel_dir_path != "." and self.is_ignored_path(rel_dir_path):
                 log.debug("Skipping directory: %s (because it should be ignored)", rel_dir_path)
                 return []
 
@@ -4431,7 +4458,7 @@ class SolidLanguageServer(ABC):
                     uri=str(pathlib.Path(abs_dir_path).as_uri()),
                     range={"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
                     absolutePath=str(abs_dir_path),
-                    relativePath=os.path.relpath(abs_dir_path, self.repository_root_path),
+                    relativePath=rel_dir_path if rel_dir_path is not None else os.path.relpath(abs_dir_path, self.repository_root_path),
                 ),
                 children=[],
             )
@@ -4445,16 +4472,13 @@ class SolidLanguageServer(ABC):
                 contained_dir_or_file_name = contained_dir_or_file_entry.name
                 contained_dir_or_file_abs_path = contained_dir_or_file_entry.path
 
-                # obtain relative path
-                try:
-                    contained_dir_or_file_rel_path = os.path.relpath(contained_dir_or_file_abs_path, self.repository_root_path)
-                except ValueError as e:
-                    # Typically happens when the path is not under the repository root (e.g., symlink pointing outside)
+                # obtain relative path (falling back to resolved repo root when root itself contains OS symlinks)
+                contained_dir_or_file_rel_path = _rel_to_repo_root(contained_dir_or_file_abs_path)
+                if contained_dir_or_file_rel_path is None:
                     log.warning(
-                        "Skipping path %s; likely outside of the repository root %s [cause: %s]",
+                        "Skipping path %s; likely outside of the repository root %s",
                         contained_dir_or_file_abs_path,
                         self.repository_root_path,
-                        e,
                     )
                     continue
 
@@ -4811,14 +4835,27 @@ class SolidLanguageServer(ABC):
             self.request_references_with_status(relative_file_path, line, column)
         )
         references = ref_result.locations
+
+        incoming_symbol: ls_types.UnifiedSymbolInformation | None = None
+        if not include_imports or include_self:
+            try:
+                incoming_symbol = self._request_symbol_at_location(relative_file_path, line, column, include_body=include_body)
+            except Exception:
+                incoming_symbol = None
+
         if not references:
+            if include_self and incoming_symbol is not None:
+                return ReferencingSymbolsResult(
+                    references=[ReferenceInSymbol(symbol=incoming_symbol, line=line, character=column)],
+                    coverage=ref_result.coverage,
+                )
             return ReferencingSymbolsResult(references=[], coverage=ref_result.coverage)
 
         debug_enabled = log.isEnabledFor(logging.DEBUG)
         t0_loop = perf_counter() if debug_enabled else 0.0
         # For each reference, find the containing symbol
         result = []
-        incoming_symbol = None
+        emitted_self = False
         for ref in references:
             ref_path = ref["relativePath"]
             assert ref_path is not None
@@ -4900,6 +4937,7 @@ class SolidLanguageServer(ABC):
                 ):
                     incoming_symbol = containing_symbol
                     if include_self:
+                        emitted_self = True
                         result.append(ReferenceInSymbol(symbol=containing_symbol, line=ref_line, character=ref_col))
                         continue
                     log.debug(f"Found self-reference for {incoming_symbol['name']}, skipping it since {include_self=}")
@@ -4929,6 +4967,9 @@ class SolidLanguageServer(ABC):
                     continue
 
                 result.append(ReferenceInSymbol(symbol=containing_symbol, line=ref_line, character=ref_col))
+
+        if include_self and not emitted_self and incoming_symbol is not None:
+            result.insert(0, ReferenceInSymbol(symbol=incoming_symbol, line=line, character=column))
 
         if debug_enabled:
             loop_elapsed_ms = (perf_counter() - t0_loop) * 1000
@@ -5016,16 +5057,25 @@ class SolidLanguageServer(ABC):
             start = range_d["start"]
             end = range_d["end"]
 
-            column_condition = True
             if strict:
-                line_condition = end["line"] >= line > start["line"]
-                if column is not None and line == start["line"]:
-                    column_condition = column > start["character"]
-            else:
-                line_condition = end["line"] >= line >= start["line"]
-                if column is not None and line == start["line"]:
-                    column_condition = column >= start["character"]
-            return line_condition and column_condition
+                if column is None:
+                    return end["line"] >= line > start["line"]
+                if not (end["line"] >= line >= start["line"]):
+                    return False
+                if line == start["line"] and column <= start["character"]:
+                    return False
+                if line == end["line"] and column >= end["character"]:
+                    return False
+                return True
+
+            if not (end["line"] >= line >= start["line"]):
+                return False
+            if column is not None:
+                if line == start["line"] and column < start["character"]:
+                    return False
+                if line == end["line"] and column > end["character"]:
+                    return False
+            return True
 
         def is_multiline_container(s):
             return SymbolKind.is_container(s["kind"]) and s["location"]["range"]["start"]["line"] != s["location"]["range"]["end"]["line"]
@@ -5294,11 +5344,36 @@ class SolidLanguageServer(ABC):
 
         definition = self._get_preferred_definition(def_result.locations)
         def_path = definition["relativePath"]
+        def_abs_path = definition.get("absolutePath")
         if def_path is None:
             return DefiningSymbolResult(
                 symbol=None,
                 status="not_found",
                 reason=def_result.reason,
+                dropped_locations=list(def_result.dropped_locations),
+            )
+        repo_root = getattr(self, "repository_root_path", None)
+        if PathUtils.has_parent_segment(def_path) or (
+            isinstance(def_abs_path, str)
+            and isinstance(repo_root, str)
+            and not pathlib.Path(def_abs_path).resolve().is_relative_to(pathlib.Path(repo_root).resolve())
+        ):
+            def_uri = definition.get("uri")
+            ext_target = (
+                ExternalDefinitionTarget(
+                    qualified_name=os.path.basename(def_abs_path or def_path),
+                    origin="file",
+                    uri=def_uri,
+                    kind="unknown",
+                )
+                if isinstance(def_uri, str) and def_uri.startswith("file://")
+                else None
+            )
+            return DefiningSymbolResult(
+                symbol=None,
+                status="external",
+                reason=f"Definition resolved outside repository root: {def_abs_path or def_path}.",
+                external_target=ext_target,
                 dropped_locations=list(def_result.dropped_locations),
             )
         def_line = definition["range"]["start"]["line"]
@@ -5607,11 +5682,22 @@ class SolidLanguageServer(ABC):
         seen_keys: set[tuple[str, int, int, int]] = set()
         dropped_symbol_locations: list[str] = []
 
+        repo_root = getattr(self, "repository_root_path", None)
+        resolved_repo_root = pathlib.Path(repo_root).resolve() if isinstance(repo_root, str) else None
         for implementation in impl_result.locations:
             implementation_path = implementation.get("relativePath")
+            implementation_abs = implementation.get("absolutePath")
             implementation_line = implementation["range"]["start"]["line"]
             implementation_col = implementation["range"]["start"]["character"]
-            if not implementation_path:
+            if (
+                not implementation_path
+                or PathUtils.has_parent_segment(implementation_path)
+                or (
+                    resolved_repo_root is not None
+                    and isinstance(implementation_abs, str)
+                    and not pathlib.Path(implementation_abs).resolve().is_relative_to(resolved_repo_root)
+                )
+            ):
                 dropped_symbol_locations.append(f"{implementation.get('uri', '<unknown>')}:{implementation_line + 1}")
                 continue
             implementing_symbol = self._request_symbol_at_location(
@@ -5956,25 +6042,28 @@ class SolidLanguageServer(ABC):
         """
         if not edits:
             return
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
         with self.open_file(relative_path) as fb:
-            # Resolve, validate, and apply every edit atomically against the original snapshot
-            # before mutating buffer state or notifying the language server.
-            new_contents = TextUtils.apply_lsp_text_edits(fb.contents, [cast(dict, e) for e in edits])
-            fb.version += 1
-            fb.contents = new_contents
-            self.server.notify.did_change_text_document(
-                {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
-                    LSPConstants.TEXT_DOCUMENT: {
-                        LSPConstants.VERSION: fb.version,
-                        LSPConstants.URI: fb.uri,
-                    },
-                    LSPConstants.CONTENT_CHANGES: [
-                        {
-                            LSPConstants.TEXT: new_contents,
+            with res_lock:
+                # Resolve, validate, and apply every edit atomically against the original snapshot
+                # before mutating buffer state or notifying the language server.
+                new_contents = TextUtils.apply_lsp_text_edits(fb.contents, [cast(dict, e) for e in edits])
+                fb.version += 1
+                fb.contents = new_contents
+                if fb.is_open_in_ls:
+                    self.server.notify.did_change_text_document(
+                        {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
+                            LSPConstants.TEXT_DOCUMENT: {
+                                LSPConstants.VERSION: fb.version,
+                                LSPConstants.URI: fb.uri,
+                            },
+                            LSPConstants.CONTENT_CHANGES: [
+                                {
+                                    LSPConstants.TEXT: new_contents,
+                                }
+                            ],
                         }
-                    ],
-                }
-            )
+                    )
 
     def start(self) -> "SolidLanguageServer":
         """
@@ -6015,10 +6104,12 @@ class SolidLanguageServer(ABC):
             self._clear_published_diagnostics_cache()
             _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
             with res_lock:
-                for fb in self.open_file_buffers.values():
-                    fb._is_open_in_ls = False
-                    fb._read_file_stat_passed_to_ls = None
-                self.open_file_buffers.clear()
+                open_buffers = getattr(self, "open_file_buffers", None)
+                if isinstance(open_buffers, dict):
+                    for fb in open_buffers.values():
+                        fb._is_open_in_ls = False
+                        fb._read_file_stat_passed_to_ls = None
+                    open_buffers.clear()
 
     @property
     def language_server(self) -> Self:
@@ -6257,9 +6348,20 @@ class SolidLanguageServer(ABC):
                     return None, [], True
 
                 # Prefer the prepared item matching the requested file URI so fromRanges align with its file
-                buf_norm_path = (
-                    os.path.normcase(os.path.realpath(PathUtils.uri_to_path(buf_uri))) if buf_uri.lower().startswith("file://") else None
-                )
+                configured_unc = self._get_configured_unc_authorities()
+
+                def _safe_norm_file_uri(u: str) -> str | None:
+                    if not u.lower().startswith("file://"):
+                        return None
+                    netloc = urlparse(u).netloc.lower()
+                    if netloc and netloc != "localhost" and netloc not in configured_unc:
+                        return None
+                    try:
+                        return os.path.normcase(os.path.realpath(PathUtils.uri_to_path(u)))
+                    except (ValueError, OSError):
+                        return None
+
+                buf_norm_path = _safe_norm_file_uri(buf_uri)
 
                 def _item_matches_uri(it: lsp_types.CallHierarchyItem, ref_uri: str, ref_norm: str | None) -> bool:
                     u = it.get("uri")
@@ -6267,18 +6369,14 @@ class SolidLanguageServer(ABC):
                         return False
                     if u == ref_uri:
                         return True
-                    if ref_norm is not None and u.lower().startswith("file://"):
-                        try:
-                            return os.path.normcase(os.path.realpath(PathUtils.uri_to_path(u))) == ref_norm
-                        except (ValueError, OSError):
-                            return False
+                    if ref_norm is not None:
+                        cand_norm = _safe_norm_file_uri(u)
+                        return cand_norm is not None and cand_norm == ref_norm
                     return False
 
                 root_item = next((p for p in prepared_items if _item_matches_uri(p, buf_uri, buf_norm_path)), prepared_items[0])
                 root_uri = root_item.get("uri") if isinstance(root_item.get("uri"), str) else ""
-                root_norm_path = (
-                    os.path.normcase(os.path.realpath(PathUtils.uri_to_path(root_uri))) if root_uri.lower().startswith("file://") else None
-                )
+                root_norm_path = _safe_norm_file_uri(root_uri)
                 scoped_items = [p for p in prepared_items if _item_matches_uri(p, root_uri, root_norm_path)] or [root_item]
 
                 for item in scoped_items:

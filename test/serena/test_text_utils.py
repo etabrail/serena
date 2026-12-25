@@ -842,3 +842,14 @@ class TestBackreferenceExpansion:
         files = [("f.txt", "id=alpha\n")]
         with pytest.raises(ValueError, match="does not exist"):
             replacer.find_occurrences(files, r"id=(\w+)", r"[$!2]")
+
+
+class TestGlobMatcherBraceExpansionCap:
+    def test_glob_matcher_rejects_excessive_brace_expansion(self):
+        ok = GlobMatcher("src/{a,b}.py")
+        assert ok.matches("src/a.py")
+        assert ok.matches("src/b.py")
+        assert not ok.matches("src/c.py")
+
+        with pytest.raises(ValueError, match="maximum"):
+            GlobMatcher("{a,b}" * 12)

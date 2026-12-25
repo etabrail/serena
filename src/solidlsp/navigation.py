@@ -18,6 +18,7 @@ from sensai.util.string import ToStringMixin
 from solidlsp import ls_types
 from solidlsp.ls_exceptions import InvalidTextLocationError
 from solidlsp.ls_types import SymbolKind
+from solidlsp.ls_utils import TextUtils
 from solidlsp.symbol_source import SymbolSourceSnapshot, VerifiedSourceView
 
 if TYPE_CHECKING:
@@ -45,20 +46,27 @@ class SymbolBody(ToStringMixin):
         return ["_lines"]
 
     @staticmethod
-    def _coordinates_from_symbol(symbol: ls_types.UnifiedSymbolInformation) -> tuple[int, int, int, int]:
+    def _coordinates_from_symbol(
+        symbol: ls_types.UnifiedSymbolInformation,
+        lines: Sequence[str] | None = None,
+    ) -> tuple[int, int, int, int]:
         if "location" not in symbol:
             raise ValueError("Symbol does not have a location; cannot extract coordinates")
         loc_range = symbol["location"]["range"]
-        return (
-            loc_range["start"]["line"],
-            loc_range["start"]["character"],
-            loc_range["end"]["line"],
-            loc_range["end"]["character"],
-        )
+        start_line = loc_range["start"]["line"]
+        start_col = loc_range["start"]["character"]
+        end_line = loc_range["end"]["line"]
+        end_col = loc_range["end"]["character"]
+        if lines is not None:
+            if 0 <= start_line < len(lines):
+                start_col = TextUtils.utf16_col_to_codepoint_col(lines[start_line], start_col)
+            if 0 <= end_line < len(lines):
+                end_col = TextUtils.utf16_col_to_codepoint_col(lines[end_line], end_col)
+        return (start_line, start_col, end_line, end_col)
 
     @classmethod
     def from_symbol(cls, lines: Sequence[str], symbol: ls_types.UnifiedSymbolInformation) -> Self:
-        start_line, start_col, end_line, end_col = cls._coordinates_from_symbol(symbol)
+        start_line, start_col, end_line, end_col = cls._coordinates_from_symbol(symbol, lines=lines)
         return cls(lines, start_line, start_col, end_line, end_col)
 
     def update_coordinates(self, symbol: ls_types.UnifiedSymbolInformation) -> None:
@@ -69,7 +77,7 @@ class SymbolBody(ToStringMixin):
 
         :param symbol: the updated symbol information with updated location.
         """
-        start_line, start_col, end_line, end_col = self._coordinates_from_symbol(symbol)
+        start_line, start_col, end_line, end_col = self._coordinates_from_symbol(symbol, lines=self._lines)
         self._start_line = start_line
         self._start_col = start_col
         self._end_line = end_line
@@ -103,6 +111,9 @@ class SymbolBody(ToStringMixin):
                     f"for a file with {len(self._lines)} lines"
                 )
 
+        if self._start_line >= len(self._lines) or self._start_line > end_line:
+            return ""
+
         # extract relevant lines
         symbol_body = "\n".join(self._lines[self._start_line : end_line + 1])
 
@@ -113,7 +124,7 @@ class SymbolBody(ToStringMixin):
         last_line = self._lines[end_line]
         trailing_length = len(last_line) - end_col
         if trailing_length > 0:
-            symbol_body = symbol_body[: -(len(last_line) - end_col)]
+            symbol_body = symbol_body[:-trailing_length]
 
         return symbol_body
 

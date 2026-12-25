@@ -62,7 +62,7 @@ function updateThemeAwareImage($img, theme=null) {
 function sanitizeHtmlFragment(rawHtml) {
     const parser = new DOMParser();
     const doc = parser.parseFromString(String(rawHtml || ''), 'text/html');
-    const blockedTags = 'script,iframe,object,embed,applet,style,link,base,meta,form,svg,math';
+    const blockedTags = 'script,iframe,object,embed,applet,style,link,base,meta,form,svg,math,noscript,template,noembed,noframes,xmp,textarea,title,plaintext';
     doc.body.querySelectorAll(blockedTags).forEach(function (el) { el.remove(); });
     doc.body.querySelectorAll('*').forEach(function (el) {
         Array.from(el.attributes).forEach(function (attr) {
@@ -131,6 +131,10 @@ class BannerRotation {
                         if (banner.html) {
                             if (className !== 'gold-banner') {
                                 console.error('HTML banners are only supported for gold banners:', banner.html);
+                                return null;
+                            }
+                            if (!isSafeHttpUrl(banner.html)) {
+                                console.error('Refusing unsafe HTML banner URL:', banner.html);
                                 return null;
                             }
                             try {
@@ -1060,6 +1064,7 @@ class Dashboard {
     }
 
     displayAvailableModes(modes) {
+        const esc = this.escapeHtml.bind(this);
         if (!modes || modes.length === 0) {
             this.$availableModesDisplay.html('<div class="no-stats-message">No modes available.</div>');
             return;
@@ -1068,13 +1073,14 @@ class Dashboard {
         let html = '';
         modes.forEach(function (mode) {
             const activeClass = mode.is_active ? ' active' : '';
-            html += '<div class="info-item' + activeClass + '" title="' + mode.path + '">' + mode.name + '</div>';
+            html += '<div class="info-item' + activeClass + '" title="' + esc(mode.path) + '">' + esc(mode.name) + '</div>';
         });
 
         this.$availableModesDisplay.html(html);
     }
 
     displayAvailableContexts(contexts) {
+        const esc = this.escapeHtml.bind(this);
         if (!contexts || contexts.length === 0) {
             this.$availableContextsDisplay.html('<div class="no-stats-message">No contexts available.</div>');
             return;
@@ -1083,7 +1089,7 @@ class Dashboard {
         let html = '';
         contexts.forEach(function (context) {
             const activeClass = context.is_active ? ' active' : '';
-            html += '<div class="info-item' + activeClass + '" title="' + context.path + '">' + context.name + '</div>';
+            html += '<div class="info-item' + activeClass + '" title="' + esc(context.path) + '">' + esc(context.name) + '</div>';
         });
 
         this.$availableContextsDisplay.html(html);
@@ -1494,7 +1500,8 @@ class Dashboard {
                 self.startPeriodicPolling();
             }, error: function (xhr, status, error) {
                 console.error('Error loading logs:', error);
-                self.$errorContainer.html('<div class="error-message">Error loading logs: ' + (xhr.responseJSON ? xhr.responseJSON.detail : error) + '</div>');
+                const errText = self.escapeHtml(xhr.responseJSON ? xhr.responseJSON.detail : error);
+                self.$errorContainer.html('<div class="error-message">Error loading logs: ' + errText + '</div>');
             }
         });
     }
@@ -1601,7 +1608,7 @@ class Dashboard {
             $('#no-stats-message').hide();
         }
 
-        $('#estimator-name').html(`<strong>Token count estimator:</strong> ${tokenCountEstimatorName}`);
+        $('#estimator-name').html(`<strong>Token count estimator:</strong> ${this.escapeHtml(tokenCountEstimatorName)}`);
 
         const counts = names.map(n => stats[n].num_times_called);
         const inputTokens = names.map(n => stats[n].input_tokens);

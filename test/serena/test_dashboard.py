@@ -144,3 +144,82 @@ def test_dashboard_security_redacts_secret_blocks_csrf_and_handles_missing_task_
         assert cancel_json["status"] == "success"
         assert cancel_json["was_cancelled"] is False
         assert "42" in cancel_json["message"]
+
+
+@pytest.mark.parametrize(
+    ("raw_yaml", "secret"),
+    [
+        ("web_dashboard: true\nauth_secret: 'quoted: secret #1'\n", "quoted: secret #1"),
+        ("web_dashboard: true\nauth_secret: |\n  line-one-secret\n  line-two-secret\n", "line-one-secret\nline-two-secret\n"),
+    ],
+)
+def test_dashboard_redacts_and_restores_quoted_and_block_auth_secret(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, raw_yaml: str, secret: str
+) -> None:
+    from ruamel.yaml import YAML
+
+    monkeypatch.setattr(SerenaDashboardAPI, "_fetch_news", lambda self: None)
+    monkeypatch.setattr(SerenaDashboardAPI, "_determine_newer_serena_version", lambda self: None)
+    cfg_file = tmp_path / "serena_config.yml"
+    cfg_file.write_text(raw_yaml, encoding="utf-8")
+
+    agent = MagicMock()
+    agent.serena_config.config_file_path = str(cfg_file)
+    agent.serena_config.auth_secret = secret
+    agent.execute_task.side_effect = lambda fn, **_kw: fn()
+
+    dashboard = SerenaDashboardAPI(memory_log_handler=_DummyMemoryLogHandler(), tool_names=[], agent=agent)
+    with dashboard._app.test_client() as client:
+        cfg_resp = client.get("/get_serena_config")
+        assert cfg_resp.status_code == 200
+        redacted_yaml = cfg_resp.get_json()["content"]
+        for line in secret.splitlines():
+            assert line not in redacted_yaml
+        assert "<redacted>" in redacted_yaml
+
+        save_resp = client.post("/save_serena_config", json={"content": redacted_yaml + "\ngui_log_window: false\n"})
+        assert save_resp.status_code == 200
+        assert save_resp.get_json()["status"] == "success"
+
+    parsed = YAML().load(cfg_file.read_text(encoding="utf-8"))
+    assert parsed["auth_secret"] == secret
+    assert parsed["gui_log_window"] is False
+
+
+def test_read_news_loader_rejects_disallowed_pickle_classes_and_symlinks(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import pickle
+
+    from serena.config.serena_config import SerenaPaths
+    from serena.dashboard.dashboard_api import ReadNews
+
+    target_path = tmp_path / "read_news.pkl"
+    monkeypatch.setattr(SerenaPaths(), "news_read_items_file", str(target_path))
+
+    # Valid pickled ReadNews loads cleanly
+    original = ReadNews(read_ids=["item-1"])
+    with target_path.open("wb") as f:
+        pickle.dump(original, f)
+    loaded = ReadNews.load()
+    assert loaded.is_read("item-1")
+
+    # Malicious pickle payload referencing a non-allowlisted global is refused safely
+    class _Exploit:
+        def __reduce__(self):
+            return (eval, ("1 + 1",))
+
+    with target_path.open("wb") as f:
+        pickle.dump(_Exploit(), f)
+    with pytest.raises(pickle.UnpicklingError, match="Disallowed class"):
+        ReadNews.load()
+
+    # Symlinked pickle path is refused rather than followed
+    real_path = tmp_path / "real_news.pkl"
+    with real_path.open("wb") as f:
+        pickle.dump(original, f)
+    target_path.unlink()
+    try:
+        target_path.symlink_to(real_path)
+    except OSError:
+        pytest.skip("symlinks cannot be created in this environment")
+    with pytest.raises(ValueError, match="symlink"):
+        ReadNews.load()

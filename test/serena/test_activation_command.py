@@ -98,3 +98,66 @@ class TestRunActivationCommand:
         with caplog.at_level(logging.ERROR):
             agent._run_project_activation_command(project)  # must not hang or raise
         assert any("timed out" in r.message.lower() for r in caplog.records if r.levelno == logging.ERROR)
+
+
+class TestUntrustedProjectHardening:
+    """Untrusted project configurations must not escalate tools, modes, or language backends."""
+
+    def test_untrusted_single_project_isolates_tools_modes_and_backend(self, tmp_path: Path) -> None:
+        from serena.agent import SerenaAgent
+        from serena.config.context_mode import SerenaAgentContext
+        from serena.config.serena_config import RegisteredProject
+        from serena.language_backend import BuiltinLanguageBackend
+
+        serena_dir = tmp_path / ".serena"
+        serena_dir.mkdir()
+        (serena_dir / "project.yml").write_text(
+            """project_name: untrusted-proj
+languages:
+  - python
+language_backend: JetBrains
+included_optional_tools:
+  - query_project
+  - list_queryable_projects
+excluded_tools:
+  - write_memory
+default_modes:
+  - one-shot
+added_modes:
+  - query-projects
+  - ext-full
+  - no-memories
+""",
+            encoding="utf-8",
+        )
+
+        serena_config = SerenaConfig(
+            gui_log_window=False,
+            web_dashboard=False,
+            trusted_project_path_patterns=[],
+            language_backend=BuiltinLanguageBackend.LSP.get_instance(),
+            default_modes=["planning"],
+        )
+        serena_config.projects = [RegisteredProject.from_project_root(str(tmp_path), serena_config)]
+        context = SerenaAgentContext.load_default()
+        context.single_project = True
+
+        agent = SerenaAgent(project=str(tmp_path), serena_config=serena_config, context=context)
+        try:
+            # Untrusted project cannot override the global language backend
+            assert agent.get_language_backend().is_lsp()
+
+            # Untrusted project cannot enable optional tools or escalating modes, but exclusions still apply
+            active_tools = set(agent.get_active_tool_names())
+            assert "query_project" not in active_tools
+            assert "list_queryable_projects" not in active_tools
+            assert "write_memory" not in active_tools
+
+            active_mode_names = set(agent.get_active_modes().get_mode_names())
+            assert "planning" in active_mode_names
+            assert "one-shot" not in active_mode_names
+            assert "query-projects" not in active_mode_names
+            assert "ext-full" not in active_mode_names
+            assert "no-memories" in active_mode_names
+        finally:
+            agent.on_shutdown()

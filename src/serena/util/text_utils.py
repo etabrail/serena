@@ -223,12 +223,14 @@ class GlobMatcher(ToStringMixin):
     def _tostring_includes(self) -> list[str]:
         return ["_glob_expr"]
 
-    @staticmethod
-    def _expand_braces(pattern: str) -> list[str]:
+    _MAX_BRACE_EXPANSIONS = 1024
+
+    @classmethod
+    def _expand_braces(cls, pattern: str) -> list[str]:
         """
         Expands brace patterns in a glob string.
         For example, "**/*.{js,jsx,ts,tsx}" becomes ["**/*.js", "**/*.jsx", "**/*.ts", "**/*.tsx"].
-        Handles multiple brace sets as well.
+        Handles multiple brace sets as well, with a hard expansion bound to prevent exponential blowup.
         """
         patterns = [pattern]
         while any("{" in p or "}" in p for p in patterns):
@@ -243,6 +245,10 @@ class GlobMatcher(ToStringMixin):
                     prefix = p[: match.start()]
                     suffix = p[match.end() :]
                     options = options_expr.split(",")
+                    if len(new_patterns) + len(options) > cls._MAX_BRACE_EXPANSIONS:
+                        raise ValueError(
+                            f"Glob brace expression in {pattern!r} exceeds maximum expansion limit ({cls._MAX_BRACE_EXPANSIONS})"
+                        )
                     for option in options:
                         new_patterns.append(f"{prefix}{option}{suffix}")
                 else:
