@@ -318,6 +318,9 @@ FieldCoverageCauseKind = Literal[
 ]
 FieldCoverageDimension = Literal["producer", "reader", "existence_check", "produced", "consumed"]
 
+_VALID_FIELD_COVERAGE_CAUSE_KINDS: frozenset[str] = frozenset(get_args(FieldCoverageCauseKind))
+_VALID_FIELD_COVERAGE_DIMENSIONS: frozenset[str] = frozenset(get_args(FieldCoverageDimension))
+
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class FieldCoverageCause:
@@ -325,6 +328,17 @@ class FieldCoverageCause:
 
     kind: FieldCoverageCauseKind
     affects: tuple[FieldCoverageDimension, ...]
+
+    def __post_init__(self) -> None:
+        if self.kind not in _VALID_FIELD_COVERAGE_CAUSE_KINDS:
+            raise ValueError(f"Invalid FieldCoverageCause.kind: {self.kind!r}.")
+        if (
+            not isinstance(self.affects, tuple)
+            or not self.affects
+            or len(set(self.affects)) != len(self.affects)
+            or any(dim not in _VALID_FIELD_COVERAGE_DIMENSIONS for dim in self.affects)
+        ):
+            raise ValueError(f"Invalid FieldCoverageCause.affects: {self.affects!r}.")
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

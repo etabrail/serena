@@ -364,6 +364,21 @@ def test_matlab_verified_server_archive_installation_and_fail_closed_validation(
     symlink_tar_sha = _make_tar_gz(symlink_tar, valid_files, symlink_entry=("out/link.js", "/etc/passwd"))
     symlink_zip = tmp_path / "symlink.zip"
     symlink_zip_sha = _make_zip(symlink_zip, valid_files, symlink_entry="out/link.js")
+    fifo_zip = tmp_path / "fifo.zip"
+    with zipfile.ZipFile(fifo_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, payload in valid_files.items():
+            zf.writestr(name, payload)
+        zi = zipfile.ZipInfo("out/pipe.js")
+        zi.external_attr = 0o010644 << 16
+        zf.writestr(zi, "")
+    fifo_zip_sha = hashlib.sha256(fifo_zip.read_bytes()).hexdigest()
+    dup_tar = tmp_path / "dup.tar.gz"
+    with tarfile.open(dup_tar, "w:gz") as tf:
+        for name, payload in [*valid_files.items(), ("out/index.js", b"// duplicate\n")]:
+            info = tarfile.TarInfo(name=name)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+    dup_tar_sha = hashlib.sha256(dup_tar.read_bytes()).hexdigest()
 
     for bad_archive, bad_sha, match_text in [
         (wrong_proto_tar, wrong_proto_sha, f"exact version {MATLAB_ANALYSIS_PROTOCOL_VERSION}"),
@@ -372,6 +387,8 @@ def test_matlab_verified_server_archive_installation_and_fail_closed_validation(
         (traversal_tar, traversal_sha, "Unsafe archive member path"),
         (symlink_tar, symlink_tar_sha, "Refusing non-regular tar entry"),
         (symlink_zip, symlink_zip_sha, "Refusing symlink zip entry"),
+        (fifo_zip, fifo_zip_sha, "Refusing non-regular zip entry"),
+        (dup_tar, dup_tar_sha, "Refusing duplicate archive file entry"),
     ]:
         prov = MatlabLanguageServer.DependencyProvider(
             SolidLSPSettings.CustomLSSettings({"server_archive": str(bad_archive), "server_archive_sha256": bad_sha}),
@@ -379,6 +396,14 @@ def test_matlab_verified_server_archive_installation_and_fail_closed_validation(
         )
         with pytest.raises(SolidLSPException, match=match_text):
             prov.create_launch_command()
+
+    monkeypatch.setattr(MatlabLanguageServer.DependencyProvider, "_MAX_ARCHIVE_MEMBERS", 2)
+    capped_prov = MatlabLanguageServer.DependencyProvider(
+        SolidLSPSettings.CustomLSSettings({"server_archive": str(tar_archive), "server_archive_sha256": tar_sha}),
+        str(tmp_path / "capped-resources"),
+    )
+    with pytest.raises(SolidLSPException, match="exceeds maximum member count"):
+        capped_prov.create_launch_command()
 
 
 def test_matlab_find_installation_discovers_windows_and_path_installations(monkeypatch, tmp_path) -> None:
@@ -2268,6 +2293,30 @@ def test_matlab_implementations_with_status_malformed_payload_raises(tmp_path: p
                     "superclassName": "MissingBase",
                     "cause": "not_found",
                 }
+            ],
+            "cycles": [],
+        },
+        {
+            "outcome": "analyzed",
+            "limitations": [],
+            "target": {"kind": "entity", "entityId": "ent_base"},
+            "implementationIds": [],
+            "files": [base_group],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedSuperclasses": [
+                {
+                    "subclassUri": sub_file.as_uri(),
+                    "subclassName": "Sub",
+                    "superclassName": "MissingBase",
+                    "cause": "not_found",
+                },
+                {
+                    "subclassUri": sub_file.as_uri(),
+                    "subclassName": "Sub",
+                    "superclassName": "MissingBase",
+                    "cause": "not_found",
+                },
             ],
             "cycles": [],
         },

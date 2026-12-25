@@ -21,7 +21,7 @@ from serena.symbol import (
     ReferencingLanguageServerSymbolsResult,
 )
 from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabLanguageServer
-from solidlsp.ls import FieldPathUnresolvedCandidate, LSPFileBuffer
+from solidlsp.ls import FieldCoverageCause, FieldPathUnresolvedCandidate, LSPFileBuffer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes, SymbolKind
@@ -32,13 +32,20 @@ from solidlsp.navigation import (
     AuthoritativeReferencesResult,
     BoundPositionTarget,
     NavigationEntity,
+    NavigationHierarchyCycle,
     NavigationPosition,
     NavigationRange,
+    NavigationUnresolvedCandidate,
     NavigationUnresolvedSuperclass,
     ReferenceCoverage,
 )
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.symbol_source import DiskSourceEvidence, OpenSourceEvidence, SymbolSourceSnapshot, SymbolSourceVerifier, VerifiedSourceView
+from solidlsp.test_impact import (
+    AuthoritativeTestImpactGap,
+    AuthoritativeTestImpactResult,
+    AuthoritativeTestImpactSelection,
+)
 
 
 def test_find_declaration_rejects_stale_source_when_replacement_identifier_occupies_same_coordinate(
@@ -783,6 +790,28 @@ def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dr
             kind=cast(Any, "bogus_kind"),
             reason="Dynamic field access.",
         )
+    with pytest.raises(ValueError, match="Invalid FieldCoverageCause.affects"):
+        FieldCoverageCause(kind="unresolved_candidates", affects=("reader", "reader"))
+    with pytest.raises(ValueError, match="Invalid NavigationUnresolvedCandidate.cause_code"):
+        NavigationUnresolvedCandidate(
+            uri=caller_snap.uri,
+            range=NavigationRange(start=NavigationPosition(line=0, character=0), end=NavigationPosition(line=0, character=1)),
+            expression="foo()",
+            cause_code=cast(Any, "bogus_cause"),
+            reason="Dynamic call.",
+        )
+    with pytest.raises(ValueError, match="NavigationHierarchyCycle.classes"):
+        NavigationHierarchyCycle(classes=())
+    with pytest.raises(ValueError, match="Invalid AuthoritativeTestImpactGap.code"):
+        AuthoritativeTestImpactGap(stage="references", code=cast(Any, "bogus_code"), reason="Unresolved.")
+    with pytest.raises(ValueError, match="both seed_index and entity"):
+        AuthoritativeTestImpactGap(stage="seed", code="seed_failed", reason="Failed.", seed_index=0, entity=resolved_entity)
+    with pytest.raises(ValueError, match="stage='seed' requires seed_index"):
+        AuthoritativeTestImpactGap(stage="seed", code="seed_failed", reason="Failed.")
+    with pytest.raises(ValueError, match="Invalid AuthoritativeTestImpactSelection.kind"):
+        AuthoritativeTestImpactSelection(suite=resolved_entity, kind=cast(Any, "bogus_kind"), runnable=True, chain=(resolved_entity,))
+    with pytest.raises(ValueError, match="valid unsupported_code"):
+        AuthoritativeTestImpactResult(outcome="unsupported", unsupported_code=cast(Any, "bogus"), unsupported_reason="Disabled.")
 
 
 def test_implementation_symbol_snapshots_survive_filtering_pickling_and_verify_bodies(tmp_path: pathlib.Path) -> None:

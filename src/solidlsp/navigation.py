@@ -11,7 +11,7 @@ import dataclasses
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
 from functools import cached_property
-from typing import TYPE_CHECKING, Literal, Self
+from typing import TYPE_CHECKING, Literal, Self, get_args
 
 from sensai.util.string import ToStringMixin
 
@@ -611,6 +611,8 @@ ReferenceCandidateCause = Literal[
     "script_scope_uncertain",
 ]
 
+_VALID_REFERENCE_CANDIDATE_CAUSES: frozenset[str] = frozenset(get_args(ReferenceCandidateCause))
+
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class NavigationUnresolvedCandidate:
@@ -624,6 +626,13 @@ class NavigationUnresolvedCandidate:
     cause_code: ReferenceCandidateCause
     reason: str
     relative_path: str | None = None
+
+    def __post_init__(self) -> None:
+        _require_non_blank_str(self.uri, "uri")
+        _require_non_blank_str(self.expression, "expression")
+        if self.cause_code not in _VALID_REFERENCE_CANDIDATE_CAUSES:
+            raise ValueError(f"Invalid NavigationUnresolvedCandidate.cause_code: {self.cause_code!r}.")
+        _require_non_blank_str(self.reason, "reason")
 
 
 NavigationDiagnosticKind = Literal[
@@ -861,6 +870,12 @@ class NavigationHierarchyCycle:
 
     classes: tuple[str, ...]
     uris: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.classes, tuple) or not self.classes or any(not isinstance(c, str) or not c.strip() for c in self.classes):
+            raise ValueError("NavigationHierarchyCycle.classes must be a non-empty tuple of non-blank strings.")
+        if not isinstance(self.uris, tuple) or any(not isinstance(u, str) or not u.strip() for u in self.uris):
+            raise ValueError("NavigationHierarchyCycle.uris must be a tuple of non-blank strings.")
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

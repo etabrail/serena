@@ -498,6 +498,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if not isinstance(raw, list):
             raise proto_err(method, "'unresolvedSuperclasses' must be a list.")
         out: list[NavigationUnresolvedSuperclass] = []
+        seen: set[tuple[str, str, str, str]] = set()
         expected_keys = {"subclassUri", "subclassName", "superclassName", "cause"}
         for idx, raw_item in enumerate(raw):
             if not isinstance(raw_item, dict):
@@ -520,9 +521,13 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             ):
                 raise proto_err(method, f"unresolvedSuperclasses[{idx}] has invalid field values.")
             try:
-                MatlabSourceTable.checked_file_key(subclass_uri)
+                uri_key = MatlabSourceTable.checked_file_key(subclass_uri)
             except (ValueError, OSError) as exc:
                 raise proto_err(method, f"unresolvedSuperclasses[{idx}].subclassUri invalid: {exc}") from exc
+            dedup_key = (uri_key, subclass_name, superclass_name, cause)
+            if dedup_key in seen:
+                raise proto_err(method, f"duplicate unresolved superclass at unresolvedSuperclasses[{idx}].")
+            seen.add(dedup_key)
             typed_cause = cast(UnresolvedSuperclassCause, cause)
             out.append(
                 NavigationUnresolvedSuperclass(

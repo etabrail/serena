@@ -7,7 +7,7 @@ from __future__ import annotations
 import dataclasses
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from typing import Literal
+from typing import Literal, get_args
 
 from solidlsp.navigation import DroppedNavigationDiagnostic, NavigationEntity
 
@@ -41,6 +41,12 @@ AuthoritativeTestImpactGapCode = Literal[
     "max_depth_reached",
     "max_nodes_reached",
 ]
+
+_VALID_SELECTION_KINDS: frozenset[str] = frozenset(get_args(AuthoritativeTestSelectionKind))
+_VALID_UNSUPPORTED_CODES: frozenset[str] = frozenset(get_args(AuthoritativeTestImpactUnsupportedCode))
+_VALID_LIMITATIONS: frozenset[str] = frozenset(get_args(AuthoritativeTestImpactLimitation))
+_VALID_GAP_STAGES: frozenset[str] = frozenset(get_args(AuthoritativeTestImpactGapStage))
+_VALID_GAP_CODES: frozenset[str] = frozenset(get_args(AuthoritativeTestImpactGapCode))
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -83,13 +89,15 @@ class AuthoritativeTestImpactSelection:
     procedure: str | None = None
 
     def __post_init__(self) -> None:
+        if self.kind not in _VALID_SELECTION_KINDS:
+            raise ValueError(f"Invalid AuthoritativeTestImpactSelection.kind: {self.kind!r}.")
         if type(self.runnable) is not bool:
             raise TypeError(f"runnable must be bool, got {self.runnable!r}.")
         if not isinstance(self.chain, tuple) or not self.chain:
             raise ValueError("chain must be a non-empty tuple of NavigationEntity.")
         if self.kind == "unittest_method":
-            if not isinstance(self.procedure, str) or not self.procedure:
-                raise ValueError("unittest_method selection requires a non-empty procedure name.")
+            if not isinstance(self.procedure, str) or not self.procedure.strip():
+                raise ValueError("unittest_method selection requires a non-blank procedure name.")
         elif self.procedure is not None:
             raise ValueError(f"{self.kind} selection forbids procedure.")
 
@@ -106,10 +114,18 @@ class AuthoritativeTestImpactGap:
     relative_path: str | None = None
 
     def __post_init__(self) -> None:
+        if self.stage not in _VALID_GAP_STAGES:
+            raise ValueError(f"Invalid AuthoritativeTestImpactGap.stage: {self.stage!r}.")
+        if self.code not in _VALID_GAP_CODES:
+            raise ValueError(f"Invalid AuthoritativeTestImpactGap.code: {self.code!r}.")
         if not isinstance(self.reason, str) or not self.reason.strip():
             raise ValueError("reason must be a non-blank string.")
+        if self.seed_index is not None and self.entity is not None:
+            raise ValueError("AuthoritativeTestImpactGap cannot carry both seed_index and entity.")
         if self.seed_index is not None and (type(self.seed_index) is not int or self.seed_index < 0):
             raise ValueError(f"seed_index must be a non-negative integer, got {self.seed_index!r}.")
+        if self.stage == "seed" and self.seed_index is None:
+            raise ValueError("AuthoritativeTestImpactGap with stage='seed' requires seed_index.")
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -132,9 +148,11 @@ class AuthoritativeTestImpactResult:
     omitted_selections_count: int = 0
 
     def __post_init__(self) -> None:
+        if self.outcome not in ("analyzed", "unsupported"):
+            raise ValueError(f"Invalid AuthoritativeTestImpactResult.outcome: {self.outcome!r}.")
         if self.outcome == "unsupported":
-            if self.unsupported_code is None:
-                raise ValueError("unsupported result requires unsupported_code.")
+            if self.unsupported_code is None or self.unsupported_code not in _VALID_UNSUPPORTED_CODES:
+                raise ValueError(f"unsupported result requires a valid unsupported_code, got {self.unsupported_code!r}.")
             if not isinstance(self.unsupported_reason, str) or not self.unsupported_reason.strip():
                 raise ValueError("unsupported result requires a non-blank unsupported_reason.")
             if (
@@ -154,6 +172,8 @@ class AuthoritativeTestImpactResult:
         else:
             if self.unsupported_code is not None or self.unsupported_reason is not None:
                 raise ValueError("analyzed result cannot carry unsupported metadata.")
+            if not all(lim in _VALID_LIMITATIONS for lim in self.limitations):
+                raise ValueError(f"Invalid AuthoritativeTestImpactResult.limitations: {self.limitations!r}.")
             if type(self.visited_symbol_count) is not int or self.visited_symbol_count < 0:
                 raise ValueError("visited_symbol_count must be a non-negative int.")
             if type(self.analyzed_non_test_count) is not int or self.analyzed_non_test_count < 0:

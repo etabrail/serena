@@ -276,6 +276,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         _SHA256_RE: ClassVar[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{64}$")
         _VERIFIED_MARKER: ClassVar[str] = ".verified.json"
         _MAX_ARCHIVE_EXTRACTED_BYTES: ClassVar[int] = 256 * 1024 * 1024
+        _MAX_ARCHIVE_MEMBERS: ClassVar[int] = 10_000
 
         def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str):
             super().__init__(custom_settings, ls_resources_dir)
@@ -320,9 +321,9 @@ class MatlabLanguageServer(SolidLanguageServer):
 
         @staticmethod
         def _resolve_contained_path(root: pathlib.Path, rel_path: str) -> pathlib.Path:
-            # reject absolute paths, Windows drive prefixes, backslashes, and parent traversal
+            # reject absolute paths, NUL bytes, Windows drive/stream colons, backslashes, and parent traversal
             normalized = rel_path.replace("\\", "/")
-            if not normalized or normalized.startswith("/") or ":" in normalized.split("/", 1)[0]:
+            if not normalized or normalized.startswith("/") or "\x00" in normalized or ":" in normalized:
                 raise SolidLSPException(f"Unsafe archive member path: {rel_path!r}")
             parts = [part for part in normalized.split("/") if part not in ("", ".")]
             if not parts or any(part == ".." for part in parts):
@@ -351,11 +352,16 @@ class MatlabLanguageServer(SolidLanguageServer):
         def _extract_archive_strict(
             cls, archive_path: pathlib.Path, target_dir: pathlib.Path, archive_kind: Literal["gztar", "zip"]
         ) -> None:
-            """Extract only regular files and directories, rejecting symlinks, hardlinks, devices, and path traversal."""
+            """Extract only regular files and directories, rejecting symlinks, special files, duplicates, and traversal."""
             total_written = 0
+            member_count = 0
+            seen_files: set[str] = set()
             if archive_kind == "gztar":
                 with tarfile.open(archive_path, "r:gz") as tar_ref:
                     for member in tar_ref.getmembers():
+                        member_count += 1
+                        if member_count > cls._MAX_ARCHIVE_MEMBERS:
+                            raise SolidLSPException(f"MATLAB server archive exceeds maximum member count of {cls._MAX_ARCHIVE_MEMBERS}.")
                         if not (member.isfile() or member.isdir()):
                             raise SolidLSPException(f"Refusing non-regular tar entry {member.name!r} (type={member.type!r}).")
                         if member.isdir() and member.name.strip("./") == "":
@@ -364,6 +370,10 @@ class MatlabLanguageServer(SolidLanguageServer):
                         if member.isdir():
                             dest.mkdir(parents=True, exist_ok=True)
                         else:
+                            dest_key = os.path.normcase(str(dest))
+                            if dest_key in seen_files:
+                                raise SolidLSPException(f"Refusing duplicate archive file entry {member.name!r}.")
+                            seen_files.add(dest_key)
                             dest.parent.mkdir(parents=True, exist_ok=True)
                             src = tar_ref.extractfile(member)
                             if src is None:
@@ -374,15 +384,24 @@ class MatlabLanguageServer(SolidLanguageServer):
 
             with zipfile.ZipFile(archive_path, "r") as zip_ref:
                 for info in zip_ref.infolist():
+                    member_count += 1
+                    if member_count > cls._MAX_ARCHIVE_MEMBERS:
+                        raise SolidLSPException(f"MATLAB server archive exceeds maximum member count of {cls._MAX_ARCHIVE_MEMBERS}.")
                     mode = (info.external_attr >> 16) & 0o170000
                     if mode == 0o120000:
                         raise SolidLSPException(f"Refusing symlink zip entry {info.filename!r}.")
+                    if mode != 0 and mode not in (0o100000, 0o040000):
+                        raise SolidLSPException(f"Refusing non-regular zip entry {info.filename!r} (mode={oct(mode)}).")
                     if info.is_dir():
                         if info.filename.strip("./") == "":
                             continue
                         cls._resolve_contained_path(target_dir, info.filename).mkdir(parents=True, exist_ok=True)
                         continue
                     dest = cls._resolve_contained_path(target_dir, info.filename)
+                    dest_key = os.path.normcase(str(dest))
+                    if dest_key in seen_files:
+                        raise SolidLSPException(f"Refusing duplicate archive file entry {info.filename!r}.")
+                    seen_files.add(dest_key)
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     with zip_ref.open(info, "r") as src, open(dest, "wb") as out_file:
                         total_written = cls._copy_bounded(src, out_file, total_written, info.filename)
