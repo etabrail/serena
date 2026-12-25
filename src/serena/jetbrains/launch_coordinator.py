@@ -102,7 +102,7 @@ def launch_and_wait_for_plugin_server(
             p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True)
             stdout, stderr = p.communicate()
             if p.returncode != 0:
-                log.error("Failed to launch JetBrains IDE: %s", stderr.decode("utf-8"))
+                log.error("Failed to launch JetBrains IDE: %s", stderr.decode("utf-8", errors="replace"))
                 return
 
             deadline = time.monotonic() + plugin_server_wait_timeout

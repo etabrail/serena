@@ -20,7 +20,7 @@ from solidlsp import ls_types
 from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
 from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, LSPConstants, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
-from solidlsp.ls_utils import PathUtils
+from solidlsp.ls_utils import PathUtils, TextUtils
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
@@ -377,45 +377,39 @@ class SolidityLanguageServer(SolidLanguageServer):
         uri = self._get_validation_document_uri(relative_file_path)
         diagnostics_before_request = self._get_published_diagnostics_generation(uri)
 
-        absolute_path = pathlib.Path(self.repository_root_path, relative_file_path)
-        contents = absolute_path.read_text(encoding=self._encoding)
-        lines = contents.split("\n")
-        end_position = {
-            "line": len(lines) - 1,
-            "character": len(lines[-1]),
-        }
-
         # any validation that finishes after this point may satisfy the fallback wait below
         self._validation_completed.clear()
 
-        self.server.notify.did_open_text_document(
-            {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
-                LSPConstants.TEXT_DOCUMENT: {
-                    LSPConstants.URI: uri,
-                    LSPConstants.LANGUAGE_ID: self.language_id,
-                    LSPConstants.VERSION: 0,
-                    LSPConstants.TEXT: contents,
+        with self.open_file(relative_file_path) as fb:
+            _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+            with res_lock:
+                fb.ensure_open_in_ls()
+                contents = fb.contents
+                lines = contents.split("\n")
+                end_position = {
+                    "line": len(lines) - 1,
+                    "character": TextUtils.codepoint_col_to_utf16_col(lines[-1], len(lines[-1])),
                 }
-            }
-        )
-        try:
-            self.server.notify.did_change_text_document(
-                {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
-                    LSPConstants.TEXT_DOCUMENT: {
-                        LSPConstants.URI: uri,
-                        LSPConstants.VERSION: 1,
-                    },
-                    LSPConstants.CONTENT_CHANGES: [
-                        {
-                            LSPConstants.RANGE: {
-                                "start": {"line": 0, "character": 0},
-                                "end": end_position,
-                            },
-                            "text": contents,
-                        }
-                    ],
-                }
-            )
+                next_version = fb.version + 1
+                self.server.notify.did_change_text_document(
+                    {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
+                        LSPConstants.TEXT_DOCUMENT: {
+                            LSPConstants.URI: fb.uri,
+                            LSPConstants.VERSION: next_version,
+                        },
+                        LSPConstants.CONTENT_CHANGES: [
+                            {
+                                LSPConstants.RANGE: {
+                                    "start": {"line": 0, "character": 0},
+                                    "end": end_position,
+                                },
+                                "text": contents,
+                            }
+                        ],
+                    }
+                )
+                fb.version = next_version
+
             # fast path: wait for a non-empty diagnostics publication (warm environments)
             diagnostics = self._wait_for_relevant_published_diagnostics(
                 uri=uri,
@@ -462,14 +456,6 @@ class SolidityLanguageServer(SolidLanguageServer):
                             f"Solidity diagnostics resolved via validation completion "
                             f"(status={self._last_validation_status}): {len(diagnostics)} diagnostic(s)"
                         )
-        finally:
-            self.server.notify.did_close_text_document(
-                {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
-                    LSPConstants.TEXT_DOCUMENT: {
-                        LSPConstants.URI: uri,
-                    }
-                }
-            )
 
         if diagnostics is None:
             return []

@@ -1033,3 +1033,26 @@ class TestMemoryManagerSecurityHardening:
         manager.save_memory("arch/overview", "# architecture", is_tool_context=True)
         assert manager.load_memory("arch/overview") == "# architecture"
         assert "arch/overview" in manager.list_memories(topic="arch").get_full_list()
+
+    def test_move_memory_refuses_symlink_or_hardlink_overwrite_and_ignores_broken_symlinks(self, tmp_path) -> None:
+        serena_dir = tmp_path / "proj" / ".serena"
+        manager = MemoryManager(serena_data_folder=serena_dir, is_trusted=True)
+        manager.save_memory("target", "precious content", is_tool_context=True)
+        assert manager._project_memory_dir is not None
+        target_path = manager._project_memory_dir / "target.md"
+
+        # Dangling *.md symlink must not break list_memories or rename propagation
+        broken_link = manager._project_memory_dir / "broken.md"
+        try:
+            broken_link.symlink_to(tmp_path / "does_not_exist.md")
+        except OSError:
+            pass
+        else:
+            assert "broken" not in manager.list_project_memories().get_full_list()
+
+        # Hardlink alias must raise FileExistsError instead of being treated as a case-only rename
+        hardlink_path = manager._project_memory_dir / "alias.md"
+        os.link(target_path, hardlink_path)
+        with pytest.raises(FileExistsError):
+            manager.move_memory("alias", "target", is_tool_context=True)
+        assert target_path.read_text(encoding="utf-8") == "precious content"

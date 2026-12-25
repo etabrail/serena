@@ -6,11 +6,10 @@ Operates in hybrid mode: Vue LS handles .vue files, TypeScript LS handles .ts/.j
 
 import logging
 import os
-import pathlib
 import shutil
 import threading
-from collections.abc import Callable, Sequence
-from pathlib import Path, PurePath
+from collections.abc import Sequence
+from pathlib import Path
 from time import sleep
 from typing import Any
 
@@ -299,8 +298,11 @@ class VueLanguageServer(SolidLanguageServer):
 
         for vue_file in vue_files:
             try:
+                _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ts_server._ensure_reservation_state()
                 with self._ts_server.open_file(vue_file) as file_buffer:
-                    file_buffer.ref_count += 1
+                    with res_lock:
+                        file_buffer.ref_count += 1
+                        file_buffer._is_workspace_activation_buffer = True
                     self._indexed_vue_file_uris.append(file_buffer.uri)
             except Exception as e:
                 log.debug(f"Failed to open {vue_file} on TS server: {e}")
@@ -348,15 +350,17 @@ class VueLanguageServer(SolidLanguageServer):
 
         result: list[ls_types.Location] = []
         dropped: list[DroppedReferenceLocation] = []
+        resolved_repo_root = Path(self.repository_root_path).resolve()
         if response is not None:
             for item in response:
                 abs_path = PathUtils.uri_to_path(item["uri"])
-                if not Path(abs_path).is_relative_to(self.repository_root_path):
+                resolved_abs = Path(abs_path).resolve()
+                if not resolved_abs.is_relative_to(resolved_repo_root):
                     log.debug(f"Found reference outside repository: {abs_path}, skipping")
                     dropped.append(DroppedReferenceLocation(uri=item["uri"], reason="outside_repository", path=abs_path))
                     continue
 
-                rel_path = Path(abs_path).relative_to(self.repository_root_path)
+                rel_path = resolved_abs.relative_to(resolved_repo_root)
                 if self.is_ignored_path(str(rel_path)):
                     log.debug(f"Ignoring reference in {rel_path}")
                     dropped.append(DroppedReferenceLocation(uri=item["uri"], reason="ignored_path", path=str(rel_path)))
@@ -414,6 +418,7 @@ class VueLanguageServer(SolidLanguageServer):
 
             ret: list[Location] = []
             dropped: list[DroppedReferenceLocation] = []
+            resolved_repo_root = Path(self.repository_root_path).resolve()
             for item in response:
                 if not isinstance(item, dict) or "uri" not in item:
                     log.debug(f"Skipping invalid location item: {item}")
@@ -421,12 +426,13 @@ class VueLanguageServer(SolidLanguageServer):
                     continue
 
                 abs_path = PathUtils.uri_to_path(item["uri"])
-                if not Path(abs_path).is_relative_to(self.repository_root_path):
+                resolved_abs = Path(abs_path).resolve()
+                if not resolved_abs.is_relative_to(resolved_repo_root):
                     log.warning(f"Found file reference outside repository: {abs_path}, skipping")
                     dropped.append(DroppedReferenceLocation(uri=str(item["uri"]), reason="outside_repository", path=abs_path))
                     continue
 
-                rel_path = Path(abs_path).relative_to(self.repository_root_path)
+                rel_path = resolved_abs.relative_to(resolved_repo_root)
                 if self.is_ignored_path(str(rel_path)):
                     log.debug(f"Ignoring file reference in {rel_path}")
                     dropped.append(DroppedReferenceLocation(uri=str(item["uri"]), reason="ignored_path", path=str(rel_path)))
@@ -624,69 +630,11 @@ class VueLanguageServer(SolidLanguageServer):
             return self._ts_server.request_call_hierarchy_incoming_calls(relative_file_path, line, column)
         return super().request_call_hierarchy_incoming_calls(relative_file_path, line, column)
 
-    def _forward_edit_to_ts_server_if_needed(self, relative_file_path: str, edit_fn: Callable[[], object]) -> None:
-        """
-        Calls ``edit_fn`` on the TypeScript server if the file is open there.
-
-        Only applicable to non-TypeScript files (i.e. .vue files) that have been
-        indexed on the TypeScript server for cross-file reference support.
-
-        :param relative_file_path: the relative path of the file that was edited
-        :param edit_fn: callable that performs the corresponding edit on ``_ts_server``
-        """
-        if self._ts_server is None or not self._ts_server_started:
-            return
-        if self._is_typescript_file(relative_file_path):
-            return
-
-        absolute_file_path = str(PurePath(self.repository_root_path, relative_file_path))
-        uri = pathlib.Path(absolute_file_path).as_uri()
-        if uri in self._ts_server.open_file_buffers:
-            edit_fn()
-
     @override
-    def insert_text_at_position(self, relative_file_path: str, line: int, column: int, text_to_be_inserted: str) -> ls_types.Position:
-        """
-        Inserts text at the given position, forwarding the change to the TypeScript server if it has the file open.
-
-        :param relative_file_path: the relative path of the file to edit
-        :param line: the line number
-        :param column: the column number
-        :param text_to_be_inserted: the text to insert
-        :return: updated cursor position
-        """
-        result = super().insert_text_at_position(relative_file_path, line, column, text_to_be_inserted)
-        self._forward_edit_to_ts_server_if_needed(
-            relative_file_path,
-            lambda: self._ts_server.insert_text_at_position(  # type: ignore[union-attr]
-                relative_file_path, line, column, text_to_be_inserted
-            ),
-        )
-        return result
-
-    @override
-    def delete_text_between_positions(
-        self,
-        relative_file_path: str,
-        start: ls_types.Position,
-        end: ls_types.Position,
-    ) -> str:
-        """
-        Deletes text between the given positions, forwarding the change to the TypeScript server if it has the file open.
-
-        :param relative_file_path: the relative path of the file to edit
-        :param start: start position
-        :param end: end position
-        :return: deleted text
-        """
-        deleted_text = super().delete_text_between_positions(relative_file_path, start, end)
-        self._forward_edit_to_ts_server_if_needed(
-            relative_file_path,
-            lambda: self._ts_server.delete_text_between_positions(  # type: ignore[union-attr]
-                relative_file_path, start, end
-            ),
-        )
-        return deleted_text
+    def _iter_companion_servers(self) -> tuple[SolidLanguageServer, ...]:
+        if self._ts_server is not None and self._ts_server_started:
+            return (self._ts_server,)
+        return ()
 
     @classmethod
     def _setup_runtime_dependencies(cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings) -> tuple[list[str], str, str]:
@@ -820,7 +768,12 @@ class VueLanguageServer(SolidLanguageServer):
 
             ts_config = LanguageServerConfig(
                 ls_id=LanguageServerId.TYPESCRIPT,
+                ignored_paths=list(self.config.ignored_paths),
                 trace_lsp_communication=False,
+                encoding=self.config.encoding,
+                workspace_folders=list(self.config.workspace_folders),
+                additional_workspace_folders=list(self.config.additional_workspace_folders),
+                is_project_trusted=self.config.is_project_trusted,
             )
 
             log.info("Creating companion VueTypeScriptServer")
@@ -832,6 +785,8 @@ class VueLanguageServer(SolidLanguageServer):
                 tsdk_path=self.tsdk_path,
                 ts_ls_executable_path=self._ts_ls_cmd,
             )
+            self._ts_server.server.ls_id = self.ls_id
+            self._ts_server.set_request_timeout(getattr(self.server, "_request_timeout", None))
 
             log.info("Starting companion TypeScript server")
             self._ts_server.start()

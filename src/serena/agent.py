@@ -1480,37 +1480,45 @@ class SerenaAgent:
         :return: the REPL instance for this agent, creating it if necessary
         """
         with self._prompt_lock:
-            if self._repl is None:
-                # determine API scope
-                api_scope = ApiScope()
-                api_scope.process(self.serena_config)
-                api_scope.process(self._context)
-                for mode in self._active_modes.get_modes():
-                    api_scope.process(mode)
-                if self._active_project:
-                    proj_cfg = self._active_project.project_config
-                    if self._active_project.is_trusted():
-                        api_scope.process(proj_cfg)
-                    else:
-                        if proj_cfg.included_apis:
-                            log.warning(
-                                "Ignoring included_apis directive for untrusted project '%s'",
-                                self._active_project.project_name,
-                            )
-                        api_scope.process(
-                            NamedApiInclusionDefinition(
-                                name=f"UntrustedProject({self._active_project.project_name})",
-                                excluded_apis=list(proj_cfg.excluded_apis),
-                            )
-                        )
-                    if proj_cfg.read_only:
-                        api_scope.exclude_editing()
-                if not self._is_dashboard_openable(self.serena_config):
-                    api_scope.process(NamedApiInclusionDefinition(name="Dashboard", excluded_apis=["cfg.open_dashboard"]))
+            overrides = _ACTIVE_PROJECT_OVERRIDES.get()
+            has_context_override = overrides is not None and id(self) in overrides
+            if self._repl is not None and not has_context_override:
+                return self._repl
 
-                facades = self.create_default_facade_list(api_scope) + self._language_backend.create_facades(self, api_scope)
-                self._repl = SerenaRepl(facades, self._repl_facade_method_usage_stats)
-            return self._repl
+            active_project = self.get_active_project()
+
+            # determine API scope
+            api_scope = ApiScope()
+            api_scope.process(self.serena_config)
+            api_scope.process(self._context)
+            for mode in self._active_modes.get_modes():
+                api_scope.process(mode)
+            if active_project:
+                proj_cfg = active_project.project_config
+                if active_project.is_trusted():
+                    api_scope.process(proj_cfg)
+                else:
+                    if proj_cfg.included_apis:
+                        log.warning(
+                            "Ignoring included_apis directive for untrusted project '%s'",
+                            active_project.project_name,
+                        )
+                    api_scope.process(
+                        NamedApiInclusionDefinition(
+                            name=f"UntrustedProject({active_project.project_name})",
+                            excluded_apis=list(proj_cfg.excluded_apis),
+                        )
+                    )
+                if proj_cfg.read_only:
+                    api_scope.exclude_editing()
+            if not self._is_dashboard_openable(self.serena_config):
+                api_scope.process(NamedApiInclusionDefinition(name="Dashboard", excluded_apis=["cfg.open_dashboard"]))
+
+            facades = self.create_default_facade_list(api_scope) + self._language_backend.create_facades(self, api_scope)
+            repl = SerenaRepl(facades, self._repl_facade_method_usage_stats)
+            if not has_context_override:
+                self._repl = repl
+            return repl
 
     def get_repl_facade_method_usage_stats(self) -> ReplFacadeMethodUsageStats:
         """
@@ -1776,17 +1784,18 @@ class SerenaAgent:
         result_str = "Current configuration:\n"
         result_str += f"Serena version: {self.version}\n"
         result_str += f"Loglevel: {self.serena_config.log_level}, trace_lsp_communication={self.serena_config.trace_lsp_communication}\n"
-        if self._active_project is not None:
-            result_str += f"Active project: {self._active_project.project_name}\n"
+        active_project = self.get_active_project()
+        if active_project is not None:
+            result_str += f"Active project: {active_project.project_name}\n"
         else:
             result_str += "No active project\n"
         result_str += f"Agent interface: {self._agent_interface.value}\n"
         result_str += f"Language backend: {self._language_backend.get_key()}"
-        if self._active_project and self._active_project.project_config.language_backend is not None:
+        if active_project and active_project.project_config.language_backend is not None:
             result_str += " (project override)"
         result_str += f" (global default: {self.serena_config.language_backend.get_key()})\n"
-        if self._active_project:
-            result_str += self._language_backend.get_config_overview_statement(self._active_project)
+        if active_project:
+            result_str += self._language_backend.get_config_overview_statement(active_project)
         result_str += "Available projects:\n" + "\n".join(list(self.serena_config.project_names)) + "\n"
         result_str += f"Active context: {self._context.name}\n"
 

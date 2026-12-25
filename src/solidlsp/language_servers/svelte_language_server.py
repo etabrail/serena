@@ -375,8 +375,11 @@ class SvelteLanguageServer(SolidLanguageServer):
         first_open_error: Exception | None = None
         for svelte_file in svelte_files:
             try:
+                _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ts_server._ensure_reservation_state()
                 with self._ts_server.open_file(svelte_file) as file_buffer:
-                    file_buffer.ref_count += 1
+                    with res_lock:
+                        file_buffer.ref_count += 1
+                        file_buffer._is_workspace_activation_buffer = True
                     self._indexed_svelte_file_uris.append(file_buffer.uri)
             except Exception as exc:
                 log.debug("Failed to open %s on companion TS server: %s", svelte_file, exc)
@@ -421,12 +424,23 @@ class SvelteLanguageServer(SolidLanguageServer):
                 log.debug("Error closing indexed svelte file %s: %s", uri, exc)
         self._indexed_svelte_file_uris.clear()
 
+    @override
+    def _iter_companion_servers(self) -> tuple[SolidLanguageServer, ...]:
+        if self._ts_server is not None and self._ts_server_started:
+            return (self._ts_server,)
+        return ()
+
     def _start_typescript_server(self) -> None:
         """Spawn the companion :class:`SvelteTypeScriptServer`, wait for ready, then index .svelte files."""
         try:
             ts_config = LanguageServerConfig(
                 ls_id=LanguageServerId.TYPESCRIPT,
+                ignored_paths=list(self.config.ignored_paths),
                 trace_lsp_communication=False,
+                encoding=self.config.encoding,
+                workspace_folders=list(self.config.workspace_folders),
+                additional_workspace_folders=list(self.config.additional_workspace_folders),
+                is_project_trusted=self.config.is_project_trusted,
             )
             log.info("Creating companion SvelteTypeScriptServer")
             self._ts_server = SvelteTypeScriptServer(
@@ -437,6 +451,8 @@ class SvelteLanguageServer(SolidLanguageServer):
                 tsdk_path=self.tsdk_path,
                 ts_ls_executable_path=self._get_ts_ls_executable(),
             )
+            self._ts_server.server.ls_id = self.ls_id
+            self._ts_server.set_request_timeout(getattr(self.server, "_request_timeout", None))
             log.info("Starting companion SvelteTypeScriptServer")
             self._ts_server.start()
             self._ts_server_started = True

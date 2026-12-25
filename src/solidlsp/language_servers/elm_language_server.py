@@ -236,11 +236,12 @@ class ElmLanguageServer(SolidLanguageServer):
         min_severity: int = 4,
     ) -> list[ls_types.Diagnostic]:
         uri = self._validate_text_document_diagnostics_request(relative_file_path, start_line, end_line, min_severity)
+        diagnostics_before_request = self._get_published_diagnostics_generation(uri)
 
         with self.open_file(relative_file_path):
             diagnostics = self._wait_for_relevant_published_diagnostics(
                 uri=uri,
-                after_generation=-1,
+                after_generation=diagnostics_before_request,
                 timeout=10.0,
                 allow_cached=True,
             )

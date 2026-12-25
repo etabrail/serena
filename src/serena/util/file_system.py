@@ -605,6 +605,9 @@ class GitignoreParser:
                     # match all descendants under rel_dir without matching rel_dir itself when
                     # patterns are combined into a single project-level PathSpec
                     adjusted_pattern = f"{rel_dir_pattern}/**/*"
+                elif line == "**/":
+                    # match subdirectories under rel_dir without matching rel_dir itself or direct files
+                    adjusted_pattern = f"{rel_dir_pattern}/**/*/"
                 elif is_anchored:
                     # Anchored patterns are relative to the gitignore directory
                     adjusted_pattern = f"{rel_dir_pattern}/{line}"

@@ -360,6 +360,8 @@ class TextUtils:
         :param index: the 0-based index in the text
         :return: a tuple (0-based line number, 0-based column number) corresponding to the index in the text
         """
+        if index < 0:
+            raise IndexError(f"Index {index} cannot be negative")
         # step over full lines; once the line containing the index has been processed, compute
         # the position from the difference to the respective line's start index
         text_stepper = TextStepper(text)

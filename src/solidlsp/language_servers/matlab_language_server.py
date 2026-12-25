@@ -1353,11 +1353,19 @@ class MatlabLanguageServer(SolidLanguageServer):
         response = self.server.send_request(policy.FRESHNESS, {"planId": plan.plan_token.plan_id, "editDigest": digest})
         return policy.decode_freshness(response, plan.plan_token.plan_id)
 
-    def sync_after_workspace_mutation(self, changed_uris: list[str]) -> MutationSynced | MutationSyncFailure:
+    def sync_after_workspace_mutation(
+        self,
+        changed_uris: list[str],
+        *,
+        require_complete_workspace: bool = True,
+    ) -> MutationSynced | MutationSyncFailure:
         """Wait for the MATLAB path and index to reflect the final filesystem state."""
         self._require_protocol_session()
         policy = MatlabMutationPolicy(self)
-        response = self.server.send_request(policy.SYNC, {"changedUris": list(changed_uris)})
+        params: dict[str, Any] = {"changedUris": list(changed_uris)}
+        if not require_complete_workspace:
+            params["requireCompleteWorkspace"] = False
+        response = self.server.send_request(policy.SYNC, params)
         return policy.decode_sync(response)
 
     _SERVER_READY_TIMEOUT_S: ClassVar[float] = 60.0
@@ -1491,15 +1499,24 @@ class MatlabLanguageServer(SolidLanguageServer):
             self.server_ready.clear()
             raise
 
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        """Define MATLAB-specific directories to ignore."""
-        return super().is_ignored_dirname(dirname) or dirname in [
+    _MATLAB_IGNORED_DIRNAMES: ClassVar[frozenset[str]] = frozenset(
+        {
             "node_modules",  # JavaScript dependencies ignored by MATLAB language server
             "slprj",  # Simulink project files
             "codegen",  # Code generation output
             "sldemo_cache",  # Simulink demo cache
             "helperFiles",  # Common helper file directories
-        ]
+        }
+    )
+    _MATLAB_IGNORED_DIRNAMES_LOWER: ClassVar[frozenset[str]] = frozenset(d.lower() for d in _MATLAB_IGNORED_DIRNAMES)
+
+    def is_ignored_dirname(self, dirname: str) -> bool:
+        """Define MATLAB-specific directories to ignore."""
+        if super().is_ignored_dirname(dirname):
+            return True
+        if os.name == "nt":
+            return dirname.lower() in self._MATLAB_IGNORED_DIRNAMES_LOWER
+        return dirname in self._MATLAB_IGNORED_DIRNAMES
 
     def _request_raw_document_symbols(
         self, relative_file_path: str, file_data: LSPFileBuffer | None

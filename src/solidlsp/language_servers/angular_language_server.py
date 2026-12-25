@@ -436,6 +436,8 @@ class AngularLanguageServer(SolidLanguageServer):
                 tsdk_path=self._tsdk_path,
                 ts_ls_executable_path=self._ts_ls_executable,
             )
+            self._ts_server.server.ls_id = self.ls_id
+            self._ts_server.set_request_timeout(getattr(self.server, "_request_timeout", None))
             log.info("Starting companion TypeScript server")
             self._ts_server.start()
             log.info("Waiting for companion TypeScript server to be ready...")
@@ -452,6 +454,15 @@ class AngularLanguageServer(SolidLanguageServer):
             log.exception("Error starting companion TypeScript server")
             self._stop_typescript_server()
             raise
+
+    @override
+    def _iter_companion_servers(self) -> tuple[SolidLanguageServer, ...]:
+        companions: list[SolidLanguageServer] = []
+        if self._ts_server is not None and self._ts_server_started:
+            companions.append(self._ts_server)
+        if self._html_server is not None and self._html_server_started:
+            companions.append(self._html_server)
+        return tuple(companions)
 
     def _stop_typescript_server(self) -> None:
         if self._ts_server is not None:
@@ -481,6 +492,8 @@ class AngularLanguageServer(SolidLanguageServer):
                 repository_root_path=self.repository_root_path,
                 solidlsp_settings=self._solidlsp_settings,
             )
+            self._html_server.server.ls_id = self.ls_id
+            self._html_server.set_request_timeout(getattr(self.server, "_request_timeout", None))
             log.info("Starting companion HTML server")
             self._html_server.start()
             if not self._html_server.server_ready.wait(timeout=self.HTML_SERVER_READY_TIMEOUT):
@@ -860,8 +873,8 @@ class AngularLanguageServer(SolidLanguageServer):
         self, relative_file_path: str, line: int, column: int, file_buffer: LSPFileBuffer | None = None
     ) -> ls_types.Hover | None:
         if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._ts_server.open_file(relative_file_path):
-                return self._ts_server.request_hover(relative_file_path, line, column, file_buffer=file_buffer)
+            with self._ts_server.open_file(relative_file_path) as ts_buffer:
+                return self._ts_server.request_hover(relative_file_path, line, column, file_buffer=ts_buffer)
         return super().request_hover(relative_file_path, line, column, file_buffer=file_buffer)
 
     @override

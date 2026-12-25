@@ -209,3 +209,34 @@ def test_line_edits_preserve_utf8_bom_and_reject_negative_indices(file_editing_a
         edit_api.insert_at_line("bom.py", -1, "bad\n")
     with pytest.raises(ValueError):
         edit_api.delete_lines("bom.py", -1, 0)
+
+
+def test_find_text_coordinates_rejects_unmatched_optional_capture_group() -> None:
+    from serena.util.text_utils import find_text_coordinates
+
+    with pytest.raises(ValueError, match="did not participate"):
+        find_text_coordinates("foo\n", r"foo(?:\.(bar))?")
+
+
+def test_agent_get_repl_respects_active_project_context_read_only(tmp_path: Path) -> None:
+    from serena.config.serena_config import ProjectConfig, SerenaConfig
+    from serena.project import Project
+    from solidlsp.ls_config import LanguageServerId
+
+    proj_dir = tmp_path / "ro_proj"
+    proj_dir.mkdir()
+    (proj_dir / "main.py").write_text("x = 1\n", encoding="utf-8")
+    serena_cfg = SerenaConfig(gui_log_window=False, web_dashboard=False)
+    proj_cfg = ProjectConfig.autogenerate(proj_dir, serena_cfg, languages=[LanguageServerId.PYTHON])
+    proj_cfg.read_only = True
+    project = Project(project_root=str(proj_dir), project_config=proj_cfg, serena_config=serena_cfg)
+
+    agent = SerenaAgent(serena_config=serena_cfg)
+    assert agent._active_project is None
+    with agent.active_project_context(project):
+        repl = agent.get_repl()
+        assert "Active project: ro_proj" in agent.get_current_config_overview()
+        availability = repl.entrypoint.get_facade_availability_info()
+        enabled_by_facade = {f.name: {m.name for m in f.methods if m.is_enabled} for f in availability.facades if f.is_enabled}
+        assert "create_text_file" not in enabled_by_facade.get("file", set())
+        assert "replace_content" not in enabled_by_facade.get("file", set())

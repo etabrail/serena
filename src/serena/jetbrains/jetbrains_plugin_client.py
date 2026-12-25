@@ -84,8 +84,6 @@ class JetBrainsPluginClientManager:
     NUM_PORTS_TO_SCAN = 20
 
     def __init__(self) -> None:
-        self._clients: dict[int, "JetBrainsPluginClient"] = {}
-        self._matched_clients: list[MatchedClient] = []
         self._lock = threading.Lock()
 
     def _submit_scan(self) -> list[concurrent.futures.Future["JetBrainsPluginClient"]]:
@@ -96,10 +94,7 @@ class JetBrainsPluginClientManager:
         """
 
         def scan_port(port: int) -> JetBrainsPluginClient:
-            client = JetBrainsPluginClient(port)
-            with self._lock:
-                self._clients[port] = client
-            return client
+            return JetBrainsPluginClient(port)
 
         futures = []
         with ThreadPoolExecutor(max_workers=self.NUM_PORTS_TO_SCAN) as executor:
@@ -143,6 +138,7 @@ class JetBrainsPluginClientManager:
     def match_clients(self, registered_projects: list[RegisteredProject]) -> list[MatchedClient]:
         """
         Scans for plugin instances and matches them against the given registered projects.
+        Callers own the returned client sessions and are responsible for closing them.
 
         :param registered_projects: the list of registered projects to match plugin instances against
         :return: the list of matched clients with their corresponding registered project
@@ -159,35 +155,25 @@ class JetBrainsPluginClientManager:
                         break
             if not matched:
                 client.close()
-        with self._lock:
-            prev_clients = self._matched_clients
-            self._matched_clients = matched_clients
-        for prev in prev_clients:
-            prev.client.close()
         return matched_clients
 
     def get_matched_client(
         self, registered_project: RegisteredProject, registered_projects: list[RegisteredProject]
     ) -> Optional["JetBrainsPluginClient"]:
         """
-        Gets the matched client for a given registered project, if any.
+        Gets a fresh matched client for a given registered project, if any.
 
         :param registered_project: the registered project to get the matched client for
-        :param registered_projects: the list of all registered projects (used to perform matching of all clients
-            if no match is found for the given project)
+        :param registered_projects: the list of all registered projects
         :return: the matched client or None if no match is found
         """
-
-        def find_match() -> Optional["JetBrainsPluginClient"]:
-            for matched_client in self._matched_clients:
-                if matched_client.registered_project.project_root == registered_project.project_root:
-                    return matched_client.client
-            return None
-
-        match = find_match()
-        if match is None:
-            self.match_clients(registered_projects)
-        return find_match()
+        result: Optional[JetBrainsPluginClient] = None
+        for matched_client in self.match_clients(registered_projects):
+            if result is None and matched_client.registered_project.project_root == registered_project.project_root:
+                result = matched_client.client
+            else:
+                matched_client.client.close()
+        return result
 
 
 class JetBrainsPluginClient(ToStringMixin):

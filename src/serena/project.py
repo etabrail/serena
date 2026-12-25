@@ -808,12 +808,17 @@ class Project(ToStringMixin):
             created_manager = LanguageServerManager.from_languages(
                 self.project_config.language_servers, factory, self, idle_shutdown_timeout=self._get_ls_idle_shutdown_seconds()
             )
+            superseded_manager: LanguageServerManager | None = None
             with self._lifecycle_lock:
                 if self._is_shut_down:
                     created_manager.shutdown(save_cache=False)
                     raise RuntimeError(f"Project '{self.project_name}' was shut down while starting language servers")
+                superseded_manager = self.language_server_manager
                 self.language_server_manager = created_manager
-                return created_manager
+            if superseded_manager is not None and superseded_manager is not created_manager:
+                log.info("Stopping concurrently created language server manager ...")
+                superseded_manager.shutdown(save_cache=False)
+            return created_manager
         except Exception as e:
             self._language_server_manager_init_error = e
             raise

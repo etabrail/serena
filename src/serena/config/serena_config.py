@@ -428,13 +428,14 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
 
             project_yml_path = serena_config.get_project_yml_location(str(project_root))
             is_trusted = serena_config.is_trusted_project_path(str(project_root))
+            project_local_yml_path = cls._project_local_yml_path(project_yml_path)
+            local_override_keys: list[str] = []
             if save_to_disk:
                 cls._assert_untrusted_config_path_safe(Path(project_root), project_yml_path, is_trusted=is_trusted)
                 log.info("Saving project configuration to %s", project_yml_path)
                 os.makedirs(os.path.dirname(project_yml_path) or ".", exist_ok=True)
                 with cls._save_lock, FileLock(project_yml_path + ".lock"):
                     save_yaml(project_yml_path, config_with_comments)
-                    project_local_yml_path = os.path.join(os.path.dirname(project_yml_path), cls.SERENA_LOCAL_PROJECT_FILE)
                     cls._assert_untrusted_config_path_safe(Path(project_root), project_local_yml_path, is_trusted=is_trusted)
                     if not os.path.exists(project_local_yml_path):
                         from serena.util.file_system import write_bytes_atomic
@@ -444,12 +445,23 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
                             Path(PROJECT_LOCAL_TEMPLATE_FILE).read_bytes(),
                             forbid_symlink=not is_trusted,
                         )
+            if os.path.exists(project_local_yml_path):
+                cls._assert_untrusted_config_path_safe(Path(project_root), project_local_yml_path, is_trusted=is_trusted)
+                local_yaml_data, _ = cls._load_yaml_dict(project_local_yml_path, apply_defaults=False)
+                if local_yaml_data:
+                    local_override_keys = list(local_yaml_data.keys())
+                    log.debug(
+                        "Applying existing project.local.yml overrides from %s with keys %s during autogeneration",
+                        project_local_yml_path,
+                        local_override_keys,
+                    )
+                    config_with_comments.update(local_yaml_data)
 
-            project_config = cls._from_dict(config_with_comments, local_override_keys=[])
+            project_config = cls._from_dict(config_with_comments, local_override_keys=local_override_keys)
 
             # if asynchronous language determination is used, start a background thread which updates and saves the configuration
             # and set an event which can be awaited to ensure that the configuration is complete
-            if use_asynchronous_language_determination:
+            if use_asynchronous_language_determination and "language_servers" not in local_override_keys:
                 event = threading.Event()
                 project_config._async_completion_event = event
 
@@ -484,6 +496,8 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
             log.info("Waiting for asynchronous auto-generation of project configuration to complete ...")
             event.wait()
             log.info("Asynchronous auto-generation of project configuration completed.")
+        if self._async_completion_error is not None:
+            raise self._async_completion_error
 
     @classmethod
     def default_project_yml_path(cls, project_root: str | Path) -> str:
@@ -1462,6 +1476,15 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
                     handled_project_paths.add(project_path)
 
             persisted.projects = combined_projects
+            normalized_removed = {os.path.normcase(os.path.normpath(p)) for p in removed_paths}
+            normalized_combined = {os.path.normcase(os.path.normpath(str(p.project_root))) for p in combined_projects}
+            persisted._unloaded_project_paths = [
+                raw_path
+                for raw_path in persisted._unloaded_project_paths
+                if raw_path not in removed_paths
+                and os.path.normcase(os.path.normpath(raw_path)) not in normalized_removed
+                and os.path.normcase(os.path.normpath(raw_path)) not in normalized_combined
+            ]
             persisted._save()
             self._projects_at_load = current_paths
 

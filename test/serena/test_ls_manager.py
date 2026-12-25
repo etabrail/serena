@@ -481,3 +481,21 @@ def test_file_system_sync_logs_elapsed_time(caplog: pytest.LogCaptureFixture, py
         manager.sync_file_system_changes()
 
     assert any("synchronization" in message and "seconds" in message for message in caplog.messages)
+
+
+def test_shutdown_prevents_respawning_language_servers(python_project: Project) -> None:
+    from solidlsp.ls_config import LanguageServerId
+
+    ls_mock = MagicMock()
+    ls_mock.ls_id = LanguageServerId.PYTHON
+    ls_mock.is_running.return_value = False
+    factory = _FakeLanguageServerFactory(set())
+    manager = LanguageServerManager({LanguageServerId.PYTHON: ls_mock}, factory, python_project)
+
+    manager.shutdown()
+
+    assert list(manager.iter_language_servers()) == []
+    with pytest.raises(RuntimeError, match="shut down"):
+        manager.restart_language_server(LanguageServerId.PYTHON)
+    with pytest.raises(RuntimeError, match="shut down"):
+        manager._ensure_functional_ls(ls_mock)

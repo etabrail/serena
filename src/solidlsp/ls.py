@@ -1344,6 +1344,9 @@ class LSPFileBuffer:
 
     def mark_saved_to_disk(self) -> None:
         """Mark the current in-memory buffer contents as persisted to disk and refresh stat tracking."""
+        if self._contents is not None and "\r\n" in self._contents:
+            self._contents = self._contents.replace("\r\n", "\n")
+            self._content_hash = None
         self._is_dirty_in_memory = False
         try:
             saved_stat = self._get_file_stat_signature()
@@ -1369,7 +1372,11 @@ class LSPFileBuffer:
     def content_hash(self) -> str:
         self._invalidate_cached_data()
         if self._content_hash is None:
-            self._content_hash = hashlib.md5(self.contents.encode(self.encoding)).hexdigest()
+            try:
+                encoded = self.contents.encode(self.encoding)
+            except UnicodeEncodeError:
+                encoded = self.contents.encode("utf-8", errors="surrogatepass")
+            self._content_hash = hashlib.md5(encoded).hexdigest()
         return self._content_hash
 
     def split_lines(self) -> list[str]:
@@ -1508,6 +1515,8 @@ class SolidLanguageServer(ABC):
         A language-specific condition for directories that should always be ignored. For example, venv
         in Python and node_modules in JS/TS should be ignored always.
         """
+        if os.name == "nt":
+            return dirname.lower() in {d.lower() for d in self._ALWAYS_IGNORED_DIRS}
         return dirname in self._ALWAYS_IGNORED_DIRS
 
     @staticmethod
@@ -1597,8 +1606,8 @@ class SolidLanguageServer(ABC):
         pre_migration_ls_resources_dir = os.path.join(os.path.dirname(__file__), "language_servers", "static", cls.__name__)
         if os.path.exists(pre_migration_ls_resources_dir):
             if os.path.exists(result):
-                # if the directory already exists, we just remove the old resources
-                shutil.rmtree(result, ignore_errors=True)
+                # if the directory already exists, remove the obsolete pre-migration resources
+                shutil.rmtree(pre_migration_ls_resources_dir, ignore_errors=True)
             else:
                 # move old resources to the new location
                 shutil.move(pre_migration_ls_resources_dir, result)
@@ -1909,30 +1918,32 @@ class SolidLanguageServer(ABC):
     def _canonicalize_published_diagnostics_uri(uri: str) -> str:
         """
         Canonicalizes a ``file://`` URI so that diagnostics published by language servers
-        and lookups based on ``pathlib.Path.as_uri()`` agree on the same key.
-
-        On Windows, servers may publish under ``file:///c%3A/...`` or ``file:///c:/...`` while
-        ``pathlib.Path.as_uri()`` produces ``file:///C:/...``. The canonical form uses an
-        upper-case drive letter and a plain colon.
+        and lookups based on ``pathlib.Path.as_uri()`` agree on the same key regardless of
+        drive-letter casing, Windows path casing, ``localhost`` host spelling, or percent-encoding.
         """
-        if os.name != "nt" or not uri.startswith("file:///"):
+        if not uri.startswith("file://"):
+            return uri
+        try:
+            local_path = PathUtils.uri_to_path(uri)
+            norm_path = os.path.normcase(os.path.normpath(local_path))
+            if os.name == "nt" and len(norm_path) >= 2 and norm_path[0].isalpha() and norm_path[1] == ":":
+                norm_path = norm_path[0].upper() + norm_path[1:]
+            return pathlib.Path(norm_path).as_uri()
+        except Exception:
             return uri
 
-        # extract the segment after "file:///" up to the next slash and look for a drive letter
-        prefix = "file:///"
-        rest = uri[len(prefix) :]
-        slash = rest.find("/")
-        head = rest if slash < 0 else rest[:slash]
-        tail = "" if slash < 0 else rest[slash:]
-
-        if (len(head) >= 2 and head[0].isalpha() and head[1] == ":") or (
-            len(head) >= 4 and head[0].isalpha() and head[1:4].lower() == "%3a"
-        ):
-            head = head[0].upper() + ":"
-        else:
-            return uri
-
-        return prefix + head + tail
+    def _clear_published_diagnostics_for_uri(self, uri: str) -> None:
+        """Invalidate cached published diagnostics for ``uri`` after a document mutation."""
+        diag_cond = getattr(self, "_published_diagnostics_condition", None)
+        if diag_cond is None:
+            return
+        key = self._canonicalize_published_diagnostics_uri(uri)
+        with diag_cond:
+            self._published_diagnostics.pop(key, None)
+            raw_store = getattr(self, "_raw_published_diagnostics", None)
+            if raw_store is not None:
+                raw_store.pop(key, None)
+            self._published_diagnostics_generation_by_uri.pop(key, None)
 
     def _get_published_diagnostics_generation(self, uri: str) -> int:
         key = self._canonicalize_published_diagnostics_uri(uri)
@@ -2354,6 +2365,7 @@ class SolidLanguageServer(ABC):
                     uri=published_uri,
                     after_generation=diagnostics_before_request,
                     timeout=self._get_published_diagnostics_wait_timeout(pull_diagnostics_failed),
+                    allow_cached=(response is None),
                 )
                 if published_diagnostics is not None:
                     ret = published_diagnostics
@@ -2580,11 +2592,17 @@ class SolidLanguageServer(ABC):
         Default implementation is a no-op.
         """
 
+    def _iter_companion_servers(self) -> tuple["SolidLanguageServer", ...]:
+        """Return active companion language servers managed by this composite adapter."""
+        return ()
+
     def set_request_timeout(self, timeout: float | None) -> None:
         """
         :param timeout: the timeout, in seconds, for requests to the language server.
         """
         self.server.set_request_timeout(timeout)
+        for companion in self._iter_companion_servers():
+            companion.set_request_timeout(timeout)
 
     def get_ignore_spec(self) -> pathspec.PathSpec:
         """
@@ -3051,6 +3069,9 @@ class SolidLanguageServer(ABC):
                 self._published_diagnostics_generation += 1
                 diag_cond.notify_all()
 
+        for companion in self._iter_companion_servers():
+            companion.invalidate_caches_for_paths(abs_paths, dir_prefixes)
+
     @contextmanager
     def open_file(
         self,
@@ -3146,11 +3167,12 @@ class SolidLanguageServer(ABC):
                     return fb
         return None
 
-    def resync_open_buffer_for_path(self, abs_path: Path) -> bool:
+    def resync_open_buffer_for_path(self, abs_path: Path, *, force: bool = False) -> bool:
         """
         If ``abs_path`` currently matches one or more open buffers in this language server
         (across canonical realpath and lexical symlink/alias identities), re-check each
-        buffer's on-disk stat signature and send ``textDocument/didChange`` if changed.
+        buffer's on-disk stat signature and send ``textDocument/didChange`` if changed
+        (or unconditionally reload from disk when ``force=True``).
 
         This is required for servers (such as MATLAB LS and pyright) that treat open client buffers
         as authoritative over ``workspace/didChangeWatchedFiles`` notifications.
@@ -3159,9 +3181,8 @@ class SolidLanguageServer(ABC):
         """
         _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
         target_identities = self._reservation_path_identities(abs_path)
+        synced_any = False
         with res_lock:
-            if not self.open_file_buffers:
-                return False
             matched_buffers: list[LSPFileBuffer] = []
             for candidate in self.open_file_buffers.values():
                 if candidate.ref_count <= 0 or not candidate._is_open_in_ls:
@@ -3169,19 +3190,24 @@ class SolidLanguageServer(ABC):
                 if self._reservation_path_identities(candidate.abs_path) & target_identities:
                     matched_buffers.append(candidate)
 
-            if not matched_buffers:
-                return False
-
             for fb in matched_buffers:
-                fb.ensure_open_in_ls()
-            return True
+                if force:
+                    fb.reload_from_disk()
+                else:
+                    fb.ensure_open_in_ls()
+                synced_any = True
+
+        for companion in self._iter_companion_servers():
+            if companion.resync_open_buffer_for_path(abs_path, force=force):
+                synced_any = True
+        return synced_any
 
     def close_workspace_activation_buffer_for_path(self, abs_path: Path) -> bool:
         """Close any workspace-activation-only buffer matching ``abs_path`` (e.g. after external deletion)."""
         _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
         target_identities = self._reservation_path_identities(abs_path)
+        closed = False
         with res_lock:
-            closed = False
             for fb in list(self.open_file_buffers.values()):
                 if not (fb._is_workspace_activation_buffer and fb.ref_count == 1):
                     continue
@@ -3193,7 +3219,11 @@ class SolidLanguageServer(ABC):
                         if self.open_file_buffers.get(fb.uri) is fb:
                             del self.open_file_buffers[fb.uri]
                     closed = True
-            return closed
+
+        for companion in self._iter_companion_servers():
+            if companion.close_workspace_activation_buffer_for_path(abs_path):
+                closed = True
+        return closed
 
     def ensure_buffer_open_in_ls(self, file_buffer: LSPFileBuffer) -> None:
         """Ensure ``file_buffer`` is open and synced in the LS while holding ``_buffer_reservation_lock``."""
@@ -3245,6 +3275,10 @@ class SolidLanguageServer(ABC):
                 file_buffer.apply_in_memory_change(new_contents, synced_version=next_version)
             else:
                 file_buffer.apply_in_memory_change(new_contents)
+        self._clear_published_diagnostics_for_uri(uri)
+        for companion in self._iter_companion_servers():
+            if companion.find_open_buffer_for_path(str(self._resolve_workspace_relative_path(relative_file_path))) is not None:
+                companion.set_file_buffer_contents(relative_file_path, new_contents)
 
     def mark_file_buffer_saved(self, relative_file_path: str) -> None:
         """Mark an open buffer clean after persisting its edits to disk."""
@@ -3254,6 +3288,8 @@ class SolidLanguageServer(ABC):
             file_buffer = self.open_file_buffers.get(uri)
             if file_buffer is not None:
                 file_buffer.mark_saved_to_disk()
+        for companion in self._iter_companion_servers():
+            companion.mark_file_buffer_saved(relative_file_path)
 
     def reload_file_buffer_from_disk(self, relative_file_path: str) -> None:
         """Discard unsaved in-memory edits on an open buffer and resync from disk."""
@@ -3263,6 +3299,9 @@ class SolidLanguageServer(ABC):
             file_buffer = self.open_file_buffers.get(uri)
             if file_buffer is not None:
                 file_buffer.reload_from_disk()
+        self._clear_published_diagnostics_for_uri(uri)
+        for companion in self._iter_companion_servers():
+            companion.reload_file_buffer_from_disk(relative_file_path)
 
     @contextmanager
     def _open_file_context(
@@ -3353,6 +3392,10 @@ class SolidLanguageServer(ABC):
                 file_buffer.apply_in_memory_change(new_contents, synced_version=next_version)
             else:
                 file_buffer.apply_in_memory_change(new_contents)
+        self._clear_published_diagnostics_for_uri(uri)
+        for companion in self._iter_companion_servers():
+            if companion.find_open_buffer_for_path(str(self._resolve_workspace_relative_path(relative_file_path))) is not None:
+                companion.insert_text_at_position(relative_file_path, line, column, text_to_be_inserted)
         return ls_types.Position(line=new_l, character=new_c)
 
     def delete_text_between_positions(
@@ -3417,6 +3460,10 @@ class SolidLanguageServer(ABC):
                 file_buffer.apply_in_memory_change(new_contents, synced_version=next_version)
             else:
                 file_buffer.apply_in_memory_change(new_contents)
+        self._clear_published_diagnostics_for_uri(uri)
+        for companion in self._iter_companion_servers():
+            if companion.find_open_buffer_for_path(str(self._resolve_workspace_relative_path(relative_file_path))) is not None:
+                companion.delete_text_between_positions(relative_file_path, start, end)
         return deleted_text
 
     def _send_definition_request(self, definition_params: DefinitionParams) -> Definition | list[LocationLink] | None:
@@ -3531,14 +3578,15 @@ class SolidLanguageServer(ABC):
             rel_path_str = PathUtils.get_relative_path(abs_path, self.language_server.repository_root_path)
             cross_drive_workspace_root: str | None = None
 
-            if rel_path_str is None:
+            if rel_path_str is None or PathUtils.has_parent_segment(rel_path_str):
                 abs_resolved = pathlib.Path(abs_path).resolve()
                 workspace_folders = getattr(self.language_server, "_abs_workspace_folders_all", None)
                 if workspace_folders is not None:
                     ws_status = self.language_server.PathWorkspaceStatus.from_abs_resolved_path(abs_resolved, self.language_server)
                     if ws_status.is_in_workspace_folder and ws_status.workspace_root is not None:
                         cross_drive_workspace_root = ws_status.workspace_root
-                        rel_path_str = str(abs_resolved)
+                        if rel_path_str is None:
+                            rel_path_str = str(abs_resolved)
                 if rel_path_str is None:
                     log.warning(
                         "Found a %s in a path outside the repository, probably the LS is parsing things in installed packages or in the standardlib! "
@@ -4790,9 +4838,16 @@ class SolidLanguageServer(ABC):
                     with self._open_file_context(contained_dir_or_file_rel_path, open_in_ls=False) as file_data:
                         document_symbols = self.request_document_symbols(contained_dir_or_file_rel_path, file_data)
 
-                        # create shallow copies of the document root symbols to avoid modifying the cached symbols
-                        # when linking them to the file symbol #2126
-                        file_root_nodes = [r.copy() for r in document_symbols.root_symbols]
+                        # clone the document symbol tree and relink descendant parent pointers so linking
+                        # root symbols to file_symbol never mutates cached symbols or breaks iter_ancestors()
+                        def _clone_symbol_tree(
+                            sym: ls_types.UnifiedSymbolInformation,
+                            parent: ls_types.UnifiedSymbolInformation,
+                        ) -> ls_types.UnifiedSymbolInformation:
+                            cloned = sym.copy()
+                            cloned["parent"] = parent
+                            cloned["children"] = [_clone_symbol_tree(c, cloned) for c in sym.get("children", [])]
+                            return cloned
 
                         # Create file symbol, link with children
                         file_range = self._get_range_from_file_content(file_data.contents)
@@ -4807,11 +4862,10 @@ class SolidLanguageServer(ABC):
                                 absolutePath=str(contained_dir_or_file_abs_path),
                                 relativePath=contained_dir_or_file_rel_path,
                             ),
-                            children=file_root_nodes,
+                            children=[],
                             parent=package_symbol,
                         )
-                        for child in file_root_nodes:
-                            child["parent"] = file_symbol
+                        file_symbol["children"] = [_clone_symbol_tree(r, file_symbol) for r in document_symbols.root_symbols]
 
                     # Link file symbol with package
                     package_symbol["children"].append(file_symbol)
@@ -5571,6 +5625,7 @@ class SolidLanguageServer(ABC):
             key=lambda symbol: self._symbol_match_sort_key(symbol, match_priority=0),
         )
         if include_body:
+            refined_symbol = refined_symbol.copy()
             refined_symbol["body"] = self.create_symbol_body(refined_symbol)
         return refined_symbol
 
@@ -6194,8 +6249,14 @@ class SolidLanguageServer(ABC):
         """Check the server's workspace evidence before applying a planned edit."""
         return StalePlan(reason=f"Language server {self.ls_id} cannot validate the issued plan.")
 
-    def sync_after_workspace_mutation(self, changed_uris: list[str]) -> MutationSynced | MutationSyncFailure | None:
+    def sync_after_workspace_mutation(
+        self,
+        changed_uris: list[str],
+        *,
+        require_complete_workspace: bool = True,
+    ) -> MutationSynced | MutationSyncFailure | None:
         """Await the optional synchronization barrier after commit or rollback."""
+        _ = (changed_uris, require_complete_workspace)
         return None
 
     def request_type_hierarchy_subtypes(
@@ -6423,6 +6484,10 @@ class SolidLanguageServer(ABC):
                     fb.apply_in_memory_change(new_contents, synced_version=next_version)
                 else:
                     fb.apply_in_memory_change(new_contents)
+            self._clear_published_diagnostics_for_uri(fb.uri)
+        for companion in self._iter_companion_servers():
+            if companion.find_open_buffer_for_path(str(self._resolve_workspace_relative_path(relative_path))) is not None:
+                companion.apply_text_edits_to_file(relative_path, edits)
 
     def start(self) -> "SolidLanguageServer":
         """
@@ -6484,7 +6549,7 @@ class SolidLanguageServer(ABC):
         return self.server
 
     def is_running(self) -> bool:
-        return self.server.is_running()
+        return self.server.is_running() and all(c.is_running() for c in self._iter_companion_servers())
 
     def _create_initialize_params_builder(self) -> InitializeParamsBuilder:
         return DefaultInitializeParamsBuilder(self)

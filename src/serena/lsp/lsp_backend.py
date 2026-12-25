@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import logging
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 from overrides import override
@@ -14,8 +17,23 @@ if TYPE_CHECKING:
     from serena.project import Project
     from serena.repl.facade import ApiScope, Facade
     from serena.tools import Tool
+    from solidlsp import SolidLanguageServer
 
 log = logging.getLogger(__name__)
+
+_ACTIVE_CONFIGURED_SERVERS: ContextVar[tuple["SolidLanguageServer", ...] | None] = ContextVar(
+    "serena_lsp_active_configured_servers", default=None
+)
+
+
+@contextmanager
+def configured_language_servers_context(servers: Sequence["SolidLanguageServer"]) -> Iterator[None]:
+    """Expose configured language servers to ``is_source_file`` during manager initialization."""
+    token = _ACTIVE_CONFIGURED_SERVERS.set(tuple(servers))
+    try:
+        yield
+    finally:
+        _ACTIVE_CONFIGURED_SERVERS.reset(token)
 
 
 class LSPLanguageBackend(LanguageBackend):
@@ -65,11 +83,19 @@ class LSPLanguageBackend(LanguageBackend):
         # `abs_path` is a path to an existing file, so the path-aware question is the one to ask:
         # it decides an extensionless script by its shebang line, which the name alone cannot.
         ls_manager = project.language_server_manager
+        configured_servers: Sequence[SolidLanguageServer] | None = None
         if ls_manager is not None:
             configured_servers = list(ls_manager.iter_configured_language_servers())
-            if any(ls.get_source_fn_matcher().is_relevant_file(abs_path) for ls in configured_servers):
-                return True
-            covered_ids = {ls.ls_id for ls in configured_servers}
+        else:
+            configured_servers = _ACTIVE_CONFIGURED_SERVERS.get()
+        if configured_servers is not None:
+            covered_ids: set[object] = set()
+            for ls in configured_servers:
+                matcher_getter = getattr(ls, "get_source_fn_matcher", None)
+                if callable(matcher_getter):
+                    covered_ids.add(ls.ls_id)
+                    if matcher_getter().is_relevant_file(abs_path):
+                        return True
             return any(
                 language.get_source_fn_matcher().is_relevant_file(abs_path)
                 for language in project.project_config.language_servers

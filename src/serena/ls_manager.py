@@ -169,6 +169,10 @@ class LanguageServerManager:
                         self.language_server = factory.create_language_server(self.ls_id)
                         self.language_server.start()
                         if not self.language_server.is_running():
+                            try:
+                                self.language_server.stop()
+                            except Exception:
+                                log.debug("Failed to stop partially started LS %s", self.ls_id.get_key(), exc_info=True)
                             raise RuntimeError(f"Failed to start the language server {self.ls_id.get_key()}")
                 except Exception as e:
                     log.error(f"Error starting language server {self.ls_id.get_key()}: {e}", exc_info=e)
@@ -209,6 +213,8 @@ class LanguageServerManager:
 
     def _ensure_functional_ls(self, ls: SolidLanguageServer) -> SolidLanguageServer:
         with self._lock:
+            if self._stopped.is_set():
+                raise RuntimeError("LanguageServerManager has been shut down")
             current = self._language_servers.get(ls.ls_id)
             if current is None:
                 raise ValueError(f"Language server for language {ls.ls_id.get_key()} is no longer managed")
@@ -288,6 +294,8 @@ class LanguageServerManager:
         :return: the newly created language server
         """
         with self._lock:
+            if self._stopped.is_set():
+                raise RuntimeError("LanguageServerManager has been shut down; cannot restart language server")
             if ls_id not in self._language_servers:
                 raise ValueError(f"No language server for language {ls_id.get_key()} present; cannot restart")
 
@@ -341,9 +349,13 @@ class LanguageServerManager:
 
     def iter_language_servers(self) -> Iterator[SolidLanguageServer]:
         with self._lock:
+            if self._stopped.is_set():
+                return
             ls_ids = list(self._language_servers.keys())
         for ls_id in ls_ids:
             with self._lock:
+                if self._stopped.is_set():
+                    return
                 current = self._language_servers.get(ls_id)
                 if current is None:
                     continue
@@ -379,7 +391,10 @@ class LanguageServerManager:
         """
         self._stopped.set()
         with self._lock:
-            for ls in list(self._language_servers.values()):
+            servers_to_stop = list(self._language_servers.values())
+            self._language_servers.clear()
+            self._last_usage_times.clear()
+            for ls in servers_to_stop:
                 self._stop_language_server(ls, save_cache=save_cache, timeout=timeout)
 
     def save_all_caches(self) -> None:
@@ -1245,8 +1260,12 @@ class LanguageServerFileChangeEventDetectorFullTraversal(LanguageServerFileChang
             return []
         project_root_resolved = Path(project_root_raw).resolve()
 
+        from serena.lsp.lsp_backend import configured_language_servers_context
+
         current: dict[str, _TrackedSourceFile] = {}
-        for source_file in self._project.gather_source_files():
+        with configured_language_servers_context(configured_servers):
+            source_files = list(self._project.gather_source_files())
+        for source_file in source_files:
             if self._notifier._path_has_staging_component(Path(source_file.rel_path).parts):
                 continue
             try:

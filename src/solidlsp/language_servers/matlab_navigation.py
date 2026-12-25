@@ -461,6 +461,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         canonical_abs = os.path.normpath(resolved_abs)
         rel_resolved = PathUtils.get_relative_path(canonical_abs, resolved_root)
         if rel_resolved is not None and not PathUtils.has_parent_segment(rel_resolved):
+            if rel_resolved != rel_clean and self._ls.is_ignored_path(rel_resolved, check_path_for_ignored_dirnames=True):
+                raise ValueError(f"Path {relative_file_path!r} resolves to ignored target {rel_resolved!r}.")
             rel_clean = rel_resolved
         uri = pathlib.Path(canonical_abs).as_uri()
         return canonical_abs, rel_clean, uri

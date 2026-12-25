@@ -790,11 +790,22 @@ class MultiFileReplacement:
         )
         files: list[tuple[str, str]] = []
         seen_realpaths: set[str] = set()
-        # prefer non-symlink canonical paths over symlink aliases pointing to the same physical file
+        # prefer non-symlink canonical paths over symlink or junction aliases pointing to the same physical file
+        real_project_root = os.path.normcase(os.path.realpath(project.project_root))
+
+        def _is_non_canonical_alias(rel_path: str) -> bool:
+            abs_path = os.path.join(project.project_root, rel_path)
+            try:
+                real_path = os.path.normcase(os.path.realpath(abs_path))
+                expected_real = os.path.normcase(os.path.normpath(os.path.join(real_project_root, rel_path)))
+                return real_path != expected_real
+            except OSError:
+                return os.path.islink(abs_path)
+
         sorted_proxies = sorted(
             file_collection,
             key=lambda f: (
-                os.path.islink(os.path.join(project.project_root, f.get_relative_path())),
+                _is_non_canonical_alias(f.get_relative_path()),
                 f.get_relative_path(),
             ),
         )
@@ -993,18 +1004,22 @@ class MultiFileReplacement:
                             f"The content of {path} changed concurrently during replacement; "
                             f"rolling back previously modified files. Re-run with dry_run=True for current ids."
                         )
+                    applied_backups.append((path, original_content))
                     context.set_updated_content(updated_content)
-                applied_backups.append((path, original_content))
-        except BaseException:
+        except BaseException as exc:
             rollback_failures: list[str] = []
             for path, original_content in reversed(applied_backups):
                 try:
                     with EditedFileContext(path, code_editor) as context:
-                        context.set_updated_content(original_content)
-                except Exception:
+                        if context.get_original_content() != original_content:
+                            context.set_updated_content(original_content)
+                except BaseException:
                     rollback_failures.append(path)
             if rollback_failures:
                 log.error("Failed to roll back modified files after batch replacement error: %s", rollback_failures)
+                raise RuntimeError(
+                    f"Batch replacement failed ({exc}) and rollback could not restore: {', '.join(rollback_failures)}"
+                ) from exc
             raise
 
         return MultiFileReplacementResult({path: len(occs) for path, occs in occurrences_by_file.items()})
@@ -1034,6 +1049,8 @@ def find_text_coordinates(content: str, regex: str, require_unique: bool = False
         if len(match.groups()) != 1:
             raise ValueError(f"Regex must contain exactly one group to capture the position, but found {len(match.groups())} groups.")
         index_in_content = match.start(1)
+        if index_in_content < 0:
+            raise ValueError(f"Capture group in regex {regex!r} did not participate in the match.")
         line, col = TextUtils.get_line_col_from_index(content, index_in_content)
         return TextCoordinates(line, col)
 

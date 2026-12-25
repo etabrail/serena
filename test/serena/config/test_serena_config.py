@@ -1198,3 +1198,51 @@ class TestTrustedProjectPathPatterns:
     def test_unrelated_path_is_not_trusted(self):
         """Control: the patterns above are not vacuously true."""
         assert not self._config("/opt/dev/projects/my_trusted_project", "/home/user/projects/**").is_trusted_project_path("/somewhere/else")
+
+
+def test_autogenerate_merges_existing_project_local_yml_overrides(tmp_path: Path) -> None:
+    from solidlsp.ls_config import LanguageServerId
+
+    project_root = tmp_path / "proj"
+    serena_dir = project_root / ".serena"
+    serena_dir.mkdir(parents=True)
+    (serena_dir / "project.local.yml").write_text("read_only: true\n", encoding="utf-8")
+
+    serena_config = SerenaConfig(gui_log_window=False, web_dashboard=False)
+    config = ProjectConfig.autogenerate(project_root, serena_config, languages=[LanguageServerId.PYTHON], save_to_disk=True)
+
+    assert config.read_only is True
+    assert "read_only" in config._local_override_keys
+
+
+def test_persist_projects_does_not_resurrect_removed_missing_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+
+    from solidlsp.ls_config import LanguageServerId
+
+    cfg_path = tmp_path / "serena_config.yml"
+    p1 = tmp_path / "proj1"
+    p2 = tmp_path / "proj2"
+    p1.mkdir()
+    p2.mkdir()
+    for p in (p1, p2):
+        ProjectConfig.autogenerate(p, SerenaConfig(gui_log_window=False, web_dashboard=False), languages=[LanguageServerId.PYTHON])
+
+    cfg_path.write_text(f"gui_log_window: false\nweb_dashboard: false\nprojects:\n  - {str(p1)!r}\n  - {str(p2)!r}\n", encoding="utf-8")
+
+    loaded = SerenaConfig._from_config_file_locked(str(cfg_path))
+    assert len(loaded.projects) == 2
+
+    # Remove p2 from disk, then remove it from SerenaConfig
+    shutil.rmtree(p2)
+    loaded.projects = [rp for rp in loaded.projects if str(rp.project_root) != str(p2)]
+    monkeypatch.setattr(SerenaConfig, "from_config_file", classmethod(lambda cls, *a, **kw: _load_for_test(cfg_path)))
+    loaded._persist_projects()
+
+    raw_text = cfg_path.read_text(encoding="utf-8")
+    assert str(p1) in raw_text
+    assert str(p2) not in raw_text
+
+
+def _load_for_test(cfg_path: Path) -> SerenaConfig:
+    return SerenaConfig._from_config_file_locked(str(cfg_path))

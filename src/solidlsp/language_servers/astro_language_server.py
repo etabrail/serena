@@ -14,7 +14,7 @@ import logging
 import os
 import pathlib
 import shutil
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from typing import Any
 
 from overrides import override
@@ -356,8 +356,11 @@ class AstroLanguageServer(SolidLanguageServer):
         first_open_error: Exception | None = None
         for astro_file in astro_files:
             try:
+                _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ts_server._ensure_reservation_state()
                 with self._ts_server.open_file(astro_file) as file_buffer:
-                    file_buffer.ref_count += 1
+                    with res_lock:
+                        file_buffer.ref_count += 1
+                        file_buffer._is_workspace_activation_buffer = True
                     self._indexed_astro_file_uris.append(file_buffer.uri)
             except Exception as exc:
                 log.debug("Failed to open %s on companion TS server: %s", astro_file, exc)
@@ -403,11 +406,22 @@ class AstroLanguageServer(SolidLanguageServer):
                 log.debug("Error closing indexed astro file %s: %s", uri, exc)
         self._indexed_astro_file_uris.clear()
 
+    @override
+    def _iter_companion_servers(self) -> tuple[SolidLanguageServer, ...]:
+        if self._ts_server is not None and self._ts_server_started:
+            return (self._ts_server,)
+        return ()
+
     def _start_typescript_server(self) -> None:
         try:
             ts_config = LanguageServerConfig(
                 ls_id=LanguageServerId.TYPESCRIPT,
+                ignored_paths=list(self.config.ignored_paths),
                 trace_lsp_communication=False,
+                encoding=self.config.encoding,
+                workspace_folders=list(self.config.workspace_folders),
+                additional_workspace_folders=list(self.config.additional_workspace_folders),
+                is_project_trusted=self.config.is_project_trusted,
             )
             log.info("Creating companion AstroTypeScriptServer")
             self._ts_server = AstroTypeScriptServer(
@@ -418,6 +432,8 @@ class AstroLanguageServer(SolidLanguageServer):
                 tsdk_path=self.tsdk_path,
                 ts_ls_executable_path=self._get_ts_ls_executable(),
             )
+            self._ts_server.server.ls_id = self.ls_id
+            self._ts_server.set_request_timeout(getattr(self.server, "_request_timeout", None))
             log.info("Starting companion AstroTypeScriptServer")
             self._ts_server.start()
             self._ts_server_started = True
@@ -443,42 +459,6 @@ class AstroLanguageServer(SolidLanguageServer):
             finally:
                 self._ts_server = None
                 self._ts_server_started = False
-
-    def _forward_edit_to_ts_server_if_needed(self, relative_file_path: str, edit_fn: Callable[[], object]) -> None:
-        if self._ts_server is None or not self._ts_server_started:
-            return
-
-        absolute_file_path = os.path.abspath(os.path.join(self.repo_path, relative_file_path))
-        uri = pathlib.Path(absolute_file_path).as_uri()
-        if uri in self._ts_server.open_file_buffers:
-            edit_fn()
-
-    @override
-    def insert_text_at_position(self, relative_file_path: str, line: int, column: int, text_to_be_inserted: str) -> ls_types.Position:
-        result = super().insert_text_at_position(relative_file_path, line, column, text_to_be_inserted)
-        self._forward_edit_to_ts_server_if_needed(
-            relative_file_path,
-            lambda: self._ts_server.insert_text_at_position(  # type: ignore[union-attr]
-                relative_file_path, line, column, text_to_be_inserted
-            ),
-        )
-        return result
-
-    @override
-    def delete_text_between_positions(
-        self,
-        relative_file_path: str,
-        start: ls_types.Position,
-        end: ls_types.Position,
-    ) -> str:
-        deleted_text = super().delete_text_between_positions(relative_file_path, start, end)
-        self._forward_edit_to_ts_server_if_needed(
-            relative_file_path,
-            lambda: self._ts_server.delete_text_between_positions(  # type: ignore[union-attr]
-                relative_file_path, start, end
-            ),
-        )
-        return deleted_text
 
     def _create_base_initialize_params(self) -> dict:
         initialize_params: dict = {

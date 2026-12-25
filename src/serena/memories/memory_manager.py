@@ -343,7 +343,12 @@ class MemoryManager:
                 if is_dir:
                     subdirs.append(entry)
                 elif entry.name.endswith(".md"):
-                    yield Path(entry.path)
+                    try:
+                        is_file = entry.is_file(follow_symlinks=follow_symlinks)
+                    except OSError:
+                        continue
+                    if is_file:
+                        yield Path(entry.path)
 
             subdirs.sort(key=lambda e: (is_symlink_or_junction(e), e.name))
             for subdir in subdirs:
@@ -455,9 +460,16 @@ class MemoryManager:
             raise FileNotFoundError(f"Memory {old_name} not found.")
 
         is_case_only_rename = False
-        if new_path.exists():
+        if new_path.exists() or os.path.lexists(new_path):
             try:
-                is_case_only_rename = os.path.samefile(old_path, new_path) and str(old_path) != str(new_path)
+                is_case_only_rename = (
+                    not is_symlink_or_junction(old_path)
+                    and not is_symlink_or_junction(new_path)
+                    and os.path.samefile(old_path.parent, new_path.parent)
+                    and old_path.name.casefold() == new_path.name.casefold()
+                    and old_path.name != new_path.name
+                    and os.path.samefile(old_path, new_path)
+                )
             except OSError:
                 is_case_only_rename = False
             if not is_case_only_rename:
@@ -469,9 +481,11 @@ class MemoryManager:
             tmp_sibling = old_path.with_name(f".{old_path.name}.{os.getpid()}.{id(self)}.rename.tmp")
             os.rename(old_path, tmp_sibling)
             try:
+                if os.path.lexists(new_path):
+                    raise FileExistsError(f"Memory {new_name} already exists.")
                 os.rename(tmp_sibling, new_path)
             except BaseException:
-                if tmp_sibling.exists() and not old_path.exists():
+                if os.path.lexists(tmp_sibling) and not os.path.lexists(old_path):
                     try:
                         os.rename(tmp_sibling, old_path)
                     except OSError:
@@ -516,9 +530,14 @@ class MemoryManager:
             pass
 
         # cross-filesystem fallback: write full bytes + fsync into destination dir before exclusive move
+        import stat
         import tempfile
 
         raw_bytes = old_path.read_bytes()
+        try:
+            old_mode = stat.S_IMODE(os.stat(old_path).st_mode)
+        except OSError:
+            old_mode = None
         fd, tmp_name = tempfile.mkstemp(dir=str(new_path.parent), prefix=new_path.name + ".", suffix=".tmp")
         tmp_path = Path(tmp_name)
         try:
@@ -526,11 +545,31 @@ class MemoryManager:
                 f.write(raw_bytes)
                 f.flush()
                 os.fsync(f.fileno())
-            if new_path.exists():
-                raise FileExistsError(f"Memory {new_name} already exists.")
-            os.rename(tmp_path, new_path)
+            if old_mode is not None:
+                try:
+                    os.chmod(tmp_path, old_mode)
+                except OSError:
+                    pass
+            if os.name == "posix":
+                try:
+                    os.link(tmp_path, new_path)
+                except FileExistsError as exc:
+                    raise FileExistsError(f"Memory {new_name} already exists.") from exc
+                except OSError:
+                    if new_path.exists() or os.path.lexists(new_path):
+                        raise FileExistsError(f"Memory {new_name} already exists.")
+                    os.rename(tmp_path, new_path)
+                else:
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
+            else:
+                if new_path.exists() or os.path.lexists(new_path):
+                    raise FileExistsError(f"Memory {new_name} already exists.")
+                os.rename(tmp_path, new_path)
         except BaseException:
-            if tmp_path.exists():
+            if os.path.lexists(tmp_path):
                 try:
                     tmp_path.unlink()
                 except OSError:
@@ -566,15 +605,51 @@ class MemoryManager:
         # pre-validate all readable memories and compute planned updates before mutating disk
         sanitized_old = self._sanitize_name(old_name)
         sanitized_new = self._sanitize_name(new_name)
+        old_path = self.get_memory_file_path(old_name)
+        try:
+            old_real_key = os.path.normcase(os.path.realpath(old_path))
+        except OSError:
+            old_real_key = None
         memories_list = self.list_memories()
         pre_target_names = sorted(memories_list.memories) if is_tool_context else memories_list.get_full_list()
 
-        planned_updates: list[tuple[str, str, str, int]] = []
+        def _is_canonical_memory_path(path: Path) -> bool:
+            try:
+                return os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.realpath(path))
+            except OSError:
+                return True
+
+        # deduplicate physical memory files reachable through symlink aliases, preferring canonical paths
+        dedup_targets: list[tuple[str, Path, bool]] = []
+        seen_real_keys: set[str] = set()
+        candidates_with_paths: list[tuple[str, Path]] = []
         for memory_name in pre_target_names:
+            mem_path = self.get_memory_file_path(memory_name)
+            candidates_with_paths.append((memory_name, mem_path))
+        candidates_with_paths.sort(key=lambda item: (not _is_canonical_memory_path(item[1]), item[0]))
+        for memory_name, mem_path in candidates_with_paths:
+            try:
+                real_key = os.path.normcase(os.path.realpath(mem_path))
+            except OSError:
+                real_key = os.path.normcase(os.path.abspath(mem_path))
+            if real_key in seen_real_keys:
+                continue
+            seen_real_keys.add(real_key)
+            is_old_file = memory_name == sanitized_old or (old_real_key is not None and real_key == old_real_key)
+            if not is_old_file and old_path.exists() and mem_path.exists():
+                try:
+                    is_old_file = os.path.samefile(mem_path, old_path)
+                except OSError:
+                    is_old_file = False
+            dedup_targets.append((memory_name, mem_path, is_old_file))
+        dedup_targets.sort(key=lambda item: item[0])
+
+        planned_updates: list[tuple[str, str, str, int]] = []
+        for memory_name, _mem_path, is_old_file in dedup_targets:
             content = self.load_memory(memory_name)
             updated_content, n_replacements = self.rename_references_to_memory(content, old_name, new_name)
             if n_replacements > 0:
-                target_name = sanitized_new if memory_name == sanitized_old else memory_name
+                target_name = sanitized_new if is_old_file else memory_name
                 planned_updates.append((target_name, content, updated_content, n_replacements))
 
         renaming_message = self.move_memory(old_name, new_name, is_tool_context=is_tool_context)

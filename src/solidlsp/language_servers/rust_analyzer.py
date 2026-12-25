@@ -710,20 +710,11 @@ class RustAnalyzer(SolidLanguageServer):
         end_line: int = -1,
         min_severity: int = 4,
     ) -> list[ls_types.Diagnostic]:
-        uri = self._validate_text_document_diagnostics_request(relative_file_path, start_line, end_line, min_severity)
-
         # With cache priming disabled, startup can finish before rust-analyzer
         # schedules its initial flycheck. Trigger the retained checkOnSave path
-        # explicitly whenever diagnostics are requested.
-        with self.open_file(relative_file_path):
-            self.server.notify.did_save_text_document(
-                {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
-                    LSPConstants.TEXT_DOCUMENT: {
-                        LSPConstants.URI: uri,
-                    }
-                }
-            )
-            return super().request_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
+        # via _prepare_open_document_for_diagnostics inside super() after capturing
+        # diagnostics_before_request so fast replies cannot race the generation baseline.
+        return super().request_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
 
     def _start_server(self) -> None:
         """

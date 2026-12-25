@@ -173,9 +173,25 @@ class CodeEditor(Generic[TSymbol], ABC):
             raise ValueError(f"Cannot edit external file: {relative_path}")
         with self._open_file_context(relative_path) as edited_file:
             original_contents = edited_file.get_contents()
-            yield edited_file
+            was_dirty_on_entry = self._is_edited_file_dirty(edited_file)
+            try:
+                yield edited_file
+            except BaseException:
+                if edited_file.get_contents() != original_contents:
+                    self._discard_edited_file_changes(edited_file, original_contents, was_dirty_on_entry=was_dirty_on_entry)
+                raise
             if edited_file.get_contents() != original_contents:
                 self._save_edited_file(edited_file)
+
+    @staticmethod
+    def _is_edited_file_dirty(edited_file: "CodeEditor.EditedFile") -> bool:
+        _ = edited_file
+        return False
+
+    def _discard_edited_file_changes(
+        self, edited_file: "CodeEditor.EditedFile", original_contents: str, *, was_dirty_on_entry: bool
+    ) -> None:
+        _, _, _ = edited_file, original_contents, was_dirty_on_entry
 
     def _save_edited_file(self, edited_file: "CodeEditor.EditedFile") -> None:
         abs_path = os.path.join(self.project_root, edited_file.relative_path)
@@ -483,6 +499,15 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         ls_manager = self._symbol_retriever.get_ls_manager()
         if not ls_manager.has_suitable_ls_for_file(relative_path):
             return
+        if existed and hasattr(ls_manager, "iter_running_language_servers"):
+            target_path = Path(abs_path)
+            for running_ls in ls_manager.iter_running_language_servers():
+                try:
+                    running_ls.resync_open_buffer_for_path(target_path, force=True)
+                except TypeError:
+                    running_ls.resync_open_buffer_for_path(target_path)
+                except Exception:
+                    log.debug("Failed to force-resync open buffer after create_file for %s", relative_path, exc_info=True)
         change_type = FileChangeType.Changed if existed else FileChangeType.Created
         ls_manager.send_project_file_events([LanguageServerFileChangeEvent(relative_path, change_type)])
 
@@ -517,6 +542,26 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
 
         def apply_text_edits(self, text_edits: list[ls_types.TextEdit]) -> None:
             return self._lang_server.apply_text_edits_to_file(self.relative_path, text_edits)
+
+    @staticmethod
+    def _is_edited_file_dirty(edited_file: "CodeEditor.EditedFile") -> bool:
+        if isinstance(edited_file, LanguageServerCodeEditor.EditedFile):
+            return bool(getattr(edited_file._file_buffer, "_is_dirty_in_memory", False))
+        return False
+
+    def _discard_edited_file_changes(
+        self, edited_file: "CodeEditor.EditedFile", original_contents: str, *, was_dirty_on_entry: bool
+    ) -> None:
+        lang_server = (
+            edited_file._lang_server if isinstance(edited_file, self.EditedFile) else self._get_language_server(edited_file.relative_path)
+        )
+        try:
+            if was_dirty_on_entry:
+                edited_file.set_contents(original_contents)
+            else:
+                lang_server.reload_file_buffer_from_disk(edited_file.relative_path)
+        except Exception:
+            log.debug("Failed to restore open buffer after aborted edit for %s", edited_file.relative_path, exc_info=True)
 
     def _save_edited_file(self, edited_file: "CodeEditor.EditedFile") -> None:
         lang_server = (
@@ -587,12 +632,18 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         # open the file buffer without implicit LS sync/refresh so verification preserves unsaved text,
         # then synchronize under res_lock and re-verify against any concurrent disk reload before editing
         with lang_server.open_file(relative_path, open_in_ls=False) as file_buffer:
+            was_dirty_on_entry = bool(getattr(file_buffer, "_is_dirty_in_memory", False))
             SymbolSourceVerifier.verify_edit_buffer(snapshot, file_buffer)
             lang_server.ensure_buffer_open_in_ls(file_buffer)
             verified_view = SymbolSourceVerifier.verify_edit_buffer(snapshot, file_buffer)
             edited_file = self.EditedFile(lang_server, relative_path, file_buffer)
-            original_contents = verified_view.buffer_text
-            yield self._PreparedSymbolEdit(edited_file=edited_file, verified_view=verified_view)
+            original_contents = edited_file.get_contents()
+            try:
+                yield self._PreparedSymbolEdit(edited_file=edited_file, verified_view=verified_view)
+            except BaseException:
+                if edited_file.get_contents() != original_contents:
+                    self._discard_edited_file_changes(edited_file, original_contents, was_dirty_on_entry=was_dirty_on_entry)
+                raise
             if edited_file.get_contents() != original_contents:
                 self._save_edited_file(edited_file)
 
@@ -1119,6 +1170,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         final_changes: "LanguageServerCodeEditor._FinalStateChanges",
         *,
         poll_lock_held: bool = False,
+        require_complete_workspace: bool = True,
     ) -> None:
         """
         Shared final-state synchronization sequence used on BOTH commit and rollback:
@@ -1143,10 +1195,22 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         ]
 
         for target_ls in servers_to_notify:
-            target_ls.invalidate_caches_for_paths(mutated_abs_paths, dir_prefixes)
+            if target_ls is lang_server:
+                target_ls.invalidate_caches_for_paths(mutated_abs_paths, dir_prefixes)
+                if changes and target_ls.is_running():
+                    target_ls.server.notify.did_change_watched_files({"changes": changes})
+                continue
+
+            try:
+                target_ls.invalidate_caches_for_paths(mutated_abs_paths, dir_prefixes)
+            except Exception:
+                log.debug("Failed to invalidate caches on sibling LS %s", target_ls.ls_id, exc_info=True)
             if changes and target_ls.is_running():
-                target_ls.server.notify.did_change_watched_files({"changes": changes})
-            if target_ls is not lang_server and target_ls.is_running():
+                try:
+                    target_ls.server.notify.did_change_watched_files({"changes": changes})
+                except Exception:
+                    log.debug("Failed to send didChangeWatchedFiles to sibling LS %s", target_ls.ls_id, exc_info=True)
+            if target_ls.is_running():
                 for deleted_path in deleted_paths:
                     try:
                         target_ls.close_workspace_activation_buffer_for_path(deleted_path)
@@ -1168,7 +1232,16 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 ls_manager.update_file_change_baseline(list(mutated_abs_paths))
 
         with request_cancellation_scope(None):
-            sync_res = lang_server.sync_after_workspace_mutation(list(final_changes.changed_uris))
+            if require_complete_workspace:
+                sync_res = lang_server.sync_after_workspace_mutation(list(final_changes.changed_uris))
+            else:
+                try:
+                    sync_res = lang_server.sync_after_workspace_mutation(
+                        list(final_changes.changed_uris),
+                        require_complete_workspace=False,
+                    )
+                except TypeError:
+                    sync_res = lang_server.sync_after_workspace_mutation(list(final_changes.changed_uris))
         if isinstance(sync_res, MutationSyncFailure):
             raise CommittedSyncFailedError(
                 executed_operations=[],
@@ -2091,6 +2164,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                                 dir_prefixes=dir_prefixes,
                                 final_changes=rollback_changes,
                                 poll_lock_held=has_poll_lock_ctx,
+                                require_complete_workspace=False,
                             )
                         except BaseException as rb_sync_exc:
                             rollback_errors.append(
@@ -2191,6 +2265,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                     dir_prefixes=dir_prefixes,
                     final_changes=commit_changes,
                     poll_lock_held=has_poll_lock_ctx,
+                    require_complete_workspace=isinstance(plan, MutationPlan),
                 )
             except CommittedSyncFailedError as sync_err:
                 combined_reason = "; ".join([sync_err.reason, *cleanup_errors]) if cleanup_errors else sync_err.reason

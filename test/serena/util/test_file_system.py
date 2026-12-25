@@ -1317,3 +1317,18 @@ def test_gitignore_and_match_path_normalize_dot_segments_and_handle_root_or_esca
     dir_spec = PathSpec.from_lines("gitwildmatch", ["secrets/"])
     assert match_path("/secrets", dir_spec, str(tmp_path))
     assert match_path("//secrets", dir_spec, str(tmp_path))
+
+
+def test_nested_gitignore_double_star_dir_scopes_only_subdirectories(tmp_path: Path) -> None:
+    sub = tmp_path / "sub"
+    nested = sub / "nested"
+    nested.mkdir(parents=True)
+    (sub / ".gitignore").write_text("**/\n", encoding="utf-8")
+    (sub / "direct.txt").write_text("keep", encoding="utf-8")
+    (nested / "child.txt").write_text("drop", encoding="utf-8")
+
+    parser = GitignoreParser(str(tmp_path))
+    assert not parser.should_ignore("sub")
+    assert not parser.should_ignore("sub/direct.txt")
+    assert parser.should_ignore("sub/nested")
+    assert parser.should_ignore("sub/nested/child.txt")

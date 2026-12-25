@@ -5,7 +5,6 @@ Provides Zig specific instantiation of the LanguageServer class using ZLS (Zig L
 
 import logging
 import os
-import pathlib
 import platform
 import shutil
 
@@ -204,23 +203,15 @@ class ZigLanguageServer(SolidLanguageServer):
         # ZLS server is ready after initialization
         # (no need to wait for an event)
 
-        # Open build.zig if it exists to help ZLS understand project structure
+        # Open build.zig as a tracked activation buffer if it exists to help ZLS understand project structure
         build_zig_path = os.path.join(self.repository_root_path, "build.zig")
         if os.path.exists(build_zig_path):
             try:
-                with open(build_zig_path, encoding="utf-8") as f:
-                    content = f.read()
-                    uri = pathlib.Path(build_zig_path).as_uri()
-                    self.server.notify.did_open_text_document(
-                        {
-                            "textDocument": {
-                                "uri": uri,
-                                "languageId": "zig",
-                                "version": 1,
-                                "text": content,
-                            }
-                        }
-                    )
-                    log.info("Opened build.zig to provide project context to ZLS")
+                _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+                with self.open_file("build.zig") as fb:
+                    with res_lock:
+                        fb.ref_count += 1
+                        fb._is_workspace_activation_buffer = True
+                log.info("Opened build.zig to provide project context to ZLS")
             except Exception as e:
                 log.warning(f"Failed to open build.zig: {e}")
