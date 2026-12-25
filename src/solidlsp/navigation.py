@@ -78,6 +78,12 @@ class SymbolBody(ToStringMixin):
     def get_text(self) -> str:
         end_line = self._end_line
         end_col = self._end_col
+        if not self._lines:
+            if self._start_line == 0 and self._start_col == 0 and end_line == 0 and end_col == 0:
+                return ""
+            raise InvalidTextLocationError(
+                f"Symbol range end (line {self._end_line}, col {self._end_col}) is out of bounds for an empty file"
+            )
         if end_line >= len(self._lines):
             if end_line == len(self._lines) and end_col == 0:
                 # LSP convention: a range covering whole lines through EOF sometimes ends

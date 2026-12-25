@@ -45,7 +45,16 @@ from scripts.probe_matlab_pair import (
     explain_failure,
     require,
 )
-from scripts.stage_matlab_pair import Profile, default_store_dir, matlab_batch_command, revision, venv_executable, write_json
+from scripts.stage_matlab_pair import (
+    Profile,
+    ReleaseStore,
+    _validate_release_name,
+    default_store_dir,
+    matlab_batch_command,
+    revision,
+    venv_executable,
+    write_json,
+)
 
 
 @dataclass(frozen=True)
@@ -311,7 +320,10 @@ def configure_batch_inputs(project: Path, profile: Profile, record: dict, enviro
 
 
 def active_profile(store: Path) -> Profile:
-    name = json.loads((store / "active.json").read_text(encoding="utf8"))["active"]
+    raw_name = ReleaseStore(store).read_selector().active
+    if not raw_name:
+        raise RuntimeError(f"No active MATLAB release selected in {store}.")
+    name = _validate_release_name(raw_name)
     return Profile.load(store / "releases" / name / "profile.json")
 
 

@@ -986,3 +986,54 @@ def test_generic_seed_cap_reports_all_skipped_seeds(tmp_path: Path, monkeypatch:
     assert res.status == "partial"
     capped_paths = {g.relative_path for g in res.frontier_gaps if g.kind == "max_nodes_reached"}
     assert capped_paths == {"s1.py", "s2.py"}
+
+
+@pytest.mark.parametrize(
+    "unsafe_matlab_path",
+    [
+        'tests/a"b.m',
+        "tests/$(whoami).m",
+        "tests/`id`.m",
+        "tests/%OS%.m",
+        "tests/!VAR!.m",
+        "tests/line1\nline2.m",
+    ],
+)
+def test_matlab_command_formatter_refuses_shell_metacharacters(unsafe_matlab_path: str) -> None:
+    """MATLAB -batch suggested commands return None rather than emitting shell-interpolated paths."""
+    matlab_target = ImpactedTestTarget(
+        relative_path=unsafe_matlab_path,
+        test_symbol="TestFoo/testBar",
+        test_kind="unittest_method",
+        distance=1,
+        call_chain=("a", "b"),
+    )
+    assert MatlabTestCommandFormatter().format_suggested_command([matlab_target]) is None
+
+
+def test_python_command_formatter_refuses_unsafe_shell_args(tmp_path: Path) -> None:
+    """Pytest suggested commands reject control chars on all platforms and Windows shell metacharacters on nt."""
+    import os
+
+    from serena.test_impact import PythonTestClassifier
+
+    classifier = PythonTestClassifier()
+    ctrl_target = ImpactedTestTarget(
+        relative_path="tests/line1\nline2.py",
+        test_symbol="test_foo",
+        test_kind="function_test",
+        distance=1,
+        call_chain=("a", "b"),
+    )
+    assert classifier.format_suggested_command([ctrl_target], str(tmp_path)) is None
+
+    if os.name == "nt":
+        for bad_path in ("tests/a & calc.py", "tests/a;rm.py", "tests/%OS%.py", "tests/$(id).py"):
+            win_target = ImpactedTestTarget(
+                relative_path=bad_path,
+                test_symbol="test_foo",
+                test_kind="function_test",
+                distance=1,
+                call_chain=("a", "b"),
+            )
+            assert classifier.format_suggested_command([win_target], str(tmp_path)) is None

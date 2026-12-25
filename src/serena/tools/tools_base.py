@@ -360,12 +360,19 @@ class Tool(Component):
                         raise RequestCancelledError(f"Tool {self.__class__.__name__} was cancelled") from e
                     if e.is_language_server_terminated():
                         affected_language = e.get_affected_language()
-                        if affected_language is not None:
+                        if affected_language is not None and self.is_readonly():
                             log.error(
                                 f"Language server terminated while executing tool ({e}). Restarting the language server and retrying ..."
                             )
                             self.agent.get_language_server_manager_or_raise().restart_language_server(affected_language)
                             result = apply_fn(**apply_kwargs)
+                        elif affected_language is not None:
+                            log.error(
+                                f"Language server terminated while executing non-readonly tool {self.__class__.__name__} ({e}). "
+                                "Restarting the language server without retrying to avoid duplicate side effects."
+                            )
+                            self.agent.get_language_server_manager_or_raise().restart_language_server(affected_language)
+                            raise
                         else:
                             log.error(
                                 f"Language server terminated while executing tool ({e}), but affected language is unknown. Not retrying."

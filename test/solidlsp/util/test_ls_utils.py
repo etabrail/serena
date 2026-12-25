@@ -240,3 +240,50 @@ def test_get_platform_id_unknown_platform_still_raises() -> None:
     ):
         with pytest.raises(SolidLSPException):
             PlatformUtils.get_platform_id()
+
+
+def test_uri_to_path_authority_and_clean_relative_path_guards() -> None:
+    """Non-local drive authorities are rejected on Windows, and rooted/drive paths are not clean relative paths."""
+    if os.name == "nt":
+        assert Path(PathUtils.uri_to_path("file://localhost/C:/work/foo.m")) == Path(r"C:\work\foo.m")
+        with pytest.raises(ValueError, match="authority"):
+            PathUtils.uri_to_path("file://evilhost/C:/work/foo.m")
+    else:
+        assert PathUtils.uri_to_path("file://server/share/foo.m") == "//server/share/foo.m"
+
+    for bad_rel in ("/foo.m", r"\foo.m", "C:foo.m", "C:/foo.m", "../foo.m", "a/../b.m"):
+        assert not PathUtils.is_clean_relative_path(bad_rel), f"Expected {bad_rel!r} to be rejected"
+    for good_rel in ("foo.m", "pkg/sub/foo.m"):
+        assert PathUtils.is_clean_relative_path(good_rel), f"Expected {good_rel!r} to be accepted"
+
+
+def test_extract_tar_archive_rejects_symlinks_and_content_length_rejects_negative(tmp_path: Path) -> None:
+    """Tar extraction refuses symlink members and LSP header parsing rejects negative or malformed Content-Length."""
+    import io
+    import tarfile
+
+    from solidlsp.lsp_protocol_handler.server import content_length
+
+    archive_path = tmp_path / "evil.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as tf:
+        info = tarfile.TarInfo("link.txt")
+        info.type = tarfile.SYMTYPE
+        info.linkname = "../outside.txt"
+        tf.addfile(info)
+
+        ok_info = tarfile.TarInfo("ok.txt")
+        payload = b"safe"
+        ok_info.size = len(payload)
+        tf.addfile(ok_info, io.BytesIO(payload))
+
+    dest_dir = tmp_path / "out"
+    dest_dir.mkdir()
+    with pytest.raises(SolidLSPException, match="links and device files"):
+        FileUtils._extract_tar_archive(str(archive_path), str(dest_dir), "gztar")
+    assert not (dest_dir / "link.txt").exists()
+
+    assert content_length(b"Content-Length: 42\r\n") == 42
+    for bad_header in (b"Content-Length: -1\r\n", b"Content-Length: +5\r\n", b"Content-Length: 10:20\r\n"):
+        with pytest.raises(ValueError, match="Invalid Content-Length"):
+            content_length(bad_header)
+    assert content_length(b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n") is None

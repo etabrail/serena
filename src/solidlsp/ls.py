@@ -2979,13 +2979,15 @@ class SolidLanguageServer(ABC):
 
     def find_open_buffer_for_path(self, abs_path: str) -> LSPFileBuffer | None:
         """
-        Finds an active open file buffer whose path matches ``abs_path`` under platform path normalization.
+        Finds an active open file buffer whose path matches ``abs_path`` across platform
+        lexical and realpath identities under ``_buffer_reservation_lock``.
         """
-        norm_target = os.path.normcase(os.path.normpath(abs_path.replace("\\", os.sep).replace("/", os.sep)))
-        for fb in self.open_file_buffers.values():
-            norm_fb = os.path.normcase(os.path.normpath(str(fb.abs_path).replace("\\", os.sep).replace("/", os.sep)))
-            if norm_fb == norm_target:
-                return fb
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+        target_identities = self._reservation_path_identities(abs_path)
+        with res_lock:
+            for fb in self.open_file_buffers.values():
+                if self._reservation_path_identities(fb.abs_path) & target_identities:
+                    return fb
         return None
 
     def resync_open_buffer_for_path(self, abs_path: Path) -> bool:
@@ -3644,7 +3646,7 @@ class SolidLanguageServer(ABC):
                         return resolved_folder, os.path.normpath(rebased)
         return None, norm_abs
 
-    def _is_ignored_in_workspace_folder(self, abs_path: str, matched_folder: str) -> bool:
+    def _is_ignored_in_workspace_folder(self, abs_path: str, matched_folder: str, *, ignore_unsupported_files: bool = True) -> bool:
         try:
             ws_rel_path = os.path.relpath(abs_path, matched_folder)
         except ValueError:
@@ -3656,11 +3658,15 @@ class SolidLanguageServer(ABC):
         )
         if not is_same_as_repo_root:
             if "is_ignored_path" not in self.__dict__ and type(self).is_ignored_path is SolidLanguageServer.is_ignored_path:
-                return self.is_ignored_path(ws_rel_path, root_path=matched_folder)
+                return self.is_ignored_path(ws_rel_path, root_path=matched_folder, ignore_unsupported_files=ignore_unsupported_files)
             if "is_ignored_path" in self.__dict__:
                 return bool(self.is_ignored_path(ws_rel_path))
-            return SolidLanguageServer.is_ignored_path(self, ws_rel_path, root_path=matched_folder) or self.is_ignored_path(ws_rel_path)
-        return bool(self.is_ignored_path(ws_rel_path))
+            return SolidLanguageServer.is_ignored_path(
+                self, ws_rel_path, root_path=matched_folder, ignore_unsupported_files=ignore_unsupported_files
+            ) or self.is_ignored_path(ws_rel_path, ignore_unsupported_files=ignore_unsupported_files)
+        if "is_ignored_path" in self.__dict__:
+            return bool(self.is_ignored_path(ws_rel_path))
+        return bool(self.is_ignored_path(ws_rel_path, ignore_unsupported_files=ignore_unsupported_files))
 
     def _normalize_workspace_abs_path(
         self,
@@ -3668,6 +3674,7 @@ class SolidLanguageServer(ABC):
         *,
         require_exists: bool,
         skip_ignored: bool = True,
+        ignore_unsupported_files: bool = True,
     ) -> tuple[str | None, str | None, DroppedLocationReason | None]:
         """
         Validate an absolute filesystem path against configured workspace folders, project trust
@@ -3716,10 +3723,21 @@ class SolidLanguageServer(ABC):
         if require_exists and not os.path.exists(matched_abs):
             return None, None, "nonexistent_path"
 
-        if skip_ignored and self._is_ignored_in_workspace_folder(matched_abs, matched_folder):
+        if skip_ignored and self._is_ignored_in_workspace_folder(
+            matched_abs, matched_folder, ignore_unsupported_files=ignore_unsupported_files
+        ):
             return None, None, "ignored_path"
 
         rel_path = PathUtils.get_relative_path(matched_abs, self.repository_root_path)
+        if rel_path is None or PathUtils.has_parent_segment(rel_path):
+            try:
+                resolved_repo_root = str(Path(self.repository_root_path).resolve())
+            except OSError:
+                resolved_repo_root = self.repository_root_path
+            if self._is_path_within_folder(matched_abs, resolved_repo_root):
+                resolved_rel = PathUtils.get_relative_path(matched_abs, resolved_repo_root)
+                if resolved_rel is not None and not PathUtils.has_parent_segment(resolved_rel):
+                    rel_path = resolved_rel
         if rel_path is None:
             try:
                 rel_path = str(Path(matched_abs).resolve())
@@ -3733,6 +3751,7 @@ class SolidLanguageServer(ABC):
         *,
         require_exists: bool,
         skip_ignored: bool = True,
+        ignore_unsupported_files: bool = True,
     ) -> tuple[str | None, str | None, DroppedLocationReason | None]:
         """
         Validate and normalize a ``file://`` URI against configured workspace folders, project trust,
@@ -3761,6 +3780,7 @@ class SolidLanguageServer(ABC):
             abs_path,
             require_exists=require_exists,
             skip_ignored=skip_ignored,
+            ignore_unsupported_files=ignore_unsupported_files,
         )
 
     def _normalize_diagnostic_file_entry(self, entry: str) -> tuple[str | None, DroppedLocationReason | None]:
@@ -4382,7 +4402,8 @@ class SolidLanguageServer(ABC):
 
             result = []
             try:
-                contained_dir_or_file_entries = os.scandir(abs_dir_path)
+                with os.scandir(abs_dir_path) as entries_iter:
+                    contained_dir_or_file_entries = list(entries_iter)
             except OSError:
                 return []
 
@@ -4401,8 +4422,8 @@ class SolidLanguageServer(ABC):
             result.append(package_symbol)
 
             for contained_dir_or_file_entry in contained_dir_or_file_entries:
-                # skip symbolic links during discovery in untrusted projects
-                if not self.config.is_project_trusted and contained_dir_or_file_entry.is_symlink():
+                # skip symbolic links and Windows NTFS junctions during discovery in untrusted projects
+                if not self.config.is_project_trusted and is_symlink_or_junction(contained_dir_or_file_entry):
                     continue
 
                 contained_dir_or_file_name = contained_dir_or_file_entry.name
@@ -4499,7 +4520,7 @@ class SolidLanguageServer(ABC):
         Get the range for the given file.
         """
         lines = file_content.split("\n")
-        end_line = len(lines)
+        end_line = len(lines) - 1
         end_column = len(lines[-1])
         return ls_types.Range(start=ls_types.Position(line=0, character=0), end=ls_types.Position(line=end_line, character=end_column))
 
@@ -5865,15 +5886,22 @@ class SolidLanguageServer(ABC):
         result: list[ls_types.UnifiedSymbolInformation] = []
         seen_keys: set[tuple[str, int, int, int]] = set()
         repository_root = os.path.abspath(self.repository_root_path)
+        resolved_repository_root = str(Path(repository_root).resolve())
         for item in related_items:
             abs_path = os.path.abspath(PathUtils.uri_to_path(item["uri"]))
             # a supertype from the standard library or an installed package (pyrefly answers `ABC` from its bundled
             # typeshed, say) is not a symbol of this repository -- and on Windows it can live on another drive than
             # the repository, where os.path.commonpath raises instead of answering
-            if not Path(abs_path).is_relative_to(repository_root) or not os.path.isfile(abs_path):
+            if not os.path.isfile(abs_path):
+                log.info("typeHierarchy/%s found a non-file target, skipping: %s", direction, abs_path)
+                continue
+            if self._is_path_within_folder(abs_path, repository_root):
+                rel_path = os.path.relpath(abs_path, repository_root)
+            elif self._is_path_within_folder(abs_path, resolved_repository_root):
+                rel_path = os.path.relpath(abs_path, resolved_repository_root)
+            else:
                 log.info("typeHierarchy/%s found a type outside the repository, skipping: %s", direction, abs_path)
                 continue
-            rel_path = os.path.relpath(abs_path, repository_root)
             if self.is_ignored_path(rel_path):
                 log.info("typeHierarchy/%s found a type in ignored path, skipping: %s", direction, rel_path)
                 continue
@@ -5971,7 +5999,14 @@ class SolidLanguageServer(ABC):
             log.warning(f"Exception while shutting down language server: {e}")
         finally:
             self.server_started = False
+            self._has_waited_for_cross_file_references = False
             self._clear_published_diagnostics_cache()
+            _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+            with res_lock:
+                for fb in self.open_file_buffers.values():
+                    fb._is_open_in_ls = False
+                    fb._read_file_stat_passed_to_ls = None
+                self.open_file_buffers.clear()
 
     @property
     def language_server(self) -> Self:

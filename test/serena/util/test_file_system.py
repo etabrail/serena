@@ -1217,3 +1217,25 @@ class TestWriteFileAtomicSymlinks:
         assert not target.is_symlink()
         assert target.read_text(encoding="utf-8") == "new"
         assert list(tmp_path.iterdir()) == [target]
+
+
+def test_gitignore_and_match_path_normalize_dot_segments_and_handle_root_or_escapes(tmp_path: Path) -> None:
+    """Path normalization prevents ./ or a/../ bypasses and handles empty/root/escape paths safely."""
+    (tmp_path / ".gitignore").write_text("/.env\nsecrets/\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (tmp_path / "a").mkdir()
+
+    parser = GitignoreParser(str(tmp_path))
+    assert parser.should_ignore("./.env")
+    assert parser.should_ignore("a/../.env")
+    assert parser.should_ignore("a/../.git/config")
+    assert parser.should_ignore("../outside.txt")
+    assert not parser.should_ignore("")
+    assert not parser.should_ignore(".")
+    assert not parser.should_ignore(str(tmp_path))
+
+    spec = PathSpec.from_lines("gitwildmatch", ["/.env"])
+    assert match_path("./.env", spec, str(tmp_path))
+    assert match_path("a/../.env", spec, str(tmp_path))
+    assert not match_path("", spec, str(tmp_path))
+    assert not match_path(".", spec, str(tmp_path))

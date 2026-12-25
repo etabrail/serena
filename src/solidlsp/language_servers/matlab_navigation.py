@@ -449,8 +449,11 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if self._ls.is_ignored_path(rel_clean, check_path_for_ignored_dirnames=True):
             raise ValueError(f"Path {relative_file_path!r} is ignored by project policy.")
 
-        uri = pathlib.Path(abs_path).as_uri()
-        return abs_path, rel_clean, uri
+        # align lexical URI with the workspace folder's canonical root (e.g., /private/var on macOS)
+        # while preserving any trusted in-workspace symlink leaf name
+        canonical_abs = os.path.normpath(candidate) if os.path.lexists(candidate) else abs_path
+        uri = pathlib.Path(canonical_abs).as_uri()
+        return canonical_abs, rel_clean, uri
 
     def _admit_sources(
         self,
@@ -488,9 +491,16 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     @classmethod
     def _validate_named_target_uri(cls, method: str, submitted_target: BoundSymbolTarget, uri: str) -> None:
         """Require a local named target to identify the selected physical file."""
-        if isinstance(submitted_target, BoundNameTarget) and MatlabSourceTable.file_key(uri) != MatlabSourceTable.file_key(
-            submitted_target.source.uri
-        ):
+        if not isinstance(submitted_target, BoundNameTarget):
+            return
+        if MatlabSourceTable.file_key(uri) == MatlabSourceTable.file_key(submitted_target.source.uri):
+            return
+        try:
+            actual_real = os.path.normcase(os.path.realpath(PathUtils.uri_to_path(uri)))
+            expected_real = os.path.normcase(os.path.realpath(submitted_target.source.absolute_path))
+        except (ValueError, OSError):
+            actual_real, expected_real = "", "mismatch"
+        if actual_real != expected_real:
             raise proto_err(method, "named target URI does not match the requested file.")
 
     @classmethod

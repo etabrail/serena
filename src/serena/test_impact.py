@@ -89,7 +89,9 @@ _CALL_HIERARCHY_KINDS: frozenset[SymbolKind] = frozenset(
     }
 )
 
-_UNSAFE_BATCH_CHARS_RE = re.compile(r'["$`\r\n\x00]')
+_UNSAFE_BATCH_CHARS_RE = re.compile(r'["$`%!\\\r\n\x00]')
+_UNSAFE_CTRL_CHARS_RE = re.compile(r"[\r\n\x00]")
+_UNSAFE_WIN_SHELL_CHARS_RE = re.compile(r'["%!`$;|&<>^\\\r\n\x00]')
 _NON_SOURCE_MATLAB_SUFFIXES = (".mlx", ".mlapp")
 _PYTHON_LIFECYCLE_HOOKS = frozenset(
     {
@@ -165,13 +167,26 @@ def _read_text_cached(project_root: str, relative_path: str, cache: dict[str, st
     return cache[key]
 
 
-def _quote_cli_arg(value: str) -> str:
+def _quote_cli_arg(value: str) -> str | None:
+    if not value or _UNSAFE_CTRL_CHARS_RE.search(value):
+        return None
     if os.name == "nt":
-        if not value or any(ch in value for ch in ' \t"&|<>^()%!'):
-            escaped = value.replace('"', '\\"')
-            return f'"{escaped}"'
+        if _UNSAFE_WIN_SHELL_CHARS_RE.search(value):
+            return None
+        if any(ch in value for ch in " \t()'"):
+            return f'"{value}"'
         return value
     return shlex.quote(value)
+
+
+def _join_cli_args(values: Sequence[str]) -> str | None:
+    quoted: list[str] = []
+    for value in values:
+        item = _quote_cli_arg(value)
+        if item is None:
+            return None
+        quoted.append(item)
+    return " ".join(quoted)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -423,7 +438,8 @@ class PythonTestClassifier(TestClassifier):
         # Deduplicate and remove node IDs subsumed by a broader file/class target in the same list
         unique = list(dict.fromkeys(raw_nodes))
         filtered = [nid for nid in unique if not any(other != nid and nid.startswith(f"{other}::") for other in unique)]
-        return "pytest " + " ".join(_quote_cli_arg(n) for n in filtered)
+        joined = _join_cli_args(filtered)
+        return f"pytest {joined}" if joined is not None else None
 
 
 class JsTsTestClassifier(TestClassifier):
@@ -471,7 +487,9 @@ class JsTsTestClassifier(TestClassifier):
         if not runnable_targets:
             return None
         files = list(dict.fromkeys(_to_posix_rel_path(t.relative_path) for t in runnable_targets))
-        quoted = " ".join(_quote_cli_arg(f) for f in files)
+        quoted = _join_cli_args(files)
+        if quoted is None:
+            return None
         pkg_json = os.path.join(project_root, "package.json")
         if os.path.isfile(pkg_json):
             try:
@@ -606,7 +624,8 @@ class DefaultTestClassifier(TestClassifier):
                 pkg = "./" if parent_str == "." else f"./{parent_str}"
                 if pkg not in pkgs:
                     pkgs.append(pkg)
-            return "go test " + " ".join(_quote_cli_arg(p) for p in pkgs)
+            joined_pkgs = _join_cli_args(pkgs)
+            return f"go test {joined_pkgs}" if joined_pkgs is not None else None
         if all(t.relative_path.endswith(".rs") for t in runnable_targets):
             if len(runnable_targets) == 1:
                 t0 = runnable_targets[0]
@@ -614,11 +633,15 @@ class DefaultTestClassifier(TestClassifier):
                 is_int_test = "tests" in p0.parts and p0.parent.name == "tests"
                 flt = "::".join(part for part in (t0.test_symbol or "").split("/") if part)
                 if is_int_test and flt:
-                    return f"cargo test --test {_quote_cli_arg(p0.stem)} {_quote_cli_arg(flt)}"
+                    q_stem = _quote_cli_arg(p0.stem)
+                    q_flt = _quote_cli_arg(flt)
+                    return f"cargo test --test {q_stem} {q_flt}" if (q_stem is not None and q_flt is not None) else None
                 if is_int_test:
-                    return f"cargo test --test {_quote_cli_arg(p0.stem)}"
+                    q_stem = _quote_cli_arg(p0.stem)
+                    return f"cargo test --test {q_stem}" if q_stem is not None else None
                 if flt:
-                    return f"cargo test {_quote_cli_arg(flt)}"
+                    q_flt = _quote_cli_arg(flt)
+                    return f"cargo test {q_flt}" if q_flt is not None else None
             return "cargo test"
         return None
 
@@ -834,7 +857,26 @@ class TestImpactAnalyzer:
                 continue
 
             abs_path = os.path.join(self._project.project_root, posix_rel)
+            if not self._project.is_path_in_project(abs_path):
+                gaps.append(
+                    TestImpactGap(
+                        kind="untraceable_git_change",
+                        symbol=_symbol_label(posix_rel, "<untrusted-path>"),
+                        relative_path=posix_rel,
+                        reason=f"Modified tracked path '{posix_rel}' resolves outside the project trust boundary and cannot be analyzed.",
+                    )
+                )
+                continue
             if not os.path.isfile(abs_path):
+                if not self._project.is_ignored_path(posix_rel, is_file=False):
+                    gaps.append(
+                        TestImpactGap(
+                            kind="untraceable_git_change",
+                            symbol=_symbol_label(posix_rel, "<non-file>"),
+                            relative_path=posix_rel,
+                            reason=f"Modified tracked non-file path '{posix_rel}' (such as a submodule or directory symlink) cannot be statically traced.",
+                        )
+                    )
                 continue
             if self._project.is_ignored_path(posix_rel, is_file=True):
                 gaps.append(
@@ -1688,7 +1730,7 @@ class TestImpactAnalyzer:
         if not uri:
             return None
         parsed = urlparse(uri)
-        if parsed.scheme != "file":
+        if parsed.scheme.lower() != "file":
             return None
         from solidlsp.ls_utils import PathUtils
 
@@ -1705,9 +1747,15 @@ class TestImpactAnalyzer:
         if self._project.is_ignored_path(posix_rel, is_file=True):
             return None
         sel_range = item.get("selectionRange") or item.get("range")
-        if not sel_range:
+        if not isinstance(sel_range, dict):
             return None
-        start = sel_range["start"]
+        start = sel_range.get("start")
+        if not isinstance(start, dict):
+            return None
+        start_line = start.get("line")
+        start_char = start.get("character")
+        if type(start_line) is not int or type(start_char) is not int:
+            return None
         try:
             doc_symbols = lang_server.request_document_symbols(posix_rel)
         except Exception:
@@ -1716,7 +1764,10 @@ class TestImpactAnalyzer:
         for sym_dict in doc_symbols.iter_symbols():
             loc = sym_dict.get("location", {}).get("range")
             sym_sel = sym_dict.get("selectionRange") or loc
-            if sym_sel and sym_sel["start"]["line"] == start["line"] and sym_sel["start"]["character"] == start["character"]:
+            if not isinstance(sym_sel, dict):
+                continue
+            sym_start = sym_sel.get("start")
+            if isinstance(sym_start, dict) and sym_start.get("line") == start_line and sym_start.get("character") == start_char:
                 best = sym_dict
                 break
         if best is None:

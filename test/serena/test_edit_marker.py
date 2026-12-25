@@ -1,5 +1,16 @@
 from serena.generated.tool_capabilities import EDIT_CAPABLE_TOOL_NAMES
-from serena.tools import CreateTextFileTool, ReadFileTool, Tool, ToolRegistry
+from serena.tools import (
+    CreateTextFileTool,
+    InsertAfterSymbolTool,
+    InsertBeforeSymbolTool,
+    ReadFileTool,
+    RenameSymbolTool,
+    ReplaceSymbolBodyTool,
+    SafeDeleteSymbol,
+    Tool,
+    ToolMarkerSymbolicEdit,
+    ToolRegistry,
+)
 
 
 class TestEditMarker:
@@ -12,6 +23,17 @@ class TestEditMarker:
         # Editing tool should return True
         assert issubclass(CreateTextFileTool, Tool)
         assert CreateTextFileTool.can_edit()
+
+        # Symbolic edit tools carry ToolMarkerSymbolicEdit (which implies can_edit)
+        for sym_edit_cls in (
+            ReplaceSymbolBodyTool,
+            InsertAfterSymbolTool,
+            InsertBeforeSymbolTool,
+            RenameSymbolTool,
+            SafeDeleteSymbol,
+        ):
+            assert issubclass(sym_edit_cls, ToolMarkerSymbolicEdit)
+            assert sym_edit_cls.can_edit()
 
     def test_generated_edit_capabilities_match_tool_metadata(self):
         registry = ToolRegistry()

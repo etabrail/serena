@@ -5,11 +5,9 @@
 from __future__ import annotations
 
 import os
-import pathlib
 import re
 from dataclasses import dataclass
 from typing import Any, Literal, cast, get_args
-from urllib.parse import unquote, urlparse
 
 from solidlsp.language_servers.matlab_navigation_files import MatlabNavigationFiles, parse_range, proto_err
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
@@ -240,22 +238,15 @@ class MatlabOutgoingResponseDecoder:
             if not isinstance(kind, str) or kind not in _VALID_EXTERNAL_FILE_KINDS:
                 raise proto_err(method, f"{ctx}.kind invalid for origin 'file': {kind!r}.")
             uri = obj["uri"]
-            if not isinstance(uri, str) or not uri.startswith("file://") or "?" in uri or "#" in uri:
+            if not isinstance(uri, str) or not uri.startswith("file://"):
                 raise proto_err(method, f"{ctx}.uri must be a canonical file:// URI without query/fragment.")
-            parsed = urlparse(uri)
-            if parsed.scheme != "file" or not parsed.path.startswith("/"):
-                raise proto_err(method, f"{ctx}.uri must be a canonical absolute file:// URI.")
-            decoded_uri_path = unquote(parsed.path).replace("\\", "/")
-            if ".." in pathlib.PurePosixPath(parsed.path).parts or ".." in pathlib.PurePosixPath(decoded_uri_path).parts:
-                raise proto_err(method, f"{ctx}.uri must be canonical without '..' segments.")
             try:
+                MatlabSourceTable.checked_file_key(uri)
                 uri_path = PathUtils.uri_to_path(uri)
             except (ValueError, OSError) as exc:
-                raise proto_err(method, f"{ctx}.uri is not a valid file URI: {exc}") from exc
+                raise proto_err(method, f"{ctx}.uri is not a valid canonical file URI: {exc}") from exc
             if not (os.path.isabs(uri_path) or _WINDOWS_ABS_PATH_RE.match(uri_path)):
                 raise proto_err(method, f"{ctx}.uri must resolve to an absolute path.")
-            if ".." in pathlib.PurePosixPath(uri_path.replace("\\", "/")).parts:
-                raise proto_err(method, f"{ctx}.uri must be canonical without '..' segments.")
             return FileExternalTarget(qualified_name=qname, kind=cast(ExternalFileTargetKind, kind), uri=uri)
 
         if origin == "metadata":

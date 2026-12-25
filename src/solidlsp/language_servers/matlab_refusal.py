@@ -345,7 +345,7 @@ class MatlabMutationRefusal:
             raise self._invalid("conflict does not apply to this operation")
 
         # count an excluded collision once even when it names two files
-        paths = MatlabEvidencePaths(self._ls)
+        paths = MatlabEvidencePaths(self._ls, ignore_unsupported_files=False)
         files = MatlabFileDiagnostics.admit(self._ls, failed, skipped)
         candidates = MatlabCandidateDiagnostics.admit(paths=paths, candidates=unresolved)
         dropped_sites: list[DroppedLocationReason] = []

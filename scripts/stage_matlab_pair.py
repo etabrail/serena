@@ -5,12 +5,15 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Collection
 from dataclasses import asdict, dataclass
@@ -69,10 +72,39 @@ def revision(root: Path) -> str:
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 10, delay_s: float = 0.05) -> None:
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay_s)
+
+
 def write_json(path: Path, data: dict[str, Any]) -> None:
-    staging = path.with_suffix(".tmp")
-    staging.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    staging.replace(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    staging = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, indent=2) + "\n")
+        _replace_with_retry(staging, path)
+    except BaseException:
+        try:
+            staging.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _validate_release_name(name: str) -> str:
@@ -84,12 +116,21 @@ def _validate_release_name(name: str) -> str:
 def _is_reparse_link(path: Path) -> bool:
     if path.is_symlink():
         return True
+    if sys.platform != "win32":
+        return False
     isjunction = getattr(os.path, "isjunction", None)
-    return bool(isjunction is not None and isjunction(path))
+    if isjunction is not None:
+        return bool(isjunction(path))
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+    return bool(getattr(st, "st_reparse_tag", 0) == mount_tag)
 
 
-def _extended_windows_path(path: Path) -> str:
-    text = str(path.resolve())
+def _extended_windows_path(path: Path, *, resolve: bool = False) -> str:
+    text = str(path.resolve()) if resolve else os.path.abspath(str(path))
     if os.name != "nt" or text.startswith("\\\\?\\"):
         return text
     if text.startswith("\\\\"):
@@ -99,7 +140,9 @@ def _extended_windows_path(path: Path) -> str:
 
 def _dir_size(root: Path) -> int:
     total = 0
-    stack: list[str] = [_extended_windows_path(root)]
+    if _is_reparse_link(root):
+        return 0
+    stack: list[str] = [_extended_windows_path(root, resolve=False)]
     while stack:
         current = stack.pop()
         try:
@@ -118,8 +161,11 @@ def _dir_size(root: Path) -> int:
 
 
 def _remove_tree(path: Path) -> None:
+    if _is_reparse_link(path):
+        raise OSError(f"Refusing to remove symbolic link or junction: {path}")
+
     def _retry_readonly(func: Callable[[str], object], target: str, exc: object) -> None:
-        if isinstance(exc, PermissionError) and not os.path.islink(target):
+        if isinstance(exc, PermissionError) and not _is_reparse_link(Path(target)):
             mode = stat.S_IRWXU if os.path.isdir(target) else stat.S_IWRITE
             os.chmod(target, mode)
             func(target)
@@ -128,7 +174,7 @@ def _remove_tree(path: Path) -> None:
             raise exc
         raise PermissionError(target)
 
-    target_root = _extended_windows_path(path)
+    target_root = _extended_windows_path(path, resolve=False)
     if sys.version_info >= (3, 12):
         shutil.rmtree(target_root, onexc=_retry_readonly)
     else:
@@ -210,10 +256,10 @@ class Profile:
         # materialise committed trees without sharing the development environments
         dest.mkdir(parents=True, exist_ok=True)
         for source, target in [(client_src, client), (server_src, server)]:
-            if source == target:
-                continue
             if subprocess.check_output(["git", "status", "--porcelain"], cwd=source):
                 raise RuntimeError(f"Commit the selected changes before staging {source}.")
+            if source == target:
+                continue
             subprocess.run(["git", "clone", "--no-hardlinks", str(source), str(target)], check=True)
 
         # create launchers at their permanent paths
@@ -272,19 +318,55 @@ class Profile:
         print(f"MATLAB profile {self.name} ({self.matlab_release}) from {self.directory}", file=sys.stderr, flush=True)
         return subprocess.call([self.launcher, "start-mcp-server", *options], env=env)
 
+    @staticmethod
+    def _has_passing_live_runs(live: dict[str, Any]) -> bool:
+        runs = live.get("runs")
+        if not isinstance(runs, list):
+            return False
+        passed_interfaces = {run.get("interface") for run in runs if isinstance(run, dict) and run.get("status") == "passed"}
+        return {"tools", "REPL"}.issubset(passed_interfaces)
+
+    def _verify_bundle_evidence(self, gate: dict[str, Any]) -> bool:
+        bundle = gate.get("bundle")
+        if not isinstance(bundle, dict) or bundle.get("unchanged") is not True:
+            return False
+        bundle_path_raw = bundle.get("path")
+        expected_sha = bundle.get("sha256_after")
+        if not isinstance(bundle_path_raw, str) or not isinstance(expected_sha, str) or len(expected_sha) != 64:
+            return False
+        server_script = Path(self.server_script)
+        if not server_script.is_file() or Path(bundle_path_raw).resolve() != server_script.resolve():
+            return False
+        return _sha256_file(server_script) == expected_sha
+
     def check_evidence(self) -> None:
-        """Match both recorded checkouts to the paired and live verification results."""
-        gate = json.loads(Path(self.receipt).read_text(encoding="utf-8"))
+        """Match both recorded checkouts, built server bundle, and live runs to verified evidence."""
+        receipt_path = Path(self.receipt)
+        if receipt_path.resolve().parent != self.directory.resolve():
+            raise RuntimeError("Paired verification receipt must reside inside the candidate release directory.")
+        gate = json.loads(receipt_path.read_text(encoding="utf-8"))
         live = json.loads((self.directory / "live.json").read_text(encoding="utf-8"))
-        if gate["status"] != "passed" or gate["protocol_version"] != self.protocol:
+        if gate.get("status") != "passed" or gate.get("protocol_version") != self.protocol:
             raise RuntimeError("Paired verification did not pass for this protocol.")
-        if live["status"] != "passed" or live["profile"] != asdict(self) or live["suite"] != "release":
+        if (
+            live.get("status") != "passed"
+            or live.get("profile") != asdict(self)
+            or live.get("suite") != "release"
+            or not self._has_passing_live_runs(live)
+        ):
             raise RuntimeError("Run both interfaces and both rename trials for this profile.")
+        if not self._verify_bundle_evidence(gate):
+            raise RuntimeError("Built server bundle does not match the verified paired receipt SHA-256.")
         for key, folder in (("serena", "serena"), ("server", "MATLAB-language-server")):
             root = (self.directory / folder).resolve()
+            repo_gate = gate.get(key)
             if (
-                Path(gate[key]["path"]).resolve() != root
-                or gate[key]["head_after"] != getattr(self, key)
+                not isinstance(repo_gate, dict)
+                or Path(repo_gate["path"]).resolve() != root
+                or repo_gate.get("clean_before") is not True
+                or repo_gate.get("clean_after") is not True
+                or repo_gate.get("head_before") != getattr(self, key)
+                or repo_gate.get("head_after") != getattr(self, key)
                 or revision(root) != getattr(self, key)
                 or subprocess.check_output(["git", "status", "--porcelain"], cwd=root)
             ):
@@ -407,15 +489,27 @@ class ReleaseStore:
         if resolved_source == resolved_target and self.launcher_path.exists():
             return False
         self._root.mkdir(parents=True, exist_ok=True)
-        staging = self.launcher_path.with_suffix(".tmp")
-        shutil.copyfile(resolved_source, staging)
-        staging.replace(self.launcher_path)
+        fd, tmp_name = tempfile.mkstemp(dir=self._root, prefix=".launch.py.", suffix=".tmp")
+        os.close(fd)
+        staging = Path(tmp_name)
+        try:
+            shutil.copyfile(resolved_source, staging)
+            _replace_with_retry(staging, self.launcher_path)
+        except BaseException:
+            try:
+                staging.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return True
 
     def select(self, name: str) -> None:
         """Switch the shared selector only after both verification layers pass."""
         release_name = _validate_release_name(name)
-        profile = Profile.load(self.releases_dir / release_name / "profile.json")
+        release_dir = (self.releases_dir / release_name).resolve()
+        profile = Profile.load(release_dir / "profile.json")
+        if profile.name != release_name or profile.directory.resolve() != release_dir:
+            raise RuntimeError(f"Profile metadata in {release_dir} does not match release {release_name!r}.")
         profile.check_evidence()
         selector = self.read_selector()
         if selector.active == release_name:
@@ -433,7 +527,8 @@ class ReleaseStore:
         for entry in self.releases_dir.iterdir():
             if _is_reparse_link(entry) or not entry.is_dir():
                 continue
-            if entry.resolve().parent != resolved_releases_dir:
+            resolved_entry = entry.resolve()
+            if resolved_entry.parent != resolved_releases_dir or resolved_entry.name != entry.name:
                 continue
             records.append(self._inspect_release(entry, selector, include_sizes=include_sizes))
 
@@ -502,7 +597,8 @@ class ReleaseStore:
             if record.name in selector.protected_names:
                 failures.append(PruneFailure(record.name, "Refusing to delete protected active/previous release."))
                 continue
-            if _is_reparse_link(record.path) or record.path.resolve().parent != resolved_releases_dir:
+            resolved_target = record.path.resolve()
+            if _is_reparse_link(record.path) or resolved_target.parent != resolved_releases_dir or resolved_target.name != record.name:
                 failures.append(PruneFailure(record.name, "Refusing to delete symlink, junction, or out-of-store path."))
                 continue
             try:
@@ -552,7 +648,7 @@ class ReleaseStore:
 
     @staticmethod
     def _classify_verification(entry: Path, profile: Profile | None) -> str:
-        if profile is None:
+        if profile is None or profile.name != entry.name or profile.directory.resolve() != entry.resolve():
             return "incomplete"
         receipt_path = Path(profile.receipt)
         gate: dict[str, Any] | None = None
@@ -566,9 +662,20 @@ class ReleaseStore:
             gate is not None
             and gate.get("status") == "passed"
             and gate.get("protocol_version") == profile.protocol
+            and profile._verify_bundle_evidence(gate)
             and isinstance(serena_gate, dict)
+            and isinstance(serena_gate.get("path"), str)
+            and Path(serena_gate["path"]).resolve() == (entry / "serena").resolve()
+            and serena_gate.get("clean_before") is True
+            and serena_gate.get("clean_after") is True
+            and serena_gate.get("head_before") == profile.serena
             and serena_gate.get("head_after") == profile.serena
             and isinstance(server_gate, dict)
+            and isinstance(server_gate.get("path"), str)
+            and Path(server_gate["path"]).resolve() == (entry / "MATLAB-language-server").resolve()
+            and server_gate.get("clean_before") is True
+            and server_gate.get("clean_after") is True
+            and server_gate.get("head_before") == profile.server
             and server_gate.get("head_after") == profile.server
         )
         live = _read_json_dict(entry / "live.json")
@@ -577,6 +684,7 @@ class ReleaseStore:
             and live.get("status") == "passed"
             and live.get("suite") == "release"
             and live.get("profile") == asdict(profile)
+            and Profile._has_passing_live_runs(live)
         )
         if paired_ok and live_ok:
             return "verified"

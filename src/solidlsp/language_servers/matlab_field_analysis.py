@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, TypeVar, cast, get_args
@@ -291,7 +292,10 @@ class MatlabFieldAnalysisDecoder:
         if source is None:
             return None
         if self._ls._norm_platform_path(source.absolute_path) != self._ls._norm_platform_path(self._target.source.absolute_path):
-            self._fail("query source does not match requested file.")
+            if os.path.normcase(os.path.realpath(source.absolute_path)) != os.path.normcase(
+                os.path.realpath(self._target.source.absolute_path)
+            ):
+                self._fail("query source does not match requested file.")
         return FieldSelection(
             uri=source.uri,
             relative_path=source.relative_path,

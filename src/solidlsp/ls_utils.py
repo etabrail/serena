@@ -11,7 +11,9 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import uuid
@@ -691,17 +693,32 @@ class PathUtils:
         """
         Converts a URI to a file path. Works on both Linux and Windows.
 
-        This method was obtained from https://stackoverflow.com/a/61922504
+        Preserves non-local host authorities (UNC on Windows, ``//host/path`` on POSIX) so
+        remote-authority URIs cannot silently alias local filesystem paths.
         """
         parsed = urlparse(uri)
-        host = f"{os.path.sep}{os.path.sep}{parsed.netloc}{os.path.sep}"
+        netloc = parsed.netloc
+        is_local_authority = netloc == "" or netloc.lower() == "localhost"
         path = parsed.path
-        if parsed.scheme != "file":
+        if parsed.scheme.lower() != "file":
             path = unquote(path)
         elif os.name == "nt":
             # url2pathname identifies the drive before it decodes the path
             path = re.sub(r"^/([a-zA-Z])%3[aA](?=/|$)", r"/\1:", path)
-        return os.path.abspath(os.path.join(host, url2pathname(path)))
+            if not is_local_authority and re.match(r"^/[a-zA-Z]:(?=/|$)", path):
+                raise ValueError(f"Drive-letter path cannot carry a non-local file URI authority: {uri!r}")
+
+        decoded_path = url2pathname(path)
+        if os.name == "nt":
+            if is_local_authority:
+                return os.path.abspath(decoded_path)
+            rel_share = decoded_path.lstrip("\\/")
+            return os.path.abspath(f"\\\\{netloc}\\{rel_share}")
+
+        if is_local_authority:
+            return os.path.abspath(decoded_path)
+        posix_path = decoded_path if decoded_path.startswith("/") else f"/{decoded_path}"
+        return f"//{netloc}{posix_path}"
 
     @staticmethod
     def path_to_uri(path: str) -> str:
@@ -717,8 +734,15 @@ class PathUtils:
 
     @staticmethod
     def is_clean_relative_path(path: str) -> bool:
-        """Require a nonempty relative path without parent components in either separator style."""
-        return bool(path) and not os.path.isabs(path) and not PathUtils.has_parent_segment(path.replace("\\", "/"))
+        """Require a nonempty relative path without root, drive, or parent components in either separator style."""
+        if not path or path.startswith(("/", "\\")) or os.path.isabs(path):
+            return False
+        if re.match(r"^[A-Za-z]:", path):
+            return False
+        pure = PurePath(path)
+        if pure.drive or pure.root:
+            return False
+        return not PathUtils.has_parent_segment(path.replace("\\", "/"))
 
     @staticmethod
     def is_glob_pattern(pattern: str) -> bool:
@@ -973,13 +997,24 @@ class FileUtils:
         """
         Validates that an archive member stays within the extraction root and returns its destination path.
         """
-        normalized_parts = Path(member_name).parts
-        if any(part == ".." for part in normalized_parts):
+        normalized_name = member_name.replace("\\", "/")
+        pure_member = PurePath(normalized_name)
+        if (
+            normalized_name.startswith("/")
+            or pure_member.drive
+            or pure_member.root
+            or re.match(r"^[A-Za-z]:", normalized_name)
+            or any(part == ".." for part in pure_member.parts)
+        ):
             raise SolidLSPException(f"Unsafe archive member '{member_name}': path traversal is not allowed")
 
         absolute_target_path = os.path.abspath(target_path)
-        absolute_member_path = os.path.abspath(os.path.join(target_path, member_name))
-        if not (absolute_member_path.startswith(absolute_target_path + os.sep) or absolute_member_path == absolute_target_path):
+        absolute_member_path = os.path.abspath(os.path.join(absolute_target_path, member_name))
+        try:
+            common = os.path.commonpath([os.path.normcase(absolute_target_path), os.path.normcase(absolute_member_path)])
+        except ValueError as exc:
+            raise SolidLSPException(f"Unsafe archive member '{member_name}': path escapes extraction directory") from exc
+        if common != os.path.normcase(absolute_target_path):
             raise SolidLSPException(f"Unsafe archive member '{member_name}': path escapes extraction directory")
 
         return absolute_member_path
@@ -991,6 +1026,8 @@ class FileUtils:
         """
         with zipfile.ZipFile(archive_path, "r") as zip_ref:
             for zip_info in zip_ref.infolist():
+                if stat.S_ISLNK(zip_info.external_attr >> 16):
+                    raise SolidLSPException(f"Unsafe archive member '{zip_info.filename}': symbolic links are not allowed")
                 extracted_path = FileUtils._validate_extraction_path(zip_info.filename, target_path)
 
                 if zip_info.is_dir():
@@ -1022,9 +1059,14 @@ class FileUtils:
 
         with tarfile.open(archive_path, tar_mode) as tar_ref:
             for tar_member in tar_ref.getmembers():
+                if tar_member.issym() or tar_member.islnk() or tar_member.isdev():
+                    raise SolidLSPException(f"Unsafe archive member '{tar_member.name}': links and device files are not allowed")
                 FileUtils._validate_extraction_path(tar_member.name, target_path)
 
-            tar_ref.extractall(target_path)
+            if sys.version_info >= (3, 12):
+                tar_ref.extractall(target_path, filter="data")
+            else:
+                tar_ref.extractall(target_path)
 
 
 class PlatformId(str, Enum):

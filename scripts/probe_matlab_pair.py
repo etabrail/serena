@@ -24,7 +24,15 @@ from mcp.types import TextContent
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.stage_matlab_pair import Profile, default_store_dir, matlab_batch_command, revision, write_json
+from scripts.stage_matlab_pair import (
+    Profile,
+    ReleaseStore,
+    _validate_release_name,
+    default_store_dir,
+    matlab_batch_command,
+    revision,
+    write_json,
+)
 
 COMPILER = "matlab/src/+aa/+scenario/compile.m"
 CACHE = "matlab/src/+aa/+internal/cache.m"
@@ -365,10 +373,18 @@ def check_launch(log: str, profile: Profile, project: Path) -> dict:
 
     launch = event("launch")
     negotiated = event("negotiated")
-    require(Path(launch["module"]).is_relative_to(profile.directory / "serena"), str(launch))
-    require(Path(launch["server"]) == Path(profile.server_script) and Path(launch["node"]) == Path(profile.node), str(launch))
+    require(Path(launch["module"]).resolve().is_relative_to((profile.directory / "serena").resolve()), str(launch))
+    require(
+        Path(launch["server"]).resolve() == Path(profile.server_script).resolve()
+        and Path(launch["node"]).resolve() == Path(profile.node).resolve(),
+        str(launch),
+    )
     require(launch["requested"] == negotiated["accepted"] == profile.protocol, str(negotiated))
-    require(Path(negotiated["project"]) == project and Path(negotiated["matlab"]) == Path(profile.matlab), str(negotiated))
+    require(
+        Path(negotiated["project"]).resolve() == project.resolve()
+        and Path(negotiated["matlab"]).resolve() == Path(profile.matlab).resolve(),
+        str(negotiated),
+    )
     return {**launch, **negotiated, "release": profile.matlab_release}
 
 
@@ -467,7 +483,10 @@ def main() -> None:
         args.scope != "workspace" or args.interface != "both" or args.symbol != "aa.scenario.compile" or args.file != COMPILER
     ):
         parser.error("The jam-da release trial needs both interfaces and the workspace compiler query.")
-    name = args.candidate or json.loads((args.store / "active.json").read_text(encoding="utf-8"))["active"]
+    raw_name = args.candidate if args.candidate is not None else ReleaseStore(args.store).read_selector().active
+    if not raw_name:
+        raise RuntimeError(f"No active MATLAB release selected in {args.store}.")
+    name = _validate_release_name(raw_name)
     profile = Profile.load(args.store / "releases" / name / "profile.json")
     output = args.output.resolve() if args.output else profile.directory
     output.mkdir(parents=True, exist_ok=True)

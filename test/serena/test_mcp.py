@@ -495,12 +495,21 @@ def test_openai_schema_sanitizer_preserves_array_items_and_converts_nullable_int
                 },
                 "nullable_enum": {"type": ["string", "null"], "enum": ["a", "b", None], "default": None},
                 "bool_enum": {"type": "boolean", "enum": [True, False]},
+                "nullable_float": {"type": ["number", "null"], "default": None},
+                "int_or_num": {"type": ["integer", "number"]},
+                "map_of_ints": {"type": "object", "additionalProperties": {"type": "integer"}},
+                "tuple_items": {"type": "array", "items": {"type": "integer"}, "prefixItems": [{"type": "integer"}, {"type": "string"}]},
             },
         }
     )
     assert sanitized["properties"]["branch_default"] == {"type": "string", "default": "fallback"}
     assert sanitized["properties"]["nullable_enum"] == {"type": "string", "enum": ["a", "b"]}
     assert sanitized["properties"]["bool_enum"] == {"type": "boolean", "enum": [True, False]}
+    assert sanitized["properties"]["nullable_float"] == {"type": "number"}
+    assert sanitized["properties"]["int_or_num"] == {"type": "number"}
+    assert sanitized["properties"]["map_of_ints"]["additionalProperties"] == {"type": "number", "multipleOf": 1}
+    assert sanitized["properties"]["tuple_items"]["items"] == {"type": "number", "multipleOf": 1}
+    assert sanitized["properties"]["tuple_items"]["prefixItems"] == [{"type": "number", "multipleOf": 1}, {"type": "string"}]
     _assert_openai_compatible_schema(sanitized, "raw_edge_cases")
 
 

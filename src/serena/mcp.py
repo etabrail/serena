@@ -231,13 +231,13 @@ class SerenaMCPFactory:
             elif isinstance(t, list):
                 # remove 'null' (OpenAI tools don't support nullables)
                 stripped_null = "null" in t
-                t2 = [x if x != "integer" else "number" for x in t if x != "null"]
+                t2 = list(dict.fromkeys(x if x != "integer" else "number" for x in t if x != "null"))
                 if not t2:
                     # fall back to object if it somehow becomes empty
                     t2 = ["object"]
                 node["type"] = t2[0] if len(t2) == 1 else t2
-                if "integer" in t or "number" in t2:
-                    # if integers were present, keep integer-like restriction
+                if "integer" in t and "number" not in t:
+                    # preserve integer-only restriction without rejecting floats when 'number' was already allowed
                     node.setdefault("multipleOf", 1)
 
             # ---- enums of integers -> number ----
@@ -301,9 +301,16 @@ class SerenaMCPFactory:
                     for k, v in list(node[child_key].items()):
                         node[child_key][k] = walk(v)
 
-            # arrays/items
+            # arrays/items, tuple prefixItems, and dict additionalProperties
             if "items" in node:
-                node["items"] = walk(node["items"])
+                if isinstance(node["items"], list):
+                    node["items"] = [walk(x) for x in node["items"]]
+                else:
+                    node["items"] = walk(node["items"])
+            if "prefixItems" in node and isinstance(node["prefixItems"], list):
+                node["prefixItems"] = [walk(x) for x in node["prefixItems"]]
+            if "additionalProperties" in node and isinstance(node["additionalProperties"], dict):
+                node["additionalProperties"] = walk(node["additionalProperties"])
 
             # allOf/if/then/else - pass through with integer→number conversions applied inside
             for key in ("allOf",):

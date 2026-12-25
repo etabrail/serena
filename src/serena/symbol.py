@@ -2207,18 +2207,16 @@ class LanguageServerSymbolRetriever:
 
         if matched_root is not None:
             root_real, _root_base = matched_root
-            if root_real == repo_real and not self.project.is_path_in_project(real_abs):
+            if root_real != repo_real:
+                # Out-of-repository additional workspace folders cannot be represented as repo-relative paths
+                # without colliding with repository files or bypassing project trust checks; classify as external.
+                return ("external", None, real_abs, None)
+            if not self.project.is_path_in_project(real_abs):
                 return ("dropped", None, None, "outside_repository")
-            target_rel = (
-                os.path.relpath(real_abs, str(repo_real)).replace("\\", "/")
-                if root_real == repo_real
-                else os.path.relpath(real_abs, str(root_real)).replace("\\", "/")
-            )
+            target_rel = os.path.relpath(real_abs, str(repo_real)).replace("\\", "/")
             # Check ignore rules BEFORE os.path.isfile so non-existent ignored paths never leak as external
             is_file_flag = os.path.isfile(real_abs) if os.path.exists(real_abs) else True
-            if (root_real == repo_real and self.project.is_ignored_path(target_rel, is_file=is_file_flag)) or lang_server.is_ignored_path(
-                target_rel
-            ):
+            if self.project.is_ignored_path(target_rel, is_file=is_file_flag) or lang_server.is_ignored_path(target_rel):
                 return ("dropped", None, None, "ignored_path")
             if not os.path.isfile(real_abs):
                 return ("dropped", None, None, "nonexistent_path")

@@ -448,6 +448,7 @@ class LanguageServerInterface(ABC):
         try:
             self._stop(timeout)
         finally:
+            self._cancel_pending_requests(LanguageServerTerminatedException("Language server stopped", self.ls_id))
             self._reset_capabilities()
 
     @abstractmethod
@@ -459,7 +460,7 @@ class LanguageServerInterface(ABC):
         Signals shutdown to the server
         """
         log.info("Sending shutdown request to server")
-        self.send.shutdown()
+        self.send_request("shutdown", timeout=2.0)
         log.info("Received shutdown response from server")
         log.info("Sending exit notification to server")
         self.notify.exit()
@@ -549,7 +550,7 @@ class LanguageServerInterface(ABC):
                 request.on_error(exception)
             self._pending_requests.clear()
 
-    def _send_request_once(self, method: str, params: dict | None) -> Request.Result:
+    def _send_request_once(self, method: str, params: dict | None, *, timeout: float | None = None) -> Request.Result:
         """
         Sends a single request to the server (no retries) and waits for its response.
         """
@@ -569,6 +570,7 @@ class LanguageServerInterface(ABC):
 
         reg_id: int | None = None
         sent = False
+        effective_timeout = self._request_timeout if timeout is None else timeout
         try:
             if cancel_token is not None:
                 reg_id = cancel_token.register(request.on_cancelled)
@@ -579,7 +581,7 @@ class LanguageServerInterface(ABC):
             sent = True
 
             log.debug("Waiting for response to request %s with params:\n%s", method, params)
-            result = request.get_result(timeout=self._request_timeout)
+            result = request.get_result(timeout=effective_timeout)
             if result.cancelled_error is not None:
                 raise result.cancelled_error
             if cancel_token is not None and cancel_token.is_cancelled:
@@ -603,7 +605,7 @@ class LanguageServerInterface(ABC):
             if cancel_token is not None:
                 cancel_token.unregister(reg_id)
 
-    def send_request(self, method: str, params: dict | None = None) -> PayloadLike:
+    def send_request(self, method: str, params: dict | None = None, *, timeout: float | None = None) -> PayloadLike:
         """
         Send request to the server, register the request id, and wait for the response.
 
@@ -613,7 +615,7 @@ class LanguageServerInterface(ABC):
         see `_CONTENT_MODIFIED_MAX_ATTEMPTS` above. Methods that were not registered are never
         retried, regardless of the error, so as to not retry requests behind the server's back.
         """
-        result = self._send_request_once(method, params)
+        result = self._send_request_once(method, params, timeout=timeout)
         if not result.is_error():
             log.debug("Returning result:\n%s", result.payload)
             self._capture_initialize_capabilities(method, result.payload)
@@ -631,7 +633,7 @@ class LanguageServerInterface(ABC):
                         raise RequestCancelledError(f"Request {method} was cancelled during ContentModified retry delay")
                 else:
                     time.sleep(_CONTENT_MODIFIED_RETRY_DELAY)
-                result = self._send_request_once(method, params)
+                result = self._send_request_once(method, params, timeout=timeout)
                 if not result.is_error():
                     log.debug("Returning result:\n%s", result.payload)
                     self._capture_initialize_capabilities(method, result.payload)
@@ -808,7 +810,8 @@ class StdioLanguageServer(LanguageServerInterface):
         ).start()
 
     def _stop(self, timeout: float) -> None:
-        if self._process is None:
+        process = self._process
+        if process is None:
             log.debug("Server process is None, cannot shutdown.")
             return
 
@@ -817,14 +820,16 @@ class StdioLanguageServer(LanguageServerInterface):
             try:
                 if self.is_running():
                     self._send_shutdown_in_thread()
-                self._safely_close_pipe(self._process.stdin)
+                self._safely_close_pipe(process.stdin)
             except Exception as e:
                 log.debug(f"Exception during graceful shutdown: {e}")
                 # Ignore errors here, we are proceeding to terminate anyway.
             # terminate the process
-            self._process.terminate(timeout=timeout)
+            process.terminate(timeout=timeout)
         finally:
             self._process = None
+            self._safely_close_pipe(process.stdout)
+            self._safely_close_pipe(process.stderr)
 
     @staticmethod
     def _safely_close_pipe(pipe: IO[AnyStr] | None) -> None:
@@ -838,17 +843,20 @@ class StdioLanguageServer(LanguageServerInterface):
     def _read_bytes_from_process(self, process: ManagedSubprocess[bytes], stream: IO[bytes], num_bytes: int) -> bytes:
         """Read exactly num_bytes from process stdout"""
         data = b""
+        empty_reads = 0
         while len(data) < num_bytes:
             chunk = stream.read(num_bytes - len(data))
             if not chunk:
-                if process.poll() is not None:
+                empty_reads += 1
+                if process.poll() is not None or empty_reads >= 50:
                     raise LanguageServerTerminatedException(
                         f"Process terminated while trying to read response (read {len(data)} of {num_bytes} bytes before termination)",
                         ls_id=self.ls_id,
                     )
-                # Process still running but no data available yet, retry after a short delay
+                # Process still running but no data available yet, retry briefly
                 time.sleep(0.01)
                 continue
+            empty_reads = 0
             data += chunk
         return data
 
@@ -857,14 +865,14 @@ class StdioLanguageServer(LanguageServerInterface):
         Continuously read from the language server process stdout and handle the messages
         invoking the registered response and notification handlers
         """
+        process = self._process
+        stdout = process.stdout if process else None
         exception: Exception | None = None
         try:
-            while self._process and self._process.stdout:
-                if self._process.poll() is not None:  # process has terminated
-                    break
-                line = self._process.stdout.readline()
+            while process is not None and stdout is not None:
+                line = stdout.readline()
                 if not line:
-                    continue
+                    break
                 try:
                     num_bytes = content_length(line)
                 except ValueError:
@@ -872,16 +880,19 @@ class StdioLanguageServer(LanguageServerInterface):
                 if num_bytes is None:
                     continue
                 while line and line.strip():
-                    line = self._process.stdout.readline()
+                    line = stdout.readline()
                 if not line:
-                    continue
-                body = self._read_bytes_from_process(self._process, self._process.stdout, num_bytes)
+                    break
+                body = self._read_bytes_from_process(process, stdout, num_bytes)
 
                 self._handle_body(body)
         except LanguageServerTerminatedException as e:
             exception = e
-        except (BrokenPipeError, ConnectionResetError) as e:
-            exception = LanguageServerTerminatedException("Language server process terminated while reading stdout", self.ls_id, cause=e)
+        except (BrokenPipeError, ConnectionResetError, ValueError, OSError) as e:
+            if not self._is_stopping:
+                exception = LanguageServerTerminatedException(
+                    "Language server process terminated while reading stdout", self.ls_id, cause=e
+                )
         except Exception as e:
             exception = LanguageServerTerminatedException(
                 "Unexpected error while reading stdout from language server process", self.ls_id, cause=e
@@ -897,19 +908,21 @@ class StdioLanguageServer(LanguageServerInterface):
         """
         Continuously read from the language server process stderr and log the messages
         """
+        process = self._process
+        stderr = process.stderr if process else None
         try:
-            while self._process and self._process.stderr:
-                if self._process.poll() is not None:
-                    # process has terminated
-                    break
-                line = self._process.stderr.readline()
+            while process is not None and stderr is not None:
+                line = stderr.readline()
                 if not line:
-                    continue
+                    break
                 line_str = line.decode(ENCODING, errors="replace").rstrip("\r\n")
                 if not line_str:
                     continue
                 level = self._determine_log_level(line_str)
                 log.log(level, line_str)
+        except (ValueError, OSError) as e:
+            if not self._is_stopping:
+                log.error("Error while reading stderr from language server process: %s", e, exc_info=e)
         except Exception as e:
             log.error("Error while reading stderr from language server process: %s", e, exc_info=e)
         if not self._is_stopping:
@@ -924,6 +937,8 @@ class StdioLanguageServer(LanguageServerInterface):
         process = self._process
         stdin = process.stdin if process else None
         if not stdin:
+            if "id" in payload and "method" in payload:
+                self._cancel_pending_requests(LanguageServerTerminatedException("Stdio server is not running", self.ls_id))
             return
         self._trace("solidlsp", "ls", payload)
         msg = create_message(payload)
@@ -1040,6 +1055,8 @@ class TCPLanguageServer(LanguageServerInterface):
     def _send_payload(self, payload: StringDict) -> None:
         sock = self._sock
         if sock is None:
+            if "id" in payload and "method" in payload:
+                self._cancel_pending_requests(LanguageServerTerminatedException("TCP server is not connected", self.ls_id))
             return
         self._trace("solidlsp", "ls", payload)
         data = b"".join(create_message(payload))

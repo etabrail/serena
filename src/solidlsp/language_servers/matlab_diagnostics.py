@@ -50,10 +50,12 @@ class MatlabEvidencePaths:
         *,
         snapshots: Mapping[str, SymbolSourceSnapshot] | None = None,
         rejected: Mapping[str, DroppedLocationReason] | None = None,
+        ignore_unsupported_files: bool = True,
     ) -> None:
         self._ls = ls
         self._snapshots = snapshots if snapshots is not None else {}
         self._rejected = rejected if rejected is not None else {}
+        self._ignore_unsupported_files = ignore_unsupported_files
         self._decisions: dict[str, _EvidencePathDecision] = {}
 
     def resolve(self, uri: str) -> _EvidencePathDecision:
@@ -68,7 +70,9 @@ class MatlabEvidencePaths:
             decision = rejection
         else:
             # decide previously unseen evidence through the existing project rules
-            _, path, reason = self._ls._normalize_workspace_file_uri(uri, require_exists=True)
+            _, path, reason = self._ls._normalize_workspace_file_uri(
+                uri, require_exists=True, ignore_unsupported_files=self._ignore_unsupported_files
+            )
             decision = MatlabEvidencePath(relative_path=path) if reason is None and path is not None else reason or "invalid_item"
 
         self._decisions[uri] = decision

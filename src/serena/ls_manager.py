@@ -119,6 +119,7 @@ class LanguageServerManager:
         """
         self._language_servers = language_servers
         self._language_server_factory = language_server_factory
+        self._project = project
         self._last_cache_save_time: float | None = None
         self._lock = threading.RLock()
         self._file_change_notifier = LanguageServerFileChangeNotifier(project, self)
@@ -259,7 +260,7 @@ class LanguageServerManager:
         with self._lock:
             ls: SolidLanguageServer | None = None
             if len(self._language_servers) > 1:
-                if os.path.isdir(relative_path):
+                if os.path.isdir(os.path.join(self._project.project_root, relative_path)):
                     raise ValueError(f"Expected a file path, but got a directory: {relative_path}")
                 ls = self._get_suitable_language_server(relative_path)
             if ls is None:

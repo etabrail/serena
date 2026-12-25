@@ -134,10 +134,14 @@ class MatlabAuthoritativeMutations(AuthoritativeMutations):
         directories = entries["directories"]
         if not isinstance(directories, list):
             raise cls._invalid("resources.directories must be an array")
+        directory_uris = cls._parse_directory_uris(directories)
+        directory_keys = {MatlabSourceTable.checked_file_key(uri) for uri in directory_uris}
+        if seen_file_keys & directory_keys:
+            raise cls._invalid("resources.files and resources.directories must not share the same path identity")
         return MutationPlanToken(
             plan_id=cls._non_blank(token["planId"], "planId"),
             edit_digest=cls._digest(token["editDigest"], "editDigest"),
-            resources=MutationResourceInventory(files=tuple(files), directories=cls._parse_directory_uris(directories)),
+            resources=MutationResourceInventory(files=tuple(files), directories=directory_uris),
         )
 
     @classmethod

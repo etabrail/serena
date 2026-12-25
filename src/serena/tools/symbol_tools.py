@@ -597,7 +597,7 @@ class GetDiagnosticsForSymbolTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         )
 
 
-class ReplaceSymbolBodyTool(EditingToolWithDiagnostics, EditApiMixin):
+class ReplaceSymbolBodyTool(EditingToolWithDiagnostics, ToolMarkerSymbolicEdit, EditApiMixin):
     """
     Replaces the full definition of a symbol using the language server backend.
     """
@@ -625,7 +625,7 @@ class ReplaceSymbolBodyTool(EditingToolWithDiagnostics, EditApiMixin):
             return diagnostics_context.format_result(result)
 
 
-class InsertAfterSymbolTool(EditingToolWithDiagnostics, EditApiMixin):
+class InsertAfterSymbolTool(EditingToolWithDiagnostics, ToolMarkerSymbolicEdit, EditApiMixin):
     """
     Inserts content after the end of the definition of a given symbol.
     """
@@ -650,7 +650,7 @@ class InsertAfterSymbolTool(EditingToolWithDiagnostics, EditApiMixin):
             return diagnostics_context.format_result(result)
 
 
-class InsertBeforeSymbolTool(EditingToolWithDiagnostics, EditApiMixin):
+class InsertBeforeSymbolTool(EditingToolWithDiagnostics, ToolMarkerSymbolicEdit, EditApiMixin):
     """
     Inserts content before the beginning of the definition of a given symbol.
     """

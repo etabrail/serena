@@ -97,10 +97,14 @@ class MatlabMutationPolicy:
             if source not in paths:
                 raise SolidLSPException("Invalid matlab/planMutation response: edit references a path outside the plan inventory.")
 
-        # refuse moving or deleting any configured workspace root, including an implicitly moved nested root
-        resolved_roots = {os.path.normcase(os.path.realpath(folder)) for folder in self._ls._get_configured_workspace_folders()}
-        if any(directory and os.path.normcase(os.path.realpath(path)) in resolved_roots for path, directory in paths.items()):
-            raise ValueError("Mutation refused. The operation would move or delete a workspace root.")
+        # refuse moving or deleting any configured workspace root, including an ancestor of a nested root
+        # or a rename destination targeting a workspace root
+        resolved_roots = [os.path.realpath(folder) for folder in self._ls._get_configured_workspace_folders()]
+        candidate_root_paths = list(paths.keys()) + [destination for _, destination in moves]
+        for candidate in candidate_root_paths:
+            resolved_candidate = os.path.realpath(candidate)
+            if any(self._ls._is_path_within_folder(root, resolved_candidate) for root in resolved_roots):
+                raise ValueError("Mutation refused. The operation would move or delete a workspace root.")
 
         # project each original entry through the ordered file and folder renames
         excluded: set[Path] = set()
@@ -165,7 +169,7 @@ class MatlabMutationPolicy:
 
         admitted: dict[str, str] = {}
         for uri in seen.values():
-            _, path, rejection = self._ls._normalize_workspace_file_uri(uri, require_exists=False)
+            _, path, rejection = self._ls._normalize_workspace_file_uri(uri, require_exists=False, ignore_unsupported_files=False)
             if rejection is None and path is not None:
                 admitted[uri] = path
         return reasons[code], admitted, len(uris) - len(admitted)

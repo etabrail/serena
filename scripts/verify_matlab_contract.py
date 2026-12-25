@@ -50,10 +50,7 @@ class _RepoSnapshot:
     clean: bool
     dirty_entries: tuple[str, ...]
     lockfile: bytes | str
-
-    @property
-    def lockfile_sha256(self) -> str | None:
-        return self.lockfile if isinstance(self.lockfile, str) else None
+    lockfile_sha256: str
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -191,8 +188,24 @@ def _sha256_file(path: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
-def _extended_windows_path(path: pathlib.Path) -> str:
-    text = str(path.resolve())
+def _is_reparse_link(path: pathlib.Path) -> bool:
+    if path.is_symlink():
+        return True
+    if sys.platform != "win32":
+        return False
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None:
+        return bool(isjunction(path))
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+    return bool(getattr(st, "st_reparse_tag", 0) == mount_tag)
+
+
+def _extended_windows_path(path: pathlib.Path, *, resolve: bool = False) -> str:
+    text = str(path.resolve()) if resolve else os.path.abspath(str(path))
     if os.name != "nt" or text.startswith("\\\\?\\"):
         return text
     if text.startswith("\\\\"):
@@ -202,9 +215,13 @@ def _extended_windows_path(path: pathlib.Path) -> str:
 
 def _remove_tree(path: pathlib.Path) -> None:
     """Remove a disposable directory tree, clearing read-only attributes and supporting long paths on Windows."""
+    if not os.path.lexists(path):
+        return
+    if _is_reparse_link(path):
+        raise OSError(f"Refusing to remove symbolic link or junction: {path}")
 
     def _retry_readonly(func: Callable[[str], object], target: str, exc: object) -> None:
-        if isinstance(exc, PermissionError) and not os.path.islink(target):
+        if isinstance(exc, PermissionError) and not _is_reparse_link(pathlib.Path(target)):
             mode = stat.S_IRWXU if os.path.isdir(target) else stat.S_IWRITE
             os.chmod(target, mode)
             func(target)
@@ -213,9 +230,19 @@ def _remove_tree(path: pathlib.Path) -> None:
             raise exc
         raise PermissionError(target)
 
-    if not path.exists():
-        return
-    shutil.rmtree(_extended_windows_path(path), onexc=_retry_readonly)
+    target_root = _extended_windows_path(path, resolve=False)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(target_root, onexc=_retry_readonly)
+    else:
+
+        def _retry_readonly_legacy(
+            func: Callable[[str], object],
+            target: str,
+            exc_info: tuple[type[BaseException], BaseException, object],
+        ) -> None:
+            _retry_readonly(func, target, exc_info[1])
+
+        shutil.rmtree(target_root, onerror=_retry_readonly_legacy)
 
 
 @contextlib.contextmanager
@@ -243,7 +270,7 @@ def _resolve_scratch_parent(serena_root: pathlib.Path, requested: pathlib.Path |
     )
     if ignored.returncode == 0:
         tmp_dir = serena_root / "tmp"
-        if tmp_dir.is_symlink() or (tmp_dir.exists() and not tmp_dir.is_dir()):
+        if _is_reparse_link(tmp_dir) or (tmp_dir.exists() and not tmp_dir.is_dir()):
             raise RuntimeError(f"Expected Serena's ignored tmp path to be a directory, not {tmp_dir}.")
         tmp_dir.mkdir(exist_ok=True)
         return tmp_dir
@@ -278,13 +305,20 @@ def _capture_repo_snapshot(repo_path: pathlib.Path, lockfile_rel_path: str, *, c
     lockfile_path = repo_path / lockfile_rel_path
     if not lockfile_path.is_file():
         raise RuntimeError(f"Required lockfile missing at {lockfile_path}.")
-    lockfile = lockfile_path.read_bytes() if compare_bytes else _sha256_file(lockfile_path)
+    if compare_bytes:
+        lockfile_bytes = lockfile_path.read_bytes()
+        lockfile: bytes | str = lockfile_bytes
+        lockfile_sha256 = hashlib.sha256(lockfile_bytes).hexdigest()
+    else:
+        lockfile_sha256 = _sha256_file(lockfile_path)
+        lockfile = lockfile_sha256
 
     return _RepoSnapshot(
         head=head,
         clean=len(dirty_entries) == 0,
         dirty_entries=dirty_entries,
         lockfile=lockfile,
+        lockfile_sha256=lockfile_sha256,
     )
 
 
@@ -520,9 +554,14 @@ def main(argv: list[str] | None = None) -> int:
             return fail(f"Server bundle build succeeded but expected artifact is missing at {bundle_path}.")
 
         # 3. Capture the tested bundle before starting the suite.
-        bundle_before = bundle_path.read_bytes() if args.compare_bytes else _sha256_file(bundle_path)
-        if isinstance(bundle_before, str):
-            record["bundle"]["sha256_before"] = bundle_before
+        if args.compare_bytes:
+            bundle_before_bytes = bundle_path.read_bytes()
+            bundle_before: bytes | str = bundle_before_bytes
+            bundle_sha_before = hashlib.sha256(bundle_before_bytes).hexdigest()
+        else:
+            bundle_sha_before = _sha256_file(bundle_path)
+            bundle_before = bundle_sha_before
+        record["bundle"]["sha256_before"] = bundle_sha_before
         print(f"Built bundle:                    {bundle_path}")
 
         # 4. Build disposable test harnesses (when in split mode) and execute all required paired tests.
@@ -624,9 +663,14 @@ def main(argv: list[str] | None = None) -> int:
 
         if not bundle_path.is_file():
             return fail(f"Built bundle disappeared during test execution: {bundle_path}")
-        bundle_after = bundle_path.read_bytes() if args.compare_bytes else _sha256_file(bundle_path)
-        if isinstance(bundle_after, str):
-            record["bundle"]["sha256_after"] = bundle_after
+        if args.compare_bytes:
+            bundle_after_bytes = bundle_path.read_bytes()
+            bundle_after: bytes | str = bundle_after_bytes
+            bundle_sha_after = hashlib.sha256(bundle_after_bytes).hexdigest()
+        else:
+            bundle_sha_after = _sha256_file(bundle_path)
+            bundle_after = bundle_sha_after
+        record["bundle"]["sha256_after"] = bundle_sha_after
         record["bundle"]["unchanged"] = bundle_after == bundle_before
         if args.compare_bytes:
             record["serena"]["uv_lock_unchanged"] = serena_after.lockfile == serena_before.lockfile

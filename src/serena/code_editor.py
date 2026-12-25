@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -58,9 +59,10 @@ from solidlsp.symbol_source import (
 from .ls_manager import LanguageServerFileChangeEvent
 from .project import Project
 from .util.file_proxy import FileProxy
-from .util.file_system import normalize_platform_path, write_bytes_atomic, write_file_atomic
+from .util.file_system import is_symlink_or_junction, normalize_platform_path, write_bytes_atomic, write_file_atomic
 
 log = logging.getLogger(__name__)
+_WINDOWS_RESERVED_DEVICE_NAME_RE = re.compile(r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", re.IGNORECASE)
 TSymbol = TypeVar("TSymbol", bound=Symbol)
 
 
@@ -631,8 +633,12 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         forbid_root_itself: bool = False,
         forbid_symlink: bool = False,
     ) -> str:
-        if forbid_symlink and os.path.islink(abs_path):
+        if forbid_symlink and is_symlink_or_junction(abs_path):
             raise ValueError(f"Refusing workspace mutation on symbolic link: {abs_path!r}")
+        if sys.platform == "win32":
+            base_name = os.path.basename(abs_path.rstrip("\\/"))
+            if _WINDOWS_RESERVED_DEVICE_NAME_RE.match(base_name):
+                raise ValueError(f"Refusing workspace mutation on reserved Windows device name: {abs_path!r}")
         # Check every existing ancestor component for symlink/reparse substitution
         real_path = os.path.realpath(abs_path)
         parent_dir = os.path.dirname(abs_path) or abs_path
@@ -643,11 +649,10 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         if not (target_contained and parent_contained):
             raise ValueError(f"WorkspaceEdit path {abs_path!r} (resolved {real_path!r}) escapes allowed workspace roots {allowed_roots!r}")
 
-        # Reject deleting/renaming ANY allowed root (including nested additional roots like P/lib inside P!)
+        # Reject deleting/renaming ANY allowed root OR any ancestor containing a nested workspace root
         if forbid_root_itself:
-            norm_real = os.path.normcase(real_path)
             for root in allowed_roots:
-                if norm_real == os.path.normcase(root):
+                if self._is_within_root(root, real_path):
                     raise ValueError(f"Refusing to delete or rename workspace root directory: {abs_path!r}")
 
         # Bind the parent directory to its canonical real path while preserving the requested
@@ -852,23 +857,24 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
     def _collect_descendant_file_paths_lexical(dir_path: str) -> list[str]:
         """Collects lexical absolute paths of descendant entries without following symlinks; raises on walk errors."""
         paths: list[str] = []
-        if not os.path.isdir(dir_path) or os.path.islink(dir_path):
+        if not os.path.isdir(dir_path) or is_symlink_or_junction(dir_path):
             return paths
 
         def _raise_walk_error(err: OSError) -> None:
             raise err
 
-        for root, _dirs, files in os.walk(dir_path, followlinks=False, onerror=_raise_walk_error):
+        for root, dirs, files in os.walk(dir_path, followlinks=False, onerror=_raise_walk_error):
+            dirs[:] = [d for d in dirs if not is_symlink_or_junction(os.path.join(root, d))]
             for fname in sorted(files):
                 paths.append(os.path.abspath(os.path.join(root, fname)))
         return paths
 
     @staticmethod
     def _exact_case_lexists(lex_path: str, *, _dir_cache: dict[str, set[str]] | None = None) -> bool:
-        """Full multi-component case-exact existence check (catches ancestor case-only renames on Windows)."""
+        """Full multi-component case-exact existence check (catches ancestor case-only renames on Windows and macOS)."""
         if not os.path.lexists(lex_path):
             return False
-        if sys.platform != "win32":
+        if sys.platform not in ("win32", "darwin"):
             return True
         abs_path = os.path.abspath(lex_path)
         drive, tail = os.path.splitdrive(abs_path)
@@ -892,12 +898,12 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
     @staticmethod
     def _resolve_actual_on_disk_casing(lex_path: str, *, preserve_basename: bool = False) -> str:
         """
-        Resolves the actual on-disk casing for every existing path component on Windows
+        Resolves the actual on-disk casing for every existing path component on Windows and macOS
         (stopping at the first absent component, or preserving the final basename verbatim
         when ``preserve_basename=True`` for case-only rename destinations).
         """
         abs_path = os.path.abspath(lex_path)
-        if sys.platform != "win32":
+        if sys.platform not in ("win32", "darwin"):
             return abs_path
         if preserve_basename:
             parent, base = os.path.split(abs_path)
@@ -931,7 +937,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
     ) -> Literal["absent", "file", "dir"]:
         if not cls._exact_case_lexists(lex_path, _dir_cache=_dir_cache):
             return "absent"
-        return "dir" if (os.path.isdir(lex_path) and not os.path.islink(lex_path)) else "file"
+        return "dir" if (os.path.isdir(lex_path) and not is_symlink_or_junction(lex_path)) else "file"
 
     @classmethod
     def _derive_final_state_events(
@@ -980,7 +986,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
     def _restore_file_bytes_if_changed(target_path: str, orig_bytes: bytes) -> None:
         """State-aware file restore: skips rewriting when current disk bytes already equal ``orig_bytes``."""
         try:
-            if os.path.isfile(target_path) and not os.path.islink(target_path) and Path(target_path).read_bytes() == orig_bytes:
+            if os.path.isfile(target_path) and not is_symlink_or_junction(target_path) and Path(target_path).read_bytes() == orig_bytes:
                 return
         except OSError:
             pass
@@ -1108,7 +1114,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             if dir_norm in materialized_disk_dirs:
                 return
             materialized_disk_dirs.add(dir_norm)
-            if not os.path.isdir(dir_abs) or os.path.islink(dir_abs):
+            if not os.path.isdir(dir_abs) or is_symlink_or_junction(dir_abs):
                 return
             if dir_norm not in sim_state:
                 sim_state[dir_norm] = ("dir", None, True)
@@ -1130,7 +1136,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                     f_abs = os.path.join(walk_root, fname)
                     f_norm = _sim_norm(f_abs)
                     if f_norm not in sim_state:
-                        if not os.path.islink(f_abs) and os.path.isfile(f_abs):
+                        if not is_symlink_or_junction(f_abs) and os.path.isfile(f_abs):
                             raw_bytes = Path(f_abs).read_bytes()
                             _record_initial_disk_file(f_abs, raw_bytes)
                             sim_state[f_norm] = ("file", raw_bytes, True)
@@ -1157,11 +1163,11 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 cur = parent
             if not os.path.lexists(abs_path):
                 return ("absent", None, False)
-            if os.path.isdir(abs_path) and not os.path.islink(abs_path):
+            if os.path.isdir(abs_path) and not is_symlink_or_junction(abs_path):
                 entry: tuple[Literal["absent", "file", "dir"], bytes | None, bool] = ("dir", None, True)
                 sim_state[norm] = entry
                 return entry
-            raw = Path(abs_path).read_bytes() if (not os.path.islink(abs_path) and os.path.isfile(abs_path)) else None
+            raw = Path(abs_path).read_bytes() if (not is_symlink_or_junction(abs_path) and os.path.isfile(abs_path)) else None
             if raw is not None:
                 _record_initial_disk_file(abs_path, raw)
             entry = ("file", raw, True)
@@ -1284,6 +1290,30 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                         for k, (k_kind, k_bytes, k_from_disk) in sim_state.items():
                             if k.startswith(old_pfx) and k_kind == "file" and k_from_disk and k_bytes is not None:
                                 required_existing_file_norms.add(k)
+                    if old_norm != new_norm:
+                        if old_kind == "dir":
+                            old_pfx = old_norm.rstrip(os.sep) + os.sep
+                            new_pfx = new_norm.rstrip(os.sep) + os.sep
+                            moved_case: list[tuple[str, tuple[Literal["absent", "file", "dir"], bytes | None, bool]]] = []
+                            for k in list(sim_state.keys()):
+                                if k == old_norm or k.startswith(old_pfx):
+                                    k_kind, k_bytes, _k_from_disk = sim_state[k]
+                                    if k_kind != "absent":
+                                        rel = k[len(old_pfx) :] if k.startswith(old_pfx) else ""
+                                        dest_k = new_norm if k == old_norm else (new_pfx + rel)
+                                        moved_case.append((dest_k, (k_kind, k_bytes, False)))
+                                        if dest_k not in display_paths_by_norm:
+                                            display_paths_by_norm[dest_k] = (
+                                                new_canonical if k == old_norm else os.path.join(new_canonical, rel)
+                                            )
+                                    sim_state[k] = ("absent", None, False)
+                            materialized_disk_dirs.add(old_norm)
+                            materialized_disk_dirs.add(new_norm)
+                            for dest_k, dest_val in moved_case:
+                                sim_state[dest_k] = dest_val
+                        else:
+                            sim_state[old_norm] = ("absent", None, False)
+                            sim_state[new_norm] = ("file", old_bytes, False)
                     continue
 
                 if old_kind == "dir" and new_norm.startswith(old_norm.rstrip(os.sep) + os.sep):
@@ -1398,7 +1428,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 exact_paths.append(op.abs_path)
             elif isinstance(op, self._ParsedDeleteFile):
                 exact_paths.append(op.abs_path)
-                if op.recursive or (os.path.isdir(op.abs_path) and not os.path.islink(op.abs_path)):
+                if op.recursive or (os.path.isdir(op.abs_path) and not is_symlink_or_junction(op.abs_path)):
                     dir_prefixes.append(op.abs_path)
             elif isinstance(op, self._ParsedRenameFile):
                 exact_paths.append(op.old_abs_path)
@@ -1461,29 +1491,27 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 preserve_uniform_eol=preserve_uniform_eol,
             )
 
-            # Enforce complete resource-inventory coverage for every existing file touched by a hash-bound plan
+            # Enforce complete resource-inventory coverage and pre-write hash verification
+            # BEFORE modifying any byte on disk for EVERY hash-bound plan (including MutationPlan).
             if expected_hashes_by_norm is not None:
                 missing_hashes = sim_result.required_existing_file_norms - set(expected_hashes_by_norm.keys())
                 if missing_hashes:
                     raise ValueError(
                         f"Pre-write verification failed: planToken.resources.files is missing {len(missing_hashes)} touched file(s)."
                     )
-                if not isinstance(plan, MutationPlan):
-                    for norm, expected_sha in expected_hashes_by_norm.items():
-                        if norm in sim_result.initial_disk_bytes:
-                            actual_bytes = sim_result.initial_disk_bytes[norm][1]
-                        else:
-                            path_to_check = expected_paths_by_norm[norm]
-                            if not os.path.isfile(path_to_check) or os.path.islink(path_to_check):
-                                raise ValueError(
-                                    f"Pre-write verification failed: expected file {path_to_check!r} no longer exists on disk."
-                                )
-                            actual_bytes = Path(path_to_check).read_bytes()
-                        if hashlib.sha256(actual_bytes).hexdigest() != expected_sha:
-                            raise ValueError(
-                                f"Pre-write content hash mismatch for {expected_paths_by_norm[norm]!r}; "
-                                "file changed externally, aborting without modifying disk."
-                            )
+                for norm, expected_sha in expected_hashes_by_norm.items():
+                    if norm in sim_result.initial_disk_bytes:
+                        actual_bytes = sim_result.initial_disk_bytes[norm][1]
+                    else:
+                        path_to_check = expected_paths_by_norm[norm]
+                        if not os.path.isfile(path_to_check) or is_symlink_or_junction(path_to_check):
+                            raise ValueError(f"Pre-write verification failed: expected file {path_to_check!r} no longer exists on disk.")
+                        actual_bytes = Path(path_to_check).read_bytes()
+                    if hashlib.sha256(actual_bytes).hexdigest() != expected_sha:
+                        raise ValueError(
+                            f"Pre-write content hash mismatch for {expected_paths_by_norm[norm]!r}; "
+                            "file changed externally, aborting without modifying disk."
+                        )
 
             # Active expected-current SHA-256 map: every mutation verifies against the current expected
             # digest (never suppressing later checks) and updates the expected digest after transaction-
@@ -1588,7 +1616,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                             else op.edits
                         )
                         new_bytes = self._apply_text_edits_to_raw_bytes(orig_bytes, edits_to_apply, strip_utf8_bom=strip_bom_policy)
-                        _record_initial_path(target_path)
+                        target_path = _record_initial_path(target_path)
                         # Install state-aware rollback BEFORE atomic write (immune to BaseException after syscall,
                         # and skips no-op rewrite if the write failed before modifying disk).
                         rollback_actions.append(lambda p=target_path, b=orig_bytes: self._restore_file_bytes_if_changed(p, b))
@@ -1605,13 +1633,13 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                             if op.ignore_if_not_exists:
                                 continue
                             raise FileNotFoundError(f"DeleteFile target does not exist: {target_path!r}")
-                        if os.path.islink(target_path):
+                        if is_symlink_or_junction(target_path):
                             raise ValueError(f"Refusing to delete symbolic link: {target_path!r}")
 
                         if os.path.isdir(target_path):
                             desc_paths = self._collect_descendant_file_paths_lexical(target_path)
                             for dp in desc_paths:
-                                if not os.path.islink(dp) and os.path.isfile(dp):
+                                if not is_symlink_or_junction(dp) and os.path.isfile(dp):
                                     _verify_file_bytes(dp, Path(dp).read_bytes())
                             for dp in desc_paths:
                                 _record_initial_path(dp)
@@ -1676,8 +1704,8 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                             if (
                                 os.path.samefile(old_parent, new_parent)
                                 and old_base.casefold() == new_base.casefold()
-                                and not os.path.islink(old_path)
-                                and not os.path.islink(new_path_target)
+                                and not is_symlink_or_junction(old_path)
+                                and not is_symlink_or_junction(new_path_target)
                             ):
                                 new_path = new_path_target
                                 is_dir_rename = os.path.isdir(old_path)
@@ -1688,7 +1716,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                                     verified_file_sha = _verify_file_bytes(old_path, Path(old_path).read_bytes())
                                 elif is_dir_rename:
                                     for dp in old_desc_paths:
-                                        if not os.path.islink(dp) and os.path.isfile(dp):
+                                        if not is_symlink_or_junction(dp) and os.path.isfile(dp):
                                             dp_sha = _verify_file_bytes(dp, Path(dp).read_bytes())
                                             verified_desc_shas.append((os.path.relpath(dp, old_path), dp_sha))
 
@@ -1786,7 +1814,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                             if os.path.isdir(existing_new_path):
                                 new_existing_descs = self._collect_descendant_file_paths_lexical(existing_new_path)
                                 for dp in new_existing_descs:
-                                    if not os.path.islink(dp) and os.path.isfile(dp):
+                                    if not is_symlink_or_junction(dp) and os.path.isfile(dp):
                                         _verify_file_bytes(dp, Path(dp).read_bytes())
                                 for dp in new_existing_descs:
                                     _record_initial_path(dp)
@@ -1819,7 +1847,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                             verified_file_sha = _verify_file_bytes(old_path, Path(old_path).read_bytes())
                         elif is_dir_rename:
                             for dp in old_desc_paths:
-                                if not os.path.islink(dp) and os.path.isfile(dp):
+                                if not is_symlink_or_junction(dp) and os.path.isfile(dp):
                                     dp_sha = _verify_file_bytes(dp, Path(dp).read_bytes())
                                     verified_desc_shas.append((os.path.relpath(dp, old_path), dp_sha))
 
@@ -2433,7 +2461,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
 
         diff = self._unified_diff_bytes(relative_path, orig_bytes, updated_bytes)
         if dry_run:
-            if not os.path.isfile(canonical_path) or os.path.islink(canonical_path):
+            if not os.path.isfile(canonical_path) or is_symlink_or_junction(canonical_path):
                 raise ValueError(f"Pre-write verification failed: {relative_path!r} changed or disappeared during formatting.")
             if hashlib.sha256(Path(canonical_path).read_bytes()).hexdigest() != orig_sha:
                 raise ValueError(f"Pre-write content hash mismatch for {relative_path!r}; file changed externally during formatting.")
@@ -2580,7 +2608,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             self._assert_not_ignored_in_project(materialized_path, is_file=True)
 
         # verify anchor target has not changed on disk during codeAction/resolve before returning dry-run or committing
-        if not os.path.isfile(canonical_target) or os.path.islink(canonical_target):
+        if not os.path.isfile(canonical_target) or is_symlink_or_junction(canonical_target):
             raise ValueError(f"Pre-write verification failed: {relative_path!r} changed or disappeared during code action resolution.")
         if hashlib.sha256(Path(canonical_target).read_bytes()).hexdigest() != initial_target_sha:
             raise ValueError(

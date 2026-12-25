@@ -20,6 +20,7 @@ from enum import Enum
 from logging import Logger
 from typing import TYPE_CHECKING, Optional, TypeVar, cast
 
+import jinja2
 import requests
 import webview
 from sensai.util import logging
@@ -1141,17 +1142,28 @@ class SerenaAgent:
         close_tag = f"</{tag}>"
         return f"{open_tag}\n{text.strip()}\n{close_tag}"
 
-    def _render_prompt(self, prompt_template: str, tag: str | None = None, tag_name_attr: str | None = None) -> str:
+    def _render_prompt(
+        self,
+        prompt_template: str,
+        tag: str | None = None,
+        tag_name_attr: str | None = None,
+        *,
+        allow_embed_memory: bool = True,
+    ) -> str:
         """
         Renders the given prompt template, providing the necessary variables and functions
 
         :param prompt_template: the template text (jinja2) to render
         :param tag: if not None, wraps the rendered prompt text in a tag
         :param tag_name_attr: for the case where tag is not None, specifies the value of the "name" attribute of the tag
+        :param allow_embed_memory: whether ``embed_memory`` may read project/global memories
         :return: the rendered prompt
         """
 
         def embed_memory(memory_name: str) -> str:
+            if not allow_embed_memory or not self.is_tool_function_available(ReadMemoryTool):
+                log.warning("Refused embed_memory('%s') because memory embedding is disabled or unavailable", memory_name)
+                return ""
             try:
                 memory_manager = self._get_memory_manager()
                 return self._format_prompt_tag(memory_manager.load_memory(memory_name), tag="memory", tag_name_attr=memory_name)
@@ -1159,14 +1171,18 @@ class SerenaAgent:
                 log.error("Tried to embed memory '%s' but failed to load it: %s", memory_name, e)
                 return ""
 
-        template = JinjaTemplate(prompt_template)
         prompt_params = self._get_prompt_params()
-        text = template.render(
-            available_tools=prompt_params.available_tools,
-            available_markers=prompt_params.available_markers,
-            tool_names=prompt_params.tool_names_mapping,
-            embed_memory=embed_memory,
-        )
+        try:
+            template = JinjaTemplate(prompt_template)
+            text = template.render(
+                available_tools=prompt_params.available_tools,
+                available_markers=prompt_params.available_markers,
+                tool_names=prompt_params.tool_names_mapping,
+                embed_memory=embed_memory,
+            )
+        except jinja2.TemplateError as e:
+            log.warning("Failed to render prompt template as Jinja (%s); falling back to literal text", e)
+            text = prompt_template
 
         if tag is not None:
             text = self._format_prompt_tag(text, tag=tag, tag_name_attr=tag_name_attr)
@@ -1308,9 +1324,17 @@ class SerenaAgent:
                     msg += self._render_prompt(mode.prompt, tag="mode", tag_name_attr=mode.name) + "\n"
             self._project_prompt_status.mark_mode_prompts_as_provided(session_id)
 
-            # add the project's prompt (if any)
+            # add the project's prompt (if any); untrusted projects are treated as plain text
+            # so attacker-controlled project.yml templates cannot invoke embed_memory()
             if proj.project_config.initial_prompt:
-                msg += "\n" + self._render_prompt(proj.project_config.initial_prompt, tag="project-instructions")
+                if proj.is_trusted():
+                    msg += "\n" + self._render_prompt(
+                        proj.project_config.initial_prompt,
+                        tag="project-instructions",
+                        allow_embed_memory=include_memories,
+                    )
+                else:
+                    msg += "\n" + self._format_prompt_tag(proj.project_config.initial_prompt, tag="project-instructions")
 
             # when the REPL is active, add information on available facades if the agent is not in single-project mode
             # (for single-project mode where the facades can't change, they are provided in the tool's description)
@@ -1509,24 +1533,30 @@ class SerenaAgent:
         # for the session. With the REPL interface, the backend can be switched, as all backend-dependent state
         # (background modes, REPL facades, prompt parameters, the project's language backend initialisation) is
         # recomputed upon activation.
-        project_backend = project.project_config.language_backend
-        if project_backend is not None and project_backend != self._language_backend:
-            if self._agent_interface.is_tools():
-                raise ValueError(
-                    f"Cannot activate project '{project.project_name}': it requires the {project_backend} backend, "
-                    f"but this session was initialized with {self._language_backend}. "
-                    f"Workarounds: (1) Use project activation at startup via the --project flag, "
-                    f"(2) Configure one MCP server per backend in your client, (3) use the REPL interface."
-                )
-            log.info(f"Switching language backend from {self._language_backend} to {project_backend} for project '{project.project_name}'")
-            self._language_backend = project_backend
+        desired_backend = self.serena_config.determine_language_backend(project.project_config)
+        if desired_backend != self._language_backend and self._agent_interface.is_tools():
+            raise ValueError(
+                f"Cannot activate project '{project.project_name}': it requires the {desired_backend} backend, "
+                f"but this session was initialized with {self._language_backend}. "
+                f"Workarounds: (1) Use project activation at startup via the --project flag, "
+                f"(2) Configure one MCP server per backend in your client, (3) use the REPL interface."
+            )
 
-        # shut down the previously active project to release its language server processes
-        if self._active_project is not None:
-            log.info(f"Shutting down previously active project '{self._active_project.project_name}' before switching")
-            self._active_project.shutdown()
+        # detach and shut down the previously active project under its EXISTING backend before switching
+        with self._prompt_lock:
+            previous_project = self._active_project
+            if previous_project is not None:
+                self._active_project = None
+        if previous_project is not None:
+            log.info(f"Shutting down previously active project '{previous_project.project_name}' before switching")
+            previous_project.shutdown()
 
         with self._prompt_lock:
+            if desired_backend != self._language_backend:
+                log.info(
+                    f"Switching language backend from {self._language_backend} to {desired_backend} for project '{project.project_name}'"
+                )
+                self._language_backend = desired_backend
             self._active_project = project
             project.set_agent(self)
 

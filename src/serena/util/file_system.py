@@ -2,10 +2,12 @@
 
 import logging
 import os
+import posixpath
 import re
 import stat
 import sys
 import tempfile
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
@@ -18,6 +20,7 @@ from pathspec import PathSpec
 from sensai.util.logging import LogTime
 
 log = logging.getLogger(__name__)
+_UMASK_LOCK = threading.Lock()
 
 
 def normalize_platform_path(path: str) -> str:
@@ -80,20 +83,26 @@ def write_bytes_atomic(path: str, data: bytes, *, forbid_symlink: bool = False) 
     Write raw ``data`` bytes to ``path`` atomically via temp file + ``os.replace``,
     preserving existing file permissions and retrying brief Windows sharing violations.
     """
-    if forbid_symlink and os.path.islink(path):
+    abs_path = os.path.abspath(path)
+    if forbid_symlink and is_symlink_or_junction(abs_path):
         raise ValueError(f"Refusing atomic byte write to symbolic link: {path!r}")
-    path = os.path.realpath(path)
-    target_dir = os.path.dirname(path) or "."
+    target_path = os.path.realpath(abs_path)
+    if forbid_symlink and is_symlink_or_junction(target_path):
+        raise ValueError(f"Refusing atomic byte write to symbolic link: {path!r}")
     try:
-        existing_mode: int | None = stat.S_IMODE(os.stat(path).st_mode)
+        st = os.lstat(target_path) if forbid_symlink else os.stat(target_path)
+        existing_mode: int | None = stat.S_IMODE(st.st_mode)
     except FileNotFoundError:
         existing_mode = None
-    fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=os.path.basename(path) + ".", suffix=".tmp")
+    target_dir = os.path.dirname(target_path) or "."
+    fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=os.path.basename(target_path) + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
         os.chmod(tmp_path, existing_mode if existing_mode is not None else _new_file_mode())
-        _replace_with_retry(tmp_path, path)
+        if forbid_symlink and (is_symlink_or_junction(abs_path) or is_symlink_or_junction(target_path)):
+            raise ValueError(f"Refusing atomic byte write to symbolic link: {path!r}")
+        _replace_with_retry(tmp_path, target_path)
     except BaseException:
         try:
             os.unlink(tmp_path)
@@ -104,11 +113,12 @@ def write_bytes_atomic(path: str, data: bytes, *, forbid_symlink: bool = False) 
 
 def _new_file_mode() -> int:
     """The mode a plain ``open(path, "w")`` would give a brand-new file: 0o666 masked by the
-    process umask. Reading the umask requires setting it, so the previous value is restored
-    immediately after.
+    process umask. Serialized under a lock and probing with 0o077 so concurrent threads never
+    observe a temporarily loosened umask.
     """
-    current_umask = os.umask(0o022)
-    os.umask(current_umask)
+    with _UMASK_LOCK:
+        current_umask = os.umask(0o077)
+        os.umask(current_umask)
     return 0o666 & ~current_umask
 
 
@@ -157,6 +167,8 @@ def scan_directory(
     relative_to: str | None = None,
     is_ignored_dir: Callable[[str], bool] | None = None,
     is_ignored_file: Callable[[str], bool] | None = None,
+    *,
+    follow_symlinks: bool = False,
 ) -> ScanResult:
     """
     :param path: the path to scan
@@ -164,6 +176,7 @@ def scan_directory(
     :param relative_to: the path to which the results should be relative to; if None, provide absolute paths
     :param is_ignored_dir: a function with which to determine whether the given directory (abs. path) shall be ignored
     :param is_ignored_file: a function with which to determine whether the given file (abs. path) shall be ignored
+    :param follow_symlinks: whether to follow symbolic links and NTFS junctions
     :return: the list of directories and files
     """
     if is_ignored_file is None:
@@ -181,6 +194,8 @@ def scan_directory(
         with os.scandir(abs_path) as entries:
             for entry in entries:
                 try:
+                    if not follow_symlinks and is_symlink_or_junction(entry):
+                        continue
                     entry_path = entry.path
 
                     if rel_base:
@@ -192,10 +207,10 @@ def scan_directory(
                     else:
                         result_path = entry_path
 
-                    if entry.is_file():
+                    if entry.is_file(follow_symlinks=follow_symlinks):
                         if not is_ignored_file(entry_path):
                             files.append(result_path)
-                    elif entry.is_dir():
+                    elif entry.is_dir(follow_symlinks=follow_symlinks):
                         if not is_ignored_dir(entry_path):
                             directories.append(result_path)
                             if recursive:
@@ -205,6 +220,7 @@ def scan_directory(
                                     relative_to=relative_to,
                                     is_ignored_dir=is_ignored_dir,
                                     is_ignored_file=is_ignored_file,
+                                    follow_symlinks=follow_symlinks,
                                 )
                                 files.extend(sub_result.files)
                                 directories.extend(sub_result.directories)
@@ -405,6 +421,8 @@ class GitignoreParser:
                 return
             for entry in entries:
                 try:
+                    if not follow_symlinks and is_symlink_or_junction(entry):
+                        continue
                     if entry.is_dir(follow_symlinks=follow_symlinks):
                         queue.append(entry.path)
                     elif entry.is_file(follow_symlinks=follow_symlinks) and entry.name == ".gitignore":
@@ -565,16 +583,22 @@ class GitignoreParser:
         else:
             rel_path = path
 
-        # Ignore paths inside .git
-        rel_path_first_path = Path(rel_path).parts[0]
-        if rel_path_first_path == ".git":
+        # Normalize path separators and collapse redundant `.`, `..`, and `//` segments
+        raw_posix = rel_path.replace("\\", "/")
+        had_trailing_slash = raw_posix.endswith("/")
+        normalized_rel = posixpath.normpath(raw_posix).lstrip("/")
+        if normalized_rel in {"", "."}:
+            return False
+        if normalized_rel == ".." or normalized_rel.startswith("../"):
+            log.info("Ignoring path '%s' which is outside of the repository root", path)
             return True
 
-        abs_path = os.path.join(self.repo_root, rel_path)
+        # Ignore paths inside .git
+        if normalized_rel.split("/", 1)[0] == ".git":
+            return True
 
-        # Normalize path separators
-        rel_path = rel_path.replace(os.sep, "/")
-
+        abs_path = os.path.join(self.repo_root, normalized_rel)
+        rel_path = normalized_rel + ("/" if had_trailing_slash else "")
         if os.path.exists(abs_path) and os.path.isdir(abs_path) and not rel_path.endswith("/"):
             rel_path = rel_path + "/"
 
@@ -617,10 +641,17 @@ def match_path(relative_path: str, path_spec: PathSpec, root_path: str = "", is_
         an `os.path.isdir` call. `None` determines it from the filesystem.
     :return:
     """
-    if str(relative_path) in {"", "."}:
+    raw_str = str(relative_path)
+    if raw_str in {"", "."}:
         return False
 
-    normalized_path = str(relative_path).replace(os.path.sep, "/")
+    posix_raw = raw_str.replace("\\", "/")
+    had_trailing_slash = posix_raw.endswith("/")
+    normalized_path = posixpath.normpath(posix_raw)
+    if normalized_path in {"", ".", "/"}:
+        return False
+    if had_trailing_slash and not normalized_path.endswith("/"):
+        normalized_path = normalized_path + "/"
 
     # We can have patterns like /src/..., which would only match corresponding paths from the repo root
     # Unfortunately, pathspec can't know whether a relative path is relative to the repo root or not,

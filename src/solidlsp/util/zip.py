@@ -3,9 +3,11 @@
 import fnmatch
 import logging
 import os
+import shutil
+import stat
 import sys
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Optional
 
 log = logging.getLogger(__name__)
@@ -89,22 +91,40 @@ class SafeZipExtractor:
         :param member: ZipInfo object representing the file
         """
         try:
-            target_path = self.extract_dir / member.filename
+            # Reject symbolic links stored in ZIP archives
+            if stat.S_ISLNK(member.external_attr >> 16):
+                raise ValueError(f"Refusing to extract symbolic link member: {member.filename!r}")
 
-            # Ensure directory structure exists
-            target_path.parent.mkdir(parents=True, exist_ok=True)
+            normalized_name = member.filename.replace("\\", "/")
+            pure_member = PurePath(normalized_name)
+            if not normalized_name or normalized_name.startswith("/") or pure_member.drive or pure_member.root or ".." in pure_member.parts:
+                raise ValueError(f"Unsafe archive member path: {member.filename!r}")
+
+            extract_root = self.extract_dir.resolve()
+            target_path = (extract_root / pure_member).resolve()
+            if os.path.commonpath([os.path.normcase(str(extract_root)), os.path.normcase(str(target_path))]) != os.path.normcase(
+                str(extract_root)
+            ):
+                raise ValueError(f"Archive member escapes extraction directory: {member.filename!r}")
 
             # Handle long paths on Windows
             final_path = self._normalize_path(target_path)
 
-            # Extract file
+            if member.is_dir():
+                final_path.mkdir(parents=True, exist_ok=True)
+                return
+
+            # Ensure directory structure exists
+            self._normalize_path(target_path.parent).mkdir(parents=True, exist_ok=True)
+
+            # Extract file by streaming
             with zip_ref.open(member) as source, open(final_path, "wb") as target:
-                target.write(source.read())
+                shutil.copyfileobj(source, target)
 
             # stdlib zipfile does not restore Unix permission bits on extraction; tracked
             # upstream at https://github.com/python/cpython/pull/150061
             if os.name == "posix":
-                unix_mode = member.external_attr >> 16
+                unix_mode = (member.external_attr >> 16) & 0o777
                 if unix_mode:
                     os.chmod(final_path, unix_mode)
 
@@ -123,7 +143,12 @@ class SafeZipExtractor:
         :return: Normalized path
         """
         if sys.platform.startswith("win"):
-            return Path(rf"\\?\{os.path.abspath(path)}")
+            abs_path = os.path.abspath(path)
+            if abs_path.startswith("\\\\?\\"):
+                return Path(abs_path)
+            if abs_path.startswith("\\\\"):
+                return Path(f"\\\\?\\UNC\\{abs_path[2:]}")
+            return Path(f"\\\\?\\{abs_path}")
         return path
 
 

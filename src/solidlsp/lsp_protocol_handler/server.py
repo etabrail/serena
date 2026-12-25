@@ -157,10 +157,9 @@ class MessageType:
 
 def content_length(line: bytes) -> int | None:
     if line.startswith(b"Content-Length: "):
-        _, value = line.split(b"Content-Length: ")
+        _, value = line.split(b"Content-Length: ", 1)
         value = value.strip()
-        try:
-            return int(value)
-        except ValueError:
+        if not value.isdigit():
             raise ValueError(f"Invalid Content-Length header: {value!r}")
+        return int(value)
     return None

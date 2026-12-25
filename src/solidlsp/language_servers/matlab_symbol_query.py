@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from solidlsp import ls_types
 from solidlsp.language_servers.matlab_diagnostics import MatlabFileDiagnostics
-from solidlsp.language_servers.matlab_navigation_files import validate_lsp_range
+from solidlsp.language_servers.matlab_navigation_files import parse_range, range_within, validate_lsp_range
 from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls import CatalogSymbolRecord, SymbolQuery, SymbolQueryCoverage, SymbolQueryFile, SymbolQueryResult
@@ -210,11 +210,9 @@ class MatlabSymbolQuery:
                 raise ValueError(f"Path {scope_abs_path} is outside of configured workspaces or traverses a symlink/junction.")
             ls.PathWorkspaceStatus.from_abs_resolved_path(pathlib.Path(scope_abs_path).resolve(), ls).check_within_workspace_or_raise()
         else:
-            if query.scope_kind == "file":
-                if matched_folder is None:
-                    raise ValueError(f"Path {scope_abs_path} is outside of configured workspaces.")
-            else:
-                ls.PathWorkspaceStatus.from_abs_resolved_path(pathlib.Path(scope_abs_path).resolve(), ls).check_within_workspace_or_raise()
+            if matched_folder is None:
+                raise ValueError(f"Path {scope_abs_path} is outside of configured workspaces.")
+            ls.PathWorkspaceStatus.from_abs_resolved_path(pathlib.Path(scope_abs_path).resolve(), ls).check_within_workspace_or_raise()
 
         rel_check = query.scope_relative_path
         if rel_check not in ("", "."):
@@ -319,6 +317,8 @@ class MatlabSymbolQuery:
                 extra = keys - self._SYMBOL_REQUIRED_KEYS - self._SYMBOL_OPTIONAL_KEYS
                 if extra:
                     raise self._error(f"{ctx} has disallowed keys {sorted(extra)}.")
+                if any(val is None for val in sym_dict.values()):
+                    raise self._error(f"{ctx} must not contain null field values.")
 
                 sym_id = sym_dict.get("id")
                 name = sym_dict.get("name")
@@ -342,13 +342,19 @@ class MatlabSymbolQuery:
                 if not isinstance(container_name, str):
                     raise self._error(f"{ctx}.containerName must be a string.")
 
-                raw_overload = sym_dict.get("overloadIndex")
-                if raw_overload is not None and (type(raw_overload) is not int or raw_overload < 0):
-                    raise self._error(f"{ctx}.overloadIndex must be a non-negative integer.")
+                raw_overload: int | None = None
+                if "overloadIndex" in sym_dict:
+                    raw_overload_val = sym_dict["overloadIndex"]
+                    if type(raw_overload_val) is not int or raw_overload_val < 0:
+                        raise self._error(f"{ctx}.overloadIndex must be a non-negative integer.")
+                    raw_overload = raw_overload_val
 
-                raw_qname = sym_dict.get("qualifiedName")
-                if raw_qname is not None and (not isinstance(raw_qname, str) or not raw_qname):
-                    raise self._error(f"{ctx}.qualifiedName must be a non-empty string.")
+                raw_qname: str | None = None
+                if "qualifiedName" in sym_dict:
+                    raw_qname_val = sym_dict["qualifiedName"]
+                    if not isinstance(raw_qname_val, str) or not raw_qname_val:
+                        raise self._error(f"{ctx}.qualifiedName must be a non-empty string.")
+                    raw_qname = raw_qname_val
 
                 child_ids: tuple[str, ...] | None = None
                 if "childIds" in sym_dict:
@@ -357,8 +363,13 @@ class MatlabSymbolQuery:
                         raise self._error(f"duplicate IDs in {ctx}.childIds.")
                     child_ids = tuple(parsed_child_ids)
 
-                sym_range = validate_lsp_range(sym_dict.get("range"), self._METHOD, f"{ctx}.range", exact_keys=False)
-                sel_range = validate_lsp_range(sym_dict.get("selectionRange"), self._METHOD, f"{ctx}.selectionRange", exact_keys=False)
+                sym_range = validate_lsp_range(sym_dict.get("range"), self._METHOD, f"{ctx}.range", exact_keys=True)
+                sel_range = validate_lsp_range(sym_dict.get("selectionRange"), self._METHOD, f"{ctx}.selectionRange", exact_keys=True)
+                if not range_within(
+                    parse_range(sel_range, self._METHOD, f"{ctx}.selectionRange"),
+                    parse_range(sym_range, self._METHOD, f"{ctx}.range"),
+                ):
+                    raise self._error(f"{ctx}.selectionRange must lie within range.")
 
                 rec = CatalogSymbolRecord(
                     id=sym_id,
@@ -450,15 +461,50 @@ class MatlabSymbolQuery:
                 return None
         return next((f for f in self._all_folders if ls._is_path_within_folder(path, f)), None)
 
+    def _repo_relative_path(self, abs_path: str) -> tuple[str | None, bool]:
+        """Compute repository-relative path accounting for OS-level symlinked repository root ancestors."""
+        ls = self._ls
+        try:
+            rel_path = os.path.relpath(abs_path, ls.repository_root_path)
+            if not PathUtils.has_parent_segment(rel_path):
+                return rel_path, False
+        except ValueError:
+            rel_path = None
+        try:
+            resolved_repo_root = str(pathlib.Path(ls.repository_root_path).resolve())
+        except OSError:
+            resolved_repo_root = ls.repository_root_path
+        if ls._is_path_within_folder(abs_path, resolved_repo_root):
+            try:
+                resolved_rel = os.path.relpath(abs_path, resolved_repo_root)
+                if not PathUtils.has_parent_segment(resolved_rel):
+                    return resolved_rel, False
+            except ValueError:
+                pass
+        return rel_path, True
+
     def diagnostic_rejection(self, absolute_path: str, relative_path: str) -> DroppedLocationReason | None:
-        """Apply ignore patterns from the repository root even when workspace folders overlap."""
+        """Apply scope and project ignore rules to a normalized diagnostic path."""
+        ls = self._ls
         folder = self._scope_folder(absolute_path)
-        if folder is None or not self._ls._is_path_within_folder(absolute_path, self._ls.repository_root_path):
+        if folder is None:
             return "outside_repository"
-        if not self._trusted and self._ls._has_symlink_or_junction_on_path(folder, absolute_path, include_root=True):
+        repo_rel, outside_repository = self._repo_relative_path(absolute_path)
+        if self._query.scope_kind == "workspace" and outside_repository:
             return "outside_repository"
-        if self._ls.is_ignored_path(relative_path):
-            return "ignored_path"
+        if not self._trusted and ls._has_symlink_or_junction_on_path(folder, absolute_path, include_root=True):
+            return "outside_repository"
+        if not outside_repository and repo_rel is not None:
+            if ls.is_ignored_path(repo_rel):
+                return "ignored_path"
+            return None
+        try:
+            ws_rel = os.path.relpath(absolute_path, folder)
+        except ValueError:
+            return "outside_repository"
+        if ws_rel and ws_rel != "." and not PathUtils.has_parent_segment(ws_rel):
+            if ls.is_ignored_path(ws_rel, root_path=folder):
+                return "ignored_path"
         return None
 
     def _admit_sources(self, source_table: MatlabSourceTable) -> tuple[dict[str, SymbolSourceSnapshot], list[DroppedReferenceLocation]]:
@@ -491,14 +537,31 @@ class MatlabSymbolQuery:
                 except OSError:
                     dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="nonexistent_path"))
                     continue
+            else:
+                # even in trusted projects, enforce workspace containment on the resolved target
+                try:
+                    resolved_abs = str(pathlib.Path(abs_path).resolve())
+                except OSError:
+                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="nonexistent_path"))
+                    continue
+                in_any_workspace = False
+                for folder in self._all_folders:
+                    try:
+                        resolved_ws = str(pathlib.Path(folder).resolve())
+                    except OSError:
+                        continue
+                    if ls._is_path_within_folder(resolved_abs, resolved_ws):
+                        in_any_workspace = True
+                        break
+                if not in_any_workspace:
+                    dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
+                    continue
 
-            try:
-                rel_path = os.path.relpath(abs_path, ls.repository_root_path)
-            except ValueError:
+            rel_path, outside_repository = self._repo_relative_path(abs_path)
+            if rel_path is None:
                 dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
                 continue
 
-            outside_repository = PathUtils.has_parent_segment(rel_path)
             if self._query.scope_kind == "workspace" and outside_repository:
                 dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=abs_path, reason="outside_repository"))
                 continue

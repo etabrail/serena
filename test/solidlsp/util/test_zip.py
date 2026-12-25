@@ -116,3 +116,25 @@ def test_long_path_normalization(temp_zip_file: Path, tmp_path: Path) -> None:
     extractor = SafeZipExtractor(temp_zip_file, dest_dir, verbose=False)
     norm_path = extractor._normalize_path(dest_dir / "file.txt")
     assert str(norm_path).startswith("\\\\?\\")
+
+
+def test_safe_zip_extractor_blocks_traversal_and_symlinks_and_extracts_dirs(tmp_path: Path) -> None:
+    """SafeZipExtractor skips ZipSlip traversal and symlink entries while safely extracting directories and files."""
+    import stat
+
+    zip_path = tmp_path / "mixed.zip"
+    with zipfile.ZipFile(zip_path, "w") as zipf:
+        zipf.writestr("sub/", "")
+        zipf.writestr("sub/ok.txt", "safe")
+        zipf.writestr("../escape.txt", "pwned")
+        sym_info = zipfile.ZipInfo("evil_link.txt")
+        sym_info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zipf.writestr(sym_info, "../outside.txt")
+
+    dest_dir = tmp_path / "extracted"
+    SafeZipExtractor(zip_path, dest_dir, verbose=False).extract_all()
+
+    assert (dest_dir / "sub").is_dir()
+    assert (dest_dir / "sub" / "ok.txt").read_text(encoding="utf-8") == "safe"
+    assert not (tmp_path / "escape.txt").exists()
+    assert not (dest_dir / "evil_link.txt").exists()

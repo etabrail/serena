@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 import asyncio
+import hashlib
 import json
 import os
 import stat
@@ -34,13 +35,18 @@ from scripts.qualify_matlab_pair import active_profile, development_profile
 def candidate(store: Path, name: str) -> pair.Profile:
     dest = store / "releases" / name
     dest.mkdir(parents=True)
+    server_script = dest / "out/index.js"
+    server_script.parent.mkdir(parents=True, exist_ok=True)
+    bundle_bytes = b"console.log('stub-server');\n"
+    server_script.write_bytes(bundle_bytes)
+    bundle_sha = hashlib.sha256(bundle_bytes).hexdigest()
     profile = pair.Profile(
         name,
         str(dest),
         "client",
         "server",
         "serena.exe",
-        str(dest / "out/index.js"),
+        str(server_script),
         "node",
         "matlab",
         "R2026b",
@@ -53,11 +59,40 @@ def candidate(store: Path, name: str) -> pair.Profile:
         {
             "protocol_version": 54,
             "status": "passed",
-            "serena": {"path": str(dest / "serena"), "head_after": "client"},
-            "server": {"path": str(dest / "MATLAB-language-server"), "head_after": "server"},
+            "serena": {
+                "path": str(dest / "serena"),
+                "head_before": "client",
+                "head_after": "client",
+                "clean_before": True,
+                "clean_after": True,
+            },
+            "server": {
+                "path": str(dest / "MATLAB-language-server"),
+                "head_before": "server",
+                "head_after": "server",
+                "clean_before": True,
+                "clean_after": True,
+            },
+            "bundle": {
+                "path": str(server_script),
+                "sha256_before": bundle_sha,
+                "sha256_after": bundle_sha,
+                "unchanged": True,
+            },
         },
     )
-    pair.write_json(dest / "live.json", {"profile": asdict(profile), "status": "passed", "suite": "release"})
+    pair.write_json(
+        dest / "live.json",
+        {
+            "profile": asdict(profile),
+            "status": "passed",
+            "suite": "release",
+            "runs": [
+                {"interface": "tools", "status": "passed"},
+                {"interface": "REPL", "status": "passed"},
+            ],
+        },
+    )
     return profile
 
 
@@ -80,10 +115,27 @@ def test_select_and_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_reject_unverified_revision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    candidate(tmp_path, "trial")
+    prof = candidate(tmp_path, "trial")
     monkeypatch.setattr(pair, "revision", lambda root: "different")
     with pytest.raises(RuntimeError, match="verified serena"):
         pair.select(tmp_path, "trial")
+    assert not (tmp_path / "active.json").exists()
+
+    # tampered bundle fails select even when checkouts match
+    monkeypatch.setattr(pair, "revision", lambda root: "client" if root.name == "serena" else "server")
+    monkeypatch.setattr(pair.subprocess, "check_output", lambda *args, **kwargs: b"")
+    Path(prof.server_script).write_bytes(b"tampered();\n")
+    with pytest.raises(RuntimeError, match="SHA-256"):
+        pair.select(tmp_path, "trial")
+    assert not (tmp_path / "active.json").exists()
+
+    # forged profile pointing root/receipt to another release fails select
+    good = candidate(tmp_path, "good")
+    forged_dir = tmp_path / "releases" / "forged"
+    forged_dir.mkdir(parents=True)
+    pair.write_json(forged_dir / "profile.json", asdict(good))
+    with pytest.raises(RuntimeError, match="does not match release"):
+        pair.select(tmp_path, "forged")
     assert not (tmp_path / "active.json").exists()
 
 
