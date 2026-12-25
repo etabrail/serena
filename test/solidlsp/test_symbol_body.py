@@ -95,3 +95,23 @@ def test_get_text_from_symbol_converts_non_bmp_utf16_columns() -> None:
     factory = SymbolBodyFactory(_StubBuffer([line]))
     body = factory.create_symbol_body(_symbol(0, 10, 0, 15))
     assert body.get_text() == "y = 1"
+
+
+def test_get_range_from_file_content_emits_utf16_end_column_for_non_bmp() -> None:
+    """File ranges produced by SolidLanguageServer must use UTF-16 columns so SymbolBody round-trips non-BMP lines."""
+    from solidlsp.ls import SolidLanguageServer
+
+    content = 'x = "🚀"'
+    file_range = SolidLanguageServer._get_range_from_file_content(content)
+    assert file_range["end"]["line"] == 0
+    assert file_range["end"]["character"] == 8  # '🚀' is 2 UTF-16 code units
+    factory = SymbolBodyFactory(_StubBuffer([content]))
+    body = factory.create_symbol_body(
+        _symbol(
+            file_range["start"]["line"],
+            file_range["start"]["character"],
+            file_range["end"]["line"],
+            file_range["end"]["character"],
+        )
+    )
+    assert body.get_text() == content

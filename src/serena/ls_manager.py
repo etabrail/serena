@@ -60,7 +60,7 @@ class LanguageServerFactory:
     def create_language_server(self, ls_id: LanguageServerIdLike) -> SolidLanguageServer:
         ls_config = LanguageServerConfig(
             workspace_folders=self.project_config.ls_workspace_folders,
-            additional_workspace_folders=self.project_config.ls_additional_workspace_folders,
+            additional_workspace_folders=self.project_config.ls_additional_workspace_folders if self.is_project_trusted else [],
             ls_id=ls_id,
             ignored_paths=self.ignored_patterns,
             trace_lsp_communication=self.trace_lsp_communication,
@@ -684,7 +684,7 @@ class LanguageServerFileChangeNotifier:
         abs_path = os.path.abspath(str(path_obj))
         if not os.path.lexists(abs_path):
             return False
-        if sys.platform != "win32":
+        if sys.platform not in ("win32", "darwin"):
             return True
         drive, tail = os.path.splitdrive(abs_path)
         cur = (drive + os.sep) if drive else os.sep

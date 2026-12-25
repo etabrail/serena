@@ -58,3 +58,15 @@ def test_timeout_stops_descendants_and_returns_promptly(tmp_path: Path) -> None:
                         process.wait(timeout=5.0)
                 except psutil.NoSuchProcess:
                     pass
+
+
+def test_subprocess_run_passes_input_without_conflicting_stdin() -> None:
+    """Providing ``input`` must work instead of conflicting with default ``stdin=DEVNULL``."""
+    completed = subprocess_run(
+        [sys.executable, "-c", "import sys; print(sys.stdin.read().strip())"],
+        input="hello-from-stdin\n",
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0
+    assert completed.stdout.strip() == "hello-from-stdin"

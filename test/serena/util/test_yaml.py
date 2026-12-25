@@ -78,3 +78,10 @@ def test_concurrent_saves_never_corrupt(tmp_path):
     loaded = load_yaml(path)
     assert "projects" in loaded
     assert all(isinstance(p, str) for p in loaded["projects"])
+
+
+def test_save_yaml_bare_filename_in_cwd(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    save_yaml("bare.yml", {"scalar": 42})
+    loaded = load_yaml(str(tmp_path / "bare.yml"))
+    assert loaded["scalar"] == 42

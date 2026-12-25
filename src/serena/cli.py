@@ -955,7 +955,8 @@ class ProjectCommands(AutoRegisteringGroup):
         click.echo(f"Indexing symbols in {proj} …")
         ls_mgr = proj.create_language_server_manager()
         try:
-            log_file = os.path.join(proj.project_root, ".serena", "logs", "indexing.txt")
+            log_dir = os.path.join(proj._serena_data_folder, "logs")
+            log_file = os.path.join(log_dir, "indexing.txt")
 
             files = proj.gather_source_files()
 
@@ -984,12 +985,21 @@ class ProjectCommands(AutoRegisteringGroup):
             ls_mgr.save_all_caches()
 
             if len(files_failed) > 0:
-                os.makedirs(os.path.dirname(log_file), exist_ok=True)
-                with open(log_file, "w", encoding="utf-8") as f:
-                    for file, exception in zip(files_failed, collected_exceptions, strict=True):
-                        f.write(f"{file}\n")
-                        f.write(f"{exception}\n")
-                click.echo(f"Failed to index {len(files_failed)} files, see:\n{log_file}")
+                from serena.util.file_system import is_symlink_or_junction
+
+                if not proj.is_trusted() and (
+                    not proj._is_serena_data_folder_safe_for_untrusted()
+                    or is_symlink_or_junction(log_dir)
+                    or is_symlink_or_junction(log_file)
+                ):
+                    log.warning("Skipping indexing log write because %s is unsafe in untrusted project", log_file)
+                else:
+                    os.makedirs(os.path.dirname(log_file), exist_ok=True)
+                    with open(log_file, "w", encoding="utf-8") as f:
+                        for file, exception in zip(files_failed, collected_exceptions, strict=True):
+                            f.write(f"{file}\n")
+                            f.write(f"{exception}\n")
+                    click.echo(f"Failed to index {len(files_failed)} files, see:\n{log_file}")
         finally:
             ls_mgr.shutdown()
 
@@ -1087,16 +1097,26 @@ class ProjectCommands(AutoRegisteringGroup):
         proj = Project.load(project_path, serena_config=serena_config)
 
         # create log file with timestamp
+        from serena.util.file_system import is_symlink_or_junction
+
         timestamp = datetime_tag()
-        log_dir = os.path.join(project_path, ".serena", "logs", "health-checks")
-        os.makedirs(log_dir, exist_ok=True)
+        logs_root = os.path.join(proj._serena_data_folder, "logs")
+        log_dir = os.path.join(logs_root, "health-checks")
+        log_file_enabled = True
+        if not proj.is_trusted() and (
+            not proj._is_serena_data_folder_safe_for_untrusted() or is_symlink_or_junction(logs_root) or is_symlink_or_junction(log_dir)
+        ):
+            log.warning("Disabling file log for health-check because %s is unsafe in untrusted project", log_dir)
+            log_file_enabled = False
+        else:
+            os.makedirs(log_dir, exist_ok=True)
         log_file = os.path.join(log_dir, f"health_check_{timestamp}.log")
 
         # the check's verdict: the explanation of the failure, or None if the check passed (see below)
         failure_reason: str | None = None
         agent: SerenaAgent | None = None
 
-        with FileLoggerContext(log_file, append=False, enabled=True):
+        with FileLoggerContext(log_file, append=False, enabled=log_file_enabled):
             log.info("Starting health check for project: %s", project_path)
 
             try:

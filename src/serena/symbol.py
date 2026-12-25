@@ -957,7 +957,7 @@ class LanguageServerSymbolRetriever:
                 SymbolSourceVerifier.verify_edit_buffer(snapshot, file_buffer)
             except StaleSymbolSourceError:
                 return None
-            file_buffer.ensure_open_in_ls()
+            ls.ensure_buffer_open_in_ls(file_buffer)
             try:
                 SymbolSourceVerifier.verify_edit_buffer(snapshot, file_buffer)
             except StaleSymbolSourceError:
@@ -1182,7 +1182,7 @@ class LanguageServerSymbolRetriever:
                         for sym in group_syms:
                             info_by_symbol[sym] = None
                         continue
-                    file_buffer.ensure_open_in_ls()
+                    ls.ensure_buffer_open_in_ls(file_buffer)
                     for sym in group_syms:
                         line = sym.line
                         column = sym.column

@@ -139,16 +139,22 @@ class SerenaDashboardTrayManager:
             data = request.get_json()
             if not isinstance(data, dict):
                 abort(400)
+            raw_port = data.get("port")
+            raw_pid = data.get("pid")
+            raw_started_at = data.get("started_at")
+            if type(raw_port) is not int or type(raw_pid) is not int or not isinstance(raw_started_at, int | float):
+                abort(400)
             try:
-                validated_url = self._validate_dashboard_url(data.get("dashboard_url"), data.get("port"))
-            except ValueError:
+                validated_url = self._validate_dashboard_url(data.get("dashboard_url"), raw_port)
+                parent_proc = psutil.Process(raw_pid)
+            except (ValueError, psutil.Error):
                 abort(400)
             instance = TrayManagedInstance(
-                port=data["port"],
-                parent_process=psutil.Process(data["pid"]),
+                port=raw_port,
+                parent_process=parent_proc,
                 dashboard_url=validated_url,
                 project=data.get("project"),
-                started_at=data["started_at"],
+                started_at=raw_started_at,
             )
             log.info("Registering instance on port %d (project=%s)", instance.port, instance.project)
             with self._lock:
@@ -163,7 +169,9 @@ class SerenaDashboardTrayManager:
 
         @self._app.route("/update_project", methods=["POST"])
         def update_project() -> dict[str, str]:
-            data = request.get_json()
+            data = request.get_json(silent=True)
+            if not isinstance(data, dict) or type(data.get("port")) is not int:
+                abort(400)
             port = data["port"]
             project = data.get("project")
             with self._lock:
@@ -175,7 +183,9 @@ class SerenaDashboardTrayManager:
 
         @self._app.route("/unregister", methods=["POST"])
         def unregister() -> dict[str, str]:
-            data = request.get_json()
+            data = request.get_json(silent=True)
+            if not isinstance(data, dict) or type(data.get("port")) is not int:
+                abort(400)
             port = data["port"]
             with self._lock:
                 self._instances.pop(port, None)
@@ -328,7 +338,7 @@ class SerenaDashboardTrayManager:
                 if remaining == 0:
                     log.info("No dashboard instances remaining; shutting down tray manager")
                     if self._tray_icon is not None:
-                        self._tray_icon.stop()
+                        self._run_in_ui_thread(self._tray_icon.stop)
                     return
 
             except Exception as e:

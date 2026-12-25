@@ -302,3 +302,51 @@ def test_project_server_blocks_disallowed_facades_disabled_methods_and_unsafe_qu
         project_server._query_project(
             QueryProjectRequest(project_root_or_name="proj", tool_name="read_file", tool_params_json='{"log_call": false}')
         )
+
+
+def test_project_server_client_allows_none_tool_timeout(authenticated_server: ProjectServer) -> None:
+    http_server = make_server("127.0.0.1", 0, authenticated_server._app)
+    thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        serena_config = SerenaConfig()
+        serena_config.auth_secret = authenticated_server.get_auth_secret()
+        cast(Any, serena_config).tool_timeout = None
+        client = ProjectServerClient(serena_config, port=http_server.server_port)
+        assert client._timeout is None
+        assert client.query_project("other", "find_symbol", "{}") == "other"
+    finally:
+        http_server.shutdown()
+        thread.join(timeout=5)
+        http_server.server_close()
+
+
+def test_external_project_execution_never_routes_disallowed_facades_remotely() -> None:
+    from serena.repl.external_project import ExternalProjectExecution
+
+    agent = MagicMock()
+    agent.get_language_backend.return_value.is_lsp.return_value = True
+    execution = ExternalProjectExecution("/tmp/other", read_only=False, agent=agent)
+
+    shell_method = MagicMock(qualified_name="shell.execute_shell_command")
+    shell_method.info.uses_project_server = False
+    shell_method.info.can_edit = True
+    assert execution.is_called_remotely(shell_method) is False
+
+    edit_method = MagicMock(qualified_name="edit.replace_content")
+    edit_method.info.uses_project_server = False
+    edit_method.info.can_edit = True
+    assert execution.is_called_remotely(edit_method) is True
+
+
+def test_external_project_autoregister_requires_trusted_project_path(tmp_path: Path) -> None:
+    untrusted_proj = tmp_path / "untrusted"
+    (untrusted_proj / ".serena").mkdir(parents=True)
+    (untrusted_proj / ".serena" / "project.yml").write_text('project_name: "u"\nlanguages: ["python"]\n')
+
+    restricted_cfg = SerenaConfig(trusted_project_path_patterns=[])
+    assert restricted_cfg.can_autoregister_external_project(str(untrusted_proj)) is False
+    assert restricted_cfg.can_autoregister_external_project(r"\\attacker\share\proj") is False
+
+    trusted_cfg = SerenaConfig(trusted_project_path_patterns=[str(tmp_path) + "/**"])
+    assert trusted_cfg.can_autoregister_external_project(str(untrusted_proj)) is True

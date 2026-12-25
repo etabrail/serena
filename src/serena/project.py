@@ -112,13 +112,14 @@ class Project(ToStringMixin):
         serena_data_gitignore_path = os.path.join(self._serena_data_folder, ".gitignore")
         gitignore_content = f"/{SolidLanguageServer.CACHE_FOLDER_NAME}\n/{ProjectConfig.SERENA_LOCAL_PROJECT_FILE}\n"
         if not self.is_trusted():
-            if is_symlink_or_junction(self._serena_data_folder) or is_symlink_or_junction(serena_data_gitignore_path):
+            if not self._is_serena_data_folder_safe_for_untrusted() or is_symlink_or_junction(serena_data_gitignore_path):
                 log.warning(
-                    "Skipping .gitignore creation because %s is a symlink/junction in an untrusted project", self._serena_data_folder
+                    "Skipping .gitignore creation because %s contains a symlink/junction or escapes untrusted project root",
+                    self._serena_data_folder,
                 )
             elif not os.path.exists(serena_data_gitignore_path):
                 os.makedirs(self._serena_data_folder, exist_ok=True)
-                if Path(os.path.realpath(self._serena_data_folder)).is_relative_to(Path(os.path.realpath(self.project_root))):
+                if self._is_serena_data_folder_safe_for_untrusted():
                     log.info(f"Creating .gitignore file in {serena_data_gitignore_path}")
                     write_bytes_atomic(serena_data_gitignore_path, gitignore_content.encode("utf-8"), forbid_symlink=True)
                 else:
@@ -134,6 +135,22 @@ class Project(ToStringMixin):
         self.__ignore_spec: pathspec.PathSpec | None = None
         self._ignore_spec_available = threading.Event()
         threading.Thread(name=f"gather-ignorespec[{self.project_config.project_name}]", target=self._gather_ignorespec, daemon=True).start()
+
+    def _is_serena_data_folder_safe_for_untrusted(self) -> bool:
+        """Check that no component of ``_serena_data_folder`` is a symlink/junction escaping ``project_root``."""
+        root_norm = Path(os.path.normpath(self.project_root))
+        data_norm = Path(os.path.normpath(self._serena_data_folder))
+        try:
+            rel_data = data_norm.relative_to(root_norm)
+        except ValueError:
+            # Custom data folder configured outside project_root: still forbid symlink on the folder itself
+            return not is_symlink_or_junction(self._serena_data_folder)
+        cur = root_norm
+        for part in rel_data.parts:
+            cur = cur / part
+            if is_symlink_or_junction(cur):
+                return False
+        return Path(os.path.realpath(self._serena_data_folder)).is_relative_to(Path(os.path.realpath(self.project_root)))
 
     def _gather_ignorespec(self) -> None:
         with LogTime(f"Gathering ignore spec for project {self.project_config.project_name}", logger=log):

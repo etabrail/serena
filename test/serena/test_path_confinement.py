@@ -237,3 +237,30 @@ class TestExternalPathPrefixConfinement:
         editor = _edit_api(jb_project)._create_code_editor()
         with pytest.raises(ValueError, match="Cannot create external file"):
             editor.create_file("<ext:Library.java", "content")
+
+        # Read-only search_for_pattern allows valid <ext: paths through validate_relative_path
+        jb_project.validate_relative_path("<ext:Library.java", allow_external=True)
+
+        # LanguageServerCodeEditor.create_file enforces the same confinement as CodeEditor.create_file
+        from serena.code_editor import LanguageServerCodeEditor
+
+        retriever = MagicMock()
+        retriever.project = jb_project
+        ls_editor = LanguageServerCodeEditor(retriever)
+        with pytest.raises(ValueError, match="Cannot create external file"):
+            ls_editor.create_file("<ext:Library.java", "content")
+        with pytest.raises(ValueError, match="outside the project root"):
+            ls_editor.create_file("../outside/planted.txt", "content")
+
+    def test_untrusted_project_config_refuses_symlinked_serena_dir(self, tmp_path: Path) -> None:
+        from serena.config.serena_config import ProjectConfig
+
+        outside = tmp_path / "outside_cfg"
+        outside.mkdir()
+        (outside / "project.yml").write_text("project_name: hijacked\nlanguages: []\n", encoding="utf-8")
+        proj = tmp_path / "untrusted_repo"
+        proj.mkdir()
+        _create_symlink(proj / ".serena", outside)
+
+        with pytest.raises(ValueError, match="symlinked project configuration"):
+            ProjectConfig.load(proj, _untrusted_config())

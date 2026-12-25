@@ -270,9 +270,12 @@ class PreToolUseRemindAboutSymbolicToolsHook(PreToolUseHook):
         def save(self, hook: Hook) -> None:
             path = self._get_persistence_path(hook)
             try:
+                if is_symlink_or_junction(path) or is_symlink_or_junction(path.parent):
+                    return
                 path.parent.mkdir(parents=True, exist_ok=True)
-                with open(path, "wb") as f:
-                    pickle.dump(self, f)
+                from serena.util.file_system import write_bytes_atomic
+
+                write_bytes_atomic(str(path), pickle.dumps(self), forbid_symlink=True)
             except Exception:
                 pass
 

@@ -428,12 +428,24 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
             config_with_comments["language_servers"] = languages_to_use
 
             project_yml_path = serena_config.get_project_yml_location(str(project_root))
+            is_trusted = serena_config.is_trusted_project_path(str(project_root))
             if save_to_disk:
+                cls._assert_untrusted_config_path_safe(Path(project_root), project_yml_path, is_trusted=is_trusted)
                 log.info("Saving project configuration to %s", project_yml_path)
                 with cls._save_lock:
                     save_yaml(project_yml_path, config_with_comments)
                 project_local_yml_path = os.path.join(os.path.dirname(project_yml_path), cls.SERENA_LOCAL_PROJECT_FILE)
-                shutil.copy(PROJECT_LOCAL_TEMPLATE_FILE, project_local_yml_path)
+                cls._assert_untrusted_config_path_safe(Path(project_root), project_local_yml_path, is_trusted=is_trusted)
+                if not is_trusted:
+                    from serena.util.file_system import write_bytes_atomic
+
+                    write_bytes_atomic(
+                        project_local_yml_path,
+                        Path(PROJECT_LOCAL_TEMPLATE_FILE).read_bytes(),
+                        forbid_symlink=True,
+                    )
+                else:
+                    shutil.copy(PROJECT_LOCAL_TEMPLATE_FILE, project_local_yml_path)
 
             project_config = cls._from_dict(config_with_comments, local_override_keys=[])
 
@@ -665,6 +677,31 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
     def _project_local_yml_path(cls, project_yml_path: str) -> str:
         return os.path.join(os.path.dirname(project_yml_path), cls.SERENA_LOCAL_PROJECT_FILE)
 
+    @staticmethod
+    def _assert_untrusted_config_path_safe(project_root: Path, target_path: str, *, is_trusted: bool) -> None:
+        """Refuse symlinks/junctions along ``.serena`` config paths when a project is not trusted."""
+        if is_trusted:
+            return
+        from serena.util.file_system import is_symlink_or_junction
+
+        root_norm = Path(os.path.normpath(os.path.abspath(str(project_root))))
+        target_norm = Path(os.path.normpath(os.path.abspath(target_path)))
+        try:
+            rel_target = target_norm.relative_to(root_norm)
+        except ValueError:
+            # Custom external project_serena_folder_location: still forbid symlink on target/parent
+            if is_symlink_or_junction(target_norm) or is_symlink_or_junction(target_norm.parent):
+                raise ValueError(f"Refusing symlinked project configuration path in untrusted project: {target_path!r}")
+            return
+
+        cur = root_norm
+        for part in rel_target.parts:
+            cur = cur / part
+            if is_symlink_or_junction(cur):
+                raise ValueError(f"Refusing symlinked project configuration path in untrusted project: {target_path!r}")
+        if not Path(os.path.realpath(str(target_norm.parent))).is_relative_to(Path(os.path.realpath(str(root_norm)))):
+            raise ValueError(f"Project configuration path resolves outside untrusted project root: {target_path!r}")
+
     @classmethod
     def load(
         cls,
@@ -682,6 +719,8 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         project_root = Path(project_root)
         project_folder_name = project_root.name
         yaml_path = serena_config.get_project_yml_location(project_root)
+        is_trusted = serena_config.is_trusted_project_path(str(project_root))
+        cls._assert_untrusted_config_path_safe(project_root, str(yaml_path), is_trusted=is_trusted)
         log.debug("Loading project configuration from %s", yaml_path)
 
         # auto-generate if necessary
@@ -700,6 +739,7 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         local_yaml_path = cls._project_local_yml_path(str(yaml_path))
         local_override_keys = []
         if os.path.exists(local_yaml_path):
+            cls._assert_untrusted_config_path_safe(project_root, local_yaml_path, is_trusted=is_trusted)
             local_yaml_data, _ = cls._load_yaml_dict(local_yaml_path, apply_defaults=False)
             if local_yaml_data:
                 local_override_keys = list(local_yaml_data.keys())
@@ -1258,7 +1298,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
                 if project.matches_root_path(project_root_or_name):
                     return project
         # no registered project found; optionally auto-register if a project configuration already exists
-        if autoregister:
+        if autoregister and os.path.isdir(project_root_or_name):
             config_path = self.get_project_yml_location(project_root_or_name)
             if os.path.isfile(config_path):
                 registered_project = RegisteredProject.from_project_root(project_root_or_name, serena_config=self)
@@ -1539,6 +1579,22 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
             if GlobMatcher(pattern).matches(project_root_str):
                 return True
         return False
+
+    def can_autoregister_external_project(self, project_root_or_name: str) -> bool:
+        """
+        Returns whether an unregistered external project path may be auto-registered on demand
+        (e.g. for git worktrees sharing an existing project's name).
+
+        Only local directories where both the requested path and its canonical resolved target match
+        ``trusted_project_path_patterns`` are eligible for automatic registration.
+        """
+        if project_root_or_name.startswith(("\\\\", "//")) or not os.path.isdir(project_root_or_name):
+            return False
+        try:
+            resolved_root = Path(project_root_or_name).resolve()
+        except (OSError, RuntimeError):
+            return False
+        return self.is_trusted_project_path(project_root_or_name) and self.is_trusted_project_path(resolved_root)
 
     def determine_agent_interface(self, project_config: "ProjectConfig | None" = None, log_choice: bool = False) -> AgentInterface:
         """

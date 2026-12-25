@@ -51,10 +51,13 @@ class MatlabSourceTable:
         for group in files:
             snapshot = group.snapshot
             try:
-                key = cls.checked_file_key(snapshot.uri)
-                if key != os.path.normcase(os.path.normpath(snapshot.absolute_path)):
-                    raise ValueError("source path does not match the admitted URI")
+                uri_key = cls.checked_file_key(snapshot.uri)
+                abs_key = os.path.normcase(os.path.normpath(snapshot.absolute_path))
                 key = cls._local_key(snapshot.absolute_path)
+                if uri_key != abs_key:
+                    uri_local_key = cls._local_key(PathUtils.uri_to_path(snapshot.uri))
+                    if uri_local_key != key:
+                        raise ValueError("source path does not match the admitted URI")
             except (ValueError, OSError) as exc:
                 raise StaleSymbolSourceError(f"Invalid source snapshot for {snapshot.uri!r}: {exc}") from exc
             if key in seen:

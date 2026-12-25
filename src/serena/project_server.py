@@ -168,7 +168,8 @@ class ProjectServer:
             reg_lock = threading.Lock()
             self._registration_lock = reg_lock
         with reg_lock:
-            registered_project = serena_config.get_registered_project(project_root_or_name, autoregister=True)
+            allow_autoregister = serena_config.can_autoregister_external_project(project_root_or_name)
+            registered_project = serena_config.get_registered_project(project_root_or_name, autoregister=allow_autoregister)
         if registered_project is None:
             raise ValueError(f"Project '{project_root_or_name}' is not registered with Serena.")
 
@@ -294,7 +295,8 @@ class ProjectServerClient:
         if port is None:
             port = ProjectServer.PORT
         self._base_url = f"http://{host}:{port}"
-        self._timeout = serena_config.tool_timeout - 1
+        raw_timeout = serena_config.tool_timeout
+        self._timeout: float | None = max(1.0, raw_timeout - 1) if raw_timeout is not None and raw_timeout > 0 else None
         auth_secret = serena_config.auth_secret
         self._auth_secret = auth_secret
         self._headers = {"Authorization": f"Bearer {auth_secret}"}

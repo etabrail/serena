@@ -124,6 +124,8 @@ excluded_tools:
 default_modes:
   - one-shot
 added_modes:
+  - one-shot
+  - benchmark
   - query-projects
   - ext-full
   - no-memories
@@ -156,8 +158,40 @@ added_modes:
             active_mode_names = set(agent.get_active_modes().get_mode_names())
             assert "planning" in active_mode_names
             assert "one-shot" not in active_mode_names
+            assert "benchmark" not in active_mode_names
             assert "query-projects" not in active_mode_names
             assert "ext-full" not in active_mode_names
             assert "no-memories" in active_mode_names
         finally:
             agent.on_shutdown()
+
+    def test_untrusted_language_server_config_confines_workspace_folders(self, tmp_path: Path) -> None:
+        from solidlsp.ls_config import LanguageServerConfig
+
+        repo = tmp_path / "repo"
+        inside = repo / "pkg"
+        outside = tmp_path / "outside"
+        inside.mkdir(parents=True)
+        outside.mkdir(parents=True)
+
+        untrusted_cfg = LanguageServerConfig(
+            ls_id=LanguageServerId.PYTHON,
+            workspace_folders=[".", "pkg", str(outside), "../outside", "//attacker-host/share"],
+            additional_workspace_folders=[str(outside), "//attacker-host/share"],
+            is_project_trusted=False,
+        )
+        indexed = untrusted_cfg.get_absolute_workspace_folders(str(repo))
+        assert len(indexed) == 2
+        assert Path(indexed[0]).resolve() == repo.resolve()
+        assert Path(indexed[1]).resolve() == inside.resolve()
+        assert untrusted_cfg.get_absolute_additional_workspace_folders(str(repo)) == []
+
+        trusted_cfg = LanguageServerConfig(
+            ls_id=LanguageServerId.PYTHON,
+            workspace_folders=[".", str(outside)],
+            additional_workspace_folders=[str(outside)],
+            is_project_trusted=True,
+        )
+        # workspace_folders still stays confined to project_root; additional_workspace_folders works when trusted
+        assert [Path(p).resolve() for p in trusted_cfg.get_absolute_workspace_folders(str(repo))] == [repo.resolve()]
+        assert [Path(p).resolve() for p in trusted_cfg.get_absolute_additional_workspace_folders(str(repo))] == [outside.resolve()]

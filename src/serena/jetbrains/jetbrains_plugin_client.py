@@ -6,7 +6,9 @@ Client for the Serena JetBrains Plugin
 import concurrent
 import json
 import logging
+import os
 import re
+import sys
 import threading
 from concurrent.futures.thread import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -145,8 +147,6 @@ class JetBrainsPluginClientManager:
         :param registered_projects: the list of registered projects to match plugin instances against
         :return: the list of matched clients with their corresponding registered project
         """
-        for prev in self._matched_clients:
-            prev.client.close()
         matched_clients = []
         for future in self._submit_scan():
             client = future.result()
@@ -159,7 +159,11 @@ class JetBrainsPluginClientManager:
                         break
             if not matched:
                 client.close()
-        self._matched_clients = matched_clients
+        with self._lock:
+            prev_clients = self._matched_clients
+            self._matched_clients = matched_clients
+        for prev in prev_clients:
+            prev.client.close()
         return matched_clients
 
     def get_matched_client(
@@ -284,7 +288,15 @@ class JetBrainsPluginClient(ToStringMixin):
             s = re.sub(r"^/mnt/([a-z])(?:/|$)", r"\1:/", s, flags=re.IGNORECASE)
             if len(s) > 1 and not re.fullmatch(r"[a-zA-Z]:/", s):
                 s = s.rstrip("/")
-            return s.lower()
+            # Case-fold only on case-insensitive OSes or Windows drive paths / WSL UNC paths
+            if (
+                os.name == "nt"
+                or sys.platform == "darwin"
+                or re.match(r"^[a-zA-Z]:/", s)
+                or s.lower().startswith(("//wsl.localhost/", "//wsl$/"))
+            ):
+                return s.lower()
+            return s
 
         std_serena_path = normalise(str(resolved_serena_path))
         std_plugin_path = normalise(str(plugin_path))
@@ -293,13 +305,14 @@ class JetBrainsPluginClient(ToStringMixin):
             return True
 
         # Strip recognized WSL UNC prefixes (//wsl.localhost/<distro> or //wsl$/<distro>)
-        wsl_stripped = re.sub(r"^//(?:wsl\.localhost|wsl\$)/[^/]+(?=/|$)", "", std_plugin_path)
-        if wsl_stripped != std_plugin_path and wsl_stripped == std_serena_path:
-            return True
+        wsl_stripped = re.sub(r"^//(?:wsl\.localhost|wsl\$)/[^/]+(?=/|$)", "", std_plugin_path, flags=re.IGNORECASE)
+        if wsl_stripped != std_plugin_path:
+            if wsl_stripped == std_serena_path or wsl_stripped.lower() == std_serena_path.lower():
+                return True
 
         # Allow container/workspace mount prefixes before a Windows drive-rooted path
         # (e.g. /workspaces/serena/c:/users/user/projects/my-app vs c:/users/user/projects/my-app)
-        if re.match(r"^[a-z]:/", std_serena_path) and std_plugin_path.endswith("/" + std_serena_path):
+        if re.match(r"^[a-z]:/", std_serena_path) and std_plugin_path.lower().endswith("/" + std_serena_path):
             return True
 
         return False

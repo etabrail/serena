@@ -334,6 +334,8 @@ def walk_dir_entries(
     files = []
 
     for entry in entries:
+        if not followlinks and is_symlink_or_junction(entry):
+            continue
         try:
             is_dir = entry.is_dir(follow_symlinks=followlinks)
         except OSError:
@@ -341,7 +343,7 @@ def walk_dir_entries(
 
         if not is_dir:
             files.append(entry)
-        elif (followlinks or not is_symlink_or_junction(entry)) and not is_ignored_dir(entry):
+        elif not is_ignored_dir(entry):
             if followlinks and _visited_real_dirs is not None:
                 if os.path.normcase(os.path.realpath(entry.path)) in _visited_real_dirs:
                     continue
@@ -650,9 +652,10 @@ class GitignoreParser:
         if os.path.exists(abs_path) and os.path.isdir(abs_path) and not rel_path.endswith("/"):
             rel_path = rel_path + "/"
 
-        # Combine applicable patterns from root down to the path's parent directory so later
-        # negation rules (e.g. `!keep.log` in a nested .gitignore) override parent ignore rules.
-        parent_components = rel_path.split("/")[:-1]
+        # Combine applicable patterns from root down to the path's strict parent directory so later
+        # negation rules (e.g. `!keep.log` in a nested .gitignore) override parent ignore rules,
+        # without applying a directory's own `.gitignore` (e.g. `**`) to the directory itself.
+        parent_components = normalized_rel.split("/")[:-1]
         parent_key = "/".join(parent_components)
         combined_cache = getattr(self, "_combined_spec_cache", None)
         if combined_cache is None:

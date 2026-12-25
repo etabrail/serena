@@ -1232,18 +1232,18 @@ class LSPFileBuffer:
         else:
             # file already open: check if contents have changed and notify if so
             current_contents = self.contents
-            if self._read_file_stat != self._read_file_stat_passed_to_ls:
-                self._read_file_stat_passed_to_ls = self._read_file_stat
+            read_stat = self._read_file_stat
+            if read_stat != self._read_file_stat_passed_to_ls:
                 # A VersionedTextDocumentIdentifier's version must increase after each change,
                 # like the range-based didChange notifications sent for edits do. Reusing the
                 # previous number makes diagnostics/resolve data for the old and the new text
                 # indistinguishable to servers that key on it (rust-analyzer, pyright).
-                self.version += 1
+                next_version = self.version + 1
                 self.language_server.server.notify.did_change_text_document(
                     {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
                         LSPConstants.TEXT_DOCUMENT: {
                             LSPConstants.URI: self.uri,
-                            LSPConstants.VERSION: self.version,
+                            LSPConstants.VERSION: next_version,
                         },
                         LSPConstants.CONTENT_CHANGES: [
                             {
@@ -1252,6 +1252,8 @@ class LSPFileBuffer:
                         ],
                     }
                 )
+                self.version = next_version
+                self._read_file_stat_passed_to_ls = read_stat
 
     def close(self) -> None:
         if self._is_open_in_ls:
@@ -1661,15 +1663,24 @@ class SolidLanguageServer(ABC):
         self._published_diagnostics_generation = 0
         self._published_diagnostics_condition = threading.Condition()
 
-        # initialise symbol caches
-        self.cache_dir = Path(self._solidlsp_settings.project_data_path) / self.CACHE_FOLDER_NAME / self.ls_id.get_key()
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        # initialise symbol caches (refuse symlinked cache paths in untrusted projects)
+        project_data_path = Path(self._solidlsp_settings.project_data_path)
+        self.cache_dir = project_data_path / self.CACHE_FOLDER_NAME / self.ls_id.get_key()
+        persist_caches = self._is_cache_dir_safe_for_disk(project_data_path, self.cache_dir)
+        if persist_caches:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            log.warning(
+                "Disabling disk persistence for symbol caches at %s because cache path contains a symlink/junction in an untrusted project",
+                self.cache_dir,
+            )
         self._raw_document_symbols_cache: RelativePathCache[list[DocumentSymbol] | list[SymbolInformation] | None] = RelativePathCache(
             self.cache_dir / self.RAW_DOCUMENT_SYMBOL_CACHE_FILENAME,
             "raw document symbol cache",
             self._raw_document_symbols_cache_version(),
             loader=self._cache_loader,
             root_path=self.repository_root_path,
+            persist_to_disk=persist_caches,
         )
         self._document_symbols_cache: RelativePathCache[DocumentSymbols] = RelativePathCache(
             self.cache_dir / self.DOCUMENT_SYMBOL_CACHE_FILENAME,
@@ -1677,6 +1688,7 @@ class SolidLanguageServer(ABC):
             self._document_symbols_cache_version(),
             loader=self._cache_loader,
             root_path=self.repository_root_path,
+            persist_to_disk=persist_caches,
         )
 
         self.server_started = False
@@ -1816,8 +1828,11 @@ class SolidLanguageServer(ABC):
                 "range": diagnostic["range"],
             }
             severity = diagnostic.get("severity")
-            if isinstance(severity, int):
-                normalized_diagnostic["severity"] = ls_types.DiagnosticSeverity(severity)
+            if type(severity) is int:
+                try:
+                    normalized_diagnostic["severity"] = ls_types.DiagnosticSeverity(severity)
+                except ValueError:
+                    pass
 
             code = diagnostic.get("code")
             if isinstance(code, int | str):
@@ -2356,17 +2371,74 @@ class SolidLanguageServer(ABC):
                     f"Configured workspaces: {self.ls._abs_workspace_folders_all}."
                 )
 
+    def _is_cache_dir_safe_for_disk(self, project_data_path: Path, cache_dir: Path) -> bool:
+        """Return whether ``cache_dir`` is safe for disk reads/writes under the current trust level."""
+        if self.config.is_project_trusted:
+            return True
+        repo_norm = Path(os.path.normpath(os.path.abspath(self.repository_root_path)))
+        data_norm = Path(os.path.normpath(os.path.abspath(str(project_data_path))))
+        try:
+            rel_data = data_norm.relative_to(repo_norm)
+            cur = repo_norm
+            for part in (*rel_data.parts, self.CACHE_FOLDER_NAME, self.ls_id.get_key()):
+                cur = cur / part
+                if is_symlink_or_junction(cur):
+                    return False
+            repo_real = Path(os.path.realpath(str(repo_norm)))
+            if not Path(os.path.realpath(str(cache_dir))).is_relative_to(repo_real):
+                return False
+            return True
+        except ValueError:
+            # Custom project_data_path outside repo root: still refuse symlinks on data/cache segments
+            for candidate in (data_norm, data_norm / self.CACHE_FOLDER_NAME, cache_dir):
+                if is_symlink_or_junction(candidate):
+                    return False
+            return Path(os.path.realpath(str(cache_dir))).is_relative_to(Path(os.path.realpath(str(data_norm))))
+
+    def _is_abs_path_in_configured_workspaces(self, abs_path: str) -> bool:
+        """Return whether ``abs_path`` resolves inside any configured workspace folder (safe against symlink loops/OSError)."""
+        try:
+            resolved_target = pathlib.Path(abs_path).resolve()
+        except (OSError, RuntimeError):
+            return False
+        folders = getattr(self, "_abs_workspace_folders_all", None)
+        if not folders:
+            repo_root = getattr(self, "repository_root_path", None)
+            if not isinstance(repo_root, str):
+                return True
+            folders = [repo_root]
+        for folder in folders:
+            if not isinstance(folder, str):
+                continue
+            try:
+                if resolved_target.is_relative_to(pathlib.Path(folder).resolve()):
+                    return True
+            except (OSError, RuntimeError):
+                continue
+        return False
+
+    def _resolve_workspace_relative_path(self, relative_file_path: str) -> pathlib.Path:
+        """Resolve a caller-supplied path against ``repository_root_path``, enforcing workspace confinement."""
+        p = pathlib.Path(os.path.join(self.repository_root_path, relative_file_path))
+        has_dots = self._path_contains_dots(relative_file_path)
+        is_abs = os.path.isabs(relative_file_path)
+        is_trusted = bool(getattr(getattr(self, "config", None), "is_project_trusted", True))
+        has_workspaces = bool(getattr(self, "_abs_workspace_folders_all", None))
+        if has_dots or is_abs or (not is_trusted and has_workspaces):
+            resolved = p.resolve()
+            if has_workspaces:
+                self.PathWorkspaceStatus.from_abs_resolved_path(resolved, self).check_within_workspace_or_raise()
+            if has_dots or is_abs:
+                return resolved
+        return p
+
     def _resolve_file_uri(self, relative_file_path: str) -> str:
         """Construct a canonical file URI from a relative path.
 
-        For cross-workspace paths containing '..', the path is resolved to
-        produce a clean URI without '..' segments.
+        Validates containment against configured workspaces for absolute paths, ``..`` segments,
+        and symlinks in untrusted projects.
         """
-        p = pathlib.Path(os.path.join(self.repository_root_path, relative_file_path))
-        if self._path_contains_dots(relative_file_path):
-            p = p.resolve()
-            self.PathWorkspaceStatus.from_abs_resolved_path(p, self).check_within_workspace_or_raise()
-        return p.as_uri()
+        return self._resolve_workspace_relative_path(relative_file_path).as_uri()
 
     def _activate_additional_workspaces(self) -> None:
         """Open a representative file from each additional workspace folder to
@@ -2921,9 +2993,7 @@ class SolidLanguageServer(ABC):
             log.error("open_file called before Language Server started")
             raise SolidLSPException("Language Server not started")
 
-        absolute_file_path = Path(self.repository_root_path, relative_file_path)
-        if self._path_contains_dots(relative_file_path):
-            absolute_file_path = absolute_file_path.resolve()
+        absolute_file_path = self._resolve_workspace_relative_path(relative_file_path)
         uri = absolute_file_path.as_uri()
         _tx_lock, res_lock, reserved_paths, reserved_prefixes = self._ensure_reservation_state()
         effective_token = transaction_token if transaction_token is not None else _ACTIVE_TRANSACTION_TOKEN.get()
@@ -3022,6 +3092,12 @@ class SolidLanguageServer(ABC):
                 fb.ensure_open_in_ls()
             return True
 
+    def ensure_buffer_open_in_ls(self, file_buffer: LSPFileBuffer) -> None:
+        """Ensure ``file_buffer`` is open and synced in the LS while holding ``_buffer_reservation_lock``."""
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+        with res_lock:
+            file_buffer.ensure_open_in_ls()
+
     @contextmanager
     def _open_file_context(
         self, relative_file_path: str, file_buffer: LSPFileBuffer | None = None, open_in_ls: bool = True
@@ -3039,7 +3115,7 @@ class SolidLanguageServer(ABC):
             expected_uri = self._resolve_file_uri(relative_file_path)
             assert file_buffer.uri == expected_uri, f"Inconsistency between provided {file_buffer.uri=} and {expected_uri=}"
             if open_in_ls:
-                file_buffer.ensure_open_in_ls()
+                self.ensure_buffer_open_in_ls(file_buffer)
             yield file_buffer
         else:
             with self.open_file(relative_file_path, open_in_ls=open_in_ls) as fb:
@@ -4531,7 +4607,7 @@ class SolidLanguageServer(ABC):
             return result
 
         if within_relative_path:
-            within_abs_path = os.path.join(self.repository_root_path, within_relative_path)
+            within_abs_path = str(self._resolve_workspace_relative_path(within_relative_path))
             if not os.path.exists(within_abs_path):
                 raise FileNotFoundError(f"File or directory not found: {within_abs_path}")
             if self.is_ignored_path(within_relative_path):
@@ -4557,11 +4633,11 @@ class SolidLanguageServer(ABC):
     @staticmethod
     def _get_range_from_file_content(file_content: str) -> ls_types.Range:
         """
-        Get the range for the given file.
+        Get the LSP UTF-16 range for the given file.
         """
         lines = file_content.split("\n")
         end_line = len(lines) - 1
-        end_column = len(lines[-1])
+        end_column = TextUtils.codepoint_col_to_utf16_col(lines[-1], len(lines[-1]))
         return ls_types.Range(start=ls_types.Position(line=0, character=0), end=ls_types.Position(line=end_line, character=end_column))
 
     def request_dir_overview(self, relative_dir_path: str) -> dict[str, list[UnifiedSymbolInformation]]:
@@ -4625,7 +4701,7 @@ class SolidLanguageServer(ABC):
         :param within_relative_path: the relative path to the file or directory to get the overview of.
         :return: A mapping of all relative paths analyzed to lists of top-level symbols in the corresponding file.
         """
-        abs_path = (Path(self.repository_root_path) / within_relative_path).resolve()
+        abs_path = self._resolve_workspace_relative_path(within_relative_path)
         if not abs_path.exists():
             raise FileNotFoundError(f"File or directory not found: {abs_path}")
 
@@ -5352,12 +5428,13 @@ class SolidLanguageServer(ABC):
                 reason=def_result.reason,
                 dropped_locations=list(def_result.dropped_locations),
             )
-        repo_root = getattr(self, "repository_root_path", None)
-        if PathUtils.has_parent_segment(def_path) or (
-            isinstance(def_abs_path, str)
-            and isinstance(repo_root, str)
-            and not pathlib.Path(def_abs_path).resolve().is_relative_to(pathlib.Path(repo_root).resolve())
-        ):
+        has_additional_ws = bool(getattr(self, "_abs_workspace_folders_additional", None))
+        is_outside_workspace = (
+            not self._is_abs_path_in_configured_workspaces(def_abs_path)
+            if isinstance(def_abs_path, str)
+            else (PathUtils.has_parent_segment(def_path) and not has_additional_ws)
+        )
+        if is_outside_workspace:
             def_uri = definition.get("uri")
             ext_target = (
                 ExternalDefinitionTarget(
@@ -5682,22 +5759,18 @@ class SolidLanguageServer(ABC):
         seen_keys: set[tuple[str, int, int, int]] = set()
         dropped_symbol_locations: list[str] = []
 
-        repo_root = getattr(self, "repository_root_path", None)
-        resolved_repo_root = pathlib.Path(repo_root).resolve() if isinstance(repo_root, str) else None
+        has_additional_ws = bool(getattr(self, "_abs_workspace_folders_additional", None))
         for implementation in impl_result.locations:
             implementation_path = implementation.get("relativePath")
             implementation_abs = implementation.get("absolutePath")
             implementation_line = implementation["range"]["start"]["line"]
             implementation_col = implementation["range"]["start"]["character"]
-            if (
-                not implementation_path
-                or PathUtils.has_parent_segment(implementation_path)
-                or (
-                    resolved_repo_root is not None
-                    and isinstance(implementation_abs, str)
-                    and not pathlib.Path(implementation_abs).resolve().is_relative_to(resolved_repo_root)
-                )
-            ):
+            is_outside_workspace = (
+                not self._is_abs_path_in_configured_workspaces(implementation_abs)
+                if isinstance(implementation_abs, str)
+                else (bool(implementation_path) and PathUtils.has_parent_segment(implementation_path) and not has_additional_ws)
+            )
+            if not implementation_path or is_outside_workspace:
                 dropped_symbol_locations.append(f"{implementation.get('uri', '<unknown>')}:{implementation_line + 1}")
                 continue
             implementing_symbol = self._request_symbol_at_location(
@@ -5997,8 +6070,8 @@ class SolidLanguageServer(ABC):
             if drop_reason is not None or abs_path is None or rel_path is None:
                 log.info("typeHierarchy/%s skipping target %r (%s)", direction, raw_uri, drop_reason)
                 continue
-            if os.path.isabs(rel_path) or PathUtils.has_parent_segment(rel_path):
-                log.info("typeHierarchy/%s found a type outside the repository, skipping: %s", direction, abs_path)
+            if not self._is_abs_path_in_configured_workspaces(abs_path):
+                log.info("typeHierarchy/%s found a type outside configured workspaces, skipping: %s", direction, abs_path)
                 continue
             if not os.path.isfile(abs_path):
                 log.info("typeHierarchy/%s found a non-file target, skipping: %s", direction, abs_path)

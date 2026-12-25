@@ -40,8 +40,10 @@ class ExternalProjectContextManager:
         if entrypoint.get_external_project_() is not None:
             raise ValueError("External project contexts cannot be nested")
 
-        # temporarily activate the external project
-        registered_project = self._agent.serena_config.get_registered_project(self._project_name_or_root, autoregister=True)
+        # temporarily activate the external project (auto-registering only trusted existing project directories)
+        serena_config = self._agent.serena_config
+        allow_autoregister = serena_config.can_autoregister_external_project(self._project_name_or_root)
+        registered_project = serena_config.get_registered_project(self._project_name_or_root, autoregister=allow_autoregister)
         if registered_project is None:
             raise ValueError(f"Project '{self._project_name_or_root}' is not registered and cannot be queried")
         project = registered_project.get_project_instance(self._agent.serena_config)
@@ -75,7 +77,11 @@ class ExternalProjectsApi(FacadeApi):
         if symbol_access and self._agent.get_language_backend().is_jetbrains():
             # only projects with open IDE instances can be queried
             matched_clients = JetBrainsPluginClientManager().match_clients(registered_projects)
-            relevant_projects = [mc.registered_project for mc in matched_clients]
+            try:
+                relevant_projects = [mc.registered_project for mc in matched_clients]
+            finally:
+                for mc in matched_clients:
+                    mc.client.close()
         else:
             # all projects can be queried (the project server instantiates projects dynamically)
             relevant_projects = registered_projects

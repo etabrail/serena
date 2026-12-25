@@ -189,11 +189,18 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if source is None:
             return
         uri = urlparse(source.uri)
+        if uri.scheme != "file" or uri.query or uri.fragment:
+            raise ValueError(f"Target source does not match admitted relative_path {relative_file_path!r}.")
+        uri_matches = MatlabSourceTable.file_key(source.uri) == MatlabSourceTable.file_key(admitted_uri)
+        if not uri_matches:
+            try:
+                uri_matches = os.path.normcase(os.path.realpath(PathUtils.uri_to_path(source.uri))) == os.path.normcase(
+                    os.path.realpath(path)
+                )
+            except (ValueError, OSError):
+                uri_matches = False
         if (
-            uri.scheme != "file"
-            or uri.query
-            or uri.fragment
-            or MatlabSourceTable.file_key(source.uri) != MatlabSourceTable.file_key(admitted_uri)
+            not uri_matches
             or self._ls._norm_platform_path(source.relative_path) != self._ls._norm_platform_path(clean_relative)
             or self._ls._norm_platform_path(source.absolute_path) != self._ls._norm_platform_path(path)
         ):

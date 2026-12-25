@@ -70,6 +70,15 @@ class MemoryManager:
         self._read_only_memory_patterns = [re.compile(pattern) for pattern in set(read_only_memory_patterns)]
         self._ignored_memory_patterns = [re.compile(pattern) for pattern in set(ignored_memory_patterns)]
 
+    def _data_folder_within_project_root(self) -> bool:
+        if self._serena_data_folder is None or self._project_root is None:
+            return False
+        try:
+            Path(os.path.normpath(self._serena_data_folder)).relative_to(Path(os.path.normpath(self._project_root)))
+            return True
+        except ValueError:
+            return False
+
     def _is_project_memory_root_safe(self) -> bool:
         """Return whether ``.serena`` and ``.serena/memories`` are free of symlinks/junctions and stay inside ``project_root``."""
         if self._project_memory_dir is None or self._serena_data_folder is None or self._project_root is None:
@@ -227,8 +236,10 @@ class MemoryManager:
             base_real = Path(os.path.realpath(base_dir))
             if not Path(os.path.realpath(candidate)).is_relative_to(base_real):
                 raise ValueError(f"Memory path escapes untrusted project memories directory: {'/'.join(parts)}")
-            if self._project_root is not None and not Path(os.path.realpath(candidate)).is_relative_to(
-                Path(os.path.realpath(self._project_root))
+            if (
+                self._project_root is not None
+                and self._data_folder_within_project_root()
+                and not Path(os.path.realpath(candidate)).is_relative_to(Path(os.path.realpath(self._project_root)))
             ):
                 raise ValueError(f"Memory path escapes untrusted project root: {'/'.join(parts)}")
         return candidate
@@ -360,8 +371,10 @@ class MemoryManager:
                     raise ValueError(f"Refusing symlink/junction in untrusted project memory topic: {topic}")
             if not Path(os.path.realpath(dir_path)).is_relative_to(Path(os.path.realpath(base_dir))):
                 raise ValueError(f"Memory topic escapes untrusted project memories directory: {topic}")
-            if self._project_root is not None and not Path(os.path.realpath(dir_path)).is_relative_to(
-                Path(os.path.realpath(self._project_root))
+            if (
+                self._project_root is not None
+                and self._data_folder_within_project_root()
+                and not Path(os.path.realpath(dir_path)).is_relative_to(Path(os.path.realpath(self._project_root)))
             ):
                 raise ValueError(f"Memory topic escapes untrusted project root: {topic}")
         return dir_path

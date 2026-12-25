@@ -1379,10 +1379,13 @@ class SerenaAgent:
                         self._active_project.project_name,
                     )
                 raw_added = list(proj_cfg.added_modes) if proj_cfg.added_modes is not None else []
+                # Allow only purely restrictive built-in modes for untrusted projects so prompt-level
+                # auto-approval modes (e.g. `one-shot`, `benchmark`) or tool/API expansions cannot be injected.
+                untrusted_allowed_modes = frozenset({"planning", "no-memories", "no-onboarding"}) & builtin_modes
                 filtered_added: list[str] = []
                 dropped: list[str] = []
                 for mode_name in raw_added:
-                    if mode_name not in builtin_modes:
+                    if mode_name not in untrusted_allowed_modes:
                         dropped.append(mode_name)
                         continue
                     mode_inst = ActiveModes.get_mode_instance(mode_name)

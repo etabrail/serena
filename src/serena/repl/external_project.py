@@ -20,6 +20,8 @@ class ExternalProjectExecution:
     locally against the temporarily switched project. Editing methods are not permitted.
     """
 
+    _LOCAL_ONLY_FACADES: frozenset[str] = frozenset({"shell", "cfg", "ext", "jb", "ide"})
+
     def __init__(self, project_root: str, read_only: bool, agent: "SerenaAgent") -> None:
         """
         :param project_root: the root path of the external project
@@ -35,9 +37,11 @@ class ExternalProjectExecution:
         :param method: the method to check
         :return: whether the given method must be executed remotely
         """
-        # Any method that uses the project server must be executed remotely,
-        # as does any edit operation when using the LSP backend (as edit operations indirectly
-        # use the language server via the CodeEditor abstraction)
+        # Never route local-only built-in facades (such as `shell`, `cfg`, `ext`, `jb`, `ide`)
+        # to ProjectServer, which enforces an explicit remote facade allowlist.
+        facade_name = method.qualified_name.split(".", 1)[0]
+        if facade_name in self._LOCAL_ONLY_FACADES:
+            return False
         return method.info.uses_project_server or (self._agent.get_language_backend().is_lsp() and method.info.can_edit)
 
     def check_call_permission(self, method: "FacadeMethod") -> None:

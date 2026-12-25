@@ -180,11 +180,11 @@ class JetBrainsApi(FacadeApi):
     references_grouper_ = JetBrainsSymbolDictGrouper(["relative_path", "type"], ["type"], collapse_singleton=True)
     overview_grouper_ = JetBrainsSymbolDictGrouper(["type"], ["type"], collapse_singleton=True, map_name_path_to_name=True)
 
-    def __init__(self, agent: "SerenaAgent") -> None:
+    def __init__(self, agent: "SerenaAgent", *, name: str = "jb", description: str | None = None) -> None:
         super().__init__(
             agent,
-            name="jb",
-            description="operations on the codebase backed by the JetBrains IDE's code intelligence",
+            name=name,
+            description=description or "operations on the codebase backed by the JetBrains IDE's code intelligence",
         )
 
     @contextmanager
@@ -255,8 +255,10 @@ class JetBrainsApi(FacadeApi):
             depth = 0  # ignore user-specified depth if body is requested
         if relative_path == ".":
             relative_path = None
-        if relative_path is not None and relative_path.startswith(jb.JB_EXTERNAL_FILE_PREFIX):
-            search_deps = True
+        if relative_path is not None:
+            self._get_project().validate_relative_path(relative_path, allow_external=True)
+            if relative_path.startswith(jb.JB_EXTERNAL_FILE_PREFIX):
+                search_deps = True
 
         # determine which additional information to request: if no additional information is requested,
         # we still include the quick info (type signature)
@@ -294,6 +296,7 @@ class JetBrainsApi(FacadeApi):
             earlier (don't try to guess!).
         :return: the referencing symbols
         """
+        self._get_project().validate_relative_path(relative_path, allow_external=True)
         with self._client() as client:
             response = client.find_references(name_path=name_path, relative_path=relative_path, include_quick_info=False)
         symbol_dicts = response["symbols"]
@@ -330,6 +333,7 @@ class JetBrainsApi(FacadeApi):
         :param include_file_documentation: whether to include the file's docstring. Default False.
         :return: the overview
         """
+        self._get_project().validate_relative_path(relative_path, allow_external=True)
         if depth == -1:
             depth = 1 if relative_path.endswith((".java", ".kt")) else 0
 
@@ -380,6 +384,7 @@ class JetBrainsApi(FacadeApi):
         :return: the file-grouped hierarchy, with keys "supertypes" and/or "subtypes" (and "levels_not_included"
             if the depth limit truncated the hierarchy)
         """
+        self._get_project().validate_relative_path(relative_path, allow_external=True)
         result: dict[str, dict | list] = {}
         levels_not_included = {}
         with self._client() as client:
@@ -429,6 +434,7 @@ class JetBrainsApi(FacadeApi):
         :param name_path: name path of the symbol for which to find implementations
         :return: the implementing symbols
         """
+        self._get_project().validate_relative_path(relative_path, allow_external=True)
         with self._client() as client:
             response = client.find_implementations(relative_path=relative_path, name_path=name_path, include_quick_info=False)
         return JetBrainsSymbolCollection(response["symbols"], JetBrainsSymbolCollectionRenderer(self._agent, -1))
@@ -458,7 +464,9 @@ class JetBrainsApi(FacadeApi):
         :param rename_in_text_occurrences: whether to also rename occurrences in text. Default False.
         :return: the result of the operation
         """
-        result = JetBrainsCodeEditor(self._get_project()).rename_symbol(
+        project = self._get_project()
+        project.validate_relative_path(relative_path, allow_external=False)
+        result = JetBrainsCodeEditor(project).rename_symbol(
             name_path=name_path,
             relative_path=relative_path,
             new_name=new_name,
@@ -500,6 +508,10 @@ class JetBrainsApi(FacadeApi):
         :param target_parent_name_path: the name path of the target parent symbol.
         :return: the result of the operation
         """
+        project = self._get_project()
+        project.validate_relative_path(relative_path, allow_external=False)
+        if target_relative_path:
+            project.validate_relative_path(target_relative_path, allow_external=False)
         with self._client() as client:
             result = client.move(
                 name_path=name_path or None,
@@ -531,6 +543,7 @@ class JetBrainsApi(FacadeApi):
             remove symbols that become unused after the deletion. Default is False.
         :return: the result of the operation
         """
+        self._get_project().validate_relative_path(relative_path, allow_external=False)
         with self._client() as client:
             result = client.safe_delete(
                 name_path=name_path or None, relative_path=relative_path, delete_even_if_used=delete_even_if_used, propagate=propagate
@@ -552,6 +565,7 @@ class JetBrainsApi(FacadeApi):
             May be ignored in some cases (e.g. when inlining a class).
         :return: the result of the operation
         """
+        self._get_project().validate_relative_path(relative_path, allow_external=False)
         with self._client() as client:
             result = client.inline_symbol(name_path=name_path, relative_path=relative_path, keep_definition=keep_definition)
         return self._json_object(result)
@@ -583,6 +597,7 @@ class JetBrainsApi(FacadeApi):
         :param end_line: optional 1-based end line to restrict the inspection range.
         :return: the inspection results including severity, message, and location.
         """
+        self._get_project().validate_relative_path(relative_path, allow_external=False)
         with self._client() as client:
             result = client.run_inspections(
                 relative_path=relative_path,

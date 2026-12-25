@@ -70,25 +70,17 @@ def subprocess_run(
         independently of timeout. The termination helper uses an additional wait budget after killing.
     :return: a CompletedProcess instance containing information about the completed process
     """
-    # apply subprocess defaults
+    # prepare input and output as in subprocess.run (pop input before defaulting stdin to DEVNULL)
     kwargs = dict(kwargs)
     kwargs.update(subprocess_kwargs())
-    kwargs.update(
-        {
-            "text": text,
-            "stdin": subprocess.DEVNULL,  # important to avoid interference with parent process' stdin
-        }
-    )
-
-    # Note: The code below is adapted from subprocess.run() in the Python standard library,
-    # with modifications to handle process tree termination on timeout or interruption.
-
-    # prepare input and output as in subprocess.run
     input = kwargs.pop("input", None)
     if input is not None:
         if kwargs.get("stdin") is not None:
             raise ValueError("stdin and input arguments may not both be used.")
         kwargs["stdin"] = subprocess.PIPE
+    elif "stdin" not in kwargs:
+        kwargs["stdin"] = subprocess.DEVNULL  # important to avoid interference with parent process' stdin
+    kwargs["text"] = text
 
     if capture_output:
         if kwargs.get("stdout") is not None or kwargs.get("stderr") is not None:

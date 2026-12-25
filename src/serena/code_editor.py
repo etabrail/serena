@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Generic, Literal, Self, TypeVar, cast
+from urllib.parse import urlparse
 
 from serena.jetbrains.jetbrains_plugin_client import JetBrainsPluginClient, ServerNotFoundError
 from serena.symbol import JetBrainsSymbol, LanguageServerSymbol, LanguageServerSymbolRetriever, PositionInFile, Symbol
@@ -194,20 +195,28 @@ class CodeEditor(Generic[TSymbol], ABC):
 
     @dataclass(frozen=True)
     class _PreparedSymbolEdit:
-        """Prepared edit file and optional verified coordinate view for a local symbol mutation."""
+        """Prepared edit file and optional verified/UTF-16 coordinate mapping for a local symbol mutation."""
 
         edited_file: "CodeEditor.EditedFile"
         verified_view: VerifiedSourceView | None = None
+        lsp_source_lines: tuple[str, ...] | None = None
 
         def map_position(self, pos: PositionInFile, *, allow_past_eof: bool = False) -> PositionInFile:
             """
             Maps an analysis-space position into editable buffer code-point coordinates when a
-            verified coordinate view is bound, or returns ``pos`` unchanged for generic symbols.
+            verified coordinate view or raw LSP UTF-16 source snapshot is bound, or returns ``pos``
+            unchanged for generic symbols.
             """
-            if self.verified_view is None:
-                return pos
-            mapped_line, mapped_col = self.verified_view.map_analysis_position_to_buffer(pos.line, pos.col, allow_past_eof=allow_past_eof)
-            return PositionInFile(line=mapped_line, col=mapped_col)
+            if self.verified_view is not None:
+                mapped_line, mapped_col = self.verified_view.map_analysis_position_to_buffer(
+                    pos.line, pos.col, allow_past_eof=allow_past_eof
+                )
+                return PositionInFile(line=mapped_line, col=mapped_col)
+            if self.lsp_source_lines is not None:
+                lines = self.lsp_source_lines
+                if 0 <= pos.line < len(lines):
+                    return PositionInFile(line=pos.line, col=TextUtils.utf16_col_to_codepoint_col(lines[pos.line], pos.col))
+            return pos
 
     @contextmanager
     def _prepared_symbol_edit_context(
@@ -441,7 +450,12 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         Creates or overwrites a project file atomically without waking idle or unsuitable
         language servers, notifying suitable running servers via explicit project file events.
         """
+        if FileProxy.is_external_path(relative_path, self.project):
+            raise ValueError(f"Cannot create external file: {relative_path}")
+        self.project.validate_relative_path(relative_path)
         abs_path = os.path.join(self.project_root, relative_path)
+        if not self.project.is_trusted() and is_symlink_or_junction(abs_path):
+            raise ValueError(f"Refusing to overwrite symbolic link in untrusted project: {relative_path}")
         existed = os.path.exists(abs_path)
         parent_dir = os.path.dirname(abs_path)
         if parent_dir:
@@ -518,7 +532,8 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                     f"Missing verified source snapshot for authoritative symbol '{symbol.get_name_path()}' in '{relative_path}'."
                 )
             with self.edited_file_context(relative_path) as edited_file:
-                yield self._PreparedSymbolEdit(edited_file=edited_file)
+                lsp_lines = tuple(TextUtils.split_lines(edited_file.get_contents()))
+                yield self._PreparedSymbolEdit(edited_file=edited_file, lsp_source_lines=lsp_lines)
             return
 
         if FileProxy.is_external_path(relative_path, self.project):
@@ -531,10 +546,12 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                     f"Analyzed open buffer is no longer open for '{symbol.get_name_path()}' in '{relative_path}'; re-query before editing."
                 )
 
-        # open the file buffer without implicit LS sync/refresh so verification preserves unsaved text
+        # open the file buffer without implicit LS sync/refresh so verification preserves unsaved text,
+        # then synchronize under res_lock and re-verify against any concurrent disk reload before editing
         with lang_server.open_file(relative_path, open_in_ls=False) as file_buffer:
+            SymbolSourceVerifier.verify_edit_buffer(snapshot, file_buffer)
+            lang_server.ensure_buffer_open_in_ls(file_buffer)
             verified_view = SymbolSourceVerifier.verify_edit_buffer(snapshot, file_buffer)
-            file_buffer.ensure_open_in_ls()
             edited_file = self.EditedFile(lang_server, relative_path, file_buffer)
             original_contents = verified_view.buffer_text
             yield self._PreparedSymbolEdit(edited_file=edited_file, verified_view=verified_view)
@@ -620,6 +637,17 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
     ) -> str:
         if not isinstance(uri, str) or not uri.lower().startswith("file://"):
             raise ValueError(f"WorkspaceEdit URI must be a canonical file:// URI, got: {uri!r}")
+        parsed = urlparse(uri)
+        netloc = parsed.netloc.lower()
+        if netloc and netloc != "localhost":
+            allowed_unc: set[str] = set()
+            for root in allowed_roots:
+                if root.startswith(("\\\\", "//")):
+                    host = root.lstrip("\\/").split("\\", 1)[0].split("/", 1)[0].lower()
+                    if host:
+                        allowed_unc.add(host)
+            if netloc not in allowed_unc:
+                raise ValueError(f"WorkspaceEdit URI references unauthorized remote host {netloc!r}: {uri!r}")
         abs_path = PathUtils.uri_to_path(uri)
         return self._validate_and_canonicalize_path(
             abs_path,
@@ -1153,7 +1181,9 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 raise err
 
             for walk_root, walk_dirs, walk_files in os.walk(dir_abs, followlinks=False, onerror=_raise_err):
+                symlink_dirs = [d for d in walk_dirs if is_symlink_or_junction(os.path.join(walk_root, d))]
                 walk_dirs[:] = [d for d in walk_dirs if not is_symlink_or_junction(os.path.join(walk_root, d))]
+                root_real = os.path.realpath(walk_root)
                 root_norm = _sim_norm(walk_root)
                 if root_norm not in sim_state:
                     sim_state[root_norm] = ("dir", None, True)
@@ -1163,11 +1193,22 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                     d_norm = _sim_norm(d_abs)
                     if d_norm not in sim_state:
                         sim_state[d_norm] = ("dir", None, True)
+                for dname in symlink_dirs:
+                    # Keep symlinked subdirs under the parent's resolved path without following the link
+                    # so non-recursive DeleteFile detects non-empty dirs and external targets are untouched.
+                    d_link_norm = os.path.normcase(os.path.join(root_real, dname))
+                    if d_link_norm not in sim_state:
+                        sim_state[d_link_norm] = ("file", None, True)
                 for fname in sorted(walk_files):
                     f_abs = os.path.join(walk_root, fname)
+                    if is_symlink_or_junction(f_abs):
+                        f_link_norm = os.path.normcase(os.path.join(root_real, fname))
+                        if f_link_norm not in sim_state:
+                            sim_state[f_link_norm] = ("file", None, True)
+                        continue
                     f_norm = _sim_norm(f_abs)
                     if f_norm not in sim_state:
-                        if not is_symlink_or_junction(f_abs) and os.path.isfile(f_abs):
+                        if os.path.isfile(f_abs):
                             raw_bytes = Path(f_abs).read_bytes()
                             _record_initial_disk_file(f_abs, raw_bytes)
                             sim_state[f_norm] = ("file", raw_bytes, True)
@@ -2757,6 +2798,7 @@ class JetBrainsCodeEditor(CodeEditor[JetBrainsSymbol]):
         yield self.EditedFile(relative_path, self._project)
 
     def _refresh_file_in_ide(self, relative_path: str):
+        self._project.validate_relative_path(relative_path, allow_external=False)
         try:
             with JetBrainsPluginClient.from_project(self._project) as client:
                 client.refresh_file(relative_path)
@@ -2768,6 +2810,7 @@ class JetBrainsCodeEditor(CodeEditor[JetBrainsSymbol]):
         self._refresh_file_in_ide(edited_file.relative_path)
 
     def _find_unique_symbol(self, name_path: str, relative_file_path: str) -> JetBrainsSymbol:
+        self._project.validate_relative_path(relative_file_path, allow_external=False)
         with JetBrainsPluginClient.from_project(self._project) as client:
             result = client.find_symbol(name_path, relative_path=relative_file_path, include_body=False, depth=0, include_location=True)
             symbols = result["symbols"]
@@ -2799,6 +2842,7 @@ class JetBrainsCodeEditor(CodeEditor[JetBrainsSymbol]):
         :param rename_in_text_occurrences: whether to rename occurrences of the symbol in text
         :return: a status message
         """
+        self._project.validate_relative_path(relative_path, allow_external=False)
         with JetBrainsPluginClient.from_project(self._project) as client:
             client.rename_symbol(
                 name_path=name_path,

@@ -32,10 +32,15 @@ class OraiosJVMLanguageBackend(JetBrainsLanguageBackend):
         super().__init__(key=BuiltinLanguageBackend.OLB_JVM.value)
 
     def _create_ide_facade(self, agent: "SerenaAgent", api_scope: "ApiScope") -> "Facade":
-        facade = super()._create_ide_facade(agent, api_scope)
-        facade.set_name("ide")
-        facade.set_description(facade.description.replace("JetBrains", "Oraios"))
-        return facade
+        from serena.repl.api.jb_api import JetBrainsApi
+        from serena.repl.facade import Facade
+
+        api = JetBrainsApi(
+            agent,
+            name="ide",
+            description="operations on the codebase backed by the Oraios IDE's code intelligence",
+        )
+        return Facade.from_api(api, api_scope, agent.get_repl_facade_method_usage_stats())
 
     def is_jetbrains(self):
         # TODO: For the time being, this backend shall be treated the same as the JetBrains backend.

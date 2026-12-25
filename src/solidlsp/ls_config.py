@@ -1301,13 +1301,73 @@ class LanguageServerConfig:
         return cls(**{k: v for k, v in env.items() if k in inspect.signature(cls).parameters})
 
     @staticmethod
-    def _absolute_workspace_folders(folders: list[str], project_root: str) -> list[str]:
-        abs_workspace_folders = []
-        for path in folders:
-            if os.path.isabs(path):
-                abs_path = str(Path(path).resolve())
-            else:
-                abs_path = os.path.realpath(os.path.join(project_root, path))
+    def _is_unc_path(path: str) -> bool:
+        return path.startswith(("\\\\", "//"))
+
+    @classmethod
+    def _absolute_workspace_folders(
+        cls,
+        folders: list[str],
+        project_root: str,
+        *,
+        require_within_root: bool = False,
+        is_project_trusted: bool = True,
+    ) -> list[str]:
+        from serena.util.file_system import is_symlink_or_junction
+
+        abs_workspace_folders: list[str] = []
+        norm_root = os.path.normpath(os.path.abspath(project_root))
+        real_root = os.path.realpath(norm_root)
+        real_root_path = Path(real_root)
+
+        for raw_path in folders:
+            if not is_project_trusted and cls._is_unc_path(raw_path):
+                log.warning("Refusing UNC workspace folder %r in untrusted project; skipping", raw_path)
+                continue
+
+            lexical_path = os.path.normpath(raw_path if os.path.isabs(raw_path) else os.path.join(norm_root, raw_path))
+            if require_within_root:
+                try:
+                    if os.path.commonpath([norm_root, lexical_path]) != norm_root:
+                        log.warning(
+                            "Refusing workspace folder %r outside project root %s; skipping",
+                            raw_path,
+                            norm_root,
+                        )
+                        continue
+                except ValueError:
+                    log.warning(
+                        "Refusing workspace folder %r on different drive/root from %s; skipping",
+                        raw_path,
+                        norm_root,
+                    )
+                    continue
+
+                if not is_project_trusted:
+                    rel_part = os.path.relpath(lexical_path, norm_root)
+                    if rel_part != ".":
+                        cur = norm_root
+                        has_link = False
+                        for comp in Path(rel_part).parts:
+                            cur = os.path.join(cur, comp)
+                            if is_symlink_or_junction(cur):
+                                has_link = True
+                                break
+                        if has_link:
+                            log.warning("Refusing symlinked workspace folder %r in untrusted project; skipping", raw_path)
+                            continue
+
+            try:
+                abs_path = str(Path(lexical_path).resolve()) if os.path.isabs(raw_path) else os.path.realpath(lexical_path)
+            except (OSError, RuntimeError) as exc:
+                log.warning("Failed to resolve workspace folder %r (%s); skipping", raw_path, exc)
+                continue
+
+            if require_within_root and not is_project_trusted:
+                if not Path(abs_path).is_relative_to(real_root_path):
+                    log.warning("Refusing workspace folder %r resolving outside untrusted project root %s; skipping", raw_path, real_root)
+                    continue
+
             if not os.path.exists(abs_path):
                 log.error("Workspace folder does not exist: %s; skipping", abs_path)
                 continue
@@ -1324,13 +1384,33 @@ class LanguageServerConfig:
         :param project_root: The root path of the project
         :return: List of absolute workspace folder paths
         """
-        return self._absolute_workspace_folders(self.workspace_folders, project_root)
+        return self._absolute_workspace_folders(
+            self.workspace_folders,
+            project_root,
+            require_within_root=True,
+            is_project_trusted=self.is_project_trusted,
+        )
 
     def get_absolute_additional_workspace_folders(self, project_root: str) -> list[str]:
         """
         Get the absolute paths of the additional workspace folders, resolving relative paths against the project root.
 
+        Additional workspace folders outside the project root are only honored for trusted projects.
+
         :param project_root: The root path of the project
         :return: List of absolute additional workspace folder paths
         """
-        return self._absolute_workspace_folders(self.additional_workspace_folders, project_root)
+        if not self.is_project_trusted:
+            if self.additional_workspace_folders:
+                log.warning(
+                    "Ignoring additional_workspace_folders %r for untrusted project %s",
+                    self.additional_workspace_folders,
+                    project_root,
+                )
+            return []
+        return self._absolute_workspace_folders(
+            self.additional_workspace_folders,
+            project_root,
+            require_within_root=False,
+            is_project_trusted=True,
+        )

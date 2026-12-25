@@ -17,14 +17,13 @@ from filelock import FileLock
 from flask import Flask, Response, abort, redirect, request, send_from_directory
 from pydantic import BaseModel
 from sensai.util import logging
-from sensai.util.pickle import dump_pickle
 
 from serena.analytics import ToolUsageStats
 from serena.config.serena_config import SerenaConfig, SerenaPaths
 from serena.constants import SERENA_DASHBOARD_DIR, SerenaPorts
 from serena.task_executor import TaskExecutor
 from serena.tools import ReadMemoryTool
-from serena.util.file_system import is_symlink_or_junction, write_file_atomic
+from serena.util.file_system import is_symlink_or_junction, write_bytes_atomic, write_file_atomic
 from serena.util.logging import MemoryLogHandler
 from serena.util.pypi import PyPIPackageInfo
 from serena.util.version import Version
@@ -195,9 +194,17 @@ class ReadNews:
 
         if os.path.exists(read_news_path):
             if is_symlink_or_junction(read_news_path):
-                raise ValueError(f"Refusing to unpickle symlink/junction news cache: {read_news_path}")
-            with open(read_news_path, "rb") as f:
-                return RemappingUnpickler(f).load()
+                log.warning("Refusing to unpickle symlink/junction news cache at %s; using fresh state", read_news_path)
+                return ReadNews(read_ids=[], legacy_last_read_id=None)
+            try:
+                with open(read_news_path, "rb") as f:
+                    loaded = RemappingUnpickler(f).load()
+                    if isinstance(loaded, ReadNews):
+                        return loaded
+                    log.warning("Unexpected object type in news cache at %s; using fresh state", read_news_path)
+            except Exception as e:
+                log.warning("Failed to load news cache at %s (%s); using fresh state", read_news_path, e)
+            return ReadNews(read_ids=[], legacy_last_read_id=None)
         else:
             instance = ReadNews(read_ids=[], legacy_last_read_id=load_legacy_last_read_id())
             instance._save()
@@ -207,21 +214,31 @@ class ReadNews:
                 pass
             return instance
 
+    _SAVE_LOCK = threading.Lock()
+
     def _save(self) -> None:
-        dump_pickle(self, SerenaPaths().news_read_items_file)
+        target_path = SerenaPaths().news_read_items_file
+        if is_symlink_or_junction(target_path) or is_symlink_or_junction(os.path.dirname(target_path)):
+            log.warning("Refusing to write news cache through symlink/junction: %s", target_path)
+            return
+        with self._SAVE_LOCK:
+            payload = pickle.dumps(self)
+            write_bytes_atomic(target_path, payload, forbid_symlink=True)
 
     def is_read(self, identifier: str) -> bool:
-        if identifier in self._read_ids:
-            return True
-        if self._legacy_last_read_id is not None and identifier <= self._legacy_last_read_id:
-            return True
-        return False
+        with self._SAVE_LOCK:
+            if identifier in self._read_ids:
+                return True
+            if self._legacy_last_read_id is not None and identifier <= self._legacy_last_read_id:
+                return True
+            return False
 
     def mark_read(self, identifier: str) -> None:
         """
         Marks the given news snippet as read, saving the new state to disk
         """
-        self._read_ids.add(identifier)
+        with self._SAVE_LOCK:
+            self._read_ids.add(identifier)
         self._save()
 
 
@@ -782,7 +799,7 @@ class SerenaDashboardAPI:
     _REDACTED_AUTH_SECRET = "<redacted>"
 
     @classmethod
-    def _rewrite_yaml_auth_secret(cls, content: str, replacement: str) -> str | None:
+    def _rewrite_yaml_auth_secret(cls, content: str, replacement: str, *, set_if_missing: bool = False) -> str | None:
         """Structurally rewrite top-level ``auth_secret`` using ``ruamel.yaml`` while preserving comments."""
         from io import StringIO
 
@@ -790,10 +807,11 @@ class SerenaDashboardAPI:
 
         ryaml = YAML()
         ryaml.preserve_quotes = True
+        ryaml.allow_duplicate_keys = True
         data = ryaml.load(content)
         if not isinstance(data, dict):
             return None
-        if "auth_secret" not in data:
+        if "auth_secret" not in data and not set_if_missing:
             return content
         data["auth_secret"] = replacement
         buf = StringIO()
@@ -816,6 +834,14 @@ class SerenaDashboardAPI:
             redacted = None
         if redacted is None:
             redacted = self._AUTH_SECRET_LINE_RE.sub(rf"\g<1>{self._REDACTED_AUTH_SECRET}", content)
+        # Belt-and-suspenders: never expose the live auth_secret (e.g. via YAML anchors or broken multiline fallback)
+        real_secret = getattr(self._agent.serena_config, "auth_secret", None)
+        if isinstance(real_secret, str) and real_secret:
+            if real_secret in redacted:
+                redacted = redacted.replace(real_secret, self._REDACTED_AUTH_SECRET)
+            for secret_line in real_secret.splitlines():
+                if len(secret_line.strip()) >= 8 and secret_line in redacted:
+                    redacted = redacted.replace(secret_line, self._REDACTED_AUTH_SECRET)
         return ResponseGetSerenaConfig(content=redacted)
 
     def _save_serena_config(self, request_save_config: RequestSaveSerenaConfig) -> None:
@@ -828,13 +854,19 @@ class SerenaDashboardAPI:
             if not isinstance(parsed, dict):
                 raise ValueError("Serena config must be a valid YAML mapping")
 
+            # Always preserve the server-side auth_secret so the dashboard cannot hijack or erase it
             content_to_write = request_save_config.content
-            if parsed.get("auth_secret") == self._REDACTED_AUTH_SECRET:
-                real_secret = self._agent.serena_config.auth_secret
-                if real_secret:
-                    rewritten = self._rewrite_yaml_auth_secret(content_to_write, real_secret)
-                    if rewritten is not None:
-                        content_to_write = rewritten
+            real_secret = self._agent.serena_config.auth_secret
+            if real_secret:
+                rewritten = self._rewrite_yaml_auth_secret(
+                    content_to_write,
+                    real_secret,
+                    set_if_missing=("auth_secret" in parsed or parsed.get("auth_secret") == self._REDACTED_AUTH_SECRET),
+                )
+                if rewritten is not None:
+                    content_to_write = rewritten
+            elif "auth_secret" in parsed and parsed.get("auth_secret") != self._REDACTED_AUTH_SECRET:
+                raise ValueError("auth_secret cannot be modified via the dashboard")
 
             with FileLock(f"{config_path}.lock"):
                 write_file_atomic(config_path, content_to_write, encoding="utf-8")

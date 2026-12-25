@@ -65,23 +65,35 @@ class RelativePathCache(typing.Generic[TValue]):
     the hash identifying the file content.
     """
 
-    def __init__(self, storage_file_path: Path, name: str, version: Any, loader: SafePickleLoader, root_path: str) -> None:
+    def __init__(
+        self,
+        storage_file_path: Path,
+        name: str,
+        version: Any,
+        loader: SafePickleLoader,
+        root_path: str,
+        *,
+        persist_to_disk: bool = True,
+    ) -> None:
         """
         :param storage_file_path: the location of the cache file on disk
         :param name: the name of the cache (used for logging, use lower-case)
         :param version: the version of the cache (used to invalidate old caches)
         :param loader: the loader to use for safe unpickling of the cache
         :param root_path: the repository root path which relative paths are relative to
+        :param persist_to_disk: whether to load from and save to disk (disabled when cache path is unsafe)
         """
         self._storage_file_path = storage_file_path
         self._name = name
         self._version = version
         self._loader = loader
         self._root_path = root_path
+        self._persist_to_disk = persist_to_disk
         self._lock = threading.RLock()
+        self._save_lock = threading.Lock()
         self._data: dict[str, tuple[str, TValue]] = {}
         self._is_modified = False
-        if self._storage_file_path.exists():
+        if self._persist_to_disk and self._storage_file_path.exists():
             self._load()
 
     @staticmethod
@@ -113,25 +125,28 @@ class RelativePathCache(typing.Generic[TValue]):
             )
 
     def save(self) -> None:
+        if not self._persist_to_disk:
+            return
         path_str = str(self._storage_file_path)
-        with self._lock:
-            if not self._is_modified:
-                log.debug("No changes to %s, skipping save", self._name)
-                return
-            snapshot = dict(self._data)
-            self._is_modified = False
-
-        log.info("Saving updated %s to %s", self._name, path_str)
-        try:
-            save_cache(path_str, self._version, snapshot)
-        except Exception as e:
+        with self._save_lock:
             with self._lock:
-                self._is_modified = True
-            log.error(
-                "Failed to save document symbols cache to %s (%s).",
-                path_str,
-                e,
-            )
+                if not self._is_modified:
+                    log.debug("No changes to %s, skipping save", self._name)
+                    return
+                snapshot = dict(self._data)
+                self._is_modified = False
+
+            log.info("Saving updated %s to %s", self._name, path_str)
+            try:
+                save_cache(path_str, self._version, snapshot)
+            except Exception as e:
+                with self._lock:
+                    self._is_modified = True
+                log.error(
+                    "Failed to save document symbols cache to %s (%s).",
+                    path_str,
+                    e,
+                )
 
     def put(self, relative_path: str, file_hash: str, value: TValue) -> None:
         relative_path = self._normalise_relative_path(relative_path)

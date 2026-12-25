@@ -26,7 +26,11 @@ class ListQueryableProjectsTool(Tool, ToolMarkerOptional, ToolMarkerDoesNotRequi
             if backend.is_jetbrains():
                 # projects with open IDE instances can be queried
                 matched_clients = JetBrainsPluginClientManager().match_clients(registered_projects)
-                relevant_projects = [mc.registered_project for mc in matched_clients]
+                try:
+                    relevant_projects = [mc.registered_project for mc in matched_clients]
+                finally:
+                    for mc in matched_clients:
+                        mc.client.close()
             else:
                 # all projects can be queried via ProjectServer (which instantiates projects dynamically)
                 relevant_projects = registered_projects
@@ -72,7 +76,22 @@ class QueryProjectTool(Tool, ToolMarkerOptional, ToolMarkerDoesNotRequireActiveP
                 raise ValueError(f"Project {project_name} is not registered and cannot be queried.")
             project = registered_project.get_project_instance(self.agent.serena_config)
             project.set_agent(self.agent)
-            if tool_name in project.project_config.excluded_tools:
+            from serena.agent import ToolSet
+            from serena.config.serena_config import NamedToolInclusionDefinition
+
+            base_toolset = getattr(self.agent, "_base_toolset", None) or ToolSet.default()
+            if project.is_trusted():
+                effective_toolset = base_toolset.apply(project.project_config)
+            elif project.project_config.excluded_tools:
+                effective_toolset = base_toolset.apply(
+                    NamedToolInclusionDefinition(
+                        name=f"QueryProjectExclusions[{project.project_name}]",
+                        excluded_tools=list(project.project_config.excluded_tools),
+                    )
+                )
+            else:
+                effective_toolset = base_toolset
+            if not effective_toolset.includes_name(tool_name):
                 raise ValueError(f"Tool {tool_name} is excluded for project {project_name}.")
             with tool.agent.active_project_context(project):
                 return tool.apply(**params)

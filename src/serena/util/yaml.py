@@ -2,7 +2,6 @@
 
 import logging
 import os
-import tempfile
 import time
 from collections.abc import Sequence
 from enum import Enum
@@ -219,26 +218,17 @@ def normalise_yaml_comments(commented_map: CommentedMap, comment_normalisation: 
 
 
 def save_yaml(path: str, data: dict | CommentedMap, preserve_comments: bool = True) -> None:
+    from io import StringIO
+
+    from serena.util.file_system import write_file_atomic
+
     yaml = _create_yaml(preserve_comments)
-    target_dir = os.path.dirname(path)
+    resolved_path = os.path.realpath(path)
+    target_dir = os.path.dirname(resolved_path) or "."
     os.makedirs(target_dir, exist_ok=True)
-    # Atomic write: dump to a temp file in the SAME directory, then os.replace onto the target.
-    # A plain truncate-and-write (open(path, "w")) is NOT atomic: a concurrent writer (e.g. a second
-    # Serena process updating the auto-managed registered-projects list) or an interrupted write can
-    # leave the file half-overwritten — writing a shorter value over a longer one leaves a stale tail,
-    # which corrupts the YAML so it no longer parses and every later load fails. temp + os.replace makes
-    # each write all-or-nothing (last-writer-wins, never a corrupt interleave).
-    fd, tmp = tempfile.mkstemp(dir=target_dir, prefix=os.path.basename(path) + ".", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding=SERENA_FILE_ENCODING) as f:
-            yaml.dump(data, f)
-        _replace_with_retry(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    buf = StringIO()
+    yaml.dump(data, buf)
+    write_file_atomic(resolved_path, buf.getvalue(), encoding=SERENA_FILE_ENCODING)
 
 
 def _replace_with_retry(src: str, dst: str, *, attempts: int = 10, delay_s: float = 0.05) -> None:

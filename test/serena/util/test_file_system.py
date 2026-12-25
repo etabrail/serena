@@ -795,6 +795,41 @@ build/
         assert parser.should_ignore("sub/drop.log")
         assert not parser.should_ignore("sub/keep.log")
 
+    def test_nested_double_star_gitignore_does_not_ignore_directory_itself(self):
+        """A subdirectory's own `**` + `!keep.txt` .gitignore must not hide the directory itself."""
+        test_dir = self.repo_path / "test_nested_doublestar"
+        (test_dir / "sub").mkdir(parents=True)
+        (test_dir / "sub" / ".gitignore").write_text("**\n!keep.txt\n")
+        (test_dir / "sub" / "keep.txt").write_text("keep")
+        (test_dir / "sub" / "drop.txt").write_text("drop")
+
+        parser = GitignoreParser(str(test_dir))
+        assert not parser.should_ignore("sub")
+        assert not parser.should_ignore("sub/")
+        assert not parser.should_ignore("sub/keep.txt")
+        assert parser.should_ignore("sub/drop.txt")
+
+    def test_walk_dir_entries_does_not_classify_directory_symlink_as_file(self):
+        """When followlinks=False, directory symlinks must be omitted rather than yielded as files."""
+        from serena.util.file_system import walk_dir_entries
+
+        test_dir = self.repo_path / "test_walk_dir_symlink"
+        target_dir = self.repo_path / "outside_target_dir"
+        test_dir.mkdir()
+        target_dir.mkdir()
+        (test_dir / "real.txt").write_text("ok")
+        link_dir = test_dir / "dir_link"
+        try:
+            link_dir.symlink_to(target_dir, target_is_directory=True)
+        except OSError:
+            pytest.skip("symlinks cannot be created in this environment")
+
+        yielded = list(walk_dir_entries(str(test_dir), followlinks=False))
+        assert len(yielded) == 1
+        _root, dirs, files = yielded[0]
+        assert [d.name for d in dirs] == []
+        assert [f.name for f in files] == ["real.txt"]
+
     def test_glob_patterns(self):
         """Test various glob patterns work correctly."""
         test_dir = self.repo_path / "test_glob"

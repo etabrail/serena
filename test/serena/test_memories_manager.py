@@ -983,3 +983,14 @@ class TestMemoryManagerSecurityHardening:
         with pytest.raises(ValueError, match="symlink"):
             manager.save_memory("new_note", "pwned", is_tool_context=True)
         assert not (outside_dir / "new_note.md").exists()
+
+    def test_untrusted_project_allows_explicit_external_serena_data_folder(self, tmp_path) -> None:
+        proj_root = tmp_path / "proj"
+        proj_root.mkdir()
+        external_data = tmp_path / "metadata" / "proj" / ".serena"
+        external_data.mkdir(parents=True)
+
+        manager = MemoryManager(serena_data_folder=external_data, project_root=proj_root, is_trusted=False)
+        manager.save_memory("arch/overview", "# architecture", is_tool_context=True)
+        assert manager.load_memory("arch/overview") == "# architecture"
+        assert "arch/overview" in manager.list_memories(topic="arch").get_full_list()

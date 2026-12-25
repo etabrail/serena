@@ -1113,18 +1113,31 @@ class TCPLanguageServer(LanguageServerInterface):
                 sock.sendall(data)
             except OSError as e:
                 log.error("Failed to write to TCP language server: %s", e)
-                self._sock = None
-                self._file = None
+                if self._sock is sock:
+                    self._sock = None
+                    self._file = None
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
+                try:
+                    sock.close()
+                except Exception:
+                    pass
                 self._mark_transport_closed_and_cancel(LanguageServerTerminatedException("TCP send error", self.ls_id, cause=e))
 
     def _read_loop(self) -> None:
         """Read Content-Length-framed LSP messages from the TCP socket and dispatch them."""
         exception: Exception | None = None
+        local_sock = self._sock
+        local_file = self._file
         try:
             while self._sock is not None:
                 f = self._file
                 if f is None:
                     break
+                local_file = f
+                local_sock = self._sock
                 try:
                     line = f.readline()
                 except OSError as exc:
@@ -1159,10 +1172,12 @@ class TCPLanguageServer(LanguageServerInterface):
         except Exception as exc:
             exception = LanguageServerTerminatedException("Unexpected error in TCP language server read loop", self.ls_id, cause=exc)
         finally:
-            sock = self._sock
-            self._sock = None
-            f = self._file
-            self._file = None
+            sock = self._sock or local_sock
+            if self._sock is sock:
+                self._sock = None
+            f = self._file or local_file
+            if self._file is f:
+                self._file = None
             if f is not None:
                 try:
                     f.close()

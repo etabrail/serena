@@ -753,9 +753,10 @@ class TestImpactAnalyzer:
         and non-analyzable config/fixture edits are surfaced as explicit completeness gaps rather than
         silently producing a false ``status="complete"``.
         """
+        git_safe_flags = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=", "-c", "diff.external=", "-c", "core.pager=cat"]
         try:
             top_proc = subprocess.run(
-                ["git", "-C", self._project.project_root, "rev-parse", "--show-toplevel"],
+                ["git", *git_safe_flags, "-C", self._project.project_root, "rev-parse", "--show-toplevel"],
                 capture_output=True,
                 check=False,
                 timeout=15,
@@ -770,7 +771,7 @@ class TestImpactAnalyzer:
 
         try:
             proc = subprocess.run(
-                ["git", "-C", str(git_root), "status", "--porcelain", "--untracked-files=normal", "-z"],
+                ["git", *git_safe_flags, "-C", str(git_root), "status", "--porcelain", "--untracked-files=normal", "-z"],
                 capture_output=True,
                 check=False,
                 timeout=15,
@@ -1732,6 +1733,10 @@ class TestImpactAnalyzer:
         parsed = urlparse(uri)
         if parsed.scheme.lower() != "file":
             return None
+        netloc = parsed.netloc.lower()
+        configured_unc = lang_server._get_configured_unc_authorities()
+        if netloc and netloc != "localhost" and netloc not in configured_unc:
+            return None
         from solidlsp.ls_utils import PathUtils
 
         try:
@@ -1740,13 +1745,22 @@ class TestImpactAnalyzer:
             return None
         if not abs_path:
             return None
+        if not self._project.is_trusted():
+            from serena.util.file_system import is_symlink_or_junction
+
+            if is_symlink_or_junction(abs_path):
+                return None
         try:
             rel_path = os.path.relpath(os.path.realpath(abs_path), os.path.realpath(self._project.project_root))
-        except ValueError:
+        except (ValueError, OSError):
             return None
         if PathUtils.has_parent_segment(rel_path) or os.path.isabs(rel_path):
             return None
         posix_rel = _to_posix_rel_path(rel_path)
+        try:
+            self._project.validate_relative_path(posix_rel)
+        except ValueError:
+            return None
         if self._project.is_ignored_path(posix_rel, is_file=True):
             return None
         sel_range = item.get("selectionRange") or item.get("range")

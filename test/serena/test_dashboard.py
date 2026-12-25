@@ -181,6 +181,14 @@ def test_dashboard_redacts_and_restores_quoted_and_block_auth_secret(
         assert save_resp.status_code == 200
         assert save_resp.get_json()["status"] == "success"
 
+        # Attempting to overwrite auth_secret with a different value via /save_serena_config preserves the live secret
+        hijack_resp = client.post(
+            "/save_serena_config",
+            json={"content": "web_dashboard: true\nauth_secret: attacker-secret\ngui_log_window: false\n"},
+        )
+        assert hijack_resp.status_code == 200
+        assert hijack_resp.get_json()["status"] == "success"
+
     parsed = YAML().load(cfg_file.read_text(encoding="utf-8"))
     assert parsed["auth_secret"] == secret
     assert parsed["gui_log_window"] is False
@@ -202,17 +210,17 @@ def test_read_news_loader_rejects_disallowed_pickle_classes_and_symlinks(tmp_pat
     loaded = ReadNews.load()
     assert loaded.is_read("item-1")
 
-    # Malicious pickle payload referencing a non-allowlisted global is refused safely
+    # Malicious pickle payload referencing a non-allowlisted global is refused safely without aborting startup
     class _Exploit:
         def __reduce__(self):
             return (eval, ("1 + 1",))
 
     with target_path.open("wb") as f:
         pickle.dump(_Exploit(), f)
-    with pytest.raises(pickle.UnpicklingError, match="Disallowed class"):
-        ReadNews.load()
+    sanitized = ReadNews.load()
+    assert not sanitized.is_read("item-1")
 
-    # Symlinked pickle path is refused rather than followed
+    # Symlinked pickle path is refused rather than followed and falls back to fresh state
     real_path = tmp_path / "real_news.pkl"
     with real_path.open("wb") as f:
         pickle.dump(original, f)
@@ -221,5 +229,5 @@ def test_read_news_loader_rejects_disallowed_pickle_classes_and_symlinks(tmp_pat
         target_path.symlink_to(real_path)
     except OSError:
         pytest.skip("symlinks cannot be created in this environment")
-    with pytest.raises(ValueError, match="symlink"):
-        ReadNews.load()
+    via_link = ReadNews.load()
+    assert not via_link.is_read("item-1")

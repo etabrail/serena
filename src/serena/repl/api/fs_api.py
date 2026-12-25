@@ -306,7 +306,7 @@ class FsApi(FacadeApi):
         project = self._get_project()
         relative_path = relative_path.strip()
         if relative_path:
-            project.validate_relative_path(relative_path)
+            project.validate_relative_path(relative_path, allow_external=True)
 
         matches = project.search_project_files_for_pattern(
             pattern=substring_pattern,
