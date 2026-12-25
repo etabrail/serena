@@ -94,6 +94,7 @@ from solidlsp.navigation import (
 )
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.symbol_source import SymbolSourceSnapshot
+from solidlsp.test_impact import AuthoritativeTestImpact
 from solidlsp.util.cache import RelativePathCache
 from solidlsp.util.pickle_util import SafePickleLoader
 
@@ -5242,6 +5243,13 @@ class SolidLanguageServer(ABC):
         """
         Returns the server's optional typed authoritative navigation provider, or ``None`` if this
         language server uses standard LSP location-based navigation.
+        """
+        return None
+
+    def get_authoritative_test_impact(self) -> AuthoritativeTestImpact | None:
+        """
+        Returns the server's optional typed authoritative test-impact provider, or ``None`` if this
+        language server uses Serena's generic reverse-traversal analyzer.
         """
         return None
 

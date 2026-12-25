@@ -16,6 +16,14 @@ from urllib.parse import urlparse
 from sensai.util import logging
 
 from solidlsp.ls_types import SymbolKind
+from solidlsp.test_impact import (
+    AuthoritativeTestImpact,
+    AuthoritativeTestImpactGapCode,
+    AuthoritativeTestImpactLimitation,
+    AuthoritativeTestImpactResult,
+    AuthoritativeTestImpactSelection,
+    TestImpactSeedSpec,
+)
 
 if TYPE_CHECKING:
     from serena.project import Project
@@ -81,28 +89,8 @@ _CALL_HIERARCHY_KINDS: frozenset[SymbolKind] = frozenset(
     }
 )
 
-_MATLAB_CLASSDEF_MEMBER_BLOCKS = frozenset({"methods", "properties", "events", "enumeration"})
-_MATLAB_ALWAYS_BLOCK_OPENERS = frozenset({"classdef", "function", "arguments", "if", "for", "parfor", "while", "switch", "try", "spmd"})
-_MATLAB_FUNCTIONTESTS_RE = re.compile(r"\bfunctiontests\s*\(")
-_MATLAB_FUNCTIONTESTS_HOOKS = frozenset({"setuponce", "teardownonce", "setup", "teardown"})
-_MATLAB_TEST_NAME_RE = re.compile(r"^(?:test[A-Za-z0-9_]*|[A-Za-z0-9_]*Test)$", re.IGNORECASE)
-_MATLAB_TESTCASE_SUPER_RE = re.compile(r"(?:^|\.)TestCase$", re.IGNORECASE)
-_MATLAB_SETUP_TEARDOWN_ATTRS = frozenset(
-    {
-        "testmethodsetup",
-        "testclasssetup",
-        "testmethodteardown",
-        "testclassteardown",
-    }
-)
-_MATLAB_PARAM_PROP_ATTRS = frozenset(
-    {
-        "testparameter",
-        "classsetupparameter",
-        "methodsetupparameter",
-    }
-)
 _UNSAFE_BATCH_CHARS_RE = re.compile(r'["$`\r\n\x00]')
+_NON_SOURCE_MATLAB_SUFFIXES = (".mlx", ".mlapp")
 _PYTHON_LIFECYCLE_HOOKS = frozenset(
     {
         "setUp",
@@ -122,6 +110,35 @@ _PYTHON_LIFECYCLE_HOOKS = frozenset(
     }
 )
 _OVERLOAD_SUFFIX_RE = re.compile(r"\[\d+\]$")
+
+_SERVER_GAP_CODE_TO_KIND: dict[AuthoritativeTestImpactGapCode, TestImpactGapKind] = {
+    "unresolved_seed": "unresolved_seed",
+    "no_symbols_in_file": "no_symbols_in_file",
+    "unsupported_script": "unsupported_symbol",
+    "unsupported_symbol": "unsupported_symbol",
+    "max_depth_reached": "max_depth_reached",
+    "max_nodes_reached": "max_nodes_reached",
+    "unsupported_implementation": "partial_implementations",
+    "unresolved_superclass": "partial_implementations",
+    "hierarchy_cycle": "partial_implementations",
+    "unknown_hierarchy_legality": "partial_implementations",
+    "unverified_implementation": "partial_implementations",
+    "seed_failed": "partial_references",
+    "seed_skipped_size_limit": "partial_references",
+    "unknown_class_attribute": "partial_references",
+    "unknown_member_attribute": "partial_references",
+    "unresolved_function_test_dispatch": "partial_references",
+    "unresolved_candidate": "partial_references",
+    "unresolved_owner": "partial_references",
+}
+
+_SERVER_LIMITATION_MESSAGES: dict[AuthoritativeTestImpactLimitation, tuple[TestImpactGapKind, str]] = {
+    "workspace_discovery": ("partial_references", "MATLAB workspace discovery was incomplete."),
+    "release_unavailable": ("partial_references", "MATLAB release information was unavailable for import resolution."),
+    "unverified_implementation": ("partial_implementations", "One or more MATLAB implementation declarations could not be verified."),
+    "indexing_failed": ("partial_references", "MATLAB workspace indexing failed before completing analysis."),
+    "indexing_timeout": ("partial_references", "MATLAB workspace indexing timed out before completing analysis."),
+}
 
 
 def _to_posix_rel_path(relative_path: str) -> str:
@@ -175,6 +192,7 @@ class ImpactedTestTarget:
     test_kind: TestKind
     distance: int
     call_chain: tuple[str, ...]
+    runnable: bool = True
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -201,678 +219,17 @@ class ImpactedTestsResult:
     unsupported_reason: str | None = None
 
 
-class TestClassifier(ABC):
-    """Language-specific strategy for identifying test targets and formatting isolated test commands."""
-
-    __test__ = False
-
-    @abstractmethod
-    def supports_path(self, relative_path: str) -> bool:
-        """Return True if this classifier applies to ``relative_path``."""
-
-    @abstractmethod
-    def classify_symbol(
-        self,
-        symbol: "LanguageServerSymbol",
-        relative_path: str,
-        project_root: str,
-        retriever: "LanguageServerSymbolRetriever",
-        file_cache: dict[str, str],
-        encoding: str = "utf-8",
-    ) -> TestClassification | None:
-        """Classify ``symbol`` as a test target, or return None if it is not a test entry point."""
-
-    @abstractmethod
-    def classify_file(
-        self,
-        relative_path: str,
-        project_root: str,
-        file_cache: dict[str, str],
-        encoding: str = "utf-8",
-    ) -> TestClassification | None:
-        """Classify a file/module/script-level reference or seed as a test target."""
-
-    @abstractmethod
-    def format_suggested_command(self, targets: Sequence[ImpactedTestTarget], project_root: str) -> str | None:
-        """Format a process-isolated CLI command to run ``targets``, or None if none applies."""
-
-
-class _MatlabScanner:
+class MatlabTestCommandFormatter:
     """
-    Quote-, comment-, continuation-, and parenthesis-aware MATLAB block scanner.
+    Formats process-isolated ``matlab -batch`` commands for admitted MATLAB test targets.
 
-    Handles nested ``%{ ... %}`` block comments, ``...`` continuation comments, single/double quotes
-    with ``''`` / ``""`` escapes vs transpose ``'``, balanced attribute parentheses ``(...)``,
-    case-sensitive block keywords including ``arguments``, and classdef-level-only member blocks
-    (``methods``, ``properties``, ``events``, ``enumeration``).
+    Relies exclusively on the server-provided ``relative_path``, ``test_kind``, ``test_symbol``,
+    and ``runnable`` flag with zero filesystem reads.
     """
 
     @staticmethod
-    def strip_comments_and_strings(text: str, *, preserve_strings: bool = False) -> list[tuple[str, bool]]:
-        """
-        Return per-line ``(code_text, continues_to_next)`` pairs, preserving line indices.
-
-        Comments (``%``, nested ``%{ ... %}``, and trailing ``...`` comments) are removed.
-        When ``preserve_strings`` is False, string literal interiors are replaced with spaces so
-        keywords like ``end`` inside ``TestTags = {'front end'}`` never confuse block tracking.
-        """
-        raw_lines = text.splitlines()
-        out: list[tuple[str, bool]] = []
-        block_comment_depth = 0
-
-        for line in raw_lines:
-            stripped = line.strip()
-            if stripped == "%{":
-                block_comment_depth += 1
-                out.append(("", False))
-                continue
-            if block_comment_depth > 0:
-                if stripped == "%}":
-                    block_comment_depth -= 1
-                out.append(("", False))
-                continue
-
-            buf: list[str] = []
-            i = 0
-            n = len(line)
-            in_sq = False
-            in_dq = False
-            continues = False
-            while i < n:
-                ch = line[i]
-                if in_sq:
-                    if ch == "'":
-                        if i + 1 < n and line[i + 1] == "'":
-                            buf.append("''" if preserve_strings else "  ")
-                            i += 2
-                            continue
-                        in_sq = False
-                        buf.append("'")
-                    else:
-                        buf.append(ch if preserve_strings else " ")
-                    i += 1
-                    continue
-                if in_dq:
-                    if ch == '"':
-                        if i + 1 < n and line[i + 1] == '"':
-                            buf.append('""' if preserve_strings else "  ")
-                            i += 2
-                            continue
-                        in_dq = False
-                        buf.append('"')
-                    else:
-                        buf.append(ch if preserve_strings else " ")
-                    i += 1
-                    continue
-
-                if ch == "%":
-                    break
-                if ch == "." and line[i : i + 3] == "...":
-                    continues = True
-                    break
-                if ch == "'":
-                    # Transpose follows identifier/digit/closing delimiter/quote; otherwise opens char vector
-                    prev = line[i - 1] if i > 0 else ""
-                    if prev.isalnum() or prev in "_)]}.'":
-                        buf.append(ch)
-                    else:
-                        in_sq = True
-                        buf.append("'")
-                    i += 1
-                    continue
-                if ch == '"':
-                    in_dq = True
-                    buf.append('"')
-                    i += 1
-                    continue
-                buf.append(ch)
-                i += 1
-            out.append(("".join(buf), continues))
-        return out
-
-    @classmethod
-    def logical_statements(cls, text: str, *, preserve_strings: bool = False) -> list[tuple[int, int, str]]:
-        """Join ``...``-continued lines into ``(start_line, end_line, text)`` tuples."""
-        stripped_lines = cls.strip_comments_and_strings(text, preserve_strings=preserve_strings)
-        result: list[tuple[int, int, str]] = []
-        idx = 0
-        total = len(stripped_lines)
-        while idx < total:
-            start = idx
-            acc, cont = stripped_lines[idx]
-            parts = [acc]
-            while cont and idx + 1 < total:
-                idx += 1
-                nxt, cont = stripped_lines[idx]
-                parts.append(nxt)
-            result.append((start, idx, " ".join(parts)))
-            idx += 1
-        return result
-
-    @staticmethod
-    def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int] | None:
-        if open_idx >= len(text) or text[open_idx] != "(":
-            return None
-        depth = 0
-        in_sq = False
-        in_dq = False
-        i = open_idx
-        while i < len(text):
-            ch = text[i]
-            if in_sq:
-                if ch == "'":
-                    if i + 1 < len(text) and text[i + 1] == "'":
-                        i += 2
-                        continue
-                    in_sq = False
-            elif in_dq:
-                if ch == '"':
-                    if i + 1 < len(text) and text[i + 1] == '"':
-                        i += 2
-                        continue
-                    in_dq = False
-            else:
-                if ch == "'":
-                    prev = text[i - 1] if i > 0 else ""
-                    if not (prev.isalnum() or prev in "_)]}.'"):
-                        in_sq = True
-                elif ch == '"':
-                    in_dq = True
-                elif ch == "(":
-                    depth += 1
-                elif ch == ")":
-                    depth -= 1
-                    if depth == 0:
-                        return text[open_idx + 1 : i], i + 1
-            i += 1
-        return None
-
-    @staticmethod
-    def _split_top_level_commas(text: str) -> list[str]:
-        parts: list[str] = []
-        cur: list[str] = []
-        depth = 0
-        in_sq = False
-        in_dq = False
-        i = 0
-        while i < len(text):
-            ch = text[i]
-            if in_sq:
-                cur.append(ch)
-                if ch == "'":
-                    if i + 1 < len(text) and text[i + 1] == "'":
-                        cur.append("'")
-                        i += 2
-                        continue
-                    in_sq = False
-            elif in_dq:
-                cur.append(ch)
-                if ch == '"':
-                    if i + 1 < len(text) and text[i + 1] == '"':
-                        cur.append('"')
-                        i += 2
-                        continue
-                    in_dq = False
-            else:
-                if ch == "'":
-                    prev = text[i - 1] if i > 0 else ""
-                    if not (prev.isalnum() or prev in "_)]}.'"):
-                        in_sq = True
-                    cur.append(ch)
-                elif ch == '"':
-                    in_dq = True
-                    cur.append(ch)
-                elif ch in "([{":
-                    depth += 1
-                    cur.append(ch)
-                elif ch in ")]}":
-                    depth = max(0, depth - 1)
-                    cur.append(ch)
-                elif ch == "," and depth == 0:
-                    parts.append("".join(cur).strip())
-                    cur = []
-                else:
-                    cur.append(ch)
-            i += 1
-        tail = "".join(cur).strip()
-        if tail:
-            parts.append(tail)
-        return parts
-
-    @classmethod
-    def extract_classdef_header(cls, text: str) -> tuple[str | None, list[str]]:
-        for _start, _end, stmt in cls.logical_statements(text, preserve_strings=True):
-            s = stmt.strip()
-            if not s:
-                continue
-            m = re.match(r"^classdef\b", s)
-            if not m:
-                # First non-empty code statement wasn't classdef -> not a classdef file
-                return None, []
-            pos = m.end()
-            while pos < len(s) and s[pos].isspace():
-                pos += 1
-            if pos < len(s) and s[pos] == "(":
-                bal = cls._extract_balanced_parens(s, pos)
-                if bal is None:
-                    return None, []
-                _attrs, pos = bal
-            rest = s[pos:].strip()
-            name_m = re.match(r"^([A-Za-z]\w*)", rest)
-            if not name_m:
-                return None, []
-            class_name = name_m.group(1)
-            after_name = rest[name_m.end() :].strip()
-            if not after_name.startswith("<"):
-                return class_name, []
-            # Strip trailing `;` or `,` or subsequent statements after `< supers`
-            supers_raw = re.split(r"[;,\r\n]", after_name[1:], maxsplit=1)[0]
-            supers = [part.strip() for part in supers_raw.split("&") if part.strip()]
-            return class_name, supers
-        return None, []
-
-    @classmethod
-    def is_abstract_classdef(cls, text: str) -> bool:
-        """Return True if ``text`` declares ``classdef (Abstract)`` (and not ``Abstract = false``)."""
-        for _start, _end, stmt in cls.logical_statements(text, preserve_strings=True):
-            s = stmt.strip()
-            if not s:
-                continue
-            m = re.match(r"^classdef\b", s)
-            if not m:
-                return False
-            pos = m.end()
-            while pos < len(s) and s[pos].isspace():
-                pos += 1
-            if pos >= len(s) or s[pos] != "(":
-                return False
-            bal = cls._extract_balanced_parens(s, pos)
-            if bal is None:
-                return False
-            attrs, _next = bal
-            for part in cls._split_top_level_commas(attrs):
-                if "=" in part:
-                    key, val = part.split("=", 1)
-                    if key.strip().lower() == "abstract":
-                        return val.strip().lower() in ("true", "1")
-                elif part.strip().lower() == "abstract":
-                    return True
-            return False
-        return False
-
-    @classmethod
-    def is_script_file(cls, text: str) -> bool:
-        """Return True if the first executable statement in ``text`` is neither ``function`` nor ``classdef``."""
-        for _start, _end, stmt in cls.logical_statements(text, preserve_strings=False):
-            s = stmt.strip()
-            if not s:
-                continue
-            return not bool(re.match(r"^(?:function|classdef)\b", s))
-        return False
-
-    @classmethod
-    def enclosing_class_member_block(
-        cls,
-        text: str,
-        target_line: int,
-    ) -> tuple[Literal["methods", "properties", "events", "enumeration"] | None, str]:
-        """
-        Return ``(block_kind, raw_attrs)`` for the classdef-level member block enclosing 0-based ``target_line``.
-        """
-        raw_stmts = cls.logical_statements(text, preserve_strings=True)
-        masked_stmts = cls.logical_statements(text, preserve_strings=False)
-        stack: list[tuple[str, str]] = []  # (block_kind, raw_attrs)
-
-        for (start_ln, end_ln, masked), (_rs, _re, raw) in zip(masked_stmts, raw_stmts, strict=True):
-            if start_ln <= target_line <= end_ln:
-                break
-            if start_ln > target_line:
-                break
-            cls._advance_stack_for_statement(stack, masked, raw)
-
-        for block_kind, raw_attrs in reversed(stack):
-            if block_kind in _MATLAB_CLASSDEF_MEMBER_BLOCKS:
-                return block_kind, raw_attrs  # type: ignore[return-value]
-        return None, ""
-
-    @classmethod
-    def find_prototype_methods_block(
-        cls,
-        classdef_text: str,
-        method_name: str,
-    ) -> tuple[Literal["methods"] | None, str]:
-        """Locate the ``methods (...)`` block declaring external method prototype ``method_name`` in ``Class.m``."""
-        raw_stmts = cls.logical_statements(classdef_text, preserve_strings=True)
-        masked_stmts = cls.logical_statements(classdef_text, preserve_strings=False)
-        stack: list[tuple[str, str]] = []
-        proto_re = re.compile(rf"(?:^|[=\s,\]])(?:{re.escape(method_name)})\s*(?:\(|$|;|,)")
-
-        for (_s, _e, masked), (_rs, _re, raw) in zip(masked_stmts, raw_stmts, strict=True):
-            if stack and stack[-1][0] == "methods":
-                trimmed = masked.strip()
-                if trimmed and not trimmed.startswith(("function ", "end")) and proto_re.search(trimmed):
-                    return "methods", stack[-1][1]
-            cls._advance_stack_for_statement(stack, masked, raw)
-        return None, ""
-
-    @classmethod
-    def _advance_stack_for_statement(cls, stack: list[tuple[str, str]], masked: str, raw: str) -> None:
-        # Walk top-level tokens outside `(...)`, `[...]`, `{...}` so `x(1:end)` never pops a block
-        paren_depth = 0
-        bracket_depth = 0
-        brace_depth = 0
-        at_stmt_start = True
-        i = 0
-        n = len(masked)
-        while i < n:
-            ch = masked[i]
-            if ch == "(":
-                paren_depth += 1
-                at_stmt_start = False
-                i += 1
-                continue
-            if ch == ")":
-                paren_depth = max(0, paren_depth - 1)
-                at_stmt_start = False
-                i += 1
-                continue
-            if ch == "[":
-                bracket_depth += 1
-                at_stmt_start = False
-                i += 1
-                continue
-            if ch == "]":
-                bracket_depth = max(0, bracket_depth - 1)
-                at_stmt_start = False
-                i += 1
-                continue
-            if ch == "{":
-                brace_depth += 1
-                at_stmt_start = False
-                i += 1
-                continue
-            if ch == "}":
-                brace_depth = max(0, brace_depth - 1)
-                at_stmt_start = False
-                i += 1
-                continue
-
-            if paren_depth > 0 or bracket_depth > 0 or brace_depth > 0:
-                i += 1
-                continue
-
-            if ch in ";,":
-                at_stmt_start = True
-                i += 1
-                continue
-            if ch.isspace():
-                i += 1
-                continue
-
-            if ch.isalpha() or ch == "_":
-                j = i + 1
-                while j < n and (masked[j].isalnum() or masked[j] == "_"):
-                    j += 1
-                word = masked[i:j]
-                if at_stmt_start:
-                    if word == "end":
-                        if stack:
-                            stack.pop()
-                    elif word in _MATLAB_ALWAYS_BLOCK_OPENERS:
-                        stack.append((word, ""))
-                    elif word in _MATLAB_CLASSDEF_MEMBER_BLOCKS and stack and stack[-1][0] == "classdef":
-                        # Only open classdef member block if directly inside classdef (never `methods(obj)` inside a method!)
-                        attrs = ""
-                        k = j
-                        while k < n and raw[k].isspace():
-                            k += 1
-                        if k < n and raw[k] == "(":
-                            bal = cls._extract_balanced_parens(raw, k)
-                            if bal is not None:
-                                attrs, next_pos = bal
-                                j = next_pos
-                        stack.append((word, attrs))
-                    at_stmt_start = False
-                else:
-                    # Inline `end` after statement without `;` or `,` (rare, e.g. `if x y = 1 end` or `else y = 2 end`)
-                    if word == "end":
-                        if stack:
-                            stack.pop()
-                i = j
-                continue
-
-            at_stmt_start = False
-            i += 1
-
-
-class MatlabTestClassifier(TestClassifier):
-    """Detects ``matlab.unittest.TestCase`` classes/methods/parameters and ``functiontests`` files."""
-
-    def __init__(self) -> None:
-        self._testcase_cache: dict[str, bool] = {}
-
-    def supports_path(self, relative_path: str) -> bool:
-        lower = _to_posix_rel_path(relative_path).lower()
-        return lower.endswith((".m", ".mlx"))
-
-    @classmethod
-    def _resolve_classdef_rel_path(cls, relative_path: str, project_root: str) -> str:
-        posix = _to_posix_rel_path(relative_path)
-        p = PurePosixPath(posix)
-        if p.parent.name.startswith("@"):
-            class_name = p.parent.name[1:]
-            candidate = str(p.parent / f"{class_name}.m")
-            if os.path.isfile(os.path.join(project_root, candidate)):
-                return candidate
-        return posix
-
-    def _is_testcase_class_file(
-        self,
-        relative_path: str,
-        project_root: str,
-        retriever: "LanguageServerSymbolRetriever",
-        file_cache: dict[str, str],
-        encoding: str = "utf-8",
-        class_symbol: "LanguageServerSymbol | None" = None,
-        _visiting: frozenset[str] = frozenset(),
-    ) -> bool:
-        classdef_rel = self._resolve_classdef_rel_path(relative_path, project_root)
-        if classdef_rel in self._testcase_cache:
-            return self._testcase_cache[classdef_rel]
-        if classdef_rel in _visiting:
-            return False
-
-        text = _read_text_cached(project_root, classdef_rel, file_cache, encoding)
-        class_name, supers = _MatlabScanner.extract_classdef_header(text)
-        if class_name is None:
-            self._testcase_cache[classdef_rel] = False
-            return False
-
-        for sup in supers:
-            if _MATLAB_TESTCASE_SUPER_RE.search(sup):
-                self._testcase_cache[classdef_rel] = True
-                return True
-
-        next_visiting = _visiting | {classdef_rel}
-        target_sym = class_symbol
-        if target_sym is None or target_sym.symbol_kind != SymbolKind.Class:
-            try:
-                found = retriever.find(class_name, substring_matching=False, within_relative_path=classdef_rel)
-                target_sym = next((s for s in found if s.symbol_kind == SymbolKind.Class), None)
-            except Exception:
-                target_sym = None
-
-        if target_sym is not None and target_sym.location.has_position_in_file():
-            try:
-                supertypes = retriever.find_supertype_symbols_by_location(target_sym.location)
-            except Exception:
-                supertypes = []
-            for st in supertypes:
-                st_name = st.qualified_name or st.name
-                if _MATLAB_TESTCASE_SUPER_RE.search(st_name):
-                    self._testcase_cache[classdef_rel] = True
-                    return True
-                if st.relative_path and self._is_testcase_class_file(
-                    st.relative_path,
-                    project_root,
-                    retriever,
-                    file_cache,
-                    encoding=encoding,
-                    class_symbol=st,
-                    _visiting=next_visiting,
-                ):
-                    self._testcase_cache[classdef_rel] = True
-                    return True
-
-        self._testcase_cache[classdef_rel] = False
-        return False
-
-    @staticmethod
-    def _classify_methods_attrs(raw_attrs: str) -> Literal["test", "setup_teardown", "other"]:
-        if not raw_attrs.strip():
-            return "other"
-        has_test = False
-        has_setup_teardown = False
-        for token in _MatlabScanner._split_top_level_commas(raw_attrs):
-            if not token:
-                continue
-            if "=" in token:
-                key, val = [p.strip() for p in token.split("=", 1)]
-                key_l = key.lower()
-                val_l = val.lower()
-                is_true = val_l in {"true", "1"}
-                if key_l == "test" and is_true:
-                    has_test = True
-                elif key_l in _MATLAB_SETUP_TEARDOWN_ATTRS and is_true:
-                    has_setup_teardown = True
-            else:
-                key_l = token.lower()
-                if key_l == "test":
-                    has_test = True
-                elif key_l in _MATLAB_SETUP_TEARDOWN_ATTRS:
-                    has_setup_teardown = True
-        if has_setup_teardown:
-            return "setup_teardown"
-        if has_test:
-            return "test"
-        return "other"
-
-    @staticmethod
-    def _is_test_parameter_properties_attrs(raw_attrs: str) -> bool:
-        if not raw_attrs.strip():
-            return False
-        for token in _MatlabScanner._split_top_level_commas(raw_attrs):
-            if not token:
-                continue
-            if "=" in token:
-                key, val = [p.strip() for p in token.split("=", 1)]
-                if key.lower() in _MATLAB_PARAM_PROP_ATTRS and val.lower() in {"true", "1"}:
-                    return True
-            elif token.lower() in _MATLAB_PARAM_PROP_ATTRS:
-                return True
-        return False
-
-    @classmethod
-    def _is_functiontests_file(cls, text: str) -> bool:
-        code = "\n".join(line for line, _cont in _MatlabScanner.strip_comments_and_strings(text, preserve_strings=False))
-        return _MATLAB_FUNCTIONTESTS_RE.search(code) is not None
-
-    @staticmethod
-    def _is_test_named_script(relative_path: str) -> bool:
-        stem = PurePosixPath(_to_posix_rel_path(relative_path)).stem
-        return bool(stem.startswith(("Test", "test_")) or stem.endswith(("Test", "Tests", "_test")) or stem.lower().endswith("tests"))
-
-    def classify_symbol(
-        self,
-        symbol: "LanguageServerSymbol",
-        relative_path: str,
-        project_root: str,
-        retriever: "LanguageServerSymbolRetriever",
-        file_cache: dict[str, str],
-        encoding: str = "utf-8",
-    ) -> TestClassification | None:
-        posix_rel = _to_posix_rel_path(relative_path)
-        name_path = symbol.get_name_path()
-        parts = [p for p in name_path.split("/") if p]
-
-        if symbol.symbol_kind == SymbolKind.Class:
-            if self._is_testcase_class_file(posix_rel, project_root, retriever, file_cache, encoding=encoding, class_symbol=symbol):
-                return TestClassification(kind="unittest_class", test_symbol=name_path)
-            return None
-
-        if symbol.symbol_kind == SymbolKind.Constructor:
-            if self._is_testcase_class_file(posix_rel, project_root, retriever, file_cache, encoding=encoding):
-                classdef_rel = self._resolve_classdef_rel_path(posix_rel, project_root)
-                class_text = _read_text_cached(project_root, classdef_rel, file_cache, encoding)
-                class_name = parts[0] if len(parts) >= 2 else (_MatlabScanner.extract_classdef_header(class_text)[0] or parts[0])
-                return TestClassification(kind="unittest_class", test_symbol=class_name)
-            return None
-
-        if symbol.symbol_kind == SymbolKind.Property:
-            if self._is_testcase_class_file(posix_rel, project_root, retriever, file_cache, encoding=encoding):
-                classdef_rel = self._resolve_classdef_rel_path(posix_rel, project_root)
-                class_text = _read_text_cached(project_root, classdef_rel, file_cache, encoding)
-                class_name = parts[0] if len(parts) >= 2 else (_MatlabScanner.extract_classdef_header(class_text)[0] or parts[0])
-                if classdef_rel == posix_rel and symbol.location.line is not None:
-                    blk_kind, attrs = _MatlabScanner.enclosing_class_member_block(class_text, symbol.location.line)
-                    if blk_kind == "properties" and self._is_test_parameter_properties_attrs(attrs):
-                        return TestClassification(kind="unittest_class", test_symbol=class_name)
-            return None
-
-        if symbol.symbol_kind in (SymbolKind.Method, SymbolKind.Function):
-            if self._is_testcase_class_file(posix_rel, project_root, retriever, file_cache, encoding=encoding):
-                classdef_rel = self._resolve_classdef_rel_path(posix_rel, project_root)
-                class_text = _read_text_cached(project_root, classdef_rel, file_cache, encoding)
-                class_name = parts[0] if len(parts) >= 2 else (_MatlabScanner.extract_classdef_header(class_text)[0] or parts[0])
-                if classdef_rel == posix_rel and symbol.location.line is not None:
-                    blk_kind, attrs = _MatlabScanner.enclosing_class_member_block(class_text, symbol.location.line)
-                    if blk_kind == "methods":
-                        attr_kind = self._classify_methods_attrs(attrs)
-                        if attr_kind == "test":
-                            # Normalize nested function inside a (Test) method to the enclosing test method name
-                            direct_method = f"{parts[0]}/{parts[1]}" if len(parts) >= 2 else name_path
-                            return TestClassification(kind="unittest_method", test_symbol=direct_method)
-                        if attr_kind == "setup_teardown":
-                            return TestClassification(kind="unittest_class", test_symbol=class_name)
-                    return None
-                # External @Class/method.m: inspect prototype declaration in @Class/Class.m
-                proto_blk, proto_attrs = _MatlabScanner.find_prototype_methods_block(class_text, symbol.name)
-                if proto_blk == "methods":
-                    attr_kind = self._classify_methods_attrs(proto_attrs)
-                    if attr_kind == "test":
-                        return TestClassification(kind="unittest_method", test_symbol=f"{class_name}/{symbol.name}")
-                    if attr_kind == "setup_teardown":
-                        return TestClassification(kind="unittest_class", test_symbol=class_name)
-                return None
-
-            text = _read_text_cached(project_root, posix_rel, file_cache, encoding)
-            if self._is_functiontests_file(text):
-                if len(parts) == 1 or _MATLAB_TEST_NAME_RE.match(symbol.name) or symbol.name.lower() in _MATLAB_FUNCTIONTESTS_HOOKS:
-                    return TestClassification(kind="function_test", test_symbol=name_path)
-                return None
-            return None
-
-        if symbol.symbol_kind in (SymbolKind.File, SymbolKind.Module):
-            return self.classify_file(posix_rel, project_root, file_cache, encoding=encoding)
-        return None
-
-    def classify_file(
-        self,
-        relative_path: str,
-        project_root: str,
-        file_cache: dict[str, str],
-        encoding: str = "utf-8",
-    ) -> TestClassification | None:
-        posix_rel = _to_posix_rel_path(relative_path)
-        text = _read_text_cached(project_root, posix_rel, file_cache, encoding)
-        class_name, supers = _MatlabScanner.extract_classdef_header(text)
-        if class_name is not None and any(_MATLAB_TESTCASE_SUPER_RE.search(s) for s in supers):
-            return TestClassification(kind="unittest_class", test_symbol=class_name)
-        if self._is_functiontests_file(text):
-            return TestClassification(kind="function_test", test_symbol=None)
-        if _MatlabScanner.is_script_file(text) and self._is_test_named_script(posix_rel):
-            return TestClassification(kind="test_file", test_symbol=None)
-        return None
+    def supports_path(relative_path: str) -> bool:
+        return _to_posix_rel_path(relative_path).lower().endswith(".m")
 
     @staticmethod
     def _matlab_quote(value: str) -> str | None:
@@ -880,29 +237,17 @@ class MatlabTestClassifier(TestClassifier):
             return None
         return "'" + value.replace("'", "''") + "'"
 
-    def format_suggested_command(self, targets: Sequence[ImpactedTestTarget], project_root: str) -> str | None:
+    def format_suggested_command(self, targets: Sequence[ImpactedTestTarget]) -> str | None:
         if not targets:
             return None
         per_file_whole: dict[str, bool] = {}
         per_file_procs: dict[str, list[str]] = {}
         file_order: list[str] = []
-        abstract_cache: dict[str, bool] = {}
 
         for target in targets:
-            rel = self._resolve_classdef_rel_path(target.relative_path, project_root)
-            if rel not in abstract_cache:
-                abs_path = os.path.join(project_root, rel)
-                if os.path.isfile(abs_path):
-                    try:
-                        with open(abs_path, encoding="utf-8", errors="replace") as f:
-                            abstract_cache[rel] = _MatlabScanner.is_abstract_classdef(f.read())
-                    except OSError:
-                        abstract_cache[rel] = False
-                else:
-                    abstract_cache[rel] = False
-            if abstract_cache[rel]:
-                # Skip Abstract TestCase base classes (cannot be instantiated directly by runtests)
+            if not target.runnable:
                 continue
+            rel = _to_posix_rel_path(target.relative_path)
             if rel not in per_file_whole:
                 per_file_whole[rel] = False
                 per_file_procs[rel] = []
@@ -940,7 +285,7 @@ class MatlabTestClassifier(TestClassifier):
             files_expr = "{" + ", ".join(q for q in q_files if q is not None) + "}"
             return f'matlab -batch "assertSuccess(runtests({files_expr}))"'
 
-        # Multiple files with isolated procedures -> exact per-file TestSuite.fromFile array (no ProcedureName cross-product!)
+        # Multiple files with isolated procedures -> exact per-file TestSuite.fromFile array
         suite_parts: list[str] = []
         for f in file_order:
             q_file = self._matlab_quote(f)
@@ -956,6 +301,42 @@ class MatlabTestClassifier(TestClassifier):
                 proc_expr = proc_list[0] if len(proc_list) == 1 else "{" + ", ".join(proc_list) + "}"
                 suite_parts.append(f"matlab.unittest.TestSuite.fromFile({q_file}, 'ProcedureName', {proc_expr})")
         return f'matlab -batch "assertSuccess(runtests([{", ".join(suite_parts)}]))"'
+
+
+class TestClassifier(ABC):
+    """Language-specific strategy for identifying test targets and formatting isolated test commands."""
+
+    __test__ = False
+
+    @abstractmethod
+    def supports_path(self, relative_path: str) -> bool:
+        """Return True if this classifier applies to ``relative_path``."""
+
+    @abstractmethod
+    def classify_symbol(
+        self,
+        symbol: "LanguageServerSymbol",
+        relative_path: str,
+        project_root: str,
+        retriever: "LanguageServerSymbolRetriever",
+        file_cache: dict[str, str],
+        encoding: str = "utf-8",
+    ) -> TestClassification | None:
+        """Classify ``symbol`` as a test target, or return None if it is not a test entry point."""
+
+    @abstractmethod
+    def classify_file(
+        self,
+        relative_path: str,
+        project_root: str,
+        file_cache: dict[str, str],
+        encoding: str = "utf-8",
+    ) -> TestClassification | None:
+        """Classify a file/module/script-level reference or seed as a test target."""
+
+    @abstractmethod
+    def format_suggested_command(self, targets: Sequence[ImpactedTestTarget], project_root: str) -> str | None:
+        """Format a process-isolated CLI command to run ``targets``, or None if none applies."""
 
 
 class PythonTestClassifier(TestClassifier):
@@ -1023,10 +404,11 @@ class PythonTestClassifier(TestClassifier):
 
     def format_suggested_command(self, targets: Sequence[ImpactedTestTarget], project_root: str) -> str | None:
         del project_root
-        if not targets:
+        runnable_targets = [t for t in targets if t.runnable]
+        if not runnable_targets:
             return None
         raw_nodes: list[str] = []
-        for target in targets:
+        for target in runnable_targets:
             rel = _to_posix_rel_path(target.relative_path)
             if PurePosixPath(rel).name == "conftest.py":
                 parent = str(PurePosixPath(rel).parent)
@@ -1085,9 +467,10 @@ class JsTsTestClassifier(TestClassifier):
         return None
 
     def format_suggested_command(self, targets: Sequence[ImpactedTestTarget], project_root: str) -> str | None:
-        if not targets:
+        runnable_targets = [t for t in targets if t.runnable]
+        if not runnable_targets:
             return None
-        files = list(dict.fromkeys(_to_posix_rel_path(t.relative_path) for t in targets))
+        files = list(dict.fromkeys(_to_posix_rel_path(t.relative_path) for t in runnable_targets))
         quoted = " ".join(_quote_cli_arg(f) for f in files)
         pkg_json = os.path.join(project_root, "package.json")
         if os.path.isfile(pkg_json):
@@ -1213,19 +596,20 @@ class DefaultTestClassifier(TestClassifier):
 
     def format_suggested_command(self, targets: Sequence[ImpactedTestTarget], project_root: str) -> str | None:
         del project_root
-        if not targets:
+        runnable_targets = [t for t in targets if t.runnable]
+        if not runnable_targets:
             return None
-        if all(t.relative_path.endswith("_test.go") for t in targets):
+        if all(t.relative_path.endswith("_test.go") for t in runnable_targets):
             pkgs: list[str] = []
-            for t in targets:
+            for t in runnable_targets:
                 parent_str = str(PurePosixPath(_to_posix_rel_path(t.relative_path)).parent)
                 pkg = "./" if parent_str == "." else f"./{parent_str}"
                 if pkg not in pkgs:
                     pkgs.append(pkg)
             return "go test " + " ".join(_quote_cli_arg(p) for p in pkgs)
-        if all(t.relative_path.endswith(".rs") for t in targets):
-            if len(targets) == 1:
-                t0 = targets[0]
+        if all(t.relative_path.endswith(".rs") for t in runnable_targets):
+            if len(runnable_targets) == 1:
+                t0 = runnable_targets[0]
                 p0 = PurePosixPath(_to_posix_rel_path(t0.relative_path))
                 is_int_test = "tests" in p0.parts and p0.parent.name == "tests"
                 flt = "::".join(part for part in (t0.test_symbol or "").split("/") if part)
@@ -1240,7 +624,7 @@ class DefaultTestClassifier(TestClassifier):
 
 
 class TestClassifierRegistry:
-    """Routes paths to language-specific ``TestClassifier`` strategies."""
+    """Routes paths to language-specific ``TestClassifier`` strategies for generic traversal backends."""
 
     __test__ = False
 
@@ -1249,7 +633,6 @@ class TestClassifierRegistry:
             tuple(classifiers)
             if classifiers is not None
             else (
-                MatlabTestClassifier(),
                 PythonTestClassifier(),
                 JsTsTestClassifier(),
                 DefaultTestClassifier(),
@@ -1262,28 +645,49 @@ class TestClassifierRegistry:
                 return classifier
         return self._classifiers[-1]
 
-    def format_suggested_command(self, targets: Sequence[ImpactedTestTarget], project_root: str) -> str | None:
+    def format_suggested_command(
+        self,
+        targets: Sequence[ImpactedTestTarget],
+        project_root: str,
+        *,
+        matlab_formatter: MatlabTestCommandFormatter | None = None,
+    ) -> str | None:
         if not targets:
             return None
-        grouped: dict[TestClassifier, list[ImpactedTestTarget]] = {}
+        formatter = matlab_formatter or MatlabTestCommandFormatter()
+        grouped: dict[MatlabTestCommandFormatter | TestClassifier, list[ImpactedTestTarget]] = {}
         for target in targets:
-            clf = self.for_path(target.relative_path)
-            grouped.setdefault(clf, []).append(target)
+            if formatter.supports_path(target.relative_path):
+                grouped.setdefault(formatter, []).append(target)
+            else:
+                clf = self.for_path(target.relative_path)
+                grouped.setdefault(clf, []).append(target)
         commands: list[str] = []
-        for clf, group_targets in grouped.items():
-            cmd = clf.format_suggested_command(group_targets, project_root)
+        for strategy, group_targets in grouped.items():
+            if isinstance(strategy, MatlabTestCommandFormatter):
+                cmd = strategy.format_suggested_command(group_targets)
+            else:
+                cmd = strategy.format_suggested_command(group_targets, project_root)
             if cmd:
                 commands.append(cmd)
         return " && ".join(commands) if commands else None
 
 
+@dataclass
+class _ServerSeedGroup:
+    """Seeds coalesced for one language server in first-seed order."""
+
+    lang_server: "SolidLanguageServer"
+    provider: AuthoritativeTestImpact | None
+    seeds: list[tuple[str, str | None]]
+
+
 class TestImpactAnalyzer:
     """
-    Computes statically impacted tests via bounded reverse caller/subtype BFS with strict
-    tri-state epistemic completeness reporting. Never executes user tests.
-
-    On non-authoritative LSP backends, reports ``status="partial"`` with a ``best_effort_backend``
-    frontier gap so ``require_complete=True`` fails closed consistently with ``find_outgoing_calls``.
+    Computes statically impacted tests via server-owned authoritative test-impact resolution
+    (when provided by the language server, such as MATLAB) or bounded reverse caller/subtype BFS
+    for generic LSP backends, with strict tri-state epistemic completeness reporting.
+    Never executes user tests.
     """
 
     __test__ = False
@@ -1297,10 +701,12 @@ class TestImpactAnalyzer:
         project: "Project",
         symbol_retriever: "LanguageServerSymbolRetriever",
         classifiers: TestClassifierRegistry | None = None,
+        matlab_formatter: MatlabTestCommandFormatter | None = None,
     ) -> None:
         self._project = project
         self._retriever = symbol_retriever
         self._classifiers = classifiers or TestClassifierRegistry()
+        self._matlab_formatter = matlab_formatter or MatlabTestCommandFormatter()
 
     @staticmethod
     def _validate_str_sequence(param_name: str, value: Sequence[str] | None, *, allow_empty: bool = True) -> list[str] | None:
@@ -1502,26 +908,449 @@ class TestImpactAnalyzer:
             pass
         return "Reference/implementation analysis reported partial coverage."
 
+    @staticmethod
     def _record_impacted(
-        self,
-        impacted_by_key: dict[tuple[str, str | None], ImpactedTestTarget],
+        impacted_by_key: dict[tuple[str, str | None, bool], ImpactedTestTarget],
         *,
         relative_path: str,
-        classification: TestClassification,
+        test_symbol: str | None,
+        test_kind: TestKind,
         distance: int,
         call_chain: tuple[str, ...],
+        runnable: bool = True,
     ) -> None:
         posix_rel = _to_posix_rel_path(relative_path)
-        key = (posix_rel, classification.test_symbol)
+        key = (posix_rel, test_symbol, runnable)
         existing = impacted_by_key.get(key)
         if existing is None or distance < existing.distance:
             impacted_by_key[key] = ImpactedTestTarget(
                 relative_path=posix_rel,
-                test_symbol=classification.test_symbol,
-                test_kind=classification.kind,
+                test_symbol=test_symbol,
+                test_kind=test_kind,
                 distance=distance,
                 call_chain=call_chain,
+                runnable=runnable,
             )
+
+    @staticmethod
+    def _project_server_selection(sel: AuthoritativeTestImpactSelection) -> tuple[str, str | None, TestKind, int, tuple[str, ...], bool]:
+        rel_path = _to_posix_rel_path(sel.suite.relative_path)
+        call_chain = tuple(_symbol_label(ent.relative_path, ent.name_path) for ent in sel.chain)
+        distance = len(sel.chain) - 1
+        if sel.kind == "unittest_method":
+            test_symbol: str | None = f"{sel.suite.name_path}/{sel.procedure}"
+        elif sel.kind == "unittest_class":
+            test_symbol = sel.suite.name_path
+        elif sel.kind == "function_test":
+            terminal = sel.chain[-1]
+            test_symbol = terminal.name if terminal.entity_kind == "symbol" else None
+        else:
+            test_symbol = None
+        return rel_path, test_symbol, sel.kind, distance, call_chain, sel.runnable
+
+    def _project_authoritative_result(
+        self,
+        res: AuthoritativeTestImpactResult,
+        group_seeds: Sequence[tuple[str, str | None]],
+        *,
+        seed_labels: list[str],
+        seen_seed_labels: set[str],
+        impacted_by_key: dict[tuple[str, str | None, bool], ImpactedTestTarget],
+        add_gap: Callable[[TestImpactGapKind, str, str, str], None],
+    ) -> None:
+        for sr in res.seed_results:
+            for root in sr.roots:
+                label = _symbol_label(root.relative_path, root.name_path)
+                if label not in seen_seed_labels:
+                    seen_seed_labels.add(label)
+                    seed_labels.append(label)
+
+        if res.omitted_roots_count > 0:
+            add_gap(
+                "partial_references",
+                "<omitted>",
+                "",
+                f"Omitted {res.omitted_roots_count} seed root(s) outside project admission rules.",
+            )
+
+        if res.omitted_selections_count > 0:
+            add_gap(
+                "partial_references",
+                "<omitted>",
+                "",
+                f"Omitted {res.omitted_selections_count} impacted test selection(s) referencing excluded files.",
+            )
+
+        for sel in res.selections:
+            rel_path, test_symbol, test_kind, distance, call_chain, runnable = self._project_server_selection(sel)
+            self._record_impacted(
+                impacted_by_key,
+                relative_path=rel_path,
+                test_symbol=test_symbol,
+                test_kind=test_kind,
+                distance=distance,
+                call_chain=call_chain,
+                runnable=runnable,
+            )
+
+        for gap in res.gaps:
+            kind = _SERVER_GAP_CODE_TO_KIND[gap.code]
+            if gap.entity is not None:
+                sym_label = _symbol_label(gap.entity.relative_path, gap.entity.name_path)
+                gap_rel = gap.entity.relative_path
+            elif gap.seed_index is not None:
+                seed_rel, seed_name = group_seeds[gap.seed_index]
+                fallback_name = "<script>" if gap.code == "unsupported_script" else "<file>"
+                sym_label = _symbol_label(seed_rel, seed_name or fallback_name)
+                gap_rel = seed_rel
+            elif gap.relative_path is not None:
+                sym_label = _symbol_label(gap.relative_path, f"<{gap.code}>")
+                gap_rel = gap.relative_path
+            else:
+                sym_label = "<omitted>"
+                gap_rel = ""
+            add_gap(kind, sym_label, gap_rel, gap.reason)
+
+        for lim in res.limitations:
+            lim_kind, lim_reason = _SERVER_LIMITATION_MESSAGES[lim]
+            add_gap(lim_kind, "<workspace>", "", lim_reason)
+
+        for failed_rel in res.failed_files:
+            add_gap(
+                "partial_references", _symbol_label(failed_rel, "<failed>"), failed_rel, f"Workspace file '{failed_rel}' failed to index."
+            )
+
+        for skipped_rel in res.skipped_files:
+            add_gap(
+                "partial_references",
+                _symbol_label(skipped_rel, "<skipped>"),
+                skipped_rel,
+                f"Workspace file '{skipped_rel}' exceeded the MATLAB analysis size limit.",
+            )
+
+        for dropped in res.dropped_diagnostics:
+            add_gap(
+                "partial_references",
+                "<omitted>",
+                "",
+                f"Omitted diagnostic in {dropped.kind} ({dropped.reason}).",
+            )
+
+    def _run_generic_group(
+        self,
+        group_seeds: Sequence[tuple[str, str | None]],
+        *,
+        max_depth: int,
+        remaining_budget: int,
+        encoding: str,
+        file_cache: dict[str, str],
+        noted_best_effort_backends: set[str],
+        seed_labels: list[str],
+        seen_seed_labels: set[str],
+        impacted_by_key: dict[tuple[str, str | None, bool], ImpactedTestTarget],
+        add_gap: Callable[[TestImpactGapKind, str, str, str], None],
+    ) -> tuple[int, int, bool, bool]:
+        """Run generic LSP reverse-BFS traversal for non-authoritative language servers."""
+        queue: deque[tuple[LanguageServerSymbol, str, int, tuple[str, ...]]] = deque()
+        visited: set[tuple[str, str, int | None, int | None]] = set()
+
+        def note_if_non_authoritative(lang_server: "SolidLanguageServer", sym_label: str, rel_path: str) -> None:
+            if lang_server.get_authoritative_navigation() is None:
+                ls_key = str(getattr(lang_server, "language_id", None) or getattr(lang_server, "ls_id", "lsp"))
+                if ls_key not in noted_best_effort_backends:
+                    noted_best_effort_backends.add(ls_key)
+                    add_gap(
+                        "best_effort_backend",
+                        sym_label,
+                        rel_path,
+                        f"Language server '{ls_key}' is non-authoritative; static references, call hierarchy, and heuristic "
+                        "test classifiers cannot prove closed-world absence of dynamic, fixture, or reflective test dependencies.",
+                    )
+
+        hit_seed_node_cap = False
+        all_seed_queries_unsupported = True
+        saw_any_seed_query = False
+        had_seed_partial = False
+
+        for rel_path, maybe_name_path in group_seeds:
+            if hit_seed_node_cap:
+                add_gap(
+                    "max_nodes_reached",
+                    _symbol_label(rel_path, maybe_name_path or "<file>"),
+                    rel_path,
+                    "Reached max_nodes budget while seeding symbols.",
+                )
+                continue
+
+            saw_any_seed_query = True
+            if maybe_name_path is not None:
+                find_res = self._retriever.find_with_status(maybe_name_path, substring_matching=False, within_relative_path=rel_path)
+                if find_res.coverage is not None and find_res.coverage.status == "unsupported":
+                    add_gap(
+                        "unsupported_symbol",
+                        _symbol_label(rel_path, maybe_name_path),
+                        rel_path,
+                        self._format_ref_coverage_reason(find_res.coverage),
+                    )
+                    continue
+                all_seed_queries_unsupported = False
+                if find_res.coverage is not None and find_res.coverage.status == "partial":
+                    had_seed_partial = True
+                    add_gap(
+                        "partial_references",
+                        _symbol_label(rel_path, maybe_name_path),
+                        rel_path,
+                        self._format_ref_coverage_reason(find_res.coverage),
+                    )
+                if not find_res.symbols:
+                    add_gap(
+                        "unresolved_seed",
+                        _symbol_label(rel_path, maybe_name_path),
+                        rel_path,
+                        f"No symbol matching {maybe_name_path!r} found in {rel_path}.",
+                    )
+                    continue
+                resolved_symbols = find_res.symbols
+            else:
+                overview = self._retriever.get_symbol_overview_with_status(rel_path, depth=2)
+                if overview.coverage is not None and overview.coverage.status == "unsupported":
+                    add_gap(
+                        "unsupported_symbol",
+                        _symbol_label(rel_path, "<file>"),
+                        rel_path,
+                        self._format_ref_coverage_reason(overview.coverage),
+                    )
+                    continue
+                all_seed_queries_unsupported = False
+                if overview.coverage is not None and overview.coverage.status == "partial":
+                    had_seed_partial = True
+                    add_gap(
+                        "partial_references",
+                        _symbol_label(rel_path, "<file>"),
+                        rel_path,
+                        self._format_ref_coverage_reason(overview.coverage),
+                    )
+                resolved_symbols = self._collect_file_seed_symbols(overview.symbols)
+                if not resolved_symbols:
+                    clf = self._classifiers.for_path(rel_path)
+                    file_cls = clf.classify_file(rel_path, self._project.project_root, file_cache, encoding)
+                    if file_cls is not None:
+                        label = _symbol_label(rel_path, "<file>")
+                        if label not in seen_seed_labels:
+                            seen_seed_labels.add(label)
+                            seed_labels.append(label)
+                        note_if_non_authoritative(self._retriever.get_language_server(rel_path), label, rel_path)
+                        self._record_impacted(
+                            impacted_by_key,
+                            relative_path=rel_path,
+                            test_symbol=file_cls.test_symbol,
+                            test_kind=file_cls.kind,
+                            distance=0,
+                            call_chain=(label,),
+                        )
+                    else:
+                        add_gap(
+                            "no_symbols_in_file",
+                            _symbol_label(rel_path, "<file>"),
+                            rel_path,
+                            f"No named symbols found in {rel_path}; cannot statically trace callers.",
+                        )
+                    continue
+
+            for sym in resolved_symbols:
+                sym_rel = _to_posix_rel_path(sym.relative_path or rel_path)
+                sym_key = self._symbol_key(sym, sym_rel)
+                if sym_key in visited:
+                    continue
+                if len(visited) >= remaining_budget:
+                    add_gap(
+                        "max_nodes_reached",
+                        _symbol_label(sym_rel, sym.get_name_path()),
+                        sym_rel,
+                        "Reached max_nodes budget while seeding symbols.",
+                    )
+                    hit_seed_node_cap = True
+                    break
+                visited.add(sym_key)
+                label = _symbol_label(sym_rel, sym.get_name_path())
+                if label not in seen_seed_labels:
+                    seen_seed_labels.add(label)
+                    seed_labels.append(label)
+                queue.append((sym, sym_rel, 0, (label,)))
+
+        if saw_any_seed_query and all_seed_queries_unsupported:
+            return 0, 0, True, False
+
+        analyzed_non_test_count = 0
+
+        def enqueue_caller(
+            caller_sym: "LanguageServerSymbol",
+            parent_chain: tuple[str, ...],
+            next_depth: int,
+            source_label: str,
+            source_rel: str,
+        ) -> None:
+            raw_rel = caller_sym.relative_path
+            if not raw_rel:
+                add_gap(
+                    "partial_references",
+                    source_label,
+                    source_rel,
+                    "A referencing symbol lacked a repository-relative path and could not be traversed.",
+                )
+                return
+            caller_rel = _to_posix_rel_path(raw_rel)
+            if self._project.is_ignored_path(caller_rel, is_file=True):
+                add_gap(
+                    "partial_references",
+                    source_label,
+                    source_rel,
+                    "Referencing symbol inside ignored path was skipped during reverse traversal.",
+                )
+                return
+            caller_key = self._symbol_key(caller_sym, caller_rel)
+            if caller_key in visited:
+                return
+            if len(visited) >= remaining_budget:
+                add_gap(
+                    "max_nodes_reached",
+                    source_label,
+                    source_rel,
+                    "Stopped reverse traversal at max_nodes budget.",
+                )
+                return
+            visited.add(caller_key)
+            caller_label = _symbol_label(caller_rel, caller_sym.get_name_path())
+            queue.append((caller_sym, caller_rel, next_depth, (*parent_chain, caller_label)))
+
+        while queue:
+            sym, sym_rel, depth, chain = queue.popleft()
+            sym_label = _symbol_label(sym_rel, sym.get_name_path())
+            clf = self._classifiers.for_path(sym_rel)
+            lang_server = self._retriever.get_language_server(sym_rel)
+            note_if_non_authoritative(lang_server, sym_label, sym_rel)
+
+            classification = clf.classify_symbol(sym, sym_rel, self._project.project_root, self._retriever, file_cache, encoding)
+            if classification is not None:
+                self._record_impacted(
+                    impacted_by_key,
+                    relative_path=sym_rel,
+                    test_symbol=classification.test_symbol,
+                    test_kind=classification.kind,
+                    distance=depth,
+                    call_chain=chain,
+                )
+                if classification.kind in ("unittest_class", "unittest_method"):
+                    class_sym: LanguageServerSymbol | None = sym if sym.symbol_kind == SymbolKind.Class else None
+                    class_rel = sym_rel
+                    if class_sym is None and classification.test_symbol:
+                        class_name = classification.test_symbol.split("/")[0]
+                        matched_res = self._retriever.find_with_status(class_name, substring_matching=False, within_relative_path=class_rel)
+                        if matched_res.coverage.status != "complete":
+                            add_gap(
+                                "partial_references",
+                                _symbol_label(class_rel, class_name),
+                                class_rel,
+                                self._format_ref_coverage_reason(matched_res.coverage),
+                            )
+                        class_sym = next((c for c in matched_res.symbols if c.symbol_kind == SymbolKind.Class), None)
+                    if class_sym is not None:
+                        if depth >= max_depth:
+                            add_gap(
+                                "max_depth_reached",
+                                _symbol_label(class_rel, class_sym.get_name_path()),
+                                class_rel,
+                                f"Stopped TestCase subclass propagation at max_depth={max_depth}.",
+                            )
+                        else:
+                            self._expand_subtypes_or_implementations(
+                                class_sym, class_rel, sym_label, chain, depth, add_gap, enqueue_caller, subclasses_only=True
+                            )
+                continue
+
+            if depth >= max_depth:
+                add_gap(
+                    "max_depth_reached",
+                    sym_label,
+                    sym_rel,
+                    f"Stopped reverse traversal at max_depth={max_depth}; callers beyond this depth were not inspected.",
+                )
+                continue
+
+            if sym.symbol_kind in (SymbolKind.File, SymbolKind.Module):
+                add_gap(
+                    "unsupported_symbol",
+                    sym_label,
+                    sym_rel,
+                    f"Non-test script/module symbol '{sym_label}' cannot be traced further by symbol position.",
+                )
+                continue
+
+            if not sym.location.has_position_in_file():
+                add_gap(
+                    "unsupported_symbol",
+                    sym_label,
+                    sym_rel,
+                    "Symbol does not expose a file position for reference resolution.",
+                )
+                continue
+
+            # 2a. Reverse references
+            ref_res = self._retriever.find_referencing_symbols_with_status_by_location(sym.location, include_body=False)
+            if ref_res.coverage.status == "unsupported":
+                add_gap(
+                    "unsupported_symbol",
+                    sym_label,
+                    sym_rel,
+                    self._format_ref_coverage_reason(ref_res.coverage),
+                )
+            else:
+                analyzed_non_test_count += 1
+                if ref_res.coverage.status == "partial":
+                    add_gap(
+                        "partial_references",
+                        sym_label,
+                        sym_rel,
+                        self._format_ref_coverage_reason(ref_res.coverage),
+                    )
+                for ref in ref_res.references:
+                    ref_sym = ref.symbol
+                    if ref_sym.relative_path and self._symbol_key(ref_sym, ref_sym.relative_path) == self._symbol_key(sym, sym_rel):
+                        continue
+                    enqueue_caller(ref_sym, chain, depth + 1, sym_label, sym_rel)
+
+            # 2b. Implementations / subclasses for classes, interfaces, and methods
+            if sym.symbol_kind in _EXPANDABLE_SUBTYPE_KINDS:
+                self._expand_subtypes_or_implementations(
+                    sym, sym_rel, sym_label, chain, depth, add_gap, enqueue_caller, subclasses_only=False
+                )
+
+            # 2c. Non-authoritative LSP 3.17 incoming calls enrichment when supported
+            if (
+                lang_server.get_authoritative_navigation() is None
+                and sym.symbol_kind in _CALL_HIERARCHY_KINDS
+                and lang_server.supports_call_hierarchy() is not False
+                and sym.location.line is not None
+                and sym.location.column is not None
+            ):
+                _root, in_edges, supported = lang_server.request_call_hierarchy_incoming_calls(
+                    sym_rel, sym.location.line, sym.location.column
+                )
+                if supported:
+                    analyzed_non_test_count += 1
+                    for edge in in_edges:
+                        caller_sym = self._resolve_call_hierarchy_item(lang_server, edge.item)
+                        if caller_sym is not None:
+                            enqueue_caller(caller_sym, chain, depth + 1, sym_label, sym_rel)
+                        else:
+                            add_gap(
+                                "partial_references",
+                                sym_label,
+                                sym_rel,
+                                "An incoming call-hierarchy caller could not be resolved to an admitted workspace symbol.",
+                            )
+
+        return len(visited), analyzed_non_test_count, False, had_seed_partial
 
     def analyze(
         self,
@@ -1540,7 +1369,7 @@ class TestImpactAnalyzer:
             ``name_paths``, or 1:1 paired with ``relative_paths``).
         :param from_git_diff: if True and ``relative_paths`` is omitted, discover uncommitted changes via ``git status``.
         :param max_depth: maximum reverse BFS hops from seed symbols (0..12).
-        :param max_nodes: maximum distinct symbols visited during BFS (1..1024).
+        :param max_nodes: maximum distinct symbols visited across all server groups (1..1024).
         :return: tri-state :class:`ImpactedTestsResult`.
         """
         if type(max_depth) is not int or max_depth < 0 or max_depth > self.MAX_ALLOWED_DEPTH:
@@ -1584,15 +1413,8 @@ class TestImpactAnalyzer:
         else:
             seed_specs = [(p, None) for p in target_paths]
 
-        encoding = self._project.project_config.encoding
-        file_cache: dict[str, str] = {}
         frontier_gaps: list[TestImpactGap] = []
         seen_gaps: set[tuple[TestImpactGapKind, str, str, str]] = set()
-        noted_best_effort_backends: set[str] = set()
-        impacted_by_key: dict[tuple[str, str | None], ImpactedTestTarget] = {}
-        seed_labels: list[str] = []
-        queue: deque[tuple[LanguageServerSymbol, str, int, tuple[str, ...]]] = deque()
-        visited: set[tuple[str, str, int | None, int | None]] = set()
 
         def add_gap(kind: TestImpactGapKind, symbol_label: str, rel_path: str, reason: str) -> None:
             key = (kind, symbol_label, _to_posix_rel_path(rel_path), reason)
@@ -1605,150 +1427,121 @@ class TestImpactAnalyzer:
         for gg in git_gaps:
             add_gap(gg.kind, gg.symbol, gg.relative_path, gg.reason)
 
-        def note_if_non_authoritative(lang_server: "SolidLanguageServer", sym_label: str, rel_path: str) -> None:
-            if lang_server.get_authoritative_navigation() is None:
-                ls_key = str(getattr(lang_server, "language_id", None) or getattr(lang_server, "ls_id", "lsp"))
-                if ls_key not in noted_best_effort_backends:
-                    noted_best_effort_backends.add(ls_key)
-                    add_gap(
-                        "best_effort_backend",
-                        sym_label,
-                        rel_path,
-                        f"Language server '{ls_key}' is non-authoritative; static references, call hierarchy, and heuristic "
-                        "test classifiers cannot prove closed-world absence of dynamic, fixture, or reflective test dependencies.",
-                    )
-
-        # 1. Resolve initial seed symbols
-        hit_seed_node_cap = False
-        all_seed_queries_unsupported = True
-        saw_any_seed_query = False
-
+        # Route validated seeds by language server before requesting symbol overviews.
+        # Intercept non-`.m` MATLAB files (`.mlx`, `.mlapp`) before binding or sending RPCs.
+        groups_by_ls_id: dict[int, _ServerSeedGroup] = {}
+        ordered_groups: list[_ServerSeedGroup] = []
         for rel_path, maybe_name_path in seed_specs:
-            if hit_seed_node_cap:
+            if rel_path.lower().endswith(_NON_SOURCE_MATLAB_SUFFIXES):
                 add_gap(
-                    "max_nodes_reached",
+                    "unsupported_symbol",
                     _symbol_label(rel_path, maybe_name_path or "<file>"),
                     rel_path,
-                    f"Reached max_nodes={max_nodes} while seeding symbols.",
+                    f"MATLAB live/app file '{rel_path}' cannot be statically analyzed for test impact; only '.m' files are supported.",
                 )
-                break
+                continue
+            lang_server = self._retriever.get_language_server(rel_path)
+            ls_id = id(lang_server)
+            group = groups_by_ls_id.get(ls_id)
+            if group is None:
+                provider = lang_server.get_authoritative_test_impact()
+                group = _ServerSeedGroup(lang_server=lang_server, provider=provider, seeds=[])
+                groups_by_ls_id[ls_id] = group
+                ordered_groups.append(group)
+            group.seeds.append((rel_path, maybe_name_path))
 
-            saw_any_seed_query = True
-            if maybe_name_path is not None:
-                find_res = self._retriever.find_with_status(maybe_name_path, substring_matching=False, within_relative_path=rel_path)
-                if find_res.coverage is not None and find_res.coverage.status == "unsupported":
-                    add_gap(
-                        "unsupported_symbol",
-                        _symbol_label(rel_path, maybe_name_path),
-                        rel_path,
-                        self._format_ref_coverage_reason(find_res.coverage),
-                    )
-                    continue
-                all_seed_queries_unsupported = False
-                if find_res.coverage is not None and find_res.coverage.status == "partial":
-                    add_gap(
-                        "partial_references",
-                        _symbol_label(rel_path, maybe_name_path),
-                        rel_path,
-                        self._format_ref_coverage_reason(find_res.coverage),
-                    )
-                if not find_res.symbols:
-                    add_gap(
-                        "unresolved_seed",
-                        _symbol_label(rel_path, maybe_name_path),
-                        rel_path,
-                        f"No symbol matching {maybe_name_path!r} found in {rel_path}.",
-                    )
-                    continue
-                resolved_symbols = find_res.symbols
-            else:
-                overview = self._retriever.get_symbol_overview_with_status(rel_path, depth=2)
-                if overview.coverage is not None and overview.coverage.status == "unsupported":
-                    add_gap(
-                        "unsupported_symbol",
-                        _symbol_label(rel_path, "<file>"),
-                        rel_path,
-                        self._format_ref_coverage_reason(overview.coverage),
-                    )
-                    continue
-                all_seed_queries_unsupported = False
-                if overview.coverage is not None and overview.coverage.status == "partial":
-                    add_gap(
-                        "partial_references",
-                        _symbol_label(rel_path, "<file>"),
-                        rel_path,
-                        self._format_ref_coverage_reason(overview.coverage),
-                    )
-                resolved_symbols = self._collect_file_seed_symbols(overview.symbols)
-                # Flag script-level statements when seeding a MATLAB script (even if it also has local functions)
-                clf = self._classifiers.for_path(rel_path)
-                if isinstance(clf, MatlabTestClassifier):
-                    src_text = _read_text_cached(self._project.project_root, rel_path, file_cache, encoding)
-                    if _MatlabScanner.is_script_file(src_text):
-                        file_cls = clf.classify_file(rel_path, self._project.project_root, file_cache, encoding)
-                        if file_cls is not None:
-                            label = _symbol_label(rel_path, "<file>")
-                            seed_labels.append(label)
-                            self._record_impacted(
-                                impacted_by_key,
-                                relative_path=rel_path,
-                                classification=file_cls,
-                                distance=0,
-                                call_chain=(label,),
-                            )
-                        else:
-                            add_gap(
-                                "unsupported_symbol",
-                                _symbol_label(rel_path, "<script>"),
-                                rel_path,
-                                f"MATLAB script '{rel_path}' cannot be statically traced for top-level script callers.",
-                            )
-                        if not resolved_symbols:
-                            continue
+        encoding = self._project.project_config.encoding
+        file_cache: dict[str, str] = {}
+        noted_best_effort_backends: set[str] = set()
+        impacted_by_key: dict[tuple[str, str | None, bool], ImpactedTestTarget] = {}
+        seed_labels: list[str] = []
+        seen_seed_labels: set[str] = set()
 
-                if not resolved_symbols:
-                    file_cls = clf.classify_file(rel_path, self._project.project_root, file_cache, encoding)
-                    if file_cls is not None:
-                        label = _symbol_label(rel_path, "<file>")
-                        seed_labels.append(label)
-                        note_if_non_authoritative(self._retriever.get_language_server(rel_path), label, rel_path)
-                        self._record_impacted(
-                            impacted_by_key,
-                            relative_path=rel_path,
-                            classification=file_cls,
-                            distance=0,
-                            call_chain=(label,),
-                        )
-                    else:
-                        add_gap(
-                            "no_symbols_in_file",
-                            _symbol_label(rel_path, "<file>"),
-                            rel_path,
-                            f"No named symbols found in {rel_path}; cannot statically trace callers.",
-                        )
-                    continue
+        remaining_budget = max_nodes
+        total_visited_count = 0
+        total_analyzed_non_test_count = 0
+        total_omitted_evidence = 0
+        has_seed_blocking_partial = False
+        executed_provider_groups = 0
+        unsupported_provider_groups = 0
+        unsupported_provider_reasons: list[str] = []
 
-            for sym in resolved_symbols:
-                sym_rel = _to_posix_rel_path(sym.relative_path or rel_path)
-                sym_key = self._symbol_key(sym, sym_rel)
-                if sym_key in visited:
-                    continue
-                if len(visited) >= max_nodes:
+        for group in ordered_groups:
+            if remaining_budget <= 0:
+                for rel_path, maybe_name_path in group.seeds:
                     add_gap(
                         "max_nodes_reached",
-                        _symbol_label(sym_rel, sym.get_name_path()),
-                        sym_rel,
-                        f"Reached max_nodes={max_nodes} while seeding symbols.",
+                        _symbol_label(rel_path, maybe_name_path or "<file>"),
+                        rel_path,
+                        f"Skipped analysis after exhausting shared max_nodes={max_nodes} budget in an earlier language group.",
                     )
-                    hit_seed_node_cap = True
-                    break
-                visited.add(sym_key)
-                label = _symbol_label(sym_rel, sym.get_name_path())
-                seed_labels.append(label)
-                queue.append((sym, sym_rel, 0, (label,)))
+                continue
 
-        if (saw_any_seed_query and all_seed_queries_unsupported) or (not seed_labels and not impacted_by_key):
-            reason = frontier_gaps[0].reason if frontier_gaps else "No analyzable symbols could be resolved from the requested targets."
+            executed_provider_groups += 1
+            if group.provider is not None:
+                req_seeds = [TestImpactSeedSpec(relative_path=rel, name_path=np) for rel, np in group.seeds]
+                auth_res = group.provider.resolve_test_impact(req_seeds, max_depth=max_depth, max_nodes=remaining_budget)
+                if auth_res.outcome == "unsupported":
+                    unsupported_provider_groups += 1
+                    reason = auth_res.unsupported_reason or "Server test-impact analysis is unsupported."
+                    unsupported_provider_reasons.append(reason)
+                    for rel_path, maybe_name_path in group.seeds:
+                        add_gap("unsupported_symbol", _symbol_label(rel_path, maybe_name_path or "<file>"), rel_path, reason)
+                    continue
+
+                total_visited_count += auth_res.visited_symbol_count
+                remaining_budget = max(0, remaining_budget - auth_res.visited_symbol_count)
+                total_analyzed_non_test_count += auth_res.analyzed_non_test_count
+                total_omitted_evidence += auth_res.omitted_roots_count + auth_res.omitted_selections_count
+                if any(lim in ("indexing_failed", "indexing_timeout") for lim in auth_res.limitations) or any(
+                    g.code in ("seed_failed", "seed_skipped_size_limit") for g in auth_res.gaps
+                ):
+                    has_seed_blocking_partial = True
+                self._project_authoritative_result(
+                    auth_res,
+                    group.seeds,
+                    seed_labels=seed_labels,
+                    seen_seed_labels=seen_seed_labels,
+                    impacted_by_key=impacted_by_key,
+                    add_gap=add_gap,
+                )
+            else:
+                visited_n, analyzed_n, all_unsup, seed_partial = self._run_generic_group(
+                    group.seeds,
+                    max_depth=max_depth,
+                    remaining_budget=remaining_budget,
+                    encoding=encoding,
+                    file_cache=file_cache,
+                    noted_best_effort_backends=noted_best_effort_backends,
+                    seed_labels=seed_labels,
+                    seen_seed_labels=seen_seed_labels,
+                    impacted_by_key=impacted_by_key,
+                    add_gap=add_gap,
+                )
+                if all_unsup:
+                    unsupported_provider_groups += 1
+                    unsupported_provider_reasons.append(frontier_gaps[0].reason if frontier_gaps else "All seed queries are unsupported.")
+                if seed_partial:
+                    has_seed_blocking_partial = True
+                total_visited_count += visited_n
+                remaining_budget = max(0, remaining_budget - visited_n)
+                total_analyzed_non_test_count += analyzed_n
+
+        sorted_tests = tuple(
+            sorted(
+                impacted_by_key.values(),
+                key=lambda t: (t.distance, t.relative_path, t.test_symbol or "", not t.runnable),
+            )
+        )
+        suggested_command = self._classifiers.format_suggested_command(
+            sorted_tests,
+            self._project.project_root,
+            matlab_formatter=self._matlab_formatter,
+        )
+
+        # Tri-state status derivation preserving unsupported parity:
+        # 1. All requested providers returned unsupported (and no tests found).
+        if executed_provider_groups > 0 and unsupported_provider_groups == executed_provider_groups and not sorted_tests:
             return ImpactedTestsResult(
                 status="unsupported",
                 seed_symbols=(),
@@ -1756,205 +1549,51 @@ class TestImpactAnalyzer:
                 frontier_gaps=tuple(frontier_gaps),
                 visited_symbol_count=0,
                 suggested_command=None,
-                unsupported_reason=reason,
+                unsupported_reason=unsupported_provider_reasons[0]
+                if unsupported_provider_reasons
+                else "Test-impact analysis is unsupported for the requested targets.",
             )
 
-        # 2. Bounded reverse BFS
-        analyzed_any_non_test = False
-        all_non_test_unsupported = True
-
-        def enqueue_caller(
-            caller_sym: "LanguageServerSymbol",
-            parent_chain: tuple[str, ...],
-            next_depth: int,
-            source_label: str,
-            source_rel: str,
-        ) -> None:
-            raw_rel = caller_sym.relative_path
-            if not raw_rel:
-                add_gap(
-                    "partial_references",
-                    source_label,
-                    source_rel,
-                    "A referencing symbol lacked a repository-relative path and could not be traversed.",
-                )
-                return
-            caller_rel = _to_posix_rel_path(raw_rel)
-            if self._project.is_ignored_path(caller_rel, is_file=True):
-                add_gap(
-                    "partial_references",
-                    source_label,
-                    source_rel,
-                    "Referencing symbol inside ignored path was skipped during reverse traversal.",
-                )
-                return
-            caller_key = self._symbol_key(caller_sym, caller_rel)
-            if caller_key in visited:
-                return
-            if len(visited) >= max_nodes:
-                add_gap(
-                    "max_nodes_reached",
-                    source_label,
-                    source_rel,
-                    f"Stopped reverse traversal at max_nodes={max_nodes}.",
-                )
-                return
-            visited.add(caller_key)
-            caller_label = _symbol_label(caller_rel, caller_sym.get_name_path())
-            queue.append((caller_sym, caller_rel, next_depth, (*parent_chain, caller_label)))
-
-        while queue:
-            sym, sym_rel, depth, chain = queue.popleft()
-            sym_label = _symbol_label(sym_rel, sym.get_name_path())
-            clf = self._classifiers.for_path(sym_rel)
-            lang_server = self._retriever.get_language_server(sym_rel)
-            note_if_non_authoritative(lang_server, sym_label, sym_rel)
-
-            classification = clf.classify_symbol(sym, sym_rel, self._project.project_root, self._retriever, file_cache, encoding)
-            if classification is not None:
-                self._record_impacted(
-                    impacted_by_key,
-                    relative_path=sym_rel,
-                    classification=classification,
-                    distance=depth,
-                    call_chain=chain,
-                )
-                # Propagate to concrete subclasses for BOTH unittest_class and unittest_method on TestCase classes
-                # (handles Abstract/base TestCase classes with inherited methods (Test) or setup methods!)
-                if classification.kind in ("unittest_class", "unittest_method"):
-                    class_sym: LanguageServerSymbol | None = sym if sym.symbol_kind == SymbolKind.Class else None
-                    class_rel = sym_rel
-                    if class_sym is None and classification.test_symbol:
-                        class_name = classification.test_symbol.split("/")[0]
-                        if isinstance(clf, MatlabTestClassifier):
-                            class_rel = clf._resolve_classdef_rel_path(sym_rel, self._project.project_root)
-                        matched_res = self._retriever.find_with_status(class_name, substring_matching=False, within_relative_path=class_rel)
-                        if matched_res.coverage.status != "complete":
-                            add_gap(
-                                "partial_references",
-                                _symbol_label(class_rel, class_name),
-                                class_rel,
-                                self._format_ref_coverage_reason(matched_res.coverage),
-                            )
-                        class_sym = next((c for c in matched_res.symbols if c.symbol_kind == SymbolKind.Class), None)
-                    if class_sym is not None:
-                        if depth >= max_depth:
-                            add_gap(
-                                "max_depth_reached",
-                                _symbol_label(class_rel, class_sym.get_name_path()),
-                                class_rel,
-                                f"Stopped TestCase subclass propagation at max_depth={max_depth}.",
-                            )
-                        else:
-                            self._expand_subtypes_or_implementations(
-                                class_sym, class_rel, sym_label, chain, depth, add_gap, enqueue_caller, subclasses_only=True
-                            )
-                continue
-
-            if depth >= max_depth:
-                add_gap(
-                    "max_depth_reached",
-                    sym_label,
-                    sym_rel,
-                    f"Stopped reverse traversal at max_depth={max_depth}; callers beyond this depth were not inspected.",
-                )
-                continue
-
-            # Never query references at (0, 0) on non-test scripts, modules, or MATLAB %% sections
-            if sym.symbol_kind in (SymbolKind.File, SymbolKind.Module):
-                analyzed_any_non_test = True
-                add_gap(
-                    "unsupported_symbol",
-                    sym_label,
-                    sym_rel,
-                    f"Non-test script/module symbol '{sym_label}' cannot be traced further by symbol position.",
-                )
-                continue
-
-            if not sym.location.has_position_in_file():
-                analyzed_any_non_test = True
-                add_gap(
-                    "unsupported_symbol",
-                    sym_label,
-                    sym_rel,
-                    "Symbol does not expose a file position for reference resolution.",
-                )
-                continue
-
-            analyzed_any_non_test = True
-
-            # 2a. Reverse references
-            ref_res = self._retriever.find_referencing_symbols_with_status_by_location(sym.location, include_body=False)
-            if ref_res.coverage.status == "unsupported":
-                add_gap(
-                    "unsupported_symbol",
-                    sym_label,
-                    sym_rel,
-                    self._format_ref_coverage_reason(ref_res.coverage),
-                )
-            else:
-                all_non_test_unsupported = False
-                if ref_res.coverage.status == "partial":
-                    add_gap(
-                        "partial_references",
-                        sym_label,
-                        sym_rel,
-                        self._format_ref_coverage_reason(ref_res.coverage),
-                    )
-                for ref in ref_res.references:
-                    ref_sym = ref.symbol
-                    if ref_sym.relative_path and self._symbol_key(ref_sym, ref_sym.relative_path) == self._symbol_key(sym, sym_rel):
-                        continue
-                    enqueue_caller(ref_sym, chain, depth + 1, sym_label, sym_rel)
-
-            # 2b. Implementations / subclasses for classes, interfaces, and methods
-            if sym.symbol_kind in _EXPANDABLE_SUBTYPE_KINDS:
-                self._expand_subtypes_or_implementations(
-                    sym, sym_rel, sym_label, chain, depth, add_gap, enqueue_caller, subclasses_only=False
-                )
-
-            # 2c. Non-authoritative LSP 3.17 incoming calls enrichment when supported
-            if (
-                lang_server.get_authoritative_navigation() is None
-                and sym.symbol_kind in _CALL_HIERARCHY_KINDS
-                and lang_server.supports_call_hierarchy() is not False
-                and sym.location.line is not None
-                and sym.location.column is not None
-            ):
-                _root, in_edges, supported = lang_server.request_call_hierarchy_incoming_calls(
-                    sym_rel, sym.location.line, sym.location.column
-                )
-                if supported:
-                    all_non_test_unsupported = False
-                    for edge in in_edges:
-                        caller_sym = self._resolve_call_hierarchy_item(lang_server, edge.item)
-                        if caller_sym is not None:
-                            enqueue_caller(caller_sym, chain, depth + 1, sym_label, sym_rel)
-                        else:
-                            add_gap(
-                                "partial_references",
-                                sym_label,
-                                sym_rel,
-                                "An incoming call-hierarchy caller could not be resolved to an admitted workspace symbol.",
-                            )
-
-        sorted_tests = tuple(
-            sorted(
-                impacted_by_key.values(),
-                key=lambda t: (t.distance, t.relative_path, t.test_symbol or ""),
+        # 2. Zero analyzable seeds resolved and zero impacted tests across all providers
+        #    without seed/indexing/budget/omitted failures (e.g., all seeds are .mlx/.mlapp,
+        #    empty files, unresolved seeds, or production scripts).
+        has_budget_cut = any(g.kind in ("max_depth_reached", "max_nodes_reached") for g in frontier_gaps)
+        if not seed_labels and not sorted_tests and total_omitted_evidence == 0 and not has_seed_blocking_partial and not has_budget_cut:
+            primary_gap = next((g for g in frontier_gaps if g.kind != "untraceable_git_change"), None) or (
+                frontier_gaps[0] if frontier_gaps else None
             )
-        )
-        suggested_command = self._classifiers.format_suggested_command(sorted_tests, self._project.project_root)
+            return ImpactedTestsResult(
+                status="unsupported",
+                seed_symbols=(),
+                impacted_tests=(),
+                frontier_gaps=tuple(frontier_gaps),
+                visited_symbol_count=total_visited_count,
+                suggested_command=None,
+                unsupported_reason=primary_gap.reason
+                if primary_gap is not None
+                else "No analyzable symbols could be resolved from the requested targets.",
+            )
 
-        if analyzed_any_non_test and all_non_test_unsupported and not sorted_tests:
+        # 3. No provider analyzed any non-test symbol, at least one unsupported_symbol gap occurred,
+        #    no seed/indexing/budget/omitted failure occurred, and zero impacted tests were found
+        #    (e.g., sole Worker/compute or Event seed, even alongside unrelated skipped workspace files).
+        first_unsupported_gap = next((g for g in frontier_gaps if g.kind == "unsupported_symbol"), None)
+        if (
+            total_analyzed_non_test_count == 0
+            and first_unsupported_gap is not None
+            and total_omitted_evidence == 0
+            and not has_seed_blocking_partial
+            and not has_budget_cut
+            and not sorted_tests
+        ):
             return ImpactedTestsResult(
                 status="unsupported",
                 seed_symbols=tuple(seed_labels),
                 impacted_tests=(),
                 frontier_gaps=tuple(frontier_gaps),
-                visited_symbol_count=len(visited),
+                visited_symbol_count=total_visited_count,
                 suggested_command=None,
-                unsupported_reason=frontier_gaps[0].reason if frontier_gaps else "Reference analysis is unsupported for these seeds.",
+                unsupported_reason=first_unsupported_gap.reason,
             )
 
         status: TestImpactStatus = "complete" if not frontier_gaps else "partial"
@@ -1963,7 +1602,7 @@ class TestImpactAnalyzer:
             seed_symbols=tuple(seed_labels),
             impacted_tests=sorted_tests,
             frontier_gaps=tuple(frontier_gaps),
-            visited_symbol_count=len(visited),
+            visited_symbol_count=total_visited_count,
             suggested_command=suggested_command,
         )
 
@@ -1992,10 +1631,7 @@ class TestImpactAnalyzer:
                     self._format_ref_coverage_reason(impl_res.coverage),
                 )
             elif impl_res.coverage.status == "unsupported":
-                # Private-folder classes/members in MATLAB cannot be subclassed; otherwise record unsupported gap
-                reason = self._format_ref_coverage_reason(impl_res.coverage)
-                if "private/" not in reason:
-                    add_gap("unsupported_symbol", sym_label, sym_rel, reason)
+                add_gap("unsupported_symbol", sym_label, sym_rel, self._format_ref_coverage_reason(impl_res.coverage))
             if (
                 not impl_res.symbols
                 and impl_res.coverage.status != "unsupported"
@@ -2048,36 +1684,43 @@ class TestImpactAnalyzer:
         lang_server: "SolidLanguageServer",
         item: "lsp_types.CallHierarchyItem",
     ) -> "LanguageServerSymbol | None":
-        from serena.symbol import LanguageServerSymbol
+        uri = item.get("uri")
+        if not uri:
+            return None
+        parsed = urlparse(uri)
+        if parsed.scheme != "file":
+            return None
         from solidlsp.ls_utils import PathUtils
 
-        uri = item.get("uri")
-        sel = item.get("selectionRange") or item.get("range")
-        if not isinstance(uri, str) or not isinstance(sel, dict):
-            return None
-        if urlparse(uri.strip()).scheme.lower() != "file":
+        abs_path = PathUtils.uri_to_path(uri)
+        if not abs_path:
             return None
         try:
-            abs_path = os.path.realpath(PathUtils.uri_to_path(uri.strip()))
-            repo_real = os.path.realpath(lang_server.repository_root_path)
-            rel_path = os.path.relpath(abs_path, repo_real)
-        except (ValueError, OSError):
+            rel_path = os.path.relpath(os.path.realpath(abs_path), os.path.realpath(self._project.project_root))
+        except ValueError:
             return None
         if rel_path.startswith("..") or os.path.isabs(rel_path):
             return None
-        if not self._project.is_path_in_project(abs_path):
+        posix_rel = _to_posix_rel_path(rel_path)
+        if self._project.is_ignored_path(posix_rel, is_file=True):
             return None
-        rel_path = _to_posix_rel_path(rel_path)
-        if lang_server.is_ignored_path(rel_path) or self._project.is_ignored_path(rel_path, is_file=True):
+        sel_range = item.get("selectionRange") or item.get("range")
+        if not sel_range:
             return None
-        start = sel.get("start")
-        if not isinstance(start, dict):
+        start = sel_range["start"]
+        try:
+            doc_symbols = lang_server.request_document_symbols(posix_rel)
+        except Exception:
             return None
-        line_v = start.get("line")
-        col_v = start.get("character")
-        if not isinstance(line_v, int) or isinstance(line_v, bool) or not isinstance(col_v, int) or isinstance(col_v, bool):
+        best = None
+        for sym_dict in doc_symbols.iter_symbols():
+            loc = sym_dict.get("location", {}).get("range")
+            sym_sel = sym_dict.get("selectionRange") or loc
+            if sym_sel and sym_sel["start"]["line"] == start["line"] and sym_sel["start"]["character"] == start["character"]:
+                best = sym_dict
+                break
+        if best is None:
             return None
-        resolved = lang_server._request_symbol_at_location(rel_path, line_v, col_v, include_body=False)
-        if resolved is not None:
-            return LanguageServerSymbol(resolved)
-        return None
+        from serena.symbol import LanguageServerSymbol
+
+        return LanguageServerSymbol(best)

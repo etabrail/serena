@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Iterable, KeysView
+from collections.abc import Collection, Iterable, KeysView
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import unquote, urlsplit
 
@@ -61,12 +61,22 @@ class MatlabSourceTable:
                 raise StaleSymbolSourceError(f"Multiple source snapshots for the same file {snapshot.uri!r}.")
             seen.add(key)
 
-    def __init__(self, raw_sources: object, method: str, source: SymbolSourceSnapshot | None = None) -> None:
+    def __init__(
+        self,
+        raw_sources: object,
+        method: str,
+        source: SymbolSourceSnapshot | None = None,
+        *,
+        sources: Collection[SymbolSourceSnapshot] | None = None,
+    ) -> None:
+        if source is not None and sources is not None:
+            raise ValueError("Pass either 'source' or 'sources', not both.")
+        submitted = tuple(sources) if sources is not None else ((source,) if source is not None else ())
         self._method = method
-        self._records = self._decode(raw_sources, method, source)
-        self._source = source
+        self._records = self._decode(raw_sources, method, submitted)
+        self._submitted = submitted
         self._admitted_keys: set[str] = set()
-        self._target_key: str | None = None
+        self._submitted_by_local_key: dict[str, SymbolSourceSnapshot] | None = None
 
     @property
     def uris(self) -> KeysView[str]:
@@ -84,10 +94,11 @@ class MatlabSourceTable:
         key = self._local_key(absolute_path)
         if key in self._admitted_keys:
             raise SolidLSPException(f"Invalid {self._method} response: duplicate source for one workspace file.")
-        if self._source is not None:
-            if self._target_key is None:
-                self._target_key = self._local_key(self._source.absolute_path)
-            if key == self._target_key and evidence != self._source.evidence:
+        if self._submitted:
+            if self._submitted_by_local_key is None:
+                self._submitted_by_local_key = {self._local_key(s.absolute_path): s for s in self._submitted}
+            submitted_match = self._submitted_by_local_key.get(key)
+            if submitted_match is not None and evidence != submitted_match.evidence:
                 raise SolidLSPException(f"Invalid {self._method} response: source evidence does not match the submitted revision.")
         self._admitted_keys.add(key)
         return SymbolSourceSnapshot(uri=uri, absolute_path=absolute_path, relative_path=relative_path, evidence=evidence)
@@ -101,12 +112,17 @@ class MatlabSourceTable:
         raise ValueError("expected exactly the fields for an open or closed source record")
 
     @classmethod
-    def _decode(cls, raw_sources: object, method: str, source: SymbolSourceSnapshot | None) -> dict[str, SymbolSourceEvidence]:
-        """Check record shape, unique file identities and the submitted revision."""
+    def _decode(
+        cls,
+        raw_sources: object,
+        method: str,
+        submitted: tuple[SymbolSourceSnapshot, ...],
+    ) -> dict[str, SymbolSourceEvidence]:
+        """Check record shape, unique file identities and all submitted revisions."""
         if not isinstance(raw_sources, list):
             raise SolidLSPException(f"Invalid {method} response: 'sources' must be a list.")
 
-        requested_key = cls.file_key(source.uri) if source is not None else None
+        requested_by_key = {cls.file_key(s.uri): s for s in submitted}
         parsed: dict[str, SymbolSourceEvidence] = {}
         seen: set[str] = set()
         for idx, raw in enumerate(raw_sources):
@@ -122,7 +138,8 @@ class MatlabSourceTable:
                     raise ValueError(f"duplicate source record for URI {uri!r}")
                 seen.add(key)
                 evidence = cls._evidence(item)
-                if source is not None and key == requested_key and evidence != source.evidence:
+                expected = requested_by_key.get(key)
+                if expected is not None and evidence != expected.evidence:
                     raise ValueError("source evidence does not match the submitted revision")
                 parsed[uri] = evidence
             except (ValueError, OSError) as exc:

@@ -39,6 +39,7 @@ from solidlsp.language_servers.matlab_mutation_policy import MatlabMutationPolic
 from solidlsp.language_servers.matlab_navigation import MatlabAuthoritativeNavigation
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.language_servers.matlab_symbol_query import MatlabSymbolQuery
+from solidlsp.language_servers.matlab_test_impact import MatlabAuthoritativeTestImpact
 from solidlsp.ls import (
     CatalogSymbolRecord,
     DefinitionLocationsResult,
@@ -81,12 +82,13 @@ from solidlsp.symbol_source import (
     SymbolSourceVerifier,
     VerifiedSourceView,
 )
+from solidlsp.test_impact import AuthoritativeTestImpact
 
 log = logging.getLogger(__name__)
 
 # Environment variable for MATLAB installation path
 MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
-MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 54
+MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 55
 MINIMUM_NODE_MAJOR: Final = 26
 
 
@@ -618,6 +620,15 @@ class MatlabLanguageServer(SolidLanguageServer):
     def get_authoritative_navigation(self) -> AuthoritativeNavigation:
         """Return the MATLAB navigation provider for an active session."""
         return self._get_matlab_navigation()
+
+    def get_authoritative_test_impact(self) -> AuthoritativeTestImpact:
+        """Return the MATLAB server-owned test-impact provider for an active session."""
+        self._require_protocol_session()
+        provider = getattr(self, "_authoritative_test_impact", None)
+        if provider is None:
+            provider = MatlabAuthoritativeTestImpact(self, self._get_matlab_navigation())
+            self._authoritative_test_impact = provider
+        return provider
 
     def _get_matlab_navigation(self) -> MatlabAuthoritativeNavigation:
         self._require_protocol_session()

@@ -15,7 +15,7 @@ $server = (Resolve-Path ..\MATLAB-language-server).Path
 $project = 'C:\wrk\github\jam-da'
 $env:MATLAB_PATH = 'C:\Program Files\MATLAB\R2026b'
 $store = "$env:LOCALAPPDATA\SerenaMatlab"
-$name = 'r1-v54'
+$name = 'r1-v55'
 $pair = "$store\releases\$name"
 python scripts\stage_matlab_pair.py stage $name --server $server --matlab $env:MATLAB_PATH
 $env:SERENA_TEST_MATLAB_SERVER_SCRIPT = "$pair\MATLAB-language-server\out\index.js"
@@ -324,14 +324,14 @@ It does not lock independent editing tools or shell access.
 
 ### Phase 2 & Phase 3 capabilities and public qualification
 
-Beyond core navigation and refactoring, the verified MATLAB pair (Protocol v54) supports:
+Beyond core navigation and refactoring, the verified MATLAB pair (Protocol v55) supports:
 
 - **Class & Type Hierarchy (`find_type_hierarchy`, optional tool / optional `lsp.find_type_hierarchy` REPL API):** direct supertypes and legal direct subtypes respecting `Sealed` and `AllowedSubclasses`.
 - **Modern `arguments` block analysis:** `arguments (Output)` return-type inference for outgoing calls and receiver resolution, plus `arguments` Name-Value struct parameters (`Name=Value`, omitted optional positional arguments, `arguments (Repeating)`, and `struct(a=1)`).
 - **Snapshot-keyed field-graph caching:** repeat and cross-file `find_field_path_usages` / `get_struct_shape` queries on an unchanged workspace snapshot reuse the frozen field solve.
 - **Opt-in struct contract auditing (`get_struct_shape(..., audit_contract=True)`):** closed-world reporting of `missing_required_field`, `unchecked_conditional_read`, and opt-in `dead_write` (`include_dead_writes=True`) while abstaining soundly on partial or depth-truncated subtrees.
 - **Canonical formatting and transactional code actions (`format_file`, `get_code_actions`, `apply_code_action`, optional tools / optional `lsp.*` REPL APIs):** MATLAB `formatCode.m` formatting with CRLF and single UTF-8 BOM preservation, plus live MLINT `(CAN FIX)` quick-fixes with dry-run previews and TOCTOU verification.
-- **Process-isolated static test-impact selection (`find_impacted_tests`, optional tool / optional `lsp.find_impacted_tests` REPL API):** bounded reverse caller/subtype BFS across `matlab.unittest.TestCase` classes/methods/parameters and `functiontests` files (plus Python/JS/TS/Go/Rust), emitting a process-isolated `matlab -batch "assertSuccess(runtests(...))"` command without executing user tests inside the LSP MVM. On authoritative MATLAB workspaces, clean traversals return `status="complete"`; on non-authoritative LSP backends or when dynamic/config/fixture/script/untracked gaps exist, `status="partial"` is returned so `require_complete=True` fails closed.
+- **Process-isolated static test-impact selection (`find_impacted_tests`, optional tool / optional `lsp.find_impacted_tests` REPL API):** server-owned MATLAB test classification and bounded reverse caller/subtype traversal (`matlab/resolveTestImpact`) across `matlab.unittest.TestCase`/`matlab.perftest.TestCase`/`matlab.uitest.TestCase` classes/methods/parameters and confirmed `functiontests` suites (plus generic traversal for Python/JS/TS/Go/Rust), emitting a process-isolated `matlab -batch "assertSuccess(runtests(...))"` command without executing user tests inside the LSP MVM. On authoritative MATLAB workspaces, clean traversals return `status="complete"`; on non-authoritative LSP backends or when dynamic/config/fixture/script/untracked gaps exist, `status="partial"` is returned so `require_complete=True` fails closed.
 - **Cross-language LSP 3.17 Call Hierarchy:** `find_outgoing_calls` also works on non-MATLAB LSP 3.17 servers that implement `textDocument/prepareCallHierarchy` (e.g. TypeScript, Rust, Go, Java, C++, C#, Swift, Kotlin, Haskell; note that Serena's default Python server `pyright` does not implement Call Hierarchy and reports `unsupported`) as best-effort (`status="partial"`, failing closed when `require_complete=True`).
 
 To qualify all Phase 2 & Phase 3 capabilities on any machine without private repositories, run:

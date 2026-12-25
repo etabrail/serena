@@ -136,6 +136,7 @@ class MatlabNavigationFiles:
         method: str,
         source: SymbolSourceSnapshot | None = None,
         *,
+        sources: Collection[SymbolSourceSnapshot] | None = None,
         reference_mode: bool = False,
     ) -> None:
         self._method = method
@@ -155,7 +156,7 @@ class MatlabNavigationFiles:
             if reference_mode and not isinstance(group["sites"], list):
                 raise proto_err(method, f"files[{idx}].sites must be a list.")
 
-        self._sources = MatlabSourceTable([group["revision"] for group in raw_groups], method, source)
+        self._sources = MatlabSourceTable([group["revision"] for group in raw_groups], method, source, sources=sources)
 
         self._entities_by_id: dict[str, MatlabNavigationEntity] = {}
         self._group_uri_by_entity_id: dict[str, str] = {}

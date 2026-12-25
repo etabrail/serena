@@ -1826,6 +1826,7 @@ class LspImpactedTestsRenderer(Renderer[LspImpactedTests]):
                     **({"test_symbol": t.test_symbol} if t.test_symbol is not None else {}),
                     "test_kind": t.test_kind,
                     "distance": t.distance,
+                    **({"runnable": False} if not t.runnable else {}),
                     **({"call_chain": list(t.call_chain)} if include_chains else {}),
                 }
                 for t in res.impacted_tests
@@ -1853,7 +1854,7 @@ class LspImpactedTestsRenderer(Renderer[LspImpactedTests]):
         yield self._to_json(self._build_payload(obj, include_chains=False, include_gap_reasons=False))
         summary: dict[str, Any] = {
             "status": res.status,
-            "impacted_test_files": list(dict.fromkeys(t.relative_path for t in res.impacted_tests)),
+            "impacted_test_files": list(dict.fromkeys(t.relative_path for t in res.impacted_tests if t.runnable)),
             "impacted_tests_count": len(res.impacted_tests),
             "frontier_gaps_count": len(res.frontier_gaps),
             **({"gap_kinds": dict(sorted(Counter(g.kind for g in res.frontier_gaps).items()))} if res.frontier_gaps else {}),

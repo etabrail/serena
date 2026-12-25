@@ -14,19 +14,35 @@ from serena.config.serena_config import ProjectConfig, SerenaConfig
 from serena.project import Project
 from serena.repl.api.lsp_api import IncompleteCoverageError, LspImpactedTests, LspImpactedTestsRenderer
 from serena.symbol import (
-    ImplementingLanguageServerSymbolsResult,
     LanguageServerSymbol,
     LanguageServerSymbolQueryResult,
     LanguageServerSymbolRetriever,
     ReferenceInLanguageServerSymbol,
     ReferencingLanguageServerSymbolsResult,
 )
-from serena.test_impact import TestImpactAnalyzer
+from serena.test_impact import (
+    DefaultTestClassifier,
+    ImpactedTestsResult,
+    ImpactedTestTarget,
+    MatlabTestCommandFormatter,
+    TestImpactAnalyzer,
+    TestImpactGap,
+    _to_posix_rel_path,
+)
 from serena.tools import FindImpactedTestsTool, ToolMarkerOptional
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.ls_types import SymbolKind
-from solidlsp.navigation import ImplementationCoverage, ReferenceCoverage
+from solidlsp.navigation import NavigationEntity, NavigationEntityKind, NavigationPosition, NavigationRange, ReferenceCoverage
+from solidlsp.symbol_source import DiskSourceEvidence, SymbolSourceSnapshot
+from solidlsp.test_impact import (
+    AuthoritativeTestImpact,
+    AuthoritativeTestImpactGap,
+    AuthoritativeTestImpactResult,
+    AuthoritativeTestImpactSeedResult,
+    AuthoritativeTestImpactSelection,
+    TestImpactSeedSpec,
+)
 
 
 def _make_symbol(
@@ -64,6 +80,45 @@ def _make_symbol(
     return LanguageServerSymbol(raw)
 
 
+def _make_nav_entity(
+    tmp_path: Path,
+    eid: str,
+    rel_path: str,
+    name: str,
+    *,
+    name_path: str | None = None,
+    symbol_kind: SymbolKind = SymbolKind.Function,
+    entity_kind: NavigationEntityKind = "symbol",
+    line: int = 0,
+) -> NavigationEntity:
+    abs_path = tmp_path / rel_path
+    nav_range = NavigationRange(
+        start=NavigationPosition(line=line, character=0),
+        end=NavigationPosition(line=line, character=len(name)),
+    )
+    rel_posix = rel_path.replace("\\", "/")
+    snap = SymbolSourceSnapshot(
+        uri=abs_path.as_uri(),
+        absolute_path=str(abs_path),
+        relative_path=rel_posix,
+        evidence=DiskSourceEvidence(raw_byte_sha256="a" * 64),
+    )
+    return NavigationEntity(
+        id=eid,
+        entity_kind=entity_kind,
+        uri=abs_path.as_uri(),
+        relative_path=rel_posix,
+        absolute_path=str(abs_path),
+        name=name,
+        name_path=name_path or name,
+        container_name="",
+        symbol_kind=symbol_kind,
+        range=nav_range,
+        selection_range=nav_range,
+        source_snapshot=snap,
+    )
+
+
 def _make_project(tmp_path: Path, language_servers: list[LanguageServerId], ignored_paths: list[str] | None = None) -> Project:
     return Project(
         project_root=str(tmp_path),
@@ -85,10 +140,12 @@ def _attach_mock_ls(
     supported_suffixes: tuple[str, ...],
     supports_impl: bool = True,
     authoritative: bool = False,
+    test_impact_provider: AuthoritativeTestImpact | None = None,
 ) -> tuple[LanguageServerSymbolRetriever, MagicMock]:
     ls_mock = MagicMock(spec=SolidLanguageServer)
     ls_mock.repository_root_path = project.project_root
     ls_mock.get_authoritative_navigation.return_value = MagicMock() if authoritative else None
+    ls_mock.get_authoritative_test_impact.return_value = test_impact_provider
     ls_mock.supports_implementation_request_for_server.return_value = supports_impl
     ls_mock.supports_type_hierarchy_request_for_server.return_value = False
     ls_mock.supports_call_hierarchy.return_value = False
@@ -103,172 +160,369 @@ def _attach_mock_ls(
     return retriever, ls_mock
 
 
-def test_matlab_multihop_testcase_impact_selection_and_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_matlab_authoritative_provider_delegates_single_request_and_projects_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     (tmp_path / "helper.m").write_text("function y = helper(x)\n    y = x + 1;\nend\n", encoding="utf-8")
     (tmp_path / "wrapper.m").write_text("function y = wrapper(x)\n    y = helper(x) * 2;\nend\n", encoding="utf-8")
-    (tmp_path / "WrapperTest.m").write_text(
-        "classdef WrapperTest < matlab.unittest.TestCase\n"
-        "    methods (Test)\n"
-        "        function testWrapper(testCase)\n"
-        "            testCase.verifyEqual(wrapper(2), 6);\n"
-        "        end\n"
-        "    end\n"
-        "end\n",
-        encoding="utf-8",
+    (tmp_path / "WrapperTest.m").write_text("classdef WrapperTest < matlab.unittest.TestCase\nend\n", encoding="utf-8")
+
+    ent_helper = _make_nav_entity(tmp_path, "e0", "helper.m", "helper")
+    ent_wrapper = _make_nav_entity(tmp_path, "e1", "wrapper.m", "wrapper")
+    ent_test = _make_nav_entity(
+        tmp_path, "e2", "WrapperTest.m", "testWrapper", name_path="WrapperTest/testWrapper", symbol_kind=SymbolKind.Method
     )
-    (tmp_path / "OtherTest.m").write_text(
-        "classdef OtherTest < matlab.unittest.TestCase\n"
-        "    methods (Test)\n"
-        "        function testUnrelated(testCase)\n"
-        "            testCase.verifyEqual(1, 1);\n"
-        "        end\n"
-        "    end\n"
-        "end\n",
-        encoding="utf-8",
+    ent_suite = _make_nav_entity(tmp_path, "e3", "WrapperTest.m", "WrapperTest", symbol_kind=SymbolKind.Class)
+
+    provider = MagicMock(spec=AuthoritativeTestImpact)
+    provider.resolve_test_impact.return_value = AuthoritativeTestImpactResult(
+        outcome="analyzed",
+        seed_results=(AuthoritativeTestImpactSeedResult(seed_index=0, roots=(ent_helper,)),),
+        selections=(
+            AuthoritativeTestImpactSelection(
+                suite=ent_suite,
+                kind="unittest_method",
+                procedure="testWrapper",
+                runnable=True,
+                chain=(ent_helper, ent_wrapper, ent_test),
+            ),
+        ),
+        visited_symbol_count=3,
+        analyzed_non_test_count=2,
     )
 
     project = _make_project(tmp_path, [LanguageServerId.MATLAB])
-    retriever, _ls = _attach_mock_ls(project, monkeypatch, supported_suffixes=(".m",), authoritative=True)
-
-    sym_helper = _make_symbol(tmp_path, "helper.m", "helper", SymbolKind.Function, line=0, col=13)
-    sym_wrapper = _make_symbol(tmp_path, "wrapper.m", "wrapper", SymbolKind.Function, line=0, col=13)
-    sym_test = _make_symbol(
-        tmp_path,
-        "WrapperTest.m",
-        "testWrapper",
-        SymbolKind.Method,
-        line=2,
-        col=17,
-        name_path="WrapperTest/testWrapper",
+    retriever, _ls = _attach_mock_ls(
+        project,
+        monkeypatch,
+        supported_suffixes=(".m", ".mlx", ".mlapp"),
+        authoritative=True,
+        test_impact_provider=provider,
     )
+    # Authoritative MATLAB seeds must never invoke generic symbol overviews
+    overview_spy = MagicMock(side_effect=AssertionError("overview must not be called for authoritative test-impact seeds"))
+    monkeypatch.setattr(retriever, "get_symbol_overview_with_status", overview_spy)
 
-    monkeypatch.setattr(
-        retriever,
-        "get_symbol_overview_with_status",
-        lambda rel, depth=0: LanguageServerSymbolQueryResult(
-            symbols=[sym_helper] if rel == "helper.m" else [],
-            scope_kind="file",
-        ),
-    )
-    monkeypatch.setattr(
-        retriever,
-        "find_with_status",
-        lambda pattern, **_kw: LanguageServerSymbolQueryResult(symbols=[], scope_kind="file"),
-    )
+    result = TestImpactAnalyzer(project, retriever).analyze(relative_paths=["helper.m"])
 
-    def _refs_by_loc(loc, **_kwargs) -> ReferencingLanguageServerSymbolsResult:
-        if loc.relative_path == "helper.m":
-            return ReferencingLanguageServerSymbolsResult(
-                references=[ReferenceInLanguageServerSymbol(symbol=sym_wrapper, line=1, character=8)],
-                coverage=ReferenceCoverage(),
-            )
-        if loc.relative_path == "wrapper.m":
-            return ReferencingLanguageServerSymbolsResult(
-                references=[ReferenceInLanguageServerSymbol(symbol=sym_test, line=3, character=33)],
-                coverage=ReferenceCoverage(),
-            )
-        return ReferencingLanguageServerSymbolsResult(references=[], coverage=ReferenceCoverage())
-
-    monkeypatch.setattr(retriever, "find_referencing_symbols_with_status_by_location", _refs_by_loc)
-
-    analyzer = TestImpactAnalyzer(project, retriever)
-    result = analyzer.analyze(relative_paths=["helper.m"])
-
+    assert provider.resolve_test_impact.call_count == 1
     assert result.status == "complete"
     assert result.frontier_gaps == ()
+    assert result.visited_symbol_count == 3
+    assert result.seed_symbols == ("helper.m::helper",)
     assert len(result.impacted_tests) == 1
     target = result.impacted_tests[0]
     assert target.relative_path == "WrapperTest.m"
     assert target.test_symbol == "WrapperTest/testWrapper"
     assert target.test_kind == "unittest_method"
     assert target.distance == 2
+    assert target.runnable is True
     assert target.call_chain == ("helper.m::helper", "wrapper.m::wrapper", "WrapperTest.m::WrapperTest/testWrapper")
     assert result.suggested_command == "matlab -batch \"assertSuccess(runtests('WrapperTest.m', 'ProcedureName', 'testWrapper'))\""
-    # Verify picklability for project-server REPL transport
     assert pickle.loads(pickle.dumps(result)) == result
 
 
-def test_matlab_setup_method_and_base_testcase_subclass_propagation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    (tmp_path / "fixture.m").write_text("function f = fixture()\n    f = 1;\nend\n", encoding="utf-8")
-    (tmp_path / "BaseTest.m").write_text(
-        "classdef BaseTest < matlab.unittest.TestCase\n"
-        "    methods (TestMethodSetup)\n"
-        "        function setup(testCase)\n"
-        "            fixture();\n"
-        "        end\n"
-        "    end\n"
-        "end\n",
-        encoding="utf-8",
+def test_matlab_command_formatter_filters_runnable_with_zero_disk_reads_and_formats_multi_suite() -> None:
+    formatter = MatlabTestCommandFormatter()
+    assert _to_posix_rel_path(".hidden/mod.py") == ".hidden/mod.py"
+    assert _to_posix_rel_path("./pkg/mod.py") == "pkg/mod.py"
+
+    # Non-runnable abstract base produces no command, while concrete subclass does (without any files on disk)
+    assert (
+        formatter.format_suggested_command(
+            [
+                ImpactedTestTarget(
+                    relative_path="AbstractBaseTest.m",
+                    test_symbol="AbstractBaseTest/testShared",
+                    test_kind="unittest_method",
+                    distance=1,
+                    call_chain=(),
+                    runnable=False,
+                )
+            ]
+        )
+        is None
     )
-    (tmp_path / "SubTest.m").write_text(
-        "classdef SubTest < BaseTest\n"
-        "    methods (Test)\n"
-        "        function testChild(testCase)\n"
-        "            testCase.verifyTrue(true);\n"
-        "        end\n"
-        "    end\n"
-        "end\n",
-        encoding="utf-8",
+
+    cmd_with_abstract_and_concrete = formatter.format_suggested_command(
+        [
+            ImpactedTestTarget(
+                relative_path="AbstractBaseTest.m",
+                test_symbol="AbstractBaseTest/testShared",
+                test_kind="unittest_method",
+                distance=1,
+                call_chain=(),
+                runnable=False,
+            ),
+            ImpactedTestTarget(
+                relative_path="ConcreteChildTest.m",
+                test_symbol="ConcreteChildTest",
+                test_kind="unittest_class",
+                distance=2,
+                call_chain=(),
+                runnable=True,
+            ),
+        ]
+    )
+    assert cmd_with_abstract_and_concrete == "matlab -batch \"assertSuccess(runtests('ConcreteChildTest.m'))\""
+
+    # Multi-file isolated procedures use per-file TestSuite.fromFile array
+    multi_cmd = formatter.format_suggested_command(
+        [
+            ImpactedTestTarget(
+                relative_path="ATest.m",
+                test_symbol="ATest/testA",
+                test_kind="unittest_method",
+                distance=1,
+                call_chain=(),
+            ),
+            ImpactedTestTarget(
+                relative_path="@FolderTest/FolderTest.m",
+                test_symbol="FolderTest/testProto",
+                test_kind="unittest_method",
+                distance=1,
+                call_chain=(),
+            ),
+        ]
+    )
+    assert multi_cmd is not None
+    assert "assertSuccess(runtests([" in multi_cmd
+    assert "matlab.unittest.TestSuite.fromFile('ATest.m', 'ProcedureName', 'testA')" in multi_cmd
+    assert "matlab.unittest.TestSuite.fromFile('@FolderTest/FolderTest.m', 'ProcedureName', 'testProto')" in multi_cmd
+
+    # Whole-suite runnable target subsumes individual procedure in the same file
+    subsumed = formatter.format_suggested_command(
+        [
+            ImpactedTestTarget(
+                relative_path="ATest.m",
+                test_symbol="ATest/testA",
+                test_kind="unittest_method",
+                distance=1,
+                call_chain=(),
+            ),
+            ImpactedTestTarget(
+                relative_path="ATest.m",
+                test_symbol="ATest",
+                test_kind="unittest_class",
+                distance=2,
+                call_chain=(),
+            ),
+        ]
+    )
+    assert subsumed == "matlab -batch \"assertSuccess(runtests('ATest.m'))\""
+
+    # Unsafe shell characters return None
+    assert (
+        formatter.format_suggested_command(
+            [
+                ImpactedTestTarget(
+                    relative_path='bad"$(whoami)Test.m',
+                    test_symbol=None,
+                    test_kind="test_file",
+                    distance=1,
+                    call_chain=(),
+                )
+            ]
+        )
+        is None
+    )
+
+
+def test_mixed_language_coalescing_shared_budget_and_zero_remaining_short_circuit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "a.m").write_text("function a()\nend\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("def b(): pass\n", encoding="utf-8")
+    (tmp_path / "c.m").write_text("function c()\nend\n", encoding="utf-8")
+    (tmp_path / "ATest.m").write_text("classdef ATest < matlab.unittest.TestCase\nend\n", encoding="utf-8")
+
+    ent_a = _make_nav_entity(tmp_path, "e0", "a.m", "a")
+    ent_c = _make_nav_entity(tmp_path, "e1", "c.m", "c")
+    ent_suite = _make_nav_entity(tmp_path, "e2", "ATest.m", "ATest", symbol_kind=SymbolKind.Class)
+
+    matlab_provider = MagicMock(spec=AuthoritativeTestImpact)
+    matlab_provider.resolve_test_impact.return_value = AuthoritativeTestImpactResult(
+        outcome="analyzed",
+        seed_results=(
+            AuthoritativeTestImpactSeedResult(seed_index=0, roots=(ent_a,)),
+            AuthoritativeTestImpactSeedResult(seed_index=1, roots=(ent_c,)),
+        ),
+        selections=(
+            AuthoritativeTestImpactSelection(
+                suite=ent_suite,
+                kind="unittest_class",
+                runnable=True,
+                chain=(ent_a, ent_suite),
+            ),
+        ),
+        visited_symbol_count=3,
+        analyzed_non_test_count=2,
+    )
+
+    matlab_ls = MagicMock(spec=SolidLanguageServer)
+    matlab_ls.repository_root_path = str(tmp_path)
+    matlab_ls.get_authoritative_navigation.return_value = MagicMock()
+    matlab_ls.get_authoritative_test_impact.return_value = matlab_provider
+
+    py_ls = MagicMock(spec=SolidLanguageServer)
+    py_ls.repository_root_path = str(tmp_path)
+    py_ls.get_authoritative_navigation.return_value = None
+    py_ls.get_authoritative_test_impact.return_value = None
+    py_ls.supports_implementation_request_for_server.return_value = False
+    py_ls.supports_type_hierarchy_request_for_server.return_value = False
+    py_ls.supports_call_hierarchy.return_value = False
+
+    project = _make_project(tmp_path, [LanguageServerId.MATLAB, LanguageServerId.PYTHON])
+    ls_manager = MagicMock()
+    ls_manager.get_language_server.side_effect = lambda rel: matlab_ls if rel.endswith(".m") else py_ls
+    monkeypatch.setattr(project, "language_server_manager", ls_manager)
+    retriever = LanguageServerSymbolRetriever(project)
+    monkeypatch.setattr(retriever, "can_analyze_file", lambda rel: rel.endswith((".m", ".py")))
+    overview_spy = MagicMock(side_effect=AssertionError("Python group must be short-circuited when shared budget hits 0"))
+    monkeypatch.setattr(retriever, "get_symbol_overview_with_status", overview_spy)
+
+    # Non-contiguous MATLAB seeds ["a.m", "b.py", "c.m"] coalesce into ONE MATLAB RPC at index 0,
+    # consume all max_nodes=3, and short-circuit b.py with max_nodes_reached without invoking Python overview!
+    res = TestImpactAnalyzer(project, retriever).analyze(relative_paths=["a.m", "b.py", "c.m"], max_nodes=3)
+
+    assert matlab_provider.resolve_test_impact.call_count == 1
+    called_seeds = matlab_provider.resolve_test_impact.call_args.args[0]
+    assert called_seeds == [
+        TestImpactSeedSpec(relative_path="a.m"),
+        TestImpactSeedSpec(relative_path="c.m"),
+    ]
+    assert matlab_provider.resolve_test_impact.call_args.kwargs["max_nodes"] == 3
+    assert overview_spy.call_count == 0
+    assert res.status == "partial"
+    assert any(g.kind == "max_nodes_reached" and g.relative_path == "b.py" for g in res.frontier_gaps)
+    assert len(res.impacted_tests) == 1
+    assert res.impacted_tests[0].relative_path == "ATest.m"
+
+
+def test_mlx_mlapp_interception_unsupported_parity_and_renderer_runnable_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "live.mlx").write_text("binary", encoding="utf-8")
+    (tmp_path / "app.mlapp").write_text("binary", encoding="utf-8")
+    (tmp_path / "helper.m").write_text("function helper()\nend\n", encoding="utf-8")
+    (tmp_path / "HelperTest.m").write_text("classdef HelperTest < matlab.unittest.TestCase\nend\n", encoding="utf-8")
+
+    ent_helper = _make_nav_entity(tmp_path, "e0", "helper.m", "helper")
+    ent_suite = _make_nav_entity(tmp_path, "e1", "HelperTest.m", "HelperTest", symbol_kind=SymbolKind.Class)
+
+    provider = MagicMock(spec=AuthoritativeTestImpact)
+    provider.resolve_test_impact.return_value = AuthoritativeTestImpactResult(
+        outcome="analyzed",
+        seed_results=(AuthoritativeTestImpactSeedResult(seed_index=0, roots=(ent_helper,)),),
+        selections=(
+            AuthoritativeTestImpactSelection(
+                suite=ent_suite,
+                kind="unittest_class",
+                runnable=True,
+                chain=(ent_helper, ent_suite),
+            ),
+        ),
+        visited_symbol_count=2,
+        analyzed_non_test_count=1,
     )
 
     project = _make_project(tmp_path, [LanguageServerId.MATLAB])
-    retriever, _ls = _attach_mock_ls(project, monkeypatch, supported_suffixes=(".m",), authoritative=True)
+    retriever, _ls = _attach_mock_ls(
+        project,
+        monkeypatch,
+        supported_suffixes=(".m", ".mlx", ".mlapp"),
+        authoritative=True,
+        test_impact_provider=provider,
+    )
+    analyzer = TestImpactAnalyzer(project, retriever)
 
-    sym_fixture = _make_symbol(tmp_path, "fixture.m", "fixture", SymbolKind.Function, line=0, col=13)
-    sym_base_cls = _make_symbol(tmp_path, "BaseTest.m", "BaseTest", SymbolKind.Class, line=0, col=9)
-    sym_base_setup = _make_symbol(tmp_path, "BaseTest.m", "setup", SymbolKind.Method, line=2, col=17, name_path="BaseTest/setup")
-    sym_sub_cls = _make_symbol(tmp_path, "SubTest.m", "SubTest", SymbolKind.Class, line=0, col=9)
+    # 1. Sole .mlx / .mlapp seeds -> status="unsupported" with ZERO provider RPCs
+    only_mlx = analyzer.analyze(relative_paths=["live.mlx", "app.mlapp"])
+    assert only_mlx.status == "unsupported"
+    assert provider.resolve_test_impact.call_count == 0
+    assert {g.relative_path for g in only_mlx.frontier_gaps if g.kind == "unsupported_symbol"} == {"live.mlx", "app.mlapp"}
 
-    monkeypatch.setattr(
-        retriever,
-        "get_symbol_overview_with_status",
-        lambda rel, depth=0: LanguageServerSymbolQueryResult(
-            symbols=[sym_fixture] if rel == "fixture.m" else [],
-            scope_kind="file",
-        ),
-    )
-    monkeypatch.setattr(
-        retriever,
-        "find_with_status",
-        lambda pattern, substring_matching=False, within_relative_path=None: LanguageServerSymbolQueryResult(
-            symbols=[sym_base_cls] if pattern == "BaseTest" and within_relative_path == "BaseTest.m" else [],
-            scope_kind="file",
-        ),
-    )
-    monkeypatch.setattr(
-        retriever,
-        "find_supertype_symbols_by_location",
-        lambda loc: [sym_base_cls] if loc.relative_path == "SubTest.m" else [],
-    )
-    monkeypatch.setattr(
-        retriever,
-        "find_referencing_symbols_with_status_by_location",
-        lambda loc, **_kw: (
-            ReferencingLanguageServerSymbolsResult(
-                references=[ReferenceInLanguageServerSymbol(symbol=sym_base_setup, line=3, character=12)],
-                coverage=ReferenceCoverage(),
-            )
-            if loc.relative_path == "fixture.m"
-            else ReferencingLanguageServerSymbolsResult(references=[], coverage=ReferenceCoverage())
-        ),
-    )
-    monkeypatch.setattr(
-        retriever,
-        "find_implementing_symbols_by_location_with_status",
-        lambda loc, **_kw: (
-            ImplementingLanguageServerSymbolsResult(symbols=[sym_sub_cls], coverage=ImplementationCoverage())
-            if loc.relative_path == "BaseTest.m" and loc.line == 0
-            else ImplementingLanguageServerSymbolsResult(symbols=[], coverage=ImplementationCoverage())
-        ),
-    )
+    # 2. Mixed .mlx + .m -> .m still analyzed, overall status="partial"
+    mixed = analyzer.analyze(relative_paths=["live.mlx", "helper.m"])
+    assert provider.resolve_test_impact.call_count == 1
+    assert mixed.status == "partial"
+    assert len(mixed.impacted_tests) == 1
+    assert any(g.kind == "unsupported_symbol" and g.relative_path == "live.mlx" for g in mixed.frontier_gaps)
 
-    result = TestImpactAnalyzer(project, retriever).analyze(relative_paths=["fixture.m"])
-    assert result.status == "complete"
-    assert [(t.relative_path, t.test_symbol, t.test_kind) for t in result.impacted_tests] == [
-        ("BaseTest.m", "BaseTest", "unittest_class"),
-        ("SubTest.m", "SubTest", "unittest_class"),
-    ]
-    assert result.suggested_command == "matlab -batch \"assertSuccess(runtests({'BaseTest.m', 'SubTest.m'}))\""
+    # 3. Sole analyzedNonTestCount=0 with unsupported_symbol gap -> status="unsupported" (Q2 parity)
+    provider.resolve_test_impact.return_value = AuthoritativeTestImpactResult(
+        outcome="analyzed",
+        seed_results=(AuthoritativeTestImpactSeedResult(seed_index=0, roots=(ent_helper,)),),
+        selections=(),
+        visited_symbol_count=1,
+        analyzed_non_test_count=0,
+        gaps=(
+            AuthoritativeTestImpactGap(
+                stage="references",
+                code="unsupported_symbol",
+                reason="Dynamic receiver lookup is unsupported.",
+                entity=ent_helper,
+                relative_path="helper.m",
+            ),
+        ),
+    )
+    unsup_sym = analyzer.analyze(relative_paths=["helper.m"])
+    assert unsup_sym.status == "unsupported"
+    assert unsup_sym.unsupported_reason == "Dynamic receiver lookup is unsupported."
+
+    # 3b. Mixed live.mlx (unsupported_symbol) + helper.m stopped at max_depth=0 (max_depth_reached,
+    #     analyzed_non_test_count=0) MUST stay status="partial", never collapse to status="unsupported"!
+    provider.resolve_test_impact.return_value = AuthoritativeTestImpactResult(
+        outcome="analyzed",
+        seed_results=(AuthoritativeTestImpactSeedResult(seed_index=0, roots=(ent_helper,)),),
+        selections=(),
+        visited_symbol_count=1,
+        analyzed_non_test_count=0,
+        gaps=(
+            AuthoritativeTestImpactGap(
+                stage="budget",
+                code="max_depth_reached",
+                reason="Stopped reverse traversal at maxDepth=0.",
+                entity=ent_helper,
+                relative_path="helper.m",
+            ),
+        ),
+    )
+    mixed_depth_zero = analyzer.analyze(relative_paths=["live.mlx", "helper.m"], max_depth=0)
+    assert mixed_depth_zero.status == "partial"
+    assert {g.kind for g in mixed_depth_zero.frontier_gaps} == {"unsupported_symbol", "max_depth_reached"}
+
+    # 4. Renderer emits "runnable": False sparsely and filters Body 3 impacted_test_files to runnable targets
+    res_mixed_runnable = ImpactedTestsResult(
+        status="complete",
+        seed_symbols=("Base.m::Base",),
+        impacted_tests=(
+            ImpactedTestTarget(
+                relative_path="AbstractBaseTest.m",
+                test_symbol="AbstractBaseTest/testShared",
+                test_kind="unittest_method",
+                distance=1,
+                call_chain=("Base.m::Base", "AbstractBaseTest.m::AbstractBaseTest/testShared"),
+                runnable=False,
+            ),
+            ImpactedTestTarget(
+                relative_path="ConcreteTest.m",
+                test_symbol="ConcreteTest",
+                test_kind="unittest_class",
+                distance=2,
+                call_chain=("Base.m::Base", "AbstractBaseTest.m::AbstractBaseTest/testShared", "ConcreteTest.m::ConcreteTest"),
+                runnable=True,
+            ),
+        ),
+        frontier_gaps=(),
+        visited_symbol_count=3,
+        suggested_command="matlab -batch \"assertSuccess(runtests('ConcreteTest.m'))\"",
+    )
+    fake_agent = SimpleNamespace(serena_config=SimpleNamespace(default_max_tool_answer_chars=20000))
+    renderer = LspImpactedTestsRenderer(fake_agent, -1)
+    obj = LspImpactedTests(res_mixed_runnable, renderer)
+    bodies = list(renderer._bodies(obj))
+    body1 = json.loads(bodies[0])
+    assert body1["impacted_tests"][0]["runnable"] is False
+    assert "runnable" not in body1["impacted_tests"][1]
+    body3 = json.loads(bodies[2])
+    assert body3["impacted_test_files"] == ["ConcreteTest.m"]
 
 
 def test_python_pytest_impact_selection_and_helper_expansion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -317,7 +571,6 @@ def test_python_pytest_impact_selection_and_helper_expansion(tmp_path: Path, mon
 
     monkeypatch.setattr(retriever, "find_referencing_symbols_with_status_by_location", _refs)
 
-    # C1: Non-authoritative Python LSP reports status="partial" with best_effort_backend gap
     result = TestImpactAnalyzer(project, retriever).analyze(relative_paths=["core.py"], name_paths=["calc"])
     assert result.status == "partial"
     assert any(g.kind == "best_effort_backend" for g in result.frontier_gaps)
@@ -348,7 +601,6 @@ def test_partial_frontier_depth_cap_node_cap_and_renderer_shortening(tmp_path: P
         lambda rel, depth=0: LanguageServerSymbolQueryResult(symbols=[sym_a] if rel == "a.py" else [], scope_kind="file"),
     )
 
-    # 1. Partial reference frontier -> status="partial" + require_complete refusal
     monkeypatch.setattr(
         retriever,
         "find_referencing_symbols_with_status_by_location",
@@ -366,7 +618,6 @@ def test_partial_frontier_depth_cap_node_cap_and_renderer_shortening(tmp_path: P
     with pytest.raises(IncompleteCoverageError):
         IncompleteCoverageError.check("find_impacted_tests", partial_res.status)
 
-    # 2. Depth cap -> status="partial" + max_depth_reached
     monkeypatch.setattr(
         retriever,
         "find_referencing_symbols_with_status_by_location",
@@ -384,21 +635,24 @@ def test_partial_frontier_depth_cap_node_cap_and_renderer_shortening(tmp_path: P
     assert any(g.kind == "max_depth_reached" for g in depth_capped.frontier_gaps)
     assert depth_capped.impacted_tests == ()
 
-    # 3. Node cap -> status="partial" + max_nodes_reached
     node_capped = analyzer.analyze(relative_paths=["a.py"], max_nodes=1)
     assert node_capped.status == "partial"
     assert any(g.kind == "max_nodes_reached" for g in node_capped.frontier_gaps)
 
-    # 4. Explicit ignored or unsupported or bare-string validation
     with pytest.raises(ValueError, match="ignored"):
         analyzer.analyze(relative_paths=["ignored.py"])
     with pytest.raises(ValueError, match="list/sequence"):
         analyzer.analyze(relative_paths="a.py")
+    with pytest.raises(ValueError, match="max_depth"):
+        analyzer.analyze(relative_paths=["a.py"], max_depth=True)
+    with pytest.raises(ValueError, match="max_nodes"):
+        analyzer.analyze(relative_paths=["a.py"], max_nodes=False)
+    with pytest.raises(ValueError, match="non-empty"):
+        analyzer.analyze(relative_paths=["a.py"], name_paths=[])
     (tmp_path / "notes.txt").write_text("hello", encoding="utf-8")
     with pytest.raises(ValueError, match="No configured language server"):
         analyzer.analyze(relative_paths=["notes.txt"])
 
-    # 5. Renderer warning banner & progressive budget shortening
     fake_agent = SimpleNamespace(serena_config=SimpleNamespace(default_max_tool_answer_chars=20000))
     rendered_full = LspImpactedTests(depth_capped, LspImpactedTestsRenderer(fake_agent, -1)).represent()
     assert "WARNING: Impacted-test selection is partial" in rendered_full
@@ -411,13 +665,24 @@ def test_partial_frontier_depth_cap_node_cap_and_renderer_shortening(tmp_path: P
     assert "max_depth_reached" in rendered_short
     assert len(rendered_short) <= 220
 
+    unsup_res = ImpactedTestsResult(
+        status="unsupported",
+        seed_symbols=(),
+        impacted_tests=(),
+        frontier_gaps=(TestImpactGap(kind="unsupported_symbol", symbol="x", relative_path="a.py", reason="detail " * 80),),
+        visited_symbol_count=0,
+        suggested_command=None,
+        unsupported_reason="All seeds unsupported",
+    )
+    rendered_unsup = LspImpactedTests(unsup_res, LspImpactedTestsRenderer(fake_agent, 350)).represent()
+    assert "All seeds unsupported" in rendered_unsup
+
 
 def test_from_git_diff_discovers_modified_tracked_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     subprocess.run(["git", "-C", str(tmp_path), "init"], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(tmp_path), "config", "user.email", "test@example.com"], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "Test User"], check=True, capture_output=True)
 
-    # C2: Also verify subdirectory project_root inside a git repo!
     pkg = tmp_path / "pkg"
     pkg.mkdir()
     (pkg / "work.m").write_text("function y = work()\n    y = 1;\nend\n", encoding="utf-8")
@@ -435,33 +700,43 @@ def test_from_git_diff_discovers_modified_tracked_files(tmp_path: Path, monkeypa
     subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(tmp_path), "commit", "-m", "init"], check=True, capture_output=True)
 
-    # Clean tracked code-only edit -> status="complete" with 0 untraceable gaps
-    (pkg / "work.m").write_text("function y = work()\n    y = 2;\nend\n", encoding="utf-8")
+    ent_work = _make_nav_entity(pkg, "e0", "work.m", "work")
+    ent_test = _make_nav_entity(pkg, "e1", "WorkTest.m", "testWork", name_path="WorkTest/testWork", symbol_kind=SymbolKind.Method)
+    ent_suite = _make_nav_entity(pkg, "e2", "WorkTest.m", "WorkTest", symbol_kind=SymbolKind.Class)
+    provider = MagicMock(spec=AuthoritativeTestImpact)
+    provider.resolve_test_impact.return_value = AuthoritativeTestImpactResult(
+        outcome="analyzed",
+        seed_results=(AuthoritativeTestImpactSeedResult(seed_index=0, roots=(ent_work,)),),
+        selections=(
+            AuthoritativeTestImpactSelection(
+                suite=ent_suite,
+                kind="unittest_method",
+                procedure="testWork",
+                runnable=True,
+                chain=(ent_work, ent_test),
+            ),
+        ),
+        visited_symbol_count=2,
+        analyzed_non_test_count=1,
+    )
 
     project = _make_project(pkg, [LanguageServerId.MATLAB])
-    retriever, _ls = _attach_mock_ls(project, monkeypatch, supported_suffixes=(".m",), authoritative=True)
-    sym_work = _make_symbol(pkg, "work.m", "work", SymbolKind.Function, line=0, col=13)
-    sym_test = _make_symbol(pkg, "WorkTest.m", "testWork", SymbolKind.Method, line=2, col=17, name_path="WorkTest/testWork")
-
-    monkeypatch.setattr(
-        retriever,
-        "get_symbol_overview_with_status",
-        lambda rel, depth=0: LanguageServerSymbolQueryResult(symbols=[sym_work] if rel == "work.m" else [], scope_kind="file"),
-    )
-    monkeypatch.setattr(
-        retriever,
-        "find_with_status",
-        lambda pattern, **_kw: LanguageServerSymbolQueryResult(symbols=[], scope_kind="file"),
-    )
-    monkeypatch.setattr(
-        retriever,
-        "find_referencing_symbols_with_status_by_location",
-        lambda loc, **_kw: ReferencingLanguageServerSymbolsResult(
-            references=[ReferenceInLanguageServerSymbol(symbol=sym_test, line=3, character=27)] if loc.relative_path == "work.m" else [],
-            coverage=ReferenceCoverage(),
-        ),
+    retriever, _ls = _attach_mock_ls(
+        project,
+        monkeypatch,
+        supported_suffixes=(".m",),
+        authoritative=True,
+        test_impact_provider=provider,
     )
 
+    # Clean repo -> complete and empty without calling provider
+    empty_res = TestImpactAnalyzer(project, retriever).analyze(from_git_diff=True)
+    assert empty_res.status == "complete"
+    assert empty_res.impacted_tests == ()
+    assert provider.resolve_test_impact.call_count == 0
+
+    # Clean tracked code-only edit -> status="complete" with 0 untraceable gaps
+    (pkg / "work.m").write_text("function y = work()\n    y = 2;\nend\n", encoding="utf-8")
     clean_res = TestImpactAnalyzer(project, retriever).analyze(from_git_diff=True)
     assert clean_res.status == "complete"
     assert clean_res.frontier_gaps == ()
@@ -469,7 +744,7 @@ def test_from_git_diff_discovers_modified_tracked_files(tmp_path: Path, monkeypa
     assert len(clean_res.impacted_tests) == 1
     assert clean_res.impacted_tests[0].relative_path == "WorkTest.m"
 
-    # C2: Non-code edit + untracked file emit untraceable_git_change gaps and force status="partial"
+    # Non-code edit + untracked file emit untraceable_git_change gaps and force status="partial"
     (pkg / "README.md").write_text("# updated\n", encoding="utf-8")
     (pkg / "untracked.m").write_text("function x()\nend\n", encoding="utf-8")
     mixed_res = TestImpactAnalyzer(project, retriever).analyze(from_git_diff=True)
@@ -484,334 +759,7 @@ def test_find_impacted_tests_tool_is_optional() -> None:
     assert FindImpactedTestsTool.get_name_from_cls() == "find_impacted_tests"
 
 
-def test_matlab_classifier_scanner_arguments_hooks_and_command_safety(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from serena.test_impact import ImpactedTestTarget, MatlabTestClassifier, _to_posix_rel_path
-
-    # H8: leading dot in hidden directories is preserved
-    assert _to_posix_rel_path(".hidden/mod.py") == ".hidden/mod.py"
-    assert _to_posix_rel_path("./pkg/mod.py") == "pkg/mod.py"
-
-    # C6: arguments block inside methods (Test), methods(testCase) call, nested parens,
-    # TestParameter properties, TestCase constructor, nested helper inside (Test) method (H9)
-    tc_src = (
-        "classdef AdvTest < matlab.unittest.TestCase;\n"
-        "    properties (TestParameter)\n"
-        "        Scale = {1, 2}\n"
-        "    end\n"
-        "    methods\n"
-        "        function tc = AdvTest()\n"
-        "        end\n"
-        "    end\n"
-        "    methods (Description='case (1)', Test, TestTags={'front end'})\n"
-        "        function testFirst(testCase, Scale)\n"
-        "            arguments\n"
-        "                testCase (1,1) AdvTest\n"
-        "                Scale (1,1) double\n"
-        "            end\n"
-        "            m = methods(testCase); %#ok<NASGU>\n"
-        "            nestedHelper();\n"
-        "            function nestedHelper()\n"
-        "                testCase.verifyGreaterThan(Scale, 0);\n"
-        "            end\n"
-        "        end\n"
-        "        function testSecond(testCase)\n"
-        "            %{\n"
-        "              %{ nested comment with end %}\n"
-        "            %}\n"
-        "            s = 'don''t break end' ... inline comment with end\n"
-        "                ;\n"
-        "            testCase.verifyNotEmpty(s);\n"
-        "        end\n"
-        "    end\n"
-        "end\n"
-    )
-    (tmp_path / "AdvTest.m").write_text(tc_src, encoding="utf-8")
-
-    # H9: plain helper named TestUtils.m must NOT be misclassified as a test
-    (tmp_path / "TestUtils.m").write_text("function y = TestUtils(x)\n    y = x + 1;\nend\n", encoding="utf-8")
-
-    # C6: functiontests setupOnce hook
-    (tmp_path / "funcSuiteTest.m").write_text(
-        "function tests = funcSuiteTest\n"
-        "    tests = functiontests(localfunctions);\n"
-        "end\n"
-        "function setupOnce(testCase)\n"
-        "    testCase.TestData.v = 1;\n"
-        "end\n"
-        "function testOne(testCase)\n"
-        "    verifyEqual(testCase, testCase.TestData.v, 1);\n"
-        "end\n",
-        encoding="utf-8",
-    )
-
-    # H9: @Class/method.m prototype lookup in @Class/Class.m
-    cls_dir = tmp_path / "@FolderTest"
-    cls_dir.mkdir()
-    (cls_dir / "FolderTest.m").write_text(
-        "classdef FolderTest < matlab.unittest.TestCase\n    methods (Test)\n        testProto(testCase)\n    end\nend\n",
-        encoding="utf-8",
-    )
-    (cls_dir / "testProto.m").write_text("function testProto(testCase)\n    testCase.verifyTrue(true);\nend\n", encoding="utf-8")
-
-    project = _make_project(tmp_path, [LanguageServerId.MATLAB])
-    retriever, _ls = _attach_mock_ls(project, monkeypatch, supported_suffixes=(".m",), authoritative=True)
-    clf = MatlabTestClassifier()
-    cache: dict[str, str] = {}
-
-    sym_second = _make_symbol(tmp_path, "AdvTest.m", "testSecond", SymbolKind.Method, line=20, col=17, name_path="AdvTest/testSecond")
-    c_second = clf.classify_symbol(sym_second, "AdvTest.m", str(tmp_path), retriever, cache)
-    assert c_second is not None and c_second.kind == "unittest_method" and c_second.test_symbol == "AdvTest/testSecond"
-
-    sym_nested = _make_symbol(
-        tmp_path,
-        "AdvTest.m",
-        "nestedHelper",
-        SymbolKind.Function,
-        line=16,
-        col=21,
-        name_path="AdvTest/testFirst/nestedHelper",
-    )
-    c_nested = clf.classify_symbol(sym_nested, "AdvTest.m", str(tmp_path), retriever, cache)
-    assert c_nested is not None and c_nested.kind == "unittest_method" and c_nested.test_symbol == "AdvTest/testFirst"
-
-    sym_param = _make_symbol(tmp_path, "AdvTest.m", "Scale", SymbolKind.Property, line=2, col=8, name_path="AdvTest/Scale")
-    c_param = clf.classify_symbol(sym_param, "AdvTest.m", str(tmp_path), retriever, cache)
-    assert c_param is not None and c_param.kind == "unittest_class"
-
-    sym_ctor = _make_symbol(tmp_path, "AdvTest.m", "AdvTest", SymbolKind.Constructor, line=5, col=22, name_path="AdvTest/AdvTest")
-    c_ctor = clf.classify_symbol(sym_ctor, "AdvTest.m", str(tmp_path), retriever, cache)
-    assert c_ctor is not None and c_ctor.kind == "unittest_class"
-
-    sym_utils = _make_symbol(tmp_path, "TestUtils.m", "TestUtils", SymbolKind.Function, line=0, col=13)
-    assert clf.classify_symbol(sym_utils, "TestUtils.m", str(tmp_path), retriever, cache) is None
-
-    sym_setup_once = _make_symbol(tmp_path, "funcSuiteTest.m", "setupOnce", SymbolKind.Function, line=3, col=9)
-    c_setup = clf.classify_symbol(sym_setup_once, "funcSuiteTest.m", str(tmp_path), retriever, cache)
-    assert c_setup is not None and c_setup.kind == "function_test"
-
-    sym_proto = _make_symbol(tmp_path, "@FolderTest/testProto.m", "testProto", SymbolKind.Method, line=0, col=9)
-    c_proto = clf.classify_symbol(sym_proto, "@FolderTest/testProto.m", str(tmp_path), retriever, cache)
-    assert c_proto is not None and c_proto.kind == "unittest_method" and c_proto.test_symbol == "FolderTest/testProto"
-
-    # H7: Multi-file isolated procedures use TestSuite.fromFile array + assertSuccess; unsafe shell chars return None
-    multi_cmd = clf.format_suggested_command(
-        [
-            ImpactedTestTarget(
-                relative_path="ATest.m",
-                test_symbol="ATest/testA",
-                test_kind="unittest_method",
-                distance=1,
-                call_chain=(),
-            ),
-            ImpactedTestTarget(
-                relative_path="@FolderTest/testProto.m",
-                test_symbol="FolderTest/testProto",
-                test_kind="unittest_method",
-                distance=1,
-                call_chain=(),
-            ),
-        ],
-        str(tmp_path),
-    )
-    assert multi_cmd is not None
-    assert "assertSuccess(runtests([" in multi_cmd
-    assert "matlab.unittest.TestSuite.fromFile('ATest.m', 'ProcedureName', 'testA')" in multi_cmd
-    assert "matlab.unittest.TestSuite.fromFile('@FolderTest/FolderTest.m', 'ProcedureName', 'testProto')" in multi_cmd
-
-    unsafe_cmd = clf.format_suggested_command(
-        [
-            ImpactedTestTarget(
-                relative_path='bad"$(whoami)Test.m',
-                test_symbol=None,
-                test_kind="test_file",
-                distance=1,
-                call_chain=(),
-            )
-        ],
-        str(tmp_path),
-    )
-    assert unsafe_cmd is None
-
-
-def test_seeding_coverage_properties_scripts_abstract_subclass_and_validation(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from serena.symbol import SymbolQueryCoverage
-
-    (tmp_path / "Cfg.m").write_text("classdef Cfg\n    properties\n        Rate = 1\n    end\nend\n", encoding="utf-8")
-    (tmp_path / "runScript.m").write_text("x = 1;\ny = Cfg.Rate;\n", encoding="utf-8")
-    (tmp_path / "AbstractBaseTest.m").write_text(
-        "classdef (Abstract) AbstractBaseTest < matlab.unittest.TestCase\n"
-        "    methods (Test)\n"
-        "        function testShared(tc)\n"
-        "            tc.verifyEqual(Cfg.Rate, 1);\n"
-        "        end\n"
-        "    end\n"
-        "end\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "ConcreteSubTest.m").write_text(
-        "classdef ConcreteSubTest < AbstractBaseTest\nend\n",
-        encoding="utf-8",
-    )
-
-    project = _make_project(tmp_path, [LanguageServerId.MATLAB])
-    retriever, _ls = _attach_mock_ls(project, monkeypatch, supported_suffixes=(".m",), authoritative=True)
-
-    sym_rate = _make_symbol(tmp_path, "Cfg.m", "Rate", SymbolKind.Property, line=2, col=8, name_path="Cfg/Rate")
-    sym_cfg = _make_symbol(tmp_path, "Cfg.m", "Cfg", SymbolKind.Class, line=0, col=9, children=[sym_rate.symbol_root])
-    sym_script = _make_symbol(tmp_path, "runScript.m", "runScript", SymbolKind.File, line=0, col=0)
-    sym_abs_cls = _make_symbol(tmp_path, "AbstractBaseTest.m", "AbstractBaseTest", SymbolKind.Class, line=0, col=20)
-    sym_shared_test = _make_symbol(
-        tmp_path,
-        "AbstractBaseTest.m",
-        "testShared",
-        SymbolKind.Method,
-        line=2,
-        col=17,
-        name_path="AbstractBaseTest/testShared",
-    )
-    sym_concrete = _make_symbol(tmp_path, "ConcreteSubTest.m", "ConcreteSubTest", SymbolKind.Class, line=0, col=9)
-
-    monkeypatch.setattr(
-        retriever,
-        "get_symbol_overview_with_status",
-        lambda rel, depth=0: LanguageServerSymbolQueryResult(symbols=[sym_cfg] if rel == "Cfg.m" else [], scope_kind="file"),
-    )
-    monkeypatch.setattr(
-        retriever,
-        "find_with_status",
-        lambda pattern, substring_matching=False, within_relative_path=None: LanguageServerSymbolQueryResult(
-            symbols=[sym_abs_cls] if pattern == "AbstractBaseTest" and within_relative_path == "AbstractBaseTest.m" else [],
-            scope_kind="file",
-        ),
-    )
-
-    queried_files: list[str] = []
-
-    def _refs(loc, **_kw) -> ReferencingLanguageServerSymbolsResult:
-        queried_files.append(loc.relative_path)
-        if loc.relative_path == "Cfg.m" and loc.line == 2:
-            return ReferencingLanguageServerSymbolsResult(
-                references=[
-                    ReferenceInLanguageServerSymbol(symbol=sym_script, line=1, character=4),
-                    ReferenceInLanguageServerSymbol(symbol=sym_shared_test, line=3, character=27),
-                ],
-                coverage=ReferenceCoverage(),
-            )
-        return ReferencingLanguageServerSymbolsResult(references=[], coverage=ReferenceCoverage())
-
-    monkeypatch.setattr(retriever, "find_referencing_symbols_with_status_by_location", _refs)
-    monkeypatch.setattr(
-        retriever,
-        "find_implementing_symbols_by_location_with_status",
-        lambda loc, **_kw: ImplementingLanguageServerSymbolsResult(
-            symbols=[sym_concrete] if loc.relative_path == "AbstractBaseTest.m" else [],
-            coverage=ImplementationCoverage(),
-        ),
-    )
-    monkeypatch.setattr(
-        retriever,
-        "find_supertype_symbols_by_location",
-        lambda loc: [sym_abs_cls] if loc.relative_path == "ConcreteSubTest.m" else [],
-    )
-
-    analyzer = TestImpactAnalyzer(project, retriever)
-    res = analyzer.analyze(relative_paths=["Cfg.m"])
-
-    # C3: Property `Cfg/Rate` WAS seeded (not dropped by is_low_level())!
-    assert "Cfg.m::Cfg/Rate" in res.seed_symbols
-    # C5: Non-test MATLAB script `runScript.m` emitted unsupported_symbol and was NEVER queried at (0, 0)!
-    assert "runScript.m" not in queried_files
-    assert any(g.kind == "unsupported_symbol" and g.relative_path == "runScript.m" for g in res.frontier_gaps)
-    # C7: unittest_method on AbstractBaseTest propagated to ConcreteSubTest AND AbstractBaseTest excluded from command!
-    assert any(t.relative_path == "ConcreteSubTest.m" for t in res.impacted_tests)
-    assert res.suggested_command == "matlab -batch \"assertSuccess(runtests('ConcreteSubTest.m'))\""
-
-    # Sole AbstractBaseTest target (no concrete subclasses) -> returns None; Abstract=false is NOT skipped
-    from serena.test_impact import ImpactedTestTarget, MatlabTestClassifier
-
-    mclf = MatlabTestClassifier()
-    assert (
-        mclf.format_suggested_command(
-            [
-                ImpactedTestTarget(
-                    relative_path="AbstractBaseTest.m",
-                    test_symbol="AbstractBaseTest/testShared",
-                    test_kind="unittest_method",
-                    distance=1,
-                    call_chain=(),
-                )
-            ],
-            str(tmp_path),
-        )
-        is None
-    )
-    (tmp_path / "ConcreteAttrTest.m").write_text(
-        "classdef (Abstract = false) ConcreteAttrTest < matlab.unittest.TestCase\nend\n",
-        encoding="utf-8",
-    )
-    assert (
-        mclf.format_suggested_command(
-            [
-                ImpactedTestTarget(
-                    relative_path="ConcreteAttrTest.m",
-                    test_symbol="ConcreteAttrTest",
-                    test_kind="unittest_class",
-                    distance=1,
-                    call_chain=(),
-                )
-            ],
-            str(tmp_path),
-        )
-        == "matlab -batch \"assertSuccess(runtests('ConcreteAttrTest.m'))\""
-    )
-
-    # C4: Partial symbol overview forces status="partial"
-    monkeypatch.setattr(
-        retriever,
-        "get_symbol_overview_with_status",
-        lambda rel, depth=0: LanguageServerSymbolQueryResult(
-            symbols=[sym_cfg],
-            scope_kind="file",
-            coverage=SymbolQueryCoverage(failed_files=("Cfg.m",)),
-        ),
-    )
-    partial_seed = analyzer.analyze(relative_paths=["Cfg.m"])
-    assert partial_seed.status == "partial"
-    assert any(g.kind == "partial_references" for g in partial_seed.frontier_gaps)
-
-    # M10: bool rejected for max_depth/max_nodes, empty name_paths rejected, Body 3 keeps unsupported_reason
-    with pytest.raises(ValueError, match="max_depth"):
-        analyzer.analyze(relative_paths=["Cfg.m"], max_depth=True)
-    with pytest.raises(ValueError, match="max_nodes"):
-        analyzer.analyze(relative_paths=["Cfg.m"], max_nodes=False)
-    with pytest.raises(ValueError, match="non-empty"):
-        analyzer.analyze(relative_paths=["Cfg.m"], name_paths=[])
-
-    from serena.test_impact import ImpactedTestsResult, TestImpactGap
-
-    unsup_res = ImpactedTestsResult(
-        status="unsupported",
-        seed_symbols=(),
-        impacted_tests=(),
-        frontier_gaps=(TestImpactGap(kind="unsupported_symbol", symbol="x", relative_path="Cfg.m", reason="detail " * 80),),
-        visited_symbol_count=0,
-        suggested_command=None,
-        unsupported_reason="All seeds unsupported",
-    )
-    fake_agent = SimpleNamespace(serena_config=SimpleNamespace(default_max_tool_answer_chars=20000))
-    rendered = LspImpactedTests(unsup_res, LspImpactedTestsRenderer(fake_agent, 350)).represent()
-    assert "All seeds unsupported" in rendered
-
-
 def test_rust_inline_cfg_test_and_integration_helper_handling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from serena.test_impact import DefaultTestClassifier, ImpactedTestTarget
-
     (tmp_path / "src").mkdir()
     (tmp_path / "tests" / "common").mkdir(parents=True)
     lib_rs = tmp_path / "src" / "lib.rs"
@@ -844,15 +792,12 @@ def test_rust_inline_cfg_test_and_integration_helper_handling(tmp_path: Path, mo
     c_mod = clf.classify_symbol(sym_cfg_mod, "src/lib.rs", str(tmp_path), retriever, cache)
     assert c_mod is not None and c_mod.kind == "unittest_class" and c_mod.test_symbol == "tests"
 
-    # Plain production function in src/lib.rs is NOT classified as a test
     sym_prod = _make_symbol(tmp_path, "src/lib.rs", "add", SymbolKind.Function, line=0, col=7)
     assert clf.classify_symbol(sym_prod, "src/lib.rs", str(tmp_path), retriever, cache) is None
 
-    # Shared integration helper tests/common/mod.rs is NOT classified as a test
     sym_common = _make_symbol(tmp_path, "tests/common/mod.rs", "setup", SymbolKind.Function, line=0, col=7)
     assert clf.classify_symbol(sym_common, "tests/common/mod.rs", str(tmp_path), retriever, cache) is None
 
-    # Integration test #[tokio::test] in tests/integration.rs -> cargo test --test integration runs_flow
     sym_int = _make_symbol(tmp_path, "tests/integration.rs", "runs_flow", SymbolKind.Function, line=1, col=9)
     c_int = clf.classify_symbol(sym_int, "tests/integration.rs", str(tmp_path), retriever, cache)
     assert c_int is not None and c_int.kind == "function_test"
@@ -887,3 +832,130 @@ def test_rust_inline_cfg_test_and_integration_helper_handling(tmp_path: Path, mo
         )
         == "cargo test --test integration runs_flow"
     )
+
+
+def test_authoritative_partial_and_omitted_evidence_never_collapse_to_unsupported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "broken.m").write_text("function broken(\n", encoding="utf-8")
+    (tmp_path / "worker.m").write_text(
+        "classdef worker\n    methods\n        function compute(obj)\n        end\n    end\nend\n", encoding="utf-8"
+    )
+    ent_compute = _make_nav_entity(tmp_path, "e0", "worker.m", "compute", name_path="worker/compute", symbol_kind=SymbolKind.Method)
+
+    project = _make_project(tmp_path, [LanguageServerId.MATLAB])
+    provider = MagicMock(spec=AuthoritativeTestImpact)
+    retriever, _ls = _attach_mock_ls(
+        project,
+        monkeypatch,
+        supported_suffixes=(".m",),
+        authoritative=True,
+        test_impact_provider=provider,
+    )
+    analyzer = TestImpactAnalyzer(project, retriever)
+
+    # 1. Workspace indexing timeout with empty seed_results -> status="partial", never "unsupported"
+    provider.resolve_test_impact.return_value = AuthoritativeTestImpactResult(
+        outcome="analyzed",
+        seed_results=(AuthoritativeTestImpactSeedResult(seed_index=0, roots=()),),
+        selections=(),
+        visited_symbol_count=0,
+        analyzed_non_test_count=0,
+        limitations=("indexing_timeout",),
+    )
+    timeout_res = analyzer.analyze(relative_paths=["broken.m"])
+    assert timeout_res.status == "partial"
+    assert timeout_res.unsupported_reason is None
+    assert any("timed out" in g.reason for g in timeout_res.frontier_gaps)
+
+    # 2. Failed seed parse with empty seed_results -> status="partial", never "unsupported"
+    provider.resolve_test_impact.return_value = AuthoritativeTestImpactResult(
+        outcome="analyzed",
+        seed_results=(AuthoritativeTestImpactSeedResult(seed_index=0, roots=()),),
+        selections=(),
+        visited_symbol_count=0,
+        analyzed_non_test_count=0,
+        gaps=(AuthoritativeTestImpactGap(stage="seed", code="seed_failed", reason="Parse error.", seed_index=0, relative_path="broken.m"),),
+    )
+    failed_seed_res = analyzer.analyze(relative_paths=["broken.m"])
+    assert failed_seed_res.status == "partial"
+    assert failed_seed_res.unsupported_reason is None
+
+    # 3. Omitted seed roots with empty admitted seed_results -> status="partial", never "unsupported"
+    provider.resolve_test_impact.return_value = AuthoritativeTestImpactResult(
+        outcome="analyzed",
+        seed_results=(AuthoritativeTestImpactSeedResult(seed_index=0, roots=()),),
+        selections=(),
+        visited_symbol_count=1,
+        analyzed_non_test_count=0,
+        omitted_roots_count=1,
+    )
+    omitted_root_res = analyzer.analyze(relative_paths=["broken.m"])
+    assert omitted_root_res.status == "partial"
+    assert omitted_root_res.unsupported_reason is None
+
+    # 4. Omitted selection alongside analyzed_non_test_count=0 + unsupported_symbol -> status="partial", never "unsupported"
+    provider.resolve_test_impact.return_value = AuthoritativeTestImpactResult(
+        outcome="analyzed",
+        seed_results=(AuthoritativeTestImpactSeedResult(seed_index=0, roots=(ent_compute,)),),
+        selections=(),
+        visited_symbol_count=2,
+        analyzed_non_test_count=0,
+        gaps=(
+            AuthoritativeTestImpactGap(
+                stage="references",
+                code="unsupported_symbol",
+                reason="Instance method references unsupported.",
+                entity=ent_compute,
+                relative_path="worker.m",
+            ),
+        ),
+        omitted_selections_count=1,
+    )
+    omitted_sel_res = analyzer.analyze(relative_paths=["worker.m"], name_paths=["worker/compute"])
+    assert omitted_sel_res.status == "partial"
+    assert omitted_sel_res.unsupported_reason is None
+
+    # 5. Unrelated skipped workspace file alongside sole unsupported instance method still reports status="unsupported"
+    provider.resolve_test_impact.return_value = AuthoritativeTestImpactResult(
+        outcome="analyzed",
+        seed_results=(AuthoritativeTestImpactSeedResult(seed_index=0, roots=(ent_compute,)),),
+        selections=(),
+        visited_symbol_count=1,
+        analyzed_non_test_count=0,
+        gaps=(
+            AuthoritativeTestImpactGap(
+                stage="references",
+                code="unsupported_symbol",
+                reason="Instance method references unsupported.",
+                entity=ent_compute,
+                relative_path="worker.m",
+            ),
+        ),
+        skipped_files=("huge.m",),
+    )
+    unrelated_skip_res = analyzer.analyze(relative_paths=["worker.m"], name_paths=["worker/compute"])
+    assert unrelated_skip_res.status == "unsupported"
+    assert unrelated_skip_res.unsupported_reason == "Instance method references unsupported."
+
+
+def test_generic_seed_cap_reports_all_skipped_seeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("s0.py", "s1.py", "s2.py"):
+        (tmp_path / name).write_text(f"def {name[:-3]}():\n    return 1\n", encoding="utf-8")
+
+    project = _make_project(tmp_path, [LanguageServerId.PYTHON])
+    retriever, _ls = _attach_mock_ls(project, monkeypatch, supported_suffixes=(".py",))
+    syms = {name: _make_symbol(tmp_path, name, name[:-3], SymbolKind.Function, line=0, col=4) for name in ("s0.py", "s1.py", "s2.py")}
+    monkeypatch.setattr(
+        retriever,
+        "get_symbol_overview_with_status",
+        MagicMock(side_effect=lambda rel, depth=2: LanguageServerSymbolQueryResult(symbols=[syms[rel]], coverage=ReferenceCoverage())),
+    )
+    monkeypatch.setattr(
+        retriever,
+        "find_referencing_symbols_with_status_by_location",
+        MagicMock(return_value=ReferencingLanguageServerSymbolsResult(references=[], coverage=ReferenceCoverage())),
+    )
+
+    res = TestImpactAnalyzer(project, retriever).analyze(relative_paths=["s0.py", "s1.py", "s2.py"], max_nodes=1)
+    assert res.status == "partial"
+    capped_paths = {g.relative_path for g in res.frontier_gaps if g.kind == "max_nodes_reached"}
+    assert capped_paths == {"s1.py", "s2.py"}

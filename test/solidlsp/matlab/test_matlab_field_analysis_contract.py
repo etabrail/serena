@@ -1945,7 +1945,7 @@ def test_runtime_matlab_control_flow(
     scenario: _FieldBindingScenario,
     tmp_path: pathlib.Path,
 ) -> None:
-    """Preserve reachable reads and interrupted initialization through the paired v54 contract."""
+    """Preserve reachable reads and interrupted initialization through the paired v55 contract."""
     _run_stable_paired_field_scenario(operation, tmp_path, _make_stable_field_scenario(scenario))
 
 

@@ -219,6 +219,51 @@ def create_synthetic_workspace(root: Path) -> None:
         "end\n",
         encoding="utf-8",
     )
+    billing_dir = root / "+billing"
+    billing_dir.mkdir(exist_ok=True)
+    (billing_dir / "TestCase.m").write_text("classdef TestCase\nend\n", encoding="utf-8")
+    (billing_dir / "Record.m").write_text("classdef Record\nend\n", encoding="utf-8")
+    (root / "Invoice.m").write_text("classdef Invoice < billing.TestCase\nend\n", encoding="utf-8")
+    (root / "InvoiceTest.m").write_text(
+        "classdef InvoiceTest < matlab.unittest.TestCase\n"
+        "    methods (Test)\n"
+        "        function testInvoice(tc)\n"
+        '            tc.verifyClass(Invoice(), "Invoice");\n'
+        "        end\n"
+        "    end\n"
+        "end\n",
+        encoding="utf-8",
+    )
+    (root / "InvoiceControl.m").write_text("classdef InvoiceControl < billing.Record\nend\n", encoding="utf-8")
+    (root / "InvoiceControlTest.m").write_text(
+        "classdef InvoiceControlTest < matlab.unittest.TestCase\n"
+        "    methods (Test)\n"
+        "        function testInvoiceControl(tc)\n"
+        '            tc.verifyClass(InvoiceControl(), "InvoiceControl");\n'
+        "        end\n"
+        "    end\n"
+        "end\n",
+        encoding="utf-8",
+    )
+    (root / "paramSeed.m").write_text("function v = paramSeed()\n    v = {1, 2};\nend\n", encoding="utf-8")
+    (root / "ParamDefTest.m").write_text(
+        "classdef ParamDefTest < matlab.unittest.TestCase\n"
+        "    properties (TestParameter)\n"
+        "        Val\n"
+        "    end\n"
+        "    methods (Static, TestParameterDefinition)\n"
+        "        function [Val] = defineParams()\n"
+        "            Val = paramSeed();\n"
+        "        end\n"
+        "    end\n"
+        "    methods (Test)\n"
+        "        function testParam(tc, Val)\n"
+        "            tc.verifyGreaterThan(Val, 0);\n"
+        "        end\n"
+        "    end\n"
+        "end\n",
+        encoding="utf-8",
+    )
 
     # Initialize git repo so from_git_diff=True is exercised end-to-end
     (root / ".gitignore").write_text(".serena/\n", encoding="utf-8")
@@ -427,7 +472,55 @@ class CapabilityRunner:
         require("contract_audit" in flat_txt or "audit=" in flat_txt, f"Audit dropped under tight budget: {flat_txt}")
         self.record["checks"]["struct_contract_audit"] = "passed"
 
-        # 6. Static test-impact selection (TestCase after arguments block, functiontests setupOnce, partial Worker.m, from_git_diff)
+        # 6. Static test-impact selection (Invoice billing.TestCase vs billing.Record, TestParameterDefinition,
+        #    two-suite TestSuite.fromFile command, TestCase after arguments block, functiontests setupOnce,
+        #    partial Worker.m, sole Worker/compute unsupported, and from_git_diff)
+        imp_inv_txt, _ = await self.call("find_impacted_tests", relative_paths=["Invoice.m"], name_paths=["Invoice"], require_complete=True)
+        imp_inv = parse_json_payload(imp_inv_txt)
+        require(imp_inv["status"] == "complete", str(imp_inv))
+        require(
+            [(t["relative_path"], t.get("test_symbol"), t["distance"]) for t in imp_inv["impacted_tests"]]
+            == [("InvoiceTest.m", "InvoiceTest/testInvoice", 1)],
+            str(imp_inv),
+        )
+        require(
+            imp_inv.get("suggested_command")
+            == "matlab -batch \"assertSuccess(runtests('InvoiceTest.m', 'ProcedureName', 'testInvoice'))\"",
+            str(imp_inv),
+        )
+
+        imp_ctrl_txt, _ = await self.call(
+            "find_impacted_tests", relative_paths=["InvoiceControl.m"], name_paths=["InvoiceControl"], require_complete=True
+        )
+        imp_ctrl = parse_json_payload(imp_ctrl_txt)
+        require(imp_ctrl["status"] == "complete", str(imp_ctrl))
+        require(
+            [(t["relative_path"], t.get("test_symbol"), t["distance"]) for t in imp_ctrl["impacted_tests"]]
+            == [("InvoiceControlTest.m", "InvoiceControlTest/testInvoiceControl", 1)],
+            str(imp_ctrl),
+        )
+
+        # Static TestParameterDefinition selects whole suite
+        imp_param_txt, _ = await self.call("find_impacted_tests", relative_paths=["paramSeed.m"], require_complete=True)
+        imp_param = parse_json_payload(imp_param_txt)
+        require(imp_param["status"] == "complete", str(imp_param))
+        require(
+            [(t["relative_path"], t.get("test_symbol"), t["test_kind"]) for t in imp_param["impacted_tests"]]
+            == [("ParamDefTest.m", "ParamDefTest", "unittest_class")],
+            str(imp_param),
+        )
+
+        # Multi-seed two-suite procedure selection keeps each procedure bound to its own TestSuite.fromFile
+        imp_two_txt, _ = await self.call("find_impacted_tests", relative_paths=["Invoice.m", "helper.m"], require_complete=True)
+        imp_two = parse_json_payload(imp_two_txt)
+        require(imp_two["status"] == "complete", str(imp_two))
+        two_cmd = imp_two.get("suggested_command", "")
+        require(
+            "matlab.unittest.TestSuite.fromFile('InvoiceTest.m', 'ProcedureName', 'testInvoice')" in two_cmd
+            and "matlab.unittest.TestSuite.fromFile('WrapperTest.m', 'ProcedureName', 'testWrapper')" in two_cmd,
+            str(imp_two),
+        )
+
         imp_ok_txt, _ = await self.call("find_impacted_tests", relative_paths=["helper.m"], require_complete=True)
         imp_ok = parse_json_payload(imp_ok_txt)
         require(imp_ok["status"] == "complete", str(imp_ok))
@@ -446,6 +539,12 @@ class CapabilityRunner:
         require(
             any(t["relative_path"] == "fnSuiteTest.m" and t["test_kind"] == "function_test" for t in imp_fn["impacted_tests"]), str(imp_fn)
         )
+
+        # Sole public instance method Worker/compute -> unsupported + require_complete refusal
+        imp_unsup_txt, _ = await self.call("find_impacted_tests", relative_paths=["Worker.m"], name_paths=["Worker/compute"])
+        imp_unsup = parse_json_payload(imp_unsup_txt)
+        require(imp_unsup["status"] == "unsupported", str(imp_unsup))
+        require(any(g["kind"] == "unsupported_symbol" for g in imp_unsup.get("frontier_gaps", [])), str(imp_unsup))
 
         imp_partial_txt, _ = await self.call("find_impacted_tests", relative_paths=["Worker.m"])
         imp_partial = parse_json_payload(imp_partial_txt)
@@ -656,7 +755,7 @@ async def run_interface(args: argparse.Namespace, interface: str, output_dir: Pa
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--store", type=Path, default=Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "SerenaMatlab")
-    parser.add_argument("--candidate", help="Staged candidate release name (e.g. r13-v54).")
+    parser.add_argument("--candidate", help="Staged candidate release name (e.g. r13-v55).")
     parser.add_argument("--profile", type=Path, help="Explicit release profile.json path.")
     parser.add_argument("--server", type=Path, help="Development MATLAB-language-server repo root (bypasses staged store).")
     parser.add_argument("--matlab", type=Path, help="MATLAB installation root (when using --server).")
