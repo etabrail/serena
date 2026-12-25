@@ -4229,3 +4229,61 @@ def test_runtime_matlab_rename_counted_conflicts(tmp_path: Path, case: str) -> N
     if case == "distinct_paths":
         assert "ignored" not in rendered and "file://" not in rendered
     assert rendered == expected_rendered
+
+
+@pytest.mark.parametrize("operation", ["rename", "safeDelete"])
+def test_runtime_matlab_mutation_ignores_non_eligible_failed_entries(tmp_path: Path, operation: str) -> None:
+    """Plan and seal local and workspace mutations when unrelated non-eligible failed entries exist in the index."""
+    _, harness, package_json = _resolve_server_repo_and_harness()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    main_file = repo / "main.m"
+    unused_file = repo / "unused.m"
+    mlx_file = repo / "notebook.mlx"
+    main_src = "function main()\nend\n\nfunction deadLocal()\nend\n"
+    unused_src = "function unused()\nend\n"
+    main_file.write_bytes(main_src.encode("utf-8"))
+    unused_file.write_bytes(unused_src.encode("utf-8"))
+    mlx_file.write_bytes(b"PK\x03\x04fake-mlx-payload")
+
+    ls, _stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=repo,
+        fixture_payload={
+            "workspaceRootUri": repo.as_uri(),
+            "indexWorkspace": True,
+            "files": [
+                {"uri": main_file.as_uri(), "source": main_src, "lifecycleState": "closed"},
+                {"uri": unused_file.as_uri(), "source": unused_src, "lifecycleState": "closed"},
+                {
+                    "uri": mlx_file.as_uri(),
+                    "source": "",
+                    "lifecycleState": "closed",
+                    "markFailed": "Binary .mlx file failed parse",
+                    "includeInEligible": False,
+                },
+            ],
+            "pathMap": {
+                "main": main_file.as_uri(),
+                "unused": unused_file.as_uri(),
+            },
+        },
+        stdio_harness=harness,
+        server_package_json=package_json,
+    )
+
+    try:
+        ls.start()
+        nav = ls.get_authoritative_navigation()
+        mutations = ls.get_authoritative_mutations()
+
+        for rel_path, symbol_name, replacement in (
+            ("unused.m", "unused", "renamedUnused"),
+            ("main.m", "deadLocal", "renamedLocal"),
+        ):
+            target = nav.bind_name_target(rel_path, symbol_name)
+            planned = mutations.plan_rename(target, replacement) if operation == "rename" else mutations.plan_safe_delete(target)
+            assert isinstance(planned, MutationPlan), planned
+            assert isinstance(ls.validate_plan_freshness(planned), SealedPlan)
+    finally:
+        ls.stop()

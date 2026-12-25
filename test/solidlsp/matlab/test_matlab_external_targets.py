@@ -9,14 +9,17 @@ import pytest
 
 from solidlsp.ls_utils import PathUtils
 from solidlsp.navigation import (
+    BoundPositionTarget,
     ExternalNavigationTarget,
     FileExternalTarget,
+    NavigationPosition,
     ResolvedCallSite,
     UnresolvedCallSite,
     WorkspaceCallee,
 )
 from test.solidlsp.matlab.test_matlab_navigation_contract import (
     _launch_paired_navigation_server,
+    _make_navigation_api,
     _make_retriever_for_ls,
     _resolve_server_repo_and_harness,
 )
@@ -133,3 +136,115 @@ def test_runtime_matlab_external_target(tmp_path: Path, case: str, indexed: bool
         assert edge.callee.origin == "file"
         assert edge.callee.kind == "unknown"
         assert Path(PathUtils.uri_to_path(edge.callee.uri)).resolve() == (tmp_path / "MetaOnly.mexw64").resolve()
+
+
+@pytest.mark.parametrize(
+    ("case", "indexed"),
+    [
+        pytest.param(case, indexed, id=f"{case}-{mode}")
+        for case in ("metadata", "workspace_mex", "builtin", "external_mex", "missing")
+        for mode, indexed in (("on", True), ("off", False))
+    ],
+)
+def test_runtime_matlab_external_definition_target(tmp_path: Path, case: str, indexed: bool) -> None:
+    """Resolve external built-ins, metadata classes, and external binaries in definition lookups."""
+    # prepare the workspace with one local call and one target varied by available evidence
+    _, harness, package_json = _resolve_server_repo_and_harness()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    sources = {
+        "main.m": "function y = main(x)\n    y = helper(x);\n    z = MetaOnly();\nend\n",
+        "helper.m": "function y = helper(x)\n    y = x + 1;\nend\n",
+    }
+    for name, text in sources.items():
+        (repo / name).write_bytes(text.encode("utf-8"))
+
+    paths = {"helper": (repo / "helper.m").as_uri()}
+    if case in {"workspace_mex", "external_mex"}:
+        mex = (repo if case == "workspace_mex" else tmp_path) / "MetaOnly.mexw64"
+        mex.touch()
+        paths["MetaOnly"] = mex.as_uri()
+    class_info = {
+        "name": "MetaOnly",
+        "isAbstract": False,
+        "isSealed": False,
+        "restrictsSubclassing": False,
+        "directSuperclasses": [],
+        "transitiveSuperclasses": [],
+        "abstractMethods": [],
+        "abstractProperties": [],
+        "methods": [],
+        "properties": [],
+    }
+    ls, stats_path = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=repo,
+        index_workspace=indexed,
+        fixture_payload={
+            "workspaceRootUri": repo.as_uri(),
+            "indexWorkspace": indexed,
+            "files": [
+                {"uri": (repo / name).as_uri(), "source": text, "lifecycleState": "closed", "lazyOnly": not indexed}
+                for name, text in sources.items()
+            ],
+            "pathMap": paths,
+            "builtins": ["MetaOnly"] if case == "builtin" else [],
+            "externalMetadata": {"MetaOnly": {"status": "ok", "metadata": class_info}} if case == "metadata" else {},
+        },
+        stdio_harness=harness,
+        server_package_json=package_json,
+    )
+
+    try:
+        ls.start()
+        nav = ls.get_authoritative_navigation()
+        snapshot, _ = nav.capture_source_view("main.m")
+        def_result = nav.resolve_definition(
+            BoundPositionTarget(source=snapshot, position=NavigationPosition(line=2, character=8)),
+            include_body=False,
+        )
+
+        # verify closed-file discipline before exercising hover enrichment through LspApi
+        pre_hover_stats = json.loads(stats_path.read_text(encoding="utf-8"))
+        assert pre_hover_stats["rpcCounts"]["matlab/definitionWithStatus"] == 1
+        assert pre_hover_stats["didOpenUris"] == []
+
+        api = _make_navigation_api(ls)
+        with pytest.raises(ValueError) as exc_info:
+            api.find_declaration("main.m", r"z = (MetaOnly)\(\);", include_info=True)
+    finally:
+        ls.stop()
+
+    error_message = str(exc_info.value)
+    if case == "workspace_mex":
+        assert def_result.status == "unsupported"
+        assert def_result.external_target is None
+        assert "Cannot resolve declaration at main.m:2:8 (unsupported):" in error_message
+        assert "\n\nInfo:\n" not in error_message
+        return
+
+    if case == "missing":
+        assert def_result.status == "not_found"
+        assert def_result.external_target is None
+        assert "No symbol declaration found at the location of the regex match." in error_message
+        assert "\n\nInfo:\n" not in error_message
+        return
+
+    assert def_result.status == "external"
+    assert isinstance(def_result.external_target, ExternalNavigationTarget)
+    assert def_result.external_target.qualified_name == "MetaOnly"
+    assert "\n\nInfo:\n" in error_message
+    if case == "metadata":
+        assert def_result.external_target.origin == "metadata"
+        assert def_result.external_target.kind == "class"
+        assert "external MATLAB metadata class" in error_message
+    elif case == "builtin":
+        assert def_result.external_target.origin == "builtin"
+        assert def_result.external_target.kind == "builtin"
+        assert "Symbol 'MetaOnly' is declared outside the repository (external MATLAB built-in)." in error_message
+    else:
+        assert isinstance(def_result.external_target, FileExternalTarget)
+        assert def_result.external_target.origin == "file"
+        assert def_result.external_target.kind == "unknown"
+        assert Path(PathUtils.uri_to_path(def_result.external_target.uri)).resolve() == (tmp_path / "MetaOnly.mexw64").resolve()
+        assert "external unknown," in error_message

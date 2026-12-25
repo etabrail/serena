@@ -3359,3 +3359,103 @@ class TestMatlabLanguageServerWave9b:
                 api.find_impacted_tests(relative_paths=["Worker.m"], require_complete=True)
         finally:
             agent.on_shutdown()
+
+    def test_matlab_builtin_find_declaration_and_hover_live(self, tmp_path: Path) -> None:
+        """Live MATLAB check that built-in declarations report external built-ins with MATLAB help info."""
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.repl.api.lsp_api import LspApi
+
+        repo_root = tmp_path / "matlab_builtin_decl_live"
+        repo_root.mkdir()
+        (repo_root / "demo.m").write_text(
+            "function y = demo(x)\n    y = sin(x);\n    f = @cos;\nend\n",
+            encoding="utf-8",
+        )
+
+        cfg_serena = create_default_serena_config()
+        cfg_serena.ls_specific_settings = _matlab_test_ls_settings(index_workspace=True)
+        proj = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(
+                project_name="matlab_builtin_decl_live",
+                language_servers=[LanguageServerId.MATLAB],
+            ),
+            serena_config=cfg_serena,
+        )
+        cfg_serena.projects = [RegisteredProject.from_project_instance(proj)]
+        agent = SerenaAgent(project="matlab_builtin_decl_live", serena_config=cfg_serena)
+        try:
+            agent.execute_task(lambda: None)
+            api = LspApi(agent)
+
+            with pytest.raises(ValueError) as sin_exc:
+                api.find_declaration("demo.m", r"y = (sin)\(x\);", include_info=True)
+            sin_msg = str(sin_exc.value)
+            assert "Symbol 'sin' is declared outside the repository (external MATLAB built-in)." in sin_msg, sin_msg
+            assert "\n\nInfo:\n" in sin_msg, sin_msg
+            assert "external builtin — sin" in sin_msg, sin_msg
+            assert "sine" in sin_msg.lower(), sin_msg
+
+            with pytest.raises(ValueError) as cos_exc:
+                api.find_declaration("demo.m", r"f = @(cos);", include_info=True)
+            cos_msg = str(cos_exc.value)
+            assert "Symbol 'cos' is declared outside the repository (external MATLAB built-in)." in cos_msg, cos_msg
+            assert "\n\nInfo:\n" in cos_msg, cos_msg
+            assert "cosine" in cos_msg.lower(), cos_msg
+        finally:
+            agent.on_shutdown()
+
+    def test_matlab_non_m_overview_does_not_poison_mutations_live(self, tmp_path: Path) -> None:
+        """Live MATLAB check that .mlx/.mlapp symbol overviews fail cleanly without poisoning later mutations."""
+        from serena.agent import SerenaAgent
+        from serena.config.serena_config import ProjectConfig, RegisteredProject
+        from serena.repl.api.lsp_api import LspApi
+
+        repo_root = tmp_path / "matlab_non_m_mutation_live"
+        repo_root.mkdir()
+        (repo_root / "demo.m").write_text(
+            "function y = demo(x)\n    y = helper(x);\nend\n\nfunction y = helper(x)\n    y = x + 1;\nend\n",
+            encoding="utf-8",
+        )
+        (repo_root / "unused.m").write_text(
+            "function y = unused(x)\n    y = x * 2;\nend\n",
+            encoding="utf-8",
+        )
+        (repo_root / "notebook.mlx").write_bytes(b"PK\x03\x04fake-mlx-binary")
+        (repo_root / "designer.mlapp").write_bytes(b"PK\x03\x04fake-mlapp-binary")
+
+        cfg_serena = create_default_serena_config()
+        cfg_serena.ls_specific_settings = _matlab_test_ls_settings(index_workspace=True)
+        proj = Project(
+            project_root=str(repo_root),
+            project_config=ProjectConfig(
+                project_name="matlab_non_m_mutation_live",
+                language_servers=[LanguageServerId.MATLAB],
+            ),
+            serena_config=cfg_serena,
+        )
+        cfg_serena.projects = [RegisteredProject.from_project_instance(proj)]
+        agent = SerenaAgent(project="matlab_non_m_mutation_live", serena_config=cfg_serena)
+        try:
+            agent.execute_task(lambda: None)
+            api = LspApi(agent)
+
+            for non_m_path in ("notebook.mlx", "designer.mlapp"):
+                overview = api.get_symbols_overview(non_m_path)
+                assert overview.symbols == []
+                assert overview.query_result is not None
+                assert overview.query_result.coverage.status == "unsupported"
+                assert overview.query_result.coverage.unsupported_codes == ("not_indexed",)
+                assert "The requested file is not in the index." in overview.represent()
+
+            rename_msg = api.rename_symbol("helper", "demo.m", "renamedHelper")
+            assert "Successfully renamed" in rename_msg, rename_msg
+            demo_text = (repo_root / "demo.m").read_text(encoding="utf-8")
+            assert "renamedHelper" in demo_text and "helper" not in demo_text, demo_text
+
+            delete_msg = api.safe_delete_symbol("unused", "unused.m")
+            assert delete_msg.startswith("OK ("), delete_msg
+            assert not (repo_root / "unused.m").exists()
+        finally:
+            agent.on_shutdown()
