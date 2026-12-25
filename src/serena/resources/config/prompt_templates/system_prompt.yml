@@ -32,6 +32,28 @@ prompts:
     to read the desired methods with `include_body=True`.
     You can understand relationships between symbols by using `{{ tool_names['find_referencing_symbols'] }}`.
     {% endif %}
+
+    {% if 'find_outgoing_calls' in available_tools or 'find_field_path_usages' in available_tools or 'get_struct_shape' in available_tools or 'find_type_hierarchy' in available_tools or 'find_symbol' in available_tools or 'find_referencing_symbols' in available_tools or 'find_implementations' in available_tools or 'find_impacted_tests' in available_tools %}
+    {% if 'find_outgoing_calls' in available_tools or 'find_field_path_usages' in available_tools or 'get_struct_shape' in available_tools or 'find_type_hierarchy' in available_tools %}
+    **Cross-file semantic navigation**
+    {% if 'find_outgoing_calls' in available_tools %}Use `{{ tool_names['find_outgoing_calls'] }}` to trace depth-1 callees of a function, method, or script.{% endif %}
+    {% if 'find_field_path_usages' in available_tools %}Use `{{ tool_names['find_field_path_usages'] }}` to trace cross-file producers, readers, and `isfield` checks of a struct field path.{% endif %}
+    {% if 'get_struct_shape' in available_tools %}Use `{{ tool_names['get_struct_shape'] }}` to inspect a struct's full nested produced/consumed contract (pass `audit_contract=True` for an opt-in closed-world anomaly audit).{% endif %}
+    {% if 'find_type_hierarchy' in available_tools %}Use `{{ tool_names['find_type_hierarchy'] }}` to inspect direct supertypes and subtypes of a class or interface.{% endif %}
+    {% endif %}
+    {% set req_tools = [] %}{% for req_name in ['find_symbol', 'find_referencing_symbols', 'find_implementations', 'find_outgoing_calls', 'find_field_path_usages', 'get_struct_shape', 'find_impacted_tests'] %}{% if req_name in available_tools %}{% set _ = req_tools.append('`' ~ tool_names[req_name] ~ '`') %}{% endif %}{% endfor %}
+    {% if req_tools %}On authoritative language servers (such as MATLAB), pass `require_complete=True` to {{ req_tools | join(', ') }} when completeness matters before a refactor so partial, unsupported, or truncated analyses fail closed{% if 'find_outgoing_calls' in available_tools %} (best-effort LSP Call Hierarchy results always report `partial` and fail closed under `require_complete=True`){% endif %}.{% endif %}
+    {% endif %}
+
+    {% if 'get_code_actions' in available_tools and 'apply_code_action' not in available_tools %}
+    **Quick-fix inspection**
+    Use `{{ tool_names['get_code_actions'] }}` to inspect available linter quick-fixes and refactorings.
+    {% endif %}
+
+    {% if 'find_impacted_tests' in available_tools %}
+    **Targeted test-impact selection**
+    Use `{{ tool_names['find_impacted_tests'] }}` (passing changed `relative_paths`, optional `name_paths`, or `from_git_diff=True`) to identify statically impacted tests and a process-isolated CLI command to run them. On non-authoritative LSP backends (or whenever dynamic/config/fixture/script changes create `frontier_gaps`), `status` is `"partial"` and `require_complete=True` fails closed — run the broader test suite whenever `status` is not `"complete"`.
+    {% endif %}
     
     {% if 'read_memory' in available_tools -%}
     You generally have access to memories and it may be useful for you to read them.

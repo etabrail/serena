@@ -3489,7 +3489,7 @@ class TestMatlabLanguageServerWave9b:
             assert "renamedHelper" in demo_text and "helper" not in demo_text, demo_text
 
             delete_msg = api.safe_delete_symbol("unused", "unused.m")
-            assert delete_msg.startswith("OK ("), delete_msg
+            assert delete_msg == "OK (1 operation(s) applied: delete:unused.m)", delete_msg
             assert not (repo_root / "unused.m").exists()
         finally:
             agent.on_shutdown()

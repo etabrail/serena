@@ -715,6 +715,10 @@ class SafeDeleteSymbol(Tool, ToolMarkerSymbolicEdit, LspApiMixin):
         """
         return self._api().safe_delete_symbol(name_path_pattern, relative_path)
 
+    @classmethod
+    def get_param_aliases(cls) -> dict[str, str]:
+        return {"name_path": "name_path_pattern"}
+
 
 class FormatFileTool(Tool, ToolMarkerSymbolicEdit, LspApiMixin):
     """

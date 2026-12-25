@@ -2149,6 +2149,27 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             details.append(label)
         return "\n".join(details)
 
+    def _format_path_for_summary(self, raw_path: str) -> str:
+        """Render a project-contained filesystem path as a POSIX repo-relative path."""
+        try:
+            proj_real = os.path.realpath(self.project_root)
+            target_real = os.path.realpath(raw_path)
+            if Path(os.path.normcase(target_real)).is_relative_to(Path(os.path.normcase(proj_real))):
+                return Path(os.path.relpath(target_real, proj_real)).as_posix()
+        except ValueError:
+            pass
+        return raw_path
+
+    def _format_operation_for_summary(self, operation: str) -> str:
+        """Format one executed workspace-edit operation using repo-relative paths when possible."""
+        kind, sep, payload = operation.partition(":")
+        if not sep:
+            return operation
+        if kind == "rename" and "->" in payload:
+            old_path, new_path = payload.split("->", 1)
+            return f"rename:{self._format_path_for_summary(old_path)}->{self._format_path_for_summary(new_path)}"
+        return f"{kind}:{self._format_path_for_summary(payload)}"
+
     def apply_safe_delete_plan(
         self,
         lang_server: SolidLanguageServer,
@@ -2162,7 +2183,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         apply_res = self._apply_workspace_edit_plan(lang_server, plan_result)
         if not apply_res.executed_operations:
             raise ValueError(f"Safe delete of '{symbol_name_path}' resulted in no executed filesystem operations.")
-        ops_summary = ", ".join(apply_res.executed_operations)
+        ops_summary = ", ".join(self._format_operation_for_summary(op) for op in apply_res.executed_operations)
         return f"OK ({len(apply_res.executed_operations)} operation(s) applied: {ops_summary})"
 
     @staticmethod

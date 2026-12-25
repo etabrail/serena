@@ -220,6 +220,7 @@ class SerenaMCPFactory:
                 return node
 
             # ---- handle type ----
+            stripped_null = False
             t = node.get("type")
             if isinstance(t, str):
                 if t == "integer":
@@ -229,6 +230,7 @@ class SerenaMCPFactory:
                         node["multipleOf"] = 1
             elif isinstance(t, list):
                 # remove 'null' (OpenAI tools don't support nullables)
+                stripped_null = "null" in t
                 t2 = [x if x != "integer" else "number" for x in t if x != "null"]
                 if not t2:
                     # fall back to object if it somehow becomes empty
@@ -250,6 +252,8 @@ class SerenaMCPFactory:
             for key in ("oneOf", "anyOf"):
                 if key in node and isinstance(node[key], list):
                     non_null_branches = [sub for sub in node[key] if not (isinstance(sub, dict) and sub.get("type") == "null")]
+                    if len(non_null_branches) < len(node[key]):
+                        stripped_null = True
                     if len(non_null_branches) == 1 and isinstance(non_null_branches[0], dict):
                         sanitized_branch = walk(deepcopy(non_null_branches[0]))
                         node.pop(key, None)
@@ -280,6 +284,12 @@ class SerenaMCPFactory:
                         pass
                     if not changed:
                         node[key] = simplified
+
+            # drop default: null on non-nullable schemas (strict JSON Schema validators reject it)
+            if "default" in node and node["default"] is None:
+                allows_null = node.get("type") == "null" or (isinstance(node.get("type"), list) and "null" in node["type"])
+                if stripped_null or not allows_null:
+                    node.pop("default", None)
 
             # ---- recurse into known schema containers ----
             for child_key in ("properties", "patternProperties", "definitions", "$defs"):

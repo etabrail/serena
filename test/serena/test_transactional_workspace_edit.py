@@ -2730,3 +2730,40 @@ def test_wave6_class_folder_rename_ordering_case_only_and_rollback(tmp_path: pat
     assert trailing_file.exists()
     assert not (tmp_path / "trailingMoved.m").exists()
     assert sync_mock.call_count == 1
+
+
+def test_apply_safe_delete_plan_formats_repo_relative_paths(tmp_path: pathlib.Path) -> None:
+    """Format safe-delete operation summaries with POSIX repo-relative paths while preserving raw executed_operations."""
+    repo = tmp_path / "repo"
+    class_dir = repo / "@Solo"
+    class_dir.mkdir(parents=True)
+    target = class_dir / "Solo.m"
+    target.write_text("classdef Solo\nend\n", encoding="utf-8")
+    outside = tmp_path / "external.m"
+    outside.write_text("function external()\nend\n", encoding="utf-8")
+
+    ls, _server = _make_dummy_ls(repo)
+    editor, _project = _make_code_editor(repo, ls)
+
+    raw_ops = [
+        f"edit:{repo / 'caller.m'}",
+        f"delete:{target}",
+        f"delete_dir:{class_dir}",
+        f"rename:{repo / 'old.m'}->{repo / 'sub' / 'new.m'}",
+        f"delete:{outside}",
+    ]
+    editor._apply_workspace_edit_plan = MagicMock(  # type: ignore[method-assign]
+        return_value=LanguageServerCodeEditor.WorkspaceEditApplyResult(
+            executed_operations=list(raw_ops),
+            changed_uris=[],
+        )
+    )
+
+    plan = MutationPlan(
+        workspace_edit={"documentChanges": []},
+        plan_token=MutationPlanToken(plan_id="p1", edit_digest="a" * 64),
+    )
+    summary = editor.apply_safe_delete_plan(ls, "Solo", plan)
+    assert summary == (
+        f"OK (5 operation(s) applied: edit:caller.m, delete:@Solo/Solo.m, delete_dir:@Solo, rename:old.m->sub/new.m, delete:{outside})"
+    )

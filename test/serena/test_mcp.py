@@ -424,6 +424,8 @@ def _assert_openai_compatible_schema(schema: object, path: str) -> None:
         assert "null" not in node_type, f"Unsanitized null in union type at {path}: {schema}"
     if node_type == "array":
         assert "items" in schema, f"Array schema missing 'items' at {path}: {schema}"
+    if node_type != "null":
+        assert not ("default" in schema and schema["default"] is None), f"Non-nullable schema has default: null at {path}: {schema}"
 
     for union_key in ("anyOf", "oneOf"):
         branches = schema.get(union_key)
@@ -456,6 +458,7 @@ def test_openai_schema_sanitizer_preserves_array_items_and_converts_nullable_int
             counts: list[int] | None = None,
             start_line: int | None = None,
             mixed: int | str | None = None,
+            limit: int = 10,
         ) -> str:
             """Tool with nullable array and integer parameters."""
             return ""
@@ -468,12 +471,39 @@ def test_openai_schema_sanitizer_preserves_array_items_and_converts_nullable_int
 
     assert props["tags"]["type"] == "array"
     assert props["tags"]["items"] == {"type": "string"}
+    assert "default" not in props["tags"]
     assert props["counts"]["type"] == "array"
     assert props["counts"]["items"] == {"type": "number", "multipleOf": 1}
+    assert "default" not in props["counts"]
     assert props["start_line"]["type"] == "number"
     assert props["start_line"]["multipleOf"] == 1
+    assert "default" not in props["start_line"]
     assert len(props["mixed"]["anyOf"]) == 2
+    assert "default" not in props["mixed"]
+    assert props["limit"]["default"] == 10
     _assert_openai_compatible_schema(mcp_tool.parameters, "nullable_params")
+
+
+def test_safe_delete_symbol_accepts_name_path_alias() -> None:
+    from serena.tools.symbol_tools import SafeDeleteSymbol
+
+    assert SafeDeleteSymbol.get_param_aliases() == {"name_path": "name_path_pattern"}
+
+    agent = MagicMock()
+    agent.is_using_language_server.return_value = True
+    agent.get_context.return_value = SerenaAgentContext.load_default()
+    agent.is_single_project.return_value = False
+    agent.issue_task.side_effect = lambda fn, *_args, **_kwargs: MagicMock(result=lambda *_a, **_kw: fn())
+    tool = SafeDeleteSymbol(agent)
+    api = MagicMock()
+    api.safe_delete_symbol.return_value = "OK (1 operation(s) applied: delete:unused.m)"
+    tool._api = MagicMock(return_value=api)
+
+    mcp_tool = make_tool(tool, openai_tool_compatible=True)
+    context = _client_context(Implementation(name="example-client", version="1.0"))
+    res = asyncio.run(mcp_tool.run({"name_path": "unused", "relative_path": "unused.m"}, context))
+    assert res == "OK (1 operation(s) applied: delete:unused.m)"
+    api.safe_delete_symbol.assert_called_once_with("unused", "unused.m")
 
 
 def test_all_registered_tools_produce_valid_openai_schemas() -> None:

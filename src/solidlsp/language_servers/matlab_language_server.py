@@ -1016,6 +1016,8 @@ class MatlabLanguageServer(SolidLanguageServer):
                             "matlabConnectionTiming": "onStart",
                             "indexWorkspace": self._is_index_workspace_enabled(),
                             "prewarmGraphics": False,
+                            "telemetry": False,
+                            "defaultEditor": False,
                             "ignoredPaths": self._get_ordered_ignored_paths(),
                             "ignoredPathsBaseUri": pathlib.Path(self.repository_root_path).resolve().as_uri(),
                         }
@@ -1083,7 +1085,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             # wait for MATLAB MVM readiness with bounded timeout
             log.info("Waiting for MATLAB language server to be ready (this may take up to 60 seconds)...")
             if not self.server_ready.wait(timeout=60.0):
-                log.info("Timeout waiting for MATLAB server ready signal, proceeding anyway")
+                log.warning("Timeout waiting for MATLAB server ready signal after 60s; proceeding anyway")
                 self.server_ready.set()
             else:
                 log.info("MATLAB server initialization complete")

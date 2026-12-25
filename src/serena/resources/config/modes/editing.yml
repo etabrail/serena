@@ -30,24 +30,10 @@ prompt: |
   {% endif %}
   {% endif %}
 
-  {% if 'find_outgoing_calls' in available_tools or 'find_field_path_usages' in available_tools or 'get_struct_shape' in available_tools or 'find_type_hierarchy' in available_tools %}
-  **Cross-file semantic navigation**
-  {% if 'find_outgoing_calls' in available_tools %}Use `{{ tool_names['find_outgoing_calls'] }}` to trace depth-1 callees of a function, method, or script.{% endif %}
-  {% if 'find_field_path_usages' in available_tools %}Use `{{ tool_names['find_field_path_usages'] }}` to trace cross-file producers, readers, and `isfield` checks of a struct field path.{% endif %}
-  {% if 'get_struct_shape' in available_tools %}Use `{{ tool_names['get_struct_shape'] }}` to inspect a struct's full nested produced/consumed contract (pass `audit_contract=True` for an opt-in closed-world anomaly audit).{% endif %}
-  {% if 'find_outgoing_calls' in available_tools or 'find_field_path_usages' in available_tools or 'get_struct_shape' in available_tools %}On authoritative language servers (such as MATLAB), pass `require_complete=True` to {% set req_tools = [] %}{% if 'find_outgoing_calls' in available_tools %}{% set _ = req_tools.append('`' ~ tool_names['find_outgoing_calls'] ~ '`') %}{% endif %}{% if 'find_field_path_usages' in available_tools %}{% set _ = req_tools.append('`' ~ tool_names['find_field_path_usages'] ~ '`') %}{% endif %}{% if 'get_struct_shape' in available_tools %}{% set _ = req_tools.append('`' ~ tool_names['get_struct_shape'] ~ '`') %}{% endif %}{{ req_tools | join(', ') }} when completeness matters before a refactor so partial or truncated analyses fail closed (best-effort LSP Call Hierarchy results always report `partial` and fail closed under `require_complete=True`).{% endif %}
-  {% if 'find_type_hierarchy' in available_tools %}Use `{{ tool_names['find_type_hierarchy'] }}` to inspect direct supertypes and subtypes of a class or interface.{% endif %}
-  {% endif %}
-
-  {% if 'format_file' in available_tools or 'get_code_actions' in available_tools %}
+  {% if 'format_file' in available_tools or 'apply_code_action' in available_tools %}
   **Canonical formatting and quick-fixes**
   {% if 'format_file' in available_tools %}Use `{{ tool_names['format_file'] }}` (with `dry_run=True` to preview) to apply the language server's canonical formatter.{% endif %}
-  {% if 'get_code_actions' in available_tools and 'apply_code_action' in available_tools %}Use `{{ tool_names['get_code_actions'] }}` followed by `{{ tool_names['apply_code_action'] }}` (passing `action_id` and optionally `dry_run=True`) to apply linter quick-fixes transactionally.{% elif 'get_code_actions' in available_tools %}Use `{{ tool_names['get_code_actions'] }}` to inspect available linter quick-fixes and refactorings.{% endif %}
-  {% endif %}
-
-  {% if 'find_impacted_tests' in available_tools %}
-  **Targeted test-impact selection**
-  After editing code, use `{{ tool_names['find_impacted_tests'] }}` (passing changed `relative_paths`, optional `name_paths`, or `from_git_diff=True`) to identify statically impacted tests and a process-isolated CLI command to run them. On non-authoritative LSP backends (or whenever dynamic/config/fixture/script changes create `frontier_gaps`), `status` is `"partial"` and `require_complete=True` fails closed — run the broader test suite whenever `status` is not `"complete"`.
+  {% if 'apply_code_action' in available_tools and 'get_code_actions' in available_tools %}Use `{{ tool_names['get_code_actions'] }}` followed by `{{ tool_names['apply_code_action'] }}` (passing `action_id` and optionally `dry_run=True`) to apply linter quick-fixes transactionally.{% elif 'apply_code_action' in available_tools %}Use `{{ tool_names['apply_code_action'] }}` (passing `action_id` and optionally `dry_run=True`) to apply linter quick-fixes transactionally.{% endif %}
   {% endif %}
 
   {% if 'replace_content' in available_tools %}

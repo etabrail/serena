@@ -5,7 +5,7 @@ import shutil
 import threading
 from contextlib import contextmanager
 from typing import Any, cast, get_args
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -555,6 +555,8 @@ def test_matlab_protocol_handshake_accepts_current_version_and_serves_workspace_
             "matlabConnectionTiming": "onStart",
             "indexWorkspace": expected_index_workspace,
             "prewarmGraphics": False,
+            "telemetry": False,
+            "defaultEditor": False,
             "ignoredPaths": ignored_patterns,
             "ignoredPathsBaseUri": (tmp_path / "repo").resolve().as_uri(),
         },
@@ -9995,3 +9997,30 @@ def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
         server.send_request.return_value = bad
         with pytest.raises(SolidLSPException, match="Invalid matlab/resolveImplementations response"):
             nav.resolve_implementations(bound)
+
+
+def test_matlab_filename_matcher_includes_uppercase_m_and_timeout_logs_warning(
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Match .m, .M, .mlx, and .mlapp files and emit a warning if MVM readiness times out."""
+    matcher = LanguageServerId.MATLAB.get_source_fn_matcher()
+    for relevant in ("foo.m", "FOO.M", "notebook.mlx", "app.mlapp"):
+        assert matcher.is_relevant_filename(relevant), relevant
+    for irrelevant in ("notes.txt", "data.mat", "model.slx"):
+        assert not matcher.is_relevant_filename(irrelevant), irrelevant
+
+    language_server, _server, _handlers = _start_mock_matlab_server(
+        tmp_path,
+        _valid_protocol_capabilities(textDocumentSync=2, hoverProvider={}, documentSymbolProvider={}),
+    )
+    assert language_server.server_ready.is_set()
+
+    # Re-run _start_server with an instant wait timeout to verify warning-level logging
+    language_server.server_ready.clear()
+    with (
+        caplog.at_level(logging.WARNING, logger="solidlsp.language_servers.matlab_language_server"),
+        patch.object(language_server.server_ready, "wait", return_value=False),
+    ):
+        language_server._start_server()
+    assert any("Timeout waiting for MATLAB server ready signal" in rec.message for rec in caplog.records), caplog.records

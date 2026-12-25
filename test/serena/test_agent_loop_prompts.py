@@ -8,6 +8,8 @@ from jinja2 import Template
 from serena.agent import SerenaAgent
 from serena.config.context_mode import SerenaAgentMode
 from serena.config.serena_config import AgentInterface, ProjectConfig, RegisteredProject, SerenaConfig
+from serena.constants import PROMPT_TEMPLATES_DIR_INTERNAL
+from serena.generated.generated_prompt_factory import PromptFactory
 from serena.language_backend import BuiltinLanguageBackend
 from serena.project import Project
 from serena.tools import LspApiMixin, ToolRegistry
@@ -44,47 +46,80 @@ def _render_editing_mode(
     )
 
 
+def _render_system_prompt(
+    available_tools: set[str],
+    available_markers: set[str] | None = None,
+    tool_names: dict[str, str] | None = None,
+) -> str:
+    mapping = tool_names if tool_names is not None else {t: t for t in available_tools}
+    all_names = {t: mapping.get(t, t) for t in ToolRegistry().get_tool_names()}
+    return PromptFactory(prompts_dir=PROMPT_TEMPLATES_DIR_INTERNAL).create_system_prompt(
+        context_system_prompt="",
+        mode_system_prompts=[],
+        available_tools=available_tools,
+        available_markers=available_markers if available_markers is not None else set(),
+        tool_names=all_names,
+        global_memories_list=[],
+    )
+
+
 def test_editing_mode_prompt_conditionals_and_no_orphan_headings() -> None:
-    # 1. Default navigation tools only (no optional Phase 2/3 tools)
+    # 1. Read-only Phase 2/3 tools live in system_prompt.yml (not editing.yml)
     default_tools = {
         "find_symbol",
         "find_referencing_symbols",
+        "find_implementations",
         "find_outgoing_calls",
         "find_field_path_usages",
         "get_struct_shape",
         "replace_content",
     }
-    rendered_default = _render_editing_mode(default_tools, {"ToolMarkerSymbolicRead", "ToolMarkerSymbolicEdit"})
-    _assert_no_jinja_leaks_or_orphan_headings(rendered_default)
-    assert "find_outgoing_calls" in rendered_default
-    assert "get_struct_shape" in rendered_default
-    assert "audit_contract=True" in rendered_default
-    assert "require_complete=True" in rendered_default
-    assert "authoritative" in rendered_default
-    assert "format_file" not in rendered_default
-    assert "get_code_actions" not in rendered_default
-    assert "apply_code_action" not in rendered_default
-    assert "find_type_hierarchy" not in rendered_default
-    assert "find_impacted_tests" not in rendered_default
+    rendered_sys = _render_system_prompt(default_tools, {"ToolMarkerSymbolicRead", "ToolMarkerSymbolicEdit"})
+    _assert_no_jinja_leaks_or_orphan_headings(rendered_sys)
+    for expected in (
+        "find_symbol",
+        "find_referencing_symbols",
+        "find_implementations",
+        "find_outgoing_calls",
+        "find_field_path_usages",
+        "get_struct_shape",
+        "audit_contract=True",
+        "require_complete=True",
+        "authoritative",
+    ):
+        assert expected in rendered_sys
+    assert "find_type_hierarchy" not in rendered_sys
+    assert "get_code_actions" not in rendered_sys
+    assert "find_impacted_tests" not in rendered_sys
+
+    rendered_edit_default = _render_editing_mode(default_tools, {"ToolMarkerSymbolicRead", "ToolMarkerSymbolicEdit"})
+    _assert_no_jinja_leaks_or_orphan_headings(rendered_edit_default)
+    assert "Cross-file semantic navigation" not in rendered_edit_default
+    assert "Targeted test-impact selection" not in rendered_edit_default
+    assert "format_file" not in rendered_edit_default
+    assert "get_code_actions" not in rendered_edit_default
+    assert "apply_code_action" not in rendered_edit_default
 
     # 2. Only find_type_hierarchy enabled -> must NOT advertise require_complete=True (which it does not accept)
-    rendered_th_only = _render_editing_mode({"find_type_hierarchy"})
+    rendered_th_only = _render_system_prompt({"find_type_hierarchy"})
     _assert_no_jinja_leaks_or_orphan_headings(rendered_th_only)
     assert "find_type_hierarchy" in rendered_th_only
     assert "require_complete=True" not in rendered_th_only
 
-    # 3. Read-only / get_code_actions without apply_code_action -> must NOT reference apply_code_action
-    rendered_ro_actions = _render_editing_mode({"get_code_actions"})
+    # 3. Read-only get_code_actions without apply_code_action -> documented in system_prompt without apply_code_action
+    rendered_ro_actions = _render_system_prompt({"get_code_actions"})
     _assert_no_jinja_leaks_or_orphan_headings(rendered_ro_actions)
     assert "get_code_actions" in rendered_ro_actions
     assert "apply_code_action" not in rendered_ro_actions
+    assert "Canonical formatting and quick-fixes" not in _render_editing_mode({"get_code_actions"})
 
-    # 4. Only apply_code_action without format_file or get_code_actions -> no orphan heading
+    # 4. Only apply_code_action without format_file or get_code_actions -> prose present, no orphan heading
     rendered_apply_only = _render_editing_mode({"apply_code_action"})
     _assert_no_jinja_leaks_or_orphan_headings(rendered_apply_only)
-    assert "Canonical formatting and quick-fixes" not in rendered_apply_only
+    assert "apply_code_action" in rendered_apply_only
+    assert "get_code_actions" not in rendered_apply_only
 
-    # 5. All Phase 2/3 optional tools enabled
+    # 5. All Phase 2/3 tools enabled across system_prompt + editing mode
     all_opt = default_tools | {
         "find_type_hierarchy",
         "format_file",
@@ -92,17 +127,14 @@ def test_editing_mode_prompt_conditionals_and_no_orphan_headings() -> None:
         "apply_code_action",
         "find_impacted_tests",
     }
-    rendered_all = _render_editing_mode(all_opt, {"ToolMarkerSymbolicRead", "ToolMarkerSymbolicEdit"})
-    _assert_no_jinja_leaks_or_orphan_headings(rendered_all)
-    for expected in (
-        "find_type_hierarchy",
-        "format_file",
-        "get_code_actions",
-        "apply_code_action",
-        "find_impacted_tests",
-        "from_git_diff=True",
-    ):
-        assert expected in rendered_all
+    rendered_all_sys = _render_system_prompt(all_opt, {"ToolMarkerSymbolicRead", "ToolMarkerSymbolicEdit"})
+    rendered_all_edit = _render_editing_mode(all_opt, {"ToolMarkerSymbolicRead", "ToolMarkerSymbolicEdit"})
+    _assert_no_jinja_leaks_or_orphan_headings(rendered_all_sys)
+    _assert_no_jinja_leaks_or_orphan_headings(rendered_all_edit)
+    for expected in ("find_type_hierarchy", "find_impacted_tests", "from_git_diff=True"):
+        assert expected in rendered_all_sys
+    for expected in ("format_file", "get_code_actions", "apply_code_action"):
+        assert expected in rendered_all_edit
 
 
 def test_jetbrains_mode_excludes_every_lsp_api_mixin_tool() -> None:
@@ -174,6 +206,20 @@ def test_system_prompt_rendering_across_tools_repl_planning_and_jetbrains(tmp_pa
         assert "find_impacted_tests" in active_plan_tools
         prompt_plan = agent_plan.create_system_prompt()
         _assert_no_jinja_leaks_or_orphan_headings(prompt_plan)
+        for read_only_tool in (
+            "find_symbol",
+            "find_referencing_symbols",
+            "find_implementations",
+            "find_outgoing_calls",
+            "find_field_path_usages",
+            "get_struct_shape",
+            "find_type_hierarchy",
+            "get_code_actions",
+            "find_impacted_tests",
+        ):
+            assert read_only_tool in prompt_plan, f"Expected {read_only_tool} guidance in planning mode prompt"
+        assert "format_file" not in prompt_plan
+        assert "apply_code_action" not in prompt_plan
     finally:
         agent_plan.on_shutdown()
 

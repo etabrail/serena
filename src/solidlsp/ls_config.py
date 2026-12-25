@@ -722,7 +722,7 @@ class LanguageServerId(Enum):
             case self.GROOVY:
                 return FilenameMatcher(".groovy", ".gvy")
             case self.MATLAB:
-                return FilenameMatcher(".m", ".mlx", ".mlapp")
+                return FilenameMatcher(".m", ".M", ".mlx", ".mlapp")
             case self.HLSL:
                 return FilenameMatcher(
                     ".hlsl",
