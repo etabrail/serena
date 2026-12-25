@@ -1076,60 +1076,63 @@ class SerenaAgent:
         """
         :return: parameters for prompt rendering depending on the current agent interface, language backend and active tools/methods
         """
-        if self._prompt_params is not None:
-            return self._prompt_params
+        with self._prompt_lock:
+            if self._prompt_params is not None:
+                return self._prompt_params
 
-        if self._agent_interface == AgentInterface.TOOLS:
-            # available tool names are simply the active tools
-            available_tool_names = set(self._active_tools.tool_names)
-            available_tool_marker_names = set(self._active_tools.tool_marker_names)
+            if self._agent_interface == AgentInterface.TOOLS:
+                # available tool names are simply the active tools
+                available_tool_names = set(self._active_tools.tool_names)
+                available_tool_marker_names = set(self._active_tools.tool_marker_names)
 
-            tool_name_mapping = dict(ToolSet.LEGACY_TOOL_NAME_MAPPING)
-            class_replacements = self._language_backend.get_lsp_tool_class_replacements()
-            for tool_class in ToolRegistry().get_all_tool_classes():
-                new_tool_class: type[Tool] = class_replacements.get(tool_class, tool_class)
-                tool_name_mapping[tool_class.get_name_from_cls()] = new_tool_class.get_name_from_cls()
+                tool_name_mapping = dict(ToolSet.LEGACY_TOOL_NAME_MAPPING)
+                class_replacements = self._language_backend.get_lsp_tool_class_replacements()
+                for tool_class in ToolRegistry().get_all_tool_classes():
+                    new_tool_class: type[Tool] = class_replacements.get(tool_class, tool_class)
+                    tool_name_mapping[tool_class.get_name_from_cls()] = new_tool_class.get_name_from_cls()
 
-        elif self._agent_interface == AgentInterface.REPL:
-            # available tool names include both the names of the facade methods and the names of the corresponding tools
-            repl = self.get_repl()
-            enabled_methods = repl.entrypoint.get_enabled_methods()
-            corresponding_tool_classes = [m.info.corresponding_tool for m in enabled_methods if m.info.corresponding_tool is not None]
-            available_tools = AvailableTools(
-                self._exposed_tools.tools + [self._all_tools[tool_class] for tool_class in corresponding_tool_classes]
+            elif self._agent_interface == AgentInterface.REPL:
+                # available tool names include both the names of the facade methods and the names of the corresponding tools
+                repl = self.get_repl()
+                enabled_methods = repl.entrypoint.get_enabled_methods()
+                corresponding_tool_classes = [m.info.corresponding_tool for m in enabled_methods if m.info.corresponding_tool is not None]
+                available_tools = AvailableTools(
+                    self._exposed_tools.tools + [self._all_tools[tool_class] for tool_class in corresponding_tool_classes]
+                )
+                available_tool_names = set(available_tools.tool_names).union({m.info.name for m in enabled_methods})
+                available_tool_marker_names = set(available_tools.tool_marker_names)
+
+                tool_class_replacements = self._language_backend.get_lsp_tool_class_replacements()
+                methods_by_tool_class = {m.info.corresponding_tool: m for m in enabled_methods if m.info.corresponding_tool is not None}
+
+                def get_name(tool_class: type[Tool]) -> str:
+                    # if there is a corresponding method in the API, return its qualified name (as used in REPL code)
+                    method = methods_by_tool_class.get(tool_class)
+                    if method is not None:
+                        return method.qualified_name
+                    # if there is a corresponding method for the replacement class, return its qualified name
+                    replacement_class = tool_class_replacements.get(tool_class)
+                    if replacement_class is not None:
+                        replacement_method = methods_by_tool_class.get(replacement_class)
+                        if replacement_method is not None:
+                            return replacement_method.qualified_name
+                    # otherwise, keep the tool's name
+                    return tool_class.get_name_from_cls()
+
+                tool_name_mapping = {}
+                for legacy_name, new_name in ToolSet.LEGACY_TOOL_NAME_MAPPING.items():
+                    tool_name_mapping[legacy_name] = get_name(ToolRegistry().get_tool_class_by_name(new_name))
+                for tool_class in ToolRegistry().get_all_tool_classes():
+                    tool_name_mapping[tool_class.get_name_from_cls()] = get_name(tool_class)
+            else:
+                raise ValueError()
+
+            self._prompt_params = self.PromptParams(
+                available_tools=available_tool_names,
+                available_markers=available_tool_marker_names,
+                tool_names_mapping=tool_name_mapping,
             )
-            available_tool_names = set(available_tools.tool_names).union({m.info.name for m in enabled_methods})
-            available_tool_marker_names = set(available_tools.tool_marker_names)
-
-            tool_class_replacements = self._language_backend.get_lsp_tool_class_replacements()
-            methods_by_tool_class = {m.info.corresponding_tool: m for m in enabled_methods if m.info.corresponding_tool is not None}
-
-            def get_name(tool_class: type[Tool]) -> str:
-                # if there is a corresponding method in the API, return its qualified name (as used in REPL code)
-                method = methods_by_tool_class.get(tool_class)
-                if method is not None:
-                    return method.qualified_name
-                # if there is a corresponding method for the replacement class, return its qualified name
-                replacement_class = tool_class_replacements.get(tool_class)
-                if replacement_class is not None:
-                    replacement_method = methods_by_tool_class.get(replacement_class)
-                    if replacement_method is not None:
-                        return replacement_method.qualified_name
-                # otherwise, keep the tool's name
-                return tool_class.get_name_from_cls()
-
-            tool_name_mapping = {}
-            for legacy_name, new_name in ToolSet.LEGACY_TOOL_NAME_MAPPING.items():
-                tool_name_mapping[legacy_name] = get_name(ToolRegistry().get_tool_class_by_name(new_name))
-            for tool_class in ToolRegistry().get_all_tool_classes():
-                tool_name_mapping[tool_class.get_name_from_cls()] = get_name(tool_class)
-        else:
-            raise ValueError()
-
-        self._prompt_params = self.PromptParams(
-            available_tools=available_tool_names, available_markers=available_tool_marker_names, tool_names_mapping=tool_name_mapping
-        )
-        return self._prompt_params
+            return self._prompt_params
 
     @staticmethod
     def _format_prompt_tag(text: str, tag: str, tag_name_attr: str | None = None) -> str:
@@ -1196,14 +1199,16 @@ class SerenaAgent:
         """
         :return: a new client session (with a random id)
         """
-        return self._session_registry.create_session()
+        with self._prompt_lock:
+            return self._session_registry.create_session()
 
     def get_session(self, session_id: str) -> SerenaSession:
         """
         :param session_id: the session id (as supplied by the LLM)
         :return: the session, which is created if it is unknown
         """
-        return self._session_registry.get_session(session_id)
+        with self._prompt_lock:
+            return self._session_registry.get_session(session_id)
 
     def create_system_prompt(self) -> str:
         """
@@ -1389,23 +1394,24 @@ class SerenaAgent:
         """
         :return: the REPL instance for this agent, creating it if necessary
         """
-        if self._repl is None:
-            # determine API scope
-            api_scope = ApiScope()
-            api_scope.process(self.serena_config)
-            api_scope.process(self._context)
-            for mode in self._active_modes.get_modes():
-                api_scope.process(mode)
-            if self._active_project:
-                api_scope.process(self._active_project.project_config)
-                if self._active_project.project_config.read_only:
-                    api_scope.exclude_editing()
-            if not self._is_dashboard_openable(self.serena_config):
-                api_scope.process(NamedApiInclusionDefinition(name="Dashboard", excluded_apis=["cfg.open_dashboard"]))
+        with self._prompt_lock:
+            if self._repl is None:
+                # determine API scope
+                api_scope = ApiScope()
+                api_scope.process(self.serena_config)
+                api_scope.process(self._context)
+                for mode in self._active_modes.get_modes():
+                    api_scope.process(mode)
+                if self._active_project:
+                    api_scope.process(self._active_project.project_config)
+                    if self._active_project.project_config.read_only:
+                        api_scope.exclude_editing()
+                if not self._is_dashboard_openable(self.serena_config):
+                    api_scope.process(NamedApiInclusionDefinition(name="Dashboard", excluded_apis=["cfg.open_dashboard"]))
 
-            facades = self.create_default_facade_list(api_scope) + self._language_backend.create_facades(self, api_scope)
-            self._repl = SerenaRepl(facades, self._repl_facade_method_usage_stats)
-        return self._repl
+                facades = self.create_default_facade_list(api_scope) + self._language_backend.create_facades(self, api_scope)
+                self._repl = SerenaRepl(facades, self._repl_facade_method_usage_stats)
+            return self._repl
 
     def get_repl_facade_method_usage_stats(self) -> ReplFacadeMethodUsageStats:
         """

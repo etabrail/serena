@@ -260,11 +260,17 @@ def test_matlab_verified_server_archive_installation_and_fail_closed_validation(
     assert Path(zip_cmd[1]).is_file()
     assert zip_cmd[1] != tar_cmd[1]
 
-    # 3. HTTPS verified download caches across invocations and forwards allowed_hosts + expected_sha256
-    download_calls: list[tuple[str, str | None, tuple[str, ...] | None]] = []
+    # 3. HTTPS verified download caches across invocations and forwards allowed_hosts + expected_sha256 + max_bytes
+    download_calls: list[tuple[str, str | None, tuple[str, ...] | None, int | None]] = []
 
-    def _fake_download(url: str, target_path: str, expected_sha256: str | None = None, allowed_hosts=None) -> None:
-        download_calls.append((url, expected_sha256, tuple(allowed_hosts) if allowed_hosts is not None else None))
+    def _fake_download(
+        url: str,
+        target_path: str,
+        expected_sha256: str | None = None,
+        allowed_hosts=None,
+        max_bytes: int | None = None,
+    ) -> None:
+        download_calls.append((url, expected_sha256, tuple(allowed_hosts) if allowed_hosts is not None else None, max_bytes))
         shutil.copyfile(tar_archive, target_path)
 
     monkeypatch.setattr(mls_mod.FileUtils, "download_file_verified", staticmethod(_fake_download))
@@ -284,7 +290,12 @@ def test_matlab_verified_server_archive_installation_and_fail_closed_validation(
     second_cmd = https_provider.create_launch_command()
     assert first_cmd == second_cmd
     assert len(download_calls) == 1
-    assert download_calls[0] == (https_url, tar_sha, ("artifacts.example.com",))
+    assert download_calls[0] == (
+        https_url,
+        tar_sha,
+        ("artifacts.example.com",),
+        MatlabLanguageServer.DependencyProvider._MAX_ARCHIVE_EXTRACTED_BYTES,
+    )
 
     # 4. Zero-config default pin works when DEFAULT_SERVER_ARCHIVE_URL and DEFAULT_SERVER_ARCHIVE_SHA256 are set
     default_resources = tmp_path / "default-resources"
@@ -298,7 +309,12 @@ def test_matlab_verified_server_archive_installation_and_fail_closed_validation(
     default_cmd = default_provider.create_launch_command()
     assert Path(default_cmd[1]).is_file()
     assert len(download_calls) == 2
-    assert download_calls[1] == (default_url, tar_sha, mls_mod.DEFAULT_SERVER_ARCHIVE_ALLOWED_HOSTS)
+    assert download_calls[1] == (
+        default_url,
+        tar_sha,
+        mls_mod.DEFAULT_SERVER_ARCHIVE_ALLOWED_HOSTS,
+        MatlabLanguageServer.DependencyProvider._MAX_ARCHIVE_EXTRACTED_BYTES,
+    )
 
     # Reset defaults before negative tests
     monkeypatch.setattr(mls_mod, "DEFAULT_SERVER_ARCHIVE_URL", None)

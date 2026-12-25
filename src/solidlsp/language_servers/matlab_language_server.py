@@ -524,6 +524,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                         str(downloaded_file),
                         expected_sha256=expected_sha256,
                         allowed_hosts=allowed_hosts,
+                        max_bytes=self._MAX_ARCHIVE_EXTRACTED_BYTES,
                     )
                     archive_to_extract = downloaded_file
                 else:

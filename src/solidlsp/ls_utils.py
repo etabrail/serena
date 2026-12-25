@@ -22,7 +22,7 @@ from enum import Enum
 from itertools import pairwise
 from pathlib import Path, PurePath
 from typing import Literal, cast
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 from urllib.request import url2pathname
 
 import charset_normalizer
@@ -791,29 +791,59 @@ class FileUtils:
         target_path: str,
         expected_sha256: str | None = None,
         allowed_hosts: Sequence[str] | None = None,
+        max_bytes: int | None = None,
     ) -> None:
         """
-        Downloads a file from ``url`` to ``target_path`` with optional integrity and host validation.
+        Downloads a file from ``url`` to ``target_path`` with optional integrity, host, and size validation.
         """
-        # validating the requested host
+        # validating the requested URL scheme and host before opening any connection
+        initial_scheme = urlparse(url).scheme.lower()
+        if initial_scheme not in ("http", "https"):
+            raise SolidLSPException(f"Unsupported download URL scheme '{initial_scheme or '<none>'}'.")
         FileUtils._validate_download_host(url, allowed_hosts)
 
-        # streaming the download into a temporary file
+        # streaming the download into a temporary file, validating every redirect hop before connecting
         target_directory = os.path.dirname(target_path) or "."
         os.makedirs(target_directory, exist_ok=True)
         temp_file_path = str(PurePath(target_directory, f".{Path(target_path).name}.{uuid.uuid4().hex}.download"))
         response: requests.Response | None = None
+        max_redirects = 10
         try:
-            response = requests.get(url, stream=True, timeout=60)
+            current_url = url
+            for hop in range(max_redirects + 1):
+                response = requests.get(current_url, stream=True, timeout=60, allow_redirects=False)
+                if response.status_code in (301, 302, 303, 307, 308):
+                    location = response.headers.get("location") or response.headers.get("Location")
+                    response.close()
+                    response = None
+                    if not location or hop >= max_redirects:
+                        raise SolidLSPException("Too many redirects or missing Location header while downloading file.")
+                    next_url = urljoin(current_url, location)
+                    next_scheme = urlparse(next_url).scheme.lower()
+                    if next_scheme not in ("http", "https") or (initial_scheme == "https" and next_scheme != "https"):
+                        raise SolidLSPException(f"Refusing insecure or unsupported redirect scheme '{next_scheme or '<none>'}'.")
+                    FileUtils._validate_download_host(next_url, allowed_hosts)
+                    current_url = next_url
+                    continue
+                break
+
+            assert response is not None
             if response.status_code != 200:
-                log.error(f"Error downloading file '{url}': {response.status_code} {response.text}")
+                log.error(f"Error downloading file '{url}': HTTP {response.status_code}")
                 raise SolidLSPException("Error downloading file.")
 
+            final_scheme = urlparse(response.url).scheme.lower()
+            if final_scheme not in ("http", "https") or (initial_scheme == "https" and final_scheme != "https"):
+                raise SolidLSPException(f"Refusing insecure final download scheme '{final_scheme or '<none>'}'.")
             FileUtils._validate_download_host(response.url, allowed_hosts)
 
+            bytes_written = 0
             with open(temp_file_path, "wb") as output_file:
                 for chunk in response.iter_content(chunk_size=1024 * 1024):
                     if chunk:
+                        bytes_written += len(chunk)
+                        if max_bytes is not None and bytes_written > max_bytes:
+                            raise SolidLSPException(f"Downloaded file exceeds maximum allowed size of {max_bytes} bytes.")
                         output_file.write(chunk)
 
             FileUtils._verify_sha256_if_configured(temp_file_path, expected_sha256)

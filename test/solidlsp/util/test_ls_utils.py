@@ -33,9 +33,9 @@ def test_windows_file_uri_preserves_path_identity(uri: str, expected: str) -> No
 
 
 class _FakeResponse:
-    def __init__(self, payload: bytes, final_url: str) -> None:
-        self.status_code = 200
-        self.headers = {"content-encoding": "gzip"}
+    def __init__(self, payload: bytes, final_url: str, *, status_code: int = 200, headers: dict[str, str] | None = None) -> None:
+        self.status_code = status_code
+        self.headers = headers if headers is not None else {"content-encoding": "gzip"}
         self.url = final_url
         self._payload = payload
 
@@ -65,6 +65,80 @@ def test_download_file_verified_writes_decoded_response_body(tmp_path: Path) -> 
         )
 
     assert target_path.read_bytes() == payload
+
+
+def test_download_file_verified_validates_redirects_and_max_bytes(tmp_path: Path) -> None:
+    """Redirect hops are checked before connecting, HTTPS cannot downgrade to HTTP, and max_bytes caps writes."""
+    payload = b"verified-archive-payload"
+    sha = hashlib.sha256(payload).hexdigest()
+
+    # allowed HTTPS redirect hop succeeds
+    requested_urls: list[str] = []
+
+    def _allowed_redirect(url: str, **_kwargs):
+        requested_urls.append(url)
+        if url.startswith("https://github.com/"):
+            return _FakeResponse(b"", url, status_code=302, headers={"Location": "https://objects.githubusercontent.com/file.tar.gz"})
+        return _FakeResponse(payload, url)
+
+    ok_target = tmp_path / "ok.tar.gz"
+    with patch("solidlsp.ls_utils.requests.get", side_effect=_allowed_redirect):
+        FileUtils.download_file_verified(
+            "https://github.com/org/repo/releases/download/v1/file.tar.gz",
+            str(ok_target),
+            expected_sha256=sha,
+            allowed_hosts=("github.com", "objects.githubusercontent.com"),
+            max_bytes=len(payload),
+        )
+    assert ok_target.read_bytes() == payload
+    assert requested_urls == [
+        "https://github.com/org/repo/releases/download/v1/file.tar.gz",
+        "https://objects.githubusercontent.com/file.tar.gz",
+    ]
+
+    # disallowed redirect host is rejected BEFORE contacting it
+    disallowed_calls: list[str] = []
+
+    def _disallowed_redirect(url: str, **_kwargs):
+        disallowed_calls.append(url)
+        return _FakeResponse(b"", url, status_code=302, headers={"Location": "https://evil.internal/payload.tar.gz"})
+
+    with patch("solidlsp.ls_utils.requests.get", side_effect=_disallowed_redirect):
+        with pytest.raises(SolidLSPException):
+            FileUtils.download_file_verified(
+                "https://github.com/org/repo/releases/download/v1/file.tar.gz",
+                str(tmp_path / "blocked.tar.gz"),
+                allowed_hosts=("github.com",),
+            )
+    assert disallowed_calls == ["https://github.com/org/repo/releases/download/v1/file.tar.gz"]
+
+    # HTTPS -> HTTP downgrade on redirect is rejected BEFORE contacting HTTP
+    downgrade_calls: list[str] = []
+
+    def _downgrade_redirect(url: str, **_kwargs):
+        downgrade_calls.append(url)
+        return _FakeResponse(b"", url, status_code=302, headers={"Location": "http://github.com/insecure.tar.gz"})
+
+    with patch("solidlsp.ls_utils.requests.get", side_effect=_downgrade_redirect):
+        with pytest.raises(SolidLSPException):
+            FileUtils.download_file_verified(
+                "https://github.com/org/repo/releases/download/v1/file.tar.gz",
+                str(tmp_path / "downgrade.tar.gz"),
+                allowed_hosts=("github.com",),
+            )
+    assert downgrade_calls == ["https://github.com/org/repo/releases/download/v1/file.tar.gz"]
+
+    # streaming response exceeding max_bytes fails and leaves no target file
+    oversized_target = tmp_path / "oversized.tar.gz"
+    with patch("solidlsp.ls_utils.requests.get", return_value=_FakeResponse(payload, "https://github.com/file.tar.gz")):
+        with pytest.raises(SolidLSPException):
+            FileUtils.download_file_verified(
+                "https://github.com/file.tar.gz",
+                str(oversized_target),
+                allowed_hosts=("github.com",),
+                max_bytes=len(payload) - 1,
+            )
+    assert not oversized_target.exists()
 
 
 # A file that cannot be decoded with the project encoding, forcing read_file's
