@@ -2715,11 +2715,14 @@ def _check_struct_shape_projection(result: StructShapeResult, case: _ShapeProjec
     assert len(result.unresolved_candidates) == (2 if case.include_z else 0)
 
     # verify field structure, per-category coverage and leaf evidence for each depth/width cell
+    causes_by_kind = {cause.kind: cause.affects for cause in result.coverage.causes}
+    if case.include_z:
+        assert {candidate.expression for candidate in result.unresolved_candidates} == {"fieldnames(value)", "value.(key)"}
     if case.include_z and case.max_depth == 1:
         assert result.field_count == 33
         assert list(result.fields) == [*expected_groups, "z"]
         assert (result.status, result.produced_status, result.consumed_status) == ("partial", "complete", "partial")
-        assert {cause.kind for cause in result.coverage.causes} == {"unresolved_candidates"}
+        assert causes_by_kind == {"unresolved_candidates": ("consumed",)}
         for name in expected_groups:
             group = result.fields[name]
             assert group.truncated_by_depth is True
@@ -2737,18 +2740,22 @@ def _check_struct_shape_projection(result: StructShapeResult, case: _ShapeProjec
         assert list(result.fields) == expected_groups
         assert "z" not in result.fields
         assert (result.status, result.produced_status, result.consumed_status) == ("partial", "partial", "partial")
-        assert {cause.kind for cause in result.coverage.causes} == {"unresolved_candidates", "field_limit"}
+        assert causes_by_kind == {
+            "unresolved_candidates": ("consumed",),
+            "field_limit": ("produced", "consumed"),
+        }
+        assert all(not result.fields[name].truncated_by_depth and len(result.fields[name].children) == 31 for name in expected_groups)
     elif not case.include_z and case.max_depth == 1:
         assert result.field_count == 32
         assert list(result.fields) == expected_groups
         assert (result.status, result.produced_status, result.consumed_status) == ("complete", "complete", "complete")
-        assert result.coverage.causes == ()
+        assert causes_by_kind == {}
         assert all(result.fields[name].truncated_by_depth and not result.fields[name].children for name in expected_groups)
     else:
         assert result.field_count == 1024
         assert list(result.fields) == expected_groups
         assert (result.status, result.produced_status, result.consumed_status) == ("complete", "complete", "complete")
-        assert result.coverage.causes == ()
+        assert causes_by_kind == {}
         assert all(not result.fields[name].truncated_by_depth and len(result.fields[name].children) == 31 for name in expected_groups)
 
     # check normal and short answers from the renderer
@@ -2757,15 +2764,22 @@ def _check_struct_shape_projection(result: StructShapeResult, case: _ShapeProjec
     normal_answer = LspStructShape(result, LspStructShapeRenderer(agent, normal_budget)).represent()
     assert len(normal_answer) <= normal_budget
     assert normal_answer.startswith("WARNING:") == (result.status == "partial")
+    header, body = normal_answer.split("\n", 1) if result.status == "partial" else ("", normal_answer)
+    rendered = json.loads(body)
+    assert rendered["field_count"] == result.field_count
+    assert rendered["truncated_by_depth"] is (case.max_depth == 1)
+    assert rendered["truncated_by_field_limit"] is (case.include_z and case.max_depth == 2)
+    assert ("site_contexts" in rendered) == (result.site_mode == "sampled")
     if case.include_z and case.max_depth == 1:
-        header, body = normal_answer.split("\n", 1)
         assert "fields=33" in header
         assert "truncated_by_depth=true" in header
         assert "field_limit=true" not in header
-        rendered = json.loads(body)
-        assert rendered["field_count"] == 33
         assert "z" in rendered["fields"]
-        assert ("site_contexts" in rendered) == (result.site_mode == "sampled")
+    elif case.include_z and case.max_depth == 2:
+        assert "fields=1024" in header
+        assert "field_limit=true" in header
+        assert "truncated_by_depth=true" not in header
+        assert "z" not in rendered["fields"]
     for short_budget in (150, 200):
         short_answer = LspStructShape(result, LspStructShapeRenderer(agent, short_budget)).represent()
         assert len(short_answer) <= short_budget
