@@ -28,7 +28,7 @@ from scripts.probe_matlab_pair import (
     expected_rename,
     explain_failure,
 )
-from scripts.qualify_matlab_pair import active_profile
+from scripts.qualify_matlab_pair import active_profile, development_profile
 
 
 def candidate(store: Path, name: str) -> pair.Profile:
@@ -92,6 +92,31 @@ def test_active_profile_follows_the_shared_selector(tmp_path: Path) -> None:
     for selected in profiles:
         pair.write_json(tmp_path / "active.json", {"active": selected.name})
         assert active_profile(tmp_path) == selected
+
+
+def test_development_profile_reads_server_protocol_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base = candidate(tmp_path / "store", "r17-v54")
+    workspace = tmp_path / "wrk"
+    client = workspace / "serena"
+    server = workspace / "MATLAB-language-server"
+    fixture = server / "tests" / "fixtures" / "matlab-navigation.json"
+    client.mkdir(parents=True)
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text(json.dumps({"protocolVersion": 55}), encoding="utf-8")
+    monkeypatch.setattr(
+        "scripts.qualify_matlab_pair.revision",
+        lambda repo: "client-dev" if repo == client.resolve() else "server-dev",
+    )
+
+    dev = development_profile(server, base, client=client)
+
+    assert dev.name == "development"
+    assert dev.protocol == 55
+    assert dev.serena == "client-dev"
+    assert dev.server == "server-dev"
+    assert dev.launcher == str(client.resolve() / ".venv/Scripts/serena.exe")
+    assert dev.server_script == str(server.resolve() / "out/index.js")
+    assert dev.receipt == ""
 
 
 def test_release_inventory_matches_current_qualification(tmp_path: Path) -> None:

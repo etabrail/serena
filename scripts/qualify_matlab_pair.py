@@ -266,9 +266,11 @@ async def connect(params: StdioServerParameters, log: Path):
             yield session
 
 
-def development_profile(server: Path, base: Profile) -> Profile:
-    client = Path(__file__).resolve().parents[1]
+def development_profile(server: Path, base: Profile, client: Path | None = None) -> Profile:
+    server = server.resolve()
+    client = client.resolve() if client is not None else Path(__file__).resolve().parents[1]
     require(client.parent == server.parent, "Use sibling Serena and MATLAB server checkouts.")
+    protocol = json.loads((server / "tests/fixtures/matlab-navigation.json").read_text(encoding="utf-8"))["protocolVersion"]
     return replace(
         base,
         name="development",
@@ -277,6 +279,7 @@ def development_profile(server: Path, base: Profile) -> Profile:
         server=revision(server),
         launcher=str(client / ".venv/Scripts/serena.exe"),
         server_script=str(server / "out/index.js"),
+        protocol=protocol,
         receipt="",
     )
 
