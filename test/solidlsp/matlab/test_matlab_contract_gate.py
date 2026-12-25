@@ -724,7 +724,11 @@ def test_contract_stdio_selects_prebuilt_bundle_or_focused_source_entrypoint(
     assert "startFieldAnalysisStdioHarness" in source_js
     assert "pairedStdioHarness" not in source_js
 
-    # prebuilt mode requires the matching bundle and omits tsx
+    # prebuilt mode rejects blank directory values, requires the matching bundle, and omits tsx
+    monkeypatch.setenv(PAIRED_HARNESS_DIR_ENV, "   ")
+    with pytest.raises(AssertionError, match="is set but blank"):
+        resolve_paired_stdio_server("field")
+
     prebuilt_dir = tmp_path / "prebuilt"
     prebuilt_dir.mkdir()
     monkeypatch.setenv(PAIRED_HARNESS_DIR_ENV, str(prebuilt_dir))
@@ -739,3 +743,97 @@ def test_contract_stdio_selects_prebuilt_bundle_or_focused_source_entrypoint(
     assert "tsx/cjs" not in prebuilt_js
     assert "startPairedStdioHarness" in prebuilt_js
     assert "field.cjs" in prebuilt_js
+
+
+@pytest.mark.parametrize("compare_bytes", [False, True])
+def test_matlab_contract_gate_rejects_harness_change_during_tests(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    compare_bytes: bool,
+) -> None:
+    """Gate must fail if any built paired stdio harness changes while required tests execute."""
+    serena_repo, server_repo, _, _ = _create_fake_paired_repos(tmp_path)
+    gate = _load_gate_module()
+    monkeypatch.setattr(gate, "__file__", str(serena_repo / "scripts" / "verify_matlab_contract.py"))
+    receipt_path = tmp_path / "receipt-harness-mutated.json"
+
+    def pytest_mutates_harness(cmd: list[str], junit_path: pathlib.Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        harness_dir = pathlib.Path(env["SERENA_TEST_MATLAB_PAIRED_HARNESS_DIR"])
+        (harness_dir / "field.cjs").write_bytes(b"// tampered harness\n")
+        _write_junit(junit_path, _EXAMPLE_NODE_IDS)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    _install_fake_process_boundary(
+        gate,
+        monkeypatch,
+        server_repo=server_repo,
+        build_handler=lambda cmd: subprocess.CompletedProcess(cmd, 0),
+        pytest_handler=pytest_mutates_harness,
+    )
+
+    args = ["--server-repo", str(server_repo), "--receipt", str(receipt_path)]
+    if compare_bytes:
+        args.append("--compare-bytes")
+    assert gate.main(args) != 0
+    receipt = _assert_not_passing_receipt(receipt_path)
+    assert "Built paired stdio harness changed" in receipt["failure_reason"]
+
+
+def test_matlab_contract_gate_preflight_requires_builder_esbuild_and_xdist_and_cleans_readonly_trees(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preflight rejects missing split-mode prerequisites or missing xdist, and cleanup clears read-only files."""
+    import stat
+
+    gate = _load_gate_module()
+
+    # read-only files inside a disposable run directory are removed cleanly
+    readonly_tree = tmp_path / "readonly_tree"
+    nested = readonly_tree / ".git" / "objects" / "ab"
+    nested.mkdir(parents=True)
+    ro_file = nested / "cdef01"
+    ro_file.write_bytes(b"pack")
+    ro_file.chmod(stat.S_IREAD)
+    gate._remove_tree(readonly_tree)
+    assert not readonly_tree.exists()
+
+    # missing builder fails preflight in split mode but succeeds in source mode
+    serena_repo, server_repo, _, _ = _create_fake_paired_repos(tmp_path / "missing_builder")
+    (server_repo / "build" / "buildPairedHarnesses.cjs").unlink()
+    subprocess.run(["git", "add", "-A"], cwd=str(server_repo), check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "Remove builder"], cwd=str(server_repo), check=True)
+    monkeypatch.setattr(gate, "__file__", str(serena_repo / "scripts" / "verify_matlab_contract.py"))
+    _install_fake_process_boundary(
+        gate,
+        monkeypatch,
+        server_repo=server_repo,
+        build_handler=lambda cmd: subprocess.CompletedProcess(cmd, 0),
+        pytest_handler=lambda cmd, junit_path, _env: (_write_junit(junit_path, _EXAMPLE_NODE_IDS), subprocess.CompletedProcess(cmd, 0))[1],
+    )
+
+    split_receipt = tmp_path / "receipt-missing-builder.json"
+    assert gate.main(["--server-repo", str(server_repo), "--workers", "1", "--receipt", str(split_receipt)]) != 0
+    assert "paired stdio harness builder" in _assert_not_passing_receipt(split_receipt)["failure_reason"]
+
+    assert gate.main(["--server-repo", str(server_repo), "--workers", "1", "--harness-mode", "source"]) == 0
+
+    # missing pytest-xdist fails preflight cleanly when --workers > 1
+    monkeypatch.setattr(gate.importlib.util, "find_spec", lambda name: None if name == "xdist" else object())
+    xdist_receipt = tmp_path / "receipt-missing-xdist.json"
+    assert (
+        gate.main(
+            [
+                "--server-repo",
+                str(server_repo),
+                "--workers",
+                "4",
+                "--harness-mode",
+                "source",
+                "--receipt",
+                str(xdist_receipt),
+            ]
+        )
+        != 0
+    )
+    assert "pytest-xdist" in _assert_not_passing_receipt(xdist_receipt)["failure_reason"]

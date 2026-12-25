@@ -133,7 +133,8 @@ def resolve_paired_stdio_server(harness: PairedStdioHarness) -> PairedMatlabServ
 
     # require the matching prebuilt bundle when the gate supplies a harness directory
     prebuilt_dir_env = os.environ.get(PAIRED_HARNESS_DIR_ENV)
-    if prebuilt_dir_env is not None and prebuilt_dir_env.strip():
+    if prebuilt_dir_env is not None:
+        assert prebuilt_dir_env.strip(), f"{PAIRED_HARNESS_DIR_ENV} is set but blank: {prebuilt_dir_env!r}"
         bundle_path = pathlib.Path(prebuilt_dir_env).resolve() / f"{harness}.cjs"
         assert bundle_path.is_file(), f"Prebuilt paired MATLAB stdio harness missing at {bundle_path}"
         return PairedMatlabServer(

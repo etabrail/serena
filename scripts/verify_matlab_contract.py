@@ -15,6 +15,7 @@ import contextlib
 import dataclasses
 import datetime
 import hashlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -190,8 +191,17 @@ def _sha256_file(path: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
+def _extended_windows_path(path: pathlib.Path) -> str:
+    text = str(path.resolve())
+    if os.name != "nt" or text.startswith("\\\\?\\"):
+        return text
+    if text.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + text[2:]
+    return "\\\\?\\" + text
+
+
 def _remove_tree(path: pathlib.Path) -> None:
-    """Remove a disposable directory tree, clearing read-only attributes on Windows."""
+    """Remove a disposable directory tree, clearing read-only attributes and supporting long paths on Windows."""
 
     def _retry_readonly(func: Callable[[str], object], target: str, exc: object) -> None:
         if isinstance(exc, PermissionError) and not os.path.islink(target):
@@ -205,7 +215,7 @@ def _remove_tree(path: pathlib.Path) -> None:
 
     if not path.exists():
         return
-    shutil.rmtree(path, onexc=_retry_readonly)
+    shutil.rmtree(_extended_windows_path(path), onexc=_retry_readonly)
 
 
 @contextlib.contextmanager
@@ -233,6 +243,8 @@ def _resolve_scratch_parent(serena_root: pathlib.Path, requested: pathlib.Path |
     )
     if ignored.returncode == 0:
         tmp_dir = serena_root / "tmp"
+        if tmp_dir.is_symlink() or (tmp_dir.exists() and not tmp_dir.is_dir()):
+            raise RuntimeError(f"Expected Serena's ignored tmp path to be a directory, not {tmp_dir}.")
         tmp_dir.mkdir(exist_ok=True)
         return tmp_dir
     return None
@@ -463,6 +475,8 @@ def main(argv: list[str] | None = None) -> int:
         preflight_start = perf_counter()
         if args.workers < 1:
             return fail(f"--workers must be >= 1; got {args.workers}.")
+        if args.workers > 1 and importlib.util.find_spec("xdist") is None:
+            return fail("pytest-xdist is required when --workers > 1 (pass --workers 1 for serial execution).")
         suite = MatlabContractSuite(serena_root / _PAIRED_CASES_REL_PATH)
         tests_record["required_node_ids"] = list(suite.node_ids)
         node_path, node_version, npm_path = _validate_prerequisites(
@@ -521,10 +535,11 @@ def main(argv: list[str] | None = None) -> int:
         env.pop(PAIRED_HARNESS_DIR_ENV, None)
 
         scratch_parent = _resolve_scratch_parent(serena_root, args.scratch_parent)
-        with _disposable_run_dir(scratch_parent, prefix=f"serena-matlab-v{PROTOCOL_VERSION}-gate-") as run_dir:
+        with _disposable_run_dir(scratch_parent, prefix="g-") as run_dir:
             harness_start = perf_counter()
+            harnesses_before: dict[str, bytes | str] = {}
+            harnesses_dir = run_dir / "harnesses"
             if harness_mode == "split":
-                harnesses_dir = run_dir / "harnesses"
                 builder = server_repo / "build" / "buildPairedHarnesses.cjs"
                 harness_proc = subprocess.run([node_path, str(builder), str(harnesses_dir)], cwd=str(server_repo), check=False)
                 timings["harness_build"] = round(perf_counter() - harness_start, 3)
@@ -536,6 +551,9 @@ def main(argv: list[str] | None = None) -> int:
                 missing_bundles = [name for name in _HARNESS_NAMES if not (harnesses_dir / f"{name}.cjs").is_file()]
                 if missing_bundles:
                     return fail(f"Paired stdio harness build missed expected bundles: {missing_bundles}")
+                for name in _HARNESS_NAMES:
+                    harness_path = harnesses_dir / f"{name}.cjs"
+                    harnesses_before[name] = harness_path.read_bytes() if args.compare_bytes else _sha256_file(harness_path)
                 env[PAIRED_HARNESS_DIR_ENV] = str(harnesses_dir)
             else:
                 timings["harness_build"] = 0.0
@@ -576,6 +594,15 @@ def main(argv: list[str] | None = None) -> int:
                 record["tests"]["skipped_count"] = junit_result.skipped_count
                 record["tests"]["total_count"] = junit_result.total_count
             timings["assess"] = round(perf_counter() - assess_start, 3)
+
+            if harness_mode == "split":
+                for name, expected in harnesses_before.items():
+                    harness_path = harnesses_dir / f"{name}.cjs"
+                    if not harness_path.is_file():
+                        return fail(f"Built paired stdio harness disappeared during test execution: {harness_path}")
+                    actual = harness_path.read_bytes() if args.compare_bytes else _sha256_file(harness_path)
+                    if actual != expected:
+                        return fail(f"Built paired stdio harness changed during test execution: {harness_path}")
 
             if test_proc.returncode != 0:
                 return fail(f"Pytest exited with code {test_proc.returncode}.", test_proc.returncode)
