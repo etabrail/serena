@@ -546,10 +546,21 @@ class AuthoritativeDefinitionResult:
         return self.declarations[0] if self.declarations else None
 
 
+ReferenceOwnerIssue = Literal[
+    "source_unavailable",
+    "parse_error",
+    "out_of_bounds",
+    "ambiguous_callable",
+    "ambiguous_section",
+    "ambiguous_class",
+    "boundary_straddle",
+]
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class AuthoritativeReferenceOccurrence:
     """
-    Immutable verified reference occurrence paired with its physical owner (or explicit unresolved reason).
+    Immutable verified reference occurrence paired with its physical owner (or explicit unresolved issue/reason).
     """
 
     uri: str
@@ -559,6 +570,7 @@ class AuthoritativeReferenceOccurrence:
     role: ReferenceRole
     source_snapshot: SymbolSourceSnapshot
     owner: NavigationEntity | None = None
+    unresolved_owner_issue: ReferenceOwnerIssue | None = None
     unresolved_owner_reason: str | None = None
 
 
@@ -778,6 +790,14 @@ class AuthoritativeReferencesResult:
             yield occurrence
 
 
+UnresolvedSuperclassCause = Literal[
+    "failed_file",
+    "not_found",
+    "metadata_error",
+    "metadata_unavailable",
+]
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class NavigationUnresolvedSuperclass:
     """
@@ -788,6 +808,7 @@ class NavigationUnresolvedSuperclass:
     subclass_name: str
     superclass_name: str
     reason: str
+    cause: UnresolvedSuperclassCause | None = None
     subclass_relative_path: str | None = None
 
 

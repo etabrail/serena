@@ -227,9 +227,9 @@ def test_matlab_verified_server_archive_installation_and_fail_closed_validation(
         "node_modules/chokidar/index.js": b"module.exports = {};\n",
     }
 
-    tar_archive = tmp_path / "mls-v55.tar.gz"
+    tar_archive = tmp_path / "mls-v56.tar.gz"
     tar_sha = _make_tar_gz(tar_archive, valid_files)
-    zip_archive = tmp_path / "mls-v55.zip"
+    zip_archive = tmp_path / "mls-v56.zip"
     zip_sha = _make_zip(zip_archive, valid_files)
 
     # Stub node lookup + version check so create_launch_command returns the resolved command
@@ -269,7 +269,7 @@ def test_matlab_verified_server_archive_installation_and_fail_closed_validation(
 
     monkeypatch.setattr(mls_mod.FileUtils, "download_file_verified", staticmethod(_fake_download))
     https_resources = tmp_path / "https-resources"
-    https_url = "https://artifacts.example.com/matlab-language-server-v55-1.3.17.tar.gz"
+    https_url = "https://artifacts.example.com/matlab-language-server-v56-1.3.17.tar.gz"
     https_provider = MatlabLanguageServer.DependencyProvider(
         SolidLSPSettings.CustomLSSettings(
             {
@@ -288,7 +288,7 @@ def test_matlab_verified_server_archive_installation_and_fail_closed_validation(
 
     # 4. Zero-config default pin works when DEFAULT_SERVER_ARCHIVE_URL and DEFAULT_SERVER_ARCHIVE_SHA256 are set
     default_resources = tmp_path / "default-resources"
-    default_url = "https://github.com/etabrail/MATLAB-language-server/releases/download/v55/matlab-language-server-v55-1.3.17.tar.gz"
+    default_url = "https://github.com/etabrail/MATLAB-language-server/releases/download/v56/matlab-language-server-v56-1.3.17.tar.gz"
     monkeypatch.setattr(mls_mod, "DEFAULT_SERVER_ARCHIVE_URL", default_url)
     monkeypatch.setattr(mls_mod, "DEFAULT_SERVER_ARCHIVE_SHA256", tar_sha)
     default_provider = MatlabLanguageServer.DependencyProvider(
@@ -346,7 +346,7 @@ def test_matlab_verified_server_archive_installation_and_fail_closed_validation(
     wrong_proto_tar = tmp_path / "wrong-proto.tar.gz"
     wrong_proto_sha = _make_tar_gz(
         wrong_proto_tar,
-        {**valid_files, "release-manifest.json": json.dumps({"protocolVersion": 54, "entryScript": "out/index.js"}).encode("utf-8")},
+        {**valid_files, "release-manifest.json": json.dumps({"protocolVersion": 55, "entryScript": "out/index.js"}).encode("utf-8")},
     )
     missing_matlab_tar = tmp_path / "no-matlab.tar.gz"
     missing_matlab_sha = _make_tar_gz(
@@ -656,7 +656,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 55}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 56}}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -1180,11 +1180,16 @@ def test_matlab_reference_groups_require_exact_target_and_owner_coverage_before_
         "span": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
         "role": "identifier",
     }
-    both_owners_site = {**_reference_site("e1"), "ownerReason": "Ambiguous owner."}
-    blank_owner_reason_site = {
+    both_owners_site = {**_reference_site("e1"), "ownerIssue": "ambiguous_callable"}
+    legacy_owner_reason_site = {
         "span": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
         "role": "identifier",
-        "ownerReason": " ",
+        "ownerReason": "Legacy free-text owner reason.",
+    }
+    invalid_owner_issue_site = {
+        "span": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
+        "role": "identifier",
+        "ownerIssue": "not_a_valid_issue",
     }
     for files in (
         [caller_group],
@@ -1192,7 +1197,7 @@ def test_matlab_reference_groups_require_exact_target_and_owner_coverage_before_
         [target_group, {**caller_group, "sites": [_reference_site("e0")]}],
         [target_group, {**caller_group, "sites": [{**_reference_site("e1"), "uri": caller.as_uri()}]}],
         [target_group, caller_group, {"revision": _v6_closed_source(root / "unused.m"), "entities": [], "sites": []}],
-        # v53, mixed, missing/invalid-role, and duplicate-range sites are protocol errors even in an ignored file
+        # v53, v55, mixed, missing/invalid-role, and duplicate-range sites are protocol errors even in an ignored file
         [target_group, {**caller_group, "sites": [legacy_site]}],
         [target_group, {**caller_group, "sites": [{**_reference_site("e1"), "source": "identifier", "isDeclaration": False}]}],
         [target_group, {**caller_group, "sites": [{**_reference_site("e1"), "isDeclaration": False}]}],
@@ -1200,7 +1205,8 @@ def test_matlab_reference_groups_require_exact_target_and_owner_coverage_before_
         [target_group, {**caller_group, "sites": [missing_role_site]}],
         [target_group, {**caller_group, "sites": [missing_owner_site]}],
         [target_group, {**caller_group, "sites": [both_owners_site]}],
-        [target_group, {**caller_group, "sites": [blank_owner_reason_site]}],
+        [target_group, {**caller_group, "sites": [legacy_owner_reason_site]}],
+        [target_group, {**caller_group, "sites": [invalid_owner_issue_site]}],
         [target_group, {**caller_group, "sites": [_reference_site("e1", role="other")]}],
         [target_group, {**caller_group, "sites": [_reference_site("e1"), _reference_site("e1")]}],
     ):
@@ -1815,7 +1821,7 @@ def test_matlab_reference_owner_coverage_matches_sites(tmp_path: pathlib.Path) -
     site = {
         "span": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
         "role": "identifier",
-        "ownerReason": "No unique enclosing symbol.",
+        "ownerIssue": "ambiguous_callable",
     }
     response = {
         "outcome": "analyzed",
@@ -1836,7 +1842,8 @@ def test_matlab_reference_owner_coverage_matches_sites(tmp_path: pathlib.Path) -
     assert [location["relativePath"] for location in result.locations] == ["caller.m"]
     assert result.coverage.unresolved_candidates == ()
     (owner,) = result.coverage.unresolved_owners
-    assert (owner.relative_path, owner.range.start.line, owner.unresolved_owner_reason) == ("caller.m", 0, "No unique enclosing symbol.")
+    assert (owner.relative_path, owner.range.start.line, owner.unresolved_owner_issue) == ("caller.m", 0, "ambiguous_callable")
+    assert owner.unresolved_owner_reason == "Multiple enclosing callable ranges conflict for this reference."
     snapshot, _ = ls.get_authoritative_navigation().capture_source_view("caller.m")
     assert owner.source_snapshot == snapshot
     symbols = ls.request_referencing_symbols_with_status("foo.m", 0, 9)
@@ -2013,7 +2020,7 @@ def test_matlab_implementations_with_status_complete_partial_unsupported_and_dro
                 "subclassUri": sub_file.as_uri(),
                 "subclassName": "Sub",
                 "superclassName": "MissingBase",
-                "reason": "not found",
+                "cause": "not_found",
             }
         ],
         "cycles": [{"classes": ["A", "ExtCycle", "A"], "uris": [base_file.as_uri()]}],
@@ -2029,7 +2036,8 @@ def test_matlab_implementations_with_status_complete_partial_unsupported_and_dro
             subclass_relative_path="Sub.m",
             subclass_name="Sub",
             superclass_name="MissingBase",
-            reason="not found",
+            cause="not_found",
+            reason="The superclass could not be found in the workspace or MATLAB class metadata.",
         ),
     )
     assert partial_res.coverage.cycles == (NavigationHierarchyCycle(classes=("A", "ExtCycle", "A"), uris=(base_file.as_uri(),)),)
@@ -2179,7 +2187,7 @@ def test_matlab_implementations_with_status_malformed_payload_raises(tmp_path: p
             "unresolvedSuperclasses": [],
             "cycles": [],
         },
-        # Malformed partial diagnostics
+        # Malformed partial diagnostics (including legacy v55 reason and unknown cause)
         {
             "outcome": "analyzed",
             "limitations": [],
@@ -2189,6 +2197,42 @@ def test_matlab_implementations_with_status_malformed_payload_raises(tmp_path: p
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedSuperclasses": [{"subclassUri": sub_file.as_uri()}],
+            "cycles": [],
+        },
+        {
+            "outcome": "analyzed",
+            "limitations": [],
+            "target": {"kind": "entity", "entityId": "ent_base"},
+            "implementationIds": [],
+            "files": [base_group],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedSuperclasses": [
+                {
+                    "subclassUri": sub_file.as_uri(),
+                    "subclassName": "Sub",
+                    "superclassName": "MissingBase",
+                    "reason": "Legacy v55 prose forbidden in v56",
+                }
+            ],
+            "cycles": [],
+        },
+        {
+            "outcome": "analyzed",
+            "limitations": [],
+            "target": {"kind": "entity", "entityId": "ent_base"},
+            "implementationIds": [],
+            "files": [base_group],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedSuperclasses": [
+                {
+                    "subclassUri": sub_file.as_uri(),
+                    "subclassName": "Sub",
+                    "superclassName": "MissingBase",
+                    "cause": "unknown_cause",
+                }
+            ],
             "cycles": [],
         },
         {
@@ -2351,7 +2395,7 @@ def test_matlab_implementations_external_target_admission_and_coverage(tmp_path:
                 "subclassUri": ignored_sub.as_uri(),
                 "subclassName": "SecretSub",
                 "superclassName": "TopSecretInternalBase",
-                "reason": "Failed to inspect TopSecretInternalBase",
+                "cause": "metadata_error",
             }
         ],
         "cycles": [],
@@ -4765,7 +4809,6 @@ def test_field_path_distinguishes_omitted_candidates_from_filtered_sites(tmp_pat
             "expression": expr,
             "category": "reader",
             "kind": "dynamic_field_access",
-            "reason": f"Dynamic read of {expr}.",
         }
         for i, expr in enumerate(expressions[:40])
     ]
@@ -4909,7 +4952,6 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
 
     # retain the server total even if the only candidate is excluded
     reader_cause = {"kind": "unresolved_candidates", "affects": ["reader"]}
-    excluded_reason = "Dynamic read of privateConfig.(key) in outside.m."
     payload_partial_cand_drop: dict[str, Any] = {
         **base_payload,
         "sources": [src_record, outside_record],
@@ -4919,10 +4961,9 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
             {
                 "sourceId": 1,
                 "range": valid_range,
-                "expression": "c.(k)",
+                "expression": "privateConfig.(k)",
                 "category": "reader",
                 "kind": "dynamic_field_access",
-                "reason": excluded_reason,
             }
         ],
     }
@@ -5029,8 +5070,22 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
                     "range": valid_range,
                     "expression": "c.(k)",
                     "category": "reader",
+                    "kind": "dynamic_field_access",
+                    "reason": "legacy wire prose forbidden in v56",
+                }
+            ],
+        },
+        {
+            **base_payload,
+            "unresolvedCandidateCount": 1,
+            "coverageCauses": [reader_cause],
+            "unresolvedCandidates": [
+                {
+                    "sourceId": 0,
+                    "range": valid_range,
+                    "expression": "c.(k)",
+                    "category": "reader",
                     "kind": "not_a_v1_kind",
-                    "reason": "bad",
                 }
             ],
         },
@@ -5048,7 +5103,6 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
                     "expression": "c.(k)",
                     "category": ["reader"],
                     "kind": "dynamic_field_access",
-                    "reason": "bad",
                 }
             ],
         },
@@ -5063,7 +5117,6 @@ def test_field_path_response_validation_and_containment(tmp_path: pathlib.Path) 
                     "expression": "c.(k)",
                     "category": "reader",
                     "kind": {"bad": 1},
-                    "reason": "bad",
                 }
             ],
         },
@@ -7657,7 +7710,6 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
             "expression": "cfg",
             "category": "producer",
             "kind": "unbound_param",
-            "reason": "Parameter has no workspace callers.",
         }
     ]
     mock_server.send_request.return_value = unbound_payload
@@ -7882,7 +7934,6 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
                     "expression": "secretIgnoredExpr.(dynKey)",
                     "category": "reader",
                     "kind": "dynamic_field_access",
-                    "reason": 'Dynamic field read "secretIgnoredExpr.(dynKey)".',
                 }
             ],
         )
@@ -8003,7 +8054,6 @@ def test_struct_shape_response_validation_and_trust_aware_drops(
             "expression": f"s.(k{i})",
             "category": "producer" if i % 2 == 0 else "reader",
             "kind": "dynamic_field_access",
-            "reason": f"Dynamic access #{i}",
         }
         for i in range(40)
     ]
@@ -10076,7 +10126,7 @@ def test_matlab_partial_implementation_target(tmp_path: pathlib.Path) -> None:
         "subclassUri": sub_file.as_uri(),
         "subclassName": "FlakySub",
         "superclassName": "FlakyExt",
-        "reason": "MATLAB metadata lookup failed for FlakyExt.",
+        "cause": "metadata_error",
     }
 
     # 1. Valid targetless partial with unresolved superclass evidence

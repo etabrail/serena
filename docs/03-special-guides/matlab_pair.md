@@ -18,7 +18,7 @@ $server = (Resolve-Path ..\MATLAB-language-server).Path
 $project = 'C:\wrk\github\jam-da'
 $env:MATLAB_PATH = 'C:\Program Files\MATLAB\R2026b'
 $store = "$env:LOCALAPPDATA\SerenaMatlab"
-$name = 'r1-v55'
+$name = 'r1-v56'
 $pair = "$store\releases\$name"
 python scripts\stage_matlab_pair.py stage $name --server $server --matlab $env:MATLAB_PATH
 $env:SERENA_TEST_MATLAB_SERVER_SCRIPT = "$pair\MATLAB-language-server\out\index.js"

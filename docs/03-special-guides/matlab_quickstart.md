@@ -1,6 +1,6 @@
 # MATLAB Quickstart Guide
 
-Serena integrates with MATLAB through a matched [MATLAB Language Server](https://github.com/etabrail/MATLAB-language-server) implementing **MATLAB Analysis Protocol v55** (`experimental.matlabAnalysisProtocol: { "version": 55 }`).
+Serena integrates with MATLAB through a matched [MATLAB Language Server](https://github.com/etabrail/MATLAB-language-server) implementing **MATLAB Analysis Protocol v56** (`experimental.matlabAnalysisProtocol: { "version": 56 }`).
 
 For detailed protocol settings and refusal/coverage semantics, see [MATLAB configuration](../02-usage/050_configuration.md#matlab). For internal Windows release staging and private benchmark qualification, see [MATLAB Pair Staging & Internal Qualification](matlab_pair.md).
 
@@ -9,7 +9,7 @@ For detailed protocol settings and refusal/coverage semantics, see [MATLAB confi
 - **MATLAB R2021b or later** installed and licensed locally (R2024a+ recommended for modern `arguments` blocks and class metadata).
 - **Node.js `>=26.0.0`** on `PATH` (both Serena and the server reject Node.js 25 and earlier).
 - **Python 3.11–3.14** (or `uv`) with Serena installed.
-- **Matching MATLAB Language Server checkout** built for Analysis Protocol v55.
+- **Matching MATLAB Language Server checkout** built for Analysis Protocol v56.
 
 ## 1. Build or obtain the MATLAB Language Server
 
@@ -26,7 +26,7 @@ npm run package
 
 This produces `out/index.js`, which runs alongside the checkout's `matlab/` helper directory and `node_modules/` (`chokidar`).
 
-To build a portable, self-contained v55 release archive (~1 MB `.tar.gz` bundling `out/index.js`, `matlab/`, and `chokidar`'s pure-JS runtime closure plus `.sha256` and `.manifest.json`) that can be copied to other machines without cloning the repository or running `npm ci`:
+To build a portable, self-contained v56 release archive (~1 MB `.tar.gz` bundling `out/index.js`, `matlab/`, and `chokidar`'s pure-JS runtime closure plus `.sha256` and `.manifest.json`) that can be copied to other machines without cloning the repository or running `npm ci`:
 
 ```bash
 npm run package-release
@@ -41,7 +41,7 @@ node build/checkBundle.cjs --live
 node build/checkBundle.cjs --entry /path/to/extracted/out/index.js --live
 ```
 
-A healthy build prints `Bundle OK, protocol v55, ...`.
+A healthy build prints `Bundle OK, protocol v56, ...`.
 
 ## 2. Configure Serena
 
@@ -62,7 +62,7 @@ ls_specific_settings:
 ```yaml
 ls_specific_settings:
   matlab:
-    server_archive: /absolute/path/to/matlab-language-server-v55-1.3.17.tar.gz # or https:// URL
+    server_archive: /absolute/path/to/matlab-language-server-v56-1.3.17.tar.gz # or https:// URL
     server_archive_sha256: <64-char-hex-sha256-from-.sha256-file>
     # server_archive_allowed_hosts: [artifacts.example.com] # optional for private HTTPS mirrors
     index_workspace: true
@@ -80,7 +80,7 @@ Install/verify a configured `server_archive` and validate prerequisites without 
 serena download-ls-dependencies matlab
 ```
 
-This extracts and verifies `server_archive` (checking SHA-256 and `release-manifest.json` protocol `v55`) if configured, and validates `server_script`, Node.js `>=26.0.0`, and MATLAB installation discovery (Serena does not download or discover VS Code MATLAB extensions).
+This extracts and verifies `server_archive` (checking SHA-256 and `release-manifest.json` protocol `v56`) if configured, and validates `server_script`, Node.js `>=26.0.0`, and MATLAB installation discovery (Serena does not download or discover VS Code MATLAB extensions).
 
 Then register your MATLAB repository and run the end-to-end health check:
 

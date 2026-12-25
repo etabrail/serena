@@ -56,7 +56,7 @@ _ANALYZED_KEYS = frozenset(
 _SEED_RESULT_KEYS = frozenset({"seedIndex", "rootIds"})
 _BASE_SELECTION_KEYS = frozenset({"suiteId", "kind", "runnable", "chainIds"})
 _METHOD_SELECTION_KEYS = _BASE_SELECTION_KEYS | {"procedure"}
-_REQUIRED_GAP_KEYS = frozenset({"stage", "code", "reason"})
+_REQUIRED_GAP_KEYS = frozenset({"stage", "code"})
 _GAP_ANCHOR_KEYS = frozenset({"seedIndex", "entityId", "uri"})
 _ALLOWED_GAP_KEYS = _REQUIRED_GAP_KEYS | _GAP_ANCHOR_KEYS
 
@@ -65,7 +65,29 @@ _UNSUPPORTED_REASONS: dict[AuthoritativeTestImpactUnsupportedCode, str] = {
     "indexing_disabled": "MATLAB workspace indexing (index_workspace) is disabled; find_impacted_tests is unavailable.",
 }
 
-# Static path-free explanations used whenever a server gap's anchor fails project admission.
+# Static path-free explanations for gaps anchored to admitted project files or symbols.
+_ADMITTED_GAP_REASONS: dict[AuthoritativeTestImpactGapCode, str] = {
+    "unresolved_seed": "No symbol matching the requested seed selector was found.",
+    "no_symbols_in_file": "No named symbols were found in the seed file; callers cannot be statically traced.",
+    "seed_failed": "The seed file failed to index.",
+    "seed_skipped_size_limit": "The seed file exceeded the MATLAB analysis size limit.",
+    "unsupported_script": "MATLAB scripts cannot be statically traced for top-level callers.",
+    "unknown_class_attribute": "The MATLAB test class has undetermined classdef attributes.",
+    "unknown_member_attribute": "The MATLAB class member has undetermined block attributes.",
+    "unresolved_superclass": "A superclass could not be resolved in the workspace or MATLAB class metadata.",
+    "hierarchy_cycle": "An inheritance cycle was detected in the class hierarchy.",
+    "unknown_hierarchy_legality": "Subclass edge legality could not be proven in the class hierarchy.",
+    "unresolved_function_test_dispatch": "Dynamic dispatch or non-primary functiontests usage prevents proving function-based test discovery.",
+    "unsupported_symbol": "Cross-file reference analysis is unsupported for this symbol.",
+    "unresolved_candidate": "MATLAB could not verify a reference candidate during reverse traversal.",
+    "unresolved_owner": "MATLAB could not attribute a reference occurrence to a physical symbol owner.",
+    "unsupported_implementation": "Implementation analysis is unsupported for this symbol.",
+    "unverified_implementation": "An implementation or subclass declaration could not be verified.",
+    "max_depth_reached": "Reverse traversal stopped at the configured max_depth limit.",
+    "max_nodes_reached": "Reverse traversal stopped at the configured max_nodes limit.",
+}
+
+# Static path-free explanations used whenever a server gap is unanchored or its anchor fails project admission.
 _REDACTED_GAP_REASONS: dict[AuthoritativeTestImpactGapCode, str] = {
     "unresolved_seed": "A requested seed symbol could not be resolved in an omitted file.",
     "no_symbols_in_file": "No named symbols were found in an omitted file.",
@@ -107,7 +129,6 @@ class _ParsedSelection:
 class _ParsedGap:
     stage: AuthoritativeTestImpactGapStage
     code: AuthoritativeTestImpactGapCode
-    reason: str
     seed_index: int | None
     entity_id: str | None
     uri: str | None
@@ -350,7 +371,7 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
                     AuthoritativeTestImpactGap(
                         stage=gap.stage,
                         code=gap.code,
-                        reason=self._ls._sanitize_reference_reason_text(gap.reason),
+                        reason=_ADMITTED_GAP_REASONS[gap.code],
                         seed_index=gap.seed_index,
                         relative_path=seed_snap.relative_path,
                     )
@@ -362,7 +383,7 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
                         AuthoritativeTestImpactGap(
                             stage=gap.stage,
                             code=gap.code,
-                            reason=self._ls._sanitize_reference_reason_text(gap.reason),
+                            reason=_ADMITTED_GAP_REASONS[gap.code],
                             entity=ent,
                             relative_path=ent.relative_path,
                         )
@@ -382,7 +403,7 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
                         AuthoritativeTestImpactGap(
                             stage=gap.stage,
                             code=gap.code,
-                            reason=self._ls._sanitize_reference_reason_text(gap.reason),
+                            reason=_ADMITTED_GAP_REASONS[gap.code],
                             relative_path=decision.relative_path,
                         )
                     )
@@ -395,7 +416,7 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
                         )
                     )
             else:
-                # Unanchored gaps cannot be verified against project admission, so always fail closed with static text.
+                # Unanchored gaps cannot be verified against project admission, so always use path-free static text.
                 admitted_gaps.append(
                     AuthoritativeTestImpactGap(
                         stage=gap.stage,
@@ -536,9 +557,6 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
             code = item["code"]
             if not isinstance(code, str) or code not in _VALID_GAP_CODES:
                 raise proto_err(method, f"{ctx}.code invalid: {code!r}.")
-            reason = item["reason"]
-            if not isinstance(reason, str) or not reason.strip():
-                raise proto_err(method, f"{ctx}.reason must be a non-blank string.")
 
             seed_index: int | None = None
             entity_id: str | None = None
@@ -572,7 +590,6 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
                 _ParsedGap(
                     stage=cast(AuthoritativeTestImpactGapStage, stage),
                     code=cast(AuthoritativeTestImpactGapCode, code),
-                    reason=reason,
                     seed_index=seed_index,
                     entity_id=entity_id,
                     uri=uri,

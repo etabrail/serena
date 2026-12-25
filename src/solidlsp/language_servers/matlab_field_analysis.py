@@ -143,7 +143,7 @@ class MatlabFieldAnalysisDecoder:
     _USAGE_DIMENSIONS: frozenset[FieldCoverageDimension] = frozenset({"producer", "reader", "existence_check"})
     _SHAPE_DIMENSIONS: frozenset[FieldCoverageDimension] = frozenset({"produced", "consumed"})
     _QUERY_KEYS = frozenset({"sourceId", "range", "rootVariable", "segments", "enclosingScope", "origins"})
-    _CANDIDATE_KEYS = frozenset({"sourceId", "range", "expression", "category", "kind", "reason"})
+    _CANDIDATE_KEYS = frozenset({"sourceId", "range", "expression", "category", "kind"})
     _VALID_MATCH_ROLES = frozenset({"exact", "ancestor_write", "descendant_write", "ancestor_access", "descendant_access"})
     _COMMON_KEYS = frozenset(
         {
@@ -174,26 +174,24 @@ class MatlabFieldAnalysisDecoder:
             "helper_write",
         }
     )
-    _VALID_UNRESOLVED_KINDS = frozenset(
-        {
-            "dynamic_field_access",
-            "fieldnames_introspection",
-            "dynamic_rmfield",
-            "dynamic_setfield_getfield",
-            "non_scalar_indexing",
-            "unresolved_call_edge",
-            "unknown_origin_access",
-            "eval_or_assignin_taint",
-            "nested_shared_mutation",
-            "recursive_cycle",
-            "fixed_point_not_converged",
-            "mutated_persistent_storage",
-            "loop_carried_taint",
-            "try_catch_ambiguous",
-            "unsupported_syntax",
-            "unbound_param",
-        }
-    )
+    _UNRESOLVED_KIND_REASONS: dict[str, str] = {
+        "dynamic_field_access": "Dynamic field access cannot be statically resolved to a literal field name.",
+        "fieldnames_introspection": "Dynamic struct field introspection via fieldnames() cannot be statically enumerated.",
+        "dynamic_rmfield": "Dynamic rmfield() call removes field names that cannot be statically determined.",
+        "dynamic_setfield_getfield": "Dynamic setfield()/getfield() call uses field names that cannot be statically determined.",
+        "non_scalar_indexing": "Non-scalar or dynamic struct array indexing cannot be resolved to a single field state.",
+        "unresolved_call_edge": "Call target could not be statically resolved to verify its struct field effects.",
+        "unknown_origin_access": "Struct origin is unknown at this access site.",
+        "eval_or_assignin_taint": "Dynamic workspace execution (eval/assignin/load) may read or mutate struct fields.",
+        "nested_shared_mutation": "Nested function captures and mutates shared struct state.",
+        "recursive_cycle": "Recursive call cycle prevents finite field-flow expansion.",
+        "fixed_point_not_converged": "Interprocedural field-flow analysis did not converge within the iteration limit.",
+        "mutated_persistent_storage": "Persistent struct storage is mutated or initialized in an order-sensitive way.",
+        "loop_carried_taint": "Loop-carried dynamic struct modification prevents exact field tracking.",
+        "try_catch_ambiguous": "Multiple throw points produce ambiguous struct state in catch block.",
+        "unsupported_syntax": "Unsupported MATLAB syntax prevents exact field-flow tracking.",
+        "unbound_param": "Function parameter has no resolved workspace callers to establish its struct shape.",
+    }
 
     def __init__(self, language_server: MatlabLanguageServer, target: BoundPositionTarget) -> None:
         self._ls = language_server
@@ -500,15 +498,12 @@ class MatlabFieldAnalysisDecoder:
             expression = item.get("expression")
             category = item.get("category")
             kind = item.get("kind")
-            reason = item.get("reason")
             if (
                 not isinstance(expression, str)
                 or not isinstance(category, str)
                 or category not in self._VALID_CANDIDATE_CATEGORIES
                 or not isinstance(kind, str)
-                or kind not in self._VALID_UNRESOLVED_KINDS
-                or not isinstance(reason, str)
-                or not reason
+                or kind not in self._UNRESOLVED_KIND_REASONS
             ):
                 self._fail(f"malformed unresolved candidate {item!r}")
             valid_range = self._validate_range(item.get("range"), "unresolvedCandidates")
@@ -523,7 +518,7 @@ class MatlabFieldAnalysisDecoder:
                     expression=expression,
                     category=category,
                     kind=kind,
-                    reason=reason,
+                    reason=self._UNRESOLVED_KIND_REASONS[kind],
                 )
             )
         return parsed

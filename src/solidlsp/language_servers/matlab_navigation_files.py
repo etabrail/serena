@@ -17,19 +17,21 @@ from solidlsp.navigation import (
     NavigationEntityKind,
     NavigationPosition,
     NavigationRange,
+    ReferenceOwnerIssue,
     ReferenceRole,
 )
 from solidlsp.symbol_source import SymbolSourceSnapshot
 
 _VALID_DECLARATION_ROLES = frozenset(get_args(NavigationDeclarationRole))
 _VALID_OCCURRENCE_ROLES = REFERENCE_ROLES
+_VALID_OWNER_ISSUES = frozenset(get_args(ReferenceOwnerIssue))
 _VALID_SYMBOL_KIND_VALUES = frozenset(int(k) for k in SymbolKind)
 _POSITION_KEYS = frozenset({"line", "character"})
 _RANGE_KEYS = frozenset({"start", "end"})
 _NAVIGATION_GROUP_KEYS = frozenset({"revision", "entities"})
 _REFERENCE_GROUP_KEYS = _NAVIGATION_GROUP_KEYS | {"sites"}
 _RESOLVED_REFERENCE_SITE_KEYS = frozenset({"span", "role", "ownerId"})
-_UNRESOLVED_REFERENCE_SITE_KEYS = frozenset({"span", "role", "ownerReason"})
+_UNRESOLVED_REFERENCE_SITE_KEYS = frozenset({"span", "role", "ownerIssue"})
 
 # Local navigation entities never repeat the URI of their enclosing file revision.
 _COMMON_ENTITY_KEYS = frozenset({"id", "entityKind", "name", "namePath", "containerName", "symbolKind", "range", "selectionRange"})
@@ -104,9 +106,9 @@ class MatlabNavigationEntity:
 
 @dataclass(frozen=True, kw_only=True)
 class MatlabUnresolvedOwner:
-    """Reason that a verified reference has no physical owner."""
+    """Closed structural issue explaining why a verified reference has no physical owner."""
 
-    reason: str
+    issue: ReferenceOwnerIssue
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -322,10 +324,10 @@ class MatlabNavigationFiles:
                 raise proto_err(method, f"{context}.ownerId must be a string.")
             parsed_owner = owner_id
         else:
-            reason = item["ownerReason"]
-            if not isinstance(reason, str) or not reason.strip():
-                raise proto_err(method, f"{context}.ownerReason must be a non-empty string.")
-            parsed_owner = MatlabUnresolvedOwner(reason=reason)
+            issue = item["ownerIssue"]
+            if not isinstance(issue, str) or issue not in _VALID_OWNER_ISSUES:
+                raise proto_err(method, f"{context}.ownerIssue invalid: {issue!r}.")
+            parsed_owner = MatlabUnresolvedOwner(issue=cast(ReferenceOwnerIssue, issue))
 
         return MatlabReferenceSite(
             range=parse_range(item["span"], method, f"{context}.span"),

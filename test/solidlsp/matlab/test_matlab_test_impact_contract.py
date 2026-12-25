@@ -923,7 +923,7 @@ def test_runtime_matlab_test_impact_sealed_races_open_buffer_and_disabled_index(
 
 
 def test_runtime_matlab_test_impact_two_suite_command_and_v54_rejection(tmp_path: pathlib.Path) -> None:
-    """Two-suite procedure command stays per-file in 1 RPC, and v55 server rejects v54 initialize over stdio."""
+    """Two-suite procedure command stays per-file in 1 RPC, and v56 server rejects retired versions over stdio."""
     server_repo, stdio_harness, server_package_json = _resolve_server_repo_and_harness()
     impact_fixtures = MatlabContractFixture.NAVIGATION.load(server_repo)["fixtures"]["test_impact"]
     inv = impact_fixtures["invoice"]
@@ -964,7 +964,7 @@ def test_runtime_matlab_test_impact_two_suite_command_and_v54_rejection(tmp_path
     }
 
     ls, stats_path = _launch_paired_server(
-        scenario_dir / "v55",
+        scenario_dir / "v56",
         repo_root=repo_root,
         fixture_payload=fixture_payload,
         stdio_harness=stdio_harness,
@@ -1107,6 +1107,31 @@ def test_runtime_matlab_test_impact_two_suite_command_and_v54_rejection(tmp_path
                 seed_source_ids=(0,),
                 max_nodes=128,
             )
+        # v56 forbids wire reason strings on TestImpactGap
+        with pytest.raises(SolidLSPException, match="invalid keys"):
+            provider._decode_and_admit_response(  # type: ignore[attr-defined]
+                {
+                    "outcome": "analyzed",
+                    "files": [valid_file_group],
+                    "seedResults": [{"seedIndex": 0, "rootIds": ["e0"]}],
+                    "selections": [],
+                    "visitedSymbolCount": 1,
+                    "analyzedNonTestCount": 0,
+                    "gaps": [
+                        {
+                            "stage": "classification",
+                            "code": "unknown_hierarchy_legality",
+                            "reason": "Legacy v55 gap prose is forbidden in v56.",
+                        }
+                    ],
+                    "limitations": [],
+                    "failedFiles": [],
+                    "skippedFiles": [],
+                },
+                submitted_snapshots=(inv_snap,),
+                seed_source_ids=(0,),
+                max_nodes=128,
+            )
         unanchored_res = provider._decode_and_admit_response(  # type: ignore[attr-defined]
             {
                 "outcome": "analyzed",
@@ -1119,7 +1144,6 @@ def test_runtime_matlab_test_impact_two_suite_command_and_v54_rejection(tmp_path
                     {
                         "stage": "classification",
                         "code": "unknown_hierarchy_legality",
-                        "reason": 'Class "SecretUnanchoredClass" has undetermined attributes.',
                     }
                 ],
                 "limitations": [],
@@ -1131,31 +1155,33 @@ def test_runtime_matlab_test_impact_two_suite_command_and_v54_rejection(tmp_path
             max_nodes=128,
         )
         assert len(unanchored_res.gaps) == 1
-        assert "SecretUnanchoredClass" not in unanchored_res.gaps[0].reason
+        assert unanchored_res.gaps[0].code == "unknown_hierarchy_legality"
+        assert "omitted" in unanchored_res.gaps[0].reason
     finally:
         ls.stop()
 
-    # Bidirectional v54 rejection: v55 server rejects v54 client during initialize with InvalidParams (retry: false)
-    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 55
-    ls_v54, _ = _launch_paired_server(
-        scenario_dir / "v54_client",
-        repo_root=repo_root,
-        fixture_payload=fixture_payload,
-        stdio_harness=stdio_harness,
-        server_package_json=server_package_json,
-    )
-    orig_create = ls_v54._create_base_initialize_params
+    # Bidirectional v55/v54 rejection: v56 server rejects retired clients during initialize with InvalidParams (retry: false)
+    assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 56
+    for retired_ver in (54, 55):
+        ls_retired, _ = _launch_paired_server(
+            scenario_dir / f"v{retired_ver}_client",
+            repo_root=repo_root,
+            fixture_payload=fixture_payload,
+            stdio_harness=stdio_harness,
+            server_package_json=server_package_json,
+        )
+        orig_create = ls_retired._create_base_initialize_params
 
-    def _downgraded_init() -> dict[str, Any]:
-        params = orig_create()
-        params["capabilities"]["experimental"] = {"matlabAnalysisProtocol": {"version": 54}}
-        return params
+        def _downgraded_init(orig=orig_create, ver=retired_ver) -> dict[str, Any]:
+            params = orig()
+            params["capabilities"]["experimental"] = {"matlabAnalysisProtocol": {"version": ver}}
+            return params
 
-    ls_v54._create_base_initialize_params = _downgraded_init  # type: ignore[method-assign]
-    try:
-        with pytest.raises(SolidLSPException) as init_exc:
-            ls_v54.start()
-        assert isinstance(init_exc.value.cause, LSPError)
-        assert init_exc.value.cause.code == ErrorCodes.InvalidParams
-    finally:
-        ls_v54.stop()
+        ls_retired._create_base_initialize_params = _downgraded_init  # type: ignore[method-assign]
+        try:
+            with pytest.raises(SolidLSPException) as init_exc:
+                ls_retired.start()
+            assert isinstance(init_exc.value.cause, LSPError)
+            assert init_exc.value.cause.code == ErrorCodes.InvalidParams
+        finally:
+            ls_retired.stop()

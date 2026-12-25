@@ -131,7 +131,7 @@ Some languages require additional installations or setup steps, as noted.
   (must explicitly enable language `markdown`, primarily useful for documentation-heavy projects)
 * **MATLAB**  
   (requires Node.js, a licensed local MATLAB installation R2021b or later, and a matching build of the MATLAB Language Server
-  supporting Analysis Protocol v55; provides authoritative workspace symbols, references, implementations, type hierarchy,
+  supporting Analysis Protocol v56; provides authoritative workspace symbols, references, implementations, type hierarchy,
   outgoing calls, cross-file struct field-path/shape analysis with opt-in contract auditing and `arguments` block support,
   transactional rename/safe-delete, canonical `formatCode.m` formatting, MLINT quick-fixes, and static test-impact selection.
   See [MATLAB configuration](../02-usage/050_configuration.md#matlab) and the

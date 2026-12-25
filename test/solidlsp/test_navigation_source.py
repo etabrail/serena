@@ -719,7 +719,7 @@ def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dr
                     {
                         "span": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 10}},
                         "role": "identifier",
-                        "ownerReason": "Conflicting enclosing script section ranges",
+                        "ownerIssue": "ambiguous_section",
                     }
                 ],
             },
@@ -730,7 +730,7 @@ def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dr
                     {
                         "span": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
                         "role": "identifier",
-                        "ownerReason": "Outside owner",
+                        "ownerIssue": "source_unavailable",
                     }
                 ],
             },
@@ -746,8 +746,8 @@ def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dr
     assert len(res.coverage.dropped_locations) == 1
     assert res.coverage.coverage_causes == ("unresolved_owners",)
     assert res.coverage.unresolved_owners == res.occurrences
-    assert [(occ.relative_path, occ.unresolved_owner_reason) for occ in res.occurrences] == [
-        ("caller.m", "Conflicting enclosing script section ranges")
+    assert [(occ.relative_path, occ.unresolved_owner_issue, occ.unresolved_owner_reason) for occ in res.occurrences] == [
+        ("caller.m", "ambiguous_section", "Multiple enclosing script section ranges conflict for this reference.")
     ]
 
 

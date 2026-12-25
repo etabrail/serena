@@ -94,14 +94,14 @@ log = logging.getLogger(__name__)
 
 # Environment variable for MATLAB installation path
 MATLAB_PATH_ENV_VAR = "MATLAB_PATH"
-MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 55
+MATLAB_ANALYSIS_PROTOCOL_VERSION: Final = 56
 MINIMUM_NODE_MAJOR: Final = 26
 DEFAULT_SERVER_ARCHIVE_ALLOWED_HOSTS: Final[tuple[str, ...]] = (
     "github.com",
     "release-assets.githubusercontent.com",
     "objects.githubusercontent.com",
 )
-# Optional pinned v55 release archive for zero-config managed downloads once a GitHub Release is published.
+# Optional pinned v56 release archive for zero-config managed downloads once a GitHub Release is published.
 DEFAULT_SERVER_ARCHIVE_URL: str | None = None
 DEFAULT_SERVER_ARCHIVE_SHA256: str | None = None
 
@@ -116,13 +116,13 @@ class MatlabLanguageServer(SolidLanguageServer):
         - Node.js 26.0.0 or later installed on PATH
         - Either ``ls_specific_settings["matlab"]["server_script"]`` pointing to a built server
           entry script, or ``server_archive`` + ``server_archive_sha256`` pointing to a
-          self-contained v55 release archive (``.tar.gz`` or ``.zip``)
+          self-contained v56 release archive (``.tar.gz`` or ``.zip``)
 
     Supported entries in ``ls_specific_settings["matlab"]``:
         - ``server_script`` (optional): Absolute path to the maintained MATLAB Language Server script
           (e.g. ``/path/to/MATLAB-language-server/out/index.js``; leading ``~`` is expanded).
         - ``server_archive`` (optional): Absolute local path or ``https://`` URL to a self-contained
-          v55 release archive produced by ``npm run package-release`` (mutually exclusive with
+          v56 release archive produced by ``npm run package-release`` (mutually exclusive with
           ``server_script``).
         - ``server_archive_sha256`` (required with ``server_archive``): Expected 64-character
           hexadecimal SHA-256 digest of ``server_archive``.
@@ -389,7 +389,7 @@ class MatlabLanguageServer(SolidLanguageServer):
 
         @classmethod
         def _validate_extracted_layout(cls, root: pathlib.Path) -> pathlib.Path:
-            """Verify release-manifest.json protocol v55 agreement and required runtime files."""
+            """Verify release-manifest.json protocol v56 agreement and required runtime files."""
             manifest_path = root / "release-manifest.json"
             if not manifest_path.is_file():
                 raise SolidLSPException(f"MATLAB server archive is missing required release-manifest.json at {manifest_path}.")
@@ -455,7 +455,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             raw_sha256: object,
             raw_allowed_hosts: object,
         ) -> str:
-            """Verify, install if needed, and return the entry script from a self-contained v55 server archive."""
+            """Verify, install if needed, and return the entry script from a self-contained v56 server archive."""
             if not isinstance(raw_archive, str) or not raw_archive.strip():
                 raise ValueError(
                     f"ls_specific_settings.matlab.server_archive must be a non-empty path or https:// URL; got {raw_archive!r}."

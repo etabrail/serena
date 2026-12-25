@@ -741,7 +741,7 @@ async def run_interface(args: argparse.Namespace, interface: str, output_dir: Pa
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--store", type=Path, default=default_store_dir())
-    parser.add_argument("--candidate", help="Staged candidate release name (e.g. r13-v55).")
+    parser.add_argument("--candidate", help="Staged candidate release name (e.g. r13-v56).")
     parser.add_argument("--profile", type=Path, help="Explicit release profile.json path.")
     parser.add_argument("--server", type=Path, help="Development MATLAB-language-server repo root (bypasses staged store).")
     parser.add_argument("--matlab", type=Path, help="MATLAB installation root (when using --server).")
