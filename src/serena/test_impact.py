@@ -1699,7 +1699,7 @@ class TestImpactAnalyzer:
             rel_path = os.path.relpath(os.path.realpath(abs_path), os.path.realpath(self._project.project_root))
         except ValueError:
             return None
-        if rel_path.startswith("..") or os.path.isabs(rel_path):
+        if PathUtils.has_parent_segment(rel_path) or os.path.isabs(rel_path):
             return None
         posix_rel = _to_posix_rel_path(rel_path)
         if self._project.is_ignored_path(posix_rel, is_file=True):

@@ -45,7 +45,7 @@ from scripts.probe_matlab_pair import (
     explain_failure,
     require,
 )
-from scripts.stage_matlab_pair import Profile, default_store_dir, revision, venv_executable, write_json
+from scripts.stage_matlab_pair import Profile, default_store_dir, matlab_batch_command, revision, venv_executable, write_json
 
 
 @dataclass(frozen=True)
@@ -1572,7 +1572,7 @@ def check_baseline(project: Path, profile: Profile, output: Path) -> None:
         command += toy_worker_check("reference")
     with (output / "baseline.log").open("w", encoding="utf8") as f:
         subprocess.run(
-            [str(Path(profile.matlab) / "bin/matlab.exe"), "-wait", "-batch", command],
+            matlab_batch_command(profile.matlab, command),
             cwd=project,
             stdout=f,
             stderr=subprocess.STDOUT,
@@ -1652,7 +1652,7 @@ def run_tests(project: Path, changed: list[str], profile: Profile, output: Path,
         commands.append(toy_worker_check("production"))
     with (output / "matlab.log").open("w", encoding="utf8") as log:
         process = subprocess.run(
-            [str(Path(profile.matlab) / "bin/matlab.exe"), "-wait", "-batch", " ".join(commands)],
+            matlab_batch_command(profile.matlab, " ".join(commands)),
             cwd=project,
             stdout=log,
             stderr=subprocess.STDOUT,

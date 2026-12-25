@@ -388,15 +388,26 @@ def test_cross_platform_staging_helpers(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
     assert pair.default_store_dir() == tmp_path / "xdg" / "SerenaMatlab"
 
-    # venv_executable and find_npm resolve platform-specific executable layouts
+    # venv_executable, find_npm, and matlab_batch_command resolve platform-specific executable layouts
     venv_dir = tmp_path / ".venv"
     monkeypatch.setattr(pair.sys, "platform", "linux")
     assert pair.venv_executable(venv_dir, "serena") == venv_dir / "bin" / "serena"
+    assert pair.matlab_batch_command("/opt/MATLAB/R2026b", "disp(1)") == [
+        str(Path("/opt/MATLAB/R2026b") / "bin" / "matlab"),
+        "-batch",
+        "disp(1)",
+    ]
     monkeypatch.setattr(pair.shutil, "which", lambda name: "/usr/bin/npm" if name == "npm" else None)
     assert pair.find_npm() == "/usr/bin/npm"
 
     monkeypatch.setattr(pair.sys, "platform", "win32")
     assert pair.venv_executable(venv_dir, "serena") == venv_dir / "Scripts" / "serena.exe"
+    assert pair.matlab_batch_command("C:/MATLAB/R2026b", "disp(1)") == [
+        str(Path("C:/MATLAB/R2026b") / "bin" / "matlab.exe"),
+        "-wait",
+        "-batch",
+        "disp(1)",
+    ]
     monkeypatch.setattr(pair.shutil, "which", lambda name: "C:/nodejs/npm.cmd" if name == "npm.cmd" else None)
     assert pair.find_npm() == "C:/nodejs/npm.cmd"
 

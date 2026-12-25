@@ -24,7 +24,7 @@ from mcp.types import TextContent
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.stage_matlab_pair import Profile, default_store_dir, revision, write_json
+from scripts.stage_matlab_pair import Profile, default_store_dir, matlab_batch_command, revision, write_json
 
 COMPILER = "matlab/src/+aa/+scenario/compile.m"
 CACHE = "matlab/src/+aa/+internal/cache.m"
@@ -157,7 +157,7 @@ def run_matlab(project: Path, matlab: str, changed: list[str], log: Path, tests:
     ]
     with log.open("w", encoding="utf-8") as output:
         subprocess.run(
-            [str(Path(matlab) / "bin/matlab.exe"), "-wait", "-batch", " ".join(commands)],
+            matlab_batch_command(matlab, " ".join(commands)),
             cwd=project,
             stdout=output,
             stderr=subprocess.STDOUT,

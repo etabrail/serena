@@ -45,6 +45,13 @@ def venv_executable(venv_dir: Path, name: str) -> Path:
     return venv_dir / "bin" / name
 
 
+def matlab_batch_command(matlab: str | Path, batch_code: str) -> list[str]:
+    """Return a cross-platform MATLAB ``-batch`` command (adding ``-wait`` only on Windows)."""
+    if sys.platform == "win32":
+        return [str(Path(matlab) / "bin" / "matlab.exe"), "-wait", "-batch", batch_code]
+    return [str(Path(matlab) / "bin" / "matlab"), "-batch", batch_code]
+
+
 def detect_matlab_release(matlab: Path) -> str:
     """Read the MATLAB release tag from VersionInfo.xml, falling back to the directory name."""
     version_xml = matlab / "VersionInfo.xml"
