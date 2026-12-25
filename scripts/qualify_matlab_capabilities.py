@@ -25,14 +25,6 @@ if __name__ == "__main__":
 
 from scripts.stage_matlab_pair import Profile, write_json
 
-OPTIONAL_TOOLS = (
-    "find_type_hierarchy",
-    "format_file",
-    "get_code_actions",
-    "apply_code_action",
-    "find_impacted_tests",
-)
-
 
 def require(ok: bool, message: str) -> None:
     if not ok:
@@ -58,13 +50,7 @@ def create_synthetic_workspace(root: Path) -> None:
     serena_dir = root / ".serena"
     serena_dir.mkdir(exist_ok=True)
     (serena_dir / "project.yml").write_text(
-        "project_name: matlab_capability_qual\n"
-        "languages:\n"
-        "  - matlab\n"
-        "included_optional_tools:\n"
-        + "".join(f"  - {t}\n" for t in OPTIONAL_TOOLS)
-        + "included_apis:\n"
-        + "".join(f"  - lsp.{t}\n" for t in OPTIONAL_TOOLS),
+        "project_name: matlab_capability_qual\nlanguages:\n  - matlab\n",
         encoding="utf-8",
     )
 

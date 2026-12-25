@@ -3167,11 +3167,12 @@ class TestMatlabLanguageServerWave9b:
             assert ls.supports_document_formatting() is True
             assert ls.supports_code_actions() is True
 
-            # Optional formatting & code-action tools stay out of default tool budget
+            # Phase 2 semantic & editing tools are exposed by default
             exposed_names = {t.get_name() for t in agent.get_exposed_tool_instances()}
-            assert "format_file" not in exposed_names
-            assert "get_code_actions" not in exposed_names
-            assert "apply_code_action" not in exposed_names
+            assert "find_type_hierarchy" in exposed_names
+            assert "format_file" in exposed_names
+            assert "get_code_actions" in exposed_names
+            assert "apply_code_action" in exposed_names
 
             api = LspApi(agent)
             shape_tool = agent.get_tool(GetStructShapeTool)
@@ -3326,7 +3327,7 @@ class TestMatlabLanguageServerWave9b:
         try:
             agent.execute_task(lambda: None)
             exposed_names = {t.get_name() for t in agent.get_exposed_tool_instances()}
-            assert "find_impacted_tests" not in exposed_names
+            assert "find_impacted_tests" in exposed_names
 
             api = LspApi(agent)
 
