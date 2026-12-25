@@ -2664,3 +2664,177 @@ def test_runtime_matlab_field_result_revision(operation: _FieldRequest, tmp_path
 def test_runtime_matlab_verified_field_snippets(tmp_path: pathlib.Path) -> None:
     """Keep each snippet attached to the verified source of its occurrence."""
     _run_paired_field_scenarios("field_path", tmp_path, scenario_group="before_render")
+
+
+@dataclass(frozen=True)
+class _ShapeProjectionCase:
+    """One width-and-depth fixture for struct-shape projection over stdio."""
+
+    include_z: bool
+    max_depth: int
+
+
+def _projection_consumer_source(*, include_z: bool) -> str:
+    """Build the 32-group recursive-visitor fixture with or without the 33rd field ``z``."""
+    leaf_args = ", ".join(f"'f{i}', {i}" for i in range(31))
+    group_entries = [f"'g{i}', t" for i in range(32)]
+    if include_z:
+        group_entries.append("'z', 1")
+    group_args = ", ".join(group_entries)
+    return "\n".join(
+        [
+            "function y = consumer()",
+            f"t = struct({leaf_args});",
+            f"s = struct({group_args});",
+            "y = encode(s);",
+            "end",
+            "function text = encode(value)",
+            "text = '';",
+            "if isstruct(value)",
+            "    keys = fieldnames(value);",
+            "    for i = 1:numel(keys)",
+            "        key = keys{i};",
+            "        text = encode(value.(key));",
+            "    end",
+            "end",
+            "end",
+            "",
+        ]
+    )
+
+
+def _check_struct_shape_projection(result: StructShapeResult, case: _ShapeProjectionCase) -> None:
+    """Verify projected tree counts, causes, rendering, strictness and contract audit."""
+    from serena.repl.api.lsp_api import IncompleteCoverageError, LspStructShape, LspStructShapeRenderer
+
+    expected_groups = sorted(f"g{i}" for i in range(32))
+    assert result.max_depth == case.max_depth
+    assert result.truncated_by_depth is (case.max_depth == 1)
+    assert result.truncated_by_field_limit is (case.include_z and case.max_depth == 2)
+    assert result.unresolved_candidate_count == (2 if case.include_z else 0)
+    assert len(result.unresolved_candidates) == (2 if case.include_z else 0)
+
+    # verify field structure, per-category coverage and leaf evidence for each depth/width cell
+    if case.include_z and case.max_depth == 1:
+        assert result.field_count == 33
+        assert list(result.fields) == [*expected_groups, "z"]
+        assert (result.status, result.produced_status, result.consumed_status) == ("partial", "complete", "partial")
+        assert {cause.kind for cause in result.coverage.causes} == {"unresolved_candidates"}
+        for name in expected_groups:
+            group = result.fields[name]
+            assert group.truncated_by_depth is True
+            assert group.children == {}
+            assert (group.produced, group.consumed, group.has_existence_check, group.status) == ("always", "optional", True, "complete")
+        leaf_z = result.fields["z"]
+        assert leaf_z.truncated_by_depth is False
+        assert leaf_z.children == {}
+        assert (leaf_z.produced, leaf_z.consumed, leaf_z.has_existence_check, leaf_z.status) == ("always", "optional", True, "complete")
+        assert (leaf_z.producer_count, leaf_z.reader_count, leaf_z.existence_check_count) == (1, 1, 1)
+        expected_sites = 1 if result.site_mode == "sampled" else 0
+        assert (len(leaf_z.producers), len(leaf_z.readers), len(leaf_z.existence_checks)) == (expected_sites,) * 3
+    elif case.include_z and case.max_depth == 2:
+        assert result.field_count == 1024
+        assert list(result.fields) == expected_groups
+        assert "z" not in result.fields
+        assert (result.status, result.produced_status, result.consumed_status) == ("partial", "partial", "partial")
+        assert {cause.kind for cause in result.coverage.causes} == {"unresolved_candidates", "field_limit"}
+    elif not case.include_z and case.max_depth == 1:
+        assert result.field_count == 32
+        assert list(result.fields) == expected_groups
+        assert (result.status, result.produced_status, result.consumed_status) == ("complete", "complete", "complete")
+        assert result.coverage.causes == ()
+        assert all(result.fields[name].truncated_by_depth and not result.fields[name].children for name in expected_groups)
+    else:
+        assert result.field_count == 1024
+        assert list(result.fields) == expected_groups
+        assert (result.status, result.produced_status, result.consumed_status) == ("complete", "complete", "complete")
+        assert result.coverage.causes == ()
+        assert all(not result.fields[name].truncated_by_depth and len(result.fields[name].children) == 31 for name in expected_groups)
+
+    # check normal and short answers from the renderer
+    agent = MagicMock()
+    normal_budget = 600_000
+    normal_answer = LspStructShape(result, LspStructShapeRenderer(agent, normal_budget)).represent()
+    assert len(normal_answer) <= normal_budget
+    assert normal_answer.startswith("WARNING:") == (result.status == "partial")
+    if case.include_z and case.max_depth == 1:
+        header, body = normal_answer.split("\n", 1)
+        assert "fields=33" in header
+        assert "truncated_by_depth=true" in header
+        assert "field_limit=true" not in header
+        rendered = json.loads(body)
+        assert rendered["field_count"] == 33
+        assert "z" in rendered["fields"]
+        assert ("site_contexts" in rendered) == (result.site_mode == "sampled")
+    for short_budget in (150, 200):
+        short_answer = LspStructShape(result, LspStructShapeRenderer(agent, short_budget)).represent()
+        assert len(short_answer) <= short_budget
+        assert f"fields={result.field_count}" in short_answer
+        if case.max_depth == 1:
+            assert "truncated_by_depth=true" in short_answer
+        if case.include_z and case.max_depth == 1:
+            assert short_answer.startswith("WARNING:")
+            assert "field_limit=true" not in short_answer
+        elif case.include_z and case.max_depth == 2:
+            assert short_answer.startswith("WARNING:")
+            assert "field_limit=true" in short_answer
+
+    # verify strict coverage enforcement and sound audit skipping
+    truncated = result.truncated_by_depth or result.truncated_by_field_limit
+    if result.status == "complete" and not truncated:
+        IncompleteCoverageError.check("get_struct_shape", result.status, truncated=truncated)
+    else:
+        with pytest.raises(IncompleteCoverageError):
+            IncompleteCoverageError.check("get_struct_shape", result.status, truncated=truncated)
+
+    audit = result.audit_contract(include_dead_writes=True)
+    if case.max_depth == 1:
+        assert audit.status == "partial"
+        assert audit.findings == ()
+        assert set(expected_groups) <= set(audit.skipped_partial_paths)
+    elif case.include_z:
+        assert audit.status == "partial"
+        assert audit.findings == ()
+    else:
+        assert audit.status == "complete"
+        assert audit.findings == ()
+        assert audit.skipped_partial_paths == ()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(_ShapeProjectionCase(include_z=True, max_depth=1), id="with-z-depth1"),
+        pytest.param(_ShapeProjectionCase(include_z=True, max_depth=2), id="with-z-depth2"),
+        pytest.param(_ShapeProjectionCase(include_z=False, max_depth=1), id="exact-depth1"),
+        pytest.param(_ShapeProjectionCase(include_z=False, max_depth=2), id="exact-depth2"),
+    ],
+)
+@pytest.mark.parametrize("site_mode", ["sampled", "counts"])
+def test_runtime_matlab_struct_shape_projection(
+    tmp_path: pathlib.Path,
+    site_mode: StructShapeSiteMode,
+    case: _ShapeProjectionCase,
+) -> None:
+    """Count only returned struct fields when recursive visitors analyze deeper than ``max_depth``."""
+    label = f"{'with_z' if case.include_z else 'exact'}_d{case.max_depth}"
+    session = _FieldTestSession(
+        site_mode,
+        tmp_path,
+        f"projection_{label}",
+        _projection_consumer_source(include_z=case.include_z),
+        "makeConfig",
+        "function cfg = makeConfig()\ncfg = struct();\nend\n",
+        helper_directory="src",
+    )
+
+    def request(ls: MatlabLanguageServer, _consumer: pathlib.Path, _helper: pathlib.Path) -> _FieldAnalysisResult:
+        target = _capture_target(ls, "src/consumer.m", 2, 0)
+        return _request_field_operation(ls, site_mode, target, max_depth=case.max_depth)
+
+    outcome = session.run(request)
+    assert outcome.error is None
+    result = outcome.result
+    assert isinstance(result, StructShapeResult)
+    assert result.site_mode == site_mode
+    _check_struct_shape_projection(result, case)
