@@ -407,3 +407,78 @@ def test_client_metadata_without_client_preserves_previous_value(
     assert result == "unchanged"
     assert client_metadata_tool.get_last_tool_call_client_str() == "previous-client 1"
     assert not any("Failed to get client info" in record.message for record in caplog.records)
+
+
+def _assert_openai_compatible_schema(schema: object, path: str) -> None:
+    if isinstance(schema, list):
+        for idx, item in enumerate(schema):
+            _assert_openai_compatible_schema(item, f"{path}[{idx}]")
+        return
+    if not isinstance(schema, dict):
+        return
+
+    node_type = schema.get("type")
+    assert node_type != "integer", f"Unsanitized integer type at {path}: {schema}"
+    if isinstance(node_type, list):
+        assert "integer" not in node_type, f"Unsanitized integer in union type at {path}: {schema}"
+        assert "null" not in node_type, f"Unsanitized null in union type at {path}: {schema}"
+    if node_type == "array":
+        assert "items" in schema, f"Array schema missing 'items' at {path}: {schema}"
+
+    for union_key in ("anyOf", "oneOf"):
+        branches = schema.get(union_key)
+        if isinstance(branches, list):
+            for idx, branch in enumerate(branches):
+                assert not (isinstance(branch, dict) and branch.get("type") == "null"), (
+                    f"Unsanitized null branch in {union_key} at {path}: {schema}"
+                )
+                _assert_openai_compatible_schema(branch, f"{path}.{union_key}[{idx}]")
+
+    for child_key in ("properties", "patternProperties", "definitions", "$defs"):
+        mapping = schema.get(child_key)
+        if isinstance(mapping, dict):
+            for name, sub in mapping.items():
+                _assert_openai_compatible_schema(sub, f"{path}.{child_key}.{name}")
+
+    for child_key in ("items", "if", "then", "else"):
+        if child_key in schema:
+            _assert_openai_compatible_schema(schema[child_key], f"{path}.{child_key}")
+
+    if isinstance(schema.get("allOf"), list):
+        _assert_openai_compatible_schema(schema["allOf"], f"{path}.allOf")
+
+
+def test_openai_schema_sanitizer_preserves_array_items_and_converts_nullable_integers() -> None:
+    class NullableParamsTool(BaseMockTool):
+        def apply(
+            self,
+            tags: list[str] | None = None,
+            counts: list[int] | None = None,
+            start_line: int | None = None,
+            mixed: int | str | None = None,
+        ) -> str:
+            """Tool with nullable array and integer parameters."""
+            return ""
+
+        def apply_ex(self, *args, **kwargs) -> str:
+            return self.apply()
+
+    mcp_tool = make_tool(NullableParamsTool(), openai_tool_compatible=True)
+    props = mcp_tool.parameters["properties"]
+
+    assert props["tags"]["type"] == "array"
+    assert props["tags"]["items"] == {"type": "string"}
+    assert props["counts"]["type"] == "array"
+    assert props["counts"]["items"] == {"type": "number", "multipleOf": 1}
+    assert props["start_line"]["type"] == "number"
+    assert props["start_line"]["multipleOf"] == 1
+    assert len(props["mixed"]["anyOf"]) == 2
+    _assert_openai_compatible_schema(mcp_tool.parameters, "nullable_params")
+
+
+def test_all_registered_tools_produce_valid_openai_schemas() -> None:
+    registry = ToolRegistry()
+    mock_agent = MockAgent()
+    for tool_cls in registry.get_all_tool_classes():
+        mcp_tool = make_tool(tool_cls(mock_agent), openai_tool_compatible=True)
+        _assert_openai_compatible_schema(mcp_tool.parameters, tool_cls.get_name_from_cls())

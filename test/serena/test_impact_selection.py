@@ -754,9 +754,36 @@ def test_from_git_diff_discovers_modified_tracked_files(tmp_path: Path, monkeypa
     assert "untracked.m" in untraceable_paths
 
 
-def test_find_impacted_tests_tool_is_optional() -> None:
-    assert issubclass(FindImpactedTestsTool, ToolMarkerOptional)
-    assert FindImpactedTestsTool.get_name_from_cls() == "find_impacted_tests"
+def test_phase2_and_phase3_tools_are_default_enabled() -> None:
+    from serena.analytics import ReplFacadeMethodUsageStats
+    from serena.repl.api.lsp_api import LspApi
+    from serena.repl.facade import ApiScope, Facade
+    from serena.tools import (
+        ApplyCodeActionTool,
+        FindTypeHierarchyTool,
+        FormatFileTool,
+        GetCodeActionsTool,
+        ToolRegistry,
+    )
+
+    registry = ToolRegistry()
+    default_tools = set(registry.get_tool_classes_default_enabled())
+    optional_tools = set(registry.get_tool_classes_optional())
+    lsp_facade = Facade.from_api(LspApi(MagicMock()), ApiScope(), stats=ReplFacadeMethodUsageStats())
+    enabled_repl_methods = {m.info.name for m in lsp_facade.get_methods() if m.enabled}
+
+    for tool_cls, expected_name in (
+        (FindTypeHierarchyTool, "find_type_hierarchy"),
+        (FormatFileTool, "format_file"),
+        (GetCodeActionsTool, "get_code_actions"),
+        (ApplyCodeActionTool, "apply_code_action"),
+        (FindImpactedTestsTool, "find_impacted_tests"),
+    ):
+        assert tool_cls.get_name_from_cls() == expected_name
+        assert not issubclass(tool_cls, ToolMarkerOptional)
+        assert tool_cls in default_tools
+        assert tool_cls not in optional_tools
+        assert expected_name in enabled_repl_methods
 
 
 def test_rust_inline_cfg_test_and_integration_helper_handling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

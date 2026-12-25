@@ -259,7 +259,7 @@ class FindImplementationsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         )
 
 
-class FindTypeHierarchyTool(Tool, ToolMarkerSymbolicRead, ToolMarkerOptional, LspApiMixin):
+class FindTypeHierarchyTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
     """
     Finds the subtypes or supertypes of a class/interface using the language server's type hierarchy.
     """
@@ -697,6 +697,10 @@ class RenameSymbolTool(Tool, ToolMarkerSymbolicEdit, LspApiMixin):
 
 
 class SafeDeleteSymbol(Tool, ToolMarkerSymbolicEdit, LspApiMixin):
+    """
+    Deletes a symbol safely if it has no remaining references.
+    """
+
     def apply(
         self,
         name_path_pattern: str,
@@ -712,7 +716,7 @@ class SafeDeleteSymbol(Tool, ToolMarkerSymbolicEdit, LspApiMixin):
         return self._api().safe_delete_symbol(name_path_pattern, relative_path)
 
 
-class FormatFileTool(Tool, ToolMarkerSymbolicEdit, ToolMarkerOptional, LspApiMixin):
+class FormatFileTool(Tool, ToolMarkerSymbolicEdit, LspApiMixin):
     """
     Formats a source file (or line range) using the language server's canonical formatter.
     """
@@ -756,7 +760,7 @@ class FormatFileTool(Tool, ToolMarkerSymbolicEdit, ToolMarkerOptional, LspApiMix
         )
 
 
-class GetCodeActionsTool(Tool, ToolMarkerSymbolicRead, ToolMarkerOptional, LspApiMixin):
+class GetCodeActionsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
     """
     Lists available LSP code actions (quick-fixes and refactorings) for a file or line range.
     """
@@ -795,7 +799,7 @@ class GetCodeActionsTool(Tool, ToolMarkerSymbolicRead, ToolMarkerOptional, LspAp
         )
 
 
-class ApplyCodeActionTool(Tool, ToolMarkerSymbolicEdit, ToolMarkerOptional, LspApiMixin):
+class ApplyCodeActionTool(Tool, ToolMarkerSymbolicEdit, LspApiMixin):
     """
     Applies a uniquely matched LSP code action's ``WorkspaceEdit`` transactionally.
     """
@@ -844,7 +848,7 @@ class ApplyCodeActionTool(Tool, ToolMarkerSymbolicEdit, ToolMarkerOptional, LspA
         )
 
 
-class FindImpactedTestsTool(Tool, ToolMarkerSymbolicRead, ToolMarkerOptional, LspApiMixin):
+class FindImpactedTestsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
     """
     Finds tests statically impacted by changes to source files or symbols without executing user tests.
     """

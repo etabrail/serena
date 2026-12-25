@@ -249,18 +249,18 @@ class SerenaMCPFactory:
             # ---- simplify anyOf/oneOf if they only differ by integer/number ----
             for key in ("oneOf", "anyOf"):
                 if key in node and isinstance(node[key], list):
-                    # Special case: anyOf or oneOf with "type X" and "null"
-                    if len(node[key]) == 2:
-                        types = [sub.get("type") for sub in node[key]]
-                        if "null" in types:
-                            non_null_type = next(t for t in types if t != "null")
-                            if isinstance(non_null_type, str):
-                                node["type"] = non_null_type
-                                node.pop(key, None)
-                                continue
+                    non_null_branches = [sub for sub in node[key] if not (isinstance(sub, dict) and sub.get("type") == "null")]
+                    if len(non_null_branches) == 1 and isinstance(non_null_branches[0], dict):
+                        sanitized_branch = walk(deepcopy(non_null_branches[0]))
+                        node.pop(key, None)
+                        for branch_key, branch_val in sanitized_branch.items():
+                            if branch_key not in node:
+                                node[branch_key] = branch_val
+                        continue
+                    branches = non_null_branches if non_null_branches else node[key]
                     simplified = []
                     changed = False
-                    for sub in node[key]:
+                    for sub in branches:
                         sub = walk(sub)  # recurse
                         simplified.append(sub)
                     # If all subs are the same after integer→number, collapse

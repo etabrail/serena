@@ -2638,7 +2638,7 @@ class LspApi(FacadeApi):
         renderer = LspOutgoingCallsRenderer(self._agent, max_answer_chars)
         return LspOutgoingCalls(result, renderer, include_external=include_external)
 
-    @facade_method(uses_project_server=True, optional=True, corresponding_tool=FindTypeHierarchyTool)
+    @facade_method(uses_project_server=True, corresponding_tool=FindTypeHierarchyTool)
     def find_type_hierarchy(
         self,
         name_path: str,
@@ -2871,7 +2871,7 @@ class LspApi(FacadeApi):
         if not symbol_retriever.can_analyze_file(relative_path):
             raise ValueError(f"No configured language server supports this file: {relative_path}")
 
-    @facade_method(optional=True, uses_project_server=True, corresponding_tool=FindImpactedTestsTool)
+    @facade_method(uses_project_server=True, corresponding_tool=FindImpactedTestsTool)
     def find_impacted_tests(
         self,
         relative_paths: Sequence[str] | None = None,
@@ -2911,7 +2911,7 @@ class LspApi(FacadeApi):
             IncompleteCoverageError.check("find_impacted_tests", result.status)
         return LspImpactedTests(result, LspImpactedTestsRenderer(self._agent, max_answer_chars))
 
-    @facade_method(optional=True, uses_project_server=True, corresponding_tool=GetCodeActionsTool)
+    @facade_method(uses_project_server=True, corresponding_tool=GetCodeActionsTool)
     def get_code_actions(
         self,
         relative_path: str,
@@ -2944,7 +2944,7 @@ class LspApi(FacadeApi):
 
     # edit operations
 
-    @facade_method(optional=True, can_edit=True, uses_project_server=True, corresponding_tool=FormatFileTool)
+    @facade_method(can_edit=True, uses_project_server=True, corresponding_tool=FormatFileTool)
     def format_file(
         self,
         relative_path: str,
@@ -2980,7 +2980,7 @@ class LspApi(FacadeApi):
         )
         return LspFormatFileResult(result, LspFormatFileRenderer(self._agent, max_answer_chars))
 
-    @facade_method(optional=True, can_edit=True, uses_project_server=True, corresponding_tool=ApplyCodeActionTool)
+    @facade_method(can_edit=True, uses_project_server=True, corresponding_tool=ApplyCodeActionTool)
     def apply_code_action(
         self,
         relative_path: str,

@@ -717,9 +717,9 @@ def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dr
                 "entities": [],
                 "sites": [
                     {
-                        "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 10}},
+                        "span": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 10}},
                         "role": "identifier",
-                        "owner": {"kind": "unresolved", "reason": "Conflicting enclosing script section ranges"},
+                        "ownerReason": "Conflicting enclosing script section ranges",
                     }
                 ],
             },
@@ -728,9 +728,9 @@ def test_matlab_navigation_preserves_unresolved_owner_reason_when_other_items_dr
                 "entities": [],
                 "sites": [
                     {
-                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+                        "span": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
                         "role": "identifier",
-                        "owner": {"kind": "unresolved", "reason": "Outside owner"},
+                        "ownerReason": "Outside owner",
                     }
                 ],
             },

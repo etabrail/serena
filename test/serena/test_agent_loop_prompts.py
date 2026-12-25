@@ -115,47 +115,45 @@ def test_jetbrains_mode_excludes_every_lsp_api_mixin_tool() -> None:
 
 
 def test_system_prompt_rendering_across_tools_repl_planning_and_jetbrains(tmp_path: Path) -> None:
-    # 1. Tools interface with optional Phase 2/3 tools enabled
+    # 1. Default Tools interface exposes Phase 2/3 tools without opt-in config
     cfg_tools = SerenaConfig(
         gui_log_window=False,
         web_dashboard=False,
         agent_interface=AgentInterface.TOOLS,
-        included_optional_tools=[
-            "find_type_hierarchy",
-            "format_file",
-            "get_code_actions",
-            "apply_code_action",
-            "find_impacted_tests",
-        ],
     )
     agent_tools = SerenaAgent(serena_config=cfg_tools)
     try:
         prompt_tools = agent_tools.create_system_prompt()
         _assert_no_jinja_leaks_or_orphan_headings(prompt_tools)
-        assert "find_impacted_tests" in prompt_tools
-        assert "format_file" in prompt_tools
+        for tool_name in (
+            "find_type_hierarchy",
+            "format_file",
+            "get_code_actions",
+            "apply_code_action",
+            "find_impacted_tests",
+        ):
+            assert tool_name in prompt_tools
     finally:
         agent_tools.on_shutdown()
 
-    # 2. REPL interface maps tool references to lsp.* cleanly when optional APIs are enabled
+    # 2. Default REPL interface maps Phase 2/3 tool references to lsp.* without opt-in config
     cfg_repl = SerenaConfig(
         gui_log_window=False,
         web_dashboard=False,
         agent_interface=AgentInterface.REPL,
-        included_apis=[
-            "lsp.find_type_hierarchy",
-            "lsp.format_file",
-            "lsp.get_code_actions",
-            "lsp.apply_code_action",
-            "lsp.find_impacted_tests",
-        ],
     )
     agent_repl = SerenaAgent(serena_config=cfg_repl)
     try:
         prompt_repl = agent_repl.create_system_prompt()
         _assert_no_jinja_leaks_or_orphan_headings(prompt_repl)
-        assert "lsp.find_impacted_tests" in prompt_repl
-        assert "lsp.format_file" in prompt_repl
+        for method_name in (
+            "lsp.find_type_hierarchy",
+            "lsp.format_file",
+            "lsp.get_code_actions",
+            "lsp.apply_code_action",
+            "lsp.find_impacted_tests",
+        ):
+            assert method_name in prompt_repl
     finally:
         agent_repl.on_shutdown()
 

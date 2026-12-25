@@ -1033,10 +1033,11 @@ class TestSerenaAgent:
         find_symbol_tool = agent.get_tool(FindSymbolTool)
         result = find_symbol_tool.apply(name_path_pattern=case.symbol_name, include_info=True)
         symbols = json.loads(result)
+        expected_file_norm = os.path.normpath(case.expected_file)
         assert any(
             case.symbol_name in s["name_path"]
             and case.expected_kind.lower() in s["kind"].lower()
-            and case.expected_file in s["relative_path"]
+            and expected_file_norm in os.path.normpath(s["relative_path"])
             for s in symbols
         ), (
             f"Expected to find {case.symbol_name} ({case.expected_kind}) in {case.expected_file}. Found name paths: {[s['name_path'] for s in symbols]}"
@@ -1063,12 +1064,13 @@ class TestSerenaAgent:
             """
             Checks for reference to relative path, regardless of output format (grouped or ungrouped)
             """
+            expected_norm = os.path.normpath(relative_path)
             if isinstance(refs, list):
                 for ref in refs:
                     if contains_ref_with_relative_path(ref, relative_path):
                         return True
             elif isinstance(refs, dict):
-                if relative_path in refs:
+                if any(isinstance(k, str) and k and os.path.normpath(k) == expected_norm for k in refs):
                     return True
                 for value in refs.values():
                     if contains_ref_with_relative_path(value, relative_path):
@@ -1092,7 +1094,7 @@ class TestSerenaAgent:
         defining_symbol = json.loads(result)
         assert defining_symbol is not None, f"Expected defining symbol for regex {case.regex!r} in {case.relative_path}"
         assert defining_symbol.get("relative_path") is not None
-        assert case.expected_definition_file in defining_symbol["relative_path"], (
+        assert os.path.normpath(case.expected_definition_file) in os.path.normpath(defining_symbol["relative_path"]), (
             f"Expected defining symbol in {case.expected_definition_file!r}, got: {defining_symbol}"
         )
         assert self._symbol_matches_expected_name(defining_symbol, case.expected_name), (
