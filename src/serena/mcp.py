@@ -242,8 +242,10 @@ class SerenaMCPFactory:
 
             # ---- enums of integers -> number ----
             if "enum" in node and isinstance(node["enum"], list):
+                if stripped_null:
+                    node["enum"] = [v for v in node["enum"] if v is not None]
                 vals = node["enum"]
-                if vals and all(isinstance(v, int) for v in vals):
+                if vals and all(isinstance(v, int) and not isinstance(v, bool) for v in vals):
                     node.setdefault("type", "number")
                     # keep them as ints; JSON 'number' covers ints
                     node.setdefault("multipleOf", 1)
@@ -254,6 +256,8 @@ class SerenaMCPFactory:
                     non_null_branches = [sub for sub in node[key] if not (isinstance(sub, dict) and sub.get("type") == "null")]
                     if len(non_null_branches) < len(node[key]):
                         stripped_null = True
+                        if node.get("default") is None:
+                            node.pop("default", None)
                     if len(non_null_branches) == 1 and isinstance(non_null_branches[0], dict):
                         sanitized_branch = walk(deepcopy(non_null_branches[0]))
                         node.pop(key, None)

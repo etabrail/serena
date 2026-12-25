@@ -483,6 +483,26 @@ def test_openai_schema_sanitizer_preserves_array_items_and_converts_nullable_int
     assert props["limit"]["default"] == 10
     _assert_openai_compatible_schema(mcp_tool.parameters, "nullable_params")
 
+    # Dropping parent default: null before branch collapse preserves a surviving branch's non-null default,
+    # and stripping null from type lists also drops null from enum lists without misclassifying bool enums as numbers.
+    sanitized = SerenaMCPFactory._sanitize_for_openai_tools(
+        {
+            "type": "object",
+            "properties": {
+                "branch_default": {
+                    "anyOf": [{"type": "string", "default": "fallback"}, {"type": "null"}],
+                    "default": None,
+                },
+                "nullable_enum": {"type": ["string", "null"], "enum": ["a", "b", None], "default": None},
+                "bool_enum": {"type": "boolean", "enum": [True, False]},
+            },
+        }
+    )
+    assert sanitized["properties"]["branch_default"] == {"type": "string", "default": "fallback"}
+    assert sanitized["properties"]["nullable_enum"] == {"type": "string", "enum": ["a", "b"]}
+    assert sanitized["properties"]["bool_enum"] == {"type": "boolean", "enum": [True, False]}
+    _assert_openai_compatible_schema(sanitized, "raw_edge_cases")
+
 
 def test_safe_delete_symbol_accepts_name_path_alias() -> None:
     from serena.tools.symbol_tools import SafeDeleteSymbol

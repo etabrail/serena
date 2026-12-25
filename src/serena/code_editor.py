@@ -2156,7 +2156,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             target_real = os.path.realpath(raw_path)
             if Path(os.path.normcase(target_real)).is_relative_to(Path(os.path.normcase(proj_real))):
                 return Path(os.path.relpath(target_real, proj_real)).as_posix()
-        except ValueError:
+        except (ValueError, OSError):
             pass
         return raw_path
 
