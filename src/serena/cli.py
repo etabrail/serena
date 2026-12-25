@@ -943,14 +943,21 @@ class ProjectCommands(AutoRegisteringGroup):
             except Exception as e:
                 raise click.ClickException(str(e))
 
-        ProjectCommands._index_project(registered_project, log_level, timeout=timeout)
+        try:
+            ProjectCommands._index_project(registered_project, log_level, timeout=timeout)
+        except ValueError as e:
+            raise click.ClickException(str(e))
 
     @staticmethod
     def _index_project(registered_project: RegisteredProject, log_level: str, timeout: float) -> None:
+        if timeout <= 0:
+            raise ValueError(f"Indexing timeout must be positive, but is {timeout} seconds")
         lvl = logging.getLevelNamesMapping()[log_level.upper()]
         logging.configure(level=lvl)
         serena_config = SerenaConfig.from_config_file()
-        serena_config.tool_timeout = timeout
+        # create_language_server_manager derives ls_timeout = tool_timeout - 5 and requires tool_timeout >= 10;
+        # the exact per-file timeout is also applied via ls.server.set_request_timeout(timeout) below.
+        serena_config.tool_timeout = max(timeout + 5.0, 10.0)
         proj = registered_project.get_project_instance(serena_config=serena_config)
         click.echo(f"Indexing symbols in {proj} …")
         ls_mgr = proj.create_language_server_manager()

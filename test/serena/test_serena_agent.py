@@ -1077,7 +1077,10 @@ class TestSerenaAgent:
                         return True
             return False
 
-        refs = json.loads(result)
+        # FindReferencingSymbolsTool may prefix a completeness warning and append an evidence section
+        # when references exist in ignored paths (e.g. .gitignore); decode the primary references JSON.
+        payload = result.split("\n", 1)[1] if result.startswith("WARNING:") else result
+        refs, _ = json.JSONDecoder().raw_decode(payload.lstrip())
         assert contains_ref_with_relative_path(refs, case.reference_file), (
             f"Expected to find reference to {case.symbol_name} in {case.reference_file}. refs={refs}"
         )
@@ -1152,8 +1155,9 @@ class TestSerenaAgent:
         find_impl_tool = agent.get_tool(FindImplementationsTool)
         result = find_impl_tool.apply(name_path=def_symbol["name_path"], relative_path=def_symbol["relative_path"], include_info=True)
         implementations = json.loads(result)
+        expected_impl_file_norm = os.path.normpath(case.implementation_file)
         assert any(
-            case.implementation_file in implementation["relative_path"]
+            expected_impl_file_norm in os.path.normpath(implementation["relative_path"])
             and self._symbol_matches_expected_name(implementation, case.expected_symbol_name)
             for implementation in implementations
         ), f"Expected to find implementation of {case.symbol_name} in {case.implementation_file}. implementations={implementations}"
@@ -1176,10 +1180,11 @@ class TestSerenaAgent:
         )
 
         symbols = json.loads(result)
+        expected_file_norm = os.path.normpath(case.expected_file)
         assert any(
             case.expected_symbol_name == s["name_path"].split("/")[-1]
             and case.expected_kind.lower() in s["kind"].lower()
-            and case.expected_file in s["relative_path"]
+            and expected_file_norm in os.path.normpath(s["relative_path"])
             for s in symbols
         ), f"Expected to find {case.name_path} ({case.expected_kind}) in {case.expected_file}. Symbols: {symbols}"
 
