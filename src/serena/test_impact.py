@@ -1682,38 +1682,52 @@ class TestImpactAnalyzer:
                 and not lang_server.supports_class_implementation_request()
                 and lang_server.supports_type_hierarchy_request_for_server() is not False
             ):
-                subtypes, th_supported = self._retriever._find_subtype_symbols_by_location_with_status(
+                subtype_res = self._retriever._find_subtype_symbols_by_location_with_coverage(
                     sym.location, include_body=False, include_kinds=None, exclude_kinds=None
                 )
-                if th_supported:
-                    for sub_sym in subtypes:
-                        enqueue_caller(sub_sym, chain, depth + 1, sym_label, sym_rel)
-                else:
+                if subtype_res.coverage.status == "unsupported":
                     add_gap(
                         "partial_implementations",
                         sym_label,
                         sym_rel,
                         f"Subtype hierarchy is unavailable for '{sym_label}'.",
                     )
+                else:
+                    if subtype_res.coverage.status == "partial":
+                        add_gap(
+                            "partial_implementations",
+                            sym_label,
+                            sym_rel,
+                            self._format_ref_coverage_reason(subtype_res.coverage),
+                        )
+                    for sub_sym in subtype_res.symbols:
+                        enqueue_caller(sub_sym, chain, depth + 1, sym_label, sym_rel)
             else:
                 for impl_sym in impl_res.symbols:
                     enqueue_caller(impl_sym, chain, depth + 1, sym_label, sym_rel)
         elif (
             subclasses_only or sym.symbol_kind in (SymbolKind.Class, SymbolKind.Interface)
         ) and lang_server.supports_type_hierarchy_request_for_server() is not False:
-            subtypes, th_supported = self._retriever._find_subtype_symbols_by_location_with_status(
+            subtype_res = self._retriever._find_subtype_symbols_by_location_with_coverage(
                 sym.location, include_body=False, include_kinds=None, exclude_kinds=None
             )
-            if th_supported:
-                for sub_sym in subtypes:
-                    enqueue_caller(sub_sym, chain, depth + 1, sym_label, sym_rel)
-            else:
+            if subtype_res.coverage.status == "unsupported":
                 add_gap(
                     "partial_implementations",
                     sym_label,
                     sym_rel,
                     f"Subtype hierarchy is unavailable for '{sym_label}'.",
                 )
+            else:
+                if subtype_res.coverage.status == "partial":
+                    add_gap(
+                        "partial_implementations",
+                        sym_label,
+                        sym_rel,
+                        self._format_ref_coverage_reason(subtype_res.coverage),
+                    )
+                for sub_sym in subtype_res.symbols:
+                    enqueue_caller(sub_sym, chain, depth + 1, sym_label, sym_rel)
         elif not subclasses_only:
             add_gap(
                 "partial_implementations",

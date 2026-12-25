@@ -450,6 +450,7 @@ def test_ls_code_editor_create_file_handles_empty_or_unsuitable_ls_without_wakin
     project.project_root = str(tmp_path)
     project.project_config.encoding = "utf-8"
     project.line_ending = LineEnding.NATIVE
+    project.language_backend.is_external_path.return_value = False
 
     ls_mgr = MagicMock()
     ls_mgr.has_suitable_ls_for_file.return_value = False

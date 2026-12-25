@@ -456,9 +456,12 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if self._ls.is_ignored_path(rel_clean, check_path_for_ignored_dirnames=True):
             raise ValueError(f"Path {relative_file_path!r} is ignored by project policy.")
 
-        # align lexical URI with the workspace folder's canonical root (e.g., /private/var on macOS)
-        # while preserving any trusted in-workspace symlink leaf name
-        canonical_abs = os.path.normpath(candidate) if os.path.lexists(candidate) else abs_path
+        # align URI with the resolved in-workspace file so trusted symlinks match open buffers
+        # and MATLAB LS's symlink-skipping workspace index without duplicate-source collisions
+        canonical_abs = os.path.normpath(resolved_abs)
+        rel_resolved = PathUtils.get_relative_path(canonical_abs, resolved_root)
+        if rel_resolved is not None and not PathUtils.has_parent_segment(rel_resolved):
+            rel_clean = rel_resolved
         uri = pathlib.Path(canonical_abs).as_uri()
         return canonical_abs, rel_clean, uri
 

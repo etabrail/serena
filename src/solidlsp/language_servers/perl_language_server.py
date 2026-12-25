@@ -12,7 +12,7 @@ from typing import Any
 from overrides import override
 
 from solidlsp.ls import SolidLanguageServer
-from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
+from solidlsp.ls_config import FilenameMatcher, LanguageServerConfig, LanguageServerId
 from solidlsp.lsp_protocol_handler.lsp_types import DidChangeConfigurationParams
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
@@ -114,16 +114,10 @@ class PerlLanguageServer(SolidLanguageServer):
         return file_filter, ignore_dirs
 
     @staticmethod
-    def _sync_source_fn_matcher(file_filter: list[str]) -> None:
-        """Keep Serena's Perl source-file matcher in sync with the LS ``fileFilter``.
-
-        ``Language.PERL.get_source_fn_matcher()`` is a ``@cache``d per-language singleton, so adding
-        the configured extensions here propagates to every consumer of the matcher — symbol index
-        traversal (``project.is_ignored_path``), the LS ignore check (``ls.is_ignored_path``), and
-        language composition detection. Without this, ``find_symbol`` would not surface symbols in
-        files whose extensions were added to ``file_filter`` (#1449).
-        """
-        LanguageServerId.PERL.get_source_fn_matcher().add_extensions(*file_filter)
+    def _sync_source_fn_matcher(file_filter: list[str], matcher: "FilenameMatcher | None" = None) -> None:
+        """Keep Serena's Perl source-file matcher in sync with the LS ``fileFilter``."""
+        target_matcher = matcher if matcher is not None else LanguageServerId.PERL.get_source_fn_matcher()
+        target_matcher.add_extensions(*file_filter)
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         # Setup runtime dependencies before initializing
@@ -136,7 +130,7 @@ class PerlLanguageServer(SolidLanguageServer):
         self._file_filter, self._ignore_dirs = self._resolve_filter_settings(solidlsp_settings)
         # Sync Serena's source-file matcher with the configured extensions so find_symbol and the
         # language server agree on which files are Perl sources (see #1449).
-        self._sync_source_fn_matcher(self._file_filter)
+        self._sync_source_fn_matcher(self._file_filter, matcher=self.get_source_fn_matcher())
 
     def _create_base_initialize_params(self) -> dict:
         """

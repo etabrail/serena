@@ -65,11 +65,25 @@ class MatlabMutationPolicy:
         if folder is None:
             return False
 
+        # evaluate repo-rooted ignore rules relative to repository_root_path when the path
+        # resides inside the main repository, matching MATLAB LS's ignoredPathsBaseUri
+        ignore_root = folder
+        repo_root = self._ls.repository_root_path
+        if self._ls._is_path_within_folder(matched, repo_root):
+            ignore_root = repo_root
+        else:
+            try:
+                resolved_repo_root = str(Path(repo_root).resolve())
+                if self._ls._is_path_within_folder(matched, resolved_repo_root):
+                    ignore_root = resolved_repo_root
+            except OSError:
+                pass
+
         # folder moves include non-MATLAB files and destinations that do not yet exist
-        relative = os.path.relpath(matched, folder)
+        relative = os.path.relpath(matched, ignore_root)
         if directory:
             relative += os.sep
-        return not self._ls.is_ignored_path(relative, root_path=folder, ignore_unsupported_files=False)
+        return not self._ls.is_ignored_path(relative, root_path=ignore_root, ignore_unsupported_files=False)
 
     @staticmethod
     def _checked_path(uri: str) -> Path:

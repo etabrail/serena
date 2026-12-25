@@ -7,6 +7,7 @@ and :meth:`_prepare_name`).
 import os
 import stat
 import sys
+from typing import Any
 
 import pytest
 
@@ -891,6 +892,44 @@ class TestRenameMemorySparesReadOnlyMemories:
         assert manager.load_memory("frozen/notes") == "see `mem:auth/signin`"
         assert manager.load_memory("docs") == "first `mem:auth/signin`, then `mem:auth/signin`"
         assert n_updated == 3
+
+    def test_rename_memory_rolls_back_when_reference_propagation_fails(self, tmp_path, monkeypatch) -> None:
+        manager = MemoryManager(serena_data_folder=tmp_path)
+        global_dir = tmp_path / "global"
+        global_dir.mkdir()
+        monkeypatch.setattr(manager, "_global_memory_dir", global_dir)
+        _write(manager, "auth/login", "# login notes")
+        _write(manager, "alpha", "ref `mem:auth/login`")
+        _write(manager, "beta", "ref `mem:auth/login`")
+
+        real_save = manager.save_memory
+        calls = {"n": 0}
+
+        def failing_save(name: str, content: str, *args: Any, **kwargs: Any) -> str:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("simulated disk full")
+            return real_save(name, content, *args, **kwargs)
+
+        monkeypatch.setattr(manager, "save_memory", failing_save)
+
+        with pytest.raises(OSError, match="simulated disk full"):
+            manager.rename_memory_and_propagate_references("auth/login", "auth/signin", is_tool_context=True)
+
+        assert manager.load_memory("auth/login") == "# login notes"
+        with pytest.raises(FileNotFoundError):
+            manager.load_memory("auth/signin")
+        assert manager.load_memory("alpha") == "ref `mem:auth/login`"
+        assert manager.load_memory("beta") == "ref `mem:auth/login`"
+
+    def test_move_memory_supports_case_only_rename(self, tmp_path) -> None:
+        manager = MemoryManager(serena_data_folder=tmp_path)
+        _write(manager, "notes", "# hello")
+
+        manager.move_memory("notes", "Notes", is_tool_context=True)
+
+        assert manager.load_memory("Notes") == "# hello"
+        assert "Notes" in manager.list_project_memories().get_full_list()
 
 
 class TestMissingTopicDoesNotCreateDirectories:

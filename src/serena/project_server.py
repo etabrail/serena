@@ -216,9 +216,10 @@ class ProjectServer:
             tool = self._agent.get_tool_by_name(req.tool_name)
             if not tool.is_readonly():
                 raise ValueError(f"Tool '{req.tool_name}' is not read-only and cannot be executed via the query_project route")
+            effective_toolset = None
             proj_cfg = getattr(project, "project_config", None)
             if proj_cfg is not None:
-                from serena.agent import ToolSet
+                from serena.agent import SerenaAgent, ToolSet
 
                 base_toolset = getattr(self._agent, "_base_toolset", None) or ToolSet.default()
                 is_trusted_fn = getattr(project, "is_trusted", None)
@@ -242,6 +243,9 @@ class ProjectServer:
             bad_keys = self._RESERVED_APPLY_EX_KWARGS.intersection(params.keys())
             if bad_keys:
                 raise ValueError(f"Invalid tool parameter names: {sorted(bad_keys)}")
+            if effective_toolset is not None and isinstance(self._agent, SerenaAgent):
+                with self._agent.active_toolset_context(effective_toolset):
+                    return tool.apply_ex(**params)
             return tool.apply_ex(**params)
 
     def _call_facade_method(self, req: CallFacadeMethodRequest) -> Any:

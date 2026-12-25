@@ -809,6 +809,22 @@ build/
         assert not parser.should_ignore("sub/keep.txt")
         assert parser.should_ignore("sub/drop.txt")
 
+    def test_nested_rooted_double_star_gitignore_stays_scoped_to_subdir(self):
+        """A subdirectory's `/**` .gitignore must ignore descendants under `sub/` without affecting siblings."""
+        test_dir = self.repo_path / "test_nested_rooted_doublestar"
+        (test_dir / "sub" / "deep").mkdir(parents=True)
+        (test_dir / "other").mkdir(parents=True)
+        (test_dir / "sub" / ".gitignore").write_text("/**\n!keep.txt\n")
+        (test_dir / "sub" / "keep.txt").write_text("keep")
+        (test_dir / "sub" / "deep" / "drop.txt").write_text("drop")
+        (test_dir / "other" / "stay.txt").write_text("stay")
+
+        parser = GitignoreParser(str(test_dir))
+        assert not parser.should_ignore("sub")
+        assert not parser.should_ignore("sub/keep.txt")
+        assert parser.should_ignore("sub/deep/drop.txt")
+        assert not parser.should_ignore("other/stay.txt")
+
     def test_walk_dir_entries_does_not_classify_directory_symlink_as_file(self):
         """When followlinks=False, directory symlinks must be omitted rather than yielded as files."""
         from serena.util.file_system import walk_dir_entries

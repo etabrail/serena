@@ -742,8 +742,14 @@ class CSharpLanguageServer(SolidLanguageServer):
         Apply the diagnostic capabilities hack.
         Forces the server to support pull diagnostics.
         """
-        capabilities = init_response.get("capabilities", {})
-        diagnostic_provider: Any = capabilities.get("diagnosticProvider", {})
+        raw_capabilities = init_response.get("capabilities")
+        if not isinstance(raw_capabilities, dict):
+            return
+        capabilities: dict[str, Any] = cast(dict[str, Any], raw_capabilities)
+        diagnostic_provider: Any = capabilities.get("diagnosticProvider")
+        if diagnostic_provider is None:
+            diagnostic_provider = {}
+            capabilities["diagnosticProvider"] = diagnostic_provider
 
         # Add the diagnostic capabilities hack
         if isinstance(diagnostic_provider, dict):
@@ -754,6 +760,7 @@ class CSharpLanguageServer(SolidLanguageServer):
                     "workspaceDiagnostics": True,
                 }
             )
+            self.server.server_capabilities = dict(capabilities)
             log.debug("Applied diagnostic capabilities hack for better C# diagnostics")
 
     def _open_solution_and_projects(self) -> None:

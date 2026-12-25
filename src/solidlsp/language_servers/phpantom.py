@@ -179,7 +179,7 @@ class PHPantomServer(SolidLanguageServer):
         # extending Serena's source matcher with project-specific PHP extensions
         file_filter = self._custom_settings.get("file_filter")
         if file_filter:
-            self.ls_id.get_source_fn_matcher().add_extensions(*file_filter)
+            self.get_source_fn_matcher().add_extensions(*file_filter)
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)

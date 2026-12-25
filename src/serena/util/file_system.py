@@ -64,6 +64,8 @@ def write_file_atomic(path: str, content: str, *, encoding: str, newline: str | 
     try:
         with os.fdopen(fd, "w", encoding=encoding, newline=newline) as f:
             f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
         # mkstemp creates the temp file with mode 0600 regardless of umask, which would silently
         # tighten an existing file's permissions (e.g. 0644 -> 0600) on replace. Restore the
         # original mode, or fall back to what a plain open(path, "w") would have produced for a
@@ -99,6 +101,8 @@ def write_bytes_atomic(path: str, data: bytes, *, forbid_symlink: bool = False) 
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
         os.chmod(tmp_path, existing_mode if existing_mode is not None else _new_file_mode())
         if forbid_symlink and (is_symlink_or_junction(abs_path) or is_symlink_or_junction(target_path)):
             raise ValueError(f"Refusing atomic byte write to symbolic link: {path!r}")
@@ -169,7 +173,7 @@ def scan_directory(
     is_ignored_file: Callable[[str], bool] | None = None,
     *,
     follow_symlinks: bool = False,
-    _visited_real_dirs: set[str] | None = None,
+    _visited_real_dirs: frozenset[str] | set[str] | None = None,
 ) -> ScanResult:
     """
     :param path: the path to scan
@@ -191,66 +195,82 @@ def scan_directory(
     abs_path = os.path.abspath(path)
     rel_base = os.path.abspath(relative_to) if relative_to else None
 
+    ancestor_real_dirs: frozenset[str] = frozenset(_visited_real_dirs) if _visited_real_dirs is not None else frozenset()
     if follow_symlinks:
-        if _visited_real_dirs is None:
-            _visited_real_dirs = set()
         real_dir = os.path.normcase(os.path.realpath(abs_path))
-        if real_dir in _visited_real_dirs:
+        if real_dir in ancestor_real_dirs:
             return ScanResult([], [])
-        _visited_real_dirs.add(real_dir)
+        ancestor_real_dirs = ancestor_real_dirs | {real_dir}
 
     try:
-        with os.scandir(abs_path) as entries:
-            for entry in entries:
-                try:
-                    if not follow_symlinks and is_symlink_or_junction(entry):
-                        continue
-                    entry_path = entry.path
-
-                    if rel_base:
-                        try:
-                            result_path = os.path.relpath(entry_path, rel_base)
-                        except:
-                            log.debug(f"Skipping entry due to relative path conversion error: {entry.path}")
-                            continue
-                    else:
-                        result_path = entry_path
-
-                    if entry.is_file(follow_symlinks=follow_symlinks):
-                        if not is_ignored_file(entry_path):
-                            files.append(result_path)
-                    elif entry.is_dir(follow_symlinks=follow_symlinks):
-                        if not is_ignored_dir(entry_path):
-                            directories.append(result_path)
-                            if recursive:
-                                sub_result = scan_directory(
-                                    entry_path,
-                                    recursive=True,
-                                    relative_to=relative_to,
-                                    is_ignored_dir=is_ignored_dir,
-                                    is_ignored_file=is_ignored_file,
-                                    follow_symlinks=follow_symlinks,
-                                    _visited_real_dirs=_visited_real_dirs,
-                                )
-                                files.extend(sub_result.files)
-                                directories.extend(sub_result.directories)
-                except PermissionError as ex:
-                    # Skip files/directories that cannot be accessed due to permission issues
-                    log.debug(f"Skipping entry due to permission error: {entry.path}", exc_info=ex)
-                    continue
+        with os.scandir(abs_path) as it:
+            entries = list(it)
     except PermissionError as ex:
         # Skip the entire directory if it cannot be accessed
         log.debug(f"Skipping directory due to permission error: {abs_path}", exc_info=ex)
         return ScanResult([], [])
 
+    # process real entries before symlinks so canonical paths appear ahead of aliases
+    entries.sort(key=lambda e: (is_symlink_or_junction(e), e.name))
+
+    for entry in entries:
+        try:
+            if not follow_symlinks and is_symlink_or_junction(entry):
+                continue
+            entry_path = entry.path
+
+            if rel_base:
+                try:
+                    result_path = os.path.relpath(entry_path, rel_base)
+                except:
+                    log.debug(f"Skipping entry due to relative path conversion error: {entry.path}")
+                    continue
+            else:
+                result_path = entry_path
+
+            if entry.is_file(follow_symlinks=follow_symlinks):
+                if not is_ignored_file(entry_path):
+                    files.append(result_path)
+            elif entry.is_dir(follow_symlinks=follow_symlinks):
+                if not is_ignored_dir(entry_path):
+                    directories.append(result_path)
+                    if recursive:
+                        sub_result = scan_directory(
+                            entry_path,
+                            recursive=True,
+                            relative_to=relative_to,
+                            is_ignored_dir=is_ignored_dir,
+                            is_ignored_file=is_ignored_file,
+                            follow_symlinks=follow_symlinks,
+                            _visited_real_dirs=ancestor_real_dirs,
+                        )
+                        files.extend(sub_result.files)
+                        directories.extend(sub_result.directories)
+        except PermissionError as ex:
+            # Skip files/directories that cannot be accessed due to permission issues
+            log.debug(f"Skipping entry due to permission error: {entry.path}", exc_info=ex)
+            continue
+
     return ScanResult(directories, files)
 
 
 def dir_entry_from_path(path: str) -> os.DirEntry:
-    parent, name = os.path.split(os.path.normpath(path))
-    for entry in os.scandir(parent or "."):
-        if entry.name == name:
-            return entry
+    norm_path = os.path.normpath(path)
+    parent, name = os.path.split(norm_path)
+    case_fallback: os.DirEntry | None = None
+    lowered_name = name.casefold()
+    with os.scandir(parent or ".") as entries:
+        for entry in entries:
+            if entry.name == name:
+                return entry
+            if case_fallback is None and entry.name.casefold() == lowered_name:
+                try:
+                    if os.path.samefile(entry.path, norm_path):
+                        case_fallback = entry
+                except OSError:
+                    continue
+    if case_fallback is not None:
+        return case_fallback
     raise FileNotFoundError(f"No such file or directory: '{path}'")
 
 
@@ -296,7 +316,7 @@ def walk_dir_entries(
     followlinks=False,
     recursive=True,
     is_ignored_dir: Callable[[os.DirEntry], bool] = lambda x: False,
-    _visited_real_dirs: set[str] | None = None,
+    _visited_real_dirs: frozenset[str] | set[str] | None = None,
 ) -> Iterator[tuple[str, list[os.DirEntry], list[os.DirEntry]]]:
     """
     Variant of os.walk which yields os.DirEntry objects instead of strings.
@@ -314,13 +334,12 @@ def walk_dir_entries(
         the directory should be ignored
     :return: an iterator yielding tuples of (directory path, list of subdirectory entries, list of file entries)
     """
+    ancestor_real_dirs: frozenset[str] = frozenset(_visited_real_dirs) if _visited_real_dirs is not None else frozenset()
     if followlinks:
-        if _visited_real_dirs is None:
-            _visited_real_dirs = set()
         real_top = os.path.normcase(os.path.realpath(str(top)))
-        if real_top in _visited_real_dirs:
+        if real_top in ancestor_real_dirs:
             return
-        _visited_real_dirs.add(real_top)
+        ancestor_real_dirs = ancestor_real_dirs | {real_top}
 
     try:
         with os.scandir(top) as it:
@@ -344,10 +363,13 @@ def walk_dir_entries(
         if not is_dir:
             files.append(entry)
         elif not is_ignored_dir(entry):
-            if followlinks and _visited_real_dirs is not None:
-                if os.path.normcase(os.path.realpath(entry.path)) in _visited_real_dirs:
-                    continue
+            if followlinks and os.path.normcase(os.path.realpath(entry.path)) in ancestor_real_dirs:
+                continue
             dirs.append(entry)
+
+    # visit non-symlink directories before symlinked directories at each level
+    if followlinks and len(dirs) > 1:
+        dirs.sort(key=lambda e: is_symlink_or_junction(e))
 
     if topdown:
         yield top, dirs, files
@@ -360,7 +382,7 @@ def walk_dir_entries(
                 onerror,
                 followlinks,
                 is_ignored_dir=is_ignored_dir,
-                _visited_real_dirs=_visited_real_dirs,
+                _visited_real_dirs=ancestor_real_dirs,
             )
 
     if not topdown:
@@ -579,7 +601,11 @@ class GitignoreParser:
             # Windows os.sep is backslash, indistinguishable from the escape backslashes
             # rel_dir_pattern may already contain.
             if rel_dir:
-                if is_anchored:
+                if line == "**":
+                    # match all descendants under rel_dir without matching rel_dir itself when
+                    # patterns are combined into a single project-level PathSpec
+                    adjusted_pattern = f"{rel_dir_pattern}/**/*"
+                elif is_anchored:
                     # Anchored patterns are relative to the gitignore directory
                     adjusted_pattern = f"{rel_dir_pattern}/{line}"
                 else:

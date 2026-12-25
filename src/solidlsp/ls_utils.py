@@ -543,6 +543,9 @@ class TextUtils:
         :param col: the 0-based column number
         :return: the corresponding 0-based index in the text
         """
+        if line < 0 or col < 0:
+            raise InvalidTextLocationError(f"{line=}, {col=}")
+
         # step over full lines until the requested line is reached
         text_stepper = TextStepper(text)
         while text_stepper.line < line:

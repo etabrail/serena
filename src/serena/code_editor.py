@@ -89,9 +89,10 @@ class CodeEditor(Generic[TSymbol], ABC):
             # create parent directory if it doesn't exist
             parent_dir = os.path.dirname(abs_path)
             os.makedirs(parent_dir, exist_ok=True)
-            # write the file atomically to avoid partial writes
+            # write the file atomically to avoid partial writes, normalizing CRLF to LF before newline translation
             newline = self.line_ending.get_newline_str_for_write(abs_path)
-            write_file_atomic(abs_path, contents, encoding=self.encoding, newline=newline)
+            normalized_contents = contents.replace("\r\n", "\n")
+            write_file_atomic(abs_path, normalized_contents, encoding=self.encoding, newline=newline)
             self._on_file_created(relative_path)
         else:
             # file exists, so treat it as an edit
@@ -178,7 +179,7 @@ class CodeEditor(Generic[TSymbol], ABC):
 
     def _save_edited_file(self, edited_file: "CodeEditor.EditedFile") -> None:
         abs_path = os.path.join(self.project_root, edited_file.relative_path)
-        new_contents = edited_file.get_contents()
+        new_contents = edited_file.get_contents().replace("\r\n", "\n")
         newline = self.line_ending.get_newline_str_for_write(abs_path)
         write_file_atomic(abs_path, new_contents, encoding=self.encoding, newline=newline)
 
@@ -215,7 +216,12 @@ class CodeEditor(Generic[TSymbol], ABC):
             if self.lsp_source_lines is not None:
                 lines = self.lsp_source_lines
                 if 0 <= pos.line < len(lines):
-                    return PositionInFile(line=pos.line, col=TextUtils.utf16_col_to_codepoint_col(lines[pos.line], pos.col))
+                    mapped_col = TextUtils.utf16_col_to_codepoint_col(lines[pos.line], pos.col)
+                    if pos.line == 0 and mapped_col == 0 and lines[0].startswith("\ufeff"):
+                        mapped_col = 1
+                    return PositionInFile(line=pos.line, col=mapped_col)
+            if pos.line == 0 and pos.col == 0 and self.edited_file.get_contents().startswith("\ufeff"):
+                return PositionInFile(line=0, col=1)
             return pos
 
     @contextmanager
@@ -349,8 +355,11 @@ class CodeEditor(Generic[TSymbol], ABC):
         :param line: the 0-based index of the line to insert content at
         :param content: the content to insert
         """
+        if line < 0:
+            raise ValueError(f"Line index must be non-negative, got {line}")
         with self.edited_file_context(relative_path) as edited_file:
-            edited_file.insert_text_at_position(PositionInFile(line, 0), content)
+            insert_col = 1 if line == 0 and edited_file.get_contents().startswith("\ufeff") else 0
+            edited_file.insert_text_at_position(PositionInFile(line, insert_col), content)
 
     def delete_lines(self, relative_path: str, start_line: int, end_line: int) -> None:
         """
@@ -377,20 +386,28 @@ class CodeEditor(Generic[TSymbol], ABC):
         :param content: the content to insert in place of the range
         """
         with self.edited_file_context(relative_path) as edited_file:
-            self._delete_line_range(edited_file, start_line, end_line)
-            edited_file.insert_text_at_position(PositionInFile(line=start_line, col=0), content)
+            insert_col = self._delete_line_range(edited_file, start_line, end_line)
+            edited_file.insert_text_at_position(PositionInFile(line=start_line, col=insert_col), content)
 
-    def _delete_line_range(self, edited_file: "CodeEditor.EditedFile", start_line: int, end_line: int) -> None:
+    def _delete_line_range(self, edited_file: "CodeEditor.EditedFile", start_line: int, end_line: int) -> int:
         """
-        Deletes the given inclusive line range from an open edited file.
+        Deletes the given inclusive line range from an open edited file, preserving any leading
+        UTF-8 BOM when ``start_line == 0``.
 
         :param edited_file: the open file to delete from
         :param start_line: the 0-based index of the first line to delete (inclusive)
         :param end_line: the 0-based index of the last line to delete (inclusive)
+        :return: the starting column preserved at ``start_line`` (1 if a leading BOM was preserved, else 0)
         """
-        start_pos = PositionInFile(line=start_line, col=0)
+        if start_line < 0:
+            raise ValueError(f"start_line must be non-negative, got {start_line}")
+        if end_line < start_line:
+            raise ValueError(f"end_line ({end_line}) must be greater than or equal to start_line ({start_line})")
+        start_col = 1 if start_line == 0 and edited_file.get_contents().startswith("\ufeff") else 0
+        start_pos = PositionInFile(line=start_line, col=start_col)
         end_pos = PositionInFile(line=end_line + 1, col=0)
         edited_file.delete_text_between_positions(start_pos, end_pos)
+        return start_col
 
     def delete_symbol(self, name_path: str, relative_file_path: str) -> None:
         """
@@ -461,7 +478,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         if parent_dir:
             os.makedirs(parent_dir, exist_ok=True)
         newline = self.line_ending.get_newline_str_for_write(abs_path)
-        write_file_atomic(abs_path, contents, encoding=self.encoding, newline=newline)
+        write_file_atomic(abs_path, contents.replace("\r\n", "\n"), encoding=self.encoding, newline=newline)
 
         ls_manager = self._symbol_retriever.get_ls_manager()
         if not ls_manager.has_suitable_ls_for_file(relative_path):
@@ -490,7 +507,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             return self._file_buffer.contents
 
         def set_contents(self, contents: str) -> None:
-            self._file_buffer.contents = contents
+            self._lang_server.set_file_buffer_contents(self.relative_path, contents)
 
         def delete_text_between_positions(self, start_pos: PositionInFile, end_pos: PositionInFile) -> None:
             self._lang_server.delete_text_between_positions(self.relative_path, start_pos.to_lsp_position(), end_pos.to_lsp_position())
@@ -500,6 +517,27 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
 
         def apply_text_edits(self, text_edits: list[ls_types.TextEdit]) -> None:
             return self._lang_server.apply_text_edits_to_file(self.relative_path, text_edits)
+
+    def _save_edited_file(self, edited_file: "CodeEditor.EditedFile") -> None:
+        lang_server = (
+            edited_file._lang_server if isinstance(edited_file, self.EditedFile) else self._get_language_server(edited_file.relative_path)
+        )
+        try:
+            super()._save_edited_file(edited_file)
+        except BaseException:
+            # resync open buffer with disk so sibling open handles do not retain failed writes
+            try:
+                lang_server.reload_file_buffer_from_disk(edited_file.relative_path)
+            except Exception:
+                log.debug("Failed to reload buffer after save error for %s", edited_file.relative_path, exc_info=True)
+            raise
+
+        abs_path = Path(os.path.join(self.project_root, edited_file.relative_path))
+        lang_server.mark_file_buffer_saved(edited_file.relative_path)
+        lang_server.invalidate_caches_for_paths([abs_path])
+        ls_manager = getattr(self.project, "language_server_manager", None)
+        if ls_manager is not None and hasattr(ls_manager, "send_project_file_events"):
+            ls_manager.send_project_file_events([LanguageServerFileChangeEvent(edited_file.relative_path, FileChangeType.Changed)])
 
     @contextmanager
     def _open_file_context(self, relative_path: str) -> Iterator["CodeEditor.EditedFile"]:
@@ -1089,14 +1127,37 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         3. Atomically update `LanguageServerFileChangeNotifier` polling baseline.
         4. Await ONE `sync_after_workspace_mutation` barrier.
         """
-        lang_server.invalidate_caches_for_paths(mutated_abs_paths, dir_prefixes)
+        ls_manager = getattr(self.project, "language_server_manager", None)
+        servers_to_notify: list[SolidLanguageServer] = [lang_server]
+        if ls_manager is not None and hasattr(ls_manager, "iter_running_language_servers"):
+            for other_ls in ls_manager.iter_running_language_servers():
+                if other_ls is not lang_server:
+                    servers_to_notify.append(other_ls)
 
         changes: list[FileEvent] = [{"uri": event.uri, "type": event.change_type} for event in final_changes.events]
+        changed_paths = [
+            Path(PathUtils.uri_to_path(event.uri)) for event in final_changes.events if event.change_type == FileChangeType.Changed
+        ]
+        deleted_paths = [
+            Path(PathUtils.uri_to_path(event.uri)) for event in final_changes.events if event.change_type == FileChangeType.Deleted
+        ]
 
-        if changes and lang_server.is_running():
-            lang_server.server.notify.did_change_watched_files({"changes": changes})
+        for target_ls in servers_to_notify:
+            target_ls.invalidate_caches_for_paths(mutated_abs_paths, dir_prefixes)
+            if changes and target_ls.is_running():
+                target_ls.server.notify.did_change_watched_files({"changes": changes})
+            if target_ls is not lang_server and target_ls.is_running():
+                for deleted_path in deleted_paths:
+                    try:
+                        target_ls.close_workspace_activation_buffer_for_path(deleted_path)
+                    except Exception:
+                        log.debug("Failed to close activation buffer on sibling LS for %s", deleted_path, exc_info=True)
+                for changed_path in changed_paths:
+                    try:
+                        target_ls.resync_open_buffer_for_path(changed_path)
+                    except Exception:
+                        log.debug("Failed to resync open buffer on sibling LS for %s", changed_path, exc_info=True)
 
-        ls_manager = getattr(self.project, "language_server_manager", None)
         if ls_manager is not None and hasattr(ls_manager, "update_file_change_baseline"):
             if poll_lock_held:
                 try:
@@ -1394,6 +1455,8 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
 
                 if old_kind == "dir" and new_norm.startswith(old_norm.rstrip(os.sep) + os.sep):
                     raise OSError(f"Cannot rename directory {old_canonical!r} into its own descendant {new_canonical!r}")
+                if old_norm.startswith(new_norm.rstrip(os.sep) + os.sep):
+                    raise OSError(f"Cannot rename descendant {old_canonical!r} into its own ancestor {new_canonical!r}")
 
                 new_kind, new_bytes, new_from_disk = _sim_get(new_canonical)
                 if new_kind != "absent":
@@ -1719,7 +1782,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                                     _verify_file_bytes(dp, Path(dp).read_bytes())
                             for dp in desc_paths:
                                 _record_initial_path(dp)
-                            _record_initial_path(target_path)
+                            target_path = _record_initial_path(target_path)
                             if op.recursive:
                                 _stage_dir_for_rollback_and_journal(target_path)
                             else:
@@ -1733,7 +1796,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                         else:
                             orig_bytes = Path(target_path).read_bytes()
                             _verify_file_bytes(target_path, orig_bytes)
-                            _record_initial_path(target_path)
+                            target_path = _record_initial_path(target_path)
                             rollback_actions.append(
                                 lambda p=target_path, b=orig_bytes: write_bytes_atomic(p, b, forbid_symlink=True)
                                 if not os.path.lexists(p)
@@ -1881,6 +1944,12 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                         # Use resolved existing parent casing + exact requested destination basename so
                         # Windows case-alias overwrites (`a.m -> b.m` over `B.m`) track BOTH `B.m` and `b.m`.
                         new_path = new_path_target
+                        old_norm_exec = os.path.normcase(os.path.normpath(old_path))
+                        new_norm_exec = os.path.normcase(os.path.normpath(new_path))
+                        if os.path.isdir(old_path) and new_norm_exec.startswith(old_norm_exec.rstrip(os.sep) + os.sep):
+                            raise OSError(f"Cannot rename directory {old_path!r} into its own descendant {new_path!r}")
+                        if old_norm_exec.startswith(new_norm_exec.rstrip(os.sep) + os.sep):
+                            raise OSError(f"Cannot rename descendant {old_path!r} into its own ancestor {new_path!r}")
                         if os.path.lexists(new_path):
                             if op.ignore_if_exists and not op.overwrite:
                                 continue

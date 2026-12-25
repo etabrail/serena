@@ -209,11 +209,14 @@ class LanguageServerManager:
 
     def _ensure_functional_ls(self, ls: SolidLanguageServer) -> SolidLanguageServer:
         with self._lock:
-            if not ls.is_running():
-                log.info(f"Language server for language {ls.ls_id} is not running; restarting ...")
-                ls = self.restart_language_server(ls.ls_id)
-            self._last_usage_times[ls.ls_id] = time.monotonic()
-            return ls
+            current = self._language_servers.get(ls.ls_id)
+            if current is None:
+                raise ValueError(f"Language server for language {ls.ls_id.get_key()} is no longer managed")
+            if not current.is_running():
+                log.info(f"Language server for language {current.ls_id} is not running; restarting ...")
+                current = self.restart_language_server(current.ls_id)
+            self._last_usage_times[current.ls_id] = time.monotonic()
+            return current
 
     @contextmanager
     def in_use(self) -> Iterator[None]:
@@ -338,9 +341,17 @@ class LanguageServerManager:
 
     def iter_language_servers(self) -> Iterator[SolidLanguageServer]:
         with self._lock:
-            servers = list(self._language_servers.values())
-        for ls in servers:
-            yield self._ensure_functional_ls(ls)
+            ls_ids = list(self._language_servers.keys())
+        for ls_id in ls_ids:
+            with self._lock:
+                current = self._language_servers.get(ls_id)
+                if current is None:
+                    continue
+                if not current.is_running():
+                    log.info(f"Language server for language {current.ls_id} is not running; restarting ...")
+                    current = self.restart_language_server(current.ls_id)
+                self._last_usage_times[current.ls_id] = time.monotonic()
+            yield current
 
     def iter_configured_language_servers(self) -> Iterator[SolidLanguageServer]:
         """
@@ -429,6 +440,13 @@ class LanguageServerManager:
         watched-file notifications on the next poll.
         """
         self._file_change_notifier.update_baseline_for_paths(abs_paths, _poll_lock_held=_poll_lock_held)
+
+    def reset_file_change_baseline(self) -> None:
+        """
+        Resets the file-change polling baseline after changing the project's active language set
+        so newly added or removed languages do not trigger spurious Created/Deleted bursts.
+        """
+        self._file_change_notifier.reset_baseline()
 
 
 @dataclass
@@ -672,6 +690,11 @@ class LanguageServerFileChangeNotifier:
         else:
             with self._poll_lock:
                 self._update_baseline_for_paths_locked(abs_paths)
+
+    def reset_baseline(self) -> None:
+        """Clear the cached file-system snapshot under ``_poll_lock`` so the next poll re-seeds cleanly."""
+        with self._poll_lock:
+            self._event_detector.reset_baseline()
 
     @staticmethod
     def _exact_case_lexists(path_obj: Path | str, *, _dir_cache: dict[str, set[str]] | None = None) -> bool:
@@ -1085,10 +1108,38 @@ class LanguageServerFileChangeNotifier:
         ]
         changes: list[FileEvent] = [{"uri": tracked.lexical_path.as_uri(), "type": change_type} for tracked, change_type in ordered_events]
         params: DidChangeWatchedFilesParams = {"changes": changes}
+        deleted_entries = [tracked for tracked, change_type in ordered_events if change_type == FileChangeType.Deleted]
         created_entries = [tracked for tracked, change_type in ordered_events if change_type == FileChangeType.Created]
         changed_entries = [tracked for tracked, change_type in ordered_events if change_type == FileChangeType.Changed]
 
         for ls in self._language_server_manager.iter_running_language_servers():
+            # invalidate cached symbols and published diagnostics for deleted or externally changed files
+            invalidated_paths: list[Path] = []
+            for tracked_item in (*deleted_entries, *changed_entries):
+                if (
+                    ls.is_path_reserved(tracked_item.resolved_path, ignore_owner=True) is True
+                    or ls.is_path_reserved(tracked_item.lexical_path, ignore_owner=True) is True
+                ):
+                    continue
+                invalidated_paths.append(tracked_item.lexical_path)
+                if tracked_item.resolved_path != tracked_item.lexical_path:
+                    invalidated_paths.append(tracked_item.resolved_path)
+            if invalidated_paths:
+                try:
+                    ls.invalidate_caches_for_paths(invalidated_paths)
+                except Exception as e:
+                    log.error("Failed to invalidate language server caches for changed/deleted files", exc_info=e)
+
+            for tracked_deleted in deleted_entries:
+                try:
+                    ls.close_workspace_activation_buffer_for_path(tracked_deleted.resolved_path)
+                except Exception as e:
+                    log.debug(
+                        "Failed to close workspace activation buffer for deleted file %r",
+                        tracked_deleted.resolved_path,
+                        exc_info=e,
+                    )
+
             # send the didChangeWatchedFiles notification to the language server
             try:
                 ls.server.notify.did_change_watched_files(params)
@@ -1168,6 +1219,9 @@ class LanguageServerFileChangeEventDetector(ABC):
         :param configured_servers: configured language servers (not restarted if idle)
         """
 
+    def reset_baseline(self) -> None:
+        """Reset any cached polling baseline."""
+
 
 class LanguageServerFileChangeEventDetectorFullTraversal(LanguageServerFileChangeEventDetector):
     """
@@ -1179,6 +1233,9 @@ class LanguageServerFileChangeEventDetectorFullTraversal(LanguageServerFileChang
         self._project = project
         self._notifier = notifier
         self._freshness_last_seen_stats: dict[str, _TrackedSourceFile] | None = None
+
+    def reset_baseline(self) -> None:
+        self._freshness_last_seen_stats = None
 
     def detect_events(self, configured_servers: Sequence[SolidLanguageServer]) -> list[tuple[_TrackedSourceFile, FileChangeType]]:
         project_root_raw = getattr(self._project, "project_root", None)

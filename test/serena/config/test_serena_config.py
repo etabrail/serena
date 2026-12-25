@@ -727,6 +727,25 @@ class TestProjectConfigYamlValidation:
         finally:
             shutil.rmtree(project_dir)
 
+    def test_async_autogenerate_persists_detected_languages(self):
+        project_dir = Path(tempfile.mkdtemp())
+        try:
+            (project_dir / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+            serena_config = create_default_serena_config()
+            config = ProjectConfig.autogenerate(
+                project_dir,
+                serena_config=serena_config,
+                save_to_disk=True,
+                interactive=False,
+                asynchronous=True,
+            )
+            config.await_asynchronous_completion()
+
+            reloaded = ProjectConfig.load(project_dir, serena_config)
+            assert LanguageServerId.PYTHON in reloaded.language_servers
+        finally:
+            shutil.rmtree(project_dir)
+
 
 class TestSerenaConfigLoadSave:
     """
@@ -876,6 +895,13 @@ class TestSerenaConfigLoadSave:
         assert any("Failed to load project configuration" in msg and str(bad_project.resolve()) in msg for msg in caplog.messages), (
             f"Expected a warning naming {bad_project.resolve()}, got: {caplog.messages}"
         )
+
+        # saving the master config must preserve unloaded entries rather than pruning them silently
+        config._save()
+        saved = load_yaml(str(self.master_config_path))
+        saved_roots = {Path(p).resolve() for p in saved["projects"]}
+        assert bad_project.resolve() in saved_roots
+        assert good_project.resolve() in saved_roots
 
     def test_alias_like_ignored_path_error_is_logged_with_hint(self, caplog):
         good_project = self._make_project_dir(

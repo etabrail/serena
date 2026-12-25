@@ -897,6 +897,10 @@ class MatlabLanguageServer(SolidLanguageServer):
                         "retryOnContentModified": [
                             "matlab/validatePlanFreshness",
                             "matlab/syncAfterWorkspaceMutation",
+                            "textDocument/diagnostic",
+                            "textDocument/prepareTypeHierarchy",
+                            "typeHierarchy/supertypes",
+                            "typeHierarchy/subtypes",
                         ],
                     },
                 },
@@ -1490,6 +1494,7 @@ class MatlabLanguageServer(SolidLanguageServer):
     def is_ignored_dirname(self, dirname: str) -> bool:
         """Define MATLAB-specific directories to ignore."""
         return super().is_ignored_dirname(dirname) or dirname in [
+            "node_modules",  # JavaScript dependencies ignored by MATLAB language server
             "slprj",  # Simulink project files
             "codegen",  # Code generation output
             "sldemo_cache",  # Simulink demo cache

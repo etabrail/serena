@@ -58,6 +58,18 @@ class FilenameMatcher:
         """
         self._file_extensions = list(self._initial_file_extensions)
 
+    def copy(self) -> "FilenameMatcher":
+        """
+        Return an independent copy of this matcher with its own extension set and shebang cache.
+        """
+        cloned = FilenameMatcher(
+            *self._file_extensions,
+            case_sensitive=self._case_sensitive,
+            shebang_interpreters=self._shebang_interpreters,
+        )
+        cloned._initial_file_extensions = list(self._initial_file_extensions)
+        return cloned
+
     @property
     def file_extensions(self) -> list[str]:
         """The file extensions currently registered with this matcher, including any added via

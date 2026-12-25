@@ -179,3 +179,33 @@ class TestSourceFileSaveIsAtomic:
             edited.set_contents("a\nb\n")
 
         assert source.read_bytes() == f"a{expected_newline}b{expected_newline}".encode()
+
+    def test_save_does_not_double_cr_for_crlf_content_in_crlf_mode(self, tmp_path):
+        source = tmp_path / "module.py"
+        source.write_bytes(b"old\r\n")
+
+        editor = self._editor(tmp_path, line_ending=LineEnding.CRLF)
+        with editor.edited_file_context("module.py") as edited:
+            edited.set_contents("a\r\nb\r\n")
+
+        assert source.read_bytes() == b"a\r\nb\r\n"
+
+
+def test_line_edits_preserve_utf8_bom_and_reject_negative_indices(file_editing_agent: SerenaAgent, tmp_path: Path) -> None:
+    source = tmp_path / "bom.py"
+    source.write_bytes("\ufefffirst = 1\nsecond = 2\n".encode())
+    edit_api = EditApi(file_editing_agent)
+
+    edit_api.insert_at_line("bom.py", 0, "# header\n")
+    assert source.read_bytes().startswith(b"\xef\xbb\xbf# header\nfirst = 1")
+
+    edit_api.replace_lines("bom.py", 0, 0, "# updated\n")
+    assert source.read_bytes().startswith(b"\xef\xbb\xbf# updated\nfirst = 1")
+
+    edit_api.delete_lines("bom.py", 0, 0)
+    assert source.read_bytes().startswith(b"\xef\xbb\xbffirst = 1")
+
+    with pytest.raises(ValueError):
+        edit_api.insert_at_line("bom.py", -1, "bad\n")
+    with pytest.raises(ValueError):
+        edit_api.delete_lines("bom.py", -1, 0)

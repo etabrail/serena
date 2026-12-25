@@ -105,6 +105,8 @@ class Project(ToStringMixin):
 
         self.language_server_manager: LanguageServerManager | None = None
         self._language_server_manager_init_error: Exception | None = None
+        self._lifecycle_lock = threading.RLock()
+        self._is_shut_down = False
         self.is_newly_created = is_newly_created
         self._agent: Optional["SerenaAgent"] = None
 
@@ -587,10 +589,13 @@ class Project(ToStringMixin):
         follow_links = self.is_trusted()
 
         if os.path.isfile(start_path):
-            if not self.is_ignored_path(start_path, ignore_non_source_files=code_files_only, is_file=True):
-                return [self.ProjectFile.from_abs_path(start_path, self)]
-            else:
+            if skip_ignored_files:
+                if not self.is_ignored_path(start_path, ignore_non_source_files=code_files_only, is_file=True):
+                    return [self.ProjectFile.from_abs_path(start_path, self)]
                 return []
+            if code_files_only and not self.language_backend.is_source_file(start_path, self):
+                return []
+            return [self.ProjectFile.from_abs_path(start_path, self)]
         else:
             # we can only apply the ignore rules if the start path is not itself ignored
             # (if the root is ignored, we return all files under it, since the caller explicitly requested them)
@@ -766,10 +771,14 @@ class Project(ToStringMixin):
                 ls_timeout = tool_timeout - 5  # the LS timeout is for a single call, it should be smaller than the tool timeout
 
             # if there is an existing instance, stop its language servers first
-            if self.language_server_manager is not None:
-                log.info("Stopping existing language server manager ...")
-                self.language_server_manager.shutdown(save_cache=True)
+            with self._lifecycle_lock:
+                if self._is_shut_down:
+                    raise RuntimeError(f"Project '{self.project_name}' has already been shut down")
+                existing_manager = self.language_server_manager
                 self.language_server_manager = None
+            if existing_manager is not None:
+                log.info("Stopping existing language server manager ...")
+                existing_manager.shutdown(save_cache=True)
 
             log.info(f"Creating language server manager for {self.project_root}")
             self._language_server_manager_init_error = None
@@ -796,10 +805,15 @@ class Project(ToStringMixin):
                 trace_lsp_communication=self.serena_config.trace_lsp_communication,
                 is_project_trusted=is_trusted,
             )
-            self.language_server_manager = LanguageServerManager.from_languages(
+            created_manager = LanguageServerManager.from_languages(
                 self.project_config.language_servers, factory, self, idle_shutdown_timeout=self._get_ls_idle_shutdown_seconds()
             )
-            return self.language_server_manager
+            with self._lifecycle_lock:
+                if self._is_shut_down:
+                    created_manager.shutdown(save_cache=False)
+                    raise RuntimeError(f"Project '{self.project_name}' was shut down while starting language servers")
+                self.language_server_manager = created_manager
+                return created_manager
         except Exception as e:
             self._language_server_manager_init_error = e
             raise
@@ -838,6 +852,7 @@ class Project(ToStringMixin):
 
         :param ls_id: the language server to add
         """
+        self.project_config.await_asynchronous_completion()
         if ls_id in self.project_config.language_servers:
             log.info(f"Language server {ls_id.get_key()} is already present in the project configuration.")
             return
@@ -849,9 +864,11 @@ class Project(ToStringMixin):
             log.info("Adding and starting the language server '%s' ...", ls_id.get_key())
             self.language_server_manager.add_language_server(ls_id)
 
-        # update the project configuration
+        # update the project configuration and re-baseline file-change polling for the expanded language set
         self.project_config.language_servers.append(ls_id)
         self.save_config()
+        if self.language_server_manager is not None:
+            self.language_server_manager.reset_file_change_baseline()
 
     def remove_language_server(self, ls_id: LanguageServerIdLike) -> None:
         """
@@ -861,6 +878,7 @@ class Project(ToStringMixin):
 
         :param ls_id: the language server to remove
         """
+        self.project_config.await_asynchronous_completion()
         if ls_id not in self.project_config.language_servers:
             log.info(f"Language {ls_id.get_key()} is not present in the project configuration.")
             return
@@ -868,12 +886,13 @@ class Project(ToStringMixin):
         self.project_config.language_servers.remove(ls_id)
         self.save_config()
 
-        # stop the language server (if the LS manager is active)
+        # stop the language server (if the LS manager is active) and re-baseline file-change polling
         if self.language_server_manager is None:
             log.info("Language server manager is not active; skipping language server shutdown for the removed language.")
         else:
             log.info("Removing and stopping the language server for language %s ...", ls_id.get_key())
             self.language_server_manager.remove_language_server(ls_id)
+            self.language_server_manager.reset_file_change_baseline()
 
     def ls_sync_file_system_changes(self) -> int:
         """
@@ -889,9 +908,12 @@ class Project(ToStringMixin):
 
         :param timeout: the timeout, in seconds
         """
-        # clean up internal resources
-        if self.language_server_manager is not None:
-            self.language_server_manager.shutdown(save_cache=True, timeout=timeout)
+        # mark shut down atomically so concurrent language-server startup cleans up immediately
+        with self._lifecycle_lock:
+            self._is_shut_down = True
+            ls_manager = self.language_server_manager
             self.language_server_manager = None
+        if ls_manager is not None:
+            ls_manager.shutdown(save_cache=True, timeout=timeout)
         # trigger additional backend-specific shutdown
         self.language_backend.shutdown_active_project(self, timeout=timeout)

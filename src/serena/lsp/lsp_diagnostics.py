@@ -68,10 +68,6 @@ class PublishedDiagnosticsSnapshot:
             except Exception:
                 continue
 
-            generation_by_after_path[edited_file_path.after_relative_path] = language_server.get_published_diagnostics_generation(
-                edited_file_path.after_relative_path
-            )
-
             if language_server.is_pull_diagnostics_authoritative():
                 cached_diagnostics = None
             else:
@@ -90,6 +86,11 @@ class PublishedDiagnosticsSnapshot:
             warning_identities_by_before_path[edited_file_path.before_relative_path] = {
                 DiagnosticIdentity.from_diagnostic(diagnostic) for diagnostic in cached_diagnostics or []
             }
+
+            # capture generation after any baseline request so pre-edit publications are not treated as post-edit
+            generation_by_after_path[edited_file_path.after_relative_path] = language_server.get_published_diagnostics_generation(
+                edited_file_path.after_relative_path
+            )
 
         self.generation_by_after_path = generation_by_after_path
         self.warning_identities_by_before_path = warning_identities_by_before_path
@@ -232,7 +233,7 @@ class DiagnosticsContext:
     DIAGNOSTICS_KEY = "diagnostics[warning-or-higher]"
 
     def __init__(self, agent: "SerenaAgent", *edited_relative_paths: str, enable: bool = ENABLE_DIAGNOSTICS_DEFAULT) -> None:
-        self._is_diagnostics_enabled = enable and agent.get_language_backend()
+        self._is_diagnostics_enabled = enable and agent.get_language_backend().is_lsp()
         self._edited_files = [EditedFilePath(path, path) for path in edited_relative_paths]
         self._before_edit_diagnostics_snapshot: PublishedDiagnosticsSnapshot | None = None
         self._symbol_retriever: Optional["LanguageServerSymbolRetriever"] | None = None

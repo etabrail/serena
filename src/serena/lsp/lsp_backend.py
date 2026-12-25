@@ -64,6 +64,17 @@ class LSPLanguageBackend(LanguageBackend):
     def is_source_file(self, abs_path: str, project: "Project") -> bool:
         # `abs_path` is a path to an existing file, so the path-aware question is the one to ask:
         # it decides an extensionless script by its shebang line, which the name alone cannot.
+        ls_manager = project.language_server_manager
+        if ls_manager is not None:
+            configured_servers = list(ls_manager.iter_configured_language_servers())
+            if any(ls.get_source_fn_matcher().is_relevant_file(abs_path) for ls in configured_servers):
+                return True
+            covered_ids = {ls.ls_id for ls in configured_servers}
+            return any(
+                language.get_source_fn_matcher().is_relevant_file(abs_path)
+                for language in project.project_config.language_servers
+                if language not in covered_ids
+            )
         return any(language.get_source_fn_matcher().is_relevant_file(abs_path) for language in project.project_config.language_servers)
 
     @override

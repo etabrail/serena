@@ -299,6 +299,10 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
     # internal fields which are not mapped to/from the configuration file (must start with "_")
     _local_override_keys: list[str] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        self._async_completion_event: threading.Event | None = None
+        self._async_completion_error: BaseException | None = None
+
     # class-level members
     SERENA_PROJECT_FILE = "project.yml"
     SERENA_LOCAL_PROJECT_FILE = "project.local.yml"
@@ -308,11 +312,6 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
     """
     the comment normalisation strategy to use when loading/saving project configuration files.
     The template file must match this configuration (i.e. it must use leading comments if this is set to LEADING).
-    """
-    _async_completion_events = {}
-    """
-    maps the object id of a ProjectConfig instance to an event which is set when the asynchronous auto-generation of 
-    the configuration is complete (if applicable).
     """
     _save_lock = threading.Lock()
 
@@ -432,20 +431,19 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
             if save_to_disk:
                 cls._assert_untrusted_config_path_safe(Path(project_root), project_yml_path, is_trusted=is_trusted)
                 log.info("Saving project configuration to %s", project_yml_path)
-                with cls._save_lock:
+                os.makedirs(os.path.dirname(project_yml_path) or ".", exist_ok=True)
+                with cls._save_lock, FileLock(project_yml_path + ".lock"):
                     save_yaml(project_yml_path, config_with_comments)
-                project_local_yml_path = os.path.join(os.path.dirname(project_yml_path), cls.SERENA_LOCAL_PROJECT_FILE)
-                cls._assert_untrusted_config_path_safe(Path(project_root), project_local_yml_path, is_trusted=is_trusted)
-                if not is_trusted:
-                    from serena.util.file_system import write_bytes_atomic
+                    project_local_yml_path = os.path.join(os.path.dirname(project_yml_path), cls.SERENA_LOCAL_PROJECT_FILE)
+                    cls._assert_untrusted_config_path_safe(Path(project_root), project_local_yml_path, is_trusted=is_trusted)
+                    if not os.path.exists(project_local_yml_path):
+                        from serena.util.file_system import write_bytes_atomic
 
-                    write_bytes_atomic(
-                        project_local_yml_path,
-                        Path(PROJECT_LOCAL_TEMPLATE_FILE).read_bytes(),
-                        forbid_symlink=True,
-                    )
-                else:
-                    shutil.copy(PROJECT_LOCAL_TEMPLATE_FILE, project_local_yml_path)
+                        write_bytes_atomic(
+                            project_local_yml_path,
+                            Path(PROJECT_LOCAL_TEMPLATE_FILE).read_bytes(),
+                            forbid_symlink=not is_trusted,
+                        )
 
             project_config = cls._from_dict(config_with_comments, local_override_keys=[])
 
@@ -453,7 +451,7 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
             # and set an event which can be awaited to ensure that the configuration is complete
             if use_asynchronous_language_determination:
                 event = threading.Event()
-                project_config._async_completion_events[id(project_config)] = event
+                project_config._async_completion_event = event
 
                 def async_language_determination():
                     try:
@@ -463,6 +461,9 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
                             )
                             if save_to_disk:
                                 project_config.save(project_yml_path)
+                    except BaseException as exc:
+                        project_config._async_completion_error = exc
+                        log.error("Asynchronous language determination failed for %s: %s", project_root, exc, exc_info=exc)
                     finally:
                         event.set()
 
@@ -476,7 +477,7 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         that, in particular, the list of programming languages is complete, which may be determined asynchronously
         when first creating the project configuration.
         """
-        event = ProjectConfig._async_completion_events.get(id(self))
+        event = self._async_completion_event
         if event is None:
             return
         if not event.is_set():
@@ -657,13 +658,12 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         """
         :return: a yaml-serializable dictionary representation of this configuration
         """
-        d = dataclasses.asdict(self)
-
-        # drop internal fields starting with underscore
-        keys = list(d.keys())
-        for k in keys:
-            if k.startswith("_"):
-                del d[k]
+        d = {
+            f.name: dataclasses.asdict(value) if dataclasses.is_dataclass(value) and not isinstance(value, type) else deepcopy(value)
+            for f in dataclasses.fields(self)
+            if not f.name.startswith("_")
+            for value in (getattr(self, f.name),)
+        }
 
         # map fields using non-primitive types to a YAML-compatible representation
         d["language_servers"] = [lang.get_key() for lang in self.language_servers]
@@ -774,7 +774,8 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         config_path = project_yml_path
         log.info("Saving updated project configuration to %s", config_path)
 
-        with self._save_lock:
+        os.makedirs(os.path.dirname(config_path) or ".", exist_ok=True)
+        with self._save_lock, FileLock(config_path + ".lock"):
             # get the current configuration as a dictionary
             cur_dict = self._to_yaml_dict()
 
@@ -991,6 +992,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
     _loaded_commented_yaml: CommentedMap | None = None
     _config_file_path: str | None = None
+    _unloaded_project_paths: list[str] = field(default_factory=list, init=False, repr=False, compare=False)
     """
     the path to the configuration file to which updates of the configuration shall be saved;
     if None, the configuration is not saved to disk
@@ -1063,12 +1065,19 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         return config_path
 
     @classmethod
-    def from_config_file(cls, generate_if_missing: bool = True) -> "SerenaConfig":
+    def from_config_file(cls, generate_if_missing: bool = True, *, _lock_held: bool = False) -> "SerenaConfig":
         """
         Static constructor to create SerenaConfig from the configuration file
         """
         config_file_path = cls._determine_config_file_path()
+        if not _lock_held:
+            os.makedirs(os.path.dirname(config_file_path) or ".", exist_ok=True)
+            with FileLock(config_file_path + ".lock"):
+                return cls._from_config_file_locked(config_file_path, generate_if_missing=generate_if_missing)
+        return cls._from_config_file_locked(config_file_path, generate_if_missing=generate_if_missing)
 
+    @classmethod
+    def _from_config_file_locked(cls, config_file_path: str, *, generate_if_missing: bool = True) -> "SerenaConfig":
         # create the configuration file from the template if necessary
         if not os.path.exists(config_file_path):
             if not generate_if_missing:
@@ -1114,24 +1123,30 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
             instance.auth_secret = str(uuid4())
             num_migrations += 1
 
-        # read projects
+        # read projects, retaining entries that are temporarily inaccessible or fail to parse so later saves do not delete them
         if "projects" not in loaded_commented_yaml:
             raise SerenaConfigError("`projects` key not found in Serena configuration. Please update your `serena_config.yml` file.")
         instance.projects = []
-        for path in loaded_commented_yaml["projects"] or []:
-            path = Path(path).resolve()
+        instance._unloaded_project_paths = []
+        for raw_path in loaded_commented_yaml["projects"] or []:
+            raw_path_str = str(raw_path)
             try:
+                path = Path(raw_path_str).resolve()
                 path_exists = path.exists()
             except OSError as e:
-                log.warning(f"Project path {path} is not accessible ({e}), skipping.")
+                log.warning(f"Project path {raw_path_str} is not accessible ({e}), skipping.")
+                instance._unloaded_project_paths.append(raw_path_str)
                 continue
             if not path_exists or (path.is_dir() and not os.path.isfile(instance.get_project_yml_location(str(path)))):
                 log.warning(f"Project path {path} does not exist or no associated project configuration file found, skipping.")
+                instance._unloaded_project_paths.append(raw_path_str)
                 continue
             if path.is_file():
-                path = cls._migrate_out_of_project_config_file(path)
-                if path is None:
+                migrated_path = cls._migrate_out_of_project_config_file(path)
+                if migrated_path is None:
+                    instance._unloaded_project_paths.append(raw_path_str)
                     continue
+                path = migrated_path
                 num_migrations += 1
             try:
                 project_config = ProjectConfig.load(path, serena_config=instance)  # instance is sufficiently populated
@@ -1144,6 +1159,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
                     path,
                     e,
                 )
+                instance._unloaded_project_paths.append(raw_path_str)
                 continue
             project = RegisteredProject(
                 project_root=str(path),
@@ -1247,10 +1263,13 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         :param builtin_language_backend: the language backend to use
         :return: the created SerenaConfig instance
         """
-        config = cls.from_config_file()
-        config.language_backend = builtin_language_backend.get_instance()
-        config._save()
-        return config
+        config_file_path = cls._determine_config_file_path()
+        os.makedirs(os.path.dirname(config_file_path) or ".", exist_ok=True)
+        with FileLock(config_file_path + ".lock"):
+            config = cls.from_config_file(_lock_held=True)
+            config.language_backend = builtin_language_backend.get_instance()
+            config._save()
+            return config
 
     def with_headless_mode_overrides(self) -> "SerenaConfig":
         """
@@ -1399,7 +1418,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         # persist against the latest disk configuration under the shared file lock
         if self.config_file_path is not None:
             with FileLock(self.config_file_path + ".lock"):
-                persisted = SerenaConfig.from_config_file()
+                persisted = SerenaConfig.from_config_file(_lock_held=True)
                 persisted.web_dashboard_open_on_launch = value
                 persisted._save()
 
@@ -1424,7 +1443,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
             return
 
         with FileLock(self.config_file_path + ".lock"):
-            persisted = SerenaConfig.from_config_file()
+            persisted = SerenaConfig.from_config_file(_lock_held=True)
             current_projects_by_path = {str(project.project_root): project for project in self.projects}
             current_paths = set(current_projects_by_path)
             removed_paths = self._projects_at_load - current_paths
@@ -1465,8 +1484,8 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         for field_name in self._iter_config_file_mapped_fields_without_type_conversion():
             commented_yaml[field_name] = getattr(self, field_name)
 
-        # convert project objects into list of paths
-        commented_yaml["projects"] = sorted({str(project.project_root) for project in self.projects})
+        # convert project objects into list of paths, preserving unloaded/inaccessible entries
+        commented_yaml["projects"] = sorted({str(project.project_root) for project in self.projects} | set(self._unloaded_project_paths))
 
         # convert language backend to string
         commented_yaml["language_backend"] = self.language_backend.get_key()

@@ -14,6 +14,7 @@ import threading
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -47,7 +48,7 @@ from serena.config.serena_config import (
 from serena.dashboard.dashboard_api import SerenaDashboardAPI
 from serena.dashboard.dashboard_tray_manager import SerenaDashboardTrayManager
 from serena.dashboard.dashboard_viewer import SerenaDashboardViewer, open_url_in_browser
-from serena.language_backend import BuiltinLanguageBackend, LanguageBackend
+from serena.language_backend import LanguageBackend
 from serena.ls_manager import LanguageServerManager
 from serena.memories.memory_manager import MemoryManager
 from serena.project import Project
@@ -949,8 +950,9 @@ class SerenaAgent:
         return self._task_executor.get_last_executed_task()
 
     def get_language_server_manager(self) -> LanguageServerManager | None:
-        if self._active_project is not None:
-            return self._active_project.language_server_manager
+        active_project = self.get_active_project()
+        if active_project is not None:
+            return active_project.language_server_manager
         return None
 
     def get_language_server_manager_or_raise(self) -> LanguageServerManager:
@@ -1032,6 +1034,9 @@ class SerenaAgent:
         """
         :return: the active project or None if no project is active
         """
+        overrides = _ACTIVE_PROJECT_OVERRIDES.get()
+        if overrides is not None and id(self) in overrides:
+            return overrides[id(self)]
         return self._active_project
 
     def get_active_project_or_raise(self) -> Project:
@@ -1217,8 +1222,9 @@ class SerenaAgent:
         """
         :return: the memory manager for the active project (if any) or a global memory manager if no project is active
         """
-        if self._active_project is not None:
-            return self._active_project.memory_manager
+        active_project = self.get_active_project()
+        if active_project is not None:
+            return active_project.memory_manager
         else:
             return self._create_global_memory_manager()
 
@@ -1582,7 +1588,7 @@ class SerenaAgent:
         """
         :return: whether this agent uses language server-based code analysis
         """
-        return self._language_backend == BuiltinLanguageBackend.LSP
+        return self._language_backend.is_lsp()
 
     def _activate_project(self, project: Project, update_active_modes: bool = True, update_active_tools: bool = True) -> bool:
         """
@@ -1641,8 +1647,16 @@ class SerenaAgent:
                 self._update_active_tools()
 
         def init_project_services() -> None:
+            with self._prompt_lock:
+                if self._active_project is not project:
+                    return
+                backend = self._language_backend
             self._run_project_activation_command(project)
-            self._language_backend.init_active_project(self)
+            with self._prompt_lock:
+                if self._active_project is not project:
+                    return
+            with self.active_project_context(project):
+                backend.init_active_project(self)
 
         # initialise the project's language backend in the background
         self.issue_task(init_project_services)
@@ -1726,13 +1740,15 @@ class SerenaAgent:
         """
         :return: the list of names of the active tools for the current project, sorted alphabetically
         """
-        with self._prompt_lock:
-            return self._active_tools.tool_names
+        return self.get_active_tools().tool_names
 
     def get_active_tools(self) -> AvailableTools:
         """
         :return: the set of active tools
         """
+        overrides = _ACTIVE_TOOLS_OVERRIDES.get()
+        if overrides is not None and id(self) in overrides:
+            return overrides[id(self)]
         with self._prompt_lock:
             return self._active_tools
 
@@ -1744,8 +1760,8 @@ class SerenaAgent:
         :param tool_class: the tool class
         :return: whether the function is available
         """
+        is_active_tool = self.get_active_tools().contains_tool_class(tool_class)
         with self._prompt_lock:
-            is_active_tool = self._active_tools.contains_tool_class(tool_class)
             if self._agent_interface == AgentInterface.TOOLS:
                 return is_active_tool
             elif self._agent_interface == AgentInterface.REPL:
@@ -1883,13 +1899,38 @@ class SerenaAgent:
     @contextmanager
     def active_project_context(self, project: Project) -> Iterator[None]:
         """
-        Context manager for temporarily setting/overriding the active project
+        Context manager for temporarily setting/overriding the active project in the current
+        execution context (and any tasks spawned from it via :class:`TaskExecutor`), isolating
+        concurrent or timed-out requests from mutating another request's project binding.
 
         :param project: the project to be active
         """
-        original_project = self._active_project
-        self._active_project = project
+        prev = _ACTIVE_PROJECT_OVERRIDES.get()
+        updated = dict(prev) if prev is not None else {}
+        updated[id(self)] = project
+        token = _ACTIVE_PROJECT_OVERRIDES.set(updated)
         try:
             yield
         finally:
-            self._active_project = original_project
+            _ACTIVE_PROJECT_OVERRIDES.reset(token)
+
+    @contextmanager
+    def active_toolset_context(self, tool_set: ToolSet) -> Iterator[None]:
+        """
+        Context manager for temporarily overriding the active tool set in the current execution
+        context (and any tasks spawned from it via :class:`TaskExecutor`).
+
+        :param tool_set: the effective tool set to activate for this context
+        """
+        prev = _ACTIVE_TOOLS_OVERRIDES.get()
+        updated = dict(prev) if prev is not None else {}
+        updated[id(self)] = tool_set.to_available_tools(self._all_tools)
+        token = _ACTIVE_TOOLS_OVERRIDES.set(updated)
+        try:
+            yield
+        finally:
+            _ACTIVE_TOOLS_OVERRIDES.reset(token)
+
+
+_ACTIVE_PROJECT_OVERRIDES: ContextVar[dict[int, Project] | None] = ContextVar("serena_active_project_overrides", default=None)
+_ACTIVE_TOOLS_OVERRIDES: ContextVar[dict[int, AvailableTools] | None] = ContextVar("serena_active_tools_overrides", default=None)

@@ -3,7 +3,6 @@
 import logging
 import os
 import re
-import shutil
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Literal
@@ -281,10 +280,11 @@ class MemoryManager:
         self._check_not_ignored(name)
         self._check_write_access(name, is_tool_context)
         memory_file_path.parent.mkdir(parents=True, exist_ok=True)
+        normalized_content = content.replace("\r\n", "\n")
         if not self._is_global(name) and not self._is_trusted:
-            write_bytes_atomic(str(memory_file_path), content.encode(self._encoding), forbid_symlink=True)
+            write_bytes_atomic(str(memory_file_path), normalized_content.encode(self._encoding), forbid_symlink=True)
         else:
-            write_file_atomic(str(memory_file_path), content, encoding=self._encoding)
+            write_file_atomic(str(memory_file_path), normalized_content, encoding=self._encoding)
         return f"Memory {name} written."
 
     class MemoriesList:
@@ -318,41 +318,38 @@ class MemoryManager:
 
     @staticmethod
     def _iter_memory_files(search_dir: Path, *, follow_symlinks: bool = True) -> Iterator[Path]:
-        """Yields every ``*.md`` file under ``search_dir`` with cycle protection and optional symlink refusal."""
-        visited_dirs: set[tuple[int, int]] = set()
-        try:
-            root_st = os.stat(search_dir)
-            if root_st.st_ino != 0:
-                visited_dirs.add((root_st.st_dev, root_st.st_ino))
-        except OSError:
-            return
+        """Yields every ``*.md`` file under ``search_dir`` with per-branch cycle protection and optional symlink refusal."""
 
-        for root, dirs, files in os.walk(search_dir, followlinks=follow_symlinks):
-            if not follow_symlinks:
-                dirs[:] = [d for d in dirs if not is_symlink_or_junction(os.path.join(root, d))]
-            else:
-                kept_dirs: list[str] = []
-                for d in dirs:
-                    d_path = os.path.join(root, d)
-                    try:
-                        st = os.stat(d_path)
-                    except OSError:
-                        continue
-                    dir_id = (st.st_dev, st.st_ino)
-                    if st.st_ino != 0 and dir_id in visited_dirs:
-                        continue
-                    if st.st_ino != 0:
-                        visited_dirs.add(dir_id)
-                    kept_dirs.append(d)
-                dirs[:] = kept_dirs
+        def _walk(current_dir: Path, ancestors: frozenset[str]) -> Iterator[Path]:
+            real_dir = os.path.normcase(os.path.realpath(current_dir))
+            if real_dir in ancestors:
+                return
+            next_ancestors = ancestors | {real_dir}
+            try:
+                with os.scandir(current_dir) as it:
+                    entries = list(it)
+            except OSError:
+                return
 
-            for filename in files:
-                if not filename.endswith(".md"):
+            # traverse non-symlink directories before symlinked aliases
+            subdirs: list[os.DirEntry[str]] = []
+            for entry in entries:
+                if not follow_symlinks and is_symlink_or_junction(entry):
                     continue
-                file_path = Path(root) / filename
-                if not follow_symlinks and is_symlink_or_junction(file_path):
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=follow_symlinks)
+                except OSError:
                     continue
-                yield file_path
+                if is_dir:
+                    subdirs.append(entry)
+                elif entry.name.endswith(".md"):
+                    yield Path(entry.path)
+
+            subdirs.sort(key=lambda e: (is_symlink_or_junction(e), e.name))
+            for subdir in subdirs:
+                yield from _walk(Path(subdir.path), next_ancestors)
+
+        yield from _walk(search_dir, frozenset())
 
     def _resolve_topic_dir(self, base_dir: Path, topic: str, *, forbid_symlinks: bool) -> Path:
         clean_topic = topic.replace("\\", "/").strip("/")
@@ -456,13 +453,98 @@ class MemoryManager:
 
         if not old_path.exists():
             raise FileNotFoundError(f"Memory {old_name} not found.")
+
+        is_case_only_rename = False
         if new_path.exists():
-            raise FileExistsError(f"Memory {new_name} already exists.")
+            try:
+                is_case_only_rename = os.path.samefile(old_path, new_path) and str(old_path) != str(new_path)
+            except OSError:
+                is_case_only_rename = False
+            if not is_case_only_rename:
+                raise FileExistsError(f"Memory {new_name} already exists.")
 
         new_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(old_path, new_path)
+        if is_case_only_rename:
+            # perform two-step rename via a unique sibling name so case-insensitive filesystems update casing
+            tmp_sibling = old_path.with_name(f".{old_path.name}.{os.getpid()}.{id(self)}.rename.tmp")
+            os.rename(old_path, tmp_sibling)
+            try:
+                os.rename(tmp_sibling, new_path)
+            except BaseException:
+                if tmp_sibling.exists() and not old_path.exists():
+                    try:
+                        os.rename(tmp_sibling, old_path)
+                    except OSError:
+                        pass
+                raise
+        else:
+            self._move_file_exclusively(old_path, new_path, new_name)
 
         return f"Memory renamed from {old_name} to {new_name}."
+
+    @staticmethod
+    def _move_file_exclusively(old_path: Path, new_path: Path, new_name: str) -> None:
+        """Move ``old_path`` to ``new_path`` without overwriting an existing destination or leaving partial copies."""
+        # attempt atomic same-filesystem exclusive link+unlink on POSIX
+        if os.name == "posix":
+            try:
+                os.link(old_path, new_path)
+            except FileExistsError as exc:
+                raise FileExistsError(f"Memory {new_name} already exists.") from exc
+            except OSError:
+                pass
+            else:
+                try:
+                    old_path.unlink()
+                except BaseException:
+                    try:
+                        new_path.unlink()
+                    except OSError:
+                        pass
+                    raise
+                return
+
+        # try direct same-filesystem rename when destination does not exist; fall back to atomic cross-FS copy
+        if new_path.exists():
+            raise FileExistsError(f"Memory {new_name} already exists.")
+        try:
+            os.rename(old_path, new_path)
+            return
+        except FileExistsError as exc:
+            raise FileExistsError(f"Memory {new_name} already exists.") from exc
+        except OSError:
+            pass
+
+        # cross-filesystem fallback: write full bytes + fsync into destination dir before exclusive move
+        import tempfile
+
+        raw_bytes = old_path.read_bytes()
+        fd, tmp_name = tempfile.mkstemp(dir=str(new_path.parent), prefix=new_path.name + ".", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw_bytes)
+                f.flush()
+                os.fsync(f.fileno())
+            if new_path.exists():
+                raise FileExistsError(f"Memory {new_name} already exists.")
+            os.rename(tmp_path, new_path)
+        except BaseException:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
+        try:
+            old_path.unlink()
+        except BaseException:
+            try:
+                if new_path.exists():
+                    new_path.unlink()
+            except OSError:
+                pass
+            raise
 
     def rename_memory_and_propagate_references(self, old_name: str, new_name: str, is_tool_context: bool) -> tuple[str, int]:
         """
@@ -481,22 +563,41 @@ class MemoryManager:
         :return: a tuple of (rename message returned by :meth:`move_memory`, total number of
             ``mem:`` reference occurrences rewritten in those memories).
         """
-        renaming_message = self.move_memory(old_name, new_name, is_tool_context=is_tool_context)
-
-        # propagate the reference, enumerating after the move such that the renamed memory
-        # itself is covered; the read-only memories are excluded in a tool context because
-        # writing to one would raise after the move was already applied, leaving the memory
-        # graph half-updated
+        # pre-validate all readable memories and compute planned updates before mutating disk
+        sanitized_old = self._sanitize_name(old_name)
+        sanitized_new = self._sanitize_name(new_name)
         memories_list = self.list_memories()
-        target_names = sorted(memories_list.memories) if is_tool_context else memories_list.get_full_list()
+        pre_target_names = sorted(memories_list.memories) if is_tool_context else memories_list.get_full_list()
 
-        total_updates = 0
-        for memory_name in target_names:
+        planned_updates: list[tuple[str, str, str, int]] = []
+        for memory_name in pre_target_names:
             content = self.load_memory(memory_name)
             updated_content, n_replacements = self.rename_references_to_memory(content, old_name, new_name)
             if n_replacements > 0:
-                self.save_memory(memory_name, updated_content, is_tool_context=is_tool_context)
+                target_name = sanitized_new if memory_name == sanitized_old else memory_name
+                planned_updates.append((target_name, content, updated_content, n_replacements))
+
+        renaming_message = self.move_memory(old_name, new_name, is_tool_context=is_tool_context)
+
+        written_backups: list[tuple[str, str]] = []
+        total_updates = 0
+        try:
+            for target_name, original_content, updated_content, n_replacements in planned_updates:
+                self.save_memory(target_name, updated_content, is_tool_context=is_tool_context)
+                written_backups.append((target_name, original_content))
                 total_updates += n_replacements
+        except BaseException:
+            # restore already-rewritten memories and reverse the rename on mid-batch failure
+            for target_name, original_content in reversed(written_backups):
+                try:
+                    self.save_memory(target_name, original_content, is_tool_context=is_tool_context)
+                except Exception:
+                    log.exception("Failed to roll back memory '%s' after propagation failure", target_name)
+            try:
+                self.move_memory(new_name, old_name, is_tool_context=is_tool_context)
+            except Exception:
+                log.exception("Failed to roll back memory rename '%s' -> '%s'", new_name, old_name)
+            raise
         return renaming_message, total_updates
 
     def edit_memory(
@@ -530,7 +631,7 @@ class MemoryManager:
             original_content = f.read()
             newline = f.newlines if isinstance(f.newlines, str) else None
         replacer = ContentReplacer(mode=mode, allow_multiple_occurrences=allow_multiple_occurrences, regex_multiline=regex_multiline)
-        updated_content = replacer.replace(original_content, needle, repl)
+        updated_content = replacer.replace(original_content, needle, repl).replace("\r\n", "\n")
         if not self._is_global(name) and not self._is_trusted:
             effective_newline = newline if newline is not None else os.linesep
             serialized = updated_content.replace("\n", effective_newline) if effective_newline != "\n" else updated_content

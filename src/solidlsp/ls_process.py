@@ -580,7 +580,7 @@ class LanguageServerInterface(ABC):
 
         with self._response_handlers_lock:
             if self._transport_closed:
-                raise LanguageServerTerminatedException("Language server transport is closed", self.ls_id)
+                return Request.Result(error=LanguageServerTerminatedException("Language server transport is closed", self.ls_id))
             self._pending_requests[request_id] = request
 
         reg_id: int | None = None
@@ -796,7 +796,7 @@ class StdioLanguageServer(LanguageServerInterface):
         self._stderr_thread: threading.Thread | None = None
 
     def is_running(self) -> bool:
-        return self._process is not None and self._process.poll() is None
+        return self._process is not None and self._process.poll() is None and not self._transport_closed
 
     def _start(self) -> None:
         log.info("Starting language server process via command: %s", self._process_launch_info.cmd)
@@ -1037,7 +1037,7 @@ class TCPLanguageServer(LanguageServerInterface):
         self._write_lock = threading.Lock()
 
     def is_running(self) -> bool:
-        return self._sock is not None
+        return self._sock is not None and not self._transport_closed
 
     def _start(self) -> None:
         deadline = time.monotonic() + self._connection_info.connection_timeout

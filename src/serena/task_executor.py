@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import concurrent.futures
+import contextvars
 import threading
 import time
 from collections.abc import Callable
@@ -48,6 +49,7 @@ class TaskExecutor:
             self.logged = logged
             self.timeout = timeout
             self._function = function
+            self._context = contextvars.copy_context()
             self._cancel_token = RequestCancellationToken()
             self._thread: Thread | None = None
 
@@ -69,11 +71,15 @@ class TaskExecutor:
                         if self.logged:
                             log.info(f"Task {self.name} was already completed/cancelled; skipping execution")
                         return
-                    with request_cancellation_scope(self._cancel_token):
-                        with LogTime(self.name, logger=log, enabled=self.logged):
-                            result = self._function()
-                            if not self.future.done():
-                                self.future.set_result(result)
+
+                    def _run_in_context() -> T:
+                        with request_cancellation_scope(self._cancel_token):
+                            with LogTime(self.name, logger=log, enabled=self.logged):
+                                return self._function()
+
+                    result = self._context.run(_run_in_context)
+                    if not self.future.done():
+                        self.future.set_result(result)
                 except RequestCancelledError:
                     if not self.future.done():
                         self.future.cancel()

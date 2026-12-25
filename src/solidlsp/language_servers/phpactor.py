@@ -149,7 +149,7 @@ class PhpactorServer(SolidLanguageServer):
         # extending Serena's source matcher with project-specific PHP extensions
         file_filter = self._custom_settings.get("file_filter")
         if file_filter:
-            self.ls_id.get_source_fn_matcher().add_extensions(*file_filter)
+            self.get_source_fn_matcher().add_extensions(*file_filter)
 
         # tracking the workspace indexing that Phpactor reports as work-done progress
         self._progress_lock = threading.Lock()
@@ -168,7 +168,7 @@ class PhpactorServer(SolidLanguageServer):
         # treats as PHP (the defaults plus any configured via `file_filter`)
         indexed_extensions = list(
             dict.fromkeys(
-                [*PHPACTOR_DEFAULT_INDEXED_EXTENSIONS, *(ext.lstrip(".") for ext in self.ls_id.get_source_fn_matcher().file_extensions)]
+                [*PHPACTOR_DEFAULT_INDEXED_EXTENSIONS, *(ext.lstrip(".") for ext in self.get_source_fn_matcher().file_extensions)]
             )
         )
 

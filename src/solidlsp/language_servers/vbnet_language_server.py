@@ -519,8 +519,14 @@ class VBNetLanguageServer(SolidLanguageServer):
             log.warning("Timeout waiting for indexing to complete, proceeding anyway")
 
     def _force_pull_diagnostics(self, init_response: dict | InitializeResult) -> None:
-        capabilities = init_response.get("capabilities", {})
-        diagnostic_provider: Any = capabilities.get("diagnosticProvider", {})
+        raw_capabilities = init_response.get("capabilities")
+        if not isinstance(raw_capabilities, dict):
+            return
+        capabilities: dict[str, Any] = cast(dict[str, Any], raw_capabilities)
+        diagnostic_provider: Any = capabilities.get("diagnosticProvider")
+        if diagnostic_provider is None:
+            diagnostic_provider = {}
+            capabilities["diagnosticProvider"] = diagnostic_provider
 
         if isinstance(diagnostic_provider, dict):
             diagnostic_provider.update(
@@ -530,6 +536,7 @@ class VBNetLanguageServer(SolidLanguageServer):
                     "workspaceDiagnostics": True,
                 }
             )
+            self.server.server_capabilities = dict(capabilities)
             log.debug("Applied diagnostic capabilities hack for better VB.NET diagnostics")
 
     def _open_solution_and_projects(self) -> None:

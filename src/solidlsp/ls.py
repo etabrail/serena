@@ -1186,6 +1186,8 @@ class LSPFileBuffer:
         ref_count: int,
         language_server: "SolidLanguageServer",
         open_in_ls: bool = True,
+        *,
+        is_workspace_activation_buffer: bool = False,
     ) -> None:
         self.abs_path = abs_path
         self.language_server = language_server
@@ -1199,6 +1201,9 @@ class LSPFileBuffer:
         self.encoding = encoding
         self._content_hash: str | None = None
         self._is_open_in_ls = False
+        self._is_dirty_in_memory = False
+        self._needs_ls_sync = False
+        self._is_workspace_activation_buffer = is_workspace_activation_buffer
         if open_in_ls:
             self._open_in_ls()
 
@@ -1228,12 +1233,14 @@ class LSPFileBuffer:
                 }
             )
             self._is_open_in_ls = True
-            self._read_file_stat_passed_to_ls = read_stat
+            self._needs_ls_sync = False
+            if not self._is_dirty_in_memory:
+                self._read_file_stat_passed_to_ls = read_stat
         else:
             # file already open: check if contents have changed and notify if so
             current_contents = self.contents
             read_stat = self._read_file_stat
-            if read_stat != self._read_file_stat_passed_to_ls:
+            if self._needs_ls_sync or (not self._is_dirty_in_memory and read_stat != self._read_file_stat_passed_to_ls):
                 # A VersionedTextDocumentIdentifier's version must increase after each change,
                 # like the range-based didChange notifications sent for edits do. Reusing the
                 # previous number makes diagnostics/resolve data for the old and the new text
@@ -1253,7 +1260,9 @@ class LSPFileBuffer:
                     }
                 )
                 self.version = next_version
-                self._read_file_stat_passed_to_ls = read_stat
+                self._needs_ls_sync = False
+                if not self._is_dirty_in_memory:
+                    self._read_file_stat_passed_to_ls = read_stat
 
     def close(self) -> None:
         if self._is_open_in_ls:
@@ -1284,9 +1293,12 @@ class LSPFileBuffer:
         Invalidates cached data (file contents, hash) if the file's ``(st_mtime_ns, st_size)``
         signature changed since it was last read (including reverted mtimes and same-mtime size
         changes; equal-mtime, equal-size edits are outside O(1)-stat freshness detection).
+        Unsaved in-memory edits are preserved until explicitly saved or reloaded.
 
         :param file_stat: the current ``(st_mtime_ns, st_size)`` signature if already read
         """
+        if self._is_dirty_in_memory:
+            return
         if self._read_file_stat is not None:
             if file_stat is None:
                 file_stat = self._get_file_stat_signature()
@@ -1296,6 +1308,8 @@ class LSPFileBuffer:
 
     @property
     def contents(self) -> str:
+        if self._is_dirty_in_memory and self._contents is not None:
+            return self._contents
         file_stat = self._get_file_stat_signature()
         self._invalidate_cached_data(file_stat)
         if self._contents is None:
@@ -1314,6 +1328,42 @@ class LSPFileBuffer:
         """
         self._contents = new_contents
         self._content_hash = None
+        self._is_dirty_in_memory = True
+        self._needs_ls_sync = True
+
+    def apply_in_memory_change(self, new_contents: str, *, synced_version: int | None = None) -> None:
+        """Record an in-memory edit and its optional synchronized LSP document version."""
+        self._contents = new_contents
+        self._content_hash = None
+        self._is_dirty_in_memory = True
+        if synced_version is not None:
+            self.version = synced_version
+            self._needs_ls_sync = False
+        else:
+            self._needs_ls_sync = True
+
+    def mark_saved_to_disk(self) -> None:
+        """Mark the current in-memory buffer contents as persisted to disk and refresh stat tracking."""
+        self._is_dirty_in_memory = False
+        try:
+            saved_stat = self._get_file_stat_signature()
+        except OSError:
+            saved_stat = None
+        self._read_file_stat = saved_stat
+        if self._is_open_in_ls and not self._needs_ls_sync:
+            self._read_file_stat_passed_to_ls = saved_stat
+
+    def reload_from_disk(self) -> None:
+        """Discard unsaved in-memory edits, reload from disk, and resync the language server if open."""
+        self._is_dirty_in_memory = False
+        self._contents = None
+        self._content_hash = None
+        self._read_file_stat = None
+        if self._is_open_in_ls:
+            self._needs_ls_sync = True
+            self._open_in_ls()
+        else:
+            _ = self.contents
 
     @property
     def content_hash(self) -> str:
@@ -1652,11 +1702,9 @@ class SolidLanguageServer(ABC):
         """
         identifies the language server (not to be confused with the language_id passed to the language server)
         """
-        # The source filename matcher is a @cache'd per-language singleton. A previous project may
-        # have extended it (e.g. Perl's file_filter adding .cgi); reset it here so every activation
-        # starts from the language's default extensions, then language-server subclasses re-apply
-        # their own settings during the rest of __init__.
-        self.ls_id.get_source_fn_matcher().reset()
+        # keep an isolated copy of the language's source filename matcher so per-project
+        # `file_filter` extensions cannot leak across or reset concurrent projects
+        self._source_fn_matcher = self.ls_id.get_source_fn_matcher().copy()
         self._published_diagnostics: dict[str, list[ls_types.Diagnostic]] = {}
         self._raw_published_diagnostics: dict[str, list[dict[str, Any]]] = {}
         self._published_diagnostics_generation_by_uri: dict[str, int] = {}
@@ -1891,24 +1939,33 @@ class SolidLanguageServer(ABC):
         with self._published_diagnostics_condition:
             return self._published_diagnostics_generation_by_uri.get(key, -1)
 
-    def _wait_for_published_diagnostics(
+    def _wait_for_published_diagnostics_with_generation(
         self,
         uri: str,
         after_generation: int,
         timeout: float,
-    ) -> list[ls_types.Diagnostic] | None:
+    ) -> tuple[list[ls_types.Diagnostic], int] | None:
         key = self._canonicalize_published_diagnostics_uri(uri)
         deadline = perf_counter() + timeout
         with self._published_diagnostics_condition:
             while True:
                 current_generation = self._published_diagnostics_generation_by_uri.get(key, -1)
                 if current_generation > after_generation:
-                    return list(self._published_diagnostics.get(key, []))
+                    return list(self._published_diagnostics.get(key, [])), current_generation
 
                 remaining_timeout = deadline - perf_counter()
                 if remaining_timeout <= 0:
                     return None
                 self._published_diagnostics_condition.wait(timeout=remaining_timeout)
+
+    def _wait_for_published_diagnostics(
+        self,
+        uri: str,
+        after_generation: int,
+        timeout: float,
+    ) -> list[ls_types.Diagnostic] | None:
+        waited = self._wait_for_published_diagnostics_with_generation(uri, after_generation, timeout)
+        return None if waited is None else waited[0]
 
     def _get_cached_published_diagnostics(self, uri: str) -> list[ls_types.Diagnostic] | None:
         key = self._canonicalize_published_diagnostics_uri(uri)
@@ -1972,7 +2029,7 @@ class SolidLanguageServer(ABC):
             raise ValueError(f"end_line must be -1 or >= start_line, got {end_line} < {start_line}")
         if min_severity not in {1, 2, 3, 4}:
             raise ValueError(f"min_severity must be one of 1, 2, 3, 4, got {min_severity}")
-        return pathlib.Path(str(PurePath(self.repository_root_path, relative_file_path))).as_uri()
+        return self._resolve_file_uri(relative_file_path)
 
     def get_published_diagnostics_generation(self, relative_file_path: str) -> int:
         """
@@ -1981,7 +2038,7 @@ class SolidLanguageServer(ABC):
         :param relative_file_path: The relative path of the file.
         :return: the generation number, or ``-1`` if none were published yet.
         """
-        uri = pathlib.Path(str(PurePath(self.repository_root_path, relative_file_path))).as_uri()
+        uri = self._get_published_diagnostics_uri(self._resolve_file_uri(relative_file_path))
         return self._get_published_diagnostics_generation(uri)
 
     def get_cached_published_text_document_diagnostics(
@@ -2002,7 +2059,8 @@ class SolidLanguageServer(ABC):
         :return: the cached diagnostics, or ``None`` if no diagnostics were published yet.
         """
         uri = self._validate_text_document_diagnostics_request(relative_file_path, start_line, end_line, min_severity)
-        diagnostics = self._get_cached_published_diagnostics(uri)
+        published_uri = self._get_published_diagnostics_uri(uri)
+        diagnostics = self._get_cached_published_diagnostics(published_uri)
         if diagnostics is None:
             return None
         return self._filter_diagnostics(diagnostics, start_line, end_line, min_severity)
@@ -2159,16 +2217,17 @@ class SolidLanguageServer(ABC):
             if remaining_timeout <= 0:
                 break
 
-            diagnostics = self._wait_for_published_diagnostics(
+            waited = self._wait_for_published_diagnostics_with_generation(
                 uri=uri,
                 after_generation=current_after_generation,
                 timeout=remaining_timeout,
             )
-            if diagnostics is None:
+            if waited is None:
                 break
+            diagnostics, observed_generation = waited
             if self._accept_published_diagnostics(diagnostics):
                 return diagnostics
-            current_after_generation = self._get_published_diagnostics_generation(uri)
+            current_after_generation = observed_generation
 
         if allow_cached:
             diagnostics = self._get_cached_published_diagnostics(uri)
@@ -2459,7 +2518,7 @@ class SolidLanguageServer(ABC):
                 log.warning("No source file found in additional workspace folder: %s", additional_workspace)
                 continue
 
-            rel_path = os.path.relpath(source_file, self.repository_root_path)
+            rel_path = PathUtils.get_relative_path(source_file, self.repository_root_path) or source_file
             log.info("Opening %s to trigger project loading for %s", rel_path, os.path.basename(additional_workspace))
 
             abs_path = pathlib.Path(source_file).resolve()
@@ -2467,17 +2526,26 @@ class SolidLanguageServer(ABC):
             language_id = self._get_language_id_for_file(rel_path)
 
             self._signal_expect_indexing()
-            fb = LSPFileBuffer(
-                abs_path=abs_path,
-                uri=uri,
-                encoding=self._encoding,
-                version=0,
-                language_id=language_id,
-                ref_count=1,
-                language_server=self,
-                open_in_ls=True,
-            )
-            self.open_file_buffers[uri] = fb
+            _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+            with res_lock:
+                if uri in self.open_file_buffers:
+                    fb = self.open_file_buffers[uri]
+                    fb.ref_count += 1
+                    fb._is_workspace_activation_buffer = True
+                    fb.ensure_open_in_ls()
+                else:
+                    fb = LSPFileBuffer(
+                        abs_path=abs_path,
+                        uri=uri,
+                        encoding=self._encoding,
+                        version=0,
+                        language_id=language_id,
+                        ref_count=1,
+                        language_server=self,
+                        open_in_ls=True,
+                        is_workspace_activation_buffer=True,
+                    )
+                    self.open_file_buffers[uri] = fb
             opened_count += 1
 
         if opened_count > 0:
@@ -2536,7 +2604,9 @@ class SolidLanguageServer(ABC):
         :return: the source filename matcher for this language server, which must positively match all files that
           are understood by this language server or are discovered as containing sources indirectly, e.g. via references
         """
-        # By default, use the matcher of the language
+        matcher = getattr(self, "_source_fn_matcher", None)
+        if matcher is not None:
+            return matcher
         return self.ls_id.get_source_fn_matcher()
 
     class ProjectEntry(ABC):
@@ -2880,11 +2950,19 @@ class SolidLanguageServer(ABC):
         with res_lock:
             if require_no_open_buffers:
                 open_buffers = self._get_open_buffers_affecting_locked(norm_exact, norm_prefixes)
-                if open_buffers:
-                    open_paths = ", ".join(str(fb.abs_path) for fb in open_buffers)
+                blocking_buffers = [fb for fb in open_buffers if not (fb._is_workspace_activation_buffer and fb.ref_count == 1)]
+                if blocking_buffers:
+                    open_paths = ", ".join(str(fb.abs_path) for fb in blocking_buffers)
                     raise ValueError(
                         f"Cannot apply workspace edit while affected file buffer(s) are still open (ref_count > 0): {open_paths}"
                     )
+                for fb in open_buffers:
+                    fb.ref_count = 0
+                    try:
+                        fb.close()
+                    finally:
+                        if self.open_file_buffers.get(fb.uri) is fb:
+                            del self.open_file_buffers[fb.uri]
             for p in norm_exact:
                 reserved_paths.setdefault(p, set()).add(token)
             for prefix in norm_prefixes:
@@ -2951,21 +3029,27 @@ class SolidLanguageServer(ABC):
                 for ident in self._reservation_path_identities(candidate)
             )
 
-        self._raw_document_symbols_cache.remove_matching(lambda cache_key: _matches_path(Path(self.repository_root_path, cache_key)))
-        self._document_symbols_cache.remove_matching(lambda cache_key: _matches_path(Path(self.repository_root_path, cache_key)))
+        raw_cache = getattr(self, "_raw_document_symbols_cache", None)
+        if raw_cache is not None:
+            raw_cache.remove_matching(lambda cache_key: _matches_path(Path(self.repository_root_path, cache_key)))
+        doc_cache = getattr(self, "_document_symbols_cache", None)
+        if doc_cache is not None:
+            doc_cache.remove_matching(lambda cache_key: _matches_path(Path(self.repository_root_path, cache_key)))
 
-        with self._published_diagnostics_condition:
-            for diag_uri in list(self._published_diagnostics.keys()):
-                try:
-                    diag_path = Path(PathUtils.uri_to_path(diag_uri))
-                except Exception:
-                    continue
-                if _matches_path(diag_path):
-                    self._published_diagnostics.pop(diag_uri, None)
-                    self._raw_published_diagnostics.pop(diag_uri, None)
-                    self._published_diagnostics_generation_by_uri.pop(diag_uri, None)
-            self._published_diagnostics_generation += 1
-            self._published_diagnostics_condition.notify_all()
+        diag_cond = getattr(self, "_published_diagnostics_condition", None)
+        if diag_cond is not None:
+            with diag_cond:
+                for diag_uri in list(self._published_diagnostics.keys()):
+                    try:
+                        diag_path = Path(PathUtils.uri_to_path(diag_uri))
+                    except Exception:
+                        continue
+                    if _matches_path(diag_path):
+                        self._published_diagnostics.pop(diag_uri, None)
+                        self._raw_published_diagnostics.pop(diag_uri, None)
+                        self._published_diagnostics_generation_by_uri.pop(diag_uri, None)
+                self._published_diagnostics_generation += 1
+                diag_cond.notify_all()
 
     @contextmanager
     def open_file(
@@ -3092,11 +3176,93 @@ class SolidLanguageServer(ABC):
                 fb.ensure_open_in_ls()
             return True
 
+    def close_workspace_activation_buffer_for_path(self, abs_path: Path) -> bool:
+        """Close any workspace-activation-only buffer matching ``abs_path`` (e.g. after external deletion)."""
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+        target_identities = self._reservation_path_identities(abs_path)
+        with res_lock:
+            closed = False
+            for fb in list(self.open_file_buffers.values()):
+                if not (fb._is_workspace_activation_buffer and fb.ref_count == 1):
+                    continue
+                if self._reservation_path_identities(fb.abs_path) & target_identities:
+                    fb.ref_count = 0
+                    try:
+                        fb.close()
+                    finally:
+                        if self.open_file_buffers.get(fb.uri) is fb:
+                            del self.open_file_buffers[fb.uri]
+                    closed = True
+            return closed
+
     def ensure_buffer_open_in_ls(self, file_buffer: LSPFileBuffer) -> None:
         """Ensure ``file_buffer`` is open and synced in the LS while holding ``_buffer_reservation_lock``."""
         _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
         with res_lock:
             file_buffer.ensure_open_in_ls()
+
+    def _supports_incremental_text_document_sync(self) -> bool:
+        """Return whether the server advertises incremental textDocument/didChange support."""
+        capabilities = self.get_server_capabilities()
+        if not capabilities:
+            return True
+        sync = capabilities.get("textDocumentSync")
+        if sync is None:
+            return True
+        if isinstance(sync, int):
+            return sync == 2
+        if isinstance(sync, dict):
+            change = sync.get("change")
+            return change == 2
+        return True
+
+    def set_file_buffer_contents(self, relative_file_path: str, new_contents: str) -> None:
+        """Replace an open buffer's contents and notify the language server via full-document ``didChange``."""
+        if not self.server_started:
+            log.error("set_file_buffer_contents called before Language Server started")
+            raise SolidLSPException("Language Server not started")
+
+        uri = self._resolve_file_uri(relative_file_path)
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+        with res_lock:
+            assert uri in self.open_file_buffers
+            file_buffer = self.open_file_buffers[uri]
+            next_version = file_buffer.version + 1
+            if file_buffer.is_open_in_ls:
+                self.server.notify.did_change_text_document(
+                    {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
+                        LSPConstants.TEXT_DOCUMENT: {
+                            LSPConstants.VERSION: next_version,
+                            LSPConstants.URI: file_buffer.uri,
+                        },
+                        LSPConstants.CONTENT_CHANGES: [
+                            {
+                                LSPConstants.TEXT: new_contents,
+                            }
+                        ],
+                    }
+                )
+                file_buffer.apply_in_memory_change(new_contents, synced_version=next_version)
+            else:
+                file_buffer.apply_in_memory_change(new_contents)
+
+    def mark_file_buffer_saved(self, relative_file_path: str) -> None:
+        """Mark an open buffer clean after persisting its edits to disk."""
+        uri = self._resolve_file_uri(relative_file_path)
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+        with res_lock:
+            file_buffer = self.open_file_buffers.get(uri)
+            if file_buffer is not None:
+                file_buffer.mark_saved_to_disk()
+
+    def reload_file_buffer_from_disk(self, relative_file_path: str) -> None:
+        """Discard unsaved in-memory edits on an open buffer and resync from disk."""
+        uri = self._resolve_file_uri(relative_file_path)
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+        with res_lock:
+            file_buffer = self.open_file_buffers.get(uri)
+            if file_buffer is not None:
+                file_buffer.reload_from_disk()
 
     @contextmanager
     def _open_file_context(
@@ -3151,6 +3317,8 @@ class SolidLanguageServer(ABC):
             assert uri in self.open_file_buffers
 
             file_buffer = self.open_file_buffers[uri]
+            if file_buffer.is_open_in_ls:
+                file_buffer.ensure_open_in_ls()
             old_contents = file_buffer.contents
             abs_idx, _eff_line, _eff_cp, lsp_line, lsp_col, needs_leading_newline = TextUtils.canonicalize_codepoint_position(
                 old_contents, line, column, allow_past_eof_append=True
@@ -3159,26 +3327,32 @@ class SolidLanguageServer(ABC):
             new_contents = old_contents[:abs_idx] + effective_text + old_contents[abs_idx:]
             new_l, new_c = TextUtils.get_line_col_from_index(new_contents, abs_idx + len(effective_text))
 
-            file_buffer.version += 1
-            file_buffer.contents = new_contents
+            next_version = file_buffer.version + 1
             if file_buffer.is_open_in_ls:
+                if self._supports_incremental_text_document_sync():
+                    content_changes: list[dict[str, Any]] = [
+                        {
+                            LSPConstants.RANGE: {
+                                "start": {"line": lsp_line, "character": lsp_col},
+                                "end": {"line": lsp_line, "character": lsp_col},
+                            },
+                            "text": effective_text,
+                        }
+                    ]
+                else:
+                    content_changes = [{LSPConstants.TEXT: new_contents}]
                 self.server.notify.did_change_text_document(
                     {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
                         LSPConstants.TEXT_DOCUMENT: {
-                            LSPConstants.VERSION: file_buffer.version,
+                            LSPConstants.VERSION: next_version,
                             LSPConstants.URI: file_buffer.uri,
                         },
-                        LSPConstants.CONTENT_CHANGES: [
-                            {
-                                LSPConstants.RANGE: {
-                                    "start": {"line": lsp_line, "character": lsp_col},
-                                    "end": {"line": lsp_line, "character": lsp_col},
-                                },
-                                "text": effective_text,
-                            }
-                        ],
+                        LSPConstants.CONTENT_CHANGES: content_changes,
                     }
                 )
+                file_buffer.apply_in_memory_change(new_contents, synced_version=next_version)
+            else:
+                file_buffer.apply_in_memory_change(new_contents)
         return ls_types.Position(line=new_l, character=new_c)
 
     def delete_text_between_positions(
@@ -3202,6 +3376,8 @@ class SolidLanguageServer(ABC):
             assert uri in self.open_file_buffers
 
             file_buffer = self.open_file_buffers[uri]
+            if file_buffer.is_open_in_ls:
+                file_buffer.ensure_open_in_ls()
             old_contents = file_buffer.contents
             start_idx, start_line, start_cp, lsp_start_line, lsp_start_col, _ = TextUtils.canonicalize_codepoint_position(
                 old_contents, start["line"], start["character"]
@@ -3215,26 +3391,32 @@ class SolidLanguageServer(ABC):
             deleted_text = old_contents[start_idx:end_idx]
             new_contents = old_contents[:start_idx] + old_contents[end_idx:]
 
-            file_buffer.version += 1
-            file_buffer.contents = new_contents
+            next_version = file_buffer.version + 1
             if file_buffer.is_open_in_ls:
+                if self._supports_incremental_text_document_sync():
+                    content_changes: list[dict[str, Any]] = [
+                        {
+                            LSPConstants.RANGE: {
+                                "start": {"line": lsp_start_line, "character": lsp_start_col},
+                                "end": {"line": lsp_end_line, "character": lsp_end_col},
+                            },
+                            "text": "",
+                        }
+                    ]
+                else:
+                    content_changes = [{LSPConstants.TEXT: new_contents}]
                 self.server.notify.did_change_text_document(
                     {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
                         LSPConstants.TEXT_DOCUMENT: {
-                            LSPConstants.VERSION: file_buffer.version,
+                            LSPConstants.VERSION: next_version,
                             LSPConstants.URI: file_buffer.uri,
                         },
-                        LSPConstants.CONTENT_CHANGES: [
-                            {
-                                LSPConstants.RANGE: {
-                                    "start": {"line": lsp_start_line, "character": lsp_start_col},
-                                    "end": {"line": lsp_end_line, "character": lsp_end_col},
-                                },
-                                "text": "",
-                            }
-                        ],
+                        LSPConstants.CONTENT_CHANGES: content_changes,
                     }
                 )
+                file_buffer.apply_in_memory_change(new_contents, synced_version=next_version)
+            else:
+                file_buffer.apply_in_memory_change(new_contents)
         return deleted_text
 
     def _send_definition_request(self, definition_params: DefinitionParams) -> Definition | list[LocationLink] | None:
@@ -3747,22 +3929,38 @@ class SolidLanguageServer(ABC):
         return None, norm_abs
 
     def _is_ignored_in_workspace_folder(self, abs_path: str, matched_folder: str, *, ignore_unsupported_files: bool = True) -> bool:
+        effective_root = matched_folder
+        repo_root = self.repository_root_path
+        if self._is_path_within_folder(abs_path, repo_root):
+            effective_root = repo_root
+        else:
+            try:
+                resolved_repo_root = str(Path(repo_root).resolve())
+                if self._is_path_within_folder(abs_path, resolved_repo_root):
+                    effective_root = resolved_repo_root
+            except OSError:
+                pass
         try:
-            ws_rel_path = os.path.relpath(abs_path, matched_folder)
+            ws_rel_path = os.path.relpath(abs_path, effective_root)
         except ValueError:
             return True
         if ws_rel_path == ".":
             return False
-        is_same_as_repo_root = os.path.normcase(os.path.normpath(matched_folder)) == os.path.normcase(
-            os.path.normpath(self.repository_root_path)
-        )
+        is_same_as_repo_root = os.path.normcase(os.path.normpath(effective_root)) == os.path.normcase(os.path.normpath(repo_root))
+        if not is_same_as_repo_root:
+            try:
+                is_same_as_repo_root = os.path.normcase(os.path.normpath(effective_root)) == os.path.normcase(
+                    os.path.normpath(str(Path(repo_root).resolve()))
+                )
+            except OSError:
+                pass
         if not is_same_as_repo_root:
             if "is_ignored_path" not in self.__dict__ and type(self).is_ignored_path is SolidLanguageServer.is_ignored_path:
-                return self.is_ignored_path(ws_rel_path, root_path=matched_folder, ignore_unsupported_files=ignore_unsupported_files)
+                return self.is_ignored_path(ws_rel_path, root_path=effective_root, ignore_unsupported_files=ignore_unsupported_files)
             if "is_ignored_path" in self.__dict__:
                 return bool(self.is_ignored_path(ws_rel_path))
             return SolidLanguageServer.is_ignored_path(
-                self, ws_rel_path, root_path=matched_folder, ignore_unsupported_files=ignore_unsupported_files
+                self, ws_rel_path, root_path=effective_root, ignore_unsupported_files=ignore_unsupported_files
             ) or self.is_ignored_path(ws_rel_path, ignore_unsupported_files=ignore_unsupported_files)
         if "is_ignored_path" in self.__dict__:
             return bool(self.is_ignored_path(ws_rel_path))
@@ -4275,14 +4473,18 @@ class SolidLanguageServer(ABC):
             if response is not None:
                 return response
 
-            # no cached result, query language server
+            # no cached result, sync buffer before querying so hash and LS text match
+            self.ensure_buffer_open_in_ls(fd)
+            synced_hash = fd.content_hash
+            cached_after_sync = self._raw_document_symbols_cache.get_value(relative_file_path, synced_hash)
+            if cached_after_sync is not None:
+                return cached_after_sync
+
             response = self._request_raw_document_symbols(relative_file_path, file_data=fd)
 
-            # Only cache non-empty results. An empty or None response can occur when the language server
-            # has not yet finished indexing or building the project (e.g. Lean 4 before `lake build`),
-            # and caching it would permanently serve stale data even after the project is ready.
-            if response:
-                self._raw_document_symbols_cache.put(relative_file_path, content_hash, response)
+            # Only cache non-empty results whose buffer stayed unchanged across the request.
+            if response and fd.content_hash == synced_hash and not (isinstance(fd, LSPFileBuffer) and fd._needs_ls_sync):
+                self._raw_document_symbols_cache.put(relative_file_path, synced_hash, response)
 
             return response
 
@@ -4354,12 +4556,22 @@ class SolidLanguageServer(ABC):
             if document_symbols is not None:
                 return document_symbols
 
-            # no cached result: get the raw root symbols from the language server
+            # no cached result: sync buffer before querying so hash matches returned symbols
+            self.ensure_buffer_open_in_ls(file_data)
+            synced_hash = file_data.content_hash
+            cached_after_sync = self._document_symbols_cache.get_value(relative_file_path, synced_hash)
+            if cached_after_sync is not None:
+                return cached_after_sync
+
             document_symbols = self._build_document_symbols_from_raw_symbols(relative_file_path, file_buffer=file_data)
 
-            # update cache (only cache non-empty results to avoid permanently caching unindexed responses)
-            if document_symbols.root_symbols:
-                self._document_symbols_cache.put(relative_file_path, content_hash, document_symbols)
+            # update cache only when non-empty and buffer content did not drift during the request
+            if (
+                document_symbols.root_symbols
+                and file_data.content_hash == synced_hash
+                and not (isinstance(file_data, LSPFileBuffer) and file_data._needs_ls_sync)
+            ):
+                self._document_symbols_cache.put(relative_file_path, synced_hash, document_symbols)
 
             return document_symbols
 
@@ -5097,37 +5309,39 @@ class SolidLanguageServer(ABC):
         :param include_body: Whether to include the body of the symbol in the result.
         :return: The container symbol (if found) or None.
         """
-        # checking if the line is empty, unfortunately ugly and duplicating code, but I don't want to refactor
-        with self.open_file(relative_file_path):
-            absolute_file_path = os.path.join(self.repository_root_path, relative_file_path)
-            if self._path_contains_dots(relative_file_path):
-                absolute_file_path = str(pathlib.Path(absolute_file_path).resolve())
-            content = FileUtils.read_file(absolute_file_path, self._encoding)
-            if content.split("\n")[line].strip() == "":
+        with self.open_file(relative_file_path) as fb:
+            absolute_file_path = str(fb.abs_path)
+            lines = fb.split_lines()
+            if line < 0 or line >= len(lines):
+                return None
+            if lines[line].strip() == "":
                 log.error(f"Passing empty lines to request_container_symbol is currently not supported, {relative_file_path=}, {line=}")
                 return None
 
         document_symbols = self.request_document_symbols(relative_file_path)
+        file_uri = self._resolve_file_uri(relative_file_path)
 
-        # make jedi and pyright api compatible
-        # the former has no location, the later has no range
-        # we will just always add location of the desired format to all symbols
+        # normalize symbol locations on copies so shared cached DocumentSymbols are never mutated in place
+        normalized_symbols: list[ls_types.UnifiedSymbolInformation] = []
         for symbol in document_symbols.iter_symbols():
+            sym_copy = cast(ls_types.UnifiedSymbolInformation, dict(symbol))
             if "location" not in symbol:
-                range = symbol["range"]
-                location = ls_types.Location(
-                    uri=f"file:/{absolute_file_path}",
-                    range=range,
+                sym_range = symbol["range"]
+                sym_copy["location"] = ls_types.Location(
+                    uri=file_uri,
+                    range=sym_range,
                     absolutePath=absolute_file_path,
                     relativePath=relative_file_path,
                 )
-                symbol["location"] = location
             else:
                 location = symbol["location"]
                 assert "range" in location
-                location["absolutePath"] = absolute_file_path
-                location["relativePath"] = relative_file_path
-                location["uri"] = Path(absolute_file_path).as_uri()
+                loc_copy = cast(ls_types.Location, dict(location))
+                loc_copy["absolutePath"] = absolute_file_path
+                loc_copy["relativePath"] = relative_file_path
+                loc_copy["uri"] = file_uri
+                sym_copy["location"] = loc_copy
+            normalized_symbols.append(sym_copy)
 
         def is_position_in_range(line: int, range_d: ls_types.Range) -> bool:
             start = range_d["start"]
@@ -5161,7 +5375,7 @@ class SolidLanguageServer(ABC):
 
         # Only consider containers that are not one-liners (otherwise we may get imports)
         # variables and constants are admitted even as one-liners (e.g. members of a Go const group)
-        candidate_containers = [s for s in document_symbols.iter_symbols() if is_multiline_container(s) or is_variable_or_constant(s)]
+        candidate_containers = [s for s in normalized_symbols if is_multiline_container(s) or is_variable_or_constant(s)]
 
         if not candidate_containers:
             return None
@@ -5175,8 +5389,16 @@ class SolidLanguageServer(ABC):
             containing_symbols.append(symbol)
 
         if containing_symbols:
-            # Return the one with the greatest starting position (i.e. the innermost container).
-            containing_symbol = max(containing_symbols, key=lambda s: s["location"]["range"]["start"]["line"])
+            # Return the innermost container (greatest start position, then smallest end position).
+            containing_symbol = max(
+                containing_symbols,
+                key=lambda s: (
+                    s["location"]["range"]["start"]["line"],
+                    s["location"]["range"]["start"]["character"],
+                    -s["location"]["range"]["end"]["line"],
+                    -s["location"]["range"]["end"]["character"],
+                ),
+            )
             if include_body:
                 containing_symbol["body"] = self.create_symbol_body(containing_symbol, factory=body_factory)
             return containing_symbol
@@ -5227,16 +5449,19 @@ class SolidLanguageServer(ABC):
         if self._path_contains_dots(relative_file_path):
             abs_path = str(pathlib.Path(abs_path).resolve())
         document_symbols = self.request_document_symbols(relative_file_path)
-        symbols = list(document_symbols.iter_symbols())
+        file_uri = self._resolve_file_uri(relative_file_path)
 
-        # Make SymbolInformation and DocumentSymbol shapes consistent by ensuring every
-        # symbol exposes a normalized location/range in the current workspace.
-        for symbol in symbols:
-            location = symbol["location"]
-            location["absolutePath"] = abs_path
-            location["relativePath"] = relative_file_path
-            location["uri"] = self._resolve_file_uri(relative_file_path)
-        return symbols
+        # copy symbol and location dicts so cached DocumentSymbols entries are never mutated in place
+        copied_symbols: list[ls_types.UnifiedSymbolInformation] = []
+        for symbol in document_symbols.iter_symbols():
+            sym_copy = cast(ls_types.UnifiedSymbolInformation, dict(symbol))
+            loc_copy = cast(ls_types.Location, dict(symbol["location"]))
+            loc_copy["absolutePath"] = abs_path
+            loc_copy["relativePath"] = relative_file_path
+            loc_copy["uri"] = file_uri
+            sym_copy["location"] = loc_copy
+            copied_symbols.append(sym_copy)
+        return copied_symbols
 
     @staticmethod
     def _position_matches_range(range_d: ls_types.Range, line: int, column: int | None = None) -> bool:
@@ -6018,24 +6243,47 @@ class SolidLanguageServer(ABC):
         ``supported`` is ``False`` when the session disabled type hierarchy or the server
         answered ``MethodNotFound``.
         """
-        return self._request_type_hierarchy_symbols_with_status(relative_file_path, line, column, subtypes=True, include_body=include_body)
+        result = self.request_type_hierarchy_subtypes_with_coverage(relative_file_path, line, column, include_body=include_body)
+        return result.symbols, result.coverage.status != "unsupported"
+
+    def request_type_hierarchy_subtypes_with_coverage(
+        self, relative_file_path: str, line: int, column: int, include_body: bool = False
+    ) -> ImplementingSymbolsResult:
+        """
+        Like :meth:`request_type_hierarchy_subtypes`, returning an :class:`ImplementingSymbolsResult`
+        that records unsupported status and any dropped or unresolvable subtype locations.
+        """
+        return self._request_type_hierarchy_symbols_with_coverage(
+            relative_file_path, line, column, subtypes=True, include_body=include_body
+        )
 
     def _request_type_hierarchy_symbols(
         self, relative_file_path: str, line: int, column: int, *, subtypes: bool, include_body: bool
     ) -> list[ls_types.UnifiedSymbolInformation]:
-        symbols, _supported = self._request_type_hierarchy_symbols_with_status(
+        result = self._request_type_hierarchy_symbols_with_coverage(
             relative_file_path, line, column, subtypes=subtypes, include_body=include_body
         )
-        return symbols
+        return result.symbols
 
     def _request_type_hierarchy_symbols_with_status(
         self, relative_file_path: str, line: int, column: int, *, subtypes: bool, include_body: bool
     ) -> tuple[list[ls_types.UnifiedSymbolInformation], bool]:
+        result = self._request_type_hierarchy_symbols_with_coverage(
+            relative_file_path, line, column, subtypes=subtypes, include_body=include_body
+        )
+        return result.symbols, result.coverage.status != "unsupported"
+
+    def _request_type_hierarchy_symbols_with_coverage(
+        self, relative_file_path: str, line: int, column: int, *, subtypes: bool, include_body: bool
+    ) -> ImplementingSymbolsResult:
         if not self.server_started:
             log.error("type hierarchy requested before language server started")
             raise SolidLSPException("Language Server not started")
         if not self._is_type_hierarchy_enabled_for_session():
-            return [], False
+            return ImplementingSymbolsResult(
+                symbols=[],
+                coverage=ImplementationCoverage(unsupported_reason=self.get_unsupported_implementation_reason()),
+            )
 
         direction = "subtypes" if subtypes else "supertypes"
         related_items: list[TypeHierarchyItem] = []
@@ -6056,12 +6304,19 @@ class SolidLanguageServer(ABC):
             # A server without a typeHierarchyProvider answers the request with MethodNotFound; that is
             # "no hierarchy known here", not a failure of the caller's question.
             log.info("Type hierarchy (%s) not available from %s: %s", direction, self.ls_id, e)
-            return [], False
+            return ImplementingSymbolsResult(
+                symbols=[],
+                coverage=ImplementationCoverage(unsupported_reason=self.get_unsupported_implementation_reason()),
+            )
 
         result: list[ls_types.UnifiedSymbolInformation] = []
         seen_keys: set[tuple[str, int, int, int]] = set()
+        dropped_locations: list[DroppedReferenceLocation] = []
+        dropped_symbol_locations: list[str] = []
         for item in related_items:
             raw_uri = item.get("uri")
+            selection_range = item.get("selectionRange") or item["range"]
+            item_line = selection_range["start"]["line"]
             abs_path, rel_path, drop_reason = self._normalize_workspace_file_uri(
                 raw_uri if isinstance(raw_uri, str) else "",
                 require_exists=True,
@@ -6069,22 +6324,43 @@ class SolidLanguageServer(ABC):
             )
             if drop_reason is not None or abs_path is None or rel_path is None:
                 log.info("typeHierarchy/%s skipping target %r (%s)", direction, raw_uri, drop_reason)
+                dropped_locations.append(
+                    DroppedReferenceLocation(
+                        uri=raw_uri if isinstance(raw_uri, str) else "",
+                        reason=drop_reason or "outside_repository",
+                        path=rel_path,
+                    )
+                )
                 continue
             if not self._is_abs_path_in_configured_workspaces(abs_path):
                 log.info("typeHierarchy/%s found a type outside configured workspaces, skipping: %s", direction, abs_path)
+                dropped_locations.append(
+                    DroppedReferenceLocation(
+                        uri=raw_uri if isinstance(raw_uri, str) else "",
+                        reason="outside_repository",
+                        path=rel_path,
+                    )
+                )
                 continue
             if not os.path.isfile(abs_path):
                 log.info("typeHierarchy/%s found a non-file target, skipping: %s", direction, abs_path)
+                dropped_locations.append(
+                    DroppedReferenceLocation(
+                        uri=raw_uri if isinstance(raw_uri, str) else "",
+                        reason="nonexistent_path",
+                        path=rel_path,
+                    )
+                )
                 continue
-            selection_range = item.get("selectionRange") or item["range"]
             symbol = self._request_symbol_at_location(
                 rel_path,
-                selection_range["start"]["line"],
+                item_line,
                 selection_range["start"]["character"],
                 include_body=include_body,
                 body_factory=None,
             )
             if symbol is None or "location" not in symbol:
+                dropped_symbol_locations.append(f"{rel_path}:{item_line + 1}")
                 continue
             symbol_location = symbol["location"]
             symbol_key = (
@@ -6097,7 +6373,13 @@ class SolidLanguageServer(ABC):
                 continue
             seen_keys.add(symbol_key)
             result.append(symbol)
-        return result, True
+        return ImplementingSymbolsResult(
+            symbols=result,
+            coverage=ImplementationCoverage(
+                dropped_locations=tuple(dropped_locations),
+                dropped_symbol_locations=tuple(dropped_symbol_locations),
+            ),
+        )
 
     def apply_text_edits_to_file(self, relative_path: str, edits: list[ls_types.TextEdit]) -> None:
         """
@@ -6118,16 +6400,17 @@ class SolidLanguageServer(ABC):
         _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
         with self.open_file(relative_path) as fb:
             with res_lock:
+                if fb.is_open_in_ls:
+                    fb.ensure_open_in_ls()
                 # Resolve, validate, and apply every edit atomically against the original snapshot
                 # before mutating buffer state or notifying the language server.
                 new_contents = TextUtils.apply_lsp_text_edits(fb.contents, [cast(dict, e) for e in edits])
-                fb.version += 1
-                fb.contents = new_contents
+                next_version = fb.version + 1
                 if fb.is_open_in_ls:
                     self.server.notify.did_change_text_document(
                         {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
                             LSPConstants.TEXT_DOCUMENT: {
-                                LSPConstants.VERSION: fb.version,
+                                LSPConstants.VERSION: next_version,
                                 LSPConstants.URI: fb.uri,
                             },
                             LSPConstants.CONTENT_CHANGES: [
@@ -6137,6 +6420,9 @@ class SolidLanguageServer(ABC):
                             ],
                         }
                     )
+                    fb.apply_in_memory_change(new_contents, synced_version=next_version)
+                else:
+                    fb.apply_in_memory_change(new_contents)
 
     def start(self) -> "SolidLanguageServer":
         """

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -788,11 +789,31 @@ class MultiFileReplacement:
             paths_include_glob or None, paths_exclude_glob or None
         )
         files: list[tuple[str, str]] = []
-        for file_proxy in sorted(file_collection, key=lambda f: f.get_relative_path()):
+        seen_realpaths: set[str] = set()
+        # prefer non-symlink canonical paths over symlink aliases pointing to the same physical file
+        sorted_proxies = sorted(
+            file_collection,
+            key=lambda f: (
+                os.path.islink(os.path.join(project.project_root, f.get_relative_path())),
+                f.get_relative_path(),
+            ),
+        )
+        for file_proxy in sorted_proxies:
+            rel_path = file_proxy.get_relative_path()
+            abs_path = os.path.join(project.project_root, rel_path)
             try:
-                files.append((file_proxy.get_relative_path(), file_proxy.get_contents()))
+                real_key = os.path.normcase(os.path.realpath(abs_path))
+            except OSError:
+                real_key = os.path.normcase(os.path.abspath(abs_path))
+            if real_key in seen_realpaths:
+                continue
+            try:
+                content = file_proxy.get_contents()
             except Exception:
                 continue  # skip unreadable (e.g. binary) files
+            seen_realpaths.add(real_key)
+            files.append((rel_path, content))
+        files.sort(key=lambda item: item[0])
         return files
 
     @property
@@ -937,23 +958,54 @@ class MultiFileReplacement:
         for occ in occurrences:
             occurrences_by_file.setdefault(occ.relative_path, []).append(occ)
 
+        # pre-verify every affected file and compute all updated contents before mutating disk
+        planned_writes: list[tuple[str, str, str]] = []
         for path, file_occurrences in occurrences_by_file.items():
             with EditedFileContext(path, code_editor) as context:
                 original_content = context.get_original_content()
-                if original_content != self._contents[path]:
-                    # the editor's view differs from what was scanned (e.g. line-ending normalization);
-                    # re-derive the occurrences from the authoritative content and re-validate by id
-                    fresh_by_id = {
-                        o.occurrence_id: o for o in self._replacer.find_occurrences([(path, original_content)], self._needle, self._repl)
+            if original_content != self._contents[path]:
+                # normalize line endings only for comparison; if normalized text still matches, re-apply on current text
+                if original_content.replace("\r\n", "\n") == self._contents[path].replace("\r\n", "\n"):
+                    fresh_by_index = {
+                        o.index_in_file: o for o in self._replacer.find_occurrences([(path, original_content)], self._needle, self._repl)
                     }
                     try:
-                        file_occurrences = [fresh_by_id[o.occurrence_id] for o in file_occurrences]
+                        file_occurrences = [fresh_by_index[o.index_in_file] for o in file_occurrences]
                     except KeyError as e:
                         raise ValueError(
-                            f"The content of {path} changed while replacing (occurrence {e} no longer resolves); "
-                            f"the file was NOT modified. Re-run with dry_run=True for current ids."
+                            f"The content of {path} changed while replacing (occurrence index {e} no longer resolves); "
+                            f"no files were modified. Re-run with dry_run=True for current ids."
                         ) from e
-                context.set_updated_content(self._replacer.apply_to_content(original_content, file_occurrences))
+                else:
+                    raise ValueError(
+                        f"The content of {path} changed while replacing; no files were modified. Re-run with dry_run=True for current ids."
+                    )
+            updated_content = self._replacer.apply_to_content(original_content, file_occurrences)
+            planned_writes.append((path, original_content, updated_content))
+
+        # apply writes with rollback of already-written files on mid-batch failure
+        applied_backups: list[tuple[str, str]] = []
+        try:
+            for path, original_content, updated_content in planned_writes:
+                with EditedFileContext(path, code_editor) as context:
+                    if context.get_original_content() != original_content:
+                        raise ValueError(
+                            f"The content of {path} changed concurrently during replacement; "
+                            f"rolling back previously modified files. Re-run with dry_run=True for current ids."
+                        )
+                    context.set_updated_content(updated_content)
+                applied_backups.append((path, original_content))
+        except BaseException:
+            rollback_failures: list[str] = []
+            for path, original_content in reversed(applied_backups):
+                try:
+                    with EditedFileContext(path, code_editor) as context:
+                        context.set_updated_content(original_content)
+                except Exception:
+                    rollback_failures.append(path)
+            if rollback_failures:
+                log.error("Failed to roll back modified files after batch replacement error: %s", rollback_failures)
+            raise
 
         return MultiFileReplacementResult({path: len(occs) for path, occs in occurrences_by_file.items()})
 

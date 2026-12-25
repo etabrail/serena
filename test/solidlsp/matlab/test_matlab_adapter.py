@@ -719,6 +719,10 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
             "retryOnContentModified": [
                 "matlab/validatePlanFreshness",
                 "matlab/syncAfterWorkspaceMutation",
+                "textDocument/diagnostic",
+                "textDocument/prepareTypeHierarchy",
+                "typeHierarchy/supertypes",
+                "typeHierarchy/subtypes",
             ],
         }
     }

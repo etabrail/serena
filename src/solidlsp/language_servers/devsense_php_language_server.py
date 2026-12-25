@@ -128,7 +128,7 @@ class DevsensePHPLanguageServer(SolidLanguageServer):
 
         file_filter = self._custom_settings.get("file_filter")
         if file_filter:
-            self.ls_id.get_source_fn_matcher().add_extensions(*file_filter)
+            self.get_source_fn_matcher().add_extensions(*file_filter)
 
         self._did_sleep_before_references = False
 
