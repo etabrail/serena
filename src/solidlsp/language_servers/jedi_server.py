@@ -29,6 +29,7 @@ class JediServer(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("completionProvider",)
+    _IGNORED_DIRNAMES = ("venv", "__pycache__")
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
@@ -116,10 +117,6 @@ class JediServer(SolidLanguageServer):
             at_col = at_character + (1 if has_bom and at_line == 1 else 0)
             result[name_line - 1, name_col] = (at_line - 1, at_col)
         return result
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in ["venv", "__pycache__"]
 
     def _create_base_initialize_params(self) -> dict:
         """

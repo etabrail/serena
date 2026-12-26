@@ -68,14 +68,14 @@ class LuaLanguageServer(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "documentSymbolProvider", "referencesProvider")
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        # For Lua projects, we should ignore:
-        # - .luarocks: package manager cache
-        # - lua_modules: local dependencies
-        # - node_modules: if the project has JavaScript components
-        return super().is_ignored_dirname(dirname) or dirname in [".luarocks", "lua_modules", "node_modules", "build", "dist", ".cache"]
+    _IGNORED_DIRNAMES = (
+        ".luarocks",  # package manager cache
+        "lua_modules",  # local dependencies
+        "node_modules",  # if the project has JavaScript components
+        "build",
+        "dist",
+        ".cache",
+    )
 
     @staticmethod
     def _get_lua_ls_path(solidlsp_settings: SolidLSPSettings | None = None) -> str | None:

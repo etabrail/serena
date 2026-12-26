@@ -60,6 +60,14 @@ class EmmyLuaLanguageServer(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "documentSymbolProvider", "referencesProvider")
+    _IGNORED_DIRNAMES = (
+        ".luarocks",  # package manager cache
+        "lua_modules",  # local dependencies
+        "node_modules",  # if the project has JavaScript components
+        "build",
+        "dist",
+        ".cache",
+    )
 
     class DependencyProvider(LanguageServerDependencyProviderSinglePath):
         """Downloads the pinned (or user-selected) ``emmylua_ls`` release for the current platform."""
@@ -128,14 +136,6 @@ class EmmyLuaLanguageServer(SolidLanguageServer):
     @override
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        # For Lua projects, we should ignore:
-        # - .luarocks: package manager cache
-        # - lua_modules: local dependencies
-        # - node_modules: if the project has JavaScript components
-        return super().is_ignored_dirname(dirname) or dirname in [".luarocks", "lua_modules", "node_modules", "build", "dist", ".cache"]
 
     @override
     def _document_symbols_cache_fingerprint(self) -> Hashable:

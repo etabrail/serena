@@ -31,28 +31,21 @@ class FortranLanguageServer(SolidLanguageServer):
     """Fortran Language Server implementation using fortls."""
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync",)
+    _IGNORED_DIRNAMES = (
+        "build",
+        "Build",
+        "BUILD",
+        "bin",
+        "lib",
+        "mod",  # Module files directory
+        "obj",  # Object files directory
+        ".cmake",
+        "CMakeFiles",
+    )
 
     @override
     def _get_wait_time_for_cross_file_referencing(self) -> float:
         return 3.0  # fortls needs time for workspace indexing
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        # For Fortran projects, ignore common build directories
-        return super().is_ignored_dirname(dirname) or self._matches_dirname(
-            dirname,
-            [
-                "build",
-                "Build",
-                "BUILD",
-                "bin",
-                "lib",
-                "mod",  # Module files directory
-                "obj",  # Object files directory
-                ".cmake",
-                "CMakeFiles",
-            ],
-        )
 
     def _fix_fortls_selection_range(
         self, symbol: ls_types.UnifiedSymbolInformation, file_content: str

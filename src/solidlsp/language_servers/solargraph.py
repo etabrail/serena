@@ -30,6 +30,18 @@ class Solargraph(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("completionProvider",)
+    _IGNORED_DIRNAMES = (
+        "vendor",  # Ruby vendor directory
+        ".bundle",  # Bundler cache
+        "tmp",  # Temporary files
+        "log",  # Log files
+        "coverage",  # Test coverage reports
+        ".yardoc",  # YARD documentation cache
+        "doc",  # Generated documentation
+        "node_modules",  # Node modules (for Rails with JS)
+        "storage",  # Active Storage files (Rails)
+        ".ruby-lsp",
+    )
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
@@ -48,22 +60,6 @@ class Solargraph(SolidLanguageServer):
 
         # Set timeout for Solargraph requests - Bundler environments may need more time
         self.set_request_timeout(120.0)  # 120 seconds for initialization and requests
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        ruby_ignored_dirs = [
-            "vendor",  # Ruby vendor directory
-            ".bundle",  # Bundler cache
-            "tmp",  # Temporary files
-            "log",  # Log files
-            "coverage",  # Test coverage reports
-            ".yardoc",  # YARD documentation cache
-            "doc",  # Generated documentation
-            "node_modules",  # Node modules (for Rails with JS)
-            "storage",  # Active Storage files (Rails)
-            ".ruby-lsp",
-        ]
-        return super().is_ignored_dirname(dirname) or dirname in ruby_ignored_dirs
 
     @staticmethod
     def _setup_runtime_dependencies(config: LanguageServerConfig, repository_root_path: str) -> list[str]:

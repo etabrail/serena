@@ -172,6 +172,18 @@ Notes:
 After the start-up, the language server must be fully operational.
 For an example, see `EclipseJDTLS`.
 
+### 1.3 Ignored Directories
+
+Declare the names of directories which contain dependencies or build artifacts in `_IGNORED_DIRNAMES`.
+Override `is_ignored_dirname` only if the names cannot be enumerated or depend on the project.
+
+```python
+_IGNORED_DIRNAMES = (
+    "node_modules",
+    "out",  # compiler output
+)
+```
+
 ## Step 2: Language Registration
 
 ### 2.1 Add to LanguageServerId Enum

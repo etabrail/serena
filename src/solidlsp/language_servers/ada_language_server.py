@@ -87,11 +87,7 @@ class AdaLanguageServer(SolidLanguageServer):
     ALS_ALLOWED_HOSTS = ALS_ALLOWED_HOSTS
 
     # GNAT default output directories — pruned during workspace traversal.
-    _IGNORED_DIRS = frozenset({"obj", "lib", ".obj", ".objects"})
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in self._IGNORED_DIRS
+    _IGNORED_DIRNAMES = ("obj", "lib", ".obj", ".objects")
 
     @classmethod
     def _runtime_dependencies(cls, version: str) -> RuntimeDependencyCollection:

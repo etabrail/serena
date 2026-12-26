@@ -533,6 +533,8 @@ class ScalaLanguageServer(SolidLanguageServer):
         locks from crashed processes, which this class can detect and clean up.
     """
 
+    _IGNORED_DIRNAMES = (".bloop", ".metals", "target")
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
         Creates a ScalaLanguageServer instance. This class is not meant to be instantiated directly.
@@ -727,14 +729,6 @@ class ScalaLanguageServer(SolidLanguageServer):
 
             elif on_stale_lock == StaleLockMode.FAIL:
                 raise MetalsStaleLockError(lock_path_str)
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in [
-            ".bloop",
-            ".metals",
-            "target",
-        ]
 
     @classmethod
     def _setup_runtime_dependencies(cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings) -> list[str]:

@@ -52,21 +52,18 @@ class ElixirTools(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync",)
+    _IGNORED_DIRNAMES = (
+        "_build",  # compiled artifacts
+        "deps",  # dependencies
+        "node_modules",  # if the project has JavaScript components
+        ".elixir_ls",  # ElixirLS artifacts (in case both are present)
+        ".expert",  # Expert artifacts
+        "cover",  # coverage reports
+    )
 
     @override
     def _get_wait_time_for_cross_file_referencing(self) -> float:
         return 10.0  # Elixir projects need time to compile and index before cross-file references work
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        # For Elixir projects, we should ignore:
-        # - _build: compiled artifacts
-        # - deps: dependencies
-        # - node_modules: if the project has JavaScript components
-        # - .elixir_ls: ElixirLS artifacts (in case both are present)
-        # - cover: coverage reports
-        # - .expert: Expert artifacts
-        return super().is_ignored_dirname(dirname) or dirname in ["_build", "deps", "node_modules", ".elixir_ls", ".expert", "cover"]
 
     @override
     def is_ignored_path(

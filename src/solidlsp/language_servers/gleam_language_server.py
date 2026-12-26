@@ -48,6 +48,9 @@ class GleamLanguageServer(SolidLanguageServer):
     require Erlang, but the LSP's analysis path does not.)
     """
 
+    # Gleam writes compiled output and downloaded dependencies under build/.
+    _IGNORED_DIRNAMES = ("build",)
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         super().__init__(config, repository_root_path, None, "gleam", solidlsp_settings)
         self._progress_lock = threading.Lock()
@@ -80,11 +83,6 @@ class GleamLanguageServer(SolidLanguageServer):
         def _create_launch_command(self, core_path: str) -> list[str]:
             # `gleam lsp` runs the language server over stdio.
             return [core_path, "lsp"]
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        # Gleam writes compiled output and downloaded dependencies under build/.
-        return super().is_ignored_dirname(dirname) or dirname == "build"
 
     @override
     def _supports_pull_diagnostics(self) -> bool:

@@ -10,13 +10,14 @@ from time import sleep
 
 from overrides import override
 
-from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, SolidLanguageServer
+from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.lsp_protocol_handler.lsp_types import Definition, DefinitionParams, DidChangeConfigurationParams, LocationLink
 from solidlsp.settings import SolidLSPSettings
 
 from ..lsp_protocol_handler import lsp_types
 from .common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
+from .php_language_server import PhpLanguageServer
 
 log = logging.getLogger(__name__)
 
@@ -27,7 +28,7 @@ INITIAL_INTELEPHENSE_VERSION = "1.14.4"
 DEFAULT_INTELEPHENSE_VERSION = "1.14.4"
 
 
-class Intelephense(SolidLanguageServer):
+class Intelephense(PhpLanguageServer):
     """
     Provides PHP specific instantiation of the LanguageServer class using Intelephense.
 
@@ -44,10 +45,6 @@ class Intelephense(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "completionProvider", "definitionProvider", "documentSymbolProvider")
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in self._ignored_dirnames
 
     class DependencyProvider(LanguageServerDependencyProviderSinglePath):
         def _get_or_install_core_dependency(self) -> str:
@@ -98,23 +95,8 @@ class Intelephense(SolidLanguageServer):
             return {"NODE_OPTIONS": f"{existing_node_options} --max-old-space-size={int(max_memory)}".strip()}
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        super().__init__(config, repository_root_path, None, "php", solidlsp_settings)
+        super().__init__(config, repository_root_path, solidlsp_settings)
         self.request_id = 0
-
-        # For PHP projects, we should ignore:
-        # - node_modules: if the project has JavaScript components
-        # - cache: commonly used for caching
-        # - (configurable) vendor: third-party dependencies managed by Composer
-        self._ignored_dirnames = {"node_modules", "cache"}
-        if self._custom_settings.get("ignore_vendor", True):
-            self._ignored_dirnames.add("vendor")
-        log.info(f"Ignoring the following directories for PHP projects: {', '.join(sorted(self._ignored_dirnames))}")
-
-        # extend the source-file matcher with any additional extensions configured via `file_filter`,
-        # such that Serena's symbol tools treat the added extensions as PHP sources as well (#1710)
-        file_filter = self._custom_settings.get("file_filter")
-        if file_filter:
-            self.get_source_fn_matcher().add_extensions(*file_filter)
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)

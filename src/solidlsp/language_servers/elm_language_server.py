@@ -41,6 +41,7 @@ class ElmLanguageServer(SolidLanguageServer):
         "referencesProvider",
         "documentSymbolProvider",
     )
+    _IGNORED_DIRNAMES = ("elm-stuff", "node_modules", "dist", "build")
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
@@ -66,15 +67,6 @@ class ElmLanguageServer(SolidLanguageServer):
             solidlsp_settings,
         )
         self._workspace_ready = threading.Event()
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in [
-            "elm-stuff",
-            "node_modules",
-            "dist",
-            "build",
-        ]
 
     @classmethod
     def _setup_runtime_dependencies(cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings) -> tuple[list[str], str | None]:

@@ -104,6 +104,7 @@ class TaploServer(SolidLanguageServer):
     """
 
     _EXPECTED_SERVER_CAPABILITIES = ("documentSymbolProvider",)
+    _IGNORED_DIRNAMES = ("target", ".cargo", "node_modules")
 
     @staticmethod
     def _determine_log_level(line: str) -> int:
@@ -240,7 +241,5 @@ class TaploServer(SolidLanguageServer):
 
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
-        if self._matches_dirname(dirname, (".vscode",)):
-            # special case, one might want to analyze toml files in .vscode
-            return False
-        return self._matches_dirname(dirname, ("target", ".cargo", "node_modules")) or super().is_ignored_dirname(dirname)
+        # special case, one might want to analyze toml files in .vscode
+        return super().is_ignored_dirname(dirname) and not self._matches_dirname(dirname, (".vscode",))

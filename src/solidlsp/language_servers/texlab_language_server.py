@@ -7,8 +7,6 @@ texlab is downloaded as a prebuilt binary from the latex-lsp/texlab GitHub relea
 import logging
 import os
 
-from overrides import override
-
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_utils import PlatformUtils
@@ -44,10 +42,7 @@ class TexlabLanguageServer(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "documentSymbolProvider", "definitionProvider")
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in ["_minted", "_build", "build", "out", "auto"]
+    _IGNORED_DIRNAMES = ("_minted", "_build", "build", "out", "auto")
 
     @classmethod
     def _setup_runtime_dependencies(cls, solidlsp_settings: SolidLSPSettings) -> str:

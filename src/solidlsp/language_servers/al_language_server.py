@@ -72,6 +72,19 @@ class ALLanguageServer(SolidLanguageServer):
     - `al_extension_version` to override the bundled AL VS Code extension version
     """
 
+    _IGNORED_DIRNAMES = (
+        ".alpackages",  # AL package cache - downloaded dependencies
+        ".alcache",  # AL compiler cache - intermediate compilation files
+        ".altemplates",  # AL templates - code generation templates
+        ".snapshots",  # Test snapshots - test result snapshots
+        "out",  # Compiled output - generated .app files
+        ".vscode",  # VS Code settings - editor configuration
+        "Reference",  # Reference assemblies - .NET dependencies
+        ".netpackages",  # .NET packages - NuGet packages for AL
+        "bin",  # Binary output - compiled binaries
+        "obj",  # Object files - intermediate build artifacts
+    )
+
     # Regex pattern to match AL object names like:
     # - 'Table 50000 "TEST Customer"' -> captures 'TEST Customer'
     # - 'Codeunit 50000 CustomerMgt' -> captures 'CustomerMgt'
@@ -639,41 +652,6 @@ class ALLanguageServer(SolidLanguageServer):
         # Many AL server versions don't support this, so we use a short timeout
         # and continue regardless of the result
         self._wait_for_project_load(timeout=3)
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        """
-        Define AL-specific directories to ignore during file scanning.
-
-        These directories contain generated files, dependencies, or cache data
-        that should not be analyzed for symbols.
-
-        Args:
-            dirname: Directory name to check
-
-        Returns:
-            True if directory should be ignored
-
-        """
-        al_ignore_dirs = {
-            ".alpackages",  # AL package cache - downloaded dependencies
-            ".alcache",  # AL compiler cache - intermediate compilation files
-            ".altemplates",  # AL templates - code generation templates
-            ".snapshots",  # Test snapshots - test result snapshots
-            "out",  # Compiled output - generated .app files
-            ".vscode",  # VS Code settings - editor configuration
-            "Reference",  # Reference assemblies - .NET dependencies
-            ".netpackages",  # .NET packages - NuGet packages for AL
-            "bin",  # Binary output - compiled binaries
-            "obj",  # Object files - intermediate build artifacts
-        }
-
-        # Check parent class ignore list first, then AL-specific
-        if super().is_ignored_dirname(dirname):
-            return True
-        if os.name == "nt":
-            return dirname.lower() in {d.lower() for d in al_ignore_dirs}
-        return dirname in al_ignore_dirs
 
     # ===== Phase 1: Custom AL Command Implementations =====
 

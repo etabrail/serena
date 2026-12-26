@@ -24,15 +24,13 @@ class SourceKitLSP(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider")
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        # For Swift projects, we should ignore:
-        # - .build: Swift Package Manager build artifacts
-        # - .swiftpm: Swift Package Manager metadata
-        # - node_modules: if the project has JavaScript components
-        # - dist/build: common output directories
-        return super().is_ignored_dirname(dirname) or dirname in [".build", ".swiftpm", "node_modules", "dist", "build"]
+    _IGNORED_DIRNAMES = (
+        ".build",  # Swift Package Manager build artifacts
+        ".swiftpm",  # Swift Package Manager metadata
+        "node_modules",  # if the project has JavaScript components
+        "dist",  # common output directory
+        "build",  # common output directory
+    )
 
     @staticmethod
     def _get_sourcekit_lsp_version() -> str:

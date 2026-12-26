@@ -156,10 +156,6 @@ class RoslynLanguageServer(SolidLanguageServer, ABC):
         self._project_reload_complete = threading.Event()
         self._project_reload_complete.set()
 
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or self._matches_dirname(dirname, self._IGNORED_DIRNAMES)
-
     def _purge_original_symbol_names_for_file(self, relative_file_path: str) -> None:
         key_path = self._document_symbols_cache_key(relative_file_path)
         for cache_key in [k for k in self._original_symbol_names if k[0] == key_path]:

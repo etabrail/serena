@@ -109,6 +109,7 @@ class PascalLanguageServer(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync",)
+    _IGNORED_DIRNAMES = ("lib", "backup", "__history", "__recovery", "bin", "node_modules")
 
     # URL configuration
     PASLS_VERSION = PASLS_VERSION
@@ -922,19 +923,5 @@ class PascalLanguageServer(SolidLanguageServer):
 
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
-        """
-        Check if a directory should be ignored for Pascal projects.
-        Common Pascal/Lazarus directories to ignore.
-        """
-        ignored_dirs = {
-            "lib",
-            "backup",
-            "__history",
-            "__recovery",
-            "bin",
-            ".git",
-            ".svn",
-            ".hg",
-            "node_modules",
-        }
-        return super().is_ignored_dirname(dirname) or dirname.lower() in ignored_dirs
+        # the case of these names varies between IDEs, irrespective of the platform
+        return super().is_ignored_dirname(dirname) or dirname.lower() in self._IGNORED_DIRNAMES

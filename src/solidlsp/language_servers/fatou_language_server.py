@@ -27,6 +27,7 @@ class FatouLanguageServer(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("documentSymbolProvider", "definitionProvider", "referencesProvider")
+    _IGNORED_DIRNAMES = (".julia", "build", "dist")
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         self._indexing_complete = threading.Event()
@@ -43,10 +44,6 @@ class FatouLanguageServer(SolidLanguageServer):
             version_setting_key="fatou_version",
             extra_args=("lsp",),
         )
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in [".julia", "build", "dist"]
 
     def _create_base_initialize_params(self) -> dict:
         return {

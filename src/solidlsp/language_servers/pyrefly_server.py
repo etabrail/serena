@@ -44,6 +44,7 @@ class PyreflyLanguageServer(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "referencesProvider", "documentSymbolProvider")
+    _IGNORED_DIRNAMES = ("venv", "__pycache__")
 
     @classmethod
     def supports_implementation_request(cls) -> bool:
@@ -149,10 +150,6 @@ class PyreflyLanguageServer(SolidLanguageServer):
             version_setting_key="pyrefly_version",
             extra_args=extra_args,
         )
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in ["venv", "__pycache__"]
 
     def _promote_init_to_enclosing_class(
         self,

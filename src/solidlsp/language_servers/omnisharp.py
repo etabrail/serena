@@ -48,6 +48,8 @@ class OmniSharp(SolidLanguageServer):
         - razor_omnisharp_version: Override the pinned Razor plugin version downloaded by Serena.
     """
 
+    _IGNORED_DIRNAMES = ("bin", "obj")
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
         Creates an OmniSharp instance. This class is not meant to be instantiated directly. Use LanguageServer.create() instead.
@@ -93,10 +95,6 @@ class OmniSharp(SolidLanguageServer):
 
         self.definition_available = threading.Event()
         self.references_available = threading.Event()
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in ["bin", "obj"]
 
     def _create_base_initialize_params(self) -> dict:
         """

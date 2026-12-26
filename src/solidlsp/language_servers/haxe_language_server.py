@@ -51,6 +51,8 @@ class HaxeLanguageServer(SolidLanguageServer):
     Requires Haxe compiler (3.4.0+) and Node.js.
     """
 
+    _IGNORED_DIRNAMES = ("node_modules", "export", "dump")
+
     _COMPILATION_TIMEOUT = 60.0
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
@@ -193,14 +195,6 @@ class HaxeLanguageServer(SolidLanguageServer):
             if core_path.endswith(".js"):
                 return ["node", core_path]
             return [core_path, "--stdio"]
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in [
-            "node_modules",
-            "export",
-            "dump",
-        ]
 
     def _create_base_initialize_params(self) -> dict:
         """Return initialize params for the Haxe Language Server.

@@ -122,11 +122,7 @@ class ClojureLSP(SolidLanguageServer):
     _QUOTED_STRING_RE = re.compile(r'"([^"]+)"')
 
     # Clojure-specific directories worth pruning
-    _IGNORED_DIRS = frozenset({".clj-kondo", ".lsp", ".cpcache", "node_modules", "target", "out", "dist"})
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in self._IGNORED_DIRS
+    _IGNORED_DIRNAMES = (".clj-kondo", ".lsp", ".cpcache", "node_modules", "target", "out", "dist")
 
     @staticmethod
     def _parse_project_descriptor_paths(descriptor_path: str) -> list[str]:

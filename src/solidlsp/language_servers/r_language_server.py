@@ -17,23 +17,16 @@ class RLanguageServer(SolidLanguageServer):
     """R Language Server implementation using the languageserver R package."""
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync",)
+    _IGNORED_DIRNAMES = (
+        "renv",  # R environment management
+        "packrat",  # Legacy R package management
+        ".Rproj.user",  # RStudio project files
+        "vignettes",  # Package vignettes (often large)
+    )
 
     @override
     def _get_wait_time_for_cross_file_referencing(self) -> float:
         return 5.0  # R language server needs extra time for workspace indexing in CI environments
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        # For R projects, ignore common directories
-        return super().is_ignored_dirname(dirname) or self._matches_dirname(
-            dirname,
-            [
-                "renv",  # R environment management
-                "packrat",  # Legacy R package management
-                ".Rproj.user",  # RStudio project files
-                "vignettes",  # Package vignettes (often large)
-            ],
-        )
 
     @staticmethod
     def _check_r_installation() -> None:

@@ -25,6 +25,7 @@ class JuliaLanguageServer(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("definitionProvider", "referencesProvider", "documentSymbolProvider")
+    _IGNORED_DIRNAMES = (".julia", "build", "dist")
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         julia_executable = self._setup_runtime_dependency()  # PASS LOGGER
@@ -117,11 +118,6 @@ class JuliaLanguageServer(SolidLanguageServer):
             raise RuntimeError(
                 "LanguageServer.jl installation timed out. Please install manually: julia -e 'using Pkg; Pkg.add(\"LanguageServer\")'"
             )
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        """Define language-specific directories to ignore for Julia projects."""
-        return super().is_ignored_dirname(dirname) or dirname in [".julia", "build", "dist"]
 
     @override
     def _supports_pull_diagnostics(self) -> bool:

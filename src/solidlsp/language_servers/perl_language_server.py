@@ -42,6 +42,14 @@ class PerlLanguageServer(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "referencesProvider")
+    _IGNORED_DIRNAMES = (
+        "blib",  # build library directory
+        "local",  # local Perl module installation
+        ".carton",  # Carton dependency manager cache
+        "vendor",  # vendored dependencies
+        "_build",  # Module::Build output
+        "cover_db",
+    )
 
     @staticmethod
     def _get_perl_version() -> str | None:
@@ -69,16 +77,6 @@ class PerlLanguageServer(SolidLanguageServer):
         except FileNotFoundError:
             return None
         return None
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        # For Perl projects, we should ignore:
-        # - blib: build library directory
-        # - local: local Perl module installation
-        # - .carton: Carton dependency manager cache
-        # - vendor: vendored dependencies
-        # - _build: Module::Build output
-        return super().is_ignored_dirname(dirname) or dirname in ["blib", "local", ".carton", "vendor", "_build", "cover_db"]
 
     @classmethod
     def _setup_runtime_dependencies(cls) -> str:

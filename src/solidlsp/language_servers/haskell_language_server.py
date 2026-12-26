@@ -25,6 +25,8 @@ class HaskellLanguageServer(SolidLanguageServer):
     Uses Haskell Language Server (HLS) for LSP functionality.
     """
 
+    _IGNORED_DIRNAMES = ("dist", "dist-newstyle", ".stack-work", ".cabal-sandbox")
+
     @staticmethod
     def _ensure_hls_installed() -> str:
         """Ensure haskell-language-server-wrapper is available."""
@@ -101,10 +103,6 @@ class HaskellLanguageServer(SolidLanguageServer):
             "haskell",
             solidlsp_settings,
         )
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in ["dist", "dist-newstyle", ".stack-work", ".cabal-sandbox"]
 
     def _create_base_initialize_params(self) -> dict:
         """

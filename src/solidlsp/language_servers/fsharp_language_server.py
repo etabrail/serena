@@ -47,6 +47,8 @@ class FSharpLanguageServer(SolidLanguageServer):
           installed by Serena (default: the bundled Serena version).
     """
 
+    _IGNORED_DIRNAMES = ("bin", "obj", "packages", ".paket", "paket-files", ".fake", ".ionide")
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
         Creates an FSharpLanguageServer instance. This class is not meant to be instantiated directly.
@@ -60,18 +62,6 @@ class FSharpLanguageServer(SolidLanguageServer):
             "fsharp",
             solidlsp_settings,
         )
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in [
-            "bin",
-            "obj",
-            "packages",
-            ".paket",
-            "paket-files",
-            ".fake",
-            ".ionide",
-        ]
 
     def _fix_module_selection_range(
         self, symbol: ls_types.UnifiedSymbolInformation, file_content: str

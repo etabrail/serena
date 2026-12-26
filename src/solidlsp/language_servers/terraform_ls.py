@@ -4,8 +4,6 @@ import logging
 import os
 import shutil
 
-from overrides import override
-
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_utils import PlatformUtils
@@ -57,10 +55,7 @@ class TerraformLS(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "completionProvider", "definitionProvider")
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in [".terraform", "terraform.tfstate.d"]
+    _IGNORED_DIRNAMES = (".terraform", "terraform.tfstate.d")
 
     @staticmethod
     def _determine_log_level(line: str) -> int:

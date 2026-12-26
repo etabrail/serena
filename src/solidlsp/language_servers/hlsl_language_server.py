@@ -63,6 +63,8 @@ class HlslLanguageServer(SolidLanguageServer):
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync",)
     _EXPECTED_SERVER_CAPABILITIES = ("documentSymbolProvider", "definitionProvider")
+    # Unity-specific directories that contain no user-authored shaders
+    _IGNORED_DIRNAMES = ("Library", "Temp", "Logs", "obj", "Packages")
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings) -> None:
         super().__init__(config, repository_root_path, None, "hlsl", solidlsp_settings)
@@ -219,8 +221,3 @@ class HlslLanguageServer(SolidLanguageServer):
             return [{}] * len(items)
 
         self.server.on_request("workspace/configuration", on_configuration_request)
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        """Ignore Unity-specific directories that contain no user-authored shaders."""
-        return super().is_ignored_dirname(dirname) or self._matches_dirname(dirname, {"Library", "Temp", "Logs", "obj", "Packages"})

@@ -50,6 +50,7 @@ class VsCodeHtmlLanguageServer(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("completionProvider",)
+    _IGNORED_DIRNAMES = ("node_modules", "dist", "build", "coverage")
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         super().__init__(
@@ -63,10 +64,6 @@ class VsCodeHtmlLanguageServer(SolidLanguageServer):
     @override
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in ["node_modules", "dist", "build", "coverage"]
 
     class DependencyProvider(LanguageServerDependencyProviderSinglePath):
         def _get_or_install_core_dependency(self) -> str:

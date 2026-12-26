@@ -36,6 +36,7 @@ class ClangdLanguageServer(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("completionProvider",)
+    _IGNORED_DIRNAMES = (".ccls-cache",)
 
     @staticmethod
     def _determine_log_level(line: str) -> int:
@@ -102,10 +103,8 @@ class ClangdLanguageServer(SolidLanguageServer):
 
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
-        return (
-            super().is_ignored_dirname(dirname)
-            or self._matches_dirname(dirname, {".ccls-cache"})
-            or (is_unreal_engine_project(self.repository_root_path) and self._matches_dirname(dirname, UE_IGNORED_DIRNAMES))
+        return super().is_ignored_dirname(dirname) or (
+            is_unreal_engine_project(self.repository_root_path) and self._matches_dirname(dirname, UE_IGNORED_DIRNAMES)
         )
 
     def _raise_if_unreal_without_compile_db(self) -> None:

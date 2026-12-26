@@ -52,6 +52,8 @@ class SolidityLanguageServer(SolidLanguageServer):
     ignores the XDG directory variables.
     """
 
+    _IGNORED_DIRNAMES = ("artifacts", "cache", "typechain-types")
+
     _VALIDATION_COMPLETION_TIMEOUT = 60.0
     """upper bound for awaiting the validation-completion signal (``custom/validation-job-status``),
     aligned with the indexing wait; on cold environments validation includes downloading the pinned
@@ -229,9 +231,6 @@ class SolidityLanguageServer(SolidLanguageServer):
 
         def _create_launch_command(self, core_path: str) -> list[str]:
             return [core_path, "--stdio"]
-
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in {"artifacts", "cache", "typechain-types"}
 
     def _create_base_initialize_params(self) -> dict:
         """Return LSP InitializeParams for the Solidity language server."""

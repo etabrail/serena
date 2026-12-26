@@ -26,6 +26,7 @@ class PyrightServer(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "completionProvider", "definitionProvider")
+    _IGNORED_DIRNAMES = ("venv", "__pycache__")
 
     _TIMEOUT_FOR_INITIAL_ANALYSIS = 60.0
 
@@ -56,10 +57,6 @@ class PyrightServer(SolidLanguageServer):
             version_setting_key="pyright_version",
             extra_args=("--stdio",),
         )
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in ["venv", "__pycache__"]
 
     def _create_base_initialize_params(self) -> dict:
         initialize_params = {

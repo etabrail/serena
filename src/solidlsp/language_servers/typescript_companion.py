@@ -182,7 +182,7 @@ class LanguageServerWithTypeScriptCompanion(SolidLanguageServer, ABC):
     _COMPONENT_FILE_SUFFIX: str | None = None
     """the filename suffix of component files, if the companion needs to have them loaded"""
 
-    _IGNORED_DIRNAMES: tuple[str, ...] = ("node_modules", "dist", "build", "coverage")
+    _IGNORED_DIRNAMES = ("node_modules", "dist", "build", "coverage")
 
     def __init__(
         self,
@@ -362,10 +362,6 @@ class LanguageServerWithTypeScriptCompanion(SolidLanguageServer, ABC):
 
     # endregion
     # region files
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or self._matches_dirname(dirname, self._IGNORED_DIRNAMES)
 
     @override
     def _get_language_id_for_file(self, relative_file_path: str) -> str:

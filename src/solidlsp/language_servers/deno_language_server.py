@@ -31,6 +31,9 @@ class DenoLanguageServer(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "documentSymbolProvider", "referencesProvider")
+    # node_modules appears in Deno projects using npm compatibility; vendor/ holds
+    # vendored remote dependencies. Neither should be indexed as project sources.
+    _IGNORED_DIRNAMES = ("node_modules", "vendor", "dist", "build")
 
     @classmethod
     def supports_implementation_request(cls) -> bool:
@@ -47,12 +50,6 @@ class DenoLanguageServer(SolidLanguageServer):
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        # node_modules appears in Deno projects using npm compatibility; vendor/ holds
-        # vendored remote dependencies. Neither should be indexed as project sources.
-        return super().is_ignored_dirname(dirname) or dirname in ["node_modules", "vendor", "dist", "build"]
 
     class DependencyProvider(LanguageServerDependencyProviderSinglePath):
         def _get_or_install_core_dependency(self) -> str:

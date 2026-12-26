@@ -26,6 +26,12 @@ class Gopls(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "completionProvider", "definitionProvider")
+    _IGNORED_DIRNAMES = (
+        "vendor",  # third-party dependencies vendored into the project
+        "node_modules",  # if the project has JavaScript components
+        "dist",  # common output directory
+        "build",  # common output directory
+    )
 
     # matches a line prefix that consists solely of a leading `type`/`var`/`const` declaration
     # keyword (with optional indentation and the whitespace before the declared identifier).
@@ -36,14 +42,6 @@ class Gopls(SolidLanguageServer):
     @classmethod
     def supports_implementation_request(cls) -> bool:
         return True
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        # For Go projects, we should ignore:
-        # - vendor: third-party dependencies vendored into the project
-        # - node_modules: if the project has JavaScript components
-        # - dist/build: common output directories
-        return super().is_ignored_dirname(dirname) or dirname in ["vendor", "node_modules", "dist", "build"]
 
     @staticmethod
     def _determine_log_level(line: str) -> int:

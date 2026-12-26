@@ -51,6 +51,7 @@ class VtsLanguageServer(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "completionProvider")
+    _IGNORED_DIRNAMES = ("node_modules", "dist", "build")
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
@@ -65,14 +66,6 @@ class VtsLanguageServer(SolidLanguageServer):
             solidlsp_settings,
         )
         self.server_ready = threading.Event()
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in [
-            "node_modules",
-            "dist",
-            "build",
-        ]
 
     def _get_language_id_for_file(self, relative_file_path: str) -> str:
         # JSX is parsed as TS without this, which silently truncates symbol

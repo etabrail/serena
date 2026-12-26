@@ -138,6 +138,14 @@ class MatlabLanguageServer(SolidLanguageServer):
           indexing for cross-file analysis and mutation operations.
     """
 
+    _IGNORED_DIRNAMES = (
+        "node_modules",  # JavaScript dependencies ignored by MATLAB language server
+        "slprj",  # Simulink project files
+        "codegen",  # Code generation output
+        "sldemo_cache",  # Simulink demo cache
+        "helperFiles",  # Common helper file directories
+    )
+
     @dataclass(frozen=True)
     class _MatlabAnalysisProtocolSession:
         """Validated maintained MATLAB analysis protocol session."""
@@ -1504,25 +1512,6 @@ class MatlabLanguageServer(SolidLanguageServer):
             self._protocol_session = None
             self.server_ready.clear()
             raise
-
-    _MATLAB_IGNORED_DIRNAMES: ClassVar[frozenset[str]] = frozenset(
-        {
-            "node_modules",  # JavaScript dependencies ignored by MATLAB language server
-            "slprj",  # Simulink project files
-            "codegen",  # Code generation output
-            "sldemo_cache",  # Simulink demo cache
-            "helperFiles",  # Common helper file directories
-        }
-    )
-    _MATLAB_IGNORED_DIRNAMES_LOWER: ClassVar[frozenset[str]] = frozenset(d.lower() for d in _MATLAB_IGNORED_DIRNAMES)
-
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        """Define MATLAB-specific directories to ignore."""
-        if super().is_ignored_dirname(dirname):
-            return True
-        if os.name == "nt":
-            return dirname.lower() in self._MATLAB_IGNORED_DIRNAMES_LOWER
-        return dirname in self._MATLAB_IGNORED_DIRNAMES
 
     def _request_raw_document_symbols(
         self, relative_file_path: str, file_data: LSPFileBuffer | None

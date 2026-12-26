@@ -13,12 +13,14 @@ import threading
 
 from overrides import override
 
-from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, SolidLanguageServer
+from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_utils import FileUtils
 from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.subprocess_util import subprocess_run
+
+from .php_language_server import PhpLanguageServer
 
 log = logging.getLogger(__name__)
 
@@ -45,7 +47,7 @@ def _phpactor_sha(version: str) -> str | None:
     return None
 
 
-class PhpactorServer(SolidLanguageServer):
+class PhpactorServer(PhpLanguageServer):
     """
     Provides PHP specific instantiation of the LanguageServer class using Phpactor.
 
@@ -81,10 +83,6 @@ class PhpactorServer(SolidLanguageServer):
     # of a server that never reports.
     INDEXING_TIMEOUT = 120.0
     INDEXING_START_GRACE = 5.0
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in self._ignored_dirnames
 
     class DependencyProvider(LanguageServerDependencyProviderSinglePath):
         def _get_or_install_core_dependency(self) -> str:
@@ -140,17 +138,7 @@ class PhpactorServer(SolidLanguageServer):
             return ["php", core_path, "language-server"]
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        super().__init__(config, repository_root_path, None, "php", solidlsp_settings)
-
-        self._ignored_dirnames = {"node_modules", "cache"}
-        if self._custom_settings.get("ignore_vendor", True):
-            self._ignored_dirnames.add("vendor")
-        log.info(f"Ignoring the following directories for PHP (Phpactor): {', '.join(sorted(self._ignored_dirnames))}")
-
-        # extending Serena's source matcher with project-specific PHP extensions
-        file_filter = self._custom_settings.get("file_filter")
-        if file_filter:
-            self.get_source_fn_matcher().add_extensions(*file_filter)
+        super().__init__(config, repository_root_path, solidlsp_settings)
 
         # tracking the workspace indexing that Phpactor reports as work-done progress
         self._progress_lock = threading.Lock()

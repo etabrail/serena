@@ -13,12 +13,13 @@ from time import sleep
 
 from overrides import override
 
-from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, SolidLanguageServer
+from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_utils import PlatformId, PlatformUtils
 from solidlsp.settings import SolidLSPSettings
 
 from .common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
+from .php_language_server import PhpLanguageServer
 
 log = logging.getLogger(__name__)
 
@@ -26,7 +27,7 @@ INITIAL_DEVSENSE_PHP_LS_VERSION = "1.0.19197"
 DEFAULT_DEVSENSE_PHP_LS_VERSION = "1.0.19197"
 
 
-class DevsensePHPLanguageServer(SolidLanguageServer):
+class DevsensePHPLanguageServer(PhpLanguageServer):
     """PHP Language Server provided by the standalone Devsense npm package.
 
     Devsense is an experimental alternative to Intelephense. Basic language
@@ -118,20 +119,8 @@ class DevsensePHPLanguageServer(SolidLanguageServer):
         def _create_launch_command(self, core_path: str) -> list[str]:
             return [core_path, "--stdio"]
 
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in self._ignored_dirnames
-
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        super().__init__(config, repository_root_path, None, "php", solidlsp_settings)
-        self._ignored_dirnames = {"node_modules", "cache"}
-        if self._custom_settings.get("ignore_vendor", True):
-            self._ignored_dirnames.add("vendor")
-
-        file_filter = self._custom_settings.get("file_filter")
-        if file_filter:
-            self.get_source_fn_matcher().add_extensions(*file_filter)
-
+        super().__init__(config, repository_root_path, solidlsp_settings)
         self._did_sleep_before_references = False
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:

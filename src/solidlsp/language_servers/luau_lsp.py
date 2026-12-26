@@ -86,21 +86,15 @@ class LuauLanguageServer(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "documentSymbolProvider", "referencesProvider")
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or self._matches_dirname(
-            dirname,
-            [
-                "node_modules",
-                "Packages",  # Wally packages
-                "DevPackages",  # Wally dev packages
-                "roblox_packages",  # Some Rojo projects
-                "build",
-                "dist",
-                ".cache",
-            ],
-        )
+    _IGNORED_DIRNAMES = (
+        "node_modules",
+        "Packages",  # Wally packages
+        "DevPackages",  # Wally dev packages
+        "roblox_packages",  # Some Rojo projects
+        "build",
+        "dist",
+        ".cache",
+    )
 
     class DependencyProvider(LanguageServerDependencyProviderSinglePath):
         def _get_or_install_core_dependency(self) -> str:

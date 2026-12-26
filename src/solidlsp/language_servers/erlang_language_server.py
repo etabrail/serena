@@ -61,6 +61,17 @@ ELP_EXECUTABLE_NAME_BY_PLATFORM_ID: dict[PlatformId, str] = {
 class ErlangLanguageServer(SolidLanguageServer):
     """Language server for Erlang using the official Erlang Language Platform."""
 
+    _IGNORED_DIRNAMES = (
+        "_build",  # rebar3 build artifacts
+        "deps",  # dependencies
+        "ebin",  # compiled beam files
+        ".rebar3",  # rebar3 cache
+        "logs",  # log files
+        "node_modules",  # if the project has JavaScript components
+        "_checkouts",
+        "cover",
+    )
+
     class DependencyProvider(LanguageServerDependencyProviderSinglePath):
         """Downloads the pinned official ELP release asset for the current platform."""
 
@@ -242,26 +253,6 @@ class ErlangLanguageServer(SolidLanguageServer):
         settling_time = 15.0 if is_ci else 5.0
         log.info("ELP initialized; allowing %.1f seconds for indexing to settle", settling_time)
         time.sleep(settling_time)
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        # For Erlang projects, we should ignore:
-        # - _build: rebar3 build artifacts
-        # - deps: dependencies
-        # - ebin: compiled beam files
-        # - .rebar3: rebar3 cache
-        # - logs: log files
-        # - node_modules: if the project has JavaScript components
-        return super().is_ignored_dirname(dirname) or dirname in [
-            "_build",
-            "deps",
-            "ebin",
-            ".rebar3",
-            "logs",
-            "node_modules",
-            "_checkouts",
-            "cover",
-        ]
 
     def is_ignored_filename(self, filename: str) -> bool:
         """Check if a filename should be ignored."""

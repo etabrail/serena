@@ -77,6 +77,11 @@ Status of the `main` branch. Changes prior to the next official version change w
       synchronisation is disabled for the LSP backend
 
 * Language Servers:
+  - Fix: on Windows, some language servers searched dependency and build directories if the directory's name was
+    spelled in a different case (e.g. `Build` instead of `build`). Upper and lower case is now irrelevant there
+    for all languages.
+  - Language servers now declare the directories to ignore in `_IGNORED_DIRNAMES` instead of overriding `is_ignored_dirname`;
+    existing overrides in custom language servers keep working.
   - The start-up sequence is now implemented once, in `SolidLanguageServer`, instead of separately for each language server.
     - If a server lacks a required capability, the error now names the capability instead of being an empty assertion error.
     - Each server's advertised capabilities are logged at start-up.

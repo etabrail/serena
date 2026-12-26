@@ -1528,6 +1528,11 @@ class SolidLanguageServer(ABC):
             ".vscode",  # Doesn't contain symbols
         }
     )
+    _IGNORED_DIRNAMES: ClassVar[Collection[str]] = ()
+    """
+    names of further directories which contain no relevant source files in projects of the respective language,
+    e.g. dependencies and build artifacts
+    """
 
     _SYMBOL_CACHE_TYPES = [DocumentSymbols, SymbolBody, SymbolKind]
     """
@@ -1548,13 +1553,17 @@ class SolidLanguageServer(ABC):
             return any(lowered == candidate.lower() for candidate in names)
         return dirname in names
 
-    # To be overridden and extended by subclasses
     def is_ignored_dirname(self, dirname: str) -> bool:
         """
-        A language-specific condition for directories that should always be ignored. For example, venv
-        in Python and node_modules in JS/TS should be ignored always.
+        Determines whether directories with the given name are always ignored, regardless of where they are located.
+
+        The default implementation considers the names declared in `_IGNORED_DIRNAMES` in addition to those which are
+        irrelevant in every project. Overriding is appropriate only if the names cannot be enumerated or depend on the project.
+
+        :param dirname: the name of the directory (without its path)
+        :return: whether to ignore the directory
         """
-        return self._matches_dirname(dirname, self._ALWAYS_IGNORED_DIRS)
+        return self._matches_dirname(dirname, self._ALWAYS_IGNORED_DIRS) or self._matches_dirname(dirname, self._IGNORED_DIRNAMES)
 
     @staticmethod
     def _determine_log_level(line: str) -> int:

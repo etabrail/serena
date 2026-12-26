@@ -16,15 +16,13 @@ from solidlsp.ls import (
     LanguageServerDependencyProvider,
     LanguageServerDependencyProviderSinglePath,
     LSPFileBuffer,
-    SolidLanguageServer,
 )
-from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_utils import PlatformId, PlatformUtils
 from solidlsp.lsp_protocol_handler import lsp_types as protocol_lsp_types
 from solidlsp.lsp_protocol_handler.lsp_types import Definition, DefinitionParams, InitializeResult, LocationLink
-from solidlsp.settings import SolidLSPSettings
 
 from .common import RuntimeDependency, RuntimeDependencyCollection
+from .php_language_server import PhpLanguageServer
 
 log = logging.getLogger(__name__)
 
@@ -112,7 +110,7 @@ def _create_phpantom_dependencies(version: str) -> RuntimeDependencyCollection:
     return RuntimeDependencyCollection(dependencies)
 
 
-class PHPantomServer(SolidLanguageServer):
+class PHPantomServer(PhpLanguageServer):
     """
     Provides PHP specific instantiation of the LanguageServer class using PHPantom.
 
@@ -131,10 +129,6 @@ class PHPantomServer(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "completionProvider", "definitionProvider", "documentSymbolProvider")
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in self._ignored_dirnames
 
     class DependencyProvider(LanguageServerDependencyProviderSinglePath):
         def _get_or_install_core_dependency(self) -> str:
@@ -170,18 +164,6 @@ class PHPantomServer(SolidLanguageServer):
 
         def _create_launch_command(self, core_path: str) -> list[str]:
             return [core_path, "--stdio"]
-
-    def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        super().__init__(config, repository_root_path, None, "php", solidlsp_settings)
-        self._ignored_dirnames = {"node_modules", "cache"}
-        if self._custom_settings.get("ignore_vendor", True):
-            self._ignored_dirnames.add("vendor")
-        log.info(f"Ignoring the following directories for PHP (PHPantom): {', '.join(sorted(self._ignored_dirnames))}")
-
-        # extending Serena's source matcher with project-specific PHP extensions
-        file_filter = self._custom_settings.get("file_filter")
-        if file_filter:
-            self.get_source_fn_matcher().add_extensions(*file_filter)
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)

@@ -24,6 +24,8 @@ class Lean4LanguageServer(SolidLanguageServer):
     Requires ``lean`` to be installed and available on PATH (typically via elan).
     """
 
+    _IGNORED_DIRNAMES = (".lake", "build")
+
     class DependencyProvider(LanguageServerDependencyProviderSinglePath):
         def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str, repository_root_path: str):
             super().__init__(custom_settings, ls_resources_dir)
@@ -88,10 +90,6 @@ class Lean4LanguageServer(SolidLanguageServer):
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir, self.repository_root_path)
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in [".lake", "build"]
 
     def _create_base_initialize_params(self) -> dict:
         """

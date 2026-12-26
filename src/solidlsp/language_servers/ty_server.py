@@ -27,6 +27,7 @@ class TyLanguageServer(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "referencesProvider", "documentSymbolProvider")
+    _IGNORED_DIRNAMES = ("venv", "__pycache__")
 
     @classmethod
     def supports_type_hierarchy_request(cls) -> bool:
@@ -69,10 +70,6 @@ class TyLanguageServer(SolidLanguageServer):
             version_setting_key="ty_version",
             extra_args=("server",),
         )
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in ["venv", "__pycache__"]
 
     @override
     def _get_language_id_for_file(self, relative_file_path: str) -> str:

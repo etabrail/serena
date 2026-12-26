@@ -128,6 +128,8 @@ class TypeScriptLanguageServer(SolidLanguageServer):
     loaded by typescript-language-server.
     """
 
+    _IGNORED_DIRNAMES = ("node_modules", "dist", "build")
+
     _LANGUAGE_IDS_BY_SUFFIX = {
         ".ts": "typescript",
         ".mts": "typescript",
@@ -337,14 +339,6 @@ class TypeScriptLanguageServer(SolidLanguageServer):
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in [
-            "node_modules",
-            "dist",
-            "build",
-        ]
 
     @staticmethod
     def _determine_log_level(line: str) -> int:

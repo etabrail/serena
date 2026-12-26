@@ -25,15 +25,14 @@ class ZigLanguageServer(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "documentSymbolProvider", "referencesProvider")
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        # For Zig projects, we should ignore:
-        # - zig-cache: build cache directory
-        # - zig-out: default build output directory
-        # - .zig-cache: alternative cache location
-        # - node_modules: if the project has JavaScript components
-        return super().is_ignored_dirname(dirname) or dirname in ["zig-cache", "zig-out", ".zig-cache", "node_modules", "build", "dist"]
+    _IGNORED_DIRNAMES = (
+        "zig-cache",  # build cache directory
+        "zig-out",  # default build output directory
+        ".zig-cache",  # alternative cache location
+        "node_modules",  # if the project has JavaScript components
+        "build",
+        "dist",
+    )
 
     @staticmethod
     def _get_zig_version() -> str | None:

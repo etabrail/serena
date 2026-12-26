@@ -31,6 +31,7 @@ class OcamlLanguageServer(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("completionProvider",)
+    _IGNORED_DIRNAMES = ("_build", "_opam", ".opam")
 
     _ocaml_version: tuple[int, int, int]
     _lsp_version: tuple[int, int, int]
@@ -313,11 +314,6 @@ class OcamlLanguageServer(SolidLanguageServer):
             "ocaml",
             solidlsp_settings,
         )
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        """Define language-specific directories to ignore for OCaml projects."""
-        return super().is_ignored_dirname(dirname) or dirname in ["_build", "_opam", ".opam"]
 
     def _create_base_initialize_params(self) -> dict:
         """

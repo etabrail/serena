@@ -35,6 +35,7 @@ class RustAnalyzer(SolidLanguageServer):
     """
 
     _EXPECTED_SERVER_CAPABILITIES = ("completionProvider",)
+    _IGNORED_DIRNAMES = ("target",)
 
     @classmethod
     def supports_implementation_request(cls) -> bool:
@@ -212,10 +213,6 @@ class RustAnalyzer(SolidLanguageServer):
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in ["target"]
 
     def _create_base_initialize_params(self) -> dict:
         """

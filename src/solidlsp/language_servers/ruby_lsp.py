@@ -37,6 +37,18 @@ class RubyLsp(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("completionProvider",)
+    _IGNORED_DIRNAMES = (
+        "vendor",  # Ruby vendor directory
+        ".bundle",  # Bundler cache
+        "tmp",  # Temporary files
+        "log",  # Log files
+        "coverage",  # Test coverage reports
+        ".yardoc",  # YARD documentation cache
+        "doc",  # Generated documentation
+        "node_modules",  # Node modules (for Rails with JS)
+        "storage",  # Active Storage files (Rails)
+        ".ruby-lsp",
+    )
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
@@ -53,23 +65,6 @@ class RubyLsp(SolidLanguageServer):
         self.set_request_timeout(30.0)  # 30 seconds for initialization and requests
 
     _IGNORED_SUBPATHS = frozenset({"public/packs", "public/webpack", "public/assets"})
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        """Override to ignore Ruby-specific directories that cause performance issues."""
-        ruby_ignored_dirs = [
-            "vendor",  # Ruby vendor directory
-            ".bundle",  # Bundler cache
-            "tmp",  # Temporary files
-            "log",  # Log files
-            "coverage",  # Test coverage reports
-            ".yardoc",  # YARD documentation cache
-            "doc",  # Generated documentation
-            "node_modules",  # Node modules (for Rails with JS)
-            "storage",  # Active Storage files (Rails)
-            ".ruby-lsp",
-        ]
-        return super().is_ignored_dirname(dirname) or dirname in ruby_ignored_dirs
 
     @override
     def is_ignored_path(

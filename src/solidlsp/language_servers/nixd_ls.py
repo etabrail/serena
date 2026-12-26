@@ -63,6 +63,10 @@ class NixLanguageServer(SolidLanguageServer):
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "documentSymbolProvider", "referencesProvider")
+    _IGNORED_DIRNAMES = (
+        "result",  # nix build output symlinks
+        ".direnv",  # direnv cache
+    )
 
     _HOVER_RETRY_COUNT = 5
     _HOVER_RETRY_DELAY_SECONDS = 0.1
@@ -299,11 +303,8 @@ class NixLanguageServer(SolidLanguageServer):
 
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
-        # For Nix projects, we should ignore:
-        # - result: nix build output symlinks
-        # - result-*: multiple build outputs
-        # - .direnv: direnv cache
-        return super().is_ignored_dirname(dirname) or dirname in ["result", ".direnv"] or dirname.startswith("result-")
+        # builds with multiple outputs create symlinks named result-<output>
+        return super().is_ignored_dirname(dirname) or dirname.startswith("result-")
 
     @staticmethod
     def _create_default_nixd_settings() -> dict[str, Any]:
