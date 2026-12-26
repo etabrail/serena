@@ -13,7 +13,6 @@ from unittest.mock import MagicMock
 import pytest
 
 from solidlsp import ls_types
-from solidlsp.language_servers.angular_language_server import AngularLanguageServer
 from solidlsp.language_servers.astro_language_server import AstroLanguageServer
 from solidlsp.language_servers.godot_language_server import GodotLanguageServer
 from solidlsp.language_servers.matlab_refusal import MatlabMutationRefusal
@@ -225,28 +224,6 @@ def test_godot_fix_symbol_ranges_uses_utf16_and_preserves_shared_range_dicts() -
     body = symbol["body"]
     assert isinstance(body, SymbolBody)
     assert body.get_text() == line
-
-
-def test_angular_request_raw_document_symbols_uses_dirty_in_memory_contents(tmp_path: Path) -> None:
-    ts_file = tmp_path / "comp.ts"
-    ts_file.write_text("export class OldName {}\n", encoding="utf-8")
-
-    observed_contents: list[str] = []
-
-    class _RecordingCompanion(_FakeCompositeLS):
-        def _request_raw_document_symbols(self, relative_file_path: str, file_data: LSPFileBuffer | None):
-            assert file_data is not None
-            observed_contents.append(file_data.contents)
-            return []
-
-    ts_companion = _RecordingCompanion(tmp_path)
-    primary = _FakeCompositeLS(tmp_path, companions=(ts_companion,))
-
-    with primary.open_file("comp.ts") as dirty_fb:
-        primary.set_file_buffer_contents("comp.ts", "export class NewName {}\n")
-        AngularLanguageServer._request_companion_raw_document_symbols(ts_companion, "comp.ts", dirty_fb)
-
-    assert observed_contents == ["export class NewName {}\n"]
 
 
 def test_vue_astro_svelte_reference_deduplication_folds_case_on_windows() -> None:

@@ -8,7 +8,6 @@ import logging
 import os
 import shutil
 import threading
-from collections.abc import Sequence
 from pathlib import Path
 from time import sleep
 from typing import Any, cast
@@ -18,27 +17,21 @@ from overrides import override
 
 from solidlsp import ls_types
 from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
-from solidlsp.language_servers.typescript_language_server import (
-    TypeScriptLanguageServer,
-    prefer_non_node_modules_definition,
+from solidlsp.language_servers.typescript_companion import (
+    CompanionTypeScriptServer,
+    LanguageServerWithTypeScriptCompanion,
+    TypeScriptPlugin,
 )
 from solidlsp.ls import (
-    CallHierarchyEdge,
-    CodeActionItem,
-    DefinitionLocationsResult,
-    DocumentDiagnosticsResult,
-    ImplementationLocationsResult,
-    LanguageServerDependencyProvider,
     LSPFileBuffer,
     ReferenceLocationsResult,
-    SolidLanguageServer,
 )
-from solidlsp.ls_config import FilenameMatcher, LanguageServerConfig, LanguageServerId
+from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.ls_types import Location
+from solidlsp.ls_types import Location, SymbolKind
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler import lsp_types
-from solidlsp.lsp_protocol_handler.lsp_types import CallHierarchyItem, DocumentSymbol, ExecuteCommandParams, SymbolInformation
+from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, ExecuteCommandParams, SymbolInformation
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.navigation import DroppedReferenceLocation, ReferenceCoverage
 from solidlsp.settings import SolidLSPSettings
@@ -46,122 +39,7 @@ from solidlsp.settings import SolidLSPSettings
 log = logging.getLogger(__name__)
 
 
-class VueTypeScriptServer(TypeScriptLanguageServer):
-    """TypeScript LS configured with @vue/typescript-plugin for Vue file support."""
-
-    def get_source_fn_matcher(self) -> FilenameMatcher:
-        # must override with Vue-specific matcher to ensure .vue files are included (as they can be discovered via references,
-        # for instance; otherwise, we may find references in .vue files but then filter the results out, because .vue files are ignored.)
-        return LanguageServerId.VUE.get_source_fn_matcher()
-
-    class DependencyProvider(TypeScriptLanguageServer.DependencyProvider):
-        """Dependency provider that returns a pre-resolved executable path.
-
-        The Vue LS install (run by ``VueLanguageServer._setup_runtime_dependencies``)
-        already locates the ``typescript-language-server`` binary alongside the Vue
-        language server, so the companion does not need to perform another install
-        lookup — it just returns the path it was constructed with.
-        """
-
-        def __init__(
-            self,
-            custom_settings: SolidLSPSettings.CustomLSSettings,
-            ls_resources_dir: str,
-            explicit_executable_path: str,
-        ) -> None:
-            super().__init__(custom_settings, ls_resources_dir)
-            self._explicit_executable_path = explicit_executable_path
-
-        @override
-        def _get_or_install_core_dependency(self) -> str:
-            return self._explicit_executable_path
-
-    @override
-    def _get_language_id_for_file(self, relative_file_path: str) -> str:
-        """Return the correct language ID for files.
-
-        Vue files must be opened with language ID "vue" for the @vue/typescript-plugin
-        to process them correctly. The plugin is configured with "languages": ["vue"]
-        in the initialization options.
-        """
-        ext = os.path.splitext(relative_file_path)[1].lower()
-        if ext == ".vue":
-            return "vue"
-        elif ext == ".tsx":
-            return "typescriptreact"
-        elif ext == ".jsx":
-            return "javascriptreact"
-        elif ext in (".ts", ".mts", ".cts"):
-            return "typescript"
-        elif ext in (".js", ".mjs", ".cjs"):
-            return "javascript"
-        else:
-            return "typescript"
-
-    def __init__(
-        self,
-        config: LanguageServerConfig,
-        repository_root_path: str,
-        solidlsp_settings: SolidLSPSettings,
-        vue_plugin_path: str,
-        tsdk_path: str,
-        ts_ls_executable_path: str,
-    ):
-        self._vue_plugin_path = vue_plugin_path
-        self._custom_tsdk_path = tsdk_path
-        # Stored as instance state so the override survives across concurrent
-        # constructions of multiple VueLanguageServer instances. The class
-        # attribute pattern this replaces was racy: two parallel constructors
-        # could see each other's value in the brief window between assignment
-        # and reset.
-        self._explicit_ts_ls_executable = ts_ls_executable_path
-        super().__init__(config, repository_root_path, solidlsp_settings)
-
-    @override
-    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
-        return self.DependencyProvider(
-            self._custom_settings,
-            self._ls_resources_dir,
-            self._explicit_ts_ls_executable,
-        )
-
-    @override
-    def _get_pinned_tsdk_path(self) -> str:
-        return self._custom_tsdk_path
-
-    @override
-    def _create_base_initialize_params(self) -> dict:
-        params = super()._create_base_initialize_params()
-
-        params["initializationOptions"] = {
-            "plugins": [
-                {
-                    "name": "@vue/typescript-plugin",
-                    "location": self._vue_plugin_path,
-                    "languages": ["vue"],
-                }
-            ],
-            "tsserver": {
-                "path": self._custom_tsdk_path,
-            },
-        }
-
-        if "workspace" in params["capabilities"]:
-            params["capabilities"]["workspace"]["executeCommand"] = {"dynamicRegistration": True}
-
-        return params
-
-    @override
-    def _start_server(self) -> None:
-        def workspace_configuration_handler(params: dict) -> list:
-            items = params.get("items", [])
-            return [{} for _ in items]
-
-        self.server.on_request("workspace/configuration", workspace_configuration_handler)
-        super()._start_server()
-
-
-class VueLanguageServer(SolidLanguageServer):
+class VueLanguageServer(LanguageServerWithTypeScriptCompanion):
     """
     Language server for Vue Single File Components using @vue/language-server (Volar) with companion TypeScript LS.
 
@@ -173,12 +51,10 @@ class VueLanguageServer(SolidLanguageServer):
         - typescript_language_server_version: Version of typescript-language-server to install (default: "5.1.3")
     """
 
-    TS_SERVER_READY_TIMEOUT = 5.0
     VUE_SERVER_READY_TIMEOUT = 3.0
 
-    @classmethod
-    def supports_implementation_request(cls) -> bool:
-        return True
+    _COMPONENT_FILE_SUFFIX = ".vue"
+    _IGNORED_DIRNAMES = (*LanguageServerWithTypeScriptCompanion._IGNORED_DIRNAMES, ".nuxt", ".output")
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         vue_lsp_executable_path, self.tsdk_path, self._ts_ls_cmd = self._setup_runtime_dependencies(config, solidlsp_settings)
@@ -189,18 +65,32 @@ class VueLanguageServer(SolidLanguageServer):
             ProcessLaunchInfo(cmd=vue_lsp_executable_path, cwd=repository_root_path),
             "vue",
             solidlsp_settings,
-            cache_version_raw_document_symbols=2,
+            cache_version_raw_document_symbols=3,
         )
         self.server_ready = threading.Event()
         self.initialize_searcher_command_available = threading.Event()
-        self._ts_server: VueTypeScriptServer | None = None
-        self._ts_server_started = False
-        self._vue_files_indexed = False
-        self._indexed_vue_file_uris: list[str] = []
         self._ls_operational_ready_event = threading.Event()
         self._ls_operational_lock = threading.Lock()
         self._ls_operational_thread: threading.Thread | None = None
         self._stopping_event = threading.Event()
+
+    @override
+    def _create_typescript_server(self, config: LanguageServerConfig) -> CompanionTypeScriptServer:
+        plugin_path = os.path.join(self._vue_ls_dir, "node_modules", "@vue", "typescript-plugin")
+        return CompanionTypeScriptServer(
+            config,
+            self.repository_root_path,
+            self._solidlsp_settings,
+            source_fn_matcher=self.get_source_fn_matcher(),
+            plugin=TypeScriptPlugin("@vue/typescript-plugin", plugin_path, "vue"),
+            tsdk_path=self.tsdk_path,
+            ts_ls_executable_path=self._ts_ls_cmd,
+        )
+
+    @override
+    def _is_analyzed_by_companion(self, relative_file_path: str) -> bool:
+        # the Vue server leaves the TypeScript code in components to the companion
+        return True
 
     def _warm_up_ls_operational_state(self) -> None:
         """Warm up the Vue language server operational state asynchronously."""
@@ -215,6 +105,7 @@ class VueLanguageServer(SolidLanguageServer):
         except Exception:
             log.exception("Error while warming up Vue language server operational state")
 
+    @override
     def _ensure_ls_operational(self) -> None:
         # short-circuit completed warm-up
         if self._ls_operational_ready_event.is_set():
@@ -244,103 +135,14 @@ class VueLanguageServer(SolidLanguageServer):
             if not self.server_started or (stopping is not None and stopping.is_set()):
                 raise SolidLSPException("Language Server not started")
 
-            # index Vue files on the companion TypeScript server
-            self._ensure_vue_files_indexed_on_ts_server()
+            # make the companion TypeScript server aware of the components
+            self._load_component_files(must_load_all=False)
 
             if not self.server_started or (stopping is not None and stopping.is_set()):
                 raise SolidLSPException("Language Server not started")
 
             # publish operational readiness
             self._ls_operational_ready_event.set()
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in [
-            "node_modules",
-            "dist",
-            "build",
-            "coverage",
-            ".nuxt",
-            ".output",
-        ]
-
-    @override
-    def _get_language_id_for_file(self, relative_file_path: str) -> str:
-        ext = os.path.splitext(relative_file_path)[1].lower()
-        if ext == ".vue":
-            return "vue"
-        elif ext == ".tsx":
-            return "typescriptreact"
-        elif ext == ".jsx":
-            return "javascriptreact"
-        elif ext in (".ts", ".mts", ".cts"):
-            return "typescript"
-        elif ext in (".js", ".mjs", ".cjs"):
-            return "javascript"
-        else:
-            return "vue"
-
-    def _is_typescript_file(self, file_path: str) -> bool:
-        ext = os.path.splitext(file_path)[1].lower()
-        return ext in (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
-
-    def _find_all_vue_files(self) -> list[str]:
-        vue_files = []
-        repo_path = Path(self.repository_root_path)
-
-        for vue_file in repo_path.rglob("*.vue"):
-            try:
-                relative_path = str(vue_file.relative_to(repo_path))
-                if not relative_path.startswith(".") and not self.is_ignored_path(relative_path):
-                    vue_files.append(relative_path)
-            except Exception as e:
-                log.debug(f"Error processing Vue file {vue_file}: {e}")
-
-        return vue_files
-
-    def _ensure_vue_files_indexed_on_ts_server(self) -> None:
-        if self._vue_files_indexed:
-            return
-
-        assert self._ts_server is not None
-        log.info("Indexing .vue files on TypeScript server for cross-file references")
-        vue_files = self._find_all_vue_files()
-        log.debug(f"Found {len(vue_files)} .vue files to index")
-
-        # Prepare the TS server to track new $/progress notifications triggered
-        # by the didOpen calls below. Must happen BEFORE opening files to avoid
-        # a race where progress begins and ends before we start waiting.
-        self._ts_server.expect_indexing()
-
-        for vue_file in vue_files:
-            try:
-                _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ts_server._ensure_reservation_state()
-                with self._ts_server.open_file(vue_file) as file_buffer:
-                    with res_lock:
-                        file_buffer.ref_count += 1
-                        file_buffer._is_workspace_activation_buffer = True
-                    self._indexed_vue_file_uris.append(file_buffer.uri)
-            except Exception as e:
-                log.debug(f"Failed to open {vue_file} on TS server: {e}")
-
-        self._vue_files_indexed = True
-        log.info("Vue file indexing on TypeScript server complete, waiting for TS server to finish processing")
-
-        self._wait_for_ts_indexing_complete()
-
-    def _wait_for_ts_indexing_complete(self) -> None:
-        """Wait for the companion TypeScript server to finish processing opened Vue files.
-
-        Uses the $/progress tracking in TypeScriptLanguageServer: after Vue files are
-        opened, tsserver sends "Initializing JS/TS language features…" progress.
-        We wait for all progress tokens to complete, with a timeout fallback.
-        """
-        assert self._ts_server is not None
-        timeout = TypeScriptLanguageServer.INDEXING_PROGRESS_TIMEOUT
-        if self._ts_server.wait_for_indexing(timeout=timeout):
-            log.info("TypeScript server finished indexing Vue files (signaled via $/progress)")
-        else:
-            log.warning(f"Timeout ({timeout}s) waiting for TypeScript server to finish indexing Vue files, proceeding anyway")
 
     def _send_references_request(self, relative_file_path: str, line: int, column: int) -> list[lsp_types.Location] | None:
         uri = PathUtils.path_to_uri(os.path.join(self.repository_root_path, relative_file_path))
@@ -512,230 +314,10 @@ class VueLanguageServer(SolidLanguageServer):
             results.append(file_refs_result)
             log.info(f"file_refs result: {len(file_refs_result.locations)} references found")
 
-            seen = set()
-            for ref in symbol_refs:
-                loc_key = os.path.normcase(ref["absolutePath"]) if "absolutePath" in ref else ref["uri"]
-                key = (loc_key, ref["range"]["start"]["line"], ref["range"]["start"]["character"])
-                seen.add(key)
-
-            for file_ref in file_refs_result.locations:
-                loc_key = os.path.normcase(file_ref["absolutePath"]) if "absolutePath" in file_ref else file_ref["uri"]
-                key = (loc_key, file_ref["range"]["start"]["line"], file_ref["range"]["start"]["character"])
-                if key not in seen:
-                    symbol_refs.append(file_ref)
-                    seen.add(key)
-
+            symbol_refs = self._deduplicate_reference_locations(symbol_refs, file_refs_result.locations)
             log.info(f"Total references for {relative_file_path}: {len(symbol_refs)} (symbol refs + file refs, deduplicated)")
 
         return self._merge_reference_results(results, symbol_refs)
-
-    @override
-    def request_references(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
-        return self.request_references_with_status(relative_file_path, line, column).locations
-
-    @override
-    def request_definition_with_status(self, relative_file_path: str, line: int, column: int) -> DefinitionLocationsResult:
-        self._ensure_ls_operational()
-        assert self._ts_server is not None
-        with self._synced_companion_context(self._ts_server, relative_file_path):
-            return self._ts_server.request_definition_with_status(relative_file_path, line, column)
-
-    @override
-    def request_definition(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
-        return self.request_definition_with_status(relative_file_path, line, column).locations
-
-    @override
-    def request_implementation_with_status(self, relative_file_path: str, line: int, column: int) -> ImplementationLocationsResult:
-        self._ensure_ls_operational()
-        assert self._ts_server is not None
-        with self._synced_companion_context(self._ts_server, relative_file_path):
-            return self._ts_server.request_implementation_with_status(relative_file_path, line, column)
-
-    @override
-    def request_rename_symbol_edit(self, relative_file_path: str, line: int, column: int, new_name: str) -> ls_types.WorkspaceEdit | None:
-        self._ensure_ls_operational()
-        assert self._ts_server is not None
-        with self._synced_companion_context(self._ts_server, relative_file_path):
-            return self._ts_server.request_rename_symbol_edit(relative_file_path, line, column, new_name)
-
-    @override
-    def request_text_document_diagnostics_with_status(
-        self,
-        relative_file_path: str,
-        start_line: int = 0,
-        end_line: int = -1,
-        min_severity: int = 4,
-    ) -> DocumentDiagnosticsResult:
-        self._ensure_ls_operational()
-        assert self._ts_server is not None
-        with self._synced_companion_context(self._ts_server, relative_file_path):
-            return self._ts_server.request_text_document_diagnostics_with_status(relative_file_path, start_line, end_line, min_severity)
-
-    @override
-    def get_published_diagnostics_generation(self, relative_file_path: str) -> int:
-        if self._ts_server is not None:
-            return self._ts_server.get_published_diagnostics_generation(relative_file_path)
-        return super().get_published_diagnostics_generation(relative_file_path)
-
-    @override
-    def get_cached_published_text_document_diagnostics(
-        self,
-        relative_file_path: str,
-        start_line: int = 0,
-        end_line: int = -1,
-        min_severity: int = 4,
-    ) -> list[ls_types.Diagnostic] | None:
-        if self._ts_server is not None:
-            return self._ts_server.get_cached_published_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
-        return super().get_cached_published_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
-
-    @override
-    def request_published_text_document_diagnostics(
-        self,
-        relative_file_path: str,
-        after_generation: int = -1,
-        timeout: float = 2.5,
-        start_line: int = 0,
-        end_line: int = -1,
-        min_severity: int = 4,
-        allow_cached: bool = True,
-    ) -> list[ls_types.Diagnostic] | None:
-        self._ensure_ls_operational()
-        if self._ts_server is not None:
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_published_text_document_diagnostics(
-                    relative_file_path,
-                    after_generation=after_generation,
-                    timeout=timeout,
-                    start_line=start_line,
-                    end_line=end_line,
-                    min_severity=min_severity,
-                    allow_cached=allow_cached,
-                )
-        return super().request_published_text_document_diagnostics(
-            relative_file_path,
-            after_generation=after_generation,
-            timeout=timeout,
-            start_line=start_line,
-            end_line=end_line,
-            min_severity=min_severity,
-            allow_cached=allow_cached,
-        )
-
-    @override
-    def request_document_formatting(
-        self,
-        relative_file_path: str,
-        *,
-        start_line: int | None = None,
-        end_line: int | None = None,
-        tab_size: int = 4,
-        insert_spaces: bool = True,
-    ) -> list[ls_types.TextEdit]:
-        self._ensure_ls_operational()
-        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_document_formatting(
-                    relative_file_path,
-                    start_line=start_line,
-                    end_line=end_line,
-                    tab_size=tab_size,
-                    insert_spaces=insert_spaces,
-                )
-        return super().request_document_formatting(
-            relative_file_path,
-            start_line=start_line,
-            end_line=end_line,
-            tab_size=tab_size,
-            insert_spaces=insert_spaces,
-        )
-
-    @override
-    def supports_document_formatting(self) -> bool:
-        return super().supports_document_formatting() or (self._ts_server is not None and self._ts_server.supports_document_formatting())
-
-    @override
-    def supports_document_range_formatting(self) -> bool:
-        return super().supports_document_range_formatting() or (
-            self._ts_server is not None and self._ts_server.supports_document_range_formatting()
-        )
-
-    @override
-    def supports_code_actions(self) -> bool:
-        return super().supports_code_actions() or (self._ts_server is not None and self._ts_server.supports_code_actions())
-
-    @override
-    def supports_call_hierarchy(self) -> bool | None:
-        primary = super().supports_call_hierarchy()
-        secondary = self._ts_server.supports_call_hierarchy() if self._ts_server is not None else False
-        if primary is True or secondary is True:
-            return True
-        if primary is False and secondary is False:
-            return False
-        return None
-
-    @override
-    def request_code_actions(
-        self,
-        relative_file_path: str,
-        *,
-        start_line: int | None = None,
-        end_line: int | None = None,
-        only_kinds: Sequence[str] | None = None,
-    ) -> list[CodeActionItem]:
-        self._ensure_ls_operational()
-        if self._ts_server is not None:
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_code_actions(
-                    relative_file_path,
-                    start_line=start_line,
-                    end_line=end_line,
-                    only_kinds=only_kinds,
-                )
-        return super().request_code_actions(
-            relative_file_path,
-            start_line=start_line,
-            end_line=end_line,
-            only_kinds=only_kinds,
-        )
-
-    @override
-    def resolve_code_action(self, item: CodeActionItem, *, relative_file_path: str | None = None) -> CodeActionItem:
-        self._ensure_ls_operational()
-        if (
-            self._ts_server is not None
-            and relative_file_path is not None
-            and self._ts_server.server_started
-            and self._ts_server._supports_code_action_resolve()
-        ):
-            return self._ts_server.resolve_code_action(item, relative_file_path=relative_file_path)
-        return super().resolve_code_action(item, relative_file_path=relative_file_path)
-
-    @override
-    def request_call_hierarchy_outgoing_calls(
-        self, relative_file_path: str, line: int, column: int
-    ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
-        self._ensure_ls_operational()
-        if self._ts_server is not None:
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
-        return super().request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
-
-    @override
-    def request_call_hierarchy_incoming_calls(
-        self, relative_file_path: str, line: int, column: int
-    ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
-        self._ensure_ls_operational()
-        if self._ts_server is not None:
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_call_hierarchy_incoming_calls(relative_file_path, line, column)
-        return super().request_call_hierarchy_incoming_calls(relative_file_path, line, column)
-
-    @override
-    def _iter_companion_servers(self) -> tuple[SolidLanguageServer, ...]:
-        if self._ts_server is not None and self._ts_server_started:
-            return (self._ts_server,)
-        return ()
 
     @classmethod
     def _setup_runtime_dependencies(cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings) -> tuple[list[str], str, str]:
@@ -863,49 +445,6 @@ class VueLanguageServer(SolidLanguageServer):
         }
         return initialize_params
 
-    def _start_typescript_server(self) -> None:
-        try:
-            vue_ts_plugin_path = os.path.join(self._vue_ls_dir, "node_modules", "@vue", "typescript-plugin")
-
-            ts_config = LanguageServerConfig(
-                ls_id=LanguageServerId.TYPESCRIPT,
-                ignored_paths=list(self.config.ignored_paths),
-                trace_lsp_communication=False,
-                encoding=self.config.encoding,
-                workspace_folders=list(self.config.workspace_folders),
-                additional_workspace_folders=list(self.config.additional_workspace_folders),
-                is_project_trusted=self.config.is_project_trusted,
-            )
-
-            log.info("Creating companion VueTypeScriptServer")
-            self._ts_server = VueTypeScriptServer(
-                config=ts_config,
-                repository_root_path=self.repository_root_path,
-                solidlsp_settings=self._solidlsp_settings,
-                vue_plugin_path=vue_ts_plugin_path,
-                tsdk_path=self.tsdk_path,
-                ts_ls_executable_path=self._ts_ls_cmd,
-            )
-            self._ts_server.server.ls_id = self.ls_id
-            self._ts_server.set_request_timeout(getattr(self.server, "_request_timeout", None))
-
-            log.info("Starting companion TypeScript server")
-            self._ts_server.start()
-
-            log.info("Waiting for companion TypeScript server to be ready...")
-            if not self._ts_server.server_ready.wait(timeout=self.TS_SERVER_READY_TIMEOUT):
-                log.warning(
-                    f"Timeout waiting for companion TypeScript server to be ready after {self.TS_SERVER_READY_TIMEOUT} seconds, proceeding anyway"
-                )
-                self._ts_server.server_ready.set()
-
-            self._ts_server_started = True
-            log.info("Companion TypeScript server ready")
-        except BaseException as e:
-            log.error(f"Error starting TypeScript server: {e}")
-            self._stop_typescript_server()
-            raise
-
     def _forward_tsserver_request(self, method: str, params: dict) -> Any:
         if self._ts_server is None:
             log.error("Cannot forward tsserver request - TypeScript server not started")
@@ -925,45 +464,6 @@ class VueLanguageServer(SolidLanguageServer):
         except Exception as e:
             log.error(f"Error forwarding tsserver request {method}: {e}")
             return None
-
-    def _cleanup_indexed_vue_files(self) -> None:
-        if not self._indexed_vue_file_uris or self._ts_server is None:
-            self._indexed_vue_file_uris.clear()
-            self._vue_files_indexed = False
-            return
-
-        log.debug(f"Cleaning up {len(self._indexed_vue_file_uris)} indexed Vue files")
-        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ts_server._ensure_reservation_state()
-        for uri in list(self._indexed_vue_file_uris):
-            try:
-                with res_lock:
-                    file_buffer = self._ts_server.open_file_buffers.get(uri)
-                    if file_buffer is not None:
-                        file_buffer.ref_count -= 1
-                        if file_buffer.ref_count <= 0:
-                            file_buffer.ref_count = 0
-                            try:
-                                file_buffer.close()
-                            finally:
-                                if self._ts_server.open_file_buffers.get(uri) is file_buffer:
-                                    del self._ts_server.open_file_buffers[uri]
-                            log.debug(f"Closed indexed Vue file: {uri}")
-            except Exception as e:
-                log.debug(f"Error closing indexed Vue file {uri}: {e}")
-
-        self._indexed_vue_file_uris.clear()
-        self._vue_files_indexed = False
-
-    def _stop_typescript_server(self) -> None:
-        if self._ts_server is not None:
-            try:
-                log.info("Stopping companion TypeScript server")
-                self._ts_server.stop()
-            except Exception as e:
-                log.warning(f"Error stopping TypeScript server: {e}")
-            finally:
-                self._ts_server = None
-                self._ts_server_started = False
 
     @override
     def _start_server(self) -> None:
@@ -1016,8 +516,6 @@ class VueLanguageServer(SolidLanguageServer):
                 log.error(f"Error handling tsserver/request: {e}")
 
         self.server_ready.clear()
-        self._vue_files_indexed = False
-        self._indexed_vue_file_uris.clear()
         self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_request("workspace/configuration", configuration_handler)
         self.server.on_notification("tsserver/request", tsserver_request_notification_handler)
@@ -1095,31 +593,49 @@ class VueLanguageServer(SolidLanguageServer):
         # serialize shutdown with operational warm-up
         with self._ls_operational_lock:
             self._ls_operational_ready_event.clear()
-            self._cleanup_indexed_vue_files()
             self._stop_typescript_server()
             self._ls_operational_thread = None
 
         super().stop(shutdown_timeout)
 
     @override
-    def _get_preferred_definition(self, definitions: list[ls_types.Location]) -> ls_types.Location:
-        return prefer_non_node_modules_definition(definitions)
+    def request_hover(
+        self, relative_file_path: str, line: int, column: int, file_buffer: LSPFileBuffer | None = None
+    ) -> ls_types.Hover | None:
+        hover = super().request_hover(relative_file_path, line, column, file_buffer=file_buffer)
+        return hover or self._request_component_code_hover(relative_file_path, line, column, file_buffer)
+
+    @override
+    def request_hover_for_open_buffer(self, file_buffer: LSPFileBuffer, line: int, column: int) -> ls_types.Hover | None:
+        hover = super().request_hover_for_open_buffer(file_buffer, line, column)
+        return hover or self._request_component_code_hover(self._get_relative_path_of_buffer(file_buffer), line, column, file_buffer)
+
+    def _request_component_code_hover(
+        self, relative_file_path: str, line: int, column: int, file_buffer: LSPFileBuffer | None
+    ) -> ls_types.Hover | None:
+        """
+        Requests hover information on the code in a component, for which the Vue server, which handles the markup,
+        provides none.
+        """
+        if self._ts_server is None or not relative_file_path.lower().endswith(self._COMPONENT_FILE_SUFFIX):
+            return None
+        return self._request_companion_hover(self._ts_server, relative_file_path, line, column, file_buffer)
 
     @override
     def _request_raw_document_symbols(
         self, relative_file_path: str, file_data: LSPFileBuffer | None
     ) -> list[SymbolInformation] | list[DocumentSymbol] | None:
         """
-        Override to filter out shorthand property references in Vue files.
+        Override to filter out shorthand property references.
 
-        In Vue, when using shorthand syntax in defineExpose like `defineExpose({ pressCount })`,
-        the Vue LSP returns both:
-        - The Variable definition (e.g., `const pressCount = ref(0)`)
+        When using shorthand syntax, e.g. in `defineExpose({ pressCount })` or in the object returned by a
+        composable, the language servers return both:
+        - The definition (e.g., `const pressCount = ref(0)`), which is a Variable or a Constant
         - A Property symbol for the shorthand reference (e.g., `pressCount` in defineExpose)
 
         This causes duplicate symbols with the same name, which breaks symbol lookup.
-        We filter out Property symbols that have a matching Variable with the same name
-        at a different location (the definition), keeping only the definition.
+        We filter out Property symbols that have a matching definition with the same name
+        at a different location, keeping only the definition.
         """
         symbols = super()._request_raw_document_symbols(relative_file_path, file_data)
 
@@ -1138,19 +654,18 @@ class VueLanguageServer(SolidLanguageServer):
         symbols: list[DocumentSymbol] | list[SymbolInformation],
     ) -> list[DocumentSymbol] | list[SymbolInformation]:
         """
-        Filter out Property symbols that have a matching Variable symbol with the same name.
+        Filter out Property symbols that have a matching Variable or Constant symbol with the same name.
 
-        This handles Vue's shorthand property syntax in defineExpose, where the same
-        identifier appears as both a Variable definition and a Property reference.
+        This handles shorthand property syntax, where the same identifier appears as both
+        a definition and a Property reference.
         """
-        VARIABLE_KIND = 13  # SymbolKind.Variable
-        PROPERTY_KIND = 7  # SymbolKind.Property
+        DEFINITION_KINDS = (SymbolKind.Variable, SymbolKind.Constant)
 
         def filter_symbols(syms: list[dict]) -> list[dict]:
-            # Collect all Variable symbol names with their line numbers
+            # Collect the names of all definitions with their line numbers
             variable_names: dict[str, set[int]] = {}
             for sym in syms:
-                if sym.get("kind") == VARIABLE_KIND:
+                if sym.get("kind") in DEFINITION_KINDS:
                     name = sym.get("name", "")
                     line = sym.get("range", {}).get("start", {}).get("line", -1)
                     if name not in variable_names:
@@ -1159,22 +674,21 @@ class VueLanguageServer(SolidLanguageServer):
 
             # Filter: keep symbols that are either:
             # 1. Not a Property, or
-            # 2. A Property without a matching Variable name at a different location
+            # 2. A Property without a matching definition at a different location
             filtered = []
             for sym in syms:
                 name = sym.get("name", "")
                 kind = sym.get("kind")
                 line = sym.get("range", {}).get("start", {}).get("line", -1)
 
-                # If it's a Property with a matching Variable name at a DIFFERENT line, skip it
-                if kind == PROPERTY_KIND and name in variable_names:
-                    # Check if there's a Variable definition at a different line
+                # If it's a Property with a matching definition at a DIFFERENT line, skip it
+                if kind == SymbolKind.Property and name in variable_names:
+                    # Check if there's a definition at a different line
                     var_lines = variable_names[name]
                     if any(var_line != line for var_line in var_lines):
                         # This is a shorthand reference, skip it
                         log.debug(
-                            f"Filtering shorthand property reference '{name}' at line {line} "
-                            f"(Variable definition exists at line(s) {var_lines})"
+                            f"Filtering shorthand property reference '{name}' at line {line} (definition exists at line(s) {var_lines})"
                         )
                         continue
 

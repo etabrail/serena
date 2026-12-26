@@ -10,8 +10,6 @@ import logging
 import os
 import pathlib
 import shutil
-from collections.abc import Sequence
-from contextlib import nullcontext
 from typing import Any, cast
 
 from overrides import override
@@ -22,145 +20,33 @@ from solidlsp.language_servers.common import (
     RuntimeDependencyCollection,
     build_npm_install_command,
 )
+from solidlsp.language_servers.typescript_companion import (
+    CompanionTypeScriptServer,
+    LanguageServerWithTypeScriptCompanion,
+    TypeScriptPlugin,
+)
 from solidlsp.language_servers.typescript_language_server import TypeScriptLanguageServer
 from solidlsp.ls import (
-    CallHierarchyEdge,
-    CodeActionItem,
-    DefinitionLocationsResult,
-    DocumentDiagnosticsResult,
-    DocumentSymbols,
     LanguageServerDependencyProvider,
     LanguageServerDependencyProviderSinglePath,
     LSPFileBuffer,
     ReferenceLocationsResult,
-    SolidLanguageServer,
 )
-from solidlsp.ls_config import FilenameMatcher, LanguageServerConfig, LanguageServerId
-from solidlsp.lsp_protocol_handler.lsp_types import CallHierarchyItem, DocumentSymbol, SymbolInformation
+from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
-TS_EXT = frozenset({".ts", ".tsx", ".mts", ".cts"})
-JS_EXT = frozenset({".js", ".jsx", ".mjs", ".cjs"})
-SVELTE_EXT = frozenset({".svelte"})
-# cap the file listing in SvelteCompanionPreparationError so a large repo cannot bloat the message
-_MAX_FAILED_FILES_IN_ERROR = 10
 
 
-class SvelteCompanionPreparationError(RuntimeError):
-    """Raised when the companion TypeScript server cannot be prepared deterministically."""
-
-
-def _is_ts_file(uri: str) -> bool:
-    return uri.lower().endswith(tuple(TS_EXT | JS_EXT))
-
-
-def _is_svelte_file(uri: str) -> bool:
-    return uri.lower().endswith(tuple(SVELTE_EXT))
-
-
-class SvelteTypeScriptServer(TypeScriptLanguageServer):
-    """Companion TypeScript language server for Svelte projects.
-
-    Loads ``typescript-svelte-plugin`` so the TS graph becomes .svelte-aware:
-    cross-file rename, find-references, and go-to-definition from .ts/.js files
-    into .svelte consumers all work correctly through this companion.
-
-    Spawned and owned by :class:`SvelteLanguageServer`; not instantiated directly.
+class SvelteTypeScriptServer(CompanionTypeScriptServer):
+    """
+    Companion TypeScript server for Svelte projects.
+    It raises an error if it is not ready in time, because a partially indexed program would silently degrade
+    cross-file renames and references.
     """
 
     INDEXING_PROGRESS_TIMEOUT = 120.0
     SERVER_READY_TIMEOUT = 30.0
-
-    class DependencyProvider(TypeScriptLanguageServer.DependencyProvider):
-        """Returns the pre-installed typescript-language-server binary.
-
-        The binary is installed by ``SvelteLanguageServer.DependencyProvider``;
-        this provider just resolves the pre-known path without a separate install.
-        """
-
-        def __init__(
-            self,
-            custom_settings: SolidLSPSettings.CustomLSSettings,
-            ls_resources_dir: str,
-            explicit_executable_path: str,
-        ) -> None:
-            super().__init__(custom_settings, ls_resources_dir)
-            self._explicit_executable_path = explicit_executable_path
-
-        @override
-        def _get_or_install_core_dependency(self) -> str:
-            return self._explicit_executable_path
-
-    def __init__(
-        self,
-        config: LanguageServerConfig,
-        repository_root_path: str,
-        solidlsp_settings: SolidLSPSettings,
-        svelte_plugin_path: str,
-        tsdk_path: str,
-        ts_ls_executable_path: str,
-    ) -> None:
-        self._svelte_plugin_path = svelte_plugin_path
-        self._custom_tsdk_path = tsdk_path
-        # store as instance state, not class attr, to avoid races across parallel instantiations
-        self._explicit_ts_ls_executable = ts_ls_executable_path
-        super().__init__(config, repository_root_path, solidlsp_settings)
-
-    @override
-    def get_source_fn_matcher(self) -> FilenameMatcher:
-        # include .svelte so references returned by the plugin are not filtered out
-        return LanguageServerId.SVELTE.get_source_fn_matcher()
-
-    @override
-    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
-        return self.DependencyProvider(
-            self._custom_settings,
-            self._ls_resources_dir,
-            self._explicit_ts_ls_executable,
-        )
-
-    @override
-    def _get_language_id_for_file(self, relative_file_path: str) -> str:
-        """.svelte files map to 'svelte' to activate the plugin; TS/JS as normal."""
-        ext = os.path.splitext(relative_file_path)[1].lower()
-        if ext in SVELTE_EXT:
-            return "svelte"
-        if ext == ".tsx":
-            return "typescriptreact"
-        if ext == ".jsx":
-            return "javascriptreact"
-        if ext in JS_EXT:
-            return "javascript"
-        return "typescript"
-
-    @override
-    def _get_pinned_tsdk_path(self) -> str:
-        return self._custom_tsdk_path
-
-    @override
-    def _create_base_initialize_params(self) -> dict:
-        params = super()._create_base_initialize_params()
-        params["initializationOptions"] = {
-            "plugins": [
-                {
-                    "name": "typescript-svelte-plugin",
-                    "location": self._svelte_plugin_path,
-                    "languages": ["svelte"],
-                }
-            ],
-            "tsserver": {"path": self._custom_tsdk_path},
-        }
-        return params
-
-    @override
-    def _start_server(self) -> None:
-        def workspace_configuration_handler(params: dict) -> list:
-            items = params.get("items", [])
-            return [{} for _ in items]
-
-        self.server.on_request("workspace/configuration", workspace_configuration_handler)
-        super()._start_server()
 
     @override
     def _handle_server_ready_timeout(self, timeout: float) -> None:
@@ -173,7 +59,7 @@ class SvelteTypeScriptServer(TypeScriptLanguageServer):
         )
 
 
-class SvelteLanguageServer(SolidLanguageServer):
+class SvelteLanguageServer(LanguageServerWithTypeScriptCompanion):
     """
     Svelte language server using ``svelte-language-server``.
 
@@ -188,6 +74,8 @@ class SvelteLanguageServer(SolidLanguageServer):
           ``initializeParams.initializationOptions.configuration`` (same top-level keys as in
           Svelte Language Tools: ``svelte``, ``prettier``, ``typescript``, …).
     """
+
+    _COMPONENT_FILE_SUFFIX = ".svelte"
 
     class DependencyProvider(LanguageServerDependencyProviderSinglePath):
         def __init__(
@@ -287,22 +175,28 @@ class SvelteLanguageServer(SolidLanguageServer):
         ts_settings = self._solidlsp_settings.get_ls_specific_settings(LanguageServerId.TYPESCRIPT)
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir, ts_settings)
 
-    def __init__(self, config: LanguageServerConfig, repo_path: str, solidlsp_settings: SolidLSPSettings):
-        resolved_root = os.path.abspath(repo_path)
+    def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         super().__init__(
             config,
-            resolved_root,
+            repository_root_path,
             None,
             "svelte",
             solidlsp_settings,
         )
-        self.repo_path: str = resolved_root
         self.tsdk_path = self._get_tsdk_path()
         self._lsp_configuration: dict[str, Any] = {}
-        self._ts_server: SvelteTypeScriptServer | None = None
-        self._ts_server_started: bool = False
-        self._svelte_files_indexed: bool = False
-        self._indexed_svelte_file_uris: list[str] = []
+
+    @override
+    def _create_typescript_server(self, config: LanguageServerConfig) -> SvelteTypeScriptServer:
+        return SvelteTypeScriptServer(
+            config,
+            self.repository_root_path,
+            self._solidlsp_settings,
+            source_fn_matcher=self.get_source_fn_matcher(),
+            plugin=TypeScriptPlugin("typescript-svelte-plugin", self._get_svelte_ts_plugin_path(), "svelte"),
+            tsdk_path=self.tsdk_path,
+            ts_ls_executable_path=self._get_ts_ls_executable(),
+        )
 
     def _get_tsdk_path(self) -> str:
         """
@@ -333,180 +227,6 @@ class SvelteLanguageServer(SolidLanguageServer):
         """:return: path to the ``typescript-svelte-plugin`` package directory."""
         return os.path.join(self._get_install_dir(), "node_modules", "typescript-svelte-plugin")
 
-    def _find_all_svelte_files(self) -> list[str]:
-        """:return: relative paths of all .svelte files in the repo (excluding ignored dirs and non-files)."""
-        svelte_files: list[str] = []
-        repo_root = os.path.abspath(self.repo_path)
-        for root, dirs, files in os.walk(repo_root):
-            dirs[:] = [
-                d
-                for d in dirs
-                if not d.startswith(".") and not self.is_ignored_dirname(d) and not (os.name == "nt" and self.is_ignored_dirname(d.lower()))
-            ]
-            for fname in files:
-                if not fname.lower().endswith(".svelte"):
-                    continue
-                full_path = os.path.join(root, fname)
-                if not os.path.isfile(full_path):
-                    continue
-                try:
-                    relative = os.path.relpath(full_path, repo_root)
-                    if "is_ignored_path" in self.__dict__ or getattr(self, "_ignore_spec", None) is not None:
-                        if self.is_ignored_path(relative, root_path=repo_root):
-                            continue
-                    svelte_files.append(relative)
-                except Exception as exc:
-                    log.debug("Error processing svelte file %s: %s", full_path, exc)
-        return svelte_files
-
-    def _get_companion_indexing_timeout(self) -> float:
-        """:return: maximum seconds to wait for companion TS indexing after opening Svelte files."""
-        ts_settings = self._solidlsp_settings.get_ls_specific_settings(LanguageServerId.TYPESCRIPT)
-        timeout = self._custom_settings.get(
-            "indexing_timeout",
-            ts_settings.get("indexing_timeout", SvelteTypeScriptServer.INDEXING_PROGRESS_TIMEOUT),
-        )
-        return float(timeout)
-
-    def _ensure_svelte_files_indexed_on_ts_server(self) -> None:
-        """Open all .svelte files on the companion TS server so the plugin includes them in the TS program.
-
-        The ``typescript-svelte-plugin``'s ``getExternalFiles`` is called by tsserver when a project
-        is set up, but only after the first file in that project is opened. Opening each .svelte file
-        with languageId ``"svelte"`` causes tsserver to invoke the plugin's ``getScriptSnapshot``
-        for those files, adding them to the project graph so cross-file rename and references work.
-        """
-        if self._svelte_files_indexed:
-            return
-        assert self._ts_server is not None
-
-        log.info("Indexing .svelte files on companion TypeScript server for cross-file awareness")
-        svelte_files = self._find_all_svelte_files()
-        log.debug("Found %d .svelte files to index", len(svelte_files))
-
-        # prepare progress tracking BEFORE opening files to avoid a race
-        self._ts_server.expect_indexing()
-
-        failed_svelte_files = []
-        first_open_error: Exception | None = None
-        ensure_res = getattr(self._ts_server, "_ensure_reservation_state", None)
-        res_lock = ensure_res()[1] if callable(ensure_res) else nullcontext()
-        for svelte_file in svelte_files:
-            try:
-                with self._ts_server.open_file(svelte_file) as file_buffer:
-                    with res_lock:
-                        file_buffer.ref_count += 1
-                        file_buffer._is_workspace_activation_buffer = True
-                    self._indexed_svelte_file_uris.append(file_buffer.uri)
-            except Exception as exc:
-                log.debug("Failed to open %s on companion TS server: %s", svelte_file, exc)
-                if first_open_error is None:
-                    first_open_error = exc
-                failed_svelte_files.append(svelte_file)
-
-        if failed_svelte_files:
-            shown_files = sorted(failed_svelte_files)[:_MAX_FAILED_FILES_IN_ERROR]
-            remainder = len(failed_svelte_files) - len(shown_files)
-            listing = ", ".join(shown_files) + (f" and {remainder} more" if remainder else "")
-            raise SvelteCompanionPreparationError(
-                f"Failed to open {len(failed_svelte_files)} Svelte file(s) on companion TypeScript server: {listing}"
-            ) from first_open_error
-
-        self._svelte_files_indexed = True
-        log.info("Svelte file indexing complete; waiting for companion TS server to finish processing")
-
-        timeout = self._get_companion_indexing_timeout()
-        if self._ts_server._wait_for_indexing_start_or_completion(timeout=timeout):
-            log.info("Companion TypeScript server finished indexing .svelte files")
-        else:
-            raise TimeoutError(
-                f"Companion TypeScript server did not finish indexing {len(svelte_files)} .svelte files within {timeout:.0f}s "
-                f"({self._ts_server.describe_indexing_state()})"
-            )
-
-    def _cleanup_indexed_svelte_files(self) -> None:
-        """Decrement ref-counts for all .svelte files opened during indexing."""
-        if not self._indexed_svelte_file_uris or self._ts_server is None:
-            self._indexed_svelte_file_uris.clear()
-            return
-        log.debug("Cleaning up %d indexed .svelte files", len(self._indexed_svelte_file_uris))
-        ensure_res = getattr(self._ts_server, "_ensure_reservation_state", None)
-        res_lock = ensure_res()[1] if callable(ensure_res) else nullcontext()
-        for uri in list(self._indexed_svelte_file_uris):
-            try:
-                with res_lock:
-                    file_buffer = self._ts_server.open_file_buffers.get(uri)
-                    if file_buffer is not None:
-                        file_buffer.ref_count -= 1
-                        if file_buffer.ref_count <= 0:
-                            file_buffer.ref_count = 0
-                            try:
-                                file_buffer.close()
-                            finally:
-                                if self._ts_server.open_file_buffers.get(uri) is file_buffer:
-                                    del self._ts_server.open_file_buffers[uri]
-            except Exception as exc:
-                log.debug("Error closing indexed svelte file %s: %s", uri, exc)
-        self._indexed_svelte_file_uris.clear()
-
-    @override
-    def _iter_companion_servers(self) -> tuple[SolidLanguageServer, ...]:
-        if self._ts_server is not None and self._ts_server_started:
-            return (self._ts_server,)
-        return ()
-
-    def _start_typescript_server(self) -> None:
-        """Spawn the companion :class:`SvelteTypeScriptServer`, wait for ready, then index .svelte files."""
-        try:
-            ts_config = LanguageServerConfig(
-                ls_id=LanguageServerId.TYPESCRIPT,
-                ignored_paths=list(self.config.ignored_paths),
-                trace_lsp_communication=False,
-                encoding=self.config.encoding,
-                workspace_folders=list(self.config.workspace_folders),
-                additional_workspace_folders=list(self.config.additional_workspace_folders),
-                is_project_trusted=self.config.is_project_trusted,
-            )
-            log.info("Creating companion SvelteTypeScriptServer")
-            self._ts_server = SvelteTypeScriptServer(
-                config=ts_config,
-                repository_root_path=self.repo_path,
-                solidlsp_settings=self._solidlsp_settings,
-                svelte_plugin_path=self._get_svelte_ts_plugin_path(),
-                tsdk_path=self.tsdk_path,
-                ts_ls_executable_path=self._get_ts_ls_executable(),
-            )
-            self._ts_server.server.ls_id = self.ls_id
-            self._ts_server.set_request_timeout(getattr(self.server, "_request_timeout", None))
-            log.info("Starting companion SvelteTypeScriptServer")
-            self._ts_server.start()
-            self._ts_server_started = True
-            log.info("Companion SvelteTypeScriptServer ready")
-            self._ensure_svelte_files_indexed_on_ts_server()
-        except (TimeoutError, SvelteCompanionPreparationError):
-            log.exception("Failed to prepare companion SvelteTypeScriptServer; aborting Svelte server startup")
-            self._stop_typescript_server()
-            raise
-        except Exception:
-            log.exception("Error starting companion SvelteTypeScriptServer; TS-side operations degrade to svelte LS")
-            self._stop_typescript_server()
-        except BaseException:
-            self._stop_typescript_server()
-            raise
-
-    def _stop_typescript_server(self) -> None:
-        """Shut down the companion TypeScript server if running."""
-        if self._ts_server is not None:
-            self._cleanup_indexed_svelte_files()
-            try:
-                log.info("Stopping companion SvelteTypeScriptServer")
-                self._ts_server.stop()
-            except Exception as exc:
-                log.warning("Error stopping companion SvelteTypeScriptServer: %s", exc)
-            finally:
-                self._ts_server = None
-                self._ts_server_started = False
-
     def _wrap_notify_send_for_ts_js_mirror(self) -> None:
         """Mirror TS/JS didChange via ``$/onDidChangeTsOrJsFile`` so the server updates TS snapshots.
 
@@ -528,8 +248,7 @@ class SvelteLanguageServer(SolidLanguageServer):
             if not uri:
                 return
             fb = self.open_file_buffers.get(uri)
-            # Extension, not languageId: .tsx/.jsx open as typescriptreact/javascriptreact (#2066/#1436); `_is_ts_file` is this class's TS/JS source of truth.
-            if fb is None or not _is_ts_file(uri):
+            if fb is None or not TypeScriptLanguageServer.is_typescript_file(uri):
                 return
             changes = params.get("contentChanges")
             if changes is None:
@@ -658,39 +377,12 @@ class SvelteLanguageServer(SolidLanguageServer):
         assert "definitionProvider" in init_response["capabilities"], "Svelte LSP did not advertise definitionProvider"
 
         self.server.notify.initialized({})
-        self._start_typescript_server()
-
-    @staticmethod
-    def _deduplicate_reference_locations(a: list[ls_types.Location], b: list[ls_types.Location]) -> list[ls_types.Location]:
-        seen = set()
-
-        for loc in a:
-            start = loc["range"]["start"]
-            loc_key = os.path.normcase(loc["absolutePath"]) if "absolutePath" in loc else loc["uri"]
-            seen.add((loc_key, start["line"], start["character"]))
-
-        deduped_refs = list(a)
-
-        for loc in b:
-            start = loc["range"]["start"]
-            loc_key = os.path.normcase(loc["absolutePath"]) if "absolutePath" in loc else loc["uri"]
-            key = (loc_key, start["line"], start["character"])
-
-            if key not in seen:
-                seen.add(key)
-                deduped_refs.append(loc)
-
-        return deduped_refs
-
-    @override
-    def stop(self, shutdown_timeout: float = 5.0) -> None:
-        self._stop_typescript_server()
-        super().stop(shutdown_timeout)
+        self._start_typescript_server_with_component_files()
 
     @override
     def can_open_in_ls(self, buffer: LSPFileBuffer) -> bool:
         """Keep TS/JS documents on the companion server to preserve Svelte import diagnostics."""
-        return not _is_ts_file(buffer.uri)
+        return not TypeScriptLanguageServer.is_typescript_file(buffer.uri)
 
     @override
     def request_references_with_status(self, relative_file_path: str, line: int, column: int) -> ReferenceLocationsResult:
@@ -704,7 +396,7 @@ class SvelteLanguageServer(SolidLanguageServer):
         normalize_helper = self.ReferencesLocationRequest(self, relative_file_path, line, column)
         partial_reasons: list[str] = []
 
-        if _is_ts_file(relative_file_path):
+        if TypeScriptLanguageServer.is_typescript_file(relative_file_path):
             # Opening a TS/JS document in svelteserver can invalidate its export snapshot.
             # The file-level request needs only a URI and does not open the document.
             symbol_refs: list[ls_types.Location] = []
@@ -734,7 +426,7 @@ class SvelteLanguageServer(SolidLanguageServer):
         primary_result = super().request_references_with_status(relative_file_path, line, column)
         symbol_refs = list(primary_result.locations)
         results = [primary_result]
-        if _is_svelte_file(relative_file_path):
+        if relative_file_path.lower().endswith(self._COMPONENT_FILE_SUFFIX):
             raw = self.server.send_request("$/getComponentReferences", cast(Any, self._resolve_file_uri(relative_file_path)))
             if raw is not None and not isinstance(raw, list):
                 partial_reasons.append(f"Unexpected $/getComponentReferences response type: {type(raw).__name__}")
@@ -748,40 +440,9 @@ class SvelteLanguageServer(SolidLanguageServer):
             extra_partial_reasons=partial_reasons,
         )
 
-    @override
-    def request_references(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
-        return self.request_references_with_status(relative_file_path, line, column).locations
-
-    @override
-    def request_rename_symbol_edit(self, relative_file_path: str, line: int, column: int, new_name: str) -> ls_types.WorkspaceEdit | None:
-        """Delegate TS/JS renames to the companion so the svelte plugin handles cross-file edits.
-
-        Falls back to the svelte LS when the companion is unavailable or when the file is .svelte.
-        """
-        if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_rename_symbol_edit(relative_file_path, line, column, new_name)
-        return super().request_rename_symbol_edit(relative_file_path, line, column, new_name)
-
-    @override
-    def request_definition_with_status(self, relative_file_path: str, line: int, column: int) -> DefinitionLocationsResult:
-        """Delegate TS/JS go-to-definition to the companion for .svelte-aware resolution while preserving status."""
-        if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_definition_with_status(relative_file_path, line, column)
-        return super().request_definition_with_status(relative_file_path, line, column)
-
-    @override
-    def request_definition(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
-        """Delegate TS/JS go-to-definition to the companion for .svelte-aware resolution.
-
-        Falls back to the svelte LS when the companion is unavailable or when the file is .svelte.
-        """
-        return self.request_definition_with_status(relative_file_path, line, column).locations
-
     def _mirror_ts_js_change_to_svelte(self, file_buffer: LSPFileBuffer) -> None:
         """Notify svelteserver of in-memory TS/JS buffer mutations when the file is not opened on svelteserver."""
-        if not file_buffer.is_open_in_ls and _is_ts_file(file_buffer.uri):
+        if not file_buffer.is_open_in_ls and TypeScriptLanguageServer.is_typescript_file(file_buffer.uri):
             self.server.notify.send_notification(
                 "$/onDidChangeTsOrJsFile",
                 {"uri": file_buffer.uri, "changes": [{"text": file_buffer.contents}]},
@@ -828,212 +489,3 @@ class SvelteLanguageServer(SolidLanguageServer):
                 for fb in self._find_open_buffers_for_path_locked(abs_path):
                     self._mirror_ts_js_change_to_svelte(fb)
         return synced
-
-    @override
-    def _request_raw_document_symbols(
-        self, relative_file_path: str, file_data: LSPFileBuffer | None
-    ) -> list[SymbolInformation] | list[DocumentSymbol] | None:
-        if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            with self._synced_companion_context(
-                self._ts_server, relative_file_path, extra_dirty_buffer=(relative_file_path, file_data)
-            ) as comp_fb:
-                return self._ts_server._request_raw_document_symbols(relative_file_path, file_data=comp_fb)
-        return super()._request_raw_document_symbols(relative_file_path, file_data)
-
-    @override
-    def _document_symbols_cache_fingerprint(self) -> int:
-        return 3
-
-    @override
-    def _build_document_symbols_from_raw_symbols(self, relative_file_path: str, file_buffer: LSPFileBuffer) -> DocumentSymbols:
-        document_symbols = super()._build_document_symbols_from_raw_symbols(relative_file_path, file_buffer=file_buffer)
-        if _is_ts_file(relative_file_path) and self._ts_server is not None and document_symbols.root_symbols:
-            with self._open_file_context(relative_file_path, file_buffer, open_in_ls=False) as file_data:
-                return self._ts_server._extend_ts_document_symbols(document_symbols, file_data)
-        return document_symbols
-
-    @override
-    def request_text_document_diagnostics_with_status(
-        self,
-        relative_file_path: str,
-        start_line: int = 0,
-        end_line: int = -1,
-        min_severity: int = 4,
-    ) -> DocumentDiagnosticsResult:
-        if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_text_document_diagnostics_with_status(relative_file_path, start_line, end_line, min_severity)
-        return super().request_text_document_diagnostics_with_status(relative_file_path, start_line, end_line, min_severity)
-
-    @override
-    def get_published_diagnostics_generation(self, relative_file_path: str) -> int:
-        if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            return self._ts_server.get_published_diagnostics_generation(relative_file_path)
-        return super().get_published_diagnostics_generation(relative_file_path)
-
-    @override
-    def get_cached_published_text_document_diagnostics(
-        self,
-        relative_file_path: str,
-        start_line: int = 0,
-        end_line: int = -1,
-        min_severity: int = 4,
-    ) -> list[ls_types.Diagnostic] | None:
-        if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            return self._ts_server.get_cached_published_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
-        return super().get_cached_published_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
-
-    @override
-    def request_published_text_document_diagnostics(
-        self,
-        relative_file_path: str,
-        after_generation: int = -1,
-        timeout: float = 2.5,
-        start_line: int = 0,
-        end_line: int = -1,
-        min_severity: int = 4,
-        allow_cached: bool = True,
-    ) -> list[ls_types.Diagnostic] | None:
-        if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_published_text_document_diagnostics(
-                    relative_file_path,
-                    after_generation=after_generation,
-                    timeout=timeout,
-                    start_line=start_line,
-                    end_line=end_line,
-                    min_severity=min_severity,
-                    allow_cached=allow_cached,
-                )
-        return super().request_published_text_document_diagnostics(
-            relative_file_path,
-            after_generation=after_generation,
-            timeout=timeout,
-            start_line=start_line,
-            end_line=end_line,
-            min_severity=min_severity,
-            allow_cached=allow_cached,
-        )
-
-    @override
-    def request_document_formatting(
-        self,
-        relative_file_path: str,
-        *,
-        start_line: int | None = None,
-        end_line: int | None = None,
-        tab_size: int = 4,
-        insert_spaces: bool = True,
-    ) -> list[ls_types.TextEdit]:
-        if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_document_formatting(
-                    relative_file_path,
-                    start_line=start_line,
-                    end_line=end_line,
-                    tab_size=tab_size,
-                    insert_spaces=insert_spaces,
-                )
-        return super().request_document_formatting(
-            relative_file_path,
-            start_line=start_line,
-            end_line=end_line,
-            tab_size=tab_size,
-            insert_spaces=insert_spaces,
-        )
-
-    @override
-    def request_code_actions(
-        self,
-        relative_file_path: str,
-        *,
-        start_line: int | None = None,
-        end_line: int | None = None,
-        only_kinds: Sequence[str] | None = None,
-    ) -> list[CodeActionItem]:
-        if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_code_actions(
-                    relative_file_path,
-                    start_line=start_line,
-                    end_line=end_line,
-                    only_kinds=only_kinds,
-                )
-        return super().request_code_actions(
-            relative_file_path,
-            start_line=start_line,
-            end_line=end_line,
-            only_kinds=only_kinds,
-        )
-
-    @override
-    def supports_document_formatting(self) -> bool:
-        return super().supports_document_formatting() or (self._ts_server is not None and self._ts_server.supports_document_formatting())
-
-    @override
-    def supports_document_range_formatting(self) -> bool:
-        return super().supports_document_range_formatting() or (
-            self._ts_server is not None and self._ts_server.supports_document_range_formatting()
-        )
-
-    @override
-    def supports_code_actions(self) -> bool:
-        return super().supports_code_actions() or (self._ts_server is not None and self._ts_server.supports_code_actions())
-
-    @override
-    def supports_call_hierarchy(self) -> bool | None:
-        primary = super().supports_call_hierarchy()
-        secondary = self._ts_server.supports_call_hierarchy() if self._ts_server is not None else False
-        if primary is True or secondary is True:
-            return True
-        if primary is False and secondary is False:
-            return False
-        return None
-
-    @override
-    def resolve_code_action(self, item: CodeActionItem, *, relative_file_path: str | None = None) -> CodeActionItem:
-        if (
-            self._ts_server is not None
-            and relative_file_path is not None
-            and _is_ts_file(relative_file_path)
-            and self._ts_server.server_started
-            and self._ts_server._supports_code_action_resolve()
-        ):
-            return self._ts_server.resolve_code_action(item, relative_file_path=relative_file_path)
-        return super().resolve_code_action(item, relative_file_path=relative_file_path)
-
-    @override
-    def request_call_hierarchy_outgoing_calls(
-        self, relative_file_path: str, line: int, column: int
-    ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
-        if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
-        return super().request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
-
-    @override
-    def request_call_hierarchy_incoming_calls(
-        self, relative_file_path: str, line: int, column: int
-    ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
-        if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_call_hierarchy_incoming_calls(relative_file_path, line, column)
-        return super().request_call_hierarchy_incoming_calls(relative_file_path, line, column)
-
-    @override
-    def _get_language_id_for_file(self, relative_file_path: str) -> str:
-        ext = os.path.splitext(relative_file_path)[1].lower()
-        # JSX must use *react language IDs (same as typescript_language_server / #1436)
-        if ext == ".tsx":
-            return "typescriptreact"
-        if ext == ".jsx":
-            return "javascriptreact"
-        if ext in TS_EXT:
-            return "typescript"
-        if ext in JS_EXT:
-            return "javascript"
-        return self.language_id
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in ["node_modules", "dist", "build", "coverage"]

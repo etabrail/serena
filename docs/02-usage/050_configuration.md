@@ -1562,6 +1562,7 @@ Supported settings:
 |---|---|---|
 | `vue_language_server_version` | `3.1.5` | Override the bundled `@vue/language-server` npm package version Serena installs. |
 | `npm_registry` | `null` | Override the npm registry Serena uses for the managed install. If unset on `vue`, Serena falls back to `ls_specific_settings.typescript.npm_registry`. |
+| `indexing_timeout` | `30.0` (falls back to `ls_specific_settings.typescript.indexing_timeout`) | Timeout in seconds for the companion TS server to process the project's `.vue` files. On timeout, a warning is logged and cross-file results may be incomplete. |
 
 Notes:
 - `typescript_version` and `typescript_language_server_version` are read from `ls_specific_settings.typescript`, not from `ls_specific_settings.vue`.

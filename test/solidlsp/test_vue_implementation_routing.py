@@ -7,7 +7,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from solidlsp.language_servers.vue_language_server import VueLanguageServer, VueTypeScriptServer
+from solidlsp.language_servers.typescript_companion import CompanionTypeScriptServer
+from solidlsp.language_servers.vue_language_server import VueLanguageServer
 from solidlsp.ls import ImplementationLocationsResult
 from solidlsp.ls_exceptions import SolidLSPException
 
@@ -16,7 +17,7 @@ from solidlsp.ls_exceptions import SolidLSPException
 @pytest.mark.parametrize("outcome", ["locations", "empty", "error"])
 def test_implementation_query_uses_open_companion_file(relative_path: str, outcome: str, monkeypatch: pytest.MonkeyPatch) -> None:
     server = object.__new__(VueLanguageServer)
-    companion = Mock(spec=VueTypeScriptServer)
+    companion = Mock(spec=CompanionTypeScriptServer)
     server._ts_server = companion
     ready = False
     opened = False

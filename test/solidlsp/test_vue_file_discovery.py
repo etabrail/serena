@@ -39,7 +39,7 @@ def test_vue_discovery_excludes_ignored_files(tmp_path: Path, ignored_paths: tup
 
     server = _VueDiscoveryServer(tmp_path, ignored_paths)
 
-    assert server._find_all_vue_files() == [str(Path("src/App.vue"))]
+    assert server._find_component_files() == [str(Path("src/App.vue"))]
 
 
 def test_vue_discovery_preserves_reincluded_files(tmp_path: Path) -> None:
@@ -51,4 +51,4 @@ def test_vue_discovery_preserves_reincluded_files(tmp_path: Path) -> None:
 
     server = _VueDiscoveryServer(tmp_path, ("src/*.vue", "!src/Keep.vue"))
 
-    assert server._find_all_vue_files() == [str(Path("src/Keep.vue"))]
+    assert server._find_component_files() == [str(Path("src/Keep.vue"))]

@@ -20,7 +20,7 @@ an additional HTML companion because ngserver does not implement
         - DOES NOT implement ``textDocument/documentSymbol`` at all — returns
           -32601 for every .html and we do not route documentSymbol to it.
 
-    AngularTypeScriptServer (companion process, subclass of TypeScriptLanguageServer)
+    CompanionTypeScriptServer (companion process)
         - handles .ts/.tsx/.cts/.mts documentSymbol, definition, hover, rename
         - the @angular/language-service plugin is loaded into the companion
           typescript-language-server via initializationOptions.plugins, which
@@ -44,6 +44,8 @@ Routing:
     request_references(.html)       -> ngserver
     request_hover(.ts)              -> companion TS server
     request_hover(.html)            -> ngserver
+    request_implementation(.ts)     -> companion TS server
+    request_implementation(.html)   -> unsupported (ngserver answers -32601)
     request_rename_symbol_edit      -> companion TS server (.ts), ngserver (.html)
     published diagnostics (.ts)     -> companion TS server
     published diagnostics (.html)   -> ngserver
@@ -61,40 +63,32 @@ Hard project requirements (failure modes if violated):
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import logging
 import os
 import pathlib
 import shutil
 import threading
-from collections.abc import Sequence
 
 from overrides import override
 
-from solidlsp import ls_types
 from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
-from solidlsp.language_servers.typescript_language_server import (
-    TypeScriptLanguageServer,
-    prefer_non_node_modules_definition,
+from solidlsp.language_servers.typescript_companion import (
+    CompanionTypeScriptServer,
+    LanguageServerWithTypeScriptCompanion,
+    TypeScriptPlugin,
 )
+from solidlsp.language_servers.typescript_language_server import TypeScriptLanguageServer
 from solidlsp.language_servers.vscode_html_language_server import VsCodeHtmlLanguageServer
 from solidlsp.ls import (
-    CallHierarchyEdge,
-    CodeActionItem,
-    DefinitionLocationsResult,
-    DocumentDiagnosticsResult,
-    ImplementationLocationsResult,
-    LanguageServerDependencyProvider,
     LSPFileBuffer,
     ReferenceLocationsResult,
     SolidLanguageServer,
 )
-from solidlsp.ls_config import FilenameMatcher, LanguageServerConfig, LanguageServerId
+from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.lsp_protocol_handler.lsp_types import CallHierarchyItem, DocumentSymbol, SymbolInformation
+from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, SymbolInformation
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
-from solidlsp.navigation import ImplementationCoverage
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
@@ -110,121 +104,7 @@ NGSERVER_BIN = "ngserver"
 TSLS_BIN = "typescript-language-server"
 
 
-class AngularTypeScriptServer(TypeScriptLanguageServer):
-    """
-    Companion TypeScript Language Server configured with @angular/language-service
-    loaded as a tsserver plugin. The plugin makes tsserver understand Angular
-    decorators, inline templates, templateUrl/styleUrls navigation, and
-    cross-file references that span Angular templates.
-    """
-
-    def get_source_fn_matcher(self) -> FilenameMatcher:
-        # Use the Angular matcher so .html template files aren't filtered out of
-        # reference / search results when the companion is asked about them.
-        return LanguageServerId.ANGULAR.get_source_fn_matcher()
-
-    class DependencyProvider(TypeScriptLanguageServer.DependencyProvider):
-        """Dependency provider that returns a pre-resolved executable path.
-
-        The Angular LS install (run by ``AngularLanguageServer._setup_runtime_dependencies``)
-        already locates the ``typescript-language-server`` binary alongside ngserver,
-        so the companion does not need to perform another install lookup — it just
-        returns the path it was constructed with.
-        """
-
-        def __init__(
-            self,
-            custom_settings: SolidLSPSettings.CustomLSSettings,
-            ls_resources_dir: str,
-            explicit_executable_path: str,
-        ) -> None:
-            super().__init__(custom_settings, ls_resources_dir)
-            self._explicit_executable_path = explicit_executable_path
-
-        @override
-        def _get_or_install_core_dependency(self) -> str:
-            return self._explicit_executable_path
-
-    @override
-    def _get_language_id_for_file(self, relative_file_path: str) -> str:
-        ext = os.path.splitext(relative_file_path)[1].lower()
-        # JSX must use *react language IDs; plain typescript/javascript parse JSX as TS
-        # and silently truncate symbol ranges at multi-line JSX expressions (#1436).
-        if ext == ".tsx":
-            return "typescriptreact"
-        if ext == ".jsx":
-            return "javascriptreact"
-        if ext in (".ts", ".mts", ".cts"):
-            return "typescript"
-        if ext in (".js", ".mjs", ".cjs"):
-            return "javascript"
-        if ext in (".html", ".htm"):
-            return "html"
-        return "typescript"
-
-    def __init__(
-        self,
-        config: LanguageServerConfig,
-        repository_root_path: str,
-        solidlsp_settings: SolidLSPSettings,
-        angular_plugin_path: str,
-        tsdk_path: str,
-        ts_ls_executable_path: str,
-    ):
-        self._angular_plugin_path = angular_plugin_path
-        self._custom_tsdk_path = tsdk_path
-        # Stored as instance state so the override survives across concurrent
-        # constructions of multiple AngularLanguageServer instances. The class
-        # attribute pattern this replaces was racy: two parallel constructors
-        # could see each other's value in the brief window between assignment
-        # and reset.
-        self._explicit_ts_ls_executable = ts_ls_executable_path
-        super().__init__(config, repository_root_path, solidlsp_settings)
-
-    @override
-    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
-        return self.DependencyProvider(
-            self._custom_settings,
-            self._ls_resources_dir,
-            self._explicit_ts_ls_executable,
-        )
-
-    @override
-    def _get_pinned_tsdk_path(self) -> str:
-        return self._custom_tsdk_path
-
-    @override
-    def _create_base_initialize_params(self) -> dict:
-        params = super()._create_base_initialize_params()
-        # Load @angular/language-service as a tsserver plugin via typescript-language-server's
-        # initializationOptions.plugins API (the same API Vue uses for @vue/typescript-plugin).
-        params["initializationOptions"] = {
-            "plugins": [
-                {
-                    "name": "@angular/language-service",
-                    "location": self._angular_plugin_path,
-                    "languages": ["html"],
-                }
-            ],
-            "tsserver": {
-                "path": self._custom_tsdk_path,
-            },
-        }
-        if "workspace" in params["capabilities"]:
-            params["capabilities"]["workspace"]["executeCommand"] = {"dynamicRegistration": True}
-        return params
-
-    @override
-    def _start_server(self) -> None:
-        def workspace_configuration_handler(params: dict) -> list:
-            items = params.get("items", [])
-            return [{} for _ in items]
-
-        self.server.on_request("workspace/configuration", workspace_configuration_handler)
-        super()._start_server()
-
-
-class AngularLanguageServer(SolidLanguageServer):
+class AngularLanguageServer(LanguageServerWithTypeScriptCompanion):
     """
     Angular Language Server — dual-process orchestration of ngserver + a companion
     typescript-language-server with the @angular/language-service plugin loaded.
@@ -244,8 +124,9 @@ class AngularLanguageServer(SolidLanguageServer):
     NG_SERVER_READY_TIMEOUT = 30.0
     # Upper bound on the warm-up seed search once a usable (non-component) seed is already in hand.
     MAX_SEED_SEARCH_DIRS = 2000
-    TS_SERVER_READY_TIMEOUT = 10.0
     HTML_SERVER_READY_TIMEOUT = 10.0
+
+    _IGNORED_DIRNAMES = (*LanguageServerWithTypeScriptCompanion._IGNORED_DIRNAMES, ".angular", ".nx")
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         ng_executable, self._tsdk_path, self._ts_ls_executable, self._angular_plugin_path, self._install_dir = (
@@ -267,51 +148,26 @@ class AngularLanguageServer(SolidLanguageServer):
             solidlsp_settings,
         )
         self.server_ready = threading.Event()
-        self._ts_server: AngularTypeScriptServer | None = None
-        self._ts_server_started = False
         self._html_server: VsCodeHtmlLanguageServer | None = None
         self._html_server_started = False
 
-    @classmethod
     @override
-    def supports_implementation_request(cls) -> bool:
-        # Angular templates and components are TypeScript code under the hood — ngserver
-        # delegates to tsserver, which supports textDocument/implementation for class
-        # members and interfaces (e.g. resolving an Angular lifecycle hook on a component
-        # back to its OnInit/OnDestroy interface declaration).
-        return True
-
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in [
-            "node_modules",
-            "dist",
-            "build",
-            "coverage",
-            ".angular",
-            ".nx",
-        ]
+    def _create_typescript_server(self, config: LanguageServerConfig) -> CompanionTypeScriptServer:
+        return CompanionTypeScriptServer(
+            config,
+            self.repository_root_path,
+            self._solidlsp_settings,
+            source_fn_matcher=self.get_source_fn_matcher(),
+            plugin=TypeScriptPlugin("@angular/language-service", self._angular_plugin_path, "html"),
+            tsdk_path=self._tsdk_path,
+            ts_ls_executable_path=self._ts_ls_executable,
+        )
 
     @override
     def _get_language_id_for_file(self, relative_file_path: str) -> str:
-        ext = os.path.splitext(relative_file_path)[1].lower()
-        # JSX must use *react language IDs; plain typescript/javascript parse JSX as TS
-        # and silently truncate symbol ranges at multi-line JSX expressions (#1436).
-        if ext == ".tsx":
-            return "typescriptreact"
-        if ext == ".jsx":
-            return "javascriptreact"
-        if ext in (".ts", ".mts", ".cts"):
-            return "typescript"
-        if ext in (".js", ".mjs", ".cjs"):
-            return "javascript"
-        if ext in (".html", ".htm"):
+        if self._is_html_template_file(relative_file_path):
             return "html"
-        return "typescript"
-
-    @staticmethod
-    def _is_typescript_file(file_path: str) -> bool:
-        return os.path.splitext(file_path)[1].lower() in (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+        return super()._get_language_id_for_file(relative_file_path)
 
     @staticmethod
     def _is_html_template_file(file_path: str) -> bool:
@@ -402,80 +258,12 @@ class AngularLanguageServer(SolidLanguageServer):
 
         return ng_executable, tsdk_path, ts_ls_executable, angular_plugin_path, install_dir
 
-    def _companion_config(self, ls_id: LanguageServerId) -> LanguageServerConfig:
-        """This server's config, retargeted at a companion.
-
-        The companions serve the same files in the same workspace folders (.ts goes to the TS
-        companion, .html documentSymbol to the HTML one), so they must see the same folder list,
-        ignore patterns and file encoding; only tracing stays off to keep their logs out of ours.
-        """
-        return dataclasses.replace(self.config, ls_id=ls_id, trace_lsp_communication=False)
-
-    def _start_typescript_server(self) -> None:
-        """Spawn the companion typescript-language-server. Unlike the HTML companion, failure is fatal.
-
-        The asymmetry is deliberate. A missing HTML companion costs one method on one extension
-        (.html documentSymbol, which returns None). A missing TS companion silently changes the
-        answer for every .ts operation, and .ts is most of an Angular project: `request_implementation`
-        hard-returns [] (ngserver answers -32601), and .ts diagnostics fall back to the ngserver
-        routing that this class exists to correct. Serena surfaces those as "nothing found", not as
-        "degraded" — a confidently empty answer is worse than a startup that refuses loudly.
-
-        The request-time routing below guards every companion call with ``self._ts_server is not
-        None``, but those branches are unreachable while the server runs: the field is only cleared
-        here and in ``_stop_typescript_server``, and a restart builds a fresh instance
-        (``ls_manager.restart_language_server``). Making this non-fatal would put ten never-exercised
-        fallbacks on the live path. Revisit if capability loss ever becomes visible to the caller.
-        """
-        try:
-            ts_config = self._companion_config(LanguageServerId.TYPESCRIPT)
-            log.info("Creating companion AngularTypeScriptServer")
-            self._ts_server = AngularTypeScriptServer(
-                config=ts_config,
-                repository_root_path=self.repository_root_path,
-                solidlsp_settings=self._solidlsp_settings,
-                angular_plugin_path=self._angular_plugin_path,
-                tsdk_path=self._tsdk_path,
-                ts_ls_executable_path=self._ts_ls_executable,
-            )
-            self._ts_server.server.ls_id = self.ls_id
-            self._ts_server.set_request_timeout(getattr(self.server, "_request_timeout", None))
-            log.info("Starting companion TypeScript server")
-            self._ts_server.start()
-            log.info("Waiting for companion TypeScript server to be ready...")
-            if not self._ts_server.server_ready.wait(timeout=self.TS_SERVER_READY_TIMEOUT):
-                log.warning("Companion TS server ready timeout (%s s); proceeding anyway", self.TS_SERVER_READY_TIMEOUT)
-                self._ts_server.server_ready.set()
-            self._ts_server_started = True
-            log.info("Companion TypeScript server ready")
-        except BaseException:
-            # Stop before dropping the reference. The companion spawns its node process in
-            # `server.start()` and only *then* initializes, so every failure after that point --
-            # an initialize timeout, or one of the capability asserts on the response -- would
-            # otherwise orphan a live tsserver. Nothing else holds a handle to it once we return.
-            log.exception("Error starting companion TypeScript server")
-            self._stop_typescript_server()
-            raise
-
     @override
     def _iter_companion_servers(self) -> tuple[SolidLanguageServer, ...]:
-        companions: list[SolidLanguageServer] = []
-        if self._ts_server is not None and self._ts_server_started:
-            companions.append(self._ts_server)
+        companions = super()._iter_companion_servers()
         if self._html_server is not None and self._html_server_started:
-            companions.append(self._html_server)
-        return tuple(companions)
-
-    def _stop_typescript_server(self) -> None:
-        if self._ts_server is not None:
-            try:
-                log.info("Stopping companion TypeScript server")
-                self._ts_server.stop()
-            except Exception as e:
-                log.warning(f"Error stopping companion TypeScript server: {e}")
-            finally:
-                self._ts_server = None
-                self._ts_server_started = False
+            companions += (self._html_server,)
+        return companions
 
     def _start_html_server(self) -> None:
         """Spawn vscode-html-language-server as a tertiary companion.
@@ -487,7 +275,7 @@ class AngularLanguageServer(SolidLanguageServer):
         non-fatal: we log and fall back to returning an empty list.
         """
         try:
-            html_config = self._companion_config(LanguageServerId.HTML)
+            html_config = self._create_companion_config(LanguageServerId.HTML)
             log.info("Creating companion VsCodeHtmlLanguageServer")
             self._html_server = VsCodeHtmlLanguageServer(
                 config=html_config,
@@ -617,6 +405,9 @@ class AngularLanguageServer(SolidLanguageServer):
     def _start_server(self) -> None:
         self._check_angular_core_in_project()
         # Start the companion TS server first so .ts operations are immediately available.
+        # Unlike for the HTML companion, a failure is fatal: a missing HTML companion costs the outline of
+        # templates, whereas .ts is most of an Angular project and ngserver's answers for it are incomplete,
+        # which would be indistinguishable from "nothing found".
         self._start_typescript_server()
         # Start the HTML companion so .html documentSymbol works on first call.
         self._start_html_server()
@@ -760,17 +551,12 @@ class AngularLanguageServer(SolidLanguageServer):
 
     @override
     def stop(self, shutdown_timeout: float = 5.0) -> None:
-        self._stop_typescript_server()
         self._stop_html_server()
         super().stop(shutdown_timeout)
 
     @override
     def _get_wait_time_for_cross_file_referencing(self) -> float:
         return 5.0
-
-    @override
-    def _get_preferred_definition(self, definitions: list[ls_types.Location]) -> ls_types.Location:
-        return prefer_non_node_modules_definition(definitions)
 
     # ---------------------------------------------------------------------
     # Request routing — see module docstring for rationale per (op, ext) pair.
@@ -780,11 +566,6 @@ class AngularLanguageServer(SolidLanguageServer):
     def _request_raw_document_symbols(
         self, relative_file_path: str, file_data: LSPFileBuffer | None
     ) -> list[SymbolInformation] | list[DocumentSymbol] | None:
-        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._synced_companion_context(
-                self._ts_server, relative_file_path, extra_dirty_buffer=(relative_file_path, file_data)
-            ) as comp_fb:
-                return self._ts_server._request_raw_document_symbols(relative_file_path, file_data=comp_fb)
         # ngserver returns -32601 for textDocument/documentSymbol on every .html file.
         # Route to the HTML companion which gives the structural element tree
         # (works on both plain HTML like index.html and Angular templates).
@@ -799,18 +580,6 @@ class AngularLanguageServer(SolidLanguageServer):
         return super()._request_raw_document_symbols(relative_file_path, file_data)
 
     @override
-    def request_definition_with_status(self, relative_file_path: str, line: int, column: int) -> DefinitionLocationsResult:
-        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_definition_with_status(relative_file_path, line, column)
-        # HTML templates: ngserver knows how to resolve template -> component
-        return super().request_definition_with_status(relative_file_path, line, column)
-
-    @override
-    def request_definition(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
-        return self.request_definition_with_status(relative_file_path, line, column).locations
-
-    @override
     def request_references_with_status(self, relative_file_path: str, line: int, column: int) -> ReferenceLocationsResult:
         """For .ts symbols, the union of ngserver's and the TS companion's references, with completeness metadata.
 
@@ -823,7 +592,7 @@ class AngularLanguageServer(SolidLanguageServer):
         """
         primary_result = super().request_references_with_status(relative_file_path, line, column)
         references = list(primary_result.locations)
-        if self._ts_server is None or not self._is_typescript_file(relative_file_path):
+        if self._ts_server is None or not TypeScriptLanguageServer.is_typescript_file(relative_file_path):
             return primary_result
 
         try:
@@ -849,247 +618,5 @@ class AngularLanguageServer(SolidLanguageServer):
                 extra_partial_reasons=[f"Companion TS server failed on references for {relative_file_path} ({e}); using ngserver alone."],
             )
 
-        seen = {self._location_key(location) for location in references}
-        for location in companion_result.locations:
-            key = self._location_key(location)
-            if key not in seen:
-                seen.add(key)
-                references.append(location)
+        references = self._deduplicate_reference_locations(references, companion_result.locations)
         return self._merge_reference_results([primary_result, companion_result], references)
-
-    @override
-    def request_references(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
-        return self.request_references_with_status(relative_file_path, line, column).locations
-
-    @staticmethod
-    def _location_key(location: ls_types.Location) -> tuple[str, int, int]:
-        """Identity of a reference, on the one field both servers normalise.
-
-        Not the raw ``uri``: that is whatever each process spelled it, and the two disagree —
-        ``TypeScriptLanguageServer._get_published_diagnostics_uri`` exists precisely because
-        tsserver lower-cases the Windows drive letter. ``absolutePath`` is normalised by
-        ``convert_location_item`` for both, so a same-location pair collapses instead of
-        showing the user the reference twice.
-        """
-        start = location["range"]["start"]
-        return os.path.normcase(location["absolutePath"]), start["line"], start["character"]
-
-    @override
-    def request_rename_symbol_edit(self, relative_file_path: str, line: int, column: int, new_name: str) -> ls_types.WorkspaceEdit | None:
-        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_rename_symbol_edit(relative_file_path, line, column, new_name)
-        return super().request_rename_symbol_edit(relative_file_path, line, column, new_name)
-
-    @override
-    def request_hover(
-        self, relative_file_path: str, line: int, column: int, file_buffer: LSPFileBuffer | None = None
-    ) -> ls_types.Hover | None:
-        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._synced_companion_context(
-                self._ts_server, relative_file_path, extra_dirty_buffer=(relative_file_path, file_buffer)
-            ) as ts_buffer:
-                return self._ts_server.request_hover(relative_file_path, line, column, file_buffer=ts_buffer)
-        return super().request_hover(relative_file_path, line, column, file_buffer=file_buffer)
-
-    @override
-    def request_implementation_with_status(self, relative_file_path: str, line: int, column: int) -> ImplementationLocationsResult:
-        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_implementation_with_status(relative_file_path, line, column)
-        return ImplementationLocationsResult(
-            locations=[],
-            coverage=ImplementationCoverage(
-                unsupported_reason=(
-                    "Angular companion TypeScript server is unavailable or target path is not TypeScript. "
-                    "ngserver does not support textDocument/implementation."
-                )
-            ),
-        )
-
-    @override
-    def get_published_diagnostics_generation(self, relative_file_path: str) -> int:
-        # Same split as the published diagnostics below, and it must stay identical: a generation
-        # counter read off ngserver would never advance for the diagnostics the companion published.
-        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            return self._ts_server.get_published_diagnostics_generation(relative_file_path)
-        return super().get_published_diagnostics_generation(relative_file_path)
-
-    @override
-    def get_cached_published_text_document_diagnostics(
-        self,
-        relative_file_path: str,
-        start_line: int = 0,
-        end_line: int = -1,
-        min_severity: int = 4,
-    ) -> list[ls_types.Diagnostic] | None:
-        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            return self._ts_server.get_cached_published_text_document_diagnostics(
-                relative_file_path, start_line=start_line, end_line=end_line, min_severity=min_severity
-            )
-        return super().get_cached_published_text_document_diagnostics(
-            relative_file_path, start_line=start_line, end_line=end_line, min_severity=min_severity
-        )
-
-    @override
-    def request_published_text_document_diagnostics(
-        self,
-        relative_file_path: str,
-        after_generation: int = -1,
-        timeout: float = 2.5,
-        start_line: int = 0,
-        end_line: int = -1,
-        min_severity: int = 4,
-        allow_cached: bool = True,
-    ) -> list[ls_types.Diagnostic] | None:
-        # ngserver publishes for .html templates, and for a .ts file whose *inline* template has an
-        # error (measured 0.39s) — but never for an ordinary TypeScript error, where it stayed silent
-        # for the full 15s we waited. Asking it therefore burned the whole timeout (2.5s) on every
-        # edited component before Serena fell back to pull diagnostics. The companion covers both
-        # (the @angular/language-service plugin gives it the inline templates) in a measured 1.8s.
-        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_published_text_document_diagnostics(
-                    relative_file_path,
-                    after_generation=after_generation,
-                    timeout=timeout,
-                    start_line=start_line,
-                    end_line=end_line,
-                    min_severity=min_severity,
-                    allow_cached=allow_cached,
-                )
-        return super().request_published_text_document_diagnostics(
-            relative_file_path,
-            after_generation=after_generation,
-            timeout=timeout,
-            start_line=start_line,
-            end_line=end_line,
-            min_severity=min_severity,
-            allow_cached=allow_cached,
-        )
-
-    @override
-    def request_text_document_diagnostics_with_status(
-        self,
-        relative_file_path: str,
-        start_line: int = 0,
-        end_line: int = -1,
-        min_severity: int = 4,
-    ) -> DocumentDiagnosticsResult:
-        # ngserver does not handle pull diagnostics for .ts files in the way tsserver
-        # does — it produces template diagnostics on .html attached via templateUrl,
-        # but for component classes we want the TS error stream, which lives in the
-        # companion typescript-language-server.
-        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_text_document_diagnostics_with_status(
-                    relative_file_path, start_line=start_line, end_line=end_line, min_severity=min_severity
-                )
-        return super().request_text_document_diagnostics_with_status(
-            relative_file_path, start_line=start_line, end_line=end_line, min_severity=min_severity
-        )
-
-    @override
-    def request_document_formatting(
-        self,
-        relative_file_path: str,
-        *,
-        start_line: int | None = None,
-        end_line: int | None = None,
-        tab_size: int = 4,
-        insert_spaces: bool = True,
-    ) -> list[ls_types.TextEdit]:
-        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_document_formatting(
-                    relative_file_path,
-                    start_line=start_line,
-                    end_line=end_line,
-                    tab_size=tab_size,
-                    insert_spaces=insert_spaces,
-                )
-        return super().request_document_formatting(
-            relative_file_path,
-            start_line=start_line,
-            end_line=end_line,
-            tab_size=tab_size,
-            insert_spaces=insert_spaces,
-        )
-
-    @override
-    def request_code_actions(
-        self,
-        relative_file_path: str,
-        *,
-        start_line: int | None = None,
-        end_line: int | None = None,
-        only_kinds: Sequence[str] | None = None,
-    ) -> list[CodeActionItem]:
-        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_code_actions(
-                    relative_file_path,
-                    start_line=start_line,
-                    end_line=end_line,
-                    only_kinds=only_kinds,
-                )
-        return super().request_code_actions(
-            relative_file_path,
-            start_line=start_line,
-            end_line=end_line,
-            only_kinds=only_kinds,
-        )
-
-    @override
-    def supports_document_formatting(self) -> bool:
-        return super().supports_document_formatting() or (self._ts_server is not None and self._ts_server.supports_document_formatting())
-
-    @override
-    def supports_document_range_formatting(self) -> bool:
-        return super().supports_document_range_formatting() or (
-            self._ts_server is not None and self._ts_server.supports_document_range_formatting()
-        )
-
-    @override
-    def supports_code_actions(self) -> bool:
-        return super().supports_code_actions() or (self._ts_server is not None and self._ts_server.supports_code_actions())
-
-    @override
-    def supports_call_hierarchy(self) -> bool | None:
-        primary = super().supports_call_hierarchy()
-        secondary = self._ts_server.supports_call_hierarchy() if self._ts_server is not None else False
-        if primary is True or secondary is True:
-            return True
-        if primary is False and secondary is False:
-            return False
-        return None
-
-    @override
-    def resolve_code_action(self, item: CodeActionItem, *, relative_file_path: str | None = None) -> CodeActionItem:
-        if (
-            self._ts_server is not None
-            and relative_file_path is not None
-            and self._is_typescript_file(relative_file_path)
-            and self._ts_server.server_started
-            and self._ts_server._supports_code_action_resolve()
-        ):
-            return self._ts_server.resolve_code_action(item, relative_file_path=relative_file_path)
-        return super().resolve_code_action(item, relative_file_path=relative_file_path)
-
-    @override
-    def request_call_hierarchy_outgoing_calls(
-        self, relative_file_path: str, line: int, column: int
-    ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
-        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
-        return super().request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
-
-    @override
-    def request_call_hierarchy_incoming_calls(
-        self, relative_file_path: str, line: int, column: int
-    ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
-        if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_call_hierarchy_incoming_calls(relative_file_path, line, column)
-        return super().request_call_hierarchy_incoming_calls(relative_file_path, line, column)

@@ -128,6 +128,38 @@ class TypeScriptLanguageServer(SolidLanguageServer):
     loaded by typescript-language-server.
     """
 
+    _LANGUAGE_IDS_BY_SUFFIX = {
+        ".ts": "typescript",
+        ".mts": "typescript",
+        ".cts": "typescript",
+        ".tsx": "typescriptreact",
+        ".js": "javascript",
+        ".mjs": "javascript",
+        ".cjs": "javascript",
+        ".jsx": "javascriptreact",
+    }
+
+    DOCUMENT_SYMBOLS_VERSION = 4
+    """identifies the way in which document symbols are post-processed; must be increased whenever the result changes"""
+
+    @classmethod
+    def get_typescript_language_id(cls, file_path: str) -> str | None:
+        """
+        :param file_path: the path or URI of a file
+        :return: the LSP language identifier if it is a TypeScript or JavaScript file, else None.
+            Files with JSX have identifiers of their own, without which JSX is parsed as TypeScript, such that symbol
+            ranges are truncated at the first multi-line JSX expression.
+        """
+        return cls._LANGUAGE_IDS_BY_SUFFIX.get(os.path.splitext(file_path)[1].lower())
+
+    @classmethod
+    def is_typescript_file(cls, file_path: str) -> bool:
+        """
+        :param file_path: the path or URI of a file
+        :return: whether it is a TypeScript or JavaScript file
+        """
+        return cls.get_typescript_language_id(file_path) is not None
+
     @classmethod
     def supports_implementation_request(cls) -> bool:
         return True
@@ -701,9 +733,7 @@ class TypeScriptLanguageServer(SolidLanguageServer):
 
     @override
     def _document_symbols_cache_fingerprint(self) -> Hashable:
-        # bump whenever _build_document_symbols_from_raw_symbols below changes what it returns,
-        # so a pre-existing on-disk cache from before this override existed gets invalidated
-        return 4
+        return self.DOCUMENT_SYMBOLS_VERSION
 
     @override
     def stop(self, shutdown_timeout: float = 2.0) -> None:

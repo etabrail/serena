@@ -77,6 +77,13 @@ Status of the `main` branch. Changes prior to the next official version change w
       synchronisation is disabled for the LSP backend
 
 * Language Servers:
+  - Fix: TypeScript and JavaScript files in Vue, Svelte, Astro and Angular projects are now handled like in TypeScript
+    projects. The implementation is shared by the four languages, which removes the following differences:
+    - Vue, Angular: replacing a `const`/`let`/`var` declaration corrupted the file (`export const export const x = ...`)
+    - Vue: `find_symbol` returned no symbol info. It is now also provided for the code in `.vue` files.
+    - Svelte: `find_symbol` failed if symbol info was requested
+    - Svelte, Astro: `find_implementations` was not supported
+  - Vue: the indexing timeout is now configurable (`ls_specific_settings.vue.indexing_timeout`)
   - Fix: the VB.NET language server was never told which solution and projects to load, so that each start took
     30 s, diagnostics contained no errors and references in other files were not found. The implementation is now
     shared with C#, such that added files, added projects and unrestored packages are also handled.

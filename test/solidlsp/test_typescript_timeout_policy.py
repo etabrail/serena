@@ -9,18 +9,20 @@ server processes, so a future refactor cannot silently revert either side.
 
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pathspec
 import pytest
 
-from solidlsp.language_servers.svelte_language_server import (
-    SvelteCompanionPreparationError,
-    SvelteLanguageServer,
-    SvelteTypeScriptServer,
-)
+from solidlsp.language_servers.svelte_language_server import SvelteLanguageServer, SvelteTypeScriptServer
+from solidlsp.language_servers.typescript_companion import CompanionPreparationError
 from solidlsp.language_servers.typescript_language_server import TypeScriptLanguageServer, TypeScriptServerCrashedError
+from solidlsp.ls import LSPFileBuffer
+from solidlsp.ls_config import LanguageServerId
 from solidlsp.settings import SolidLSPSettings
 
 
@@ -416,129 +418,77 @@ class TestWaitForCrossFileReferencesUsesConfiguredGrace:
         assert server._active_progress_tokens == {"tsserver/project-b-load"}
 
 
-class _FakeSolidLSPSettings:
-    """Minimal settings stand-in: returns a fixed TypeScript indexing_timeout so the guard tests can
-    prove the svelte-key value takes precedence over the typescript-key value.
+class _UnstartedSvelteCompanion(SvelteTypeScriptServer):
+    """
+    A Svelte companion without a process, which records the files it is asked to open.
     """
 
-    def __init__(self, ts_indexing_timeout: float) -> None:
-        self._ts_indexing_timeout = ts_indexing_timeout
-
-    def get_ls_specific_settings(self, language: object) -> "SolidLSPSettings.CustomLSSettings":
-        return SolidLSPSettings.CustomLSSettings({"indexing_timeout": self._ts_indexing_timeout})
-
-
-class _FakeCompanionTSServer:
-    """Hand-written stand-in for the companion TS server that records calls, so the guard tests assert
-    observable behavior (raised errors, message shape, which timeout is used) instead of mock interactions.
-    """
-
-    class _FileBuffer:
-        def __init__(self, uri: str) -> None:
-            self.uri = uri
-            self.ref_count = 0
-
-        def __enter__(self) -> "_FakeCompanionTSServer._FileBuffer":
-            return self
-
-        def __exit__(self, *exc: object) -> bool:
-            return False
-
-    def __init__(self, *, wait_result: bool = True, open_error: Exception | None = None) -> None:
-        self.calls: list[str] = []
-        self.wait_timeout: float | None = None
-        self._wait_result = wait_result
+    def __init__(self, *, reports_endless_progress: bool = False, open_error: Exception | None = None) -> None:
+        """
+        :param reports_endless_progress: whether opening a file starts indexing which never completes
+        :param open_error: the error with which opening a file fails, if any
+        """
+        self.server_ready = threading.Event()
+        self._progress_lock = threading.Lock()
+        self._active_progress_tokens = set()
+        self._indexing_complete = threading.Event()
+        self._crash_message = None
+        # a conflicting value for the TypeScript server, over which the Svelte server's setting takes precedence
+        self._custom_settings = SolidLSPSettings.CustomLSSettings({"indexing_timeout": 999.0})
+        self.opened_files: list[str] = []
+        self._reports_endless_progress = reports_endless_progress
         self._open_error = open_error
 
-    def expect_indexing(self) -> None:
-        self.calls.append("expect_indexing")
-
-    def open_file(self, relative_path: str) -> "_FakeCompanionTSServer._FileBuffer":
-        self.calls.append("open_file")
+    @contextmanager
+    def open_file(self, relative_file_path: str, open_in_ls: bool = True) -> Iterator[LSPFileBuffer]:
         if self._open_error is not None:
             raise self._open_error
-        return self._FileBuffer(uri=f"file:///{relative_path}")
-
-    def _wait_for_indexing_start_or_completion(self, timeout: float) -> bool:
-        self.calls.append("wait")
-        self.wait_timeout = timeout
-        return self._wait_result
-
-    def describe_indexing_state(self) -> str:
-        return "complete=False, active_progress_tokens=stuck-progress"
+        self.opened_files.append(relative_file_path)
+        with self._progress_lock:
+            if self._reports_endless_progress:
+                self._active_progress_tokens.add("stuck-progress")
+            else:
+                self._indexing_complete.set()
+        yield cast(LSPFileBuffer, SimpleNamespace(ref_count=1))
 
 
-class TestSvelteLanguageServerCompanionGuard:
-    """SvelteLanguageServer._ensure_svelte_files_indexed_on_ts_server must fail loudly, not degrade."""
+class TestSvelteComponentLoading:
+    """The Svelte server must not start with a companion which does not know all components."""
 
-    def _bare_svelte_ls(self, ts_server: _FakeCompanionTSServer, repo_path: str) -> SvelteLanguageServer:
-        ls = object.__new__(SvelteLanguageServer)
-        ls.repo_path = repo_path
-        ls._svelte_files_indexed = False
-        ls._indexed_svelte_file_uris = []
-        ls._custom_settings = SolidLSPSettings.CustomLSSettings({"indexing_timeout": 0.01})
-        # conflicting typescript-key value: the timeout assertions below prove the svelte key wins
-        ls._solidlsp_settings = _FakeSolidLSPSettings(ts_indexing_timeout=999.0)
-        ls._ts_server = ts_server
-        return ls
+    @staticmethod
+    def _svelte_server(companion: _UnstartedSvelteCompanion, root: Path) -> SvelteLanguageServer:
+        server = object.__new__(SvelteLanguageServer)
+        server.repository_root_path = str(root)
+        server.ls_id = LanguageServerId.SVELTE
+        server._ignore_spec = pathspec.PathSpec([])
+        server._custom_settings = SolidLSPSettings.CustomLSSettings({"indexing_timeout": 0.01})
+        server._ts_server = companion
+        return server
 
-    def test_raises_when_companion_indexing_times_out(self, tmp_path) -> None:
+    def test_raises_when_indexing_times_out(self, tmp_path: Path) -> None:
         (tmp_path / "App.svelte").touch()
-        ts_server = _FakeCompanionTSServer(wait_result=False)
-        ls = self._bare_svelte_ls(ts_server, str(tmp_path))
+        server = self._svelte_server(_UnstartedSvelteCompanion(reports_endless_progress=True), tmp_path)
 
-        with pytest.raises(TimeoutError, match="did not finish indexing 1 .svelte files"):
-            ls._ensure_svelte_files_indexed_on_ts_server()
+        with pytest.raises(TimeoutError, match="did not complete within 0s .*stuck-progress"):
+            server._load_component_files(must_load_all=True)
 
-        # the svelte-key indexing_timeout (0.01), not the typescript-key (999.0), must reach the wait
-        assert ts_server.wait_timeout == 0.01
+    def test_loads_components_outside_of_ignored_and_hidden_directories(self, tmp_path: Path) -> None:
+        for directory in (".", "node_modules", ".hidden"):
+            (tmp_path / directory).mkdir(exist_ok=True)
+            (tmp_path / directory / "App.svelte").touch()
+        companion = _UnstartedSvelteCompanion()
 
-    def test_succeeds_and_arms_progress_tracking_before_opening_files(self, tmp_path) -> None:
-        (tmp_path / "App.svelte").touch()
-        (tmp_path / "node_modules").mkdir()
-        (tmp_path / "node_modules" / "skip.svelte").touch()
-        (tmp_path / ".hidden").mkdir()
-        (tmp_path / ".hidden" / "skip.svelte").touch()
-        ts_server = _FakeCompanionTSServer(wait_result=True)
-        ls = self._bare_svelte_ls(ts_server, str(tmp_path))
+        self._svelte_server(companion, tmp_path)._load_component_files(must_load_all=True)
 
-        ls._ensure_svelte_files_indexed_on_ts_server()
+        assert companion.opened_files == ["App.svelte"]
 
-        assert ts_server.calls.count("open_file") == 1
-        # a second call is a no-op — the observable consequence of the indexed flag
-        calls_after_indexing = list(ts_server.calls)
-        ls._ensure_svelte_files_indexed_on_ts_server()
-        assert ts_server.calls == calls_after_indexing
-        # expect_indexing must be armed BEFORE any file is opened, or early progress is lost to a race
-        assert ts_server.calls[0] == "expect_indexing"
-        assert ts_server.calls.index("expect_indexing") < ts_server.calls.index("open_file")
-
-    def test_collects_failed_opens_and_raises_preparation_error(self, tmp_path) -> None:
-        (tmp_path / "B.svelte").touch()
-        (tmp_path / "A.svelte").touch()
-        ts_server = _FakeCompanionTSServer(open_error=RuntimeError("didOpen failed"))
-        ls = self._bare_svelte_ls(ts_server, str(tmp_path))
-
-        with pytest.raises(SvelteCompanionPreparationError, match="2 Svelte file") as exc_info:
-            ls._ensure_svelte_files_indexed_on_ts_server()
-
-        assert "A.svelte, B.svelte" in str(exc_info.value)
-        # the first underlying error must be chained so the cause survives without DEBUG logs
-        assert isinstance(exc_info.value.__cause__, RuntimeError)
-        # a failed preparation must short-circuit before the indexing wait
-        assert "wait" not in ts_server.calls
-
-    def test_preparation_error_caps_file_listing(self, tmp_path) -> None:
-        for i in reversed(range(15)):
+    def test_error_lists_components_which_cannot_be_opened(self, tmp_path: Path) -> None:
+        for i in range(15):
             (tmp_path / f"{i:02d}.svelte").touch()
-        ts_server = _FakeCompanionTSServer(open_error=RuntimeError("didOpen failed"))
-        ls = self._bare_svelte_ls(ts_server, str(tmp_path))
+        cause = RuntimeError("didOpen failed")
+        server = self._svelte_server(_UnstartedSvelteCompanion(open_error=cause), tmp_path)
 
-        with pytest.raises(SvelteCompanionPreparationError) as exc_info:
-            ls._ensure_svelte_files_indexed_on_ts_server()
+        with pytest.raises(CompanionPreparationError, match=r"15 component file\(s\).*00\.svelte.*09\.svelte and 5 more") as exc_info:
+            server._load_component_files(must_load_all=True)
 
-        message = str(exc_info.value)
-        assert "15 Svelte file(s)" in message
-        assert "09.svelte" in message  # the 10th entry of the sorted listing is still shown
-        assert "10.svelte" not in message  # the 11th is capped
-        assert "and 5 more" in message
+        assert exc_info.value.__cause__ is cause

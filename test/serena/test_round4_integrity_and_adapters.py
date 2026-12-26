@@ -348,7 +348,6 @@ def test_vue_stop_interrupts_warmup_sleep_and_tsconfig_lookup_respects_boundarie
     vue._ls_operational_lock = threading.Lock()
     vue._stopping_event = threading.Event()
     vue._has_waited_for_cross_file_references = False
-    vue._indexed_vue_file_uris = []
     vue._ts_server = None
     vue._ts_server_started = False
     vue.server = MagicMock()

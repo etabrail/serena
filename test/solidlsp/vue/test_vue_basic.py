@@ -463,3 +463,14 @@ class TestVueEdgeCases:
                 f"Found malformed symbols: {[format_symbol_for_assert(sym) for sym in malformed_symbols]}",
                 pytrace=False,
             )
+
+    @pytest.mark.parametrize("language_server", [LanguageServerId.VUE], indirect=True)
+    @pytest.mark.parametrize("line_prefix", ["const ", "    <span v-if="], ids=["script", "template"])
+    def test_hover_on_code_of_component(self, language_server: SolidLanguageServer, line_prefix: str) -> None:
+        path = os.path.join("src", "components", "CalculatorButton.vue")
+        lines = (get_repo_path(LanguageServerId.VUE) / path).read_text(encoding="utf-8").splitlines()
+        line, text = next((i, s) for i, s in enumerate(lines) if s.startswith(line_prefix) and "pressCount" in s)
+
+        hover = language_server.request_hover(path, line, text.rindex("pressCount"))
+
+        assert hover is not None and "pressCount: " in str(hover["contents"])

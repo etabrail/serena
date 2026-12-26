@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""LanguageId mapping for .tsx/.jsx across Angular, Vue and Svelte adapters.
+"""LanguageId mapping for .tsx/.jsx across the adapters with a companion TypeScript server.
 
 Regression guard for the same failure mode fixed for typescript-language-server in
 #1436: opening JSX with ``typescript``/``javascript`` makes the parser treat JSX as
@@ -12,61 +12,49 @@ deselected.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 
-from solidlsp.language_servers.angular_language_server import AngularLanguageServer, AngularTypeScriptServer
-from solidlsp.language_servers.svelte_language_server import SvelteLanguageServer, SvelteTypeScriptServer
-from solidlsp.language_servers.vue_language_server import VueLanguageServer, VueTypeScriptServer
-
-# Mapping methods may fall through to ``self.language_id`` for non-JSX extensions.
-_SELF = SimpleNamespace(language_id="svelte", repository_root_path="/tmp")
-
-_ADAPTORS = [
-    pytest.param(AngularTypeScriptServer, id="angular-ts-companion"),
-    pytest.param(AngularLanguageServer, id="angular"),
-    pytest.param(VueTypeScriptServer, id="vue-ts-companion"),
-    pytest.param(VueLanguageServer, id="vue"),
-    pytest.param(SvelteTypeScriptServer, id="svelte-ts-companion"),
-    pytest.param(SvelteLanguageServer, id="svelte"),
-]
+from solidlsp.language_servers.angular_language_server import AngularLanguageServer
+from solidlsp.language_servers.astro_language_server import AstroLanguageServer
+from solidlsp.language_servers.svelte_language_server import SvelteLanguageServer
+from solidlsp.language_servers.typescript_companion import CompanionTypeScriptServer, TypeScriptPlugin
+from solidlsp.language_servers.vue_language_server import VueLanguageServer
+from solidlsp.ls import SolidLanguageServer
 
 
-@pytest.mark.parametrize("server_cls", _ADAPTORS)
-def test_tsx_uses_typescriptreact(server_cls) -> None:
-    # The mapping methods only inspect the path for JSX; they do not need a live server.
-    assert server_cls._get_language_id_for_file(_SELF, "component.tsx") == "typescriptreact"
-    assert server_cls._get_language_id_for_file(_SELF, "src/app/Widget.TSX") == "typescriptreact"
-
-
-@pytest.mark.parametrize("server_cls", _ADAPTORS)
-def test_jsx_uses_javascriptreact(server_cls) -> None:
-    assert server_cls._get_language_id_for_file(_SELF, "component.jsx") == "javascriptreact"
-    assert server_cls._get_language_id_for_file(_SELF, "src/lib/Widget.JSX") == "javascriptreact"
-
-
-@pytest.mark.parametrize("server_cls", _ADAPTORS)
-def test_plain_ts_and_js_unchanged(server_cls) -> None:
-    assert server_cls._get_language_id_for_file(_SELF, "mod.ts") == "typescript"
-    assert server_cls._get_language_id_for_file(_SELF, "mod.js") == "javascript"
+def _server(cls: type[SolidLanguageServer], language_id: str) -> SolidLanguageServer:
+    """
+    :return: an instance without a process, which has only the attributes that determine language identifiers
+    """
+    server = object.__new__(cls)
+    server.language_id = language_id
+    if isinstance(server, CompanionTypeScriptServer):
+        server._plugin = TypeScriptPlugin("plugin", "/plugin", language_id)
+    return server
 
 
 @pytest.mark.parametrize(
-    ("server_cls", "path", "expected"),
+    ("server_cls", "language_id", "component_file"),
     [
-        pytest.param(AngularTypeScriptServer, "app.component.html", "html", id="angular-ts-html"),
-        pytest.param(AngularLanguageServer, "app.component.html", "html", id="angular-html"),
-        pytest.param(VueTypeScriptServer, "src/App.vue", "vue", id="vue-ts-vue"),
-        pytest.param(VueLanguageServer, "src/App.vue", "vue", id="vue-vue"),
-        pytest.param(SvelteTypeScriptServer, "src/lib/components/Header.svelte", "svelte", id="svelte-ts-svelte"),
-        # SvelteLanguageServer falls through to self.language_id for .svelte (instance default "svelte")
-        pytest.param(SvelteLanguageServer, "src/lib/components/Header.svelte", "svelte", id="svelte-svelte"),
+        pytest.param(AngularLanguageServer, "html", "app.component.html", id="angular"),
+        pytest.param(AstroLanguageServer, "astro", "src/pages/index.astro", id="astro"),
+        pytest.param(SvelteLanguageServer, "svelte", "src/lib/components/Header.svelte", id="svelte"),
+        pytest.param(VueLanguageServer, "vue", "src/App.vue", id="vue"),
+        pytest.param(CompanionTypeScriptServer, "vue", "src/App.vue", id="companion"),
     ],
 )
-def test_framework_specific_extensions_preserved(server_cls, path: str, expected: str) -> None:
-    self = SimpleNamespace(language_id=expected)
-    assert server_cls._get_language_id_for_file(self, path) == expected
+def test_language_id_depends_on_file_type(server_cls: type[SolidLanguageServer], language_id: str, component_file: str) -> None:
+    server = _server(server_cls, language_id)
+    expected = {
+        "component.tsx": "typescriptreact",
+        "src/app/Widget.TSX": "typescriptreact",
+        "component.jsx": "javascriptreact",
+        "src/lib/Widget.JSX": "javascriptreact",
+        "mod.ts": "typescript",
+        "mod.js": "javascript",
+        component_file: language_id,
+    }
+    assert {path: server._get_language_id_for_file(path) for path in expected} == expected
 
 
 class _FakeFB:
@@ -111,8 +99,7 @@ class _FakeSvelteLS:
 def test_svelte_did_change_mirror_follows_ts_js_extensions(uri: str, language_id: str, expect_mirror: bool) -> None:
     """Svelte $/onDidChangeTsOrJsFile must include .tsx/.jsx after typescriptreact mapping.
 
-    A languageId whitelist dropped those files once they opened as typescriptreact/javascriptreact
-    (review on #2066); the check now uses `_is_ts_file`, shared with the rest of SvelteLanguageServer.
+    A languageId whitelist would drop those files, which are opened as typescriptreact/javascriptreact.
     """
     ls = _FakeSvelteLS()
     SvelteLanguageServer._wrap_notify_send_for_ts_js_mirror(ls)

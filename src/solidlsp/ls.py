@@ -2708,28 +2708,6 @@ class SolidLanguageServer(ABC):
         """Return active companion language servers managed by this composite adapter."""
         return ()
 
-    @staticmethod
-    def _request_companion_raw_document_symbols(
-        companion: "SolidLanguageServer",
-        relative_file_path: str,
-        file_data: LSPFileBuffer | None,
-    ) -> list[SymbolInformation] | list[DocumentSymbol] | None:
-        with companion.open_file(relative_file_path) as companion_fb:
-            if file_data is not None and file_data._is_dirty_in_memory:
-                dirty_contents = file_data.contents
-                if companion_fb.contents != dirty_contents:
-                    was_dirty = companion_fb._is_dirty_in_memory
-                    prev_contents = companion_fb.contents
-                    companion.set_file_buffer_contents(relative_file_path, dirty_contents)
-                    try:
-                        return companion._request_raw_document_symbols(relative_file_path, file_data=companion_fb)
-                    finally:
-                        if was_dirty:
-                            companion.set_file_buffer_contents(relative_file_path, prev_contents)
-                        else:
-                            companion.reload_file_buffer_from_disk(relative_file_path)
-            return companion._request_raw_document_symbols(relative_file_path, file_data=companion_fb)
-
     @contextmanager
     def _synced_companion_context(
         self,
