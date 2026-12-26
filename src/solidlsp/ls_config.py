@@ -13,7 +13,6 @@ import threading
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, Self
 
@@ -43,7 +42,7 @@ class FilenameMatcher:
         self._shebang_verdicts: dict[str, tuple[float, bool]] = {}
         """cache of shebang sniffs, absolute path -> (mtime, verdict): a traversal asks about the same file more than once"""
         # Snapshot of the initial configuration, used by ``reset``. Relevant for matchers that are
-        # per-language singletons (``Language.get_source_fn_matcher`` is ``@cache``d): extensions added
+        # per-language singletons (see ``LanguageServerId.get_source_fn_matcher``): extensions added
         # via ``add_extensions`` for one project must not leak into the next, so the singleton is reset
         # to this snapshot at every language server initialisation.
         self._initial_file_extensions = list(self._file_extensions)
@@ -82,7 +81,7 @@ class FilenameMatcher:
         Add further file extensions to this matcher (idempotent).
 
         This is intended for matchers that are per-language singletons, i.e. those returned by
-        :meth:`Language.get_source_fn_matcher` (which is ``@cache``d): extensions that a user
+        :meth:`LanguageServerId.get_source_fn_matcher`: extensions that a user
         configures for a language server (e.g. ``.cgi`` for Perl) can be added here so that every
         consumer of the matcher — symbol index traversal, ignore checks, language composition —
         treats the same set of files as sources, staying in sync with the language server.
@@ -202,95 +201,254 @@ class LanguageServerIdLike(Protocol):
         return self.get_ls_class().supports_implementation_request()
 
 
+_TS_EXTENSIONS = (".ts", ".mts", ".cts")
+_TSX_EXTENSIONS = (".tsx", ".mtsx", ".ctsx")
+_JS_EXTENSIONS = (".js", ".mjs", ".cjs")
+_JSX_EXTENSIONS = (".jsx", ".mjsx", ".cjsx")
+_CPP_EXTENSIONS = (
+    # from llvm-project/clang/lib/Driver/Types.cpp, types::lookupTypeForExtension:
+    # C
+    ".c",
+    ".h",
+    # C++
+    ".c++",
+    ".cc",
+    ".cp",
+    ".cpp",
+    ".cxx",
+    ".hh",
+    ".hpp",
+    ".hxx",
+    # C++ include files
+    ".inl",
+    ".ipp",
+    ".tpp",
+    ".txx",
+    # Objective-C
+    ".m",
+    ".mm",
+    # Arduino sketch: not in clang's extension table, but it is C++.
+    # The project must tell clangd so (a .clangd with CompileFlags Add: [-xc++], or a compile DB),
+    # since the clang driver can't infer a job from .ino.
+    ".ino",
+)
+
+_TYPESCRIPT_FILES = FilenameMatcher(*_TS_EXTENSIONS, *_TSX_EXTENSIONS, *_JS_EXTENSIONS, *_JSX_EXTENSIONS)
+_PYTHON_FILES = FilenameMatcher(".py", ".pyi", shebang_interpreters=("python", "pypy"))
+_PHP_FILES = FilenameMatcher(".php", ".phtml")  # .phtml is a standard (yet outdated) extension for PHP sources
+
+
+@dataclass(frozen=True)
+class _Definition:
+    """
+    Defines a language server which is directly supported by SolidLSP.
+    """
+
+    key: str
+    """the string which identifies the language server in configuration files"""
+
+    implementation: str
+    """
+    the class which implements the language server, given as `<module>:<class>` with the module's name relative to
+    `solidlsp.language_servers`. The module is imported only if the language server is used.
+    """
+
+    source_fn_matcher: FilenameMatcher
+    """matches the language's source files"""
+
+    is_secondary: bool = False
+    """whether another language server is the default for the language or its file extensions"""
+
+    is_experimental: bool = False
+    """whether the language server is potentially not robust, such that users must enable it explicitly"""
+
+    is_superset: bool = False
+    """whether the language's files include the files of another language, which takes precedence in case of a tie"""
+
+    is_programming_language: bool = True
+
+
 class LanguageServerId(Enum):
     """
     Enumeration of language servers directly supported by SolidLSP.
+
+    The value of an item is the key which identifies the language server in configuration files.
     """
 
-    CSHARP = "csharp"
-    VBNET = "vbnet"
-    PYTHON = "python"
-    RUST = "rust"
-    JAVA = "java"
-    KOTLIN = "kotlin"
-    TYPESCRIPT = "typescript"
-    GO = "go"
-    RUBY = "ruby"
-    DART = "dart"
-    CPP = "cpp"
-    CPP_CCLS = "cpp_ccls"
-    PHP = "php"
-    PHP_DEVSENSE = "php_devsense"
-    R = "r"
-    PERL = "perl"
-    CLOJURE = "clojure"
-    ELIXIR = "elixir"
-    ELM = "elm"
-    TERRAFORM = "terraform"
-    SWIFT = "swift"
-    BASH = "bash"
-    CRYSTAL = "crystal"
-    CUE = "cue"
-    ZIG = "zig"
-    LUA = "lua"
-    LUA_EMMYLUA = "lua_emmylua"
+    _definition: _Definition
+    _source_fn_matcher: FilenameMatcher
+
+    def __new__(cls, definition: _Definition) -> Self:
+        item = object.__new__(cls)
+        item._value_ = definition.key
+        item._definition = definition
+        # use an own matcher for each item, because matchers can be configured
+        item._source_fn_matcher = definition.source_fn_matcher.copy()
+        return item
+
+    CSHARP = _Definition("csharp", "csharp_language_server:CSharpLanguageServer", FilenameMatcher(".cs"))
+    VBNET = _Definition(
+        "vbnet",
+        "vbnet_language_server:VBNetLanguageServer",
+        FilenameMatcher(".vb", ".cs"),
+        is_superset=True,  # also matches .cs, so mixed VB/C# solutions share one Roslyn instance
+    )
+    PYTHON = _Definition("python", "pyright_server:PyrightServer", _PYTHON_FILES)
+    RUST = _Definition("rust", "rust_analyzer:RustAnalyzer", FilenameMatcher(".rs"))
+    JAVA = _Definition("java", "eclipse_jdtls:EclipseJDTLS", FilenameMatcher(".java"))
+    KOTLIN = _Definition("kotlin", "kotlin_language_server:KotlinLanguageServer", FilenameMatcher(".kt", ".kts"))
+    TYPESCRIPT = _Definition("typescript", "typescript_language_server:TypeScriptLanguageServer", _TYPESCRIPT_FILES)
+    GO = _Definition("go", "gopls:Gopls", FilenameMatcher(".go"))
+    RUBY = _Definition("ruby", "ruby_lsp:RubyLsp", FilenameMatcher(".rb", ".erb", shebang_interpreters=("ruby",)))
+    DART = _Definition("dart", "dart_language_server:DartLanguageServer", FilenameMatcher(".dart"))
+    CPP = _Definition(
+        "cpp",
+        "clangd_language_server:ClangdLanguageServer",
+        FilenameMatcher(
+            *_CPP_EXTENSIONS,
+            # C++20 module interface files
+            ".c++m",
+            ".cppm",
+            ".cxxm",
+            ".ixx",
+            # CUDA
+            ".cu",
+            # HIP
+            ".hip",
+            # OpenCL
+            ".cl",
+            ".clcpp",
+            case_sensitive=False,
+        ),
+    )
+    CPP_CCLS = _Definition(
+        "cpp_ccls",
+        "ccls_language_server:CCLS",
+        FilenameMatcher(*_CPP_EXTENSIONS, case_sensitive=False),
+        is_secondary=True,
+    )
+    PHP = _Definition("php", "intelephense:Intelephense", _PHP_FILES)
+    PHP_DEVSENSE = _Definition(
+        "php_devsense",
+        "devsense_php_language_server:DevsensePHPLanguageServer",
+        _PHP_FILES,
+        is_secondary=True,
+    )
+    R = _Definition("r", "r_language_server:RLanguageServer", FilenameMatcher(".R", ".r", ".Rmd", ".Rnw"))
+    PERL = _Definition(
+        "perl",
+        "perl_language_server:PerlLanguageServer",
+        FilenameMatcher(".pl", ".pm", ".t", shebang_interpreters=("perl",)),
+    )
+    CLOJURE = _Definition(
+        "clojure",
+        "clojure_lsp:ClojureLSP",
+        FilenameMatcher(".clj", ".cljs", ".cljc", ".edn"),  # codespell:ignore edn
+    )
+    ELIXIR = _Definition("elixir", "elixir_tools.elixir_tools:ElixirTools", FilenameMatcher(".ex", ".exs"))
+    ELM = _Definition("elm", "elm_language_server:ElmLanguageServer", FilenameMatcher(".elm"))
+    TERRAFORM = _Definition("terraform", "terraform_ls:TerraformLS", FilenameMatcher(".tf", ".tfvars", ".tfstate"))
+    SWIFT = _Definition("swift", "sourcekit_lsp:SourceKitLSP", FilenameMatcher(".swift"))
+    BASH = _Definition(
+        "bash",
+        "bash_language_server:BashLanguageServer",
+        FilenameMatcher(".sh", ".bash", shebang_interpreters=("bash", "sh", "zsh", "dash", "ksh")),
+    )
+    CRYSTAL = _Definition("crystal", "crystal_language_server:CrystalLanguageServer", FilenameMatcher(".cr"))
+    CUE = _Definition("cue", "cue_language_server:CueLanguageServer", FilenameMatcher(".cue"))
+    ZIG = _Definition("zig", "zls:ZigLanguageServer", FilenameMatcher(".zig", ".zon"))
+    LUA = _Definition("lua", "lua_ls:LuaLanguageServer", FilenameMatcher(".lua"))
+    LUA_EMMYLUA = _Definition(
+        "lua_emmylua",
+        "emmylua_ls:EmmyLuaLanguageServer",
+        FilenameMatcher(".lua"),
+        is_experimental=True,
+    )
     """Experimental EmmyLua Analyzer Rust backend for Lua projects."""
-    LUAU = "luau"
+    LUAU = _Definition("luau", "luau_lsp:LuauLanguageServer", FilenameMatcher(".luau"))
     """Luau Language Server for Roblox's Luau language (typed Lua 5.1 superset).
     Uses luau-lsp by JohnnyMorganz. Automatically downloads the binary if not found.
     Supports .luau files. Configure via .luaurc in the project root.
     """
-    NIX = "nix"
-    ERLANG = "erlang"
-    OCAML = "ocaml"
-    AL = "al"
-    FSHARP = "fsharp"
-    REGO = "rego"
-    SCALA = "scala"
-    JULIA = "julia"
-    FORTRAN = "fortran"
-    HASKELL = "haskell"
-    HAXE = "haxe"
+    NIX = _Definition("nix", "nixd_ls:NixLanguageServer", FilenameMatcher(".nix"))
+    ERLANG = _Definition(
+        "erlang",
+        "erlang_language_server:ErlangLanguageServer",
+        FilenameMatcher(".erl", ".hrl", ".escript", ".config", ".app", ".app.src"),
+    )
+    OCAML = _Definition("ocaml", "ocaml_lsp_server:OcamlLanguageServer", FilenameMatcher(".ml", ".mli", ".re", ".rei"))
+    AL = _Definition("al", "al_language_server:ALLanguageServer", FilenameMatcher(".al", ".dal"))
+    FSHARP = _Definition("fsharp", "fsharp_language_server:FSharpLanguageServer", FilenameMatcher(".fs", ".fsx", ".fsi"))
+    REGO = _Definition("rego", "regal_server:RegalLanguageServer", FilenameMatcher(".rego"))
+    SCALA = _Definition("scala", "scala_language_server:ScalaLanguageServer", FilenameMatcher(".scala", ".sbt"))
+    JULIA = _Definition("julia", "julia_server:JuliaLanguageServer", FilenameMatcher(".jl"))
+    FORTRAN = _Definition(
+        "fortran",
+        "fortran_language_server:FortranLanguageServer",
+        FilenameMatcher(".f90", ".f95", ".f03", ".f08", ".f", ".for", ".fpp", case_sensitive=False),
+    )
+    HASKELL = _Definition("haskell", "haskell_language_server:HaskellLanguageServer", FilenameMatcher(".hs", ".lhs"))
+    HAXE = _Definition("haxe", "haxe_language_server:HaxeLanguageServer", FilenameMatcher(".hx"))
     """Haxe language server using vshaxe/haxe-language-server.
     Requires Haxe compiler (3.4.0+) and Node.js.
     Discovered from system PATH or vshaxe VSCode extension, otherwise downloaded from Open VSX.
     """
-    LEAN4 = "lean4"
-    GROOVY = "groovy"
-    VUE = "vue"
-    SVELTE = "svelte"
+    LEAN4 = _Definition("lean4", "lean4_language_server:Lean4LanguageServer", FilenameMatcher(".lean"))
+    GROOVY = _Definition(
+        "groovy",
+        "groovy_language_server:GroovyLanguageServer",
+        FilenameMatcher(".groovy", ".gvy"),
+        is_experimental=True,
+    )
+    VUE = _Definition(
+        "vue",
+        "vue_language_server:VueLanguageServer",
+        FilenameMatcher(".vue", *_TS_EXTENSIONS, *_TSX_EXTENSIONS, *_JS_EXTENSIONS, *_JSX_EXTENSIONS),
+        is_superset=True,  # of TypeScript/JavaScript
+    )
+    SVELTE = _Definition(
+        "svelte",
+        "svelte_language_server:SvelteLanguageServer",
+        FilenameMatcher(".svelte", *_TS_EXTENSIONS, *_JS_EXTENSIONS),
+        is_superset=True,  # of TypeScript/JavaScript
+    )
     """Svelte language server using svelte-language-server.
     Supports .svelte Single File Components plus TypeScript and JavaScript
     files in Svelte projects. Requires Node.js v18+ and npm.
     """
-    ASTRO = "astro"
+    ASTRO = _Definition(
+        "astro",
+        "astro_language_server:AstroLanguageServer",
+        FilenameMatcher(".astro", *_TS_EXTENSIONS, *_JS_EXTENSIONS),
+        is_superset=True,  # of TypeScript/JavaScript
+    )
     """Astro language server using @astrojs/language-server.
     Supports .astro Single File Components plus TypeScript and JavaScript
     files in Astro projects. Requires Node.js v18+ and npm.
     """
-    POWERSHELL = "powershell"
-    PASCAL = "pascal"
+    POWERSHELL = _Definition("powershell", "powershell_language_server:PowerShellLanguageServer", FilenameMatcher(".ps1", ".psm1", ".psd1"))
+    PASCAL = _Definition("pascal", "pascal_server:PascalLanguageServer", FilenameMatcher(".pas", ".pp", ".lpr", ".dpr", ".dpk", ".inc"))
     """Pascal Language Server (pasls) for Free Pascal and Lazarus projects.
     Automatically downloads pasls binary. Requires FPC for full functionality.
     Set PP and FPCDIR environment variables for source navigation.
     """
-    MATLAB = "matlab"
+    MATLAB = _Definition("matlab", "matlab_language_server:MatlabLanguageServer", FilenameMatcher(".m", ".M", ".mlx", ".mlapp"))
     """MATLAB language server using the maintained MATLAB Language Server protocol.
     Requires MATLAB R2026a or later, Node.js, and ls_specific_settings.matlab.server_script.
     Set MATLAB_PATH environment variable or configure matlab_path in ls_specific_settings.
     """
-    MSL = "msl"
+    MSL = _Definition("msl", "msl_language_server:MslLanguageServer", FilenameMatcher(".mrc"))
     """mIRC Scripting Language (mSL) language server.
     Supports .mrc files used in mIRC and AdiIRC IRC clients.
     Uses a custom LSP server based on pygls. Automatically sets up
     a virtual environment with pygls dependencies on first use.
     """
-    BSL = "bsl"
+    BSL = _Definition("bsl", "bsl_language_server:BSLLanguageServer", FilenameMatcher(".bsl", ".os"))
     """BSL Language Server for 1C:Enterprise and OneScript languages.
     Uses bsl-language-server by 1c-syntax. Automatically downloads the JAR.
     Supports .bsl and .os files. Requires Java 21+ on PATH.
     """
-    ADA = "ada"
+    ADA = _Definition("ada", "ada_language_server:AdaLanguageServer", FilenameMatcher(".ads", ".adb", ".ada", case_sensitive=False))
     """Ada / SPARK language server using AdaCore's Ada Language Server (ALS).
     Supports .ads (specs), .adb (bodies), and .ada files. Auto-downloads the
     ALS binary from AdaCore's GitHub releases. Works best with a .gpr GNAT
@@ -298,112 +456,238 @@ class LanguageServerId(Enum):
     by the same server, since SPARK is distinguished by pragmas/aspects in
     source rather than by file extension.
     """
-    GDSCRIPT = "gdscript"
+    GDSCRIPT = _Definition("gdscript", "godot_language_server:GodotLanguageServer", FilenameMatcher(".gd", ".gdscript"))
     """GDScript language server for Godot Engine projects (Godot 3 and 4).
     Connects to the Godot editor's built-in LSP server over TCP (port 6008).
     The editor must already be running with its built-in LSP enabled (default).
     Supports .gd and .gdscript files.
     """
-    QML = "qml"
+    QML = _Definition("qml", "qml_language_server:QmlLanguageServer", FilenameMatcher(".qml"))
     """QML language server using Qt's qmlls (or qmlls6).
     Supports .qml files. Requires Qt 6 installation providing qmlls on PATH.
     See https://doc.qt.io/qt-6/qtqml-tooling-qmlls.html
     """
-    GLEAM = "gleam"
+    GLEAM = _Definition("gleam", "gleam_language_server:GleamLanguageServer", FilenameMatcher(".gleam"))
     """Gleam language server bundled with the Gleam compiler (`gleam lsp`).
     Supports .gleam files. Requires the `gleam` binary on PATH.
     See https://gleam.run/getting-started/installing/ for installation.
     """
-    NEXTFLOW = "nextflow"
+    NEXTFLOW = _Definition(
+        "nextflow",
+        "nextflow_language_server:NextflowLanguageServer",
+        # only scripts: the language server also handles .config files, but it provides no symbols for them, so treating
+        # them as source files would only pollute the symbol index
+        FilenameMatcher(".nf"),
+    )
     """Nextflow language server (https://github.com/nextflow-io/language-server), the one that backs the
     official VS Code extension. Supports .nf scripts (Nextflow .config files are parsed by the server, but
     it reports no symbols for them, so they are not treated as source files here).
     Automatically downloads the language server JAR; requires Java 17+ (JAVA_HOME or 'java' on PATH).
     """
-    WOLFRAM = "wolfram"
+    WOLFRAM = _Definition("wolfram", "wolfram_language_server:WolframLanguageServer", FilenameMatcher(".wl", ".wls"))
     """Wolfram Language server using the official WolframResearch LSPServer paclet.
     Requires Wolfram Mathematica 13.0+ or Wolfram Engine 12.1+.
     Set WOLFRAM_PATH environment variable or configure ls_path in ls_specific_settings.
     """
     # Experimental or deprecated Language Servers
-    TYPESCRIPT_VTS = "typescript_vts"
+    TYPESCRIPT_VTS = _Definition(
+        "typescript_vts",
+        "vts_language_server:VtsLanguageServer",
+        _TYPESCRIPT_FILES,
+        is_secondary=True,
+    )
     """Use the typescript language server through the natively bundled vscode extension via https://github.com/yioneko/vtsls"""
-    TYPESCRIPT_TSGO = "typescript_tsgo"
+    TYPESCRIPT_TSGO = _Definition(
+        "typescript_tsgo",
+        "tsgo_language_server:TsgoLanguageServer",
+        _TYPESCRIPT_FILES,
+        is_secondary=True,
+    )
     """Native language server of TypeScript 7 (``tsc --lsp``) for TypeScript (instead of typescript-language-server, which is the default)"""
-    PYTHON_JEDI = "python_jedi"
+    PYTHON_JEDI = _Definition(
+        "python_jedi",
+        "jedi_server:JediServer",
+        _PYTHON_FILES,
+        is_secondary=True,
+    )
     """Jedi language server for Python (instead of pyright, which is the default)"""
-    PYTHON_TY = "python_ty"
+    PYTHON_TY = _Definition(
+        "python_ty",
+        "ty_server:TyLanguageServer",
+        _PYTHON_FILES,
+        is_secondary=True,
+    )
     """Ty language server for Python (instead of pyright, which is the default)."""
-    PYTHON_PYREFLY = "python_pyrefly"
+    PYTHON_PYREFLY = _Definition(
+        "python_pyrefly",
+        "pyrefly_server:PyreflyLanguageServer",
+        _PYTHON_FILES,
+        is_secondary=True,
+    )
     """Pyrefly language server for Python (instead of pyright, which is the default)."""
-    PYTHON_BASEDPYRIGHT = "python_basedpyright"
+    PYTHON_BASEDPYRIGHT = _Definition(
+        "python_basedpyright",
+        "basedpyright_server:BasedPyrightLanguageServer",
+        _PYTHON_FILES,
+        is_secondary=True,
+    )
     """BasedPyright language server for Python (instead of pyright, which is the default)."""
-    CSHARP_OMNISHARP = "csharp_omnisharp"
+    CSHARP_OMNISHARP = _Definition(
+        "csharp_omnisharp",
+        "omnisharp:OmniSharp",
+        FilenameMatcher(".cs"),
+        is_secondary=True,
+    )
     """OmniSharp language server for C# (instead of the default csharp-ls by microsoft).
     Currently has problems with finding references, and generally seems less stable and performant.
     """
-    RUBY_SOLARGRAPH = "ruby_solargraph"
+    RUBY_SOLARGRAPH = _Definition(
+        "ruby_solargraph",
+        "solargraph:Solargraph",
+        FilenameMatcher(".rb", shebang_interpreters=("ruby",)),
+        is_secondary=True,
+    )
     """Solargraph language server for Ruby (legacy, experimental).
     Use Language.RUBY (ruby-lsp) for better performance and modern LSP features.
     """
-    PHP_PHPACTOR = "php_phpactor"
+    PHP_PHPACTOR = _Definition(
+        "php_phpactor",
+        "phpactor:PhpactorServer",
+        _PHP_FILES,
+        is_secondary=True,
+    )
     """Phpactor language server for PHP (instead of Intelephense, which is the default).
     Requires PHP 8.1+ on the system. Fully open-source (MIT license).
     """
-    PHP_PHPANTOM = "php_phpantom"
+    PHP_PHPANTOM = _Definition(
+        "php_phpantom",
+        "phpantom:PHPantomServer",
+        _PHP_FILES,
+        is_secondary=True,
+    )
     """PHPantom language server for PHP (instead of Intelephense, which is the default).
     Uses the open-source Rust-based phpantom_lsp binary and can be auto-downloaded.
     """
-    JULIA_FATOU = "julia_fatou"
+    JULIA_FATOU = _Definition(
+        "julia_fatou",
+        "fatou_language_server:FatouLanguageServer",
+        FilenameMatcher(".jl"),
+        is_secondary=True,
+    )
     """Fatou language server for Julia (instead of LanguageServer.jl, which is the default)."""
-    MARKDOWN = "markdown"
+    MARKDOWN = _Definition(
+        "markdown",
+        "marksman:Marksman",
+        FilenameMatcher(".md", ".markdown"),
+        is_programming_language=False,
+    )
     """Marksman language server for Markdown (experimental).
     Must be explicitly specified as the main language, not auto-detected.
     This is an edge case primarily useful when working on documentation-heavy projects.
     """
-    LATEX = "latex"
+    LATEX = _Definition(
+        "latex",
+        "texlab_language_server:TexlabLanguageServer",
+        FilenameMatcher(".tex", ".bib", ".sty", ".cls"),
+        is_programming_language=False,
+    )
     """texlab language server for LaTeX/BibTeX (experimental).
     Must be explicitly specified as the main language, not auto-detected.
     Provides sectioning-hierarchy document symbols plus label/citation definitions and references.
     """
-    YAML = "yaml"
+    YAML = _Definition(
+        "yaml",
+        "yaml_language_server:YamlLanguageServer",
+        FilenameMatcher(".yaml", ".yml"),
+        is_programming_language=False,
+    )
     """YAML language server (experimental).
     Must be explicitly specified as the main language, not auto-detected.
     """
-    JSON = "json"
+    JSON = _Definition(
+        "json",
+        "json_language_server:JsonLanguageServer",
+        FilenameMatcher(".json", ".jsonc"),
+        is_programming_language=False,
+    )
     """JSON language server using vscode-json-languageserver (experimental).
     Provides document symbol navigation and hover for JSON files.
     Must be explicitly specified as the main language, not auto-detected.
     Requires Node.js and npm.
     """
-    TOML = "toml"
+    TOML = _Definition(
+        "toml",
+        "taplo_server:TaploServer",
+        FilenameMatcher(".toml"),
+        is_programming_language=False,
+    )
     """TOML language server using Taplo.
     Supports TOML validation, formatting, and schema support.
     """
-    HLSL = "hlsl"
+    HLSL = _Definition(
+        "hlsl",
+        "hlsl_language_server:HlslLanguageServer",
+        FilenameMatcher(
+            ".hlsl",
+            ".hlsli",
+            ".fx",
+            ".fxh",
+            ".cginc",
+            ".compute",
+            ".shader",
+            ".glsl",
+            ".vert",
+            ".frag",
+            ".geom",
+            ".tesc",
+            ".tese",
+            ".comp",
+            ".wgsl",
+        ),
+    )
     """Shader language server using shader-language-server (antaalt/shader-sense).
     Supports .hlsl, .hlsli, .fx, .fxh, .cginc, .compute, .shader, .glsl, .vert, .frag, .geom, .tesc, .tese, .comp, .wgsl files.
     Automatically downloads shader-language-server binary.
     """
-    SYSTEMVERILOG = "systemverilog"
+    SYSTEMVERILOG = _Definition(
+        "systemverilog",
+        "systemverilog_server:SystemVerilogLanguageServer",
+        FilenameMatcher(".sv", ".svh", ".v", ".vh"),
+    )
     """SystemVerilog language server using verible-verilog-ls.
     Supports .sv, .svh, .v, .vh files.
     Automatically downloads verible binary.
     """
-    SOLIDITY = "solidity"
+    SOLIDITY = _Definition(
+        "solidity",
+        "solidity_language_server:SolidityLanguageServer",
+        FilenameMatcher(".sol"),
+        is_experimental=True,
+    )
     """Solidity language server using the Nomic Foundation Solidity Language Server
     (@nomicfoundation/solidity-language-server).
     Supports .sol files. Provides go-to-definition, find references, document symbols,
     hover, and diagnostics. Requires Node.js and npm.
     Works best with a foundry.toml or hardhat.config.js in the project root.
     """
-    ANSIBLE = "ansible"
+    ANSIBLE = _Definition(
+        "ansible",
+        "ansible_language_server:AnsibleLanguageServer",
+        FilenameMatcher(".yaml", ".yml"),
+        is_secondary=True,  # overlaps with YAML (same extensions)
+        is_programming_language=False,
+    )
     """Ansible language server (experimental) using @ansible/ansible-language-server.
     Supports .yaml and .yml files (same extensions as YAML, hence experimental).
     Must be explicitly specified in project.yml. Requires Node.js and npm.
     Requires ``ansible`` in PATH for full functionality.
     """
-    HTML = "html"
+    HTML = _Definition(
+        "html",
+        "vscode_html_language_server:VsCodeHtmlLanguageServer",
+        FilenameMatcher(".html", ".htm"),
+        is_experimental=True,
+    )
     """HTML language server (experimental) using vscode-html-language-server from
     Microsoft's vscode-langservers-extracted npm package. Supports *.html and *.htm files.
     Must be explicitly specified in project.yml. Requires Node.js and npm.
@@ -411,7 +695,13 @@ class LanguageServerId(Enum):
     are not meaningful for HTML. Also used as a companion server by Angular LS for
     plain HTML documentSymbol support.
     """
-    SCSS = "scss"
+    SCSS = _Definition(
+        "scss",
+        "some_sass_language_server:SomeSassLanguageServer",
+        # the server handles plain CSS, too; the respective features are enabled at initialization
+        FilenameMatcher(".scss", ".sass", ".css"),
+        is_experimental=True,
+    )
     """SCSS / Sass / CSS language server (experimental) using some-sass-language-server
     (https://github.com/wkillerud/some-sass). Handles *.scss, *.sass, and *.css.
     Must be explicitly specified in project.yml. Requires Node.js and npm.
@@ -419,7 +709,14 @@ class LanguageServerId(Enum):
     relies on the same vscode-css-languageservice engine and is enabled at startup
     via the somesass.css.* feature toggles (which default to off upstream).
     """
-    ANGULAR = "angular"
+    ANGULAR = _Definition(
+        "angular",
+        "angular_language_server:AngularLanguageServer",
+        # templates can be separate files or part of the components' .ts files; styles are left to SCSS
+        FilenameMatcher(".html", ".htm", *_TS_EXTENSIONS, *_TSX_EXTENSIONS),
+        is_experimental=True,
+        is_superset=True,  # of TypeScript/JavaScript
+    )
     """Angular Language Server (experimental) using the official @angular/language-server
     (ngserver). Supports *.ts and *.html files (Angular templates can be external or inline).
     Understands Angular template syntax (*ngIf, [prop], (event), {{ interpolation }},
@@ -430,7 +727,12 @@ class LanguageServerId(Enum):
     project.yml — Angular LS supersedes both for Angular projects.
     Must be explicitly specified in project.yml.
     """
-    DENO = "deno"
+    DENO = _Definition(
+        "deno",
+        "deno_language_server:DenoLanguageServer",
+        _TYPESCRIPT_FILES,
+        is_experimental=True,
+    )
     """Deno's built-in language server (``deno lsp``) for Deno TypeScript/JavaScript projects.
     Understands Deno module resolution (``npm:`` / ``jsr:`` / ``https:`` imports) and the
     ``Deno.*`` globals, which the plain typescript-language-server does not. Overlaps the
@@ -438,7 +740,12 @@ class LanguageServerId(Enum):
     experimental and must be explicitly specified via ``languages: [deno]`` in project.yml;
     do not also enable typescript for the same files. Requires the ``deno`` CLI on PATH.
     """
-    GRAPHQL = "graphql"
+    GRAPHQL = _Definition(
+        "graphql",
+        "graphql_language_server:GraphQLLanguageServer",
+        FilenameMatcher(".graphql", ".gql"),
+        is_experimental=True,
+    )
     """GraphQL language server (experimental) using graphql-language-service-cli
     (https://github.com/graphql/graphql-language-service). Supports *.graphql and *.gql files.
     Must be explicitly specified in project.yml. Requires Node.js and npm.
@@ -467,57 +774,27 @@ class LanguageServerId(Enum):
         """
         Check if the language server is secondary (not default for respective language/file extension).
         """
-        return self in {
-            self.TYPESCRIPT_VTS,
-            self.TYPESCRIPT_TSGO,
-            self.PYTHON_JEDI,
-            self.PYTHON_TY,
-            self.PYTHON_PYREFLY,
-            self.PYTHON_BASEDPYRIGHT,
-            self.CSHARP_OMNISHARP,
-            self.RUBY_SOLARGRAPH,
-            self.PHP_PHPACTOR,
-            self.PHP_PHPANTOM,
-            self.PHP_DEVSENSE,
-            self.JULIA_FATOU,
-            self.ANSIBLE,  # overlaps with YAML (same extension)
-            self.CPP_CCLS,
-        }
+        return self._definition.is_secondary
 
     def is_experimental(self) -> bool:
         """
         Check if the language server is experimental (potentially not robust)
         and therefore should not be auto-enabled (explicit opt-in by user expected).
         """
-        return self in {
-            self.GROOVY,
-            self.SOLIDITY,
-            self.HTML,
-            self.SCSS,
-            self.ANGULAR,
-            self.DENO,
-            self.GRAPHQL,
-            self.LUA_EMMYLUA,
-        }
+        return self._definition.is_experimental
 
     def is_superset_language(self) -> bool:
         """
         Check if the language server is a superset of another language (e.g. Vue/Svelte are supersets of TypeScript/JavaScript).
         This is used to assign lower priority to these languages when breaking ties between languages.
         """
-        return self in {
-            self.VUE,  # superset of TypeScript/JavaScript
-            self.SVELTE,  # superset of TypeScript/JavaScript
-            self.ASTRO,  # superset of TypeScript/JavaScript
-            self.VBNET,  # also matches .cs so mixed VB/C# solutions share one Roslyn instance; C# takes precedence on ties
-            self.ANGULAR,  # superset of TypeScript/JavaScript
-        }
+        return self._definition.is_superset
 
     def is_programming_language(self) -> bool:
         """Whether the supported language should be considered a programming language.
         Solidlsp supports languages like markdown or json, this method returns False for them.
         """
-        return self not in frozenset((self.MARKDOWN, self.LATEX, self.JSON, self.TOML, self.YAML, self.ANSIBLE))
+        return self._definition.is_programming_language
 
     def __str__(self) -> str:
         return self.value
@@ -544,594 +821,16 @@ class LanguageServerId(Enum):
         """
         return self.get_ls_class().supports_implementation_request()
 
-    # NOTE: Caching results in a singleton per enum item, which is a precondition for persistent configuration of the matcher.
-    @cache
     def get_source_fn_matcher(self) -> FilenameMatcher:
-        match self:
-            case self.PYTHON | self.PYTHON_JEDI | self.PYTHON_TY | self.PYTHON_PYREFLY | self.PYTHON_BASEDPYRIGHT:
-                return FilenameMatcher(".py", ".pyi", shebang_interpreters=("python", "pypy"))
-            case self.JAVA:
-                return FilenameMatcher(".java")
-            case self.TYPESCRIPT | self.TYPESCRIPT_VTS | self.TYPESCRIPT_TSGO:
-                # see https://github.com/oraios/serena/issues/204
-                path_patterns = []
-                for prefix in ["c", "m", ""]:
-                    for postfix in ["x", ""]:
-                        for base_pattern in ["ts", "js"]:
-                            path_patterns.append(f".{prefix}{base_pattern}{postfix}")
-                return FilenameMatcher(*path_patterns)
-            case self.CSHARP | self.CSHARP_OMNISHARP:
-                return FilenameMatcher(".cs")
-            case self.VBNET:
-                return FilenameMatcher(".vb", ".cs")
-            case self.RUST:
-                return FilenameMatcher(".rs")
-            case self.GO:
-                return FilenameMatcher(".go")
-            case self.RUBY:
-                return FilenameMatcher(".rb", ".erb", shebang_interpreters=("ruby",))
-            case self.RUBY_SOLARGRAPH:
-                return FilenameMatcher(".rb", shebang_interpreters=("ruby",))
-            case self.CPP:
-                # From llvm-project/clang/lib/Driver/Types.cpp types::lookupTypeForExtension:
-                return FilenameMatcher(
-                    # C
-                    ".c",
-                    ".h",
-                    # C++
-                    ".c++",
-                    ".cc",
-                    ".cp",
-                    ".cpp",
-                    ".cxx",
-                    ".hh",
-                    ".hpp",
-                    ".hxx",
-                    # C++ include files
-                    ".inl",
-                    ".ipp",
-                    ".tpp",
-                    ".txx",
-                    # Objective-C
-                    ".m",
-                    ".mm",
-                    # C++20 module interface files
-                    ".c++m",
-                    ".cppm",
-                    ".cxxm",
-                    ".ixx",
-                    # CUDA
-                    ".cu",
-                    # HIP
-                    ".hip",
-                    # OpenCL
-                    ".cl",
-                    ".clcpp",
-                    # Arduino sketch: not in clang's extension table, but it is C++.
-                    # Routing it here lets clangd serve symbols; the project must
-                    # tell clangd it is C++ (a .clangd with CompileFlags Add: [-xc++],
-                    # or a compile DB), since the clang driver can't infer a job from .ino.
-                    ".ino",
-                    case_sensitive=False,
-                )
-            case self.CPP_CCLS:
-                # From llvm-project/clang/lib/Driver/Types.cpp types::lookupTypeForExtension:
-                return FilenameMatcher(
-                    # C
-                    ".c",
-                    ".h",
-                    # C++
-                    ".c++",
-                    ".cc",
-                    ".cp",
-                    ".cpp",
-                    ".cxx",
-                    ".hh",
-                    ".hpp",
-                    ".hxx",
-                    # C++ include files
-                    ".inl",
-                    ".ipp",
-                    ".tpp",
-                    ".txx",
-                    # Objective-C
-                    ".m",
-                    ".mm",
-                    # Arduino sketch (C++); see note in the CPP case above.
-                    ".ino",
-                    case_sensitive=False,
-                )
-            case self.KOTLIN:
-                return FilenameMatcher(".kt", ".kts")
-            case self.DART:
-                return FilenameMatcher(".dart")
-            case self.PHP | self.PHP_PHPACTOR | self.PHP_PHPANTOM | self.PHP_DEVSENSE:
-                # .phtml is a standard (yet outdated) extension for PHP sources
-                return FilenameMatcher(".php", ".phtml")
-            case self.R:
-                return FilenameMatcher(".R", ".r", ".Rmd", ".Rnw")
-            case self.PERL:
-                return FilenameMatcher(".pl", ".pm", ".t", shebang_interpreters=("perl",))
-            case self.CLOJURE:
-                return FilenameMatcher(".clj", ".cljs", ".cljc", ".edn")  # codespell:ignore edn
-            case self.ELIXIR:
-                return FilenameMatcher(".ex", ".exs")
-            case self.ELM:
-                return FilenameMatcher(".elm")
-            case self.TERRAFORM:
-                return FilenameMatcher(".tf", ".tfvars", ".tfstate")
-            case self.SWIFT:
-                return FilenameMatcher(".swift")
-            case self.BASH:
-                return FilenameMatcher(".sh", ".bash", shebang_interpreters=("bash", "sh", "zsh", "dash", "ksh"))
-            case self.CRYSTAL:
-                return FilenameMatcher(".cr")
-            case self.CUE:
-                return FilenameMatcher(".cue")
-            case self.YAML:
-                return FilenameMatcher(".yaml", ".yml")
-            case self.JSON:
-                return FilenameMatcher(".json", ".jsonc")
-            case self.TOML:
-                return FilenameMatcher(".toml")
-            case self.ZIG:
-                return FilenameMatcher(".zig", ".zon")
-            case self.LUA | self.LUA_EMMYLUA:
-                return FilenameMatcher(".lua")
-            case self.LUAU:
-                return FilenameMatcher(".luau")
-            case self.NIX:
-                return FilenameMatcher(".nix")
-            case self.ERLANG:
-                return FilenameMatcher(".erl", ".hrl", ".escript", ".config", ".app", ".app.src")
-            case self.OCAML:
-                return FilenameMatcher(".ml", ".mli", ".re", ".rei")
-            case self.AL:
-                return FilenameMatcher(".al", ".dal")
-            case self.FSHARP:
-                return FilenameMatcher(".fs", ".fsx", ".fsi")
-            case self.REGO:
-                return FilenameMatcher(".rego")
-            case self.MARKDOWN:
-                return FilenameMatcher(".md", ".markdown")
-            case self.LATEX:
-                return FilenameMatcher(".tex", ".bib", ".sty", ".cls")
-            case self.SCALA:
-                return FilenameMatcher(".scala", ".sbt")
-            case self.JULIA | self.JULIA_FATOU:
-                return FilenameMatcher(".jl")
-            case self.FORTRAN:
-                return FilenameMatcher(".f90", ".f95", ".f03", ".f08", ".f", ".for", ".fpp", case_sensitive=False)
-            case self.HASKELL:
-                return FilenameMatcher(".hs", ".lhs")
-            case self.HAXE:
-                return FilenameMatcher(".hx")
-            case self.LEAN4:
-                return FilenameMatcher(".lean")
-            case self.VUE:
-                path_patterns = [".vue"]
-                for prefix in ["c", "m", ""]:
-                    for postfix in ["x", ""]:
-                        for base_pattern in ["ts", "js"]:
-                            path_patterns.append(f".{prefix}{base_pattern}{postfix}")
-                return FilenameMatcher(*path_patterns)
-            case self.SVELTE:
-                path_patterns = [".svelte"]
-                for prefix in ["c", "m", ""]:
-                    for base_pattern in ["ts", "js"]:
-                        path_patterns.append(f".{prefix}{base_pattern}")
-                return FilenameMatcher(*path_patterns)
-            case self.ASTRO:
-                path_patterns = [".astro"]
-                for prefix in ["c", "m", ""]:
-                    for base_pattern in ["ts", "js"]:
-                        path_patterns.append(f".{prefix}{base_pattern}")
-                return FilenameMatcher(*path_patterns)
-            case self.POWERSHELL:
-                return FilenameMatcher(".ps1", ".psm1", ".psd1")
-            case self.PASCAL:
-                return FilenameMatcher(".pas", ".pp", ".lpr", ".dpr", ".dpk", ".inc")
-            case self.GROOVY:
-                return FilenameMatcher(".groovy", ".gvy")
-            case self.MATLAB:
-                return FilenameMatcher(".m", ".M", ".mlx", ".mlapp")
-            case self.HLSL:
-                return FilenameMatcher(
-                    ".hlsl",
-                    ".hlsli",
-                    ".fx",
-                    ".fxh",
-                    ".cginc",
-                    ".compute",
-                    ".shader",
-                    ".glsl",
-                    ".vert",
-                    ".frag",
-                    ".geom",
-                    ".tesc",
-                    ".tese",
-                    ".comp",
-                    ".wgsl",
-                )
-            case self.SYSTEMVERILOG:
-                return FilenameMatcher(".sv", ".svh", ".v", ".vh")
-            case self.SOLIDITY:
-                return FilenameMatcher(".sol")
-            case self.ANSIBLE:
-                return FilenameMatcher(".yaml", ".yml")
-            case self.MSL:
-                return FilenameMatcher(".mrc")
-            case self.BSL:
-                return FilenameMatcher(".bsl", ".os")
-            case self.ADA:
-                return FilenameMatcher(".ads", ".adb", ".ada", case_sensitive=False)
-            case self.GDSCRIPT:
-                return FilenameMatcher(".gd", ".gdscript")
-            case self.QML:
-                return FilenameMatcher(".qml")
-            case self.GLEAM:
-                return FilenameMatcher(".gleam")
-            case self.NEXTFLOW:
-                # only scripts: the language server does have a service for .config files, but it provides
-                # no symbols for them, so treating them as source files would only pollute the symbol index
-                return FilenameMatcher(".nf")
-            case self.WOLFRAM:
-                return FilenameMatcher(".wl", ".wls")
-            case self.HTML:
-                return FilenameMatcher(".html", ".htm")
-            case self.SCSS:
-                # *.css is handled by the same engine (vscode-css-languageservice) that powers
-                # Microsoft's CSS LS, so we route plain CSS through Some Sass too. The CSS feature
-                # toggles default off upstream and are flipped on at initialization time.
-                return FilenameMatcher(".scss", ".sass", ".css")
-            case self.ANGULAR:
-                # Angular templates can be standalone .html files or inline templates
-                # within .ts component files; the dual-server architecture handles both.
-                # SCSS / styles are deliberately NOT subsumed — use Language.SCSS for those.
-                path_patterns = [".html", ".htm"]
-                for prefix in ["c", "m", ""]:
-                    for postfix in ["x", ""]:
-                        path_patterns.append(f".{prefix}ts{postfix}")
-                return FilenameMatcher(*path_patterns)
-            case self.DENO:
-                # Deno serves the same TS/JS family as the TypeScript server.
-                path_patterns = []
-                for prefix in ["c", "m", ""]:
-                    for postfix in ["x", ""]:
-                        for base_pattern in ["ts", "js"]:
-                            path_patterns.append(f".{prefix}{base_pattern}{postfix}")
-                return FilenameMatcher(*path_patterns)
-            case self.GRAPHQL:
-                return FilenameMatcher(".graphql", ".gql")
-            case _:
-                raise ValueError(f"Unhandled language: {self}")
+        """
+        :return: the matcher for the language's source files, which is the same object in every call, i.e. its
+            configuration persists
+        """
+        return self._source_fn_matcher
 
     def get_ls_class(self) -> type["SolidLanguageServer"]:
-        match self:
-            case self.PYTHON:
-                from solidlsp.language_servers.pyright_server import PyrightServer
-
-                return PyrightServer
-            case self.PYTHON_JEDI:
-                from solidlsp.language_servers.jedi_server import JediServer
-
-                return JediServer
-            case self.PYTHON_TY:
-                from solidlsp.language_servers.ty_server import TyLanguageServer
-
-                return TyLanguageServer
-            case self.PYTHON_PYREFLY:
-                from solidlsp.language_servers.pyrefly_server import PyreflyLanguageServer
-
-                return PyreflyLanguageServer
-            case self.PYTHON_BASEDPYRIGHT:
-                from solidlsp.language_servers.basedpyright_server import BasedPyrightLanguageServer
-
-                return BasedPyrightLanguageServer
-            case self.JAVA:
-                from solidlsp.language_servers.eclipse_jdtls import EclipseJDTLS
-
-                return EclipseJDTLS
-            case self.KOTLIN:
-                from solidlsp.language_servers.kotlin_language_server import KotlinLanguageServer
-
-                return KotlinLanguageServer
-            case self.RUST:
-                from solidlsp.language_servers.rust_analyzer import RustAnalyzer
-
-                return RustAnalyzer
-            case self.CSHARP:
-                from solidlsp.language_servers.csharp_language_server import CSharpLanguageServer
-
-                return CSharpLanguageServer
-            case self.VBNET:
-                from solidlsp.language_servers.vbnet_language_server import VBNetLanguageServer
-
-                return VBNetLanguageServer
-            case self.CSHARP_OMNISHARP:
-                from solidlsp.language_servers.omnisharp import OmniSharp
-
-                return OmniSharp
-            case self.TYPESCRIPT:
-                from solidlsp.language_servers.typescript_language_server import TypeScriptLanguageServer
-
-                return TypeScriptLanguageServer
-            case self.TYPESCRIPT_VTS:
-                from solidlsp.language_servers.vts_language_server import VtsLanguageServer
-
-                return VtsLanguageServer
-            case self.TYPESCRIPT_TSGO:
-                from solidlsp.language_servers.tsgo_language_server import TsgoLanguageServer
-
-                return TsgoLanguageServer
-            case self.VUE:
-                from solidlsp.language_servers.vue_language_server import VueLanguageServer
-
-                return VueLanguageServer
-            case self.SVELTE:
-                from solidlsp.language_servers.svelte_language_server import SvelteLanguageServer
-
-                return SvelteLanguageServer
-            case self.ASTRO:
-                from solidlsp.language_servers.astro_language_server import AstroLanguageServer
-
-                return AstroLanguageServer
-            case self.GO:
-                from solidlsp.language_servers.gopls import Gopls
-
-                return Gopls
-            case self.RUBY:
-                from solidlsp.language_servers.ruby_lsp import RubyLsp
-
-                return RubyLsp
-            case self.RUBY_SOLARGRAPH:
-                from solidlsp.language_servers.solargraph import Solargraph
-
-                return Solargraph
-            case self.DART:
-                from solidlsp.language_servers.dart_language_server import DartLanguageServer
-
-                return DartLanguageServer
-            case self.CPP:
-                from solidlsp.language_servers.clangd_language_server import ClangdLanguageServer
-
-                return ClangdLanguageServer
-            case self.CPP_CCLS:
-                from solidlsp.language_servers.ccls_language_server import CCLS
-
-                return CCLS
-            case self.PHP:
-                from solidlsp.language_servers.intelephense import Intelephense
-
-                return Intelephense
-            case self.PHP_PHPACTOR:
-                from solidlsp.language_servers.phpactor import PhpactorServer
-
-                return PhpactorServer
-            case self.PHP_PHPANTOM:
-                from solidlsp.language_servers.phpantom import PHPantomServer
-
-                return PHPantomServer
-            case self.PHP_DEVSENSE:
-                from solidlsp.language_servers.devsense_php_language_server import DevsensePHPLanguageServer
-
-                return DevsensePHPLanguageServer
-            case self.PERL:
-                from solidlsp.language_servers.perl_language_server import PerlLanguageServer
-
-                return PerlLanguageServer
-            case self.CLOJURE:
-                from solidlsp.language_servers.clojure_lsp import ClojureLSP
-
-                return ClojureLSP
-            case self.ELIXIR:
-                from solidlsp.language_servers.elixir_tools.elixir_tools import ElixirTools
-
-                return ElixirTools
-            case self.ELM:
-                from solidlsp.language_servers.elm_language_server import ElmLanguageServer
-
-                return ElmLanguageServer
-            case self.TERRAFORM:
-                from solidlsp.language_servers.terraform_ls import TerraformLS
-
-                return TerraformLS
-            case self.SWIFT:
-                from solidlsp.language_servers.sourcekit_lsp import SourceKitLSP
-
-                return SourceKitLSP
-            case self.BASH:
-                from solidlsp.language_servers.bash_language_server import BashLanguageServer
-
-                return BashLanguageServer
-            case self.CRYSTAL:
-                from solidlsp.language_servers.crystal_language_server import CrystalLanguageServer
-
-                return CrystalLanguageServer
-            case self.CUE:
-                from solidlsp.language_servers.cue_language_server import CueLanguageServer
-
-                return CueLanguageServer
-            case self.YAML:
-                from solidlsp.language_servers.yaml_language_server import YamlLanguageServer
-
-                return YamlLanguageServer
-            case self.JSON:
-                from solidlsp.language_servers.json_language_server import JsonLanguageServer
-
-                return JsonLanguageServer
-            case self.TOML:
-                from solidlsp.language_servers.taplo_server import TaploServer
-
-                return TaploServer
-            case self.ZIG:
-                from solidlsp.language_servers.zls import ZigLanguageServer
-
-                return ZigLanguageServer
-            case self.NIX:
-                from solidlsp.language_servers.nixd_ls import NixLanguageServer
-
-                return NixLanguageServer
-            case self.LUA:
-                from solidlsp.language_servers.lua_ls import LuaLanguageServer
-
-                return LuaLanguageServer
-            case self.LUA_EMMYLUA:
-                from solidlsp.language_servers.emmylua_ls import EmmyLuaLanguageServer
-
-                return EmmyLuaLanguageServer
-
-            case self.LUAU:
-                from solidlsp.language_servers.luau_lsp import LuauLanguageServer
-
-                return LuauLanguageServer
-
-            case self.ERLANG:
-                from solidlsp.language_servers.erlang_language_server import ErlangLanguageServer
-
-                return ErlangLanguageServer
-            case self.OCAML:
-                from solidlsp.language_servers.ocaml_lsp_server import OcamlLanguageServer
-
-                return OcamlLanguageServer
-            case self.AL:
-                from solidlsp.language_servers.al_language_server import ALLanguageServer
-
-                return ALLanguageServer
-            case self.REGO:
-                from solidlsp.language_servers.regal_server import RegalLanguageServer
-
-                return RegalLanguageServer
-            case self.MARKDOWN:
-                from solidlsp.language_servers.marksman import Marksman
-
-                return Marksman
-            case self.LATEX:
-                from solidlsp.language_servers.texlab_language_server import TexlabLanguageServer
-
-                return TexlabLanguageServer
-            case self.R:
-                from solidlsp.language_servers.r_language_server import RLanguageServer
-
-                return RLanguageServer
-            case self.SCALA:
-                from solidlsp.language_servers.scala_language_server import ScalaLanguageServer
-
-                return ScalaLanguageServer
-            case self.JULIA:
-                from solidlsp.language_servers.julia_server import JuliaLanguageServer
-
-                return JuliaLanguageServer
-            case self.JULIA_FATOU:
-                from solidlsp.language_servers.fatou_language_server import FatouLanguageServer
-
-                return FatouLanguageServer
-            case self.FORTRAN:
-                from solidlsp.language_servers.fortran_language_server import FortranLanguageServer
-
-                return FortranLanguageServer
-            case self.HASKELL:
-                from solidlsp.language_servers.haskell_language_server import HaskellLanguageServer
-
-                return HaskellLanguageServer
-            case self.HAXE:
-                from solidlsp.language_servers.haxe_language_server import HaxeLanguageServer
-
-                return HaxeLanguageServer
-            case self.LEAN4:
-                from solidlsp.language_servers.lean4_language_server import Lean4LanguageServer
-
-                return Lean4LanguageServer
-            case self.FSHARP:
-                from solidlsp.language_servers.fsharp_language_server import FSharpLanguageServer
-
-                return FSharpLanguageServer
-            case self.POWERSHELL:
-                from solidlsp.language_servers.powershell_language_server import PowerShellLanguageServer
-
-                return PowerShellLanguageServer
-            case self.PASCAL:
-                from solidlsp.language_servers.pascal_server import PascalLanguageServer
-
-                return PascalLanguageServer
-            case self.GROOVY:
-                from solidlsp.language_servers.groovy_language_server import GroovyLanguageServer
-
-                return GroovyLanguageServer
-            case self.MATLAB:
-                from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
-
-                return MatlabLanguageServer
-            case self.HLSL:
-                from solidlsp.language_servers.hlsl_language_server import HlslLanguageServer
-
-                return HlslLanguageServer
-            case self.SYSTEMVERILOG:
-                from solidlsp.language_servers.systemverilog_server import SystemVerilogLanguageServer
-
-                return SystemVerilogLanguageServer
-            case self.SOLIDITY:
-                from solidlsp.language_servers.solidity_language_server import SolidityLanguageServer
-
-                return SolidityLanguageServer
-            case self.ANSIBLE:
-                from solidlsp.language_servers.ansible_language_server import AnsibleLanguageServer
-
-                return AnsibleLanguageServer
-            case self.MSL:
-                from solidlsp.language_servers.msl_language_server import MslLanguageServer
-
-                return MslLanguageServer
-            case self.BSL:
-                from solidlsp.language_servers.bsl_language_server import BSLLanguageServer
-
-                return BSLLanguageServer
-            case self.ADA:
-                from solidlsp.language_servers.ada_language_server import AdaLanguageServer
-
-                return AdaLanguageServer
-            case self.GDSCRIPT:
-                from solidlsp.language_servers.godot_language_server import GodotLanguageServer
-
-                return GodotLanguageServer
-            case self.QML:
-                from solidlsp.language_servers.qml_language_server import QmlLanguageServer
-
-                return QmlLanguageServer
-            case self.GLEAM:
-                from solidlsp.language_servers.gleam_language_server import GleamLanguageServer
-
-                return GleamLanguageServer
-            case self.NEXTFLOW:
-                from solidlsp.language_servers.nextflow_language_server import NextflowLanguageServer
-
-                return NextflowLanguageServer
-            case self.WOLFRAM:
-                from solidlsp.language_servers.wolfram_language_server import WolframLanguageServer
-
-                return WolframLanguageServer
-            case self.HTML:
-                from solidlsp.language_servers.vscode_html_language_server import VsCodeHtmlLanguageServer
-
-                return VsCodeHtmlLanguageServer
-            case self.SCSS:
-                from solidlsp.language_servers.some_sass_language_server import SomeSassLanguageServer
-
-                return SomeSassLanguageServer
-            case self.ANGULAR:
-                from solidlsp.language_servers.angular_language_server import AngularLanguageServer
-
-                return AngularLanguageServer
-            case self.DENO:
-                from solidlsp.language_servers.deno_language_server import DenoLanguageServer
-
-                return DenoLanguageServer
-            case self.GRAPHQL:
-                from solidlsp.language_servers.graphql_language_server import GraphQLLanguageServer
-
-                return GraphQLLanguageServer
-            case _:
-                raise ValueError(f"Unhandled language: {self}")
+        module_name, class_name = self._definition.implementation.split(":")
+        return getattr(importlib.import_module(f"solidlsp.language_servers.{module_name}"), class_name)
 
 
 class ExternalLanguageServerId(LanguageServerIdLike):

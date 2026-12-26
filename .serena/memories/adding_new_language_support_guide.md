@@ -195,28 +195,20 @@ _IGNORED_DIRNAMES = (
 
 ### 2.1 Add to LanguageServerId Enum
 
-In `src/solidlsp/ls_config.py`, add your language to the enum:
+In `src/solidlsp/ls_config.py`, add your language to the enum. Its definition comprises everything SolidLSP needs to know about it:
 
 ```python
-class LanguageServerId(str, Enum):
+class LanguageServerId(Enum):
     # Existing languages...
-    NEW_LANGUAGE = "new_language"
-    
-    def get_source_fn_matcher(self) -> FilenameMatcher:
-        match self:
-            # Existing cases...
-            case self.NEW_LANGUAGE:
-                return FilenameMatcher(".newlang", ".nl")  # File extensions
-
-    ...
-        
-    def get_ls_class(self) -> type["SolidLanguageServer"]:
-        match self:
-            # Existing cases...
-            case self.NEW_LANGUAGE:
-                from solidlsp.language_servers.new_language_server import NewLanguageServer
-                return NewLanguageServer
+    NEW_LANGUAGE = _Definition(
+        "new_language",  # key in configuration files
+        "new_language_server:NewLanguageServer",  # <module>:<class>, relative to solidlsp.language_servers
+        FilenameMatcher(".newlang", ".nl"),  # file extensions
+    )
 ```
+
+Set the flags `is_secondary`, `is_experimental`, `is_superset` and `is_programming_language` if they apply (see `_Definition`).
+They determine whether the language server is enabled automatically and which one is preferred if several match.
 
 ## Step 3: Test Repository
 

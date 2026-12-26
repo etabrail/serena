@@ -77,6 +77,8 @@ Status of the `main` branch. Changes prior to the next official version change w
       synchronisation is disabled for the LSP backend
 
 * Language Servers:
+  - The definition of a language server in `LanguageServerId` now comprises its implementation, file types and flags.
+    Previously, they were spread over several methods.
   - The installation of language servers which are npm packages is now implemented once, in `NpmInstallation` and
     `LanguageServerDependencyProviderNpm`.
     - npm is needed only for the installation, i.e. installed language servers start without it.
