@@ -108,7 +108,8 @@ Status of the `main` branch. Changes prior to the next official version change w
     decorators onto the inserted code). The range now starts at the first decorator, as with pyright (#2353)
   - Fix: MATLAB `rename_symbol` and `safe_delete_symbol` broke App Designer apps (`.mlapp`) and live scripts (`.mlx`)
     without a warning. Both now refuse when such a file uses the function, class or static method, and name the file.
-    This requires a MATLAB language server that checks these files; protocol version 56 is unchanged.
+    The default server download (`protocol-v56.1`) includes the check, whereas a server configured via
+    `server_script` or `server_archive` has to be updated; protocol version 56 is unchanged.
   - MATLAB: bump the paired analysis protocol to version 56; closed diagnostic/evidence wire codes replace free-text server `reason` fields across `find_impacted_tests`, `find_referencing_symbols` unresolved owners, `find_field_path_usages`/`get_struct_shape` unresolved candidates, and `find_implementations` unresolved superclasses, with Serena deriving path-safe display explanations after project admission
   - MATLAB: add SHA-256-verified self-contained `server_archive` download/extraction support (`server_archive`, `server_archive_sha256`, `server_archive_allowed_hosts`) with a pinned zero-config `protocol-v56` release archive fallback, and unblock `initial_instructions` while the MATLAB engine starts asynchronously
   - MATLAB: bump the paired analysis protocol to version 55; add process-isolated static test-impact selection (`find_impacted_tests`), cooperative LSP cancellation (`$/cancelRequest`) for symbol queries, verified external built-in declarations (`origin: "builtin"`), non-`.m` (`.mlx`/`.mlapp`) mutation isolation, and bounded MATLAB process-tree shutdown

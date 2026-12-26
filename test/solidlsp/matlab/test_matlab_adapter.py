@@ -306,7 +306,7 @@ def test_matlab_verified_server_archive_installation_and_fail_closed_validation(
     # 4. Production default archive pin is populated and zero-config download uses it when settings are empty
     assert mls_mod.DEFAULT_SERVER_ARCHIVE_URL is not None
     assert mls_mod.DEFAULT_SERVER_ARCHIVE_URL.startswith(
-        "https://github.com/etabrail/MATLAB-language-server/releases/download/protocol-v56/"
+        "https://github.com/etabrail/MATLAB-language-server/releases/download/protocol-v56.1/"
     )
     assert mls_mod.DEFAULT_SERVER_ARCHIVE_SHA256 is not None and len(mls_mod.DEFAULT_SERVER_ARCHIVE_SHA256) == 64
 
