@@ -3,26 +3,20 @@ VB.NET Language Server using Roslyn Language Server (GitHub: LaunchCG/roslyn-vbn
 """
 
 import logging
-import os
 import platform
-import threading
-from collections.abc import Callable, Hashable, Iterable
 from pathlib import Path
 from typing import Any, cast
 
 from overrides import override
 
-from serena.util.dotnet import DotNETUtil
 from solidlsp.dependency_provider import DownloadedDependency, DownloadedDependencyHashDatabase
-from solidlsp.ls import DocumentSymbols, LanguageServerDependencyProvider, LSPFileBuffer, RawDocumentSymbol, SolidLanguageServer
+from solidlsp.ls import LanguageServerDependencyProvider
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.ls_types import Hover
-from solidlsp.ls_utils import PathUtils
-from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult
 from solidlsp.settings import SolidLSPSettings
 
 from .common import RuntimeDependency, RuntimeDependencyCollection
+from .roslyn_language_server import RoslynLanguageServer
 
 log = logging.getLogger(__name__)
 
@@ -101,62 +95,7 @@ _RUNTIME_DEPENDENCIES = [
 ]
 
 
-def breadth_first_file_scan(root_dir: str, is_ignored_path: Callable[[str], bool] = lambda _: False) -> Iterable[str]:
-    """
-    Perform a breadth-first scan of files in the given directory.
-    Yields file paths in breadth-first order.
-    """
-    queue = [root_dir]
-    visited_dirs: set[str] = set()
-    while queue:
-        current_dir = queue.pop(0)
-        try:
-            real_dir = os.path.normcase(os.path.realpath(current_dir))
-        except OSError:
-            continue
-        if real_dir in visited_dirs:
-            continue
-        visited_dirs.add(real_dir)
-        try:
-            for item in os.listdir(current_dir):
-                if item.startswith("."):
-                    continue
-                item_path = os.path.join(current_dir, item)
-                try:
-                    relative_path = os.path.relpath(item_path, root_dir)
-                except ValueError:
-                    continue
-                if is_ignored_path(relative_path):
-                    continue
-                if os.path.isdir(item_path):
-                    queue.append(item_path)
-                elif os.path.isfile(item_path):
-                    yield item_path
-        except (PermissionError, OSError):
-            pass
-
-
-def find_solution_or_project_file(root_dir: str) -> str | None:
-    """
-    Find the first .sln or .slnx file in breadth-first order.
-    If no solution file is found, look for a .vbproj file.
-    """
-    sln_file = None
-    vbproj_file = None
-
-    for filename in breadth_first_file_scan(root_dir):
-        if filename.endswith((".sln", ".slnx")) and sln_file is None:
-            sln_file = filename
-        elif filename.endswith((".vbproj", ".csproj")) and vbproj_file is None:
-            vbproj_file = filename
-
-        if sln_file:
-            return sln_file
-
-    return vbproj_file
-
-
-class VBNetLanguageServer(SolidLanguageServer):
+class VBNetLanguageServer(RoslynLanguageServer):
     """
     Provides VB.NET specific instantiation of the LanguageServer class using a Roslyn-based
     language server downloaded from GitHub (LaunchCG/roslyn-vbnet-languageserver).
@@ -181,123 +120,20 @@ class VBNetLanguageServer(SolidLanguageServer):
     """
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        super().__init__(config, repository_root_path, None, "vbnet", solidlsp_settings)
-        self._original_symbol_names: dict[tuple[str, int, int], str] = {}
+        super().__init__(
+            config,
+            repository_root_path,
+            solidlsp_settings,
+            language_id="vbnet",
+            language_name="VB.NET",
+            project_file_suffixes=(".vbproj", ".csproj"),
+        )
 
+    @override
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
-        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir, self._solidlsp_settings, self.repository_root_path)
+        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
 
-    @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or self._matches_dirname(dirname, ("bin", "obj", "packages", ".vs"))
-
-    def _purge_original_symbol_names_for_file(self, relative_file_path: str) -> None:
-        key_path = self._document_symbols_cache_key(relative_file_path)
-        for cache_key in [k for k in self._original_symbol_names if k[0] == key_path]:
-            self._original_symbol_names.pop(cache_key, None)
-
-    @override
-    def _build_document_symbols_from_raw_symbols(self, relative_file_path: str, file_buffer: LSPFileBuffer) -> DocumentSymbols:
-        self._purge_original_symbol_names_for_file(relative_file_path)
-        return super()._build_document_symbols_from_raw_symbols(relative_file_path, file_buffer)
-
-    @override
-    def invalidate_caches_for_paths(
-        self,
-        abs_paths: Iterable[Path | str],
-        dir_prefixes: Iterable[Path | str] = (),
-    ) -> None:
-        norm_exact: set[str] = set()
-        for p in abs_paths:
-            norm_exact.update(self._reservation_path_identities(p))
-        norm_prefixes: set[str] = set()
-        for d in dir_prefixes:
-            norm_prefixes.update(self._reservation_prefix_identities(d))
-        for cache_key in list(self._original_symbol_names.keys()):
-            candidate = Path(self.repository_root_path, cache_key[0])
-            if any(
-                ident in norm_exact or any((ident.rstrip(os.sep) + os.sep) == pfx or ident.startswith(pfx) for pfx in norm_prefixes)
-                for ident in self._reservation_path_identities(candidate)
-            ):
-                self._original_symbol_names.pop(cache_key, None)
-        super().invalidate_caches_for_paths(abs_paths, dir_prefixes)
-
-    @override
-    def stop(self, shutdown_timeout: float = 2.0) -> None:
-        self._original_symbol_names.clear()
-        super().stop(shutdown_timeout)
-
-    @override
-    def request_hover(self, relative_file_path: str, line: int, column: int, file_buffer: LSPFileBuffer | None = None) -> Hover | None:
-        hover = super().request_hover(relative_file_path, line, column, file_buffer=file_buffer)
-
-        if hover is None:
-            return None
-
-        key_path = self._document_symbols_cache_key(relative_file_path)
-        original_name = self._original_symbol_names.get((key_path, line, column))
-
-        if original_name and "contents" in hover:
-            contents = hover["contents"]
-            if isinstance(contents, dict) and "value" in contents:
-                prefix = f"**{original_name}**\n\n---\n\n"
-                contents["value"] = prefix + contents["value"]
-
-        return hover
-
-    def _document_symbols_cache_fingerprint(self) -> Hashable | None:
-        normalize_symbol_name_version = 1
-        return normalize_symbol_name_version
-
-    def _normalize_symbol_name(self, symbol: RawDocumentSymbol, relative_file_path: str) -> str:
-        original_name = symbol.get("name") or ""
-
-        normalized_name, type_info = self._extract_base_name_and_type(original_name)
-
-        if original_name != normalized_name:
-            sel_range = symbol.get("selectionRange")
-            if sel_range:
-                start = sel_range.get("start")
-                if start and "line" in start and "character" in start:
-                    line = start["line"]
-                    char = start["character"]
-                    cache_key = (self._document_symbols_cache_key(relative_file_path), line, char)
-                    self._original_symbol_names[cache_key] = original_name
-
-            if type_info and "detail" not in symbol:
-                symbol["detail"] = type_info  # type: ignore
-
-        return normalized_name
-
-    @staticmethod
-    def _extract_base_name_and_type(roslyn_name: str) -> tuple[str, str]:
-        if " : " in roslyn_name:
-            base_name, type_part = roslyn_name.split(" : ", 1)
-            # only a parenthesis in the name itself marks a method; the type may contain them (e.g. VB.NET tuples)
-            if "(" not in base_name:
-                return base_name.strip(), f": {type_part.strip()}"
-
-        if "(" in roslyn_name:
-            paren_idx = roslyn_name.index("(")
-            base_name = roslyn_name[:paren_idx].strip()
-            signature = roslyn_name[paren_idx:].strip()
-            return base_name, signature
-
-        return roslyn_name, ""
-
-    class DependencyProvider(LanguageServerDependencyProvider):
-        def __init__(
-            self,
-            custom_settings: SolidLSPSettings.CustomLSSettings,
-            ls_resources_dir: str,
-            solidlsp_settings: SolidLSPSettings,
-            repository_root_path: str,
-        ):
-            super().__init__(custom_settings, ls_resources_dir)
-            self._solidlsp_settings = solidlsp_settings
-            self._repository_root_path = repository_root_path
-            self._dotnet_path, self._language_server_path = self._ensure_server_installed()
-
+    class DependencyProvider(RoslynLanguageServer.DependencyProvider):
         @classmethod
         def _create_dep_language_server(cls, runtime_dep: RuntimeDependency) -> DownloadedDependency:
             """
@@ -320,24 +156,8 @@ class VBNetLanguageServer(SolidLanguageServer):
                 for runtime_dep in _RUNTIME_DEPENDENCIES:
                     db.update(cls._create_dep_language_server(runtime_dep))
 
-        def create_launch_command(self) -> list[str]:
-            solution_or_project = find_solution_or_project_file(self._repository_root_path)
-
-            log_dir = Path(self._ls_resources_dir) / "logs"
-            log_dir.mkdir(parents=True, exist_ok=True)
-
-            cmd = [self._dotnet_path, self._language_server_path, "--logLevel=Information", f"--extensionLogDirectory={log_dir}", "--stdio"]
-
-            if solution_or_project:
-                log.info(f"Found solution/project file: {solution_or_project}")
-            else:
-                log.warning("No .sln/.slnx or .vbproj file found, language server will attempt auto-discovery")
-
-            log.debug(f"Language server command: {' '.join(cmd)}")
-
-            return cmd
-
-        def _ensure_server_installed(self) -> tuple[str, str]:
+        @override
+        def _get_or_install_language_server(self) -> Path:
             runtime_dependency_overrides = cast(list[dict[str, Any]], self._custom_settings.get("runtime_dependencies", []))
 
             runtime_dependencies = RuntimeDependencyCollection(
@@ -346,15 +166,6 @@ class VBNetLanguageServer(SolidLanguageServer):
             )
 
             lang_server_dep = runtime_dependencies.get_single_dep_for_current_platform("VBNetLanguageServer")
-            dotnet_path = self._ensure_dotnet_runtime()
-            server_dll_path = self._ensure_language_server(lang_server_dep)
-
-            return dotnet_path, server_dll_path
-
-        def _ensure_dotnet_runtime(self) -> str:
-            return DotNETUtil("10.0", allow_higher_version=True).get_dotnet_path_or_raise()
-
-        def _ensure_language_server(self, lang_server_dep: RuntimeDependency) -> str:
             package_name = lang_server_dep.package_name
             package_version = lang_server_dep.package_version
 
@@ -366,7 +177,7 @@ class VBNetLanguageServer(SolidLanguageServer):
 
             if server_dll.exists():
                 log.info(f"Using cached VB.NET Language Server from {server_dll}")
-                return str(server_dll)
+                return server_dll
 
             log.info(f"Downloading {package_name} version {package_version} from GitHub...")
             self._create_dep_language_server(lang_server_dep).download_to(server_dir)
@@ -378,240 +189,4 @@ class VBNetLanguageServer(SolidLanguageServer):
                 server_dll.chmod(0o755)
 
             log.info(f"Successfully installed VB.NET Language Server to {server_dll}")
-            return str(server_dll)
-
-    def _create_base_initialize_params(self) -> dict:
-        return {
-            "capabilities": {
-                "window": {
-                    "workDoneProgress": True,
-                    "showMessage": {"messageActionItem": {"additionalPropertiesSupport": True}},
-                    "showDocument": {"support": True},
-                },
-                "workspace": {
-                    "applyEdit": True,
-                    "workspaceEdit": {"documentChanges": True},
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "didChangeWatchedFiles": {"dynamicRegistration": True},
-                    "symbol": {
-                        "dynamicRegistration": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "executeCommand": {"dynamicRegistration": True},
-                    "configuration": True,
-                    "workspaceFolders": True,
-                    "workDoneProgress": True,
-                },
-                "textDocument": {
-                    "synchronization": {"dynamicRegistration": True, "willSave": True, "willSaveWaitUntil": True, "didSave": True},
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "signatureHelp": {
-                        "dynamicRegistration": True,
-                        "signatureInformation": {
-                            "documentationFormat": ["markdown", "plaintext"],
-                            "parameterInformation": {"labelOffsetSupport": True},
-                        },
-                    },
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                        "hierarchicalDocumentSymbolSupport": True,
-                    },
-                },
-            },
-        }
-
-    def _start_server(self) -> None:
-        indexing_complete = threading.Event()
-
-        def do_nothing(params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            message_text = msg.get("message", "")
-            level = msg.get("type", 4)
-
-            level_map = {1: logging.ERROR, 2: logging.WARNING, 3: logging.INFO, 4: logging.DEBUG}
-
-            log.log(level_map.get(level, logging.DEBUG), f"LSP: {message_text}")
-
-        def handle_progress(params: dict) -> None:
-            token = params.get("token", "")
-            value = params.get("value", {})
-
-            log.debug(f"Progress notification received: {params}")
-
-            kind = value.get("kind")
-
-            if kind == "begin":
-                title = value.get("title", "Operation in progress")
-                message = value.get("message", "")
-                percentage = value.get("percentage")
-
-                if percentage is not None:
-                    log.debug(f"Progress [{token}]: {title} - {message} ({percentage}%)")
-                else:
-                    log.info(f"Progress [{token}]: {title} - {message}")
-
-            elif kind == "report":
-                message = value.get("message", "")
-                percentage = value.get("percentage")
-
-                if percentage is not None:
-                    log.info(f"Progress [{token}]: {message} ({percentage}%)")
-                elif message:
-                    log.info(f"Progress [{token}]: {message}")
-
-            elif kind == "end":
-                message = value.get("message", "Operation completed")
-                log.info(f"Progress [{token}]: {message}")
-
-        def handle_workspace_configuration(params: dict) -> list:
-            items = params.get("items", [])
-            result: list[Any] = []
-
-            for item in items:
-                section = item.get("section", "")
-
-                if section.startswith(("dotnet", "visualbasic", "csharp")):
-                    if "enable" in section or "show" in section or "suppress" in section or "navigate" in section:
-                        result.append(False)
-                    elif "scope" in section:
-                        if "analyzer_diagnostics_scope" in section or "compiler_diagnostics_scope" in section:
-                            result.append("openFiles")
-                        else:
-                            result.append("openFiles")
-                    elif section == "dotnet_member_insertion_location":
-                        result.append("with_other_members_of_the_same_kind")
-                    elif section == "dotnet_property_generation_behavior":
-                        result.append("prefer_throwing_properties")
-                    elif "location" in section or "behavior" in section:
-                        result.append(None)
-                    else:
-                        result.append(None)
-                elif section == "tab_width" or section == "indent_size":
-                    result.append(4)
-                elif section == "insert_final_newline":
-                    result.append(True)
-                else:
-                    result.append(None)
-
-            return result
-
-        def handle_work_done_progress_create(params: dict) -> None:
-            return
-
-        def handle_register_capability(params: dict) -> None:
-            return
-
-        def handle_project_needs_restore(params: dict) -> None:
-            return
-
-        def handle_workspace_indexing_complete(params: dict) -> None:
-            indexing_complete.set()
-
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", handle_progress)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-        self.server.on_notification("workspace/projectInitializationComplete", handle_workspace_indexing_complete)
-        self.server.on_request("workspace/configuration", handle_workspace_configuration)
-        self.server.on_request("window/workDoneProgress/create", handle_work_done_progress_create)
-        self.server.on_request("client/registerCapability", handle_register_capability)
-        self.server.on_request("workspace/_roslyn_projectNeedsRestore", handle_project_needs_restore)
-
-        log.info("Starting Microsoft.CodeAnalysis.LanguageServer process for VB.NET")
-
-        try:
-            self.server.start()
-        except Exception as e:
-            log.info(f"Failed to start language server process: {e}", logging.ERROR)
-            raise SolidLSPException(f"Failed to start VB.NET language server: {e}")
-
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request to language server")
-        try:
-            init_response = self.server.send.initialize(initialize_params)
-            log.info(f"Received initialize response: {init_response}")
-        except Exception as e:
-            raise SolidLSPException(f"Failed to initialize VB.NET language server for {self.repository_root_path}: {e}") from e
-
-        self._force_pull_diagnostics(init_response)
-
-        capabilities = init_response.get("capabilities", {})
-        required_capabilities = [
-            "textDocumentSync",
-            "definitionProvider",
-            "referencesProvider",
-            "documentSymbolProvider",
-        ]
-        missing = [cap for cap in required_capabilities if cap not in capabilities]
-        if missing:
-            raise RuntimeError(
-                f"Language server is missing required capabilities: {', '.join(missing)}. "
-                "Initialization failed. Please ensure the correct version of Microsoft.CodeAnalysis.LanguageServer is installed and the .NET runtime is working."
-            )
-
-        self.server.notify.initialized({})
-
-        self._open_solution_and_projects()
-
-        log.info(
-            "Microsoft.CodeAnalysis.LanguageServer (VB.NET) initialized and ready\n"
-            "Waiting for language server to index project files...\n"
-            "This may take a while for large projects"
-        )
-
-        if indexing_complete.wait(30):
-            log.info("Indexing complete")
-        else:
-            log.warning("Timeout waiting for indexing to complete, proceeding anyway")
-
-    def _force_pull_diagnostics(self, init_response: dict | InitializeResult) -> None:
-        raw_capabilities = init_response.get("capabilities")
-        if not isinstance(raw_capabilities, dict):
-            return
-        capabilities: dict[str, Any] = cast(dict[str, Any], raw_capabilities)
-        diagnostic_provider: Any = capabilities.get("diagnosticProvider")
-        if diagnostic_provider is None:
-            diagnostic_provider = {}
-            capabilities["diagnosticProvider"] = diagnostic_provider
-
-        if isinstance(diagnostic_provider, dict):
-            diagnostic_provider.update(
-                {
-                    "interFileDependencies": True,
-                    "workDoneProgress": True,
-                    "workspaceDiagnostics": True,
-                }
-            )
-            self.server.server_capabilities = dict(capabilities)
-            log.debug("Applied diagnostic capabilities hack for better VB.NET diagnostics")
-
-    def _open_solution_and_projects(self) -> None:
-        solution_file = None
-        for filename in breadth_first_file_scan(self.repository_root_path, is_ignored_path=self.is_ignored_path):
-            if filename.endswith((".sln", ".slnx")):
-                solution_file = filename
-                break
-
-        if solution_file:
-            solution_uri = PathUtils.path_to_uri(solution_file)
-            self.server.notify.send_notification("solution/open", {"solution": solution_uri})
-            log.debug(f"Opened solution file: {solution_file}")
-
-        project_files = []
-        for filename in breadth_first_file_scan(self.repository_root_path, is_ignored_path=self.is_ignored_path):
-            if filename.endswith((".vbproj", ".csproj")):
-                project_files.append(filename)
-
-        if project_files:
-            project_uris = [PathUtils.path_to_uri(project_file) for project_file in project_files]
-            self.server.notify.send_notification("project/open", {"projects": project_uris})
-            log.debug(f"Opened project files: {project_files}")
-
-    @override
-    def _get_wait_time_for_cross_file_referencing(self) -> float:
-        return 2
+            return server_dll

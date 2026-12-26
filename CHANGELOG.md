@@ -77,6 +77,10 @@ Status of the `main` branch. Changes prior to the next official version change w
       synchronisation is disabled for the LSP backend
 
 * Language Servers:
+  - Fix: the VB.NET language server was never told which solution and projects to load, so that each start took
+    30 s, diagnostics contained no errors and references in other files were not found. The implementation is now
+    shared with C#, such that added files, added projects and unrestored packages are also handled.
+  - Fix: a C# file added outside of every project delayed the next tool call by 30 s
   - Fix: C# compile errors were missing from diagnostics until the language server was restarted if the project's
     packages had not been restored before, as in a fresh clone. The server restores them itself, but Serena did not
     report the restored packages to it as requested.

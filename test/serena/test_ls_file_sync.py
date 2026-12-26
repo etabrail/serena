@@ -267,3 +267,33 @@ def test_new_csharp_file_is_folded_into_compilation(tmp_path):
             f"expected the real compiler diagnostic for the missing Person(name, age, email) "
             f"argument, which only fires once the file is actually part of the compilation: {messages}"
         )
+
+
+@pytest.mark.vbnet
+def test_new_vbnet_file_is_folded_into_compilation(tmp_path):
+    """
+    Compile errors are reported only for files which belong to a project, so the error in the added file shows that
+    it does, and the absence of others that it can use a class of the project.
+    """
+    repo_root = tmp_path / "repo"
+    shutil.copytree(get_repo_path(LanguageServerId.VBNET), repo_root)
+
+    with agent_for_project_context(LanguageServerId.VBNET, str(repo_root)) as agent:
+        project = agent.get_active_project_or_raise()
+        ls = next(iter(agent.get_language_server_manager_or_raise().iter_language_servers()))
+
+        (repo_root / "UsesCalculator.vb").write_text(
+            "Namespace TestProject\n"
+            "    Public Class UsesCalculator\n"
+            "        Public Function Compute() As Integer\n"
+            "            Return New Calculator().Add(1, 2) + missingSummand\n"
+            "        End Function\n"
+            "    End Class\n"
+            "End Namespace\n",
+            encoding="utf-8",
+        )
+        assert project.ls_sync_file_system_changes() == 1, "expected exactly one Created event"
+
+        messages = [d["message"] for d in ls.request_text_document_diagnostics("UsesCalculator.vb", min_severity=1)]
+
+        assert len(messages) == 1 and "missingSummand" in messages[0], messages

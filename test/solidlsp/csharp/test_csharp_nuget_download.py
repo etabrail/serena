@@ -32,14 +32,11 @@ class TestNuGetOrgDownload:
             )
 
             # Mock the dependency provider
-            mock_settings = SolidLSPSettings()
             custom_settings = SolidLSPSettings.CustomLSSettings({})
 
             dependency_provider = CSharpLanguageServer.DependencyProvider(
                 custom_settings=custom_settings,
                 ls_resources_dir=temp_dir,
-                solidlsp_settings=mock_settings,
-                repository_root_path="/fake/repo",
             )
 
             captured_calls: list[tuple[str, str, str, str | None, tuple[str, ...] | list[str] | None]] = []
@@ -58,7 +55,7 @@ class TestNuGetOrgDownload:
                 "solidlsp.language_servers.csharp_language_server.FileUtils.download_and_extract_archive_verified",
                 side_effect=fake_download_and_extract,
             ):
-                package_dir = dependency_provider._download_nuget_package(test_dependency)
+                package_dir, _ = dependency_provider._download_nuget_package(test_dependency)
 
             assert package_dir == Path(temp_dir) / "temp_downloads" / "roslyn-language-server.linux-x64.5.5.0-2.26078.4"
             assert captured_calls == [
@@ -113,14 +110,11 @@ class TestNuGetOrgDownload:
                 binary_name="test.dll",
             )
 
-            mock_settings = SolidLSPSettings()
             custom_settings = SolidLSPSettings.CustomLSSettings({})
 
             dependency_provider = CSharpLanguageServer.DependencyProvider(
                 custom_settings=custom_settings,
                 ls_resources_dir=temp_dir,
-                solidlsp_settings=mock_settings,
-                repository_root_path="/fake/repo",
             )
 
             # Mock urllib.request.urlopen to track if Azure feed is accessed

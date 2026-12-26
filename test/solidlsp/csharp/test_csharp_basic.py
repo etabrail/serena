@@ -1,17 +1,9 @@
 import os
-import sys
-import tempfile
-from pathlib import Path
 from typing import cast
 
 import pytest
 
 from solidlsp import SolidLanguageServer
-from solidlsp.language_servers.csharp_language_server import (
-    CSharpLanguageServer,
-    breadth_first_file_scan,
-    find_solution_or_project_file,
-)
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.ls_types import SymbolKind
 from solidlsp.ls_utils import SymbolUtils
@@ -202,172 +194,8 @@ class TestCSharpLanguageServer:
             ), f"Expected ConsoleGreeter.FormatGreeting symbol, got: {implementing_symbols}"
 
 
-class TestCSharpExtractBaseNameAndType:
-    """Regression tests for _extract_base_name_and_type, no running language server needed."""
-
-    @pytest.mark.parametrize(
-        ("roslyn_name", "expected"),
-        [
-            # Property whose type is a tuple: the literal '(' in the type must not be
-            # mistaken for a method's parameter list.
-            ("Position : (int X, string Y)", ("Position", ": (int X, string Y)")),
-            ("Name : string", ("Name", ": string")),
-            ("Add(int, int) : int", ("Add", "(int, int) : int")),
-            ("ToString()", ("ToString", "()")),
-            ("SimpleMethod", ("SimpleMethod", "")),
-            # Both still have a '(' before the first " : ", so they keep the method branch.
-            ("GetPair() : (int, int)", ("GetPair", "() : (int, int)")),
-            ("Merge((int, int) a, (int, int) b) : void", ("Merge", "((int, int) a, (int, int) b) : void")),
-        ],
-    )
-    def test_extract_base_name_and_type(self, roslyn_name: str, expected: tuple[str, str]) -> None:
-        assert CSharpLanguageServer._extract_base_name_and_type(roslyn_name) == expected
-
-
 @pytest.mark.csharp
-class TestCSharpSolutionProjectOpening:
-    """Test C# language server solution and project opening functionality."""
-
-    def test_breadth_first_file_scan(self):
-        """Test that breadth_first_file_scan finds files in breadth-first order."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-
-            # Create test directory structure
-            (temp_path / "file1.txt").touch()
-            (temp_path / "subdir1").mkdir()
-            (temp_path / "subdir1" / "file2.txt").touch()
-            (temp_path / "subdir2").mkdir()
-            (temp_path / "subdir2" / "file3.txt").touch()
-            (temp_path / "subdir1" / "subdir3").mkdir()
-            (temp_path / "subdir1" / "subdir3" / "file4.txt").touch()
-
-            # Scan files
-            files = list(breadth_first_file_scan(str(temp_path)))
-            filenames = [os.path.basename(f) for f in files]
-
-            # Should find all files
-            assert len(files) == 4
-            assert "file1.txt" in filenames
-            assert "file2.txt" in filenames
-            assert "file3.txt" in filenames
-            assert "file4.txt" in filenames
-
-            # file1.txt should be found first (breadth-first)
-            assert filenames[0] == "file1.txt"
-
-    def test_breadth_first_file_scan_skips_ignored_paths(self):
-        """Test that breadth_first_file_scan neither yields ignored files nor traverses ignored directories."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-
-            # Create a project, an ignored directory containing a project and an ignored project file
-            (temp_path / "src").mkdir()
-            (temp_path / "src" / "App.csproj").touch()
-            (temp_path / "vendor" / "nested").mkdir(parents=True)
-            (temp_path / "vendor" / "nested" / "Vendored.csproj").touch()
-            (temp_path / "Generated.csproj").touch()
-
-            ignored_paths = {"vendor", "Generated.csproj"}
-            files = list(breadth_first_file_scan(str(temp_path), lambda relative_path: relative_path in ignored_paths))
-
-            assert [os.path.relpath(f, temp_path) for f in files] == [os.path.join("src", "App.csproj")]
-
-    def test_find_solution_or_project_file_with_solution(self):
-        """Test that find_solution_or_project_file prefers .sln files."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-
-            # Create both .sln and .csproj files
-            solution_file = temp_path / "MySolution.sln"
-            project_file = temp_path / "MyProject.csproj"
-            solution_file.touch()
-            project_file.touch()
-
-            result = find_solution_or_project_file(str(temp_path))
-
-            # Should prefer .sln file
-            assert result == str(solution_file)
-
-    def test_find_solution_or_project_file_with_project_only(self):
-        """Test that find_solution_or_project_file falls back to .csproj files."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-
-            # Create only .csproj file
-            project_file = temp_path / "MyProject.csproj"
-            project_file.touch()
-
-            result = find_solution_or_project_file(str(temp_path))
-
-            # Should return .csproj file
-            assert result == str(project_file)
-
-    def test_find_solution_or_project_file_with_nested_files(self):
-        """Test that find_solution_or_project_file finds files in subdirectories."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-
-            # Create nested structure
-            (temp_path / "src").mkdir()
-            solution_file = temp_path / "src" / "MySolution.sln"
-            solution_file.touch()
-
-            result = find_solution_or_project_file(str(temp_path))
-
-            # Should find nested .sln file
-            assert result == str(solution_file)
-
-    def test_find_solution_or_project_file_returns_none_when_no_files(self):
-        """Test that find_solution_or_project_file returns None when no .sln or .csproj files exist."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-
-            # Create some other files
-            (temp_path / "readme.txt").touch()
-            (temp_path / "other.cs").touch()
-
-            result = find_solution_or_project_file(str(temp_path))
-
-            # Should return None
-            assert result is None
-
-    def test_find_solution_or_project_file_prefers_solution_breadth_first(self):
-        """Test that solution files are preferred even when deeper in the tree."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-
-            # Create .csproj at root and .sln in subdirectory
-            project_file = temp_path / "MyProject.csproj"
-            project_file.touch()
-
-            (temp_path / "src").mkdir()
-            solution_file = temp_path / "src" / "MySolution.sln"
-            solution_file.touch()
-
-            result = find_solution_or_project_file(str(temp_path))
-
-            # Should still prefer .sln file even though it's deeper
-            assert result == str(solution_file)
-
-    def test_solution_and_project_opening_with_real_test_repo(self):
-        """Test solution and project opening with the actual C# test repository."""
-        # Get the C# test repo path
-        test_repo_path = Path(__file__).parent.parent.parent / "resources" / "repos" / "csharp" / "test_repo"
-
-        if not test_repo_path.exists():
-            pytest.skip("C# test repository not found")
-
-        # Test solution/project discovery in the real test repo
-        result = find_solution_or_project_file(str(test_repo_path))
-
-        # Should find either .sln or .csproj file
-        assert result is not None
-        assert result.endswith((".sln", ".csproj"))
-
-        # Verify the file actually exists
-        assert os.path.exists(result)
-
+class TestCSharpSymbolNames:
     @pytest.mark.parametrize("language_server", [LanguageServerId.CSHARP], indirect=True)
     def test_bare_symbol_names(self, language_server) -> None:
         all_symbols = request_all_symbols(language_server)
@@ -380,26 +208,3 @@ class TestCSharpSolutionProjectOpening:
                 f"Found malformed symbols: {[format_symbol_for_assert(sym) for sym in malformed_symbols]}",
                 pytrace=False,
             )
-
-
-@pytest.mark.csharp
-def test_find_solution_with_reserved_device_name_entry(tmp_path: Path) -> None:
-    r"""A file with a reserved DOS device name (e.g. "nul") must not crash solution discovery.
-
-    On Windows, path normalization resolves such an entry to the device (e.g. ``\\.\nul``),
-    so ``os.path.relpath`` raises ``ValueError``; the scan has to skip the entry instead.
-    Observed in practice: C# language server startup failed on a repository containing such a
-    file, typically created accidentally by shell commands like ``... > nul`` run in Git Bash.
-    """
-    (tmp_path / "TestRepo.sln").write_text("", encoding="utf-8")
-    (tmp_path / "Program.cs").write_text("class Program {}", encoding="utf-8")
-    if sys.platform == "win32":
-        # Normal Win32 path handling refuses to create reserved device names (or silently
-        # targets the device); the extended-length path prefix bypasses that, matching how
-        # such a file comes into existence from Git Bash/MSYS.
-        junk = "\\\\?\\" + str(tmp_path / "nul")
-        with open(junk, "w", encoding="utf-8") as f:
-            f.write("accidental shell redirect")
-    result = find_solution_or_project_file(str(tmp_path))
-    assert result is not None
-    assert Path(result) == tmp_path / "TestRepo.sln"

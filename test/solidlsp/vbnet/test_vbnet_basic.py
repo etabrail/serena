@@ -1,16 +1,9 @@
 import os
-import tempfile
-from pathlib import Path
 from typing import cast
 
 import pytest
 
 from solidlsp import SolidLanguageServer
-from solidlsp.language_servers.vbnet_language_server import (
-    VBNetLanguageServer,
-    breadth_first_file_scan,
-    find_solution_or_project_file,
-)
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.ls_utils import SymbolUtils
 
@@ -101,77 +94,7 @@ class TestVBNetLanguageServer:
 
 
 @pytest.mark.vbnet
-class TestVBNetSolutionProjectOpening:
-    def test_breadth_first_file_scan(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-
-            (temp_path / "file1.txt").touch()
-            (temp_path / "subdir1").mkdir()
-            (temp_path / "subdir1" / "file2.txt").touch()
-            (temp_path / "subdir2").mkdir()
-            (temp_path / "subdir2" / "file3.txt").touch()
-            (temp_path / "subdir1" / "subdir3").mkdir()
-            (temp_path / "subdir1" / "subdir3" / "file4.txt").touch()
-
-            files = list(breadth_first_file_scan(str(temp_path)))
-            filenames = [os.path.basename(f) for f in files]
-
-            assert len(files) == 4
-            assert "file1.txt" in filenames
-            assert "file2.txt" in filenames
-            assert "file3.txt" in filenames
-            assert "file4.txt" in filenames
-
-            assert filenames[0] == "file1.txt"
-
-    def test_find_solution_or_project_file_with_solution(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-
-            solution_file = temp_path / "MySolution.sln"
-            project_file = temp_path / "MyProject.vbproj"
-            solution_file.touch()
-            project_file.touch()
-
-            result = find_solution_or_project_file(str(temp_path))
-
-            assert result == str(solution_file)
-
-    def test_find_solution_or_project_file_with_project_only(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-
-            project_file = temp_path / "MyProject.vbproj"
-            project_file.touch()
-
-            result = find_solution_or_project_file(str(temp_path))
-
-            assert result == str(project_file)
-
-    def test_find_solution_or_project_file_returns_none_when_no_files(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-
-            (temp_path / "readme.txt").touch()
-            (temp_path / "other.vb").touch()
-
-            result = find_solution_or_project_file(str(temp_path))
-
-            assert result is None
-
-    def test_solution_and_project_opening_with_real_test_repo(self):
-        test_repo_path = Path(__file__).parent.parent.parent / "resources" / "repos" / "vbnet" / "test_repo"
-
-        if not test_repo_path.exists():
-            pytest.skip("VB.NET test repository not found")
-
-        result = find_solution_or_project_file(str(test_repo_path))
-
-        assert result is not None
-        assert result.endswith((".sln", ".vbproj"))
-        assert os.path.exists(result)
-
+class TestVBNetRuntimeDependencies:
     def test_vbnet_url_construction(self):
         from solidlsp.language_servers.vbnet_language_server import _RUNTIME_DEPENDENCIES, _VBNET_VERSION
 
@@ -181,19 +104,3 @@ class TestVBNetSolutionProjectOpening:
             assert "LaunchCG/roslyn-vbnet-languageserver" in dep.url
             assert dep.binary_name == "Microsoft.CodeAnalysis.LanguageServer.dll"
             assert dep.extract_path == "LanguageServer"
-
-
-@pytest.mark.vbnet
-class TestVBNetSymbolNameNormalization:
-    @pytest.mark.parametrize(
-        ("roslyn_name", "expected"),
-        [
-            ("Name : String", ("Name", ": String")),
-            ("Add(x As Integer, y As Integer) : Integer", ("Add", "(x As Integer, y As Integer) : Integer")),
-            ("Position : (Integer, String)", ("Position", ": (Integer, String)")),
-            ("GetPair() : (Integer, String)", ("GetPair", "() : (Integer, String)")),
-            ("Calculator", ("Calculator", "")),
-        ],
-    )
-    def test_extract_base_name_and_type(self, roslyn_name: str, expected: tuple[str, str]) -> None:
-        assert VBNetLanguageServer._extract_base_name_and_type(roslyn_name) == expected

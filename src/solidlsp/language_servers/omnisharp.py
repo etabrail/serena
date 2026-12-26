@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 
 from overrides import override
 
@@ -17,6 +17,7 @@ from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import DotnetVersion, FileUtils, PlatformId, PlatformUtils
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.util.file_scan import breadth_first_file_scan
 
 log = logging.getLogger(__name__)
 
@@ -28,44 +29,6 @@ INITIAL_OMNISHARP_VERSION = "1.39.10"
 INITIAL_RAZOR_OMNISHARP_VERSION = "7.0.0-preview.23363.1"
 DEFAULT_OMNISHARP_VERSION = "1.39.10"
 DEFAULT_RAZOR_OMNISHARP_VERSION = "7.0.0-preview.23363.1"
-
-
-def breadth_first_file_scan(root: str, is_ignored_path: Callable[[str], bool] = lambda _: False) -> Iterable[str]:
-    """
-    This function was obtained from https://stackoverflow.com/questions/49654234/is-there-a-breadth-first-search-option-available-in-os-walk-or-equivalent-py
-    It traverses the directory tree in breadth first order, guarding against symlink cycles and inaccessible directories.
-    """
-    dirs = [root]
-    visited_dirs: set[str] = set()
-    # while we have dirs to scan
-    while dirs:
-        next_dirs = []
-        for parent in dirs:
-            try:
-                real_dir = os.path.normcase(os.path.realpath(parent))
-            except OSError:
-                continue
-            if real_dir in visited_dirs:
-                continue
-            visited_dirs.add(real_dir)
-            try:
-                entries = os.listdir(parent)
-            except (PermissionError, OSError):
-                continue
-            for f in entries:
-                ff = os.path.join(parent, f)
-                try:
-                    rel = os.path.relpath(ff, root)
-                except ValueError:
-                    continue
-                if is_ignored_path(rel):
-                    continue
-                if os.path.isdir(ff):
-                    next_dirs.append(ff)
-                else:
-                    yield ff
-
-        dirs = next_dirs
 
 
 def find_least_depth_sln_file(root_dir: str, is_ignored_path: Callable[[str], bool] = lambda _: False) -> str | None:
