@@ -85,6 +85,8 @@ class LuauLanguageServer(SolidLanguageServer):
     Luau is the programming language used by Roblox (a typed superset of Lua 5.1).
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "documentSymbolProvider", "referencesProvider")
+
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
         return super().is_ignored_dirname(dirname) or self._matches_dirname(
@@ -329,12 +331,8 @@ class LuauLanguageServer(SolidLanguageServer):
         }
         return initialize_params
 
-    def _start_server(self) -> None:
-        """Start Luau Language Server process"""
-
-        def register_capability_handler(params: dict) -> None:
-            return
-
+    @override
+    def _prepare_launch(self) -> None:
         def workspace_configuration_handler(params: dict) -> list:
             items = params.get("items", [])
             config = self._get_workspace_configuration(self._custom_settings)
@@ -347,30 +345,11 @@ class LuauLanguageServer(SolidLanguageServer):
                 log.info("Luau language server signaled readiness")
                 self.server_ready.set()
 
-        def do_nothing(params: dict) -> None:
-            return
-
-        self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_request("workspace/configuration", workspace_configuration_handler)
         self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
 
-        log.info("Starting Luau Language Server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-
-        # Verify server capabilities
-        assert "textDocumentSync" in init_response["capabilities"]
-        assert "definitionProvider" in init_response["capabilities"]
-        assert "documentSymbolProvider" in init_response["capabilities"]
-        assert "referencesProvider" in init_response["capabilities"]
-
-        self.server.notify.initialized({})
-
+    @override
+    def _complete_startup(self) -> None:
         # Wait for luau-lsp to complete initial setup
         log.info("Waiting for Luau language server to become ready...")
         if self.server_ready.wait(timeout=5.0):

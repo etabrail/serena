@@ -50,6 +50,8 @@ class VtsLanguageServer(SolidLanguageServer):
         - ``initialization_options``: legacy alias, used only when ``initializationOptions`` is absent.
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "completionProvider")
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
         Creates a VtsLanguageServer instance. This class is not meant to be instantiated directly. Use LanguageServer.create() instead.
@@ -63,7 +65,6 @@ class VtsLanguageServer(SolidLanguageServer):
             solidlsp_settings,
         )
         self.server_ready = threading.Event()
-        self.initialize_searcher_command_available = threading.Event()
 
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
@@ -158,44 +159,19 @@ class VtsLanguageServer(SolidLanguageServer):
 
         return initialize_params
 
-    def _start_server(self) -> None:
+    def _get_effective_settings(self) -> dict:
         """
-        Starts the VTS Language Server, waits for the server to be ready and yields the LanguageServer instance.
-
-        Usage:
-        ```
-        async with lsp.start_server():
-            # LanguageServer has been initialized and ready to serve requests
-            await lsp.request_definition(...)
-            await lsp.request_references(...)
-            # Shutdown the LanguageServer on exit from scope
-        # LanguageServer has been shutdown
-        ```
+        :return: the settings which are passed to the server as initialization options, upon request and via notification
         """
+        return cast(dict, self._create_initialize_params()["initializationOptions"])
 
-        def register_capability_handler(params: dict) -> None:
-            assert "registrations" in params
-            for registration in params["registrations"]:
-                if registration["method"] == "workspace/executeCommand":
-                    self.initialize_searcher_command_available.set()
-            return
-
-        def execute_client_command_handler(params: dict) -> list:
-            return []
-
-        # share the final configuration across initialization, requests and notifications
-        initialize_params = self._create_initialize_params()
-        init_options = cast(dict, initialize_params["initializationOptions"])
+    @override
+    def _prepare_launch(self) -> None:
+        init_options = self._get_effective_settings()
 
         def workspace_configuration_handler(params: dict) -> list[object]:
             # vtsls requests the whole configuration (empty section) during startup
             return [init_options.get(item["section"], {}) if item.get("section") else init_options for item in params["items"]]
-
-        def do_nothing(params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
 
         def check_experimental_status(params: dict) -> None:
             """
@@ -204,38 +180,16 @@ class VtsLanguageServer(SolidLanguageServer):
             if params.get("quiescent") is True:
                 self.server_ready.set()
 
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)
         self.server.on_request("workspace/configuration", workspace_configuration_handler)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
         self.server.on_notification("experimental/serverStatus", check_experimental_status)
 
-        log.info("Starting VTS server process")
-        self.server.start()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-
-        # VTS-specific capability checks
-        # Be more flexible with capabilities since vtsls might have different structure
-        log.debug(f"VTS init response capabilities: {init_response['capabilities']}")
-
-        # Basic checks to ensure essential capabilities are present
-        assert "textDocumentSync" in init_response["capabilities"]
-        assert "completionProvider" in init_response["capabilities"]
-
-        # Log the actual values for debugging
-        log.debug(f"textDocumentSync: {init_response['capabilities']['textDocumentSync']}")
-        log.debug(f"completionProvider: {init_response['capabilities']['completionProvider']}")
-
-        self.server.notify.initialized({})
-
+    @override
+    def _complete_startup(self) -> None:
         # vtsls also reads settings via workspace/didChangeConfiguration (in addition
         # to initializationOptions and workspace/configuration pulls). Push the same
         # effective settings on all three channels for maximum compatibility,
         # e.g. so that `typescript.tsdk` is honoured for Yarn PnP projects.
+        init_options = self._get_effective_settings()
         if init_options:
             self.server.notify.workspace_did_change_configuration({"settings": init_options})
 

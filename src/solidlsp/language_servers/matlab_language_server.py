@@ -1405,9 +1405,6 @@ class MatlabLanguageServer(SolidLanguageServer):
         self._protocol_session = None
         index_workspace = self._parse_index_workspace_setting(getattr(self, "_custom_settings", None))
 
-        def execute_client_command_handler(params: dict) -> list:
-            return []
-
         def workspace_folders_handler(params: dict) -> list:
             """Handle workspace/workspaceFolders request from the server."""
             return [
@@ -1451,13 +1448,9 @@ class MatlabLanguageServer(SolidLanguageServer):
                 log.info("MATLAB language server ready signal detected (MVM attached)")
                 self.server_ready.set()
 
-        self.server.on_request("client/registerCapability", do_nothing)
         self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)
         self.server.on_request("workspace/workspaceFolders", workspace_folders_handler)
         self.server.on_request("workspace/configuration", workspace_configuration_handler)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
         self.server.on_notification("matlab/connection/update/server", do_nothing)
         self.server.on_notification("matlab/sections", do_nothing)
         self.server.on_notification("mvmPromptChange", do_nothing)

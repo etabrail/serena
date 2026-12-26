@@ -9,7 +9,6 @@ You can pass the following entries in ``ls_specific_settings["ruby"]``:
 """
 # SPDX-License-Identifier: MIT
 
-import json
 import logging
 import os
 import shutil
@@ -37,6 +36,8 @@ class RubyLsp(SolidLanguageServer):
     Supports overriding the bundled gem version via ``ruby_lsp_version``.
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("completionProvider",)
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
         Creates a RubyLsp instance. This class is not meant to be instantiated directly.
@@ -47,7 +48,6 @@ class RubyLsp(SolidLanguageServer):
             config, repository_root_path, ProcessLaunchInfo(cmd=ruby_lsp_executable, cwd=repository_root_path), "ruby", solidlsp_settings
         )
         self.analysis_complete = threading.Event()
-        self.service_ready_event = threading.Event()
 
         # Set timeout for ruby-lsp requests - ruby-lsp is fast
         self.set_request_timeout(30.0)  # 30 seconds for initialization and requests
@@ -399,31 +399,13 @@ class RubyLsp(SolidLanguageServer):
 
         return initialize_params
 
-    def _start_server(self) -> None:
-        """
-        Starts the ruby-lsp Language Server for Ruby
-        """
-
-        def register_capability_handler(params: dict) -> None:
-            assert "registrations" in params
-            for registration in params["registrations"]:
-                log.info(f"Registered capability: {registration['method']}")
-            return
-
+    @override
+    def _prepare_launch(self) -> None:
         def lang_status_handler(params: dict) -> None:
             log.info(f"LSP: language/status: {params}")
             if params.get("type") == "ready":
                 log.info("ruby-lsp service is ready.")
                 self.analysis_complete.set()
-
-        def execute_client_command_handler(params: dict) -> list:
-            return []
-
-        def do_nothing(params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
 
         def progress_handler(params: dict) -> None:
             # ruby-lsp sends progress notifications during indexing
@@ -453,22 +435,13 @@ class RubyLsp(SolidLanguageServer):
             log.debug(f"LSP: window/workDoneProgress/create: {params}")
             return {}
 
-        self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_notification("language/status", lang_status_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)
         self.server.on_notification("$/progress", progress_handler)
         self.server.on_request("window/workDoneProgress/create", window_work_done_progress_create)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
 
-        log.info("Starting ruby-lsp server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        log.info(f"Sending init params: {json.dumps(initialize_params, indent=4)}")
-        init_response = self.server.send.initialize(initialize_params)
-        log.info(f"Received init response: {init_response}")
+    @override
+    def _process_initialize_response(self, init_response: InitializeResult) -> None:
+        super()._process_initialize_response(init_response)
 
         # Verify expected capabilities
         # Note: ruby-lsp may return textDocumentSync in different formats (number or object)
@@ -479,9 +452,8 @@ class RubyLsp(SolidLanguageServer):
             # ruby-lsp returns an object with change property
             assert "change" in text_document_sync, "textDocumentSync object should have 'change' property"
 
-        assert "completionProvider" in init_response["capabilities"]
-
-        self.server.notify.initialized({})
+    @override
+    def _complete_startup(self) -> None:
         # Wait for ruby-lsp to complete its initial indexing
         # ruby-lsp has fast indexing
         log.info("Waiting for ruby-lsp to complete initial indexing...")
@@ -491,37 +463,3 @@ class RubyLsp(SolidLanguageServer):
             log.warning("Timeout waiting for ruby-lsp indexing completion, proceeding anyway")
             # Fallback: assume indexing is complete after timeout
             self.analysis_complete.set()
-
-    def _handle_initialization_response(self, init_response: InitializeResult) -> None:
-        """
-        Handle the initialization response from ruby-lsp and validate capabilities.
-        """
-        if "capabilities" in init_response:
-            capabilities = init_response["capabilities"]
-
-            # Validate textDocumentSync (ruby-lsp may return different formats)
-            text_document_sync = capabilities.get("textDocumentSync")
-            if isinstance(text_document_sync, int):
-                assert text_document_sync in [1, 2], f"Unexpected textDocumentSync value: {text_document_sync}"
-            elif isinstance(text_document_sync, dict):
-                # ruby-lsp returns an object with change property
-                assert "change" in text_document_sync, "textDocumentSync object should have 'change' property"
-
-            # Log important capabilities
-            important_capabilities = [
-                "completionProvider",
-                "hoverProvider",
-                "definitionProvider",
-                "referencesProvider",
-                "documentSymbolProvider",
-                "codeActionProvider",
-                "documentFormattingProvider",
-                "semanticTokensProvider",
-            ]
-
-            for cap in important_capabilities:
-                if cap in capabilities:
-                    log.debug(f"ruby-lsp {cap}: available")
-
-        # Signal that the service is ready
-        self.service_ready_event.set()

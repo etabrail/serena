@@ -225,36 +225,16 @@ class ErlangLanguageServer(SolidLanguageServer):
             },
         }
 
-    def _start_server(self) -> None:
-        """Start the ELP server process with LSP initialization."""
-
-        def register_capability_handler(params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            """Handle window/logMessage notifications from ELP."""
-            log.info("LSP: window/logMessage: %s", msg.get("message", ""))
-
+    @override
+    def _prepare_launch(self) -> None:
         def do_nothing(params: dict) -> None:
             return
 
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
         self.server.on_request("window/workDoneProgress/create", lambda _params: None)
         self.server.on_notification("$/workDoneProgress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
 
-        log.info("Starting ELP server process")
-        self.server.start()
-
-        log.info("Sending initialize request to ELP")
-        init_response = self.server.send.initialize(self._create_initialize_params())
-        if "capabilities" in init_response:
-            log.info("ELP capabilities: %s", list(init_response["capabilities"].keys()))
-
-        self.server.notify.initialized({})
-
+    @override
+    def _complete_startup(self) -> None:
         # The initialize response means the LSP is ready to receive requests. ELP continues its
         # project indexing asynchronously, so retain a short settling period without the old
         # Erlang-LS-specific readiness timeout.

@@ -28,7 +28,6 @@ import copy
 import logging
 import os
 import shutil
-import threading
 
 from overrides import override
 
@@ -86,6 +85,8 @@ class SomeSassLanguageServer(SolidLanguageServer):
         * ``npm_registry``: optional alternative npm registry URL.
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("completionProvider",)
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         super().__init__(
             config,
@@ -94,7 +95,6 @@ class SomeSassLanguageServer(SolidLanguageServer):
             "scss",
             solidlsp_settings,
         )
-        self.server_ready = threading.Event()
 
     @override
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
@@ -204,24 +204,6 @@ class SomeSassLanguageServer(SolidLanguageServer):
                 result.append({})
         return result or [{}]
 
-    def _start_server(self) -> None:
-        def do_nothing(_params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_request("client/registerCapability", lambda _params: None)
+    @override
+    def _prepare_launch(self) -> None:
         self.server.on_request("workspace/configuration", self._handle_workspace_configuration)
-
-        log.info("Starting some-sass-language-server")
-        self.server.start()
-        init_params = self._create_initialize_params()
-        init_response = self.server.send.initialize(init_params)
-        log.debug("Some Sass LS initialize response: %s", init_response)
-        assert "completionProvider" in init_response["capabilities"], "Some Sass LSP did not advertise completionProvider"
-        self.server.notify.initialized({})
-        self.server_ready.set()

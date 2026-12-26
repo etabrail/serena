@@ -22,6 +22,7 @@ from solidlsp.ls import (
     SolidLanguageServer,
 )
 from solidlsp.ls_config import LanguageServerConfig
+from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.subprocess_util import subprocess_run
 
@@ -32,6 +33,8 @@ class RustAnalyzer(SolidLanguageServer):
     """
     Provides Rust specific instantiation of the LanguageServer class. Contains various configurations and settings specific to Rust.
     """
+
+    _EXPECTED_SERVER_CAPABILITIES = ("completionProvider",)
 
     @classmethod
     def supports_implementation_request(cls) -> bool:
@@ -206,9 +209,6 @@ class RustAnalyzer(SolidLanguageServer):
             solidlsp_settings,
         )
         self.server_ready = threading.Event()
-        self.service_ready_event = threading.Event()
-        self.initialize_searcher_command_available = threading.Event()
-        self.resolve_main_method_available = threading.Event()
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
@@ -717,54 +717,19 @@ class RustAnalyzer(SolidLanguageServer):
         # diagnostics_before_request so fast replies cannot race the generation baseline.
         return super().request_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
 
-    def _start_server(self) -> None:
-        """
-        Starts the Rust Analyzer Language Server
-        """
-
-        def register_capability_handler(params: dict) -> None:
-            for registration in params.get("registrations", []):
-                if registration.get("method") == "workspace/executeCommand":
-                    self.initialize_searcher_command_available.set()
-                    self.resolve_main_method_available.set()
-            return
-
-        def lang_status_handler(params: dict) -> None:
-            # TODO: Should we wait for
-            # server -> client: {'jsonrpc': '2.0', 'method': 'language/status', 'params': {'type': 'ProjectStatus', 'message': 'OK'}}
-            # Before proceeding?
-            if params.get("type") == "ServiceReady" and params.get("message") == "ServiceReady":
-                self.service_ready_event.set()
-
-        def execute_client_command_handler(params: dict) -> list:
-            return []
-
-        def do_nothing(params: dict) -> None:
-            return
-
+    @override
+    def _prepare_launch(self) -> None:
         def check_experimental_status(params: dict) -> None:
             if params.get("quiescent") is True:
                 self.server_ready.set()
 
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("language/status", lang_status_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-        self.server.on_notification("language/actionableNotification", do_nothing)
         self.server.on_notification("experimental/serverStatus", check_experimental_status)
-
-        log.info("Starting RustAnalyzer server process")
         self.server_ready.clear()
-        self.server.start()
-        initialize_params = self._create_initialize_params()
 
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
+    @override
+    def _process_initialize_response(self, init_response: InitializeResult) -> None:
+        super()._process_initialize_response(init_response)
+
         # Validate key server capabilities. These are sanity checks, not hard requirements:
         # rust-analyzer may evolve its advertised capabilities across versions, so a mismatch is
         # logged rather than asserted. (An over-strict equality check on completionProvider here
@@ -774,10 +739,9 @@ class RustAnalyzer(SolidLanguageServer):
         change_kind = text_document_sync.get("change") if isinstance(text_document_sync, dict) else text_document_sync
         if change_kind != 2:
             log.warning("rust-analyzer: unexpected textDocumentSync.change=%r (expected 2 = incremental)", change_kind)
-        if "completionProvider" not in capabilities:
-            log.warning("rust-analyzer: server did not advertise a completionProvider capability")
-        self.server.notify.initialized({})
 
+    @override
+    def _complete_startup(self) -> None:
         # Wait for rust-analyzer to finish initial indexing (it emits experimental/serverStatus with
         # quiescent=true when ready). Use a timeout so a server that crashes or never signals
         # readiness cannot hang startup indefinitely (previously this waited with no timeout).

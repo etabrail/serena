@@ -21,7 +21,7 @@ from solidlsp.ls import (
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_utils import PlatformId, PlatformUtils
 from solidlsp.lsp_protocol_handler import lsp_types as protocol_lsp_types
-from solidlsp.lsp_protocol_handler.lsp_types import Definition, DefinitionParams, LocationLink
+from solidlsp.lsp_protocol_handler.lsp_types import Definition, DefinitionParams, InitializeResult, LocationLink
 from solidlsp.settings import SolidLSPSettings
 
 from .common import RuntimeDependency, RuntimeDependencyCollection
@@ -130,6 +130,8 @@ class PHPantomServer(SolidLanguageServer):
           become referenceable once Serena's traversal has opened the respective files.
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "completionProvider", "definitionProvider", "documentSymbolProvider")
+
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
         return super().is_ignored_dirname(dirname) or dirname in self._ignored_dirnames
@@ -220,40 +222,12 @@ class PHPantomServer(SolidLanguageServer):
         }
         return initialize_params
 
-    def _start_server(self) -> None:
-        """Start PHPantom server process."""
-
-        def register_capability_handler(params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
-        def do_nothing(params: dict) -> None:
-            return
-
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-
-        log.info("Starting PHPantom server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        # negotiating server capabilities
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-        log.info("After sent initialize params")
+    @override
+    def _process_initialize_response(self, init_response: InitializeResult) -> None:
+        super()._process_initialize_response(init_response)
 
         capabilities = init_response["capabilities"]
-        assert "textDocumentSync" in capabilities
-        assert "completionProvider" in capabilities
-        assert "definitionProvider" in capabilities
-        assert "documentSymbolProvider" in capabilities, "Server must support document symbols"
         assert capabilities.get("referencesProvider"), "PHPantom did not advertise references support"
-
-        self.server.notify.initialized({})
 
     @override
     def _send_references_request(self, relative_file_path: str, line: int, column: int) -> list[protocol_lsp_types.Location] | None:

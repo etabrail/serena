@@ -307,12 +307,8 @@ class AnsibleLanguageServer(SolidLanguageServer):
         }
         return initialize_params
 
-    def _start_server(self) -> None:
-        """Starts the Ansible Language Server, waits for the server to be ready."""
-
-        def register_capability_handler(params: Any) -> None:
-            return
-
+    @override
+    def _prepare_launch(self) -> None:
         def show_message_request_handler(params: Any) -> None:
             """Handle ``window/showMessageRequest`` by returning ``null``.
 
@@ -323,27 +319,4 @@ class AnsibleLanguageServer(SolidLanguageServer):
             log.info(f"LSP: window/showMessageRequest (dismissed): {params.get('message', params)}")
             return
 
-        def do_nothing(params: Any) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
-        self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_request("window/showMessageRequest", show_message_request_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-
-        log.info("Starting Ansible server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-        log.debug(f"Received initialize response from Ansible server: {init_response}")
-
-        log.debug(f"Ansible server capabilities: {list(init_response['capabilities'].keys())}")
-
-        self.server.notify.initialized({})
-        log.info("Ansible server initialization complete")

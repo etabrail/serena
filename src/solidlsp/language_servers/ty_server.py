@@ -26,6 +26,8 @@ class TyLanguageServer(SolidLanguageServer):
     Provides Python specific instantiation of the LanguageServer class using ``ty``.
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "referencesProvider", "documentSymbolProvider")
+
     @classmethod
     def supports_type_hierarchy_request(cls) -> bool:
         return True
@@ -113,43 +115,3 @@ class TyLanguageServer(SolidLanguageServer):
             },
         }
         return initialize_params
-
-    def _start_server(self) -> None:
-        """
-        Starts the Ty language server.
-        """
-
-        def execute_client_command_handler(params: dict) -> list:
-            return []
-
-        def do_nothing(params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info("LSP: window/logMessage: %s", msg.get("message", ""))
-
-        # setting up lightweight handlers
-        self.server.on_request("client/registerCapability", do_nothing)
-        self.server.on_notification("language/status", do_nothing)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-
-        # starting and initializing the server
-        log.info("Starting ty language server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to ty server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-        log.info("Received initialize response from ty server: %s", init_response)
-
-        capabilities = init_response["capabilities"]
-        assert "textDocumentSync" in capabilities
-        assert "definitionProvider" in capabilities
-        assert "referencesProvider" in capabilities
-        assert "documentSymbolProvider" in capabilities
-
-        # completing the initialization handshake
-        self.server.notify.initialized({})

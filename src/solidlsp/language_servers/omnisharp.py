@@ -15,6 +15,7 @@ from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import DotnetVersion, FileUtils, PlatformId, PlatformUtils
+from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.file_scan import breadth_first_file_scan
@@ -90,10 +91,8 @@ class OmniSharp(SolidLanguageServer):
         ]
         super().__init__(config, repository_root_path, ProcessLaunchInfo(cmd=cmd, cwd=repository_root_path), "csharp", solidlsp_settings)
 
-        self.server_ready = threading.Event()
         self.definition_available = threading.Event()
         self.references_available = threading.Event()
-        self.completions_available = threading.Event()
 
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
@@ -209,11 +208,8 @@ class OmniSharp(SolidLanguageServer):
 
         return omnisharp_executable_path, razor_omnisharp_dll_path
 
-    def _start_server(self) -> None:
-        """
-        Starts the Omnisharp Language Server
-        """
-
+    @override
+    def _prepare_launch(self) -> None:
         def register_capability_handler(params: dict) -> None:
             assert "registrations" in params
             for registration in params["registrations"]:
@@ -221,26 +217,6 @@ class OmniSharp(SolidLanguageServer):
                     self.definition_available.set()
                 if registration["method"] == "textDocument/references":
                     self.references_available.set()
-                if registration["method"] == "textDocument/completion":
-                    self.completions_available.set()
-
-        def lang_status_handler(params: dict) -> None:
-            # TODO: Should we wait for
-            # server -> client: {'jsonrpc': '2.0', 'method': 'language/status', 'params': {'type': 'ProjectStatus', 'message': 'OK'}}
-            # Before proceeding?
-            # if params["type"] == "ServiceReady" and params["message"] == "ServiceReady":
-            #     self.service_ready_event.set()
-            pass
-
-        def execute_client_command_handler(params: dict) -> list:
-            return []
-
-        def do_nothing(params: dict) -> None:
-            return
-
-        def check_experimental_status(params: dict) -> None:
-            if params["quiescent"] is True:
-                self.server_ready.set()
 
         def workspace_configuration_handler(params: dict) -> list[dict]:
             # TODO: We do not know the appropriate way to handle this request. Should ideally contact the OmniSharp dev team
@@ -355,28 +331,22 @@ class OmniSharp(SolidLanguageServer):
             ]
 
         self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("language/status", lang_status_handler)
-        self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-        self.server.on_notification("language/actionableNotification", do_nothing)
-        self.server.on_notification("experimental/serverStatus", check_experimental_status)
         self.server.on_request("workspace/configuration", workspace_configuration_handler)
 
-        log.info("Starting OmniSharp server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
+    @override
+    def _process_initialize_response(self, init_response: InitializeResult) -> None:
+        super()._process_initialize_response(init_response)
 
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-        self.server.notify.initialized({})
+        capabilities = init_response["capabilities"]
+        if capabilities.get("definitionProvider"):
+            self.definition_available.set()
+        if capabilities.get("referencesProvider"):
+            self.references_available.set()
+
+    @override
+    def _complete_startup(self) -> None:
         with open(os.path.join(os.path.dirname(__file__), "omnisharp", "workspace_did_change_configuration.json"), encoding="utf-8") as f:
             self.server.notify.workspace_did_change_configuration({"settings": json.load(f)})
-        assert "capabilities" in init_response
-        if "definitionProvider" in init_response["capabilities"] and init_response["capabilities"]["definitionProvider"]:
-            self.definition_available.set()
-        if "referencesProvider" in init_response["capabilities"] and init_response["capabilities"]["referencesProvider"]:
-            self.references_available.set()
 
         missing_capabilities = [
             name

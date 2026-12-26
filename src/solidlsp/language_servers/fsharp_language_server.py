@@ -8,7 +8,6 @@ import os
 import re
 import shutil
 import subprocess
-import threading
 from collections.abc import Hashable
 from pathlib import Path
 
@@ -61,8 +60,6 @@ class FSharpLanguageServer(SolidLanguageServer):
             "fsharp",
             solidlsp_settings,
         )
-        self.server_ready = threading.Event()
-        self.initialize_searcher_command_available = threading.Event()
 
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
@@ -395,16 +392,6 @@ class FSharpLanguageServer(SolidLanguageServer):
             items = params.get("items", [])
             return [None] * len(items)
 
-        def handle_client_register_capability(params: dict) -> None:
-            """Handle client/registerCapability requests from the LSP server."""
-            # For now, just acknowledge the registration
-            return
-
-        def handle_client_unregister_capability(params: dict) -> None:
-            """Handle client/unregisterCapability requests from the LSP server."""
-            # For now, just acknowledge the unregistration
-            return
-
         def handle_work_done_progress_create(params: dict) -> None:
             """Handle window/workDoneProgress/create requests from the LSP server."""
             # Just acknowledge the request - we don't need to track progress for now
@@ -414,8 +401,6 @@ class FSharpLanguageServer(SolidLanguageServer):
         self.server.on_notification("window/logMessage", handle_window_log_message)
         self.server.on_notification("window/showMessage", handle_window_show_message)
         self.server.on_request("workspace/configuration", handle_workspace_configuration)
-        self.server.on_request("client/registerCapability", handle_client_register_capability)
-        self.server.on_request("client/unregisterCapability", handle_client_unregister_capability)
         self.server.on_request("window/workDoneProgress/create", handle_work_done_progress_create)
 
         log.info("Starting FsAutoComplete F# language server process")

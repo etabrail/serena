@@ -67,6 +67,8 @@ class LuaLanguageServer(SolidLanguageServer):
     Provides Lua specific instantiation of the LanguageServer class using lua-language-server.
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "documentSymbolProvider", "referencesProvider")
+
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
         # For Lua projects, we should ignore:
@@ -292,38 +294,3 @@ class LuaLanguageServer(SolidLanguageServer):
             },
         }
         return initialize_params
-
-    def _start_server(self) -> None:
-        """Start Lua Language Server process"""
-
-        def register_capability_handler(params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
-        def do_nothing(params: dict) -> None:
-            return
-
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-
-        log.info("Starting Lua Language Server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-
-        # Verify server capabilities
-        assert "textDocumentSync" in init_response["capabilities"]
-        assert "definitionProvider" in init_response["capabilities"]
-        assert "documentSymbolProvider" in init_response["capabilities"]
-        assert "referencesProvider" in init_response["capabilities"]
-
-        self.server.notify.initialized({})
-
-        # Lua Language Server is typically ready immediately after initialization
-        # (no need to wait for events)

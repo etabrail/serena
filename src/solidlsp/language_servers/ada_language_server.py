@@ -10,7 +10,6 @@ pragmas/aspects in source rather than file extension, so a single
 
 import logging
 import os
-import threading
 
 from overrides import override
 
@@ -83,6 +82,8 @@ class AdaLanguageServer(SolidLanguageServer):
           ``ls_path`` since custom-version SHA256 sums are unknown.
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "documentSymbolProvider", "referencesProvider")
+
     ALS_ALLOWED_HOSTS = ALS_ALLOWED_HOSTS
 
     # GNAT default output directories — pruned during workspace traversal.
@@ -148,7 +149,6 @@ class AdaLanguageServer(SolidLanguageServer):
             "ada",
             solidlsp_settings,
         )
-        self.server_ready = threading.Event()
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
@@ -183,36 +183,9 @@ class AdaLanguageServer(SolidLanguageServer):
         }
         return result
 
-    def _start_server(self) -> None:
-        """Start the Ada Language Server process and complete the LSP handshake."""
-
-        def register_capability_handler(params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info("LSP: window/logMessage: %s", msg)
-
+    @override
+    def _prepare_launch(self) -> None:
         def do_nothing(params: dict) -> None:
             return
 
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
         self.server.on_notification("window/showMessage", do_nothing)
-
-        log.info("Starting ada_language_server process")
-        self.server.start()
-
-        initialize_params = self._create_initialize_params()
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-
-        capabilities = init_response["capabilities"]
-        assert "textDocumentSync" in capabilities, "ALS must support textDocumentSync"
-        assert "definitionProvider" in capabilities, "ALS must support textDocument/definition"
-        assert "documentSymbolProvider" in capabilities, "ALS must support textDocument/documentSymbol"
-        assert "referencesProvider" in capabilities, "ALS must support textDocument/references"
-
-        self.server.notify.initialized({})
-        self.server_ready.set()

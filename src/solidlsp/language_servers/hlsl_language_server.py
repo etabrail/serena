@@ -61,6 +61,9 @@ class HlslLanguageServer(SolidLanguageServer):
           or built by Serena (default: the bundled Serena version).
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync",)
+    _EXPECTED_SERVER_CAPABILITIES = ("documentSymbolProvider", "definitionProvider")
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings) -> None:
         super().__init__(config, repository_root_path, None, "hlsl", solidlsp_settings)
 
@@ -205,14 +208,7 @@ class HlslLanguageServer(SolidLanguageServer):
         return initialize_params
 
     @override
-    def _start_server(self) -> None:
-        def do_nothing(params: Any) -> None:
-            return
-
-        def on_log_message(params: Any) -> None:
-            message = params.get("message", "") if isinstance(params, dict) else str(params)
-            log.info(f"shader-language-server: {message}")
-
+    def _prepare_launch(self) -> None:
         def on_configuration_request(params: Any) -> list[dict]:
             """Respond to workspace/configuration requests.
 
@@ -222,28 +218,7 @@ class HlslLanguageServer(SolidLanguageServer):
             items = params.get("items", []) if isinstance(params, dict) else []
             return [{}] * len(items)
 
-        self.server.on_request("client/registerCapability", do_nothing)
         self.server.on_request("workspace/configuration", on_configuration_request)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-        self.server.on_notification("window/logMessage", on_log_message)
-
-        log.info("Starting shader-language-server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request")
-        init_response = self.server.send.initialize(initialize_params)
-
-        capabilities = init_response.get("capabilities", {})
-        log.info(f"Initialize response capabilities: {list(capabilities.keys())}")
-        assert "textDocumentSync" in capabilities, "shader-language-server must support textDocumentSync"
-        if "documentSymbolProvider" not in capabilities:
-            log.warning("shader-language-server does not advertise documentSymbolProvider")
-        if "definitionProvider" not in capabilities:
-            log.warning("shader-language-server does not advertise definitionProvider")
-
-        self.server.notify.initialized({})
 
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:

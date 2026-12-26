@@ -22,6 +22,8 @@ BASEDPYRIGHT_VERSION = "1.39.9"
 class BasedPyrightLanguageServer(SolidLanguageServer):
     """Provides Python language support using BasedPyright."""
 
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "completionProvider", "definitionProvider")
+
     _TIMEOUT_FOR_INITIAL_ANALYSIS = 60.0
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
@@ -103,15 +105,8 @@ class BasedPyrightLanguageServer(SolidLanguageServer):
         }
         return initialize_params
 
-    def _start_server(self) -> None:
-        """Starts BasedPyright and waits for initial workspace analysis to complete."""
-
-        def execute_client_command_handler(params: dict) -> list:
-            return []
-
-        def do_nothing(params: dict) -> None:
-            return
-
+    @override
+    def _prepare_launch(self) -> None:
         def window_log_message(msg: dict) -> None:
             message_text = msg.get("message", "")
             log.info("LSP: window/logMessage: %s", message_text)
@@ -160,34 +155,15 @@ class BasedPyrightLanguageServer(SolidLanguageServer):
                 if not self.found_source_files:
                     self.analysis_complete.set()
 
-        self.server.on_request("client/registerCapability", do_nothing)
-        self.server.on_notification("language/status", do_nothing)
         self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)
-        self.server.on_notification("$/progress", do_nothing)
         # BasedPyright retains the Pyright progress-notification method names.
         self.server.on_notification("pyright/beginProgress", basedpyright_begin_progress)
         self.server.on_notification("pyright/reportProgress", basedpyright_report_progress)
         self.server.on_notification("pyright/endProgress", basedpyright_end_progress)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-        self.server.on_notification("language/actionableNotification", do_nothing)
         self.server.on_notification("experimental/serverStatus", check_experimental_status)
 
-        log.info("Starting basedpyright-langserver server process")
-        self.server.start()
-
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to BasedPyright server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-        log.info("Received initialize response from BasedPyright server: %s", init_response)
-
-        assert "textDocumentSync" in init_response["capabilities"]
-        assert "completionProvider" in init_response["capabilities"]
-        assert "definitionProvider" in init_response["capabilities"]
-
-        self.server.notify.initialized({})
-
+    @override
+    def _complete_startup(self) -> None:
         log.info(
             "Waiting up to %ss for BasedPyright to complete initial workspace analysis...",
             self._TIMEOUT_FOR_INITIAL_ANALYSIS,

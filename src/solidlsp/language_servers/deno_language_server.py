@@ -30,6 +30,8 @@ class DenoLanguageServer(SolidLanguageServer):
     ``languages: [deno]`` in ``project.yml``.
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "documentSymbolProvider", "referencesProvider")
+
     @classmethod
     def supports_implementation_request(cls) -> bool:
         return True
@@ -112,15 +114,8 @@ class DenoLanguageServer(SolidLanguageServer):
             },
         }
 
-    def _start_server(self) -> None:
-        """Start the ``deno lsp`` process and drive the LSP initialize handshake."""
-
-        def register_capability_handler(params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
+    @override
+    def _prepare_launch(self) -> None:
         def do_nothing(params: dict) -> None:
             return
 
@@ -129,25 +124,7 @@ class DenoLanguageServer(SolidLanguageServer):
             # settings object per requested item so it proceeds with its defaults.
             return [{} for _ in params.get("items", [])]
 
-        self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_request("workspace/configuration", configuration_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
         # Deno-specific notifications emitted after config discovery; no action needed.
         self.server.on_notification("deno/didRefreshDenoConfigurationTree", do_nothing)
         self.server.on_notification("deno/didChangeDenoConfiguration", do_nothing)
-
-        log.info("Starting deno lsp server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to deno lsp and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-
-        assert "textDocumentSync" in init_response["capabilities"]
-        assert "definitionProvider" in init_response["capabilities"]
-        assert "documentSymbolProvider" in init_response["capabilities"]
-        assert "referencesProvider" in init_response["capabilities"]
-
-        self.server.notify.initialized({})

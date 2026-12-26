@@ -65,6 +65,8 @@ class Marksman(SolidLanguageServer):
           Serena (default: the bundled Serena version).
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "completionProvider", "definitionProvider")
+
     class DependencyProvider(LanguageServerDependencyProviderSinglePath):
         @classmethod
         def _runtime_dependencies(cls, version: str) -> RuntimeDependencyCollection:
@@ -222,40 +224,3 @@ class Marksman(SolidLanguageServer):
             },
         }
         return initialize_params
-
-    def _start_server(self) -> None:
-        """
-        Starts the Marksman Language Server and waits for it to be ready.
-        """
-
-        def register_capability_handler(_params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
-        def do_nothing(_params: dict) -> None:
-            return
-
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-
-        log.info("Starting marksman server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to marksman server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-        log.debug(f"Received initialize response from marksman server: {init_response}")
-
-        # Verify server capabilities
-        assert "textDocumentSync" in init_response["capabilities"]
-        assert "completionProvider" in init_response["capabilities"]
-        assert "definitionProvider" in init_response["capabilities"]
-
-        self.server.notify.initialized({})
-
-        # marksman is typically ready immediately after initialization
-        log.info("Marksman server initialization complete")

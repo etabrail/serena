@@ -34,6 +34,14 @@ class ElmLanguageServer(SolidLanguageServer):
     Provides Elm specific instantiation of the LanguageServer class. Contains various configurations and settings specific to Elm.
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = (
+        "textDocumentSync",
+        "completionProvider",
+        "definitionProvider",
+        "referencesProvider",
+        "documentSymbolProvider",
+    )
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
         Creates an ElmLanguageServer instance. This class is not meant to be instantiated directly. Use LanguageServer.create() instead.
@@ -57,6 +65,7 @@ class ElmLanguageServer(SolidLanguageServer):
             "elm",
             solidlsp_settings,
         )
+        self._workspace_ready = threading.Event()
 
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
@@ -169,51 +178,24 @@ class ElmLanguageServer(SolidLanguageServer):
         }
         return initialize_params
 
-    def _start_server(self) -> None:
-        """
-        Starts the Elm Language Server, waits for the server to be ready and yields the LanguageServer instance.
-        """
-        workspace_ready = threading.Event()
-
-        def do_nothing(params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
+    @override
+    def _prepare_launch(self) -> None:
+        self._workspace_ready.clear()
 
         def on_diagnostics(params: dict) -> None:
             # Receiving diagnostics indicates the workspace has been scanned
             log.info("LSP: Received diagnostics notification, workspace is ready")
-            workspace_ready.set()
+            self._workspace_ready.set()
 
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
         self.server.on_notification("textDocument/publishDiagnostics", on_diagnostics)
 
-        log.info("Starting Elm server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-
-        # Elm-specific capability checks
-        assert "textDocumentSync" in init_response["capabilities"]
-        assert "completionProvider" in init_response["capabilities"]
-        assert "definitionProvider" in init_response["capabilities"]
-        assert "referencesProvider" in init_response["capabilities"]
-        assert "documentSymbolProvider" in init_response["capabilities"]
-
-        self.server.notify.initialized({})
-        log.info("Elm server initialized, waiting for workspace scan...")
-
+    @override
+    def _complete_startup(self) -> None:
         # Wait for workspace to be scanned (indicated by receiving diagnostics)
-        if workspace_ready.wait(timeout=30.0):
+        if self._workspace_ready.wait(timeout=30.0):
             log.info("Elm server workspace scan completed")
         else:
             log.warning("Timeout waiting for Elm workspace scan, proceeding anyway")
-
-        log.info("Elm server ready")
 
     @override
     def _get_wait_time_for_cross_file_referencing(self) -> float:

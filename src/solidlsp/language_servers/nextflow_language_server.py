@@ -70,6 +70,16 @@ class NextflowLanguageServer(SolidLanguageServer):
     Provides Nextflow specific instantiation of the LanguageServer class.
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = (
+        "textDocumentSync",
+        "hoverProvider",
+        "completionProvider",
+        "definitionProvider",
+        "referencesProvider",
+        "documentSymbolProvider",
+        "workspaceSymbolProvider",
+    )
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
         Creates a Nextflow Language Server instance. This class is not meant to be instantiated directly.
@@ -231,17 +241,8 @@ class NextflowLanguageServer(SolidLanguageServer):
             }
         }
 
-    def _start_server(self) -> None:
-        """
-        Starts the Nextflow Language Server.
-        """
-
-        def do_nothing(params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
+    @override
+    def _prepare_launch(self) -> None:
         def work_done_progress_create(params: dict) -> dict:
             token = str(params.get("token", ""))
             with self._progress_lock:
@@ -268,29 +269,11 @@ class NextflowLanguageServer(SolidLanguageServer):
                 log.info("Nextflow LS progress [%s]: ended", token)
 
         self._workspace_scan_flushed = False
-        self.server.on_request("client/registerCapability", do_nothing)
         self.server.on_request("window/workDoneProgress/create", work_done_progress_create)
-        self.server.on_notification("window/logMessage", window_log_message)
         self.server.on_notification("$/progress", progress_handler)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
 
-        log.info("Starting Nextflow server process")
-        self.server.start()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(self._create_initialize_params())
-
-        capabilities = init_response["capabilities"]
-        assert "textDocumentSync" in capabilities, "Server must support textDocumentSync"
-        assert "hoverProvider" in capabilities, "Server must support hover"
-        assert "completionProvider" in capabilities, "Server must support code completion"
-        assert "definitionProvider" in capabilities, "Server must support go to definition"
-        assert "referencesProvider" in capabilities, "Server must support find references"
-        assert "documentSymbolProvider" in capabilities, "Server must support document symbols"
-        assert "workspaceSymbolProvider" in capabilities, "Server must support workspace symbols"
-
-        self.server.notify.initialized({})
-
+    @override
+    def _complete_startup(self) -> None:
         # The server does not index anything on `initialized`; it (re-)scans the workspace only when a
         # configuration change arrives whose error reporting mode, exclude patterns or plugin registry
         # URL differ from what it currently holds. Without this notification, every symbol request

@@ -159,15 +159,8 @@ class GleamLanguageServer(SolidLanguageServer):
         except Exception as e:
             log.warning("Failed to run gleam deps download: %s", e)
 
-    def _start_server(self) -> None:
-        """Start the Gleam language server process."""
-
-        def register_capability_handler(_params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info("LSP: window/logMessage: %s", msg)
-
+    @override
+    def _prepare_launch(self) -> None:
         def on_progress(params: dict) -> None:
             token = params.get("token")
             value = params.get("value", {})
@@ -190,29 +183,13 @@ class GleamLanguageServer(SolidLanguageServer):
                         self._idle.set()
                         log.info("Gleam LSP: all progress phases finished")
 
-        def do_nothing(_params: dict) -> None:
-            return
-
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
         self.server.on_notification("$/progress", on_progress)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
 
         # Pre-fetch dependencies so the LSP's own dependency-download phase is short.
         self._download_dependencies()
 
-        log.info("Starting Gleam language server (gleam lsp) process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request to Gleam LSP and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-
-        capabilities = init_response.get("capabilities", {}) if isinstance(init_response, dict) else {}
-        log.info("Gleam LSP capabilities: %s", list(capabilities.keys()))
-
-        self.server.notify.initialized({})
-
+    @override
+    def _complete_startup(self) -> None:
         # Wait for Gleam's initial dependency-download progress to finish.
         # Gleam emits $/progress begin/end for dependency resolution on first start; once all
         # phases end, queries are served synchronously. If no progress is reported within the
@@ -227,5 +204,3 @@ class GleamLanguageServer(SolidLanguageServer):
                 "Gleam LSP: timed out waiting for initial progress after %ss, proceeding anyway",
                 _INITIAL_PROGRESS_IDLE_TIMEOUT,
             )
-
-        log.info("Gleam language server ready")

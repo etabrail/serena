@@ -9,6 +9,8 @@ import os
 import shutil
 import threading
 
+from overrides import override
+
 from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
 from solidlsp.ls import (
     LanguageServerDependencyProvider,
@@ -17,6 +19,7 @@ from solidlsp.ls import (
 )
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_utils import FileUtils, PlatformId, PlatformUtils
+from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
@@ -87,6 +90,9 @@ class BashLanguageServer(SolidLanguageServer):
     Contains various configurations and settings specific to Bash scripting.
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("completionProvider",)
+    _EXPECTED_SERVER_CAPABILITIES = ("documentSymbolProvider",)
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
         Creates a BashLanguageServer instance. This class is not meant to be instantiated directly.
@@ -100,7 +106,6 @@ class BashLanguageServer(SolidLanguageServer):
             solidlsp_settings,
         )
         self.server_ready = threading.Event()
-        self.initialize_searcher_command_available = threading.Event()
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
@@ -235,24 +240,8 @@ class BashLanguageServer(SolidLanguageServer):
         }
         return initialize_params
 
-    def _start_server(self) -> None:
-        """
-        Starts the Bash Language Server, waits for the server to be ready and yields the LanguageServer instance.
-        """
-
-        def register_capability_handler(params: dict) -> None:
-            assert "registrations" in params
-            for registration in params["registrations"]:
-                if registration["method"] == "workspace/executeCommand":
-                    self.initialize_searcher_command_available.set()
-            return
-
-        def execute_client_command_handler(params: dict) -> list:
-            return []
-
-        def do_nothing(params: dict) -> None:
-            return
-
+    @override
+    def _prepare_launch(self) -> None:
         def window_log_message(msg: dict) -> None:
             log.info(f"LSP: window/logMessage: {msg}")
             # Check for bash-language-server ready signals
@@ -261,32 +250,17 @@ class BashLanguageServer(SolidLanguageServer):
                 log.info("Bash language server analysis signals detected")
                 self.server_ready.set()
 
-        self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
 
-        log.info("Starting Bash server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-        log.debug(f"Received initialize response from bash server: {init_response}")
+    @override
+    def _process_initialize_response(self, init_response: InitializeResult) -> None:
+        super()._process_initialize_response(init_response)
 
         # Enhanced capability checks for bash-language-server 5.6.0
         assert init_response["capabilities"]["textDocumentSync"] in [1, 2]  # Full or Incremental
-        assert "completionProvider" in init_response["capabilities"]
 
-        # Verify document symbol support is available
-        if "documentSymbolProvider" in init_response["capabilities"]:
-            log.info("Bash server supports document symbols")
-        else:
-            log.warning("Warning: Bash server does not report document symbol support")
-
-        self.server.notify.initialized({})
-
+    @override
+    def _complete_startup(self) -> None:
         # Wait for server readiness with timeout
         log.info("Waiting for Bash language server to be ready...")
         if not self.server_ready.wait(timeout=3.0):

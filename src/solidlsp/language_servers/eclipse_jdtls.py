@@ -29,7 +29,7 @@ from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_types import UnifiedSymbolInformation
 from solidlsp.ls_utils import PlatformUtils
-from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, SymbolInformation
+from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, InitializeResult, SymbolInformation
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.subprocess_util import subprocess_run
 
@@ -1411,11 +1411,8 @@ class EclipseJDTLS(SolidLanguageServer):
 
         return initialize_params
 
-    def _start_server(self) -> None:
-        """
-        Starts the Eclipse JDTLS Language Server
-        """
-
+    @override
+    def _prepare_launch(self) -> None:
         def register_capability_handler(params: dict) -> None:
             assert "registrations" in params
             for registration in params["registrations"]:
@@ -1443,33 +1440,27 @@ class EclipseJDTLS(SolidLanguageServer):
             assert params["arguments"] == []
             return []
 
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
         def do_nothing(params: dict) -> None:
             return
 
         self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_notification("language/status", lang_status_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
         self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
         self.server.on_notification("language/actionableNotification", do_nothing)
 
-        log.info("Starting EclipseJDTLS server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
+    @override
+    def _process_initialize_response(self, init_response: InitializeResult) -> None:
+        super()._process_initialize_response(init_response)
 
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-        assert init_response["capabilities"]["textDocumentSync"]["change"] == 2  # type: ignore
-        assert "completionProvider" not in init_response["capabilities"]
-        assert "executeCommandProvider" not in init_response["capabilities"]
+        capabilities = init_response["capabilities"]
+        assert capabilities["textDocumentSync"]["change"] == 2  # type: ignore
+        assert "completionProvider" not in capabilities
+        assert "executeCommandProvider" not in capabilities
 
-        self.server.notify.initialized({})
-
-        self.server.notify.workspace_did_change_configuration({"settings": initialize_params["initializationOptions"]["settings"]})  # type: ignore
+    @override
+    def _complete_startup(self) -> None:
+        settings = self._create_initialize_params()["initializationOptions"]["settings"]  # type: ignore
+        self.server.notify.workspace_did_change_configuration({"settings": settings})
 
         if not self._service_ready_event.is_set():
             log.info("Waiting for service to be ready ...")
@@ -1493,8 +1484,6 @@ class EclipseJDTLS(SolidLanguageServer):
                 log.warning("Did not receive project ready status within %d seconds; proceeding anyway", project_ready_timeout)
         else:
             log.info("Project is ready")
-
-        log.info("Startup complete")
 
     @override
     def _request_hover(self, file_buffer: LSPFileBuffer, line: int, column: int) -> ls_types.Hover | None:

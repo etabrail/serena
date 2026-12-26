@@ -108,6 +108,8 @@ class PascalLanguageServer(SolidLanguageServer):
     Supports overriding the bundled pasls version via ``pasls_version``.
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync",)
+
     # URL configuration
     PASLS_VERSION = PASLS_VERSION
     PASLS_RELEASES_URL = f"https://github.com/zen010101/pascal-language-server/releases/download/{PASLS_VERSION}"
@@ -889,15 +891,8 @@ class PascalLanguageServer(SolidLanguageServer):
 
         return initialize_params
 
-    def _start_server(self) -> None:
-        """
-        Starts the Pascal Language Server, waits for the server to be ready and yields the LanguageServer instance.
-        """
-
-        def register_capability_handler(params: dict) -> None:
-            log.debug(f"Capability registered: {params}")
-            return
-
+    @override
+    def _prepare_launch(self) -> None:
         def window_log_message(msg: dict) -> None:
             log.info(f"LSP: window/logMessage: {msg}")
             # Mark server as ready when we see initialization messages
@@ -910,39 +905,12 @@ class PascalLanguageServer(SolidLanguageServer):
             log.debug(f"Diagnostics: {params}")
             return
 
-        def do_nothing(params: dict) -> None:
-            return
-
-        self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_notification("window/logMessage", window_log_message)
         self.server.on_notification("window/showMessage", window_log_message)
         self.server.on_notification("textDocument/publishDiagnostics", publish_diagnostics)
-        self.server.on_notification("$/progress", do_nothing)
 
-        log.info("Starting Pascal server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-        log.debug(f"Received initialize response from Pascal server: {init_response}")
-
-        # Verify capabilities
-        capabilities = init_response.get("capabilities", {})
-        assert "textDocumentSync" in capabilities
-
-        # Check for various capabilities
-        if "completionProvider" in capabilities:
-            log.info("Pascal server supports code completion")
-        if "definitionProvider" in capabilities:
-            log.info("Pascal server supports go to definition")
-        if "referencesProvider" in capabilities:
-            log.info("Pascal server supports find references")
-        if "documentSymbolProvider" in capabilities:
-            log.info("Pascal server supports document symbols")
-
-        self.server.notify.initialized({})
-
+    @override
+    def _complete_startup(self) -> None:
         # Wait for server readiness with timeout
         log.info("Waiting for Pascal language server to be ready...")
         if not self.server_ready.wait(timeout=5.0):

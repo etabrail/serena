@@ -25,6 +25,8 @@ class PyrightServer(SolidLanguageServer):
     Contains various configurations and settings specific to Python.
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "completionProvider", "definitionProvider")
+
     _TIMEOUT_FOR_INITIAL_ANALYSIS = 60.0
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
@@ -107,30 +109,8 @@ class PyrightServer(SolidLanguageServer):
         }
         return initialize_params
 
-    def _start_server(self) -> None:
-        """
-        Starts the Pyright Language Server and waits for initial workspace analysis to complete.
-
-        This prevents zombie processes by ensuring Pyright has finished its initial background
-        tasks before we consider the server ready.
-
-        Usage:
-        ```
-        async with lsp.start_server():
-            # LanguageServer has been initialized and workspace analysis is complete
-            await lsp.request_definition(...)
-            await lsp.request_references(...)
-            # Shutdown the LanguageServer on exit from scope
-        # LanguageServer has been shutdown cleanly
-        ```
-        """
-
-        def execute_client_command_handler(params: dict) -> list:
-            return []
-
-        def do_nothing(params: dict) -> None:
-            return
-
+    @override
+    def _prepare_launch(self) -> None:
         def window_log_message(msg: dict) -> None:
             """
             Monitor Pyright's log messages to detect when initial analysis is complete.
@@ -202,37 +182,14 @@ class PyrightServer(SolidLanguageServer):
                 if not self.found_source_files:
                     self.analysis_complete.set()
 
-        # Set up notification handlers
-        self.server.on_request("client/registerCapability", do_nothing)
-        self.server.on_notification("language/status", do_nothing)
         self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)
-        self.server.on_notification("$/progress", do_nothing)
         self.server.on_notification("pyright/beginProgress", pyright_begin_progress)
         self.server.on_notification("pyright/reportProgress", pyright_report_progress)
         self.server.on_notification("pyright/endProgress", pyright_end_progress)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-        self.server.on_notification("language/actionableNotification", do_nothing)
         self.server.on_notification("experimental/serverStatus", check_experimental_status)
 
-        log.info("Starting pyright-langserver server process")
-        self.server.start()
-
-        # Send proper initialization parameters
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to pyright server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-        log.info(f"Received initialize response from pyright server: {init_response}")
-
-        # Verify that the server supports our required features
-        assert "textDocumentSync" in init_response["capabilities"]
-        assert "completionProvider" in init_response["capabilities"]
-        assert "definitionProvider" in init_response["capabilities"]
-
-        # Complete the initialization handshake
-        self.server.notify.initialized({})
-
+    @override
+    def _complete_startup(self) -> None:
         # Wait for Pyright to complete its initial workspace analysis
         # This prevents zombie processes by ensuring background tasks finish
         log.info(f"Waiting up to {self._TIMEOUT_FOR_INITIAL_ANALYSIS}s for Pyright to complete initial workspace analysis...")

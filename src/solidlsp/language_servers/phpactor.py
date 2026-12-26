@@ -16,6 +16,7 @@ from overrides import override
 from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_utils import FileUtils
+from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.subprocess_util import subprocess_run
 
@@ -267,34 +268,16 @@ class PhpactorServer(SolidLanguageServer):
             log.info("Phpactor indexing complete")
         self._has_waited_for_cross_file_references = True
 
-    def _start_server(self) -> None:
-        """Start Phpactor server process."""
-
-        def register_capability_handler(params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
+    @override
+    def _prepare_launch(self) -> None:
         def do_nothing(params: dict) -> None:
             return
 
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_request("window/workDoneProgress/create", register_capability_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
+        self.server.on_request("window/workDoneProgress/create", do_nothing)
         self.server.on_notification("$/progress", self._on_progress)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
 
-        log.info("Starting Phpactor server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
+    @override
+    def _process_initialize_response(self, init_response: InitializeResult) -> None:
+        super()._process_initialize_response(init_response)
 
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-        log.info("After sent initialize params")
-
-        # Verify server capabilities
-        assert "capabilities" in init_response
         assert init_response["capabilities"].get("definitionProvider"), "Phpactor did not advertise definition support"
-
-        self.server.notify.initialized({})

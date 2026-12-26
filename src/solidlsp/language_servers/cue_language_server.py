@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import logging
 import os
-import threading
 
 from overrides import override
 
@@ -63,6 +62,8 @@ class CueLanguageServer(SolidLanguageServer):
           ``DEFAULT_CUE_VERSION`` skips SHA256 verification (checksums for arbitrary
           versions are unknown), so pair it with ``ls_path`` if integrity matters.
     """
+
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "documentSymbolProvider", "referencesProvider")
 
     CUE_ALLOWED_HOSTS = CUE_ALLOWED_HOSTS
 
@@ -173,7 +174,6 @@ class CueLanguageServer(SolidLanguageServer):
             "cue",
             solidlsp_settings,
         )
-        self.server_ready = threading.Event()
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
@@ -234,10 +234,8 @@ class CueLanguageServer(SolidLanguageServer):
         }
         return result
 
-    def _start_server(self) -> None:
-        def register_capability_handler(params: dict) -> None:
-            return
-
+    @override
+    def _prepare_launch(self) -> None:
         def workspace_configuration_handler(params: dict) -> list[dict]:
             # cue lsp asks the client for its configuration shortly after initialization
             # and will not start servicing requests until it gets a reply. We return an
@@ -245,34 +243,4 @@ class CueLanguageServer(SolidLanguageServer):
             items = params.get("items", []) if isinstance(params, dict) else []
             return [{} for _ in items]
 
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
-        def do_nothing(params: dict) -> None:
-            return
-
-        # wire up notification/request handlers before starting the process
-        self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_request("workspace/configuration", workspace_configuration_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-
-        log.info("Starting cue lsp server process")
-        self.server.start()
-
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-
-        # sanity-check the server advertises the core capabilities we rely on
-        capabilities = init_response["capabilities"]
-        assert "textDocumentSync" in capabilities
-        assert "definitionProvider" in capabilities
-        assert "documentSymbolProvider" in capabilities
-        assert "referencesProvider" in capabilities
-
-        self.server.notify.initialized({})
-        # cue lsp is ready to serve immediately after the initialized notification
-        self.server_ready.set()

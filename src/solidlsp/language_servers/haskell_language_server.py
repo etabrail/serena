@@ -298,25 +298,8 @@ class HaskellLanguageServer(SolidLanguageServer):
         }
         return initialize_params
 
-    def _start_server(self) -> None:
-        """
-        Starts the Haskell Language Server
-        """
-
-        def do_nothing(params: Any) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
-        def register_capability_handler(params: dict) -> None:
-            """Handle dynamic capability registration from HLS"""
-            if "registrations" in params:
-                for registration in params.get("registrations", []):
-                    method = registration.get("method", "")
-                    log.info(f"HLS registered capability: {method}")
-            return
-
+    @override
+    def _prepare_launch(self) -> None:
         def workspace_configuration_handler(params: dict) -> Any:
             """Handle workspace/configuration requests from HLS"""
             log.info(f"HLS requesting configuration: {params}")
@@ -343,28 +326,11 @@ class HaskellLanguageServer(SolidLanguageServer):
             # Fallback: return single config
             return [haskell_config]
 
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-        self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_request("workspace/configuration", workspace_configuration_handler)
 
-        log.info("Starting Haskell Language Server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-
-        # Log capabilities returned by HLS
-        capabilities = init_response.get("capabilities", {})
-        log.info(f"HLS capabilities: {list(capabilities.keys())}")
-
-        self.server.notify.initialized({})
-
+    @override
+    def _complete_startup(self) -> None:
         # Give HLS time to index the project
         # HLS can be slow to index, especially on first run
         log.info("Waiting for HLS to index project...")
         time.sleep(5)
-
-        log.info("Haskell Language Server initialized successfully")

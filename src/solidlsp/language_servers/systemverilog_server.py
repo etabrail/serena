@@ -6,7 +6,6 @@ SystemVerilog language server using verible-verilog-ls.
 import logging
 import os
 import shutil
-from typing import Any
 
 from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
@@ -29,6 +28,9 @@ class SystemVerilogLanguageServer(SolidLanguageServer):
         - verible_version: Override the pinned Verible release version downloaded
           by Serena (default: the bundled Serena version).
     """
+
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync",)
+    _EXPECTED_SERVER_CAPABILITIES = ("documentSymbolProvider", "definitionProvider")
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings) -> None:
         super().__init__(config, repository_root_path, None, "systemverilog", solidlsp_settings)
@@ -184,34 +186,3 @@ class SystemVerilogLanguageServer(SolidLanguageServer):
             },
         }
         return initialize_params
-
-    def _start_server(self) -> None:
-        def do_nothing(params: Any) -> None:
-            return
-
-        def on_log_message(params: Any) -> None:
-            message = params.get("message", "") if isinstance(params, dict) else str(params)
-            log.info(f"verible-verilog-ls: {message}")
-
-        self.server.on_request("client/registerCapability", do_nothing)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-        self.server.on_notification("window/logMessage", on_log_message)
-
-        log.info("Starting verible-verilog-ls process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request")
-        init_response = self.server.send.initialize(initialize_params)
-
-        # Validate server capabilities (follows Gopls/Bash pattern)
-        capabilities = init_response.get("capabilities", {})
-        log.info(f"Initialize response capabilities: {list(capabilities.keys())}")
-        assert "textDocumentSync" in capabilities, "verible-verilog-ls must support textDocumentSync"
-        if "documentSymbolProvider" not in capabilities:
-            log.warning("verible-verilog-ls does not advertise documentSymbolProvider")
-        if "definitionProvider" not in capabilities:
-            log.warning("verible-verilog-ls does not advertise definitionProvider")
-
-        self.server.notify.initialized({})

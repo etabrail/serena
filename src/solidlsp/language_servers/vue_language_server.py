@@ -31,7 +31,7 @@ from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_types import Location, SymbolKind
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler import lsp_types
-from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, ExecuteCommandParams, SymbolInformation
+from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, ExecuteCommandParams, InitializeResult, SymbolInformation
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.navigation import DroppedReferenceLocation, ReferenceCoverage
 from solidlsp.settings import SolidLSPSettings
@@ -68,7 +68,6 @@ class VueLanguageServer(LanguageServerWithTypeScriptCompanion):
             cache_version_raw_document_symbols=3,
         )
         self.server_ready = threading.Event()
-        self.initialize_searcher_command_available = threading.Event()
         self._ls_operational_ready_event = threading.Event()
         self._ls_operational_lock = threading.Lock()
         self._ls_operational_thread: threading.Thread | None = None
@@ -466,22 +465,12 @@ class VueLanguageServer(LanguageServerWithTypeScriptCompanion):
             return None
 
     @override
-    def _start_server(self) -> None:
+    def _prepare_launch(self) -> None:
         self._start_typescript_server()
-
-        def register_capability_handler(params: dict) -> None:
-            assert "registrations" in params
-            for registration in params["registrations"]:
-                if registration["method"] == "workspace/executeCommand":
-                    self.initialize_searcher_command_available.set()
-            return
 
         def configuration_handler(params: dict) -> list:
             items = params.get("items", [])
             return [{} for _ in items]
-
-        def do_nothing(params: dict) -> None:
-            return
 
         def window_log_message(msg: dict) -> None:
             log.info(f"LSP: window/logMessage: {msg}")
@@ -516,25 +505,18 @@ class VueLanguageServer(LanguageServerWithTypeScriptCompanion):
                 log.error(f"Error handling tsserver/request: {e}")
 
         self.server_ready.clear()
-        self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_request("workspace/configuration", configuration_handler)
         self.server.on_notification("tsserver/request", tsserver_request_notification_handler)
         self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
 
-        log.info("Starting Vue server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-        log.debug(f"Received initialize response from Vue server: {init_response}")
+    @override
+    def _process_initialize_response(self, init_response: InitializeResult) -> None:
+        super()._process_initialize_response(init_response)
 
         assert init_response["capabilities"]["textDocumentSync"] in [1, 2]
 
-        self.server.notify.initialized({})
-
+    @override
+    def _complete_startup(self) -> None:
         log.info("Waiting for Vue language server to be ready...")
         if not self.server_ready.wait(timeout=self.VUE_SERVER_READY_TIMEOUT):
             log.info("Timeout waiting for Vue server ready signal, proceeding anyway")

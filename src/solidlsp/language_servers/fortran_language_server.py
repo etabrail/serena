@@ -30,6 +30,8 @@ FORTLS_VERSION = "3.2.2"
 class FortranLanguageServer(SolidLanguageServer):
     """Fortran Language Server implementation using fortls."""
 
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync",)
+
     @override
     def _get_wait_time_for_cross_file_referencing(self) -> float:
         return 3.0  # fortls needs time for workspace indexing
@@ -244,49 +246,6 @@ class FortranLanguageServer(SolidLanguageServer):
             },
         }
         return initialize_params
-
-    def _start_server(self) -> None:
-        """Start Fortran Language Server process."""
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"Fortran LSP: window/logMessage: {msg}")
-
-        def do_nothing(params: dict) -> None:
-            return
-
-        def register_capability_handler(params: dict) -> None:
-            return
-
-        # Register LSP message handlers
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-
-        log.info("Starting Fortran Language Server (fortls) process")
-        self.server.start()
-
-        initialize_params = self._create_initialize_params()
-        log.info("Sending initialize request to Fortran Language Server")
-
-        init_response = self.server.send.initialize(initialize_params)
-
-        # Verify server capabilities
-        capabilities = init_response.get("capabilities", {})
-        assert "textDocumentSync" in capabilities
-        if "completionProvider" in capabilities:
-            log.info("Fortran LSP completion provider available")
-        if "definitionProvider" in capabilities:
-            log.info("Fortran LSP definition provider available")
-        if "referencesProvider" in capabilities:
-            log.info("Fortran LSP references provider available")
-        if "documentSymbolProvider" in capabilities:
-            log.info("Fortran LSP document symbol provider available")
-
-        self.server.notify.initialized({})
-
-        # Fortran Language Server is ready after initialization
-        log.info("Fortran Language Server initialization complete")
 
     @override
     def _prepare_open_document_for_diagnostics(self, uri: str) -> None:

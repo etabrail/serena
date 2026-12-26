@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
 
 import logging
-from typing import Any
 
 from overrides import override
 
@@ -16,6 +15,8 @@ log = logging.getLogger(__name__)
 
 class RLanguageServer(SolidLanguageServer):
     """R Language Server implementation using the languageserver R package."""
+
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync",)
 
     @override
     def _get_wait_time_for_cross_file_referencing(self) -> float:
@@ -109,43 +110,3 @@ class RLanguageServer(SolidLanguageServer):
             },
         }
         return initialize_params
-
-    def _start_server(self) -> None:
-        """Start R Language Server process."""
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"R LSP: window/logMessage: {msg}")
-
-        def do_nothing(params: Any) -> None:
-            return
-
-        def register_capability_handler(params: Any) -> None:
-            return
-
-        # Register LSP message handlers
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-
-        log.info("Starting R Language Server process")
-        self.server.start()
-
-        initialize_params = self._create_initialize_params()
-        log.info(
-            "Sending initialize request to R Language Server",
-        )
-
-        init_response = self.server.send.initialize(initialize_params)
-
-        # Verify server capabilities
-        capabilities = init_response.get("capabilities", {})
-        assert "textDocumentSync" in capabilities
-        if "completionProvider" in capabilities:
-            log.info("R LSP completion provider available")
-        if "definitionProvider" in capabilities:
-            log.info("R LSP definition provider available")
-
-        self.server.notify.initialized({})
-
-        # R Language Server is ready after initialization

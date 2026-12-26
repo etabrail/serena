@@ -126,35 +126,12 @@ class Lean4LanguageServer(SolidLanguageServer):
         }
         return initialize_params
 
-    def _start_server(self) -> None:
-        """Start the Lean 4 language server process."""
-
-        def register_capability_handler(_params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
+    @override
+    def _prepare_launch(self) -> None:
         def do_nothing(_params: dict) -> None:
             return
 
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
         self.server.on_notification("$/lean/fileProgress", do_nothing)
-
-        log.info("Starting Lean 4 language server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-
-        capabilities = init_response.get("capabilities", {})
-        log.info(f"Lean 4 LSP capabilities: {list(capabilities.keys())}")
-
-        self.server.notify.initialized({})
 
     @override
     def _get_wait_time_for_cross_file_referencing(self) -> float:

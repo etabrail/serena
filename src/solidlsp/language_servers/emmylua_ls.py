@@ -27,7 +27,6 @@ from solidlsp.dependency_provider import (
 )
 from solidlsp.ls import RawDocumentSymbol, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
-from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_types import SymbolKind
 from solidlsp.ls_utils import FileUtils, PlatformId, PlatformUtils
 from solidlsp.settings import SolidLSPSettings
@@ -59,6 +58,8 @@ class EmmyLuaLanguageServer(SolidLanguageServer):
     It is independent of the default Lua backend (``LuaLanguageServer``) and is selected
     explicitly via ``language: lua_emmylua``.
     """
+
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "documentSymbolProvider", "referencesProvider")
 
     class DependencyProvider(LanguageServerDependencyProviderSinglePath):
         """Downloads the pinned (or user-selected) ``emmylua_ls`` release for the current platform."""
@@ -186,34 +187,3 @@ class EmmyLuaLanguageServer(SolidLanguageServer):
             },
             "initializationOptions": {},
         }
-
-    def _start_server(self) -> None:
-        """Start the emmylua_ls process and perform the LSP handshake."""
-
-        def register_capability_handler(params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info("LSP: window/logMessage: %s", msg)
-
-        def do_nothing(params: dict) -> None:
-            return
-
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-
-        log.info("Starting emmylua_ls server process")
-        self.server.start()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(self._create_initialize_params())
-
-        # Verify the capabilities Serena relies on (explicit raises, since `assert` is stripped with `python -O`)
-        capabilities = init_response["capabilities"]
-        for required_capability in ("textDocumentSync", "definitionProvider", "documentSymbolProvider", "referencesProvider"):
-            if required_capability not in capabilities:
-                raise SolidLSPException(f"emmylua_ls did not advertise the required capability '{required_capability}'")
-
-        self.server.notify.initialized({})

@@ -22,6 +22,8 @@ class RegalLanguageServer(SolidLanguageServer):
     See: https://github.com/StyraInc/regal
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync",)
+
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
         return super().is_ignored_dirname(dirname) or dirname in [".regal", ".opa"]
@@ -82,37 +84,3 @@ class RegalLanguageServer(SolidLanguageServer):
             },
         }
         return initialize_params
-
-    def _start_server(self) -> None:
-        """Start Regal language server process and wait for initialization."""
-
-        def register_capability_handler(params) -> None:
-            return
-
-        def window_log_message(msg) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
-        def do_nothing(params) -> None:
-            return
-
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-
-        log.info("Starting Regal language server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info(
-            "Sending initialize request from LSP client to LSP server and awaiting response",
-        )
-        init_response = self.server.send.initialize(initialize_params)
-
-        # Verify server capabilities
-        assert "capabilities" in init_response
-        assert "textDocumentSync" in init_response["capabilities"]
-
-        self.server.notify.initialized({})
-
-        # Regal server is ready immediately after initialization

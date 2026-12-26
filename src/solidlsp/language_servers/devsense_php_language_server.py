@@ -43,6 +43,8 @@ class DevsensePHPLanguageServer(SolidLanguageServer):
     * ``php_version`` — optional PHP version forwarded in initialization options.
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "documentSymbolProvider")
+
     class DependencyProvider(LanguageServerDependencyProviderSinglePath):
         _PLATFORM_PACKAGE_SUFFIXES: dict[PlatformId, str] = {
             PlatformId.LINUX_x64: "linux-x64",
@@ -176,33 +178,6 @@ class DevsensePHPLanguageServer(SolidLanguageServer):
             },
             "initializationOptions": initialize_options,
         }
-
-    def _start_server(self) -> None:
-        """Start Devsense PHP LS and complete the LSP initialization handshake."""
-
-        def register_capability_handler(params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info("LSP: %s", msg)
-
-        def do_nothing(params: dict) -> None:
-            return
-
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-
-        log.info("Starting Devsense PHP Language Server")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-        init_response = self.server.send.initialize(initialize_params)
-        capabilities = init_response["capabilities"]
-        assert "textDocumentSync" in capabilities
-        assert "definitionProvider" in capabilities
-        assert "documentSymbolProvider" in capabilities
-        self.server.notify.initialized({})
 
     @override
     def _send_references_request(self, relative_file_path: str, line: int, column: int):

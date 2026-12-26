@@ -11,13 +11,12 @@ import re
 import shutil
 import stat
 import subprocess
-import threading
-from typing import Any
 
 from overrides import override
 
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
+from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.subprocess_util import subprocess_kwargs, subprocess_run
@@ -30,6 +29,8 @@ class OcamlLanguageServer(SolidLanguageServer):
     Provides OCaml and Reason specific instantiation of the SolidLanguageServer class.
     Contains various configurations and settings specific to OCaml and Reason.
     """
+
+    _REQUIRED_SERVER_CAPABILITIES = ("completionProvider",)
 
     _ocaml_version: tuple[int, int, int]
     _lsp_version: tuple[int, int, int]
@@ -312,8 +313,6 @@ class OcamlLanguageServer(SolidLanguageServer):
             "ocaml",
             solidlsp_settings,
         )
-        self.server_ready = threading.Event()
-        self.completions_available = threading.Event()
 
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
@@ -372,54 +371,13 @@ class OcamlLanguageServer(SolidLanguageServer):
         }
         return initialize_params
 
-    def _start_server(self) -> None:
-        """
-        Starts the OCaml Language Server (supports both OCaml and Reason)
-        """
-
-        def register_capability_handler(params: Any) -> None:
-            if "registrations" in params:
-                for registration in params.get("registrations", []):
-                    method = registration.get("method", "")
-                    log.info(f"OCaml LSP registered capability: {method}")
-            return
-
-        def lang_status_handler(params: dict[str, Any]) -> None:
-            if params.get("type") == "ServiceReady" and params.get("message") == "ServiceReady":
-                self.server_ready.set()
-
-        def do_nothing(params: Any) -> None:
-            return
-
-        def window_log_message(msg: dict[str, Any]) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-            if "initialization done" in msg.get("message", "").lower():
-                self.server_ready.set()
-
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("language/status", lang_status_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-
-        log.info("Starting OCaml LSP server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
+    @override
+    def _process_initialize_response(self, init_response: InitializeResult) -> None:
+        super()._process_initialize_response(init_response)
 
         # Verify expected capabilities
         capabilities = init_response.get("capabilities", {})
-        log.info(f"OCaml LSP capabilities: {list(capabilities.keys())}")
 
         text_doc_sync = capabilities.get("textDocumentSync")
         if isinstance(text_doc_sync, dict):
             assert text_doc_sync.get("change") == 2, "Expected incremental sync"
-        assert "completionProvider" in capabilities, "Expected completion support"
-
-        self.server.notify.initialized({})
-        self.completions_available.set()
-        self.server_ready.set()
-
-        log.info("OCaml Language Server initialized successfully")

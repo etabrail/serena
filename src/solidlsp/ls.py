@@ -52,6 +52,7 @@ from solidlsp.lsp_protocol_handler.lsp_types import (
     ErrorCodes,
     ImplementationParams,
     InitializeParams,
+    InitializeResult,
     LocationLink,
     RenameParams,
     SymbolInformation,
@@ -1497,6 +1498,15 @@ class SolidLanguageServer(ABC):
     """
     DOCUMENT_SYMBOL_CACHE_FILENAME = "document_symbols.pkl"
 
+    _REQUIRED_SERVER_CAPABILITIES: ClassVar[tuple[str, ...]] = ()
+    """
+    names of the capabilities (attributes of the LSP type ServerCapabilities) without which the server cannot be used
+    """
+    _EXPECTED_SERVER_CAPABILITIES: ClassVar[tuple[str, ...]] = ()
+    """
+    names of further capabilities whose absence is worth a warning but does not prevent the server from being used
+    """
+
     # Directories that should always be ignored regardless of language:
     # VCS internals, virtual environments, caches, and serena's own data.
     _ALWAYS_IGNORED_DIRS = frozenset(
@@ -1798,6 +1808,7 @@ class SolidLanguageServer(ABC):
         the low-level language server interface
         """
         self.server.on_any_notification(self._observe_server_notification)
+        self._register_default_message_handlers()
 
         # create a pathspec matcher from the given patterns
         self._ignore_spec = pathspec.PathSpec.from_lines(pathspec.patterns.GitWildMatchPattern, config.ignored_paths)
@@ -2957,14 +2968,80 @@ class SolidLanguageServer(ABC):
         finally:
             self.stop()
 
-    @abstractmethod
     def _start_server(self) -> None:
         """
-        Starts the low-level language server interface (i.e. self.server).
+        Starts the low-level language server interface (i.e. self.server) and performs the LSP initialization handshake.
+        When this method returns, the language server is fully operational.
 
-        This method must ultimately call `self.server.start()` and may perform additional setup before or after starting the server,
-        such as waiting for initialization to complete or activating additional workspaces.
+        Subclasses adapt the start-up by declaring `_REQUIRED_SERVER_CAPABILITIES` and `_EXPECTED_SERVER_CAPABILITIES`
+        and by overriding `_prepare_launch`, `_process_initialize_response` and `_complete_startup`.
+        Overriding this method is appropriate only if the start-up deviates from the sequence as such,
+        e.g. because steps share state or failures require additional cleanup.
         """
+        self._prepare_launch()
+        self.server.start()
+
+        log.info("Sending initialize request to %s", type(self).__name__)
+        init_response = self.server.send.initialize(self._create_initialize_params())
+        self._process_initialize_response(init_response)
+        self.server.notify.initialized({})
+
+        self._complete_startup()
+        log.info("%s is ready", type(self).__name__)
+
+    def _prepare_launch(self) -> None:
+        """
+        Performs server-specific steps before the server process is launched, particularly the registration of
+        handlers for messages from the server and the reset of any state which reflects the server's readiness.
+
+        Handlers registered here take precedence over the default handlers (see `_register_default_message_handlers`).
+        """
+
+    def _process_initialize_response(self, init_response: InitializeResult) -> None:
+        """
+        Processes the server's response to the initialize request before the server is notified of the completed initialization.
+
+        The default implementation checks the declared capabilities.
+        Overriding methods should call it before they perform server-specific checks.
+
+        :param init_response: the server's response
+        :raises SolidLSPException: if the server is unsuitable
+        """
+        name = type(self).__name__
+        if not isinstance(init_response, dict) or "capabilities" not in init_response:
+            raise SolidLSPException(f"{name}: invalid response to the initialize request: {init_response}")
+        capabilities = init_response["capabilities"]
+        log.info("%s advertises the capabilities %s", name, sorted(capabilities))
+
+        # explicit exceptions, since assertions are not evaluated if Python runs in optimised mode
+        missing_required = [c for c in self._REQUIRED_SERVER_CAPABILITIES if c not in capabilities]
+        if missing_required:
+            raise SolidLSPException(f"{name}: the server lacks required capabilities: {', '.join(missing_required)}")
+        missing_expected = [c for c in self._EXPECTED_SERVER_CAPABILITIES if c not in capabilities]
+        if missing_expected:
+            log.warning("%s does not advertise %s", name, ", ".join(missing_expected))
+
+    def _complete_startup(self) -> None:
+        """
+        Performs server-specific steps after the initialization handshake, such as sending settings
+        and waiting until the server has loaded the project.
+        """
+
+    def _register_default_message_handlers(self) -> None:
+        """
+        Registers handlers for the notifications which servers commonly send and which require no server-specific treatment.
+        """
+
+        def log_message(params: dict) -> None:
+            log.info("LSP: window/logMessage: %s", params)
+
+        def do_nothing(params: Any) -> None:
+            return
+
+        self.server.on_notification("window/logMessage", log_message)
+        self.server.on_notification("$/progress", do_nothing)
+        # published diagnostics are processed by the notification observer
+        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
 
     def _get_language_id_for_file(self, relative_file_path: str) -> str:
         """

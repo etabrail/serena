@@ -343,10 +343,8 @@ class PowerShellLanguageServer(SolidLanguageServer):
         }
         return initialize_params
 
-    def _start_server(self) -> None:
-        """
-        Starts the PowerShell Editor Services, waits for the server to be ready.
-        """
+    @override
+    def _prepare_launch(self) -> None:
         self._dynamic_capabilities: set[str] = set()
 
         def register_capability_handler(params: dict) -> None:
@@ -374,26 +372,10 @@ class PowerShellLanguageServer(SolidLanguageServer):
 
         self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
         self.server.on_notification("powerShell/executionStatusChanged", do_nothing)
 
-        log.info("Starting PowerShell Editor Services process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-        log.info(f"Received initialize response from PowerShell server: {init_response}")
-
-        # Verify server capabilities - PSES uses dynamic capability registration
-        # so we check for either static or dynamic capabilities
-        capabilities = init_response.get("capabilities", {})
-        log.info(f"Server capabilities: {capabilities}")
-
-        # Send initialized notification to trigger dynamic capability registration
-        self.server.notify.initialized({})
-
+    @override
+    def _complete_startup(self) -> None:
         # Wait for server readiness with timeout
         log.info("Waiting for PowerShell Editor Services to be ready...")
         if not self.server_ready.wait(timeout=10.0):

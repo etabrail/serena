@@ -7,7 +7,6 @@ Contains various configurations and settings specific to JSON files.
 import logging
 import os
 import shutil
-from typing import Any
 
 from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
 from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, SolidLanguageServer
@@ -32,6 +31,8 @@ class JsonLanguageServer(SolidLanguageServer):
     document symbols and hover). JSON is useful for getting a structured overview of JSON files
     and navigating their contents.
     """
+
+    _EXPECTED_SERVER_CAPABILITIES = ("documentSymbolProvider",)
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
@@ -126,39 +127,3 @@ class JsonLanguageServer(SolidLanguageServer):
             },
         }
         return initialize_params
-
-    def _start_server(self) -> None:
-        """
-        Starts the JSON Language Server, waits for the server to be ready and yields the LanguageServer instance.
-        """
-
-        def register_capability_handler(params: Any) -> None:
-            return
-
-        def do_nothing(params: Any) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-
-        log.info("Starting JSON server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-        log.debug(f"Received initialize response from JSON server: {init_response}")
-
-        if "documentSymbolProvider" in init_response.get("capabilities", {}):
-            log.info("JSON server supports document symbols")
-        else:
-            log.warning("Warning: JSON server does not report document symbol support")
-
-        self.server.notify.initialized({})
-
-        log.info("JSON server initialization complete")

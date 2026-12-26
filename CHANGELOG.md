@@ -77,6 +77,10 @@ Status of the `main` branch. Changes prior to the next official version change w
       synchronisation is disabled for the LSP backend
 
 * Language Servers:
+  - The start-up sequence is now implemented once, in `SolidLanguageServer`, instead of separately for each language server.
+    - If a server lacks a required capability, the error now names the capability instead of being an empty assertion error.
+    - Each server's advertised capabilities are logged at start-up.
+    - Custom language servers no longer have to implement `_start_server`; existing implementations keep working.
   - Fix: TypeScript and JavaScript files in Vue, Svelte, Astro and Angular projects are now handled like in TypeScript
     projects. The implementation is shared by the four languages, which removes the following differences:
     - Vue, Angular: replacing a `const`/`let`/`var` declaration corrupted the file (`export const export const x = ...`)

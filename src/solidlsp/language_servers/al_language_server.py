@@ -519,22 +519,7 @@ class ALLanguageServer(SolidLanguageServer):
         return initialize_params
 
     @override
-    def _start_server(self) -> None:
-        """
-        Starts the AL Language Server process and initializes it.
-
-        This method sets up custom notification handlers for AL-specific messages
-        before starting the server. The AL server sends various notifications
-        during initialization and project loading that need to be handled.
-        """
-
-        # Set up event handlers
-        def do_nothing(params: str) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"AL LSP: window/logMessage: {msg}")
-
+    def _prepare_launch(self) -> None:
         def publish_diagnostics(params: dict) -> None:
             # AL server publishes diagnostics during initialization
             uri = params.get("uri", "")
@@ -545,32 +530,8 @@ class ALLanguageServer(SolidLanguageServer):
             # AL server sends custom notifications during project loading
             log.debug("AL LSP: Notification received")
 
-        # Register handlers for AL-specific notifications
-        # These notifications are sent by the AL server during initialization and operation
-        self.server.on_notification("window/logMessage", window_log_message)  # Server log messages
         self.server.on_notification("textDocument/publishDiagnostics", publish_diagnostics)  # Compilation diagnostics
-        self.server.on_notification("$/progress", do_nothing)  # Progress notifications during loading
         self.server.on_notification("al/refreshExplorerObjects", handle_al_notifications)  # AL-specific object updates
-
-        # Start the server process
-        log.info("Starting AL Language Server process")
-        self.server.start()
-
-        # Send initialize request
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to AL LSP server and awaiting response")
-
-        # Send initialize and wait for response
-        resp = self.server.send_request("initialize", dict(initialize_params))
-        if resp is None:
-            raise RuntimeError("AL Language Server initialization failed - no response")
-
-        log.info("AL Language Server initialized successfully")
-
-        # Send initialized notification
-        self.server.send_notification("initialized", {})
-        log.info("Sent initialized notification")
 
     @override
     def start(self) -> "ALLanguageServer":

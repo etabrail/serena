@@ -30,8 +30,6 @@ https://github.com/MaskRay/ccls
 # SPDX-License-Identifier: MIT
 
 import logging
-import threading
-from typing import Any
 
 from overrides import override
 
@@ -63,7 +61,6 @@ class CCLS(SolidLanguageServer):
         Use LanguageServer.create() instead.
         """
         super().__init__(config, repository_root_path, None, "cpp", solidlsp_settings)
-        self.server_ready = threading.Event()
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
@@ -122,31 +119,3 @@ class CCLS(SolidLanguageServer):
             # ccls supports initializationOptions but none are required for basic functionality
         }
         return initialize_params
-
-    def _start_server(self) -> None:
-        """
-        Starts the ccls language server and initializes the LSP connection.
-        """
-
-        def do_nothing(params: Any) -> None:
-            pass
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
-        # Register minimal handlers
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-
-        log.info("Starting ccls server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to ccls and awaiting response")
-        self.server.send.initialize(initialize_params)
-        # Do not assert clangd-specific capability shapes; ccls differs
-        self.server.notify.initialized({})
-
-        # Basic readiness
-        self.server_ready.set()

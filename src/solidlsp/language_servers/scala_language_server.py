@@ -885,19 +885,8 @@ class ScalaLanguageServer(SolidLanguageServer):
             )
         self._has_waited_for_cross_file_references = True
 
-    def _start_server(self) -> None:
-        """
-        Starts the Scala Language Server
-        """
+    @override
+    def _prepare_launch(self) -> None:
         self.server.on_request("window/showMessageRequest", self._answer_show_message_request)
         self.server.on_request("window/workDoneProgress/create", self._progress.on_create)
         self.server.on_notification("$/progress", self._progress.on_progress)
-
-        log.info("Starting Scala server process")
-        self.server.start()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-
-        initialize_params = self._create_initialize_params()
-        self.server.send.initialize(initialize_params)
-        self.server.notify.initialized({})

@@ -4,9 +4,7 @@ import hashlib
 import json
 import logging
 import os
-import threading
 from collections.abc import Hashable
-from typing import Any
 
 from overrides import override
 
@@ -14,6 +12,7 @@ from solidlsp.language_servers.common import UE_IGNORED_DIRNAMES
 from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, ProcessLaunchInfo, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult
 from solidlsp.settings import SolidLSPSettings
 
 from .common import RuntimeDependency, RuntimeDependencyCollection, is_unreal_engine_project
@@ -35,6 +34,8 @@ class ClangdLanguageServer(SolidLanguageServer):
         - clangd_version: Override the pinned Clangd version downloaded by Serena
           (default: the bundled Serena version).
     """
+
+    _REQUIRED_SERVER_CAPABILITIES = ("completionProvider",)
 
     @staticmethod
     def _determine_log_level(line: str) -> int:
@@ -74,10 +75,6 @@ class ClangdLanguageServer(SolidLanguageServer):
         Creates a ClangdLanguageServer instance. This class is not meant to be instantiated directly. Use LanguageServer.create() instead.
         """
         super().__init__(config, repository_root_path, None, "cpp", solidlsp_settings)
-        self.server_ready = threading.Event()
-        self.service_ready_event = threading.Event()
-        self.initialize_searcher_command_available = threading.Event()
-        self.resolve_main_method_available = threading.Event()
 
     @override
     def _raw_document_symbols_cache_fingerprint(self) -> Hashable:
@@ -369,64 +366,10 @@ class ClangdLanguageServer(SolidLanguageServer):
 
         return initialize_params
 
-    def _start_server(self) -> None:
-        """
-        Starts the Clangd Language Server, waits for the server to be ready and yields the LanguageServer instance.
+    @override
+    def _process_initialize_response(self, init_response: InitializeResult) -> None:
+        super()._process_initialize_response(init_response)
 
-        Usage:
-        ```
-        async with lsp.start_server():
-            # LanguageServer has been initialized and ready to serve requests
-            await lsp.request_definition(...)
-            await lsp.request_references(...)
-            # Shutdown the LanguageServer on exit from scope
-        # LanguageServer has been shutdown
-        ```
-        """
-
-        def register_capability_handler(params: Any) -> None:
-            assert "registrations" in params
-            for registration in params["registrations"]:
-                if registration["method"] == "workspace/executeCommand":
-                    self.initialize_searcher_command_available.set()
-                    self.resolve_main_method_available.set()
-            return
-
-        def lang_status_handler(params: Any) -> None:
-            # TODO: Should we wait for
-            # server -> client: {'jsonrpc': '2.0', 'method': 'language/status', 'params': {'type': 'ProjectStatus', 'message': 'OK'}}
-            # Before proceeding?
-            if params["type"] == "ServiceReady" and params["message"] == "ServiceReady":
-                self.service_ready_event.set()
-
-        def execute_client_command_handler(params: Any) -> list:
-            return []
-
-        def do_nothing(params: Any) -> None:
-            return
-
-        def check_experimental_status(params: Any) -> None:
-            if params["quiescent"] == True:
-                self.server_ready.set()
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("language/status", lang_status_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-        self.server.on_notification("language/actionableNotification", do_nothing)
-        self.server.on_notification("experimental/serverStatus", check_experimental_status)
-
-        log.info("Starting Clangd server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
         capabilities = init_response["capabilities"]
 
         text_document_sync = capabilities["textDocumentSync"]
@@ -434,17 +377,7 @@ class ClangdLanguageServer(SolidLanguageServer):
             assert text_document_sync == 2
         else:
             assert text_document_sync["change"] == 2
-
-        assert "completionProvider" in capabilities
         completion_provider = capabilities["completionProvider"]
         trigger_characters = set(completion_provider["triggerCharacters"])
         assert {".", "<", ">", ":", '"', "/"}.issubset(trigger_characters)
         assert completion_provider["resolveProvider"] is False
-
-        self.server.notify.initialized({})
-        # set ready flag, clangd sends no meaningful notification when ready
-        # TODO This defeats the purpose of the event; we should wait for the server to actually be ready
-        self.server_ready.set()
-
-        # wait for server to be ready
-        self.server_ready.wait()

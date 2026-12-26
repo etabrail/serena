@@ -43,6 +43,8 @@ class PyreflyLanguageServer(SolidLanguageServer):
     Provides Python specific instantiation of the LanguageServer class using ``pyrefly``.
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "referencesProvider", "documentSymbolProvider")
+
     @classmethod
     def supports_implementation_request(cls) -> bool:
         return True
@@ -259,23 +261,8 @@ class PyreflyLanguageServer(SolidLanguageServer):
         }
         return initialize_params
 
-    def _start_server(self) -> None:
-        """
-        Starts the pyrefly language server and waits for initial workspace indexing to complete.
-
-        Pyrefly defers indexing until it receives a workspace/configuration response,
-        then reports progress via $/progress notifications.
-        """
-
-        def execute_client_command_handler(params: dict) -> list:
-            return []
-
-        def do_nothing(params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info("LSP: window/logMessage: %s", msg.get("message", ""))
-
+    @override
+    def _prepare_launch(self) -> None:
         def workspace_configuration_handler(params: dict) -> list[dict]:
             items = params.get("items", []) if isinstance(params, dict) else []
             log.info("Pyrefly workspace/configuration request received: %d items", len(items))
@@ -307,35 +294,15 @@ class PyreflyLanguageServer(SolidLanguageServer):
         # setting up handlers
         self._indexing_complete.clear()
         self._active_progress_tokens.clear()
-        self.server.on_request("client/registerCapability", do_nothing)
         self.server.on_request("workspace/configuration", workspace_configuration_handler)
         self.server.on_request("window/workDoneProgress/create", work_done_progress_create)
-        self.server.on_notification("language/status", do_nothing)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)
         self.server.on_notification("$/progress", on_progress)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
 
-        # starting and initializing the server
-        log.info("Starting pyrefly language server process")
-        self.server.start()
         # retry requests that pyrefly cancels while re-indexing the workspace in the background
         self._install_mutation_retry()
-        initialize_params = self._create_initialize_params()
 
-        log.info("Sending initialize request from LSP client to pyrefly server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-        log.info("Received initialize response from pyrefly server: %s", init_response)
-
-        capabilities = init_response["capabilities"]
-        assert "textDocumentSync" in capabilities
-        assert "definitionProvider" in capabilities
-        assert "referencesProvider" in capabilities
-        assert "documentSymbolProvider" in capabilities
-
-        # completing the initialization handshake
-        self.server.notify.initialized({})
-
+    @override
+    def _complete_startup(self) -> None:
         # wait for pyrefly to finish initial workspace indexing
         log.info("Waiting for pyrefly to complete initial workspace indexing...")
         if self._indexing_complete.wait(timeout=30.0):

@@ -124,7 +124,6 @@ class AngularLanguageServer(LanguageServerWithTypeScriptCompanion):
     NG_SERVER_READY_TIMEOUT = 30.0
     # Upper bound on the warm-up seed search once a usable (non-component) seed is already in hand.
     MAX_SEED_SEARCH_DIRS = 2000
-    HTML_SERVER_READY_TIMEOUT = 10.0
 
     _IGNORED_DIRNAMES = (*LanguageServerWithTypeScriptCompanion._IGNORED_DIRNAMES, ".angular", ".nx")
 
@@ -286,9 +285,6 @@ class AngularLanguageServer(LanguageServerWithTypeScriptCompanion):
             self._html_server.set_request_timeout(getattr(self.server, "_request_timeout", None))
             log.info("Starting companion HTML server")
             self._html_server.start()
-            if not self._html_server.server_ready.wait(timeout=self.HTML_SERVER_READY_TIMEOUT):
-                log.warning("Companion HTML server ready timeout (%s s); proceeding anyway", self.HTML_SERVER_READY_TIMEOUT)
-                self._html_server.server_ready.set()
             self._html_server_started = True
             log.info("Companion HTML server ready")
         except Exception:
@@ -415,18 +411,11 @@ class AngularLanguageServer(LanguageServerWithTypeScriptCompanion):
         def do_nothing(_params: dict) -> None:
             return
 
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
         def angular_project_loading_finish(_params: dict) -> None:
             log.info("Angular project loading finished")
             self.server_ready.set()
 
         # Standard LSP boilerplate
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_request("client/registerCapability", lambda _params: None)
         self.server.on_request("workspace/configuration", lambda _params: [{}])
 
         # Angular-specific notifications (custom protocol from ngserver)

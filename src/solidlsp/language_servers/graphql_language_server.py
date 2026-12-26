@@ -83,6 +83,8 @@ class GraphQLLanguageServer(SolidLanguageServer):
         * ``npm_registry``: optional alternative npm registry URL.
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("completionProvider",)
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         super().__init__(
             config,
@@ -230,10 +232,8 @@ class GraphQLLanguageServer(SolidLanguageServer):
         items = params.get("items", []) if isinstance(params, dict) else []
         return [{} for _ in items] or [{}]
 
-    def _start_server(self) -> None:
-        def do_nothing(_params: dict) -> None:
-            return
-
+    @override
+    def _prepare_launch(self) -> None:
         def window_log_message(msg: dict) -> None:
             log.info("LSP: window/logMessage: %s", msg)
             text = str(msg.get("message", ""))
@@ -285,19 +285,10 @@ class GraphQLLanguageServer(SolidLanguageServer):
                     self.server_ready.set()
 
         self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_request("client/registerCapability", lambda _params: None)
         self.server.on_request("workspace/configuration", self._handle_workspace_configuration)
 
-        log.info("Starting graphql-language-service-cli (graphql-lsp)")
-        self.server.start()
-        init_params = self._create_initialize_params()
-        init_response = self.server.send.initialize(init_params)
-        log.debug("GraphQL LS initialize response: %s", init_response)
-        assert "completionProvider" in init_response["capabilities"], "GraphQL LSP did not advertise completionProvider"
-        self.server.notify.initialized({})
-
+    @override
+    def _complete_startup(self) -> None:
         # Eagerly trigger cache initialization: the server (re)builds its caches on
         # workspace/didChangeConfiguration without needing any file to be opened first.
         # Doing this here — and waiting for the readiness log — avoids a race where the

@@ -22,6 +22,8 @@ import subprocess
 import threading
 import time
 
+from overrides import override
+
 from solidlsp.dependency_provider import DownloadedDependency, DownloadedDependencyHashDatabase
 from solidlsp.ls import (
     LanguageServerDependencyProvider,
@@ -29,6 +31,7 @@ from solidlsp.ls import (
     SolidLanguageServer,
 )
 from solidlsp.ls_config import LanguageServerConfig
+from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.subprocess_util import subprocess_run
 
@@ -271,37 +274,20 @@ class BSLLanguageServer(SolidLanguageServer):
             },
         }
 
-    def _start_server(self) -> None:
-        """Starts the server with a fresh progress tracker, resetting readiness on every restart."""
-
-        def window_log_message(msg: dict) -> None:
-            log.info("BSL LSP: %s", msg.get("message", ""))
-
-        def do_nothing(_: dict) -> None:
-            return
-
-        self.server.on_notification("window/logMessage", window_log_message)
+    @override
+    def _prepare_launch(self) -> None:
         self._startup_progress = self._StartupProgressTracker()
         self.server.on_request("window/workDoneProgress/create", self._startup_progress.create)
         self.server.on_notification("$/progress", self._startup_progress.progress)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-        self.server.on_request(
-            "client/registerCapability",
-            lambda params: None,
-        )
 
-        log.info("Starting BSL language server process")
-        self.server.start()
-
-        init_params = self._create_initialize_params()
-        init_response = self.server.send.initialize(init_params)
-        log.debug("BSL LSP initialize response: %s", init_response)
-
-        if "capabilities" not in init_response:
-            raise RuntimeError("BSL LSP did not return capabilities")
+    @override
+    def _process_initialize_response(self, init_response: InitializeResult) -> None:
+        super()._process_initialize_response(init_response)
 
         self._startup_progress.initialized()
-        self.server.notify.initialized({})
+
+    @override
+    def _complete_startup(self) -> None:
         self._startup_progress.wait()
 
     def _get_wait_time_for_cross_file_referencing(self) -> float:

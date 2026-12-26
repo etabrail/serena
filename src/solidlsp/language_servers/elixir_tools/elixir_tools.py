@@ -51,6 +51,8 @@ class ElixirTools(SolidLanguageServer):
           (default: the bundled Serena version).
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync",)
+
     @override
     def _get_wait_time_for_cross_file_referencing(self) -> float:
         return 10.0  # Elixir projects need time to compile and index before cross-file references work
@@ -356,13 +358,8 @@ class ElixirTools(SolidLanguageServer):
 
         return initialize_params
 
-    def _start_server(self) -> None:
-        """Start Expert server process"""
-
-        def register_capability_handler(params: Any) -> None:
-            log.debug(f"LSP: client/registerCapability: {params}")
-            return
-
+    @override
+    def _prepare_launch(self) -> None:
         def window_log_message(msg: Any) -> None:
             """Handle window/logMessage notifications from Expert"""
             message_type = msg.get("type", 4)  # 1=Error, 2=Warning, 3=Info, 4=Log
@@ -401,28 +398,12 @@ class ElixirTools(SolidLanguageServer):
             """Handle window/workDoneProgress/create requests from Expert."""
             return
 
-        def publish_diagnostics(params: Any) -> None:
-            """Handle textDocument/publishDiagnostics notifications."""
-            return
-
-        self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_notification("window/logMessage", window_log_message)
         self.server.on_notification("$/progress", check_server_ready)
         self.server.on_request("window/workDoneProgress/create", work_done_progress_create)
-        self.server.on_notification("textDocument/publishDiagnostics", publish_diagnostics)
 
-        log.debug("Starting Expert server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.debug("Sending initialize request to Expert")
-        init_response = self.server.send.initialize(initialize_params)
-
-        # Verify basic server capabilities
-        assert "textDocumentSync" in init_response["capabilities"], f"Missing textDocumentSync in {init_response['capabilities']}"
-
-        self.server.notify.initialized({})
-
+    @override
+    def _complete_startup(self) -> None:
         # Expert's build pipeline is triggered by a textDocument/didOpen notification.
         # Without it Expert sits idle and never emits the $/progress signals we wait for,
         # causing a deadlock. Opening mix.exs is the minimal trigger; we close it again

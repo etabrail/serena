@@ -92,7 +92,6 @@ def test_vts_sends_consistent_effective_configuration(tmp_path: Path, custom_set
     server.config = LanguageServerConfig(ls_id=LanguageServerId.TYPESCRIPT_VTS)
     server.server_ready = threading.Event()
     server.server_ready.set()
-    server.initialize_searcher_command_available = threading.Event()
     transport = Mock()
     transport.send.initialize.return_value = {"capabilities": {"textDocumentSync": 1, "completionProvider": {}}}
     handlers = {}

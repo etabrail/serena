@@ -12,6 +12,8 @@ import os
 import sys
 import threading
 
+from overrides import override
+
 from solidlsp.ls import (
     SolidLanguageServer,
 )
@@ -69,32 +71,17 @@ class MslLanguageServer(SolidLanguageServer):
         }
         return initialize_params
 
-    def _start_server(self) -> None:
-        """Starts the mSL Language Server."""
-
+    @override
+    def _prepare_launch(self) -> None:
         def window_log_message(msg: dict) -> None:
             log.info(f"LSP: window/logMessage: {msg}")
             self.server_ready.set()
 
-        def do_nothing(params: dict) -> None:
-            pass
-
         self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
 
-        log.info("Starting mSL server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request to mSL LSP server")
-        init_response = self.server.send.initialize(initialize_params)
-        log.debug(f"Received initialize response: {init_response}")
-
-        self.server.notify.initialized({})
-
+    @override
+    def _complete_startup(self) -> None:
         # Wait briefly for server readiness
         if not self.server_ready.wait(timeout=2.0):
             log.info("Timeout waiting for mSL server ready signal, proceeding anyway")
             self.server_ready.set()
-
-        log.info("mSL server initialization complete")

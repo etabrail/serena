@@ -23,6 +23,8 @@ class SourceKitLSP(SolidLanguageServer):
     Provides Swift specific instantiation of the LanguageServer class using sourcekit-lsp.
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider")
+
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
         # For Swift projects, we should ignore:
@@ -305,38 +307,8 @@ class SourceKitLSP(SolidLanguageServer):
 
         return initialize_params
 
-    def _start_server(self) -> None:
-        """Start sourcekit-lsp server process"""
-
-        def register_capability_handler(_params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
-        def do_nothing(_params: dict) -> None:
-            return
-
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-
-        log.info("Starting sourcekit-lsp server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-
-        capabilities = init_response["capabilities"]
-        log.info(f"SourceKit LSP capabilities: {list(capabilities.keys())}")
-
-        assert "textDocumentSync" in capabilities, "textDocumentSync capability missing"
-        assert "definitionProvider" in capabilities, "definitionProvider capability missing"
-
-        self.server.notify.initialized({})
-
+    @override
+    def _complete_startup(self) -> None:
         # Mark initialization timestamp for smarter delay calculation
         self._initialization_timestamp = time.time()
 

@@ -12,6 +12,8 @@ import os
 from collections.abc import Callable
 from typing import Any
 
+from overrides import override
+
 from solidlsp.ls import DocumentSymbols, LSPFileBuffer, SolidLanguageServer, SymbolBodyFactory
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_process import LanguageServerInterface, TCPConnectionInfo, TCPLanguageServer
@@ -122,7 +124,8 @@ class GodotLanguageServer(SolidLanguageServer):
         }
         return params
 
-    def _start_server(self) -> None:
+    @override
+    def _prepare_launch(self) -> None:
         def do_nothing(params: dict) -> None:
             return
 
@@ -130,19 +133,6 @@ class GodotLanguageServer(SolidLanguageServer):
         self.server.on_notification("gdscript_client/changeWorkspace", do_nothing)
         # Godot-specific capability advertisement (not standard LSP).
         self.server.on_notification("gdscript/capabilities", do_nothing)
-        self.server.on_notification("window/logMessage", lambda msg: log.info("LSP: window/logMessage: %s", msg))
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-        self.server.on_request("client/registerCapability", lambda params: None)
-
-        log.info("Connecting to Godot LSP at %s:%d", self._conn_info.host, self._conn_info.port)
-        self.server.start()
-
-        initialize_params = self._create_initialize_params()
-        log.info("Sending LSP initialize request to Godot")
-        self.server.send.initialize(initialize_params)
-        self.server.notify.initialized({})
-        log.info("Godot LSP initialized")
 
     def _build_document_symbols_from_raw_symbols(self, relative_file_path: str, file_buffer: LSPFileBuffer) -> DocumentSymbols:
         """Override to correct a Godot GDScript parser off-by-one in reported end columns.

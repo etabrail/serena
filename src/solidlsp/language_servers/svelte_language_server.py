@@ -75,6 +75,8 @@ class SvelteLanguageServer(LanguageServerWithTypeScriptCompanion):
           Svelte Language Tools: ``svelte``, ``prettier``, ``typescript``, …).
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("documentSymbolProvider", "definitionProvider")
+
     _COMPONENT_FILE_SUFFIX = ".svelte"
     _IGNORED_DIRNAMES = (*LanguageServerWithTypeScriptCompanion._IGNORED_DIRNAMES, ".svelte-kit")
 
@@ -333,13 +335,8 @@ class SvelteLanguageServer(LanguageServerWithTypeScriptCompanion):
         }
         return initialize_params
 
-    def _start_server(self) -> None:
-        def window_log_message(msg: dict) -> None:
-            log.info("LSP: window/logMessage: %s", msg)
-
-        def register_capability_handler(params: dict) -> None:
-            assert "registrations" in params
-
+    @override
+    def _prepare_launch(self) -> None:
         def configuration_handler(params: dict) -> list:
             items = params.get("items", [])
             result = []
@@ -357,9 +354,6 @@ class SvelteLanguageServer(LanguageServerWithTypeScriptCompanion):
         def do_nothing(_params: dict) -> None:
             pass
 
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_request("window/workDoneProgress/create", work_done_progress_create)
         self.server.on_request("workspace/applyEdit", workspace_apply_edit_handler)
         self.server.on_request("workspace/configuration", configuration_handler)
@@ -369,15 +363,9 @@ class SvelteLanguageServer(LanguageServerWithTypeScriptCompanion):
         self.server.on_request("workspace/inlayHint/refresh", do_nothing)
         self.server.on_request("workspace/semanticTokens/refresh", do_nothing)
         self._wrap_notify_send_for_ts_js_mirror()
-        self.server.start()
 
-        init_params = self._create_initialize_params()
-        init_response = self.server.send.initialize(init_params)
-
-        assert "documentSymbolProvider" in init_response["capabilities"], "Svelte LSP did not advertise documentSymbolProvider"
-        assert "definitionProvider" in init_response["capabilities"], "Svelte LSP did not advertise definitionProvider"
-
-        self.server.notify.initialized({})
+    @override
+    def _complete_startup(self) -> None:
         self._start_typescript_server_with_component_files()
 
     @override

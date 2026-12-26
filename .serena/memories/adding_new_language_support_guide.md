@@ -128,18 +128,35 @@ def _create_base_initialize_params(self) -> dict:
         },
         # "initializationOptions": {...},  # if the server needs them
     }
+```
 
-def _start_server(self):
-    """Start the language server with custom handlers."""
-    # Set up notification handlers
-    self.server.on_notification("window/logMessage", self._handle_log_message)
+`SolidLanguageServer._start_server` launches the server and performs the initialization handshake.
+Do not override it unless the sequence itself is unsuitable; adapt the following instead (all optional):
 
-    # Start server and initialize. Do NOT call _create_base_initialize_params directly;
-    # _create_initialize_params() wraps it with the builder to add the common keys.
-    self.server.start()
-    init_response = self.server.send.initialize(self._create_initialize_params())
+* `_REQUIRED_SERVER_CAPABILITIES`: capabilities without which the server cannot be used (start-up fails if one is missing).
+  `_EXPECTED_SERVER_CAPABILITIES`: capabilities whose absence is merely logged as a warning.
+* `_prepare_launch`: register handlers for server-specific messages and reset readiness state.
+  Log messages, progress, published diagnostics and capability registrations are already handled by default;
+  register a handler for them only if the server requires special treatment.
+* `_process_initialize_response`: further checks of the server's response (call `super()` first).
+* `_complete_startup`: send settings and wait until the server is ready to answer requests, always with a timeout.
 
-    self.server.notify.initialized({})
+```python
+_REQUIRED_SERVER_CAPABILITIES = ("definitionProvider", "referencesProvider", "documentSymbolProvider")
+
+@override
+def _prepare_launch(self) -> None:
+    def handle_status(params: dict) -> None:
+        if params.get("indexed"):
+            self._indexing_complete.set()
+
+    self._indexing_complete.clear()
+    self.server.on_notification("new_language/status", handle_status)
+
+@override
+def _complete_startup(self) -> None:
+    if not self._indexing_complete.wait(timeout=30):
+        log.warning("Timeout waiting for the server to index the project; proceeding anyway")
 ```
 
 Notes:
@@ -152,9 +169,8 @@ Notes:
   `_create_initialize_params_builder` and construct `DefaultInitializeParamsBuilder`
   with `set_workspace_folders=False`.
 
-After `_start_server` returns, the language server should be fully operational.
-If the server requires that one waits for certain notifications or responses before being ready, implement that logic here.
-For an example, see `EclipseJDTLS._start_server`.
+After the start-up, the language server must be fully operational.
+For an example, see `EclipseJDTLS`.
 
 ## Step 2: Language Registration
 

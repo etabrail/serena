@@ -149,7 +149,6 @@ class TestStartup:
     def _server(monkeypatch: pytest.MonkeyPatch, transport: _FakeTypeScriptTransport, indexing_timeout: float) -> TypeScriptLanguageServer:
         # the strict companion turns an unjustified wait into an error
         server = _bare_ts_server(SvelteTypeScriptServer, {"indexing_timeout": indexing_timeout})
-        server.initialize_searcher_command_available = threading.Event()
         server.server = cast(Any, transport)
         monkeypatch.setattr(server, "_create_initialize_params", dict)
         monkeypatch.setattr(server, "_activate_additional_workspaces", lambda: None)

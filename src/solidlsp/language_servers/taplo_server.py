@@ -13,7 +13,6 @@ import os
 import platform
 import shutil
 import stat
-from typing import Any
 
 from overrides import override
 
@@ -103,6 +102,8 @@ class TaploServer(SolidLanguageServer):
     Provides TOML specific instantiation of the LanguageServer class using Taplo.
     Taplo is a TOML toolkit with LSP support for validation, formatting, and schema support.
     """
+
+    _EXPECTED_SERVER_CAPABILITIES = ("documentSymbolProvider",)
 
     @staticmethod
     def _determine_log_level(line: str) -> int:
@@ -236,44 +237,6 @@ class TaploServer(SolidLanguageServer):
             },
         }
         return initialize_params
-
-    def _start_server(self) -> None:
-        """
-        Starts the Taplo Language Server and initializes it.
-        """
-
-        def register_capability_handler(params: Any) -> None:
-            return
-
-        def do_nothing(params: Any) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-
-        log.info("Starting Taplo server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request to Taplo server")
-        init_response = self.server.send.initialize(initialize_params)
-        log.debug(f"Received initialize response from Taplo: {init_response}")
-
-        # Verify document symbol support
-        capabilities = init_response.get("capabilities", {})
-        if capabilities.get("documentSymbolProvider"):
-            log.info("Taplo server supports document symbols")
-        else:
-            log.warning("Taplo server may have limited document symbol support")
-
-        self.server.notify.initialized({})
-
-        log.info("Taplo server initialization complete")
 
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:

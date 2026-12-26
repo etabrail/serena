@@ -62,6 +62,8 @@ class NixLanguageServer(SolidLanguageServer):
     Provides Nix specific instantiation of the LanguageServer class using nixd.
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "documentSymbolProvider", "referencesProvider")
+
     _HOVER_RETRY_COUNT = 5
     _HOVER_RETRY_DELAY_SECONDS = 0.1
 
@@ -480,43 +482,13 @@ class NixLanguageServer(SolidLanguageServer):
         # textDocument/diagnostic. Force the published-diagnostics path instead.
         return False
 
-    def _start_server(self):
-        """Start nixd server process"""
-        initialize_params = self._create_initialize_params()
-        nixd_settings = initialize_params.get("initializationOptions", {})
+    @override
+    def _prepare_launch(self) -> None:
+        nixd_settings = self._create_initialize_params().get("initializationOptions", {})
         if not isinstance(nixd_settings, dict):
             nixd_settings = {}
 
-        def register_capability_handler(params):
-            return
-
-        def workspace_configuration_handler(params):
+        def workspace_configuration_handler(params: dict) -> list:
             return self._get_workspace_configuration(params, nixd_settings)
 
-        def window_log_message(msg):
-            log.info(f"LSP: window/logMessage: {msg}")
-
-        def do_nothing(params):
-            return
-
-        self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_request("workspace/configuration", workspace_configuration_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-
-        log.info("Starting nixd server process")
-        self.server.start()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        init_response = self.server.send.initialize(initialize_params)
-
-        # Verify server capabilities
-        assert "textDocumentSync" in init_response["capabilities"]
-        assert "definitionProvider" in init_response["capabilities"]
-        assert "documentSymbolProvider" in init_response["capabilities"]
-        assert "referencesProvider" in init_response["capabilities"]
-
-        self.server.notify.initialized({})
-
-        # nixd server is typically ready immediately after initialization

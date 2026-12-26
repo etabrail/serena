@@ -189,17 +189,8 @@ class DartLanguageServer(SolidLanguageServer):
 
         return initialize_params
 
-    def _start_server(self) -> None:
-        """
-        Start the language server and yield when the server is ready.
-        """
-
-        def execute_client_command_handler(params: dict) -> list:
-            return []
-
-        def do_nothing(params: dict) -> None:
-            return
-
+    @override
+    def _prepare_launch(self) -> None:
         def check_analyzer_status(params: dict) -> None:
             # Legacy signal: isAnalyzing flips to False once the initial workspace scan finishes
             # (dart-lang/sdk lsp_analysis_server.dart AnalyzerStatusParams(isAnalyzing=...)).
@@ -212,28 +203,11 @@ class DartLanguageServer(SolidLanguageServer):
                 log.info("Received experimental/serverStatus with quiescent=true")
                 self.analysis_complete.set()
 
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
-        self.server.on_request("client/registerCapability", do_nothing)
-        self.server.on_notification("language/status", do_nothing)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)
-        self.server.on_notification("$/progress", do_nothing)
         self.server.on_notification("$/analyzerStatus", check_analyzer_status)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-        self.server.on_notification("language/actionableNotification", do_nothing)
         self.server.on_notification("experimental/serverStatus", check_experimental_status)
 
-        log.info("Starting dart-language-server server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-        log.debug("Sending initialize request to dart-language-server")
-        init_response = self.server.send_request("initialize", initialize_params)  # type: ignore
-        log.info(f"Received initialize response from dart-language-server: {init_response}")
-
-        self.server.notify.initialized({})
-
+    @override
+    def _complete_startup(self) -> None:
         log.info(f"Waiting up to {self._TIMEOUT_FOR_INITIAL_ANALYSIS}s for dart-language-server to finish initial analysis...")
         if self.analysis_complete.wait(timeout=self._TIMEOUT_FOR_INITIAL_ANALYSIS):
             log.info("dart-language-server initial analysis complete, server ready")

@@ -66,29 +66,6 @@ class WolframLanguageServer(SolidLanguageServer):
             },
         }
 
-    def _start_server(self) -> None:
-        def do_nothing(params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"Wolfram LSP: window/logMessage: {msg}")
-
-        self.server.on_request("client/registerCapability", do_nothing)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-
-        log.info("Starting Wolfram LSPServer process")
-        self.server.start()
-
-        initialize_params = self._create_initialize_params()
-        init_response = self.server.send.initialize(initialize_params)
-
-        log.info(f"Wolfram LSP capabilities: {list(init_response.get('capabilities', {}).keys())}")
-
-        self.server.notify.initialized({})
-        log.info("Wolfram LSPServer initialized and ready.")
-
 
 def _find_wolfram_kernel() -> str:
     """Find the WolframKernel executable via WOLFRAM_PATH, the system PATH, or common install locations."""

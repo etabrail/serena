@@ -23,7 +23,7 @@ from solidlsp.ls import (
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_types import Hover
-from solidlsp.lsp_protocol_handler.lsp_types import DiagnosticSeverity
+from solidlsp.lsp_protocol_handler.lsp_types import DiagnosticSeverity, InitializeResult
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
@@ -289,13 +289,7 @@ class HaxeLanguageServer(SolidLanguageServer):
         return []
 
     @override
-    def _start_server(self) -> None:
-        """Start the Haxe Language Server and wait for initial compilation.
-
-        Uses textDocument/publishDiagnostics as the primary compilation-complete signal
-        and $/progress tokens as a secondary signal.
-        """
-
+    def _prepare_launch(self) -> None:
         def diagnostics_handler(params: dict) -> None:
             """Signal compilation complete when diagnostics arrive.
             Defers if progress tokens are still active to avoid a race condition.
@@ -317,13 +311,6 @@ class HaxeLanguageServer(SolidLanguageServer):
                         "Haxe LSP: diagnostics received but %d progress tokens still active — deferring",
                         len(self._active_progress_tokens),
                     )
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
-        def register_capability_handler(params: dict) -> None:
-            # Haxe LS sends this but we don't need dynamic capability registration.
-            return
 
         def work_done_progress_create(params: dict) -> dict:
             """Handle window/workDoneProgress/create — clear compilation event until tokens finish."""
@@ -358,22 +345,18 @@ class HaxeLanguageServer(SolidLanguageServer):
                     if not self._active_progress_tokens:
                         self._server_ready.set()
 
-        self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_request("window/workDoneProgress/create", work_done_progress_create)
-        self.server.on_notification("window/logMessage", window_log_message)
         self.server.on_notification("$/progress", progress_handler)
         self.server.on_notification("textDocument/publishDiagnostics", diagnostics_handler)
 
-        log.info("Starting Haxe server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        self.server.send.initialize(initialize_params)
+    @override
+    def _process_initialize_response(self, init_response: InitializeResult) -> None:
+        super()._process_initialize_response(init_response)
 
         self._server_ready.clear()
-        self.server.notify.initialized({})
 
+    @override
+    def _complete_startup(self) -> None:
         # LS doesn't properly initialise without a workspace_did_change_configuration notification here.
         config_settings: dict = {}
         haxe_path = self._custom_settings.get("haxePath")

@@ -275,16 +275,6 @@ class SolidityLanguageServer(SolidLanguageServer):
 
     def _start_server(self) -> None:
         """Start the Solidity language server and wait for project indexing to finish."""
-
-        def do_nothing(params: Any) -> None:
-            return
-
-        def register_capability_handler(params: Any) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
         # Count non-ignored .sol files in the project to know when indexing is complete.
         sol_files: list[str] = []
         visited_dirs: set[str] = set()
@@ -328,10 +318,6 @@ class SolidityLanguageServer(SolidLanguageServer):
             log.debug(f"Solidity LSP: validation job finished: {params}")
             self._validation_completed.set()
 
-        self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
         self.server.on_notification("custom/file-indexed", on_file_indexed)
         self.server.on_notification("custom/validation-job-status", on_validation_job_status)
 

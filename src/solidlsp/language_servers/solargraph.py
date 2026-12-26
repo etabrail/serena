@@ -4,7 +4,6 @@ Contains various configurations and settings specific to Ruby.
 """
 # SPDX-License-Identifier: MIT
 
-import json
 import logging
 import os
 import re
@@ -16,6 +15,7 @@ from overrides import override
 
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
+from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.subprocess_util import subprocess_run
@@ -28,6 +28,8 @@ class Solargraph(SolidLanguageServer):
     Provides Ruby specific instantiation of the LanguageServer class using Solargraph.
     Contains various configurations and settings specific to Ruby.
     """
+
+    _REQUIRED_SERVER_CAPABILITIES = ("completionProvider",)
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
@@ -43,9 +45,6 @@ class Solargraph(SolidLanguageServer):
             solidlsp_settings,
         )
         self.analysis_complete = threading.Event()
-        self.service_ready_event = threading.Event()
-        self.initialize_searcher_command_available = threading.Event()
-        self.resolve_main_method_available = threading.Event()
 
         # Set timeout for Solargraph requests - Bundler environments may need more time
         self.set_request_timeout(120.0)  # 120 seconds for initialization and requests
@@ -287,58 +286,28 @@ class Solargraph(SolidLanguageServer):
         }
         return initialize_params
 
-    def _start_server(self) -> None:
-        """
-        Starts the Solargraph Language Server for Ruby
-        """
-
-        def register_capability_handler(params: dict) -> None:
-            assert "registrations" in params
-            for registration in params["registrations"]:
-                if registration["method"] == "workspace/executeCommand":
-                    self.initialize_searcher_command_available.set()
-                    self.resolve_main_method_available.set()
-            return
-
+    @override
+    def _prepare_launch(self) -> None:
         def lang_status_handler(params: dict) -> None:
             log.info(f"LSP: language/status: {params}")
             if params.get("type") == "ServiceReady" and params.get("message") == "Service is ready.":
                 log.info("Solargraph service is ready.")
                 self.analysis_complete.set()
 
-        def execute_client_command_handler(params: dict) -> list:
-            return []
-
-        def do_nothing(params: dict) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
-        self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_notification("language/status", lang_status_handler)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-        self.server.on_notification("language/actionableNotification", do_nothing)
 
-        log.info("Starting solargraph server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
+    @override
+    def _process_initialize_response(self, init_response: InitializeResult) -> None:
+        super()._process_initialize_response(init_response)
 
-        log.info("Sending initialize request from LSP client to LSP server and awaiting response")
-        log.info(f"Sending init params: {json.dumps(initialize_params, indent=4)}")
-        init_response = self.server.send.initialize(initialize_params)
-        log.info(f"Received init response: {init_response}")
         assert init_response["capabilities"]["textDocumentSync"] == 2
-        assert "completionProvider" in init_response["capabilities"]
         assert init_response["capabilities"]["completionProvider"] == {
             "resolveProvider": True,
             "triggerCharacters": [".", ":", "@"],
         }
-        self.server.notify.initialized({})
 
+    @override
+    def _complete_startup(self) -> None:
         # Wait for Solargraph to complete its initial workspace analysis
         # This prevents issues by ensuring background tasks finish
         log.info("Waiting for Solargraph to complete initial workspace analysis...")

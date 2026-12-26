@@ -193,7 +193,6 @@ class TypeScriptLanguageServer(SolidLanguageServer):
             solidlsp_settings,
         )
         self.server_ready = threading.Event()
-        self.initialize_searcher_command_available = threading.Event()
 
         # tracking asynchronous diagnostics publication
         self._published_diagnostics_timeout = 5.0
@@ -315,6 +314,11 @@ class TypeScriptLanguageServer(SolidLanguageServer):
             timeout,
             self.describe_indexing_state(),
         )
+
+    @override
+    def _process_initialize_response(self, init_response: InitializeResult) -> None:
+        super()._process_initialize_response(init_response)
+        self._verify_initialize_response(init_response)
 
     def _verify_initialize_response(self, init_response: InitializeResult) -> None:
         capabilities = init_response["capabilities"]
@@ -492,47 +496,18 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         }
         return initialize_params
 
-    def _start_server(self) -> None:
-        """
-        Starts the TypeScript Language Server, waits for the server to be ready and yields the LanguageServer instance.
-
-        Usage:
-        ```
-        async with lsp.start_server():
-            # LanguageServer has been initialized and ready to serve requests
-            await lsp.request_definition(...)
-            await lsp.request_references(...)
-            # Shutdown the LanguageServer on exit from scope
-        # LanguageServer has been shutdown
-        ```
-        """
+    @override
+    def _prepare_launch(self) -> None:
         # reset the state to that of a server which has not reported anything yet (in particular, no active indexing)
         self._crash_message = None
         self.server_ready.clear()
-        self.initialize_searcher_command_available.clear()
         with self._progress_lock:
             self._active_progress_tokens.clear()
             self._indexing_complete.set()
 
-        def register_capability_handler(params: dict) -> None:
-            assert "registrations" in params
-            for registration in params["registrations"]:
-                if registration["method"] == "workspace/executeCommand":
-                    self.initialize_searcher_command_available.set()
-                    # TypeScript doesn't have a direct equivalent to resolve_main_method
-                    # You might want to set a different flag or remove this line
-                    # self.resolve_main_method_available.set()
-            return
-
-        def execute_client_command_handler(params: dict) -> list:
-            return []
-
         def configuration_handler(params: dict) -> list:
             items = params.get("items", [])
             return [{} for _ in items]
-
-        def do_nothing(params: dict) -> None:
-            return
 
         def window_log_message(msg: dict) -> None:
             log.info(f"LSP: window/logMessage: {msg}")
@@ -596,26 +571,14 @@ class TypeScriptLanguageServer(SolidLanguageServer):
                     if not self._active_progress_tokens:
                         self._indexing_complete.set()
 
-        self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_request("workspace/configuration", configuration_handler)
         self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)
         self.server.on_request("window/workDoneProgress/create", work_done_progress_create)
         self.server.on_notification("$/progress", progress_handler)
         self.server.on_notification("$/typescriptVersion", handle_typescript_version)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
 
-        log.info("Starting TypeScript server process")
-        self.server.start()
-        initialize_params = self._create_initialize_params()
-
-        log.info(
-            "Sending initialize request from LSP client to LSP server and awaiting response",
-        )
-        init_response = self.server.send.initialize(initialize_params)
-        self._verify_initialize_response(init_response)
-
-        self.server.notify.initialized({})
+    @override
+    def _complete_startup(self) -> None:
         self._wait_for_server_ready()
 
         # Wait for any async project loading to complete.

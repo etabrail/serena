@@ -26,6 +26,8 @@ class FatouLanguageServer(SolidLanguageServer):
     - ``indexing_timeout``: Seconds to wait for the initial workspace index.
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("documentSymbolProvider", "definitionProvider", "referencesProvider")
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         self._indexing_complete = threading.Event()
         super().__init__(config, repository_root_path, None, "julia", solidlsp_settings)
@@ -75,7 +77,8 @@ class FatouLanguageServer(SolidLanguageServer):
             },
         }
 
-    def _start_server(self) -> None:
+    @override
+    def _prepare_launch(self) -> None:
         def do_nothing(_params: object) -> None:
             return
 
@@ -89,26 +92,9 @@ class FatouLanguageServer(SolidLanguageServer):
             if value.get("kind") == "end":
                 self._indexing_complete.set()
 
-        def window_log_message(params: dict) -> None:
-            log.info("Fatou: %s", params.get("message", ""))
-
-        self.server.on_request("client/registerCapability", do_nothing)
         self.server.on_request("workspace/diagnostic/refresh", do_nothing)
         self.server.on_request("window/workDoneProgress/create", work_done_progress_create)
-        self.server.on_notification("window/logMessage", window_log_message)
         self.server.on_notification("$/progress", progress)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
-
-        log.info("Starting Fatou language server process")
-        self.server.start()
-        init_response = self.server.send.initialize(self._create_initialize_params())
-
-        capabilities = init_response["capabilities"]
-        assert "documentSymbolProvider" in capabilities
-        assert "definitionProvider" in capabilities
-        assert "referencesProvider" in capabilities
-
-        self.server.notify.initialized({})
 
     @override
     def _wait_for_cross_file_references_if_needed(self) -> None:

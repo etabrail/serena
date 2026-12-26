@@ -24,6 +24,8 @@ class JuliaLanguageServer(SolidLanguageServer):
     Language server implementation for Julia using LanguageServer.jl.
     """
 
+    _REQUIRED_SERVER_CAPABILITIES = ("definitionProvider", "referencesProvider", "documentSymbolProvider")
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         julia_executable = self._setup_runtime_dependency()  # PASS LOGGER
         julia_code = "using LanguageServer; runserver()"
@@ -163,15 +165,8 @@ class JuliaLanguageServer(SolidLanguageServer):
         }
         return initialize_params
 
-    def _start_server(self) -> None:
-        """Start the LanguageServer.jl server process."""
-
-        def do_nothing(params: Any) -> None:
-            return
-
-        def window_log_message(msg: dict) -> None:
-            log.info(f"LSP: window/logMessage: {msg}")
-
+    @override
+    def _prepare_launch(self) -> None:
         def workspace_configuration(params: dict) -> list[Any]:
             """
             Respond to LanguageServer.jl's workspace/configuration pull request.
@@ -185,26 +180,10 @@ class JuliaLanguageServer(SolidLanguageServer):
             return [None for _ in items]
 
         self.server.on_request("workspace/configuration", workspace_configuration)
-        self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
 
-        log.info("Starting LanguageServer.jl server process")
-        self.server.start()
-
-        initialize_params = self._create_initialize_params()
-        log.info("Sending initialize request to Julia Language Server")
-
-        init_response = self.server.send.initialize(initialize_params)
-        assert "definitionProvider" in init_response["capabilities"]
-        assert "referencesProvider" in init_response["capabilities"]
-        assert "documentSymbolProvider" in init_response["capabilities"]
-
-        self.server.notify.initialized({})
-
+    @override
+    def _complete_startup(self) -> None:
         # nudge the server to pull config: LanguageServer.jl only invokes request_julia_config
         # from its workspace/didChangeConfiguration handler, so without this notification the
         # server never asks us for julia.lint.run and runlinter stays disabled (no diagnostics).
         self.server.notify.workspace_did_change_configuration({"settings": {}})
-
-        log.info("Julia Language Server is initialized and ready.")
