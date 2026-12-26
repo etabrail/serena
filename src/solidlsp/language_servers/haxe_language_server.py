@@ -142,40 +142,39 @@ class HaxeLanguageServer(SolidLanguageServer):
             try:
                 download_url = f"https://open-vsx.org/api/nadako/vshaxe/{version}/file/nadako.vshaxe-{version}.vsix"
                 log.info("Downloading Haxe Language Server v%s from Open VSX...", version)
-                vsix_path = os.path.join(tempfile.gettempdir(), "vshaxe.vsix")
-                urllib.request.urlretrieve(download_url, vsix_path)
+                with tempfile.TemporaryDirectory(prefix="solidlsp_haxe_") as tmp_dir:
+                    vsix_path = os.path.join(tmp_dir, "vshaxe.vsix")
+                    urllib.request.urlretrieve(download_url, vsix_path)
 
-                # Verify SHA256 checksum only when the resolved version is one of our pinned ones (INITIAL or current DEFAULT)
-                expected_sha = _vshaxe_sha(version)
-                if expected_sha is not None:
-                    sha256 = hashlib.sha256()
-                    with open(vsix_path, "rb") as f:
-                        for chunk in iter(lambda: f.read(8192), b""):
-                            sha256.update(chunk)
-                    if sha256.hexdigest().lower() != expected_sha:
-                        os.remove(vsix_path)
-                        raise RuntimeError(
-                            f"SHA256 checksum mismatch for vshaxe VSIX. Expected {expected_sha}, "
-                            f"got {sha256.hexdigest()}. The file may be corrupted or tampered with."
-                        )
-                    log.info("SHA256 checksum verified")
-                else:
-                    log.info("Using custom version %s — skipping SHA256 verification", version)
+                    # Verify SHA256 checksum only when the resolved version is one of our pinned ones (INITIAL or current DEFAULT)
+                    expected_sha = _vshaxe_sha(version)
+                    if expected_sha is not None:
+                        sha256 = hashlib.sha256()
+                        with open(vsix_path, "rb") as f:
+                            for chunk in iter(lambda: f.read(8192), b""):
+                                sha256.update(chunk)
+                        if sha256.hexdigest().lower() != expected_sha:
+                            raise RuntimeError(
+                                f"SHA256 checksum mismatch for vshaxe VSIX. Expected {expected_sha}, "
+                                f"got {sha256.hexdigest()}. The file may be corrupted or tampered with."
+                            )
+                        log.info("SHA256 checksum verified")
+                    else:
+                        log.info("Using custom version %s — skipping SHA256 verification", version)
 
-                # VSIX files are ZIP archives — extract bin/ contents
-                bin_dir = os.path.join(target_dir, "bin")
-                os.makedirs(bin_dir, exist_ok=True)
-                with zipfile.ZipFile(vsix_path, "r") as zf:
-                    for entry in zf.namelist():
-                        if "/bin/" in entry:
+                    # VSIX files are ZIP archives — extract bin/ contents
+                    bin_dir = os.path.join(target_dir, "bin")
+                    os.makedirs(bin_dir, exist_ok=True)
+                    with zipfile.ZipFile(vsix_path, "r") as zf:
+                        for entry in zf.namelist():
+                            if entry.endswith("/") or "/bin/" not in entry:
+                                continue
                             filename = entry.split("/bin/", 1)[-1]
                             if filename and ".." not in filename:
                                 dest_path = os.path.join(bin_dir, filename)
                                 os.makedirs(os.path.dirname(dest_path), exist_ok=True)
                                 with zf.open(entry) as src, open(dest_path, "wb") as dst:
                                     dst.write(src.read())
-
-                os.remove(vsix_path)
 
                 server_js_path = os.path.join(bin_dir, "server.js")
                 if os.path.exists(server_js_path):
@@ -400,7 +399,9 @@ class HaxeLanguageServer(SolidLanguageServer):
         """
         try:
             return super().request_hover(relative_file_path, line, column, file_buffer=file_buffer)
-        except SolidLSPException:
+        except SolidLSPException as e:
+            if e.is_language_server_terminated():
+                raise
             log.warning("Hover request failed for %s:%d:%d", relative_file_path, line, column, exc_info=True)
             return None
 

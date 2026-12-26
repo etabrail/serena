@@ -1478,7 +1478,7 @@ class Dashboard {
                 self.$logContainer.empty();
 
                 // Update max_idx
-                self.currentMaxIdx = response.max_idx || -1;
+                self.currentMaxIdx = response.max_idx ?? -1;
 
                 // Display each log message
                 if (response.messages && response.messages.length > 0) {
@@ -1533,7 +1533,7 @@ class Dashboard {
                     });
 
                     // Update max_idx
-                    self.currentMaxIdx = response.max_idx || self.currentMaxIdx;
+                    self.currentMaxIdx = response.max_idx ?? self.currentMaxIdx;
 
                     self.updateLogButtons(true);
 
@@ -1543,7 +1543,7 @@ class Dashboard {
                     }
                 } else {
                     // Update max_idx even if no new messages
-                    self.currentMaxIdx = response.max_idx || self.currentMaxIdx;
+                    self.currentMaxIdx = response.max_idx ?? self.currentMaxIdx;
                 }
 
                 // Update window title with active project
@@ -2157,6 +2157,8 @@ class Dashboard {
 
     openEditMemoryModal(memoryName) {
         const self = this;
+        const requestSeq = (this._editMemoryRequestSeq || 0) + 1;
+        this._editMemoryRequestSeq = requestSeq;
         this.currentMemoryName = memoryName;
         this.memoryContentDirty = false;
 
@@ -2168,6 +2170,9 @@ class Dashboard {
             url: '/get_memory', type: 'POST', contentType: 'application/json', data: JSON.stringify({
                 memory_name: memoryName
             }), success: function (response) {
+                if (self._editMemoryRequestSeq !== requestSeq || self.currentMemoryName !== memoryName) {
+                    return;
+                }
                 if (response.status === 'error') {
                     alert('Error: ' + response.message);
                     return;
@@ -2177,6 +2182,9 @@ class Dashboard {
                 self.memoryContentDirty = false;
                 self.$editMemoryModal.fadeIn(200);
             }, error: function (xhr, status, error) {
+                if (self._editMemoryRequestSeq !== requestSeq) {
+                    return;
+                }
                 console.error('Error loading memory:', error);
                 alert('Error loading memory: ' + (xhr.responseJSON ? xhr.responseJSON.message : error));
             }
@@ -2281,6 +2289,24 @@ class Dashboard {
                     self.cancelMemoryRename();
                     // Reload config to reflect the rename in the memory list
                     self.loadConfigOverview();
+                    // Refresh displayed content when clean so propagated mem: rewrites are not clobbered on Save
+                    if (!self.memoryContentDirty) {
+                        const refreshSeq = (self._editMemoryRequestSeq || 0) + 1;
+                        self._editMemoryRequestSeq = refreshSeq;
+                        $.ajax({
+                            url: '/get_memory', type: 'POST', contentType: 'application/json', data: JSON.stringify({
+                                memory_name: newName
+                            }), success: function (memResp) {
+                                if (self._editMemoryRequestSeq !== refreshSeq || self.currentMemoryName !== newName || self.memoryContentDirty) {
+                                    return;
+                                }
+                                if (memResp.status !== 'error' && typeof memResp.content === 'string') {
+                                    self.originalMemoryContent = memResp.content;
+                                    self.$editMemoryContent.val(memResp.content);
+                                }
+                            }
+                        });
+                    }
                 } else {
                     alert('Error: ' + response.message);
                     self.$editMemoryRenameInput.focus();

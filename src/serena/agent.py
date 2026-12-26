@@ -1653,26 +1653,44 @@ class SerenaAgent:
             previous_project.shutdown()
 
         with self._prompt_lock:
-            if desired_backend != self._language_backend:
-                log.info(
-                    f"Switching language backend from {self._language_backend} to {desired_backend} for project '{project.project_name}'"
-                )
-                self._language_backend = desired_backend
-            project.prepare_for_activation()
-            self._active_project = project
-            project.set_agent(self)
+            missing = object()
+            previous_backend = self._language_backend
+            previous_state = {
+                name: getattr(self, name, missing)
+                for name in ("_active_modes", "_project_prompt_status", "_active_tools", "_repl", "_prompt_params")
+            }
+            try:
+                if desired_backend != self._language_backend:
+                    log.info(
+                        f"Switching language backend from {self._language_backend} to {desired_backend} for project '{project.project_name}'"
+                    )
+                    self._language_backend = desired_backend
+                project.prepare_for_activation()
+                self._active_project = project
+                project.set_agent(self)
 
-            if update_active_modes:
-                active_mode_names_before = set(self._active_modes.get_mode_names())
-                self._update_active_modes()
-                newly_activated_mode_names = set(self._active_modes.get_mode_names()) - active_mode_names_before
-            else:
-                newly_activated_mode_names = None
+                if update_active_modes:
+                    active_mode_names_before = set(self._active_modes.get_mode_names())
+                    self._update_active_modes()
+                    newly_activated_mode_names = set(self._active_modes.get_mode_names()) - active_mode_names_before
+                else:
+                    newly_activated_mode_names = None
 
-            self._project_prompt_status = ProjectPromptProvisionStatus(newly_activated_mode_names=newly_activated_mode_names)
+                self._project_prompt_status = ProjectPromptProvisionStatus(newly_activated_mode_names=newly_activated_mode_names)
 
-            if update_active_tools:
-                self._update_active_tools()
+                if update_active_tools:
+                    self._update_active_tools()
+            except BaseException:
+                self._language_backend = previous_backend
+                for name, value in previous_state.items():
+                    if value is missing:
+                        if name in self.__dict__:
+                            delattr(self, name)
+                    else:
+                        setattr(self, name, value)
+                self._active_project = None
+                project.set_agent(None)
+                raise
 
         def init_project_services() -> None:
             with self._prompt_lock:
@@ -1868,11 +1886,14 @@ class SerenaAgent:
     def remove_language_server(self, ls_id: LanguageServerIdLike) -> None:
         """
         Removes a language server from the active project, shutting down the respective server and updating the project configuration.
-        The removal is scheduled via the agent's task executor and executed asynchronously.
+        The removal is scheduled via the agent's task executor and executed synchronously, i.e. the method returns
+        when the removal is complete and propagates any persistence or shutdown errors.
 
         :param ls_id: the language to remove
         """
-        self.issue_task(lambda: self.get_active_project_or_raise().remove_language_server(ls_id), name=f"RemoveLanguage:{ls_id.get_key()}")
+        self.execute_task(
+            lambda: self.get_active_project_or_raise().remove_language_server(ls_id), name=f"RemoveLanguage:{ls_id.get_key()}"
+        )
 
     def get_tool(self, tool_class: type[TTool]) -> TTool:
         return cast(TTool, self._all_tools[tool_class])

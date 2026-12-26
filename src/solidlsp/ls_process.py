@@ -544,9 +544,11 @@ class LanguageServerInterface(ABC):
         """
         self._send_payload(make_error_response(request_id, err))
 
-    def _mark_transport_closed_and_cancel(self, exception: Exception) -> None:
+    def _mark_transport_closed_and_cancel(self, exception: Exception, *, expected_generation: int | None = None) -> None:
         """Atomically mark the transport closed and fail all pending requests under the response lock."""
         with self._response_handlers_lock:
+            if expected_generation is not None and self._session_generation != expected_generation:
+                return
             self._transport_closed = True
             log.info("Cancelling %d pending language server requests", len(self._pending_requests))
             for request in self._pending_requests.values():
@@ -950,18 +952,16 @@ class StdioLanguageServer(LanguageServerInterface):
             self._safely_close_pipe(stdout)
         log.info("Language server stdout reader thread has terminated")
         with self._response_handlers_lock:
-            is_current_session = self._session_generation == session_generation
-        if not is_current_session:
-            return
-        if not self._is_stopping:
-            if exception is None:
-                exception = LanguageServerTerminatedException("Language server stdout read process terminated unexpectedly", self.ls_id)
-            log.error(str(exception))
-            self._mark_transport_closed_and_cancel(exception)
-        else:
-            with self._response_handlers_lock:
-                if self._session_generation == session_generation:
-                    self._transport_closed = True
+            if self._session_generation != session_generation:
+                return
+            is_stopping = self._is_stopping
+            if is_stopping:
+                self._transport_closed = True
+                return
+        if exception is None:
+            exception = LanguageServerTerminatedException("Language server stdout read process terminated unexpectedly", self.ls_id)
+        log.error(str(exception))
+        self._mark_transport_closed_and_cancel(exception, expected_generation=session_generation)
 
     def _read_ls_process_stderr(self, process: ManagedSubprocess[bytes] | None = None) -> None:
         """
@@ -993,14 +993,18 @@ class StdioLanguageServer(LanguageServerInterface):
             log.info("Language server stderr reader thread has terminated")
 
     def _send_payload(self, payload: StringDict) -> None:
-        # Read the process and its stdin once: `_stop` closes stdin, waits for the process to
-        # terminate and only then nulls `_process`, so a second read could see a different state
-        # than the one that was checked.
+        # Read the session generation, process, and stdin once: `_stop` closes stdin, waits for the
+        # process to terminate and only then nulls `_process`, so a second read could see a different
+        # session than the one that was checked.
+        session_generation = self._session_generation
         process = self._process
         stdin = process.stdin if process else None
         if not stdin or self._transport_closed:
             if "id" in payload and "method" in payload:
-                self._mark_transport_closed_and_cancel(LanguageServerTerminatedException("Stdio server is not running", self.ls_id))
+                self._mark_transport_closed_and_cancel(
+                    LanguageServerTerminatedException("Stdio server is not running", self.ls_id),
+                    expected_generation=session_generation,
+                )
             return
         self._trace("solidlsp", "ls", payload)
         msg = create_message(payload)
@@ -1017,7 +1021,10 @@ class StdioLanguageServer(LanguageServerInterface):
                 # stranding the just-registered request until its timeout (#2004).
                 # Mirrors TCPLanguageServer.
                 log.error(f"Failed to write to stdin: {e}")
-                self._mark_transport_closed_and_cancel(LanguageServerTerminatedException("Stdio send error", self.ls_id, cause=e))
+                self._mark_transport_closed_and_cancel(
+                    LanguageServerTerminatedException("Stdio send error", self.ls_id, cause=e),
+                    expected_generation=session_generation,
+                )
                 return
 
 
@@ -1123,10 +1130,14 @@ class TCPLanguageServer(LanguageServerInterface):
                 pass
 
     def _send_payload(self, payload: StringDict) -> None:
+        session_generation = self._session_generation
         sock = self._sock
         if sock is None or self._transport_closed:
             if "id" in payload and "method" in payload:
-                self._mark_transport_closed_and_cancel(LanguageServerTerminatedException("TCP server is not connected", self.ls_id))
+                self._mark_transport_closed_and_cancel(
+                    LanguageServerTerminatedException("TCP server is not connected", self.ls_id),
+                    expected_generation=session_generation,
+                )
             return
         self._trace("solidlsp", "ls", payload)
         data = b"".join(create_message(payload))
@@ -1146,7 +1157,10 @@ class TCPLanguageServer(LanguageServerInterface):
                     sock.close()
                 except Exception:
                     pass
-                self._mark_transport_closed_and_cancel(LanguageServerTerminatedException("TCP send error", self.ls_id, cause=e))
+                self._mark_transport_closed_and_cancel(
+                    LanguageServerTerminatedException("TCP send error", self.ls_id, cause=e),
+                    expected_generation=session_generation,
+                )
 
     def _read_loop(
         self,
@@ -1217,15 +1231,13 @@ class TCPLanguageServer(LanguageServerInterface):
                     pass
         log.info("TCP language server read loop has terminated")
         with self._response_handlers_lock:
-            is_current_session = self._session_generation == session_generation
-        if not is_current_session:
-            return
-        if not self._is_stopping:
-            if exception is None:
-                exception = LanguageServerTerminatedException("TCP language server read loop terminated unexpectedly", self.ls_id)
-            log.error(str(exception))
-            self._mark_transport_closed_and_cancel(exception)
-        else:
-            with self._response_handlers_lock:
-                if self._session_generation == session_generation:
-                    self._transport_closed = True
+            if self._session_generation != session_generation:
+                return
+            is_stopping = self._is_stopping
+            if is_stopping:
+                self._transport_closed = True
+                return
+        if exception is None:
+            exception = LanguageServerTerminatedException("TCP language server read loop terminated unexpectedly", self.ls_id)
+        log.error(str(exception))
+        self._mark_transport_closed_and_cancel(exception, expected_generation=session_generation)

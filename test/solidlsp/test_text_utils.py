@@ -199,13 +199,17 @@ class TestTextUtils:
         assert new_text == "x\r\ny"
         assert (line, col) == (1, 0)
 
-    def test_insert_position_inside_newline_sequence_splits_it(self) -> None:
-        r"""Inserting between the "\r" and the "\n" of a "\r\n" splits it into two newline
-        sequences, adding a line. The position must again come from the resulting text.
+    def test_insert_position_clamps_before_crlf_without_splitting_it(self) -> None:
+        r"""An out-of-range column clamps to the line content end before "\r\n" rather than
+        splitting the CRLF terminator or spilling onto the following line.
         """
         new_text, line, col = TextUtils.insert_text_at_position("\r\n", 0, 1, "Z")
-        assert new_text == "\rZ\n"
-        assert (line, col) == (1, 1)
+        assert new_text == "Z\r\n"
+        assert (line, col) == (0, 1)
+
+        multi_text, multi_line, multi_col = TextUtils.insert_text_at_position("ab\r\ncd\r\n", 0, 10, "Z")
+        assert multi_text == "abZ\r\ncd\r\n"
+        assert (multi_line, multi_col) == (0, 3)
 
     def test_insert_at_column_beyond_text_appends(self) -> None:
         """A column past the end of the text appends and reports the true end position.

@@ -42,7 +42,7 @@ class JediServer(SolidLanguageServer):
 
     @override
     def _document_symbols_cache_fingerprint(self) -> Hashable | None:
-        build_document_symbols_version = 1
+        build_document_symbols_version = 2
         return build_document_symbols_version
 
     @override
@@ -85,9 +85,11 @@ class JediServer(SolidLanguageServer):
         :return: a mapping from the position of the name of each decorated function or class to the position of
             the `@` of its first decorator, both as 0-based (line, character) tuples; empty if the source is invalid
         """
+        has_bom = source.startswith("\ufeff")
+        clean_source = source[1:] if has_bom else source
         try:
-            tree = ast.parse(source)
-            tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+            tree = ast.parse(clean_source)
+            tokens = list(tokenize.generate_tokens(io.StringIO(clean_source).readline))
         except (SyntaxError, ValueError, tokenize.TokenError):
             return {}
         token_starts = [token.start for token in tokens]
@@ -108,7 +110,9 @@ class JediServer(SolidLanguageServer):
                 name_index += 1
             name_line, name_character = token_starts[name_index + 1]
             at_line, at_character = token_starts[at_index]
-            result[name_line - 1, name_character] = (at_line - 1, at_character)
+            name_col = name_character + (1 if has_bom and name_line == 1 else 0)
+            at_col = at_character + (1 if has_bom and at_line == 1 else 0)
+            result[name_line - 1, name_col] = (at_line - 1, at_col)
         return result
 
     @override

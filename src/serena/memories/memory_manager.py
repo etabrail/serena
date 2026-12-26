@@ -197,8 +197,10 @@ class MemoryManager:
         ref_old = self._add_reference_prefix(old_name)
         ref_new = self._add_reference_prefix(new_name)
 
-        # build a pattern that anchors the reference on both sides so it cannot be embedded inside a longer name
-        pattern = rf"(?<!{name_char}){re.escape(ref_old)}(?!{name_char})"
+        # build a pattern that anchors the reference on both sides so it cannot be embedded inside a longer
+        # or dotted name (e.g. mem:v1 must not match inside mem:v1.2), while trailing sentence punctuation
+        # ("See mem:v1.") and a trailing ".md" file suffix ("mem:v1.md") still end the name.
+        pattern = rf"(?<!{name_char})(?<!\.){re.escape(ref_old)}(?!{name_char}|\.(?!md\b){name_char})"
 
         # use a callable replacement to avoid backreference interpretation of characters in ref_new
         return re.subn(pattern, lambda _m: ref_new, content)
@@ -387,6 +389,14 @@ class MemoryManager:
             return result
         for md_file in self._iter_memory_files(search_dir, follow_symlinks=follow_symlinks):
             rel = str(md_file.relative_to(base_dir).with_suffix("")).replace(os.sep, "/")
+            if not prefix and (rel == self.GLOBAL_TOPIC or rel.startswith(self.GLOBAL_TOPIC + "/")):
+                log.warning(
+                    "Skipping project memory %r at %s because '%s' is reserved for global memories.",
+                    rel,
+                    md_file,
+                    self.GLOBAL_TOPIC,
+                )
+                continue
             memory_name = prefix + rel
             if self._is_ignored_memory(memory_name):
                 continue
@@ -420,12 +430,13 @@ class MemoryManager:
         memories: MemoryManager.MemoriesList
 
         if topic:
-            if self._is_global(topic):
-                topic_parts = topic.split("/")
+            clean_topic = topic.replace("\\", "/").strip("/")
+            if self._is_global(clean_topic):
+                topic_parts = clean_topic.split("/")
                 subtopic = "/".join(topic_parts[1:])
                 memories = self.list_global_memories(subtopic=subtopic)
             else:
-                memories = self.list_project_memories(topic=topic)
+                memories = self.list_project_memories(topic=clean_topic)
         else:
             memories = self.list_project_memories()
             memories.extend(self.list_global_memories())
@@ -652,10 +663,20 @@ class MemoryManager:
             dedup_targets.append((memory_name, mem_path, is_old_file))
         dedup_targets.sort(key=lambda item: item[0])
 
+        canonical_old_name = next((name for name, _p, is_old in dedup_targets if is_old), sanitized_old)
+        old_names_to_rewrite: list[str] = []
+        for candidate_old in (canonical_old_name, sanitized_old, old_name):
+            if candidate_old and candidate_old not in old_names_to_rewrite:
+                old_names_to_rewrite.append(candidate_old)
+
         planned_updates: list[tuple[str, str, str, int]] = []
         for memory_name, _mem_path, is_old_file in dedup_targets:
             content = self.load_memory(memory_name)
-            updated_content, n_replacements = self.rename_references_to_memory(content, old_name, new_name)
+            updated_content = content
+            n_replacements = 0
+            for candidate_old in old_names_to_rewrite:
+                updated_content, count = self.rename_references_to_memory(updated_content, candidate_old, sanitized_new)
+                n_replacements += count
             if n_replacements > 0:
                 target_name = sanitized_new if is_old_file else memory_name
                 planned_updates.append((target_name, content, updated_content, n_replacements))

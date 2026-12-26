@@ -11,6 +11,7 @@ import os
 import pathlib
 import shutil
 from collections.abc import Sequence
+from contextlib import nullcontext
 from typing import Any, cast
 
 from overrides import override
@@ -25,6 +26,7 @@ from solidlsp.language_servers.typescript_language_server import TypeScriptLangu
 from solidlsp.ls import (
     CallHierarchyEdge,
     CodeActionItem,
+    DefinitionLocationsResult,
     DocumentSymbols,
     LanguageServerDependencyProvider,
     LanguageServerDependencyProviderSinglePath,
@@ -348,8 +350,10 @@ class SvelteLanguageServer(SolidLanguageServer):
                     continue
                 try:
                     relative = os.path.relpath(full_path, repo_root)
-                    if not self.is_ignored_path(relative):
-                        svelte_files.append(relative)
+                    if "is_ignored_path" in self.__dict__ or getattr(self, "_ignore_spec", None) is not None:
+                        if self.is_ignored_path(relative, root_path=repo_root):
+                            continue
+                    svelte_files.append(relative)
                 except Exception as exc:
                     log.debug("Error processing svelte file %s: %s", full_path, exc)
         return svelte_files
@@ -384,9 +388,10 @@ class SvelteLanguageServer(SolidLanguageServer):
 
         failed_svelte_files = []
         first_open_error: Exception | None = None
+        ensure_res = getattr(self._ts_server, "_ensure_reservation_state", None)
+        res_lock = ensure_res()[1] if callable(ensure_res) else nullcontext()
         for svelte_file in svelte_files:
             try:
-                _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ts_server._ensure_reservation_state()
                 with self._ts_server.open_file(svelte_file) as file_buffer:
                     with res_lock:
                         file_buffer.ref_count += 1
@@ -421,16 +426,24 @@ class SvelteLanguageServer(SolidLanguageServer):
     def _cleanup_indexed_svelte_files(self) -> None:
         """Decrement ref-counts for all .svelte files opened during indexing."""
         if not self._indexed_svelte_file_uris or self._ts_server is None:
+            self._indexed_svelte_file_uris.clear()
             return
         log.debug("Cleaning up %d indexed .svelte files", len(self._indexed_svelte_file_uris))
-        for uri in self._indexed_svelte_file_uris:
+        ensure_res = getattr(self._ts_server, "_ensure_reservation_state", None)
+        res_lock = ensure_res()[1] if callable(ensure_res) else nullcontext()
+        for uri in list(self._indexed_svelte_file_uris):
             try:
-                if uri in self._ts_server.open_file_buffers:
-                    file_buffer = self._ts_server.open_file_buffers[uri]
-                    file_buffer.ref_count -= 1
-                    if file_buffer.ref_count == 0:
-                        self._ts_server.server.notify.did_close_text_document({"textDocument": {"uri": uri}})
-                        del self._ts_server.open_file_buffers[uri]
+                with res_lock:
+                    file_buffer = self._ts_server.open_file_buffers.get(uri)
+                    if file_buffer is not None:
+                        file_buffer.ref_count -= 1
+                        if file_buffer.ref_count <= 0:
+                            file_buffer.ref_count = 0
+                            try:
+                                file_buffer.close()
+                            finally:
+                                if self._ts_server.open_file_buffers.get(uri) is file_buffer:
+                                    del self._ts_server.open_file_buffers[uri]
             except Exception as exc:
                 log.debug("Error closing indexed svelte file %s: %s", uri, exc)
         self._indexed_svelte_file_uris.clear()
@@ -696,7 +709,7 @@ class SvelteLanguageServer(SolidLanguageServer):
             symbol_refs: list[ls_types.Location] = []
             results: list[ReferenceLocationsResult] = []
             if self._ts_server is not None:
-                with self._ts_server.open_file(relative_file_path):
+                with self._synced_companion_context(self._ts_server, relative_file_path):
                     ts_result = self._ts_server.request_references_with_status(relative_file_path, line, column)
                 results.append(ts_result)
                 symbol_refs = self._deduplicate_reference_locations(symbol_refs, ts_result.locations)
@@ -745,9 +758,17 @@ class SvelteLanguageServer(SolidLanguageServer):
         Falls back to the svelte LS when the companion is unavailable or when the file is .svelte.
         """
         if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            with self._ts_server.open_file(relative_file_path):
+            with self._synced_companion_context(self._ts_server, relative_file_path):
                 return self._ts_server.request_rename_symbol_edit(relative_file_path, line, column, new_name)
         return super().request_rename_symbol_edit(relative_file_path, line, column, new_name)
+
+    @override
+    def request_definition_with_status(self, relative_file_path: str, line: int, column: int) -> DefinitionLocationsResult:
+        """Delegate TS/JS go-to-definition to the companion for .svelte-aware resolution while preserving status."""
+        if _is_ts_file(relative_file_path) and self._ts_server is not None:
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_definition_with_status(relative_file_path, line, column)
+        return super().request_definition_with_status(relative_file_path, line, column)
 
     @override
     def request_definition(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
@@ -755,10 +776,7 @@ class SvelteLanguageServer(SolidLanguageServer):
 
         Falls back to the svelte LS when the companion is unavailable or when the file is .svelte.
         """
-        if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            with self._ts_server.open_file(relative_file_path):
-                return self._ts_server.request_definition(relative_file_path, line, column)
-        return super().request_definition(relative_file_path, line, column)
+        return self.request_definition_with_status(relative_file_path, line, column).locations
 
     def _mirror_ts_js_change_to_svelte(self, file_buffer: LSPFileBuffer) -> None:
         """Notify svelteserver of in-memory TS/JS buffer mutations when the file is not opened on svelteserver."""
@@ -800,39 +818,30 @@ class SvelteLanguageServer(SolidLanguageServer):
             for fb in self._find_open_buffers_for_path_locked(abs_path):
                 self._mirror_ts_js_change_to_svelte(fb)
 
-    @staticmethod
-    def _request_companion_raw_document_symbols(
-        companion: SolidLanguageServer,
-        relative_file_path: str,
-        file_data: LSPFileBuffer | None,
-    ) -> list[SymbolInformation] | list[DocumentSymbol] | None:
-        with companion.open_file(relative_file_path) as companion_fb:
-            if file_data is not None and file_data._is_dirty_in_memory:
-                dirty_contents = file_data.contents
-                if companion_fb.contents != dirty_contents:
-                    was_dirty = companion_fb._is_dirty_in_memory
-                    prev_contents = companion_fb.contents
-                    companion.set_file_buffer_contents(relative_file_path, dirty_contents)
-                    try:
-                        return companion._request_raw_document_symbols(relative_file_path, file_data=companion_fb)
-                    finally:
-                        if was_dirty:
-                            companion.set_file_buffer_contents(relative_file_path, prev_contents)
-                        else:
-                            companion.reload_file_buffer_from_disk(relative_file_path)
-            return companion._request_raw_document_symbols(relative_file_path, file_data=companion_fb)
+    @override
+    def resync_open_buffer_for_path(self, abs_path: pathlib.Path, *, force: bool = False) -> bool:
+        synced = super().resync_open_buffer_for_path(abs_path, force=force)
+        if synced:
+            _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+            with res_lock:
+                for fb in self._find_open_buffers_for_path_locked(abs_path):
+                    self._mirror_ts_js_change_to_svelte(fb)
+        return synced
 
     @override
     def _request_raw_document_symbols(
         self, relative_file_path: str, file_data: LSPFileBuffer | None
     ) -> list[SymbolInformation] | list[DocumentSymbol] | None:
         if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            return self._request_companion_raw_document_symbols(self._ts_server, relative_file_path, file_data)
+            with self._synced_companion_context(
+                self._ts_server, relative_file_path, extra_dirty_buffer=(relative_file_path, file_data)
+            ) as comp_fb:
+                return self._ts_server._request_raw_document_symbols(relative_file_path, file_data=comp_fb)
         return super()._request_raw_document_symbols(relative_file_path, file_data)
 
     @override
     def _document_symbols_cache_fingerprint(self) -> int:
-        return 2
+        return 3
 
     @override
     def _build_document_symbols_from_raw_symbols(self, relative_file_path: str, file_buffer: LSPFileBuffer) -> DocumentSymbols:
@@ -851,7 +860,7 @@ class SvelteLanguageServer(SolidLanguageServer):
         min_severity: int = 4,
     ) -> list[ls_types.Diagnostic]:
         if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            with self._ts_server.open_file(relative_file_path):
+            with self._synced_companion_context(self._ts_server, relative_file_path):
                 return self._ts_server.request_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
         return super().request_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
 
@@ -885,15 +894,16 @@ class SvelteLanguageServer(SolidLanguageServer):
         allow_cached: bool = True,
     ) -> list[ls_types.Diagnostic] | None:
         if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            return self._ts_server.request_published_text_document_diagnostics(
-                relative_file_path,
-                after_generation=after_generation,
-                timeout=timeout,
-                start_line=start_line,
-                end_line=end_line,
-                min_severity=min_severity,
-                allow_cached=allow_cached,
-            )
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_published_text_document_diagnostics(
+                    relative_file_path,
+                    after_generation=after_generation,
+                    timeout=timeout,
+                    start_line=start_line,
+                    end_line=end_line,
+                    min_severity=min_severity,
+                    allow_cached=allow_cached,
+                )
         return super().request_published_text_document_diagnostics(
             relative_file_path,
             after_generation=after_generation,
@@ -915,13 +925,14 @@ class SvelteLanguageServer(SolidLanguageServer):
         insert_spaces: bool = True,
     ) -> list[ls_types.TextEdit]:
         if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            return self._ts_server.request_document_formatting(
-                relative_file_path,
-                start_line=start_line,
-                end_line=end_line,
-                tab_size=tab_size,
-                insert_spaces=insert_spaces,
-            )
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_document_formatting(
+                    relative_file_path,
+                    start_line=start_line,
+                    end_line=end_line,
+                    tab_size=tab_size,
+                    insert_spaces=insert_spaces,
+                )
         return super().request_document_formatting(
             relative_file_path,
             start_line=start_line,
@@ -940,12 +951,13 @@ class SvelteLanguageServer(SolidLanguageServer):
         only_kinds: Sequence[str] | None = None,
     ) -> list[CodeActionItem]:
         if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            return self._ts_server.request_code_actions(
-                relative_file_path,
-                start_line=start_line,
-                end_line=end_line,
-                only_kinds=only_kinds,
-            )
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_code_actions(
+                    relative_file_path,
+                    start_line=start_line,
+                    end_line=end_line,
+                    only_kinds=only_kinds,
+                )
         return super().request_code_actions(
             relative_file_path,
             start_line=start_line,
@@ -994,7 +1006,8 @@ class SvelteLanguageServer(SolidLanguageServer):
         self, relative_file_path: str, line: int, column: int
     ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
         if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            return self._ts_server.request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
         return super().request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
 
     @override
@@ -1002,7 +1015,8 @@ class SvelteLanguageServer(SolidLanguageServer):
         self, relative_file_path: str, line: int, column: int
     ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
         if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            return self._ts_server.request_call_hierarchy_incoming_calls(relative_file_path, line, column)
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_call_hierarchy_incoming_calls(relative_file_path, line, column)
         return super().request_call_hierarchy_incoming_calls(relative_file_path, line, column)
 
     @override

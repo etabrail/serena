@@ -103,6 +103,7 @@ class NextflowLanguageServer(SolidLanguageServer):
             return DownloadedDependency(
                 url=f"https://github.com/nextflow-io/language-server/releases/download/v{version}/{NEXTFLOW_LS_JAR_NAME}",
                 allowed_hosts=NEXTFLOW_LS_ALLOWED_HOSTS,
+                verified=(version == DEFAULT_NEXTFLOW_LS_VERSION),
             )
 
         @classmethod
@@ -266,6 +267,7 @@ class NextflowLanguageServer(SolidLanguageServer):
                         self._scan_complete.set()
                 log.info("Nextflow LS progress [%s]: ended", token)
 
+        self._workspace_scan_flushed = False
         self.server.on_request("client/registerCapability", do_nothing)
         self.server.on_request("window/workDoneProgress/create", work_done_progress_create)
         self.server.on_notification("window/logMessage", window_log_message)
@@ -321,14 +323,14 @@ class NextflowLanguageServer(SolidLanguageServer):
             "textDocument": {"uri": self._resolve_file_uri(relative_file_path)},
             "position": {"line": 0, "character": 0},
         }
-        flushed = False
+        succeeded = 0
         for _ in range(2):
             try:
                 self.server.send.completion(params)
-                flushed = True
+                succeeded += 1
             except Exception as e:
                 log.debug("Completion request used to flush the Nextflow workspace scan failed: %s", e)
-        self._workspace_scan_flushed = flushed
+        self._workspace_scan_flushed = succeeded == 2
 
     @override
     def _send_references_request(self, relative_file_path: str, line: int, column: int) -> list[lsp_types.Location] | None:

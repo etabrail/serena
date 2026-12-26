@@ -24,6 +24,7 @@ Caveats:
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import shutil
@@ -179,7 +180,7 @@ class SomeSassLanguageServer(SolidLanguageServer):
                     "symbol": {"dynamicRegistration": True},
                 },
             },
-            "initializationOptions": SOMESASS_INIT_OPTIONS,
+            "initializationOptions": copy.deepcopy(SOMESASS_INIT_OPTIONS),
         }
         return initialize_params
 
@@ -190,12 +191,11 @@ class SomeSassLanguageServer(SolidLanguageServer):
         # We respond with our pinned somesass slice for the somesass section and an empty
         # dict for everything else (currently only ``editor``).
         items = params.get("items", []) if isinstance(params, dict) else []
-        somesass_section = SOMESASS_INIT_OPTIONS["somesass"]
         result: list[dict] = []
         for item in items:
             section = (item or {}).get("section") if isinstance(item, dict) else None
             if section == "somesass":
-                result.append(somesass_section)  # type: ignore[arg-type]
+                result.append(copy.deepcopy(SOMESASS_INIT_OPTIONS["somesass"]))  # type: ignore[arg-type]
             else:
                 # ``editor`` is the only other section Some Sass currently asks for; an unknown
                 # section means upstream added a new config slice we should consider supplying.

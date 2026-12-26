@@ -192,6 +192,10 @@ class PowerShellLanguageServer(SolidLanguageServer):
             "psscriptanalyzer_version", PSSCRIPTANALYZER_VERSION
         )
         psscriptanalyzer_path = Path(bundled_modules_path) / "PSScriptAnalyzer" / psscriptanalyzer_version
+
+        def _ps_quote(value: str) -> str:
+            return "'" + value.replace("'", "''") + "'"
+
         if not psscriptanalyzer_path.exists():
             log.info(f"PSScriptAnalyzer {psscriptanalyzer_version} not found. Installing...")
             subprocess_run(
@@ -203,8 +207,8 @@ class PowerShellLanguageServer(SolidLanguageServer):
                     (
                         "Save-Module "
                         "-Name PSScriptAnalyzer "
-                        f"-RequiredVersion '{psscriptanalyzer_version}' "
-                        f"-Path '{bundled_modules_path}' "
+                        f"-RequiredVersion {_ps_quote(psscriptanalyzer_version)} "
+                        f"-Path {_ps_quote(bundled_modules_path)} "
                         "-Force "
                         "-ErrorAction Stop"
                     ),
@@ -218,25 +222,27 @@ class PowerShellLanguageServer(SolidLanguageServer):
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         pwsh_path, pses_path, bundled_modules_path = self._setup_runtime_dependency(solidlsp_settings)
 
-        # Create a temp directory for PSES logs and session details
-        pses_temp_dir = Path(tempfile.gettempdir()) / "solidlsp_pses"
-        pses_temp_dir.mkdir(parents=True, exist_ok=True)
-        log_path = pses_temp_dir / "pses.log"
-        session_details_path = pses_temp_dir / "session.json"
+        # Create a per-instance temp directory for PSES logs and session details (cleaned in stop())
+        self._pses_temp_dir = Path(tempfile.mkdtemp(prefix="solidlsp_pses_"))
+        log_path = self._pses_temp_dir / "pses.log"
+        session_details_path = self._pses_temp_dir / "session.json"
+
+        def _ps_quote(value: str | Path) -> str:
+            return "'" + str(value).replace("'", "''") + "'"
 
         # Build the command to start PowerShell Editor Services in stdio mode
         # PSES requires several parameters beyond just -Stdio
         # Using list format for robust argument handling - the PowerShell command
         # after -Command must be a single string element
         pses_command = (
-            f"& '{pses_path}' "
+            f"& {_ps_quote(pses_path)} "
             f"-HostName 'SolidLSP' "
             f"-HostProfileId 'solidlsp' "
             f"-HostVersion '1.0.0' "
-            f"-BundledModulesPath '{bundled_modules_path}' "
-            f"-LogPath '{log_path}' "
+            f"-BundledModulesPath {_ps_quote(bundled_modules_path)} "
+            f"-LogPath {_ps_quote(log_path)} "
             f"-LogLevel 'Information' "
-            f"-SessionDetailsPath '{session_details_path}' "
+            f"-SessionDetailsPath {_ps_quote(session_details_path)} "
             f"-Stdio"
         )
         cmd: list[str] = [
@@ -255,6 +261,14 @@ class PowerShellLanguageServer(SolidLanguageServer):
             solidlsp_settings,
         )
         self.server_ready = threading.Event()
+
+    @override
+    def stop(self, shutdown_timeout: float = 2.0) -> None:
+        try:
+            super().stop(shutdown_timeout=shutdown_timeout)
+        finally:
+            if hasattr(self, "_pses_temp_dir") and self._pses_temp_dir.exists():
+                shutil.rmtree(self._pses_temp_dir, ignore_errors=True)
 
     @override
     def _document_symbols_cache_fingerprint(self) -> Hashable:

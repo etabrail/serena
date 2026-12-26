@@ -74,6 +74,14 @@ NAME_CHAR_CLASS: str = r"[A-Za-z0-9_\-/]"
 consume a partial name (kept in sync with the boundary rule in
 :meth:`MemoriesManager.rename_references_to_memory`)."""
 
+NAME_RIGHT_BOUNDARY: str = rf"(?!{NAME_CHAR_CLASS}|\.(?!md\b){NAME_CHAR_CLASS})"
+"""Right boundary of a memory name: the name must not continue with a name character or with an
+interior dot segment (e.g. ``v1`` inside ``v1.2``). A trailing sentence period and a trailing ``.md``
+file suffix (``mem:foo.md`` refers to ``foo``) end the name."""
+
+DOTTED_NAME: str = rf"{NAME_CHAR_CLASS}+(?:\.(?!md\b){NAME_CHAR_CLASS}+)*"
+"""A memory name that may contain interior dots (e.g. ``v1.2``), excluding a trailing ``.md`` suffix."""
+
 _VERSION_SUFFIX_PATTERN: re.Pattern[str] = re.compile(r"_(?:v\d+|old|new|legacy|bak)$", re.IGNORECASE)
 
 
@@ -200,8 +208,9 @@ def iter_referenced_names_in_content(content: str) -> Iterator[str]:
     :return: an iterator over the memory names appearing as ``mem:NAME`` references in
         ``content``; duplicate occurrences are yielded once each.
     """
-    # use the same boundary rule as MemoriesManager.rename_references_to_memory so the two stay consistent
-    pattern = rf"(?<!{NAME_CHAR_CLASS}){re.escape(MEMORY_REF_PREFIX)}({NAME_CHAR_CLASS}+?)(?!{NAME_CHAR_CLASS})"
+    # use the same boundary rule as MemoriesManager.rename_references_to_memory so the two stay consistent;
+    # interior dots are part of the name (e.g. mem:v1.2), while a trailing sentence period (e.g. "See mem:v1.") is excluded.
+    pattern = rf"(?<!{NAME_CHAR_CLASS})(?<!\.){re.escape(MEMORY_REF_PREFIX)}({DOTTED_NAME}){NAME_RIGHT_BOUNDARY}"
     for match in re.finditer(pattern, content):
         yield match.group(1)
 
@@ -216,9 +225,9 @@ def find_bare_occurrences(content: str, name: str) -> int:
     """
     pattern = (
         rf"(?<!{re.escape(MEMORY_REF_PREFIX)})"
-        rf"(?<!{NAME_CHAR_CLASS})"
+        rf"(?<!{NAME_CHAR_CLASS})(?<!\.)"
         rf"{re.escape(name)}"
-        rf"(?!{NAME_CHAR_CLASS})"
+        rf"{NAME_RIGHT_BOUNDARY}"
     )
     return len(re.findall(pattern, content))
 
@@ -232,9 +241,9 @@ def add_bare_occurrences_prefix(content: str, name: str) -> tuple[str, int]:
     """
     pattern = (
         rf"(?<!{re.escape(MEMORY_REF_PREFIX)})"
-        rf"(?<!{NAME_CHAR_CLASS})"
+        rf"(?<!{NAME_CHAR_CLASS})(?<!\.)"
         rf"{re.escape(name)}"
-        rf"(?!{NAME_CHAR_CLASS})"
+        rf"{NAME_RIGHT_BOUNDARY}"
     )
     replacement = MEMORY_REF_PREFIX + name
     return re.subn(pattern, lambda _m: replacement, content)
@@ -251,13 +260,15 @@ def iter_long_bare_tokens(content: str) -> Iterator[tuple[str, int]]:
     """
     pattern = (
         rf"(?<!{re.escape(MEMORY_REF_PREFIX)})"
-        rf"(?<!{NAME_CHAR_CLASS})"
-        rf"({NAME_CHAR_CLASS}{{{HIGH_CONFIDENCE_NAME_LENGTH},}})"
-        rf"(?!{NAME_CHAR_CLASS})"
+        rf"(?<!{NAME_CHAR_CLASS})(?<!\.)"
+        rf"({DOTTED_NAME})"
+        rf"{NAME_RIGHT_BOUNDARY}"
     )
     counts: dict[str, int] = {}
     for match in re.finditer(pattern, content):
         token = match.group(1)
+        if len(token) < HIGH_CONFIDENCE_NAME_LENGTH:
+            continue
         counts[token] = counts.get(token, 0) + 1
     return iter(counts.items())
 
@@ -571,7 +582,10 @@ class MemoryReferenceAnalyzer:
 
         for source_name in all_names:
             # content of this memory should not be analyzed regarding stale references
-            if source_name == self._manager.MEMORY_MAINTENANCE_NAME:
+            if source_name in (
+                self._manager.MEMORY_MAINTENANCE_NAME,
+                f"{self._manager.GLOBAL_TOPIC}/{self._manager.MEMORY_MAINTENANCE_NAME}",
+            ):
                 continue
 
             content = self._manager.load_memory(source_name)

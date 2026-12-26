@@ -169,6 +169,7 @@ class PascalLanguageServer(SolidLanguageServer):
             proc_env["FPCTARGETCPU"] = fpc_target_cpu
             log.info(f"Setting FPCTARGETCPU={fpc_target_cpu} from ls_specific_settings")
 
+        self._proc_env = dict(proc_env)
         super().__init__(
             config,
             repository_root_path,
@@ -535,8 +536,11 @@ class PascalLanguageServer(SolidLanguageServer):
     @classmethod
     def _atomic_install(cls, pasls_dir: str, deps: RuntimeDependencyCollection, checksums: dict[str, str] | None) -> bool:
         """Atomic update: download -> verify checksum -> extract -> replace."""
-        temp_dir = pasls_dir + ".tmp"
-        backup_dir = pasls_dir + ".backup"
+        import uuid
+
+        suffix = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        temp_dir = f"{pasls_dir}.tmp.{suffix}"
+        backup_dir = f"{pasls_dir}.backup.{suffix}"
         temp_archive_dir = tempfile.mkdtemp(prefix="solidlsp_")
 
         try:
@@ -596,13 +600,19 @@ class PascalLanguageServer(SolidLanguageServer):
             # 7. Replace with new version
             shutil.move(temp_dir, pasls_dir)
 
-            # 8. Restore meta directory from backup (preserves version info, last_check, etc.)
+            # 8. Restore meta directory and any sibling versioned `pasls-*` installs from backup
             if os.path.exists(backup_dir):
                 backup_meta = os.path.join(backup_dir, cls.META_DIR)
                 if os.path.exists(backup_meta):
                     target_meta = os.path.join(pasls_dir, cls.META_DIR)
                     if not os.path.exists(target_meta):
                         shutil.copytree(backup_meta, target_meta)
+                for entry_name in os.listdir(backup_dir):
+                    if entry_name.startswith("pasls-"):
+                        src_sibling = os.path.join(backup_dir, entry_name)
+                        dst_sibling = os.path.join(pasls_dir, entry_name)
+                        if os.path.isdir(src_sibling) and not os.path.exists(dst_sibling):
+                            shutil.move(src_sibling, dst_sibling)
 
             # 9. Clean up backup directory after successful installation and meta restore
             if os.path.exists(backup_dir):
@@ -795,7 +805,7 @@ class PascalLanguageServer(SolidLanguageServer):
 
         env_vars = ["PP", "FPCDIR", "LAZARUSDIR", "FPCTARGET", "FPCTARGETCPU"]
         for var in env_vars:
-            value = os.environ.get(var, "")
+            value = self._proc_env.get(var) or os.environ.get(var, "")
             if value:
                 initialization_options[var] = value
 

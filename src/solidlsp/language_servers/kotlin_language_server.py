@@ -30,6 +30,7 @@ import pathlib
 import shutil
 import stat
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 
@@ -137,10 +138,17 @@ class KotlinLanguageServer(SolidLanguageServer):
     class DependencyProvider(LanguageServerDependencyProviderSinglePath):
         def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str, project_cache_dir: str):
             super().__init__(custom_settings, ls_resources_dir)
+            self._project_cache_dir = project_cache_dir
             self._storage_lock: FileLock | None = None
             self._is_fallback_storage_dir = False
             self.storage_dir = self._claim_storage_dir(project_cache_dir)
             self._system_dir = os.path.join(self.storage_dir, "kotlin-lsp-system")
+
+        def ensure_storage_dir_claimed(self) -> None:
+            """Re-acquire the storage directory lock if a previous stop() released it before a restart."""
+            if self._storage_lock is None and not self._is_fallback_storage_dir:
+                self.storage_dir = self._claim_storage_dir(self._project_cache_dir)
+                self._system_dir = os.path.join(self.storage_dir, "kotlin-lsp-system")
 
         def _claim_storage_dir(self, project_cache_dir: str) -> str:
             """Claims the on-disk directory this instance's Kotlin LSP process will use for its index storage.
@@ -559,7 +567,12 @@ class KotlinLanguageServer(SolidLanguageServer):
         """
         Starts the Kotlin Language Server
         """
+        if isinstance(self._dependency_provider, self.DependencyProvider):
+            self._dependency_provider.ensure_storage_dir_claimed()
         self._intellij_server_ready.clear()
+        with self._progress_lock:
+            self._active_progress_tokens.clear()
+            self._indexing_complete.set()
 
         def execute_client_command_handler(params: dict) -> list:
             return []
@@ -668,9 +681,19 @@ class KotlinLanguageServer(SolidLanguageServer):
         _INDEXING_TIMEOUT = 120.0
         log.info("Waiting for Kotlin LSP indexing to complete (if async)...")
         ready_event = self._intellij_server_ready if wait_for_intellij_ready else self._indexing_complete
-        if ready_event.wait(timeout=_INDEXING_TIMEOUT):
+        deadline = time.monotonic() + _INDEXING_TIMEOUT
+        ready = False
+        while time.monotonic() < deadline:
+            remaining = min(0.25, max(0.0, deadline - time.monotonic()))
+            if ready_event.wait(timeout=remaining):
+                ready = True
+                break
+            if not self.server_started or not self.server.is_running():
+                log.warning("Kotlin LSP stopped while waiting for indexing completion")
+                break
+        if ready:
             log.info("Kotlin LSP ready")
-        else:
+        elif self.server_started and self.server.is_running():
             log.warning("Kotlin LSP did not signal indexing completion within %.0fs; proceeding anyway", _INDEXING_TIMEOUT)
 
     @override

@@ -161,6 +161,23 @@ class ReadNews:
         self._read_ids = set(read_ids)
         self._legacy_last_read_id = legacy_last_read_id
 
+    class _RemappingUnpickler(pickle.Unpickler):
+        _ALLOWED = frozenset(
+            {
+                ("serena.dashboard", "ReadNews"),
+                ("serena.dashboard.dashboard_api", "ReadNews"),
+                ("builtins", "set"),
+                ("builtins", "frozenset"),
+            }
+        )
+
+        def find_class(self, module, name):
+            if (module, name) not in self._ALLOWED:
+                raise pickle.UnpicklingError(f"Disallowed class in ReadNews cache: {module}.{name}")
+            if (module, name) in {("serena.dashboard", "ReadNews"), ("serena.dashboard.dashboard_api", "ReadNews")}:
+                return ReadNews
+            return super().find_class(module, name)
+
     @staticmethod
     def load() -> "ReadNews":
         read_news_path = SerenaPaths().news_read_items_file
@@ -175,55 +192,49 @@ class ReadNews:
                     last_read_news_id = "20260321"  # fix originally misnamed news id
                 return last_read_news_id
 
-        class RemappingUnpickler(pickle.Unpickler):
-            _ALLOWED = frozenset(
-                {
-                    ("serena.dashboard", "ReadNews"),
-                    ("serena.dashboard.dashboard_api", "ReadNews"),
-                    ("builtins", "set"),
-                    ("builtins", "frozenset"),
-                }
-            )
-
-            def find_class(self, module, name):
-                if (module, name) not in self._ALLOWED:
-                    raise pickle.UnpicklingError(f"Disallowed class in ReadNews cache: {module}.{name}")
-                if (module, name) in {("serena.dashboard", "ReadNews"), ("serena.dashboard.dashboard_api", "ReadNews")}:
-                    return ReadNews
-                return super().find_class(module, name)
-
-        if os.path.exists(read_news_path):
-            if is_symlink_or_junction(read_news_path):
-                log.warning("Refusing to unpickle symlink/junction news cache at %s; using fresh state", read_news_path)
+        os.makedirs(os.path.dirname(read_news_path) or ".", exist_ok=True)
+        with FileLock(read_news_path + ".lock"):
+            if os.path.exists(read_news_path):
+                if is_symlink_or_junction(read_news_path):
+                    log.warning("Refusing to unpickle symlink/junction news cache at %s; using fresh state", read_news_path)
+                    return ReadNews(read_ids=[], legacy_last_read_id=None)
+                try:
+                    with open(read_news_path, "rb") as f:
+                        loaded = ReadNews._RemappingUnpickler(f).load()
+                        if isinstance(loaded, ReadNews):
+                            return loaded
+                        log.warning("Unexpected object type in news cache at %s; using fresh state", read_news_path)
+                except Exception as e:
+                    log.warning("Failed to load news cache at %s (%s); using fresh state", read_news_path, e)
                 return ReadNews(read_ids=[], legacy_last_read_id=None)
-            try:
-                with open(read_news_path, "rb") as f:
-                    loaded = RemappingUnpickler(f).load()
-                    if isinstance(loaded, ReadNews):
-                        return loaded
-                    log.warning("Unexpected object type in news cache at %s; using fresh state", read_news_path)
-            except Exception as e:
-                log.warning("Failed to load news cache at %s (%s); using fresh state", read_news_path, e)
-            return ReadNews(read_ids=[], legacy_last_read_id=None)
-        else:
-            instance = ReadNews(read_ids=[], legacy_last_read_id=load_legacy_last_read_id())
-            instance._save()
-            try:
-                os.unlink(legacy_last_read_id_path)
-            except:
-                pass
-            return instance
+            else:
+                instance = ReadNews(read_ids=[], legacy_last_read_id=load_legacy_last_read_id())
+                instance._save(_lock_held=True)
+                try:
+                    os.unlink(legacy_last_read_id_path)
+                except OSError:
+                    pass
+                return instance
 
     _SAVE_LOCK = threading.Lock()
 
-    def _save(self) -> None:
+    def _save(self, *, _lock_held: bool = False) -> None:
         target_path = SerenaPaths().news_read_items_file
         if is_symlink_or_junction(target_path) or is_symlink_or_junction(os.path.dirname(target_path)):
             log.warning("Refusing to write news cache through symlink/junction: %s", target_path)
             return
-        with self._SAVE_LOCK:
-            payload = pickle.dumps(self)
-            write_bytes_atomic(target_path, payload, forbid_symlink=True)
+
+        def _write_locked() -> None:
+            with self._SAVE_LOCK:
+                payload = pickle.dumps(self)
+                write_bytes_atomic(target_path, payload, forbid_symlink=True)
+
+        if _lock_held:
+            _write_locked()
+        else:
+            os.makedirs(os.path.dirname(target_path) or ".", exist_ok=True)
+            with FileLock(target_path + ".lock"):
+                _write_locked()
 
     def is_read(self, identifier: str) -> bool:
         with self._SAVE_LOCK:
@@ -235,11 +246,32 @@ class ReadNews:
 
     def mark_read(self, identifier: str) -> None:
         """
-        Marks the given news snippet as read, saving the new state to disk
+        Marks the given news snippet as read, merging with concurrent writers on disk before saving.
         """
-        with self._SAVE_LOCK:
-            self._read_ids.add(identifier)
-        self._save()
+        target_path = SerenaPaths().news_read_items_file
+        if is_symlink_or_junction(target_path) or is_symlink_or_junction(os.path.dirname(target_path)):
+            with self._SAVE_LOCK:
+                self._read_ids.add(identifier)
+            log.warning("Refusing to write news cache through symlink/junction: %s", target_path)
+            return
+        os.makedirs(os.path.dirname(target_path) or ".", exist_ok=True)
+        with FileLock(target_path + ".lock"):
+            with self._SAVE_LOCK:
+                if os.path.exists(target_path) and not is_symlink_or_junction(target_path):
+                    try:
+                        with open(target_path, "rb") as f:
+                            loaded = ReadNews._RemappingUnpickler(f).load()
+                        if isinstance(loaded, ReadNews):
+                            self._read_ids.update(loaded._read_ids)
+                            if loaded._legacy_last_read_id is not None and (
+                                self._legacy_last_read_id is None or loaded._legacy_last_read_id > self._legacy_last_read_id
+                            ):
+                                self._legacy_last_read_id = loaded._legacy_last_read_id
+                    except Exception:
+                        log.debug("Failed to reload news cache before merge; overwriting with in-memory state", exc_info=True)
+                self._read_ids.add(identifier)
+                payload = pickle.dumps(self)
+                write_bytes_atomic(target_path, payload, forbid_symlink=True)
 
 
 class SerenaDashboardAPI:
@@ -389,7 +421,7 @@ class SerenaDashboardAPI:
                 self._agent.serena_config.save_web_dashboard_open_on_launch(value)
 
             try:
-                self._agent.issue_task(run, logged=True, name="SaveWebDashboardOpenOnLaunch")
+                self._agent.execute_task(run, logged=True, name="SaveWebDashboardOpenOnLaunch")
                 return {"status": "success"}
             except Exception as e:
                 return {"status": "error", "message": str(e)}
@@ -562,9 +594,11 @@ class SerenaDashboardAPI:
         def mark_news_snippet_as_read() -> dict[str, str]:
             try:
                 request_data = request.get_json()
-                news_snippet_id = escape(str(request_data.get("news_snippet_id")))
-                self._read_news.mark_read(news_snippet_id)
-                return {"status": "success", "message": f"Marked news snippet {news_snippet_id} as read"}
+                raw_id = request_data.get("news_snippet_id") if isinstance(request_data, dict) else None
+                if not isinstance(raw_id, str) or not raw_id.strip():
+                    return {"status": "error", "message": "news_snippet_id must be a non-empty string"}
+                self._read_news.mark_read(raw_id)
+                return {"status": "success", "message": f"Marked news snippet {escape(raw_id)} as read"}
             except Exception as e:
                 return {"status": "error", "message": str(e)}
 
@@ -909,12 +943,12 @@ class SerenaDashboardAPI:
                 body = response.read().decode("utf-8")
                 # Validate JSON
                 fetched_news_dict = json.loads(body)
-                # Store news content and ETag
-                with open(paths.news_file, "w", encoding="utf-8") as f:
-                    f.write(body)
-                if etag:
-                    with open(paths.news_etag_file, "w", encoding="utf-8") as f:
-                        f.write(etag)
+                # Store news content and ETag atomically under a shared lock
+                os.makedirs(os.path.dirname(paths.news_file) or ".", exist_ok=True)
+                with FileLock(paths.news_file + ".lock"):
+                    write_file_atomic(paths.news_file, body, encoding="utf-8")
+                    if etag:
+                        write_file_atomic(paths.news_etag_file, etag, encoding="utf-8")
                 log.info("Remote news updated from %s", self._NEWS_JSON_URL)
         except urllib.error.HTTPError as e:
             if e.code == 304:

@@ -474,6 +474,12 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         # LanguageServer has been shutdown
         ```
         """
+        self._crash_message = None
+        self.server_ready.clear()
+        self.initialize_searcher_command_available.clear()
+        with self._progress_lock:
+            self._active_progress_tokens.clear()
+            self._indexing_complete.clear()
 
         def register_capability_handler(params: dict) -> None:
             assert "registrations" in params
@@ -696,9 +702,8 @@ class TypeScriptLanguageServer(SolidLanguageServer):
     def _document_symbols_cache_fingerprint(self) -> Hashable:
         # bump whenever _build_document_symbols_from_raw_symbols below changes what it returns,
         # so a pre-existing on-disk cache from before this override existed gets invalidated
-        return 3
+        return 4
 
-    @override
     @override
     def stop(self, shutdown_timeout: float = 2.0) -> None:
         with self._progress_lock:
@@ -712,14 +717,19 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         file_lines = file_data.split_lines()
         body_factory = SymbolBodyFactory(file_data)
 
-        def extend_symbol_and_children(symbol: ls_types.UnifiedSymbolInformation) -> ls_types.UnifiedSymbolInformation:
+        def extend_symbol_and_children(
+            symbol: ls_types.UnifiedSymbolInformation,
+            parent: ls_types.UnifiedSymbolInformation | None = None,
+        ) -> ls_types.UnifiedSymbolInformation:
             extended = self._extend_ts_symbol_range_to_include_leading_keyword(symbol, file_lines, body_factory)
             extended = self._extend_ts_symbol_range_to_include_trailing_semicolon(extended, file_lines, body_factory)
             children = symbol.get("children")
+            if extended is symbol and (children or parent is not None):
+                extended = symbol.copy()
+            if parent is not None:
+                extended["parent"] = parent
             if children:
-                if extended is symbol:
-                    extended = symbol.copy()
-                extended["children"] = [extend_symbol_and_children(child) for child in children]
+                extended["children"] = [extend_symbol_and_children(child, extended) for child in children]
             return extended
 
         return DocumentSymbols([extend_symbol_and_children(sym) for sym in document_symbols.root_symbols])

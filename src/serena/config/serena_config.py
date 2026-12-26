@@ -34,6 +34,7 @@ from serena.constants import (
     SERENA_FILE_ENCODING,
     SERENA_MANAGED_DIR_NAME,
 )
+from serena.util.file_system import write_bytes_atomic, write_file_atomic
 from serena.util.inspection import compute_language_server_support_composition
 from serena.util.text_utils import GlobMatcher
 from serena.util.yaml import YamlCommentNormalisation, load_yaml, normalise_yaml_comments, save_yaml, transfer_yaml_comments
@@ -184,7 +185,7 @@ class LineEnding(Enum):
             return "\r\n"
         return None
 
-    def get_newline_str_for_write(self, path: str) -> str | None:
+    def get_newline_str_for_write(self, path: str, encoding: str = DEFAULT_SOURCE_FILE_ENCODING) -> str | None:
         """Return the newline parameter for writing ``path``.
 
         Explicit LF and CRLF settings take precedence over the existing file. Native mode preserves the first
@@ -195,18 +196,30 @@ class LineEnding(Enum):
         if self is not LineEnding.NATIVE:
             return self.newline_str
 
-        # detect the first existing line ending without loading the whole file
+        # detect the first existing line ending in decoded text so UTF-16/UTF-32 CRLF files preserve \r\n
         try:
-            with open(path, "rb") as f:
-                previous_byte = b""
+            with open(path, encoding=encoding, newline="") as f:
+                previous_char = ""
                 while chunk := f.read(65536):
-                    newline_index = chunk.find(b"\n")
+                    newline_index = chunk.find("\n")
                     if newline_index >= 0:
-                        preceding_byte = chunk[newline_index - 1 : newline_index] if newline_index > 0 else previous_byte
-                        return "\r\n" if preceding_byte == b"\r" else "\n"
-                    previous_byte = chunk[-1:]
+                        preceding_char = chunk[newline_index - 1] if newline_index > 0 else previous_char
+                        return "\r\n" if preceding_char == "\r" else "\n"
+                    previous_char = chunk[-1]
         except FileNotFoundError:
             pass
+        except (UnicodeDecodeError, LookupError):
+            try:
+                with open(path, "rb") as f:
+                    previous_byte = b""
+                    while chunk_bytes := f.read(65536):
+                        newline_index = chunk_bytes.find(b"\n")
+                        if newline_index >= 0:
+                            preceding_byte = chunk_bytes[newline_index - 1 : newline_index] if newline_index > 0 else previous_byte
+                            return "\r\n" if preceding_byte == b"\r" else "\n"
+                        previous_byte = chunk_bytes[-1:]
+            except FileNotFoundError:
+                pass
 
         # fall back for new files and files without line breaks
         return self.newline_str
@@ -577,7 +590,7 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         lang_name_mapping = {"javascript": "typescript"}
         ls_ids: list[LanguageServerIdLike] = []
         ls_registry = LanguageServerRegistry.get_instance()
-        for ls_str in data["language_servers"]:
+        for ls_str in data.get("language_servers") or []:
             ls_str = ls_str.lower()
             if ls_str in lang_name_mapping:
                 ls_str = lang_name_mapping[ls_str]
@@ -585,7 +598,9 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
             ls_ids.append(ls_id)
 
         # Validate activation_command_timeout
-        activation_command_timeout_raw = data.get("activation_command_timeout", 180.0)
+        activation_command_timeout_raw = data.get("activation_command_timeout")
+        if activation_command_timeout_raw is None:
+            activation_command_timeout_raw = 180.0
         try:
             activation_command_timeout = float(activation_command_timeout_raw)
         except (TypeError, ValueError) as e:
@@ -625,14 +640,25 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         line_ending_value = data.get("line_ending")
         line_ending = LineEnding.from_str(line_ending_value) if line_ending_value else None
 
-        # gracefully handle user errors: incorrect use of None/empty where a list is required
-        ignored_paths = data["ignored_paths"] or []
-        fixed_tools = data["fixed_tools"] or []
-        excluded_tools = data["excluded_tools"] or []
-        included_optional_tools = data["included_optional_tools"] or []
+        # gracefully handle user errors: incorrect use of None/empty where a collection/dict/str is required
+        ignored_paths = data.get("ignored_paths") or []
+        fixed_tools = data.get("fixed_tools") or []
+        excluded_tools = data.get("excluded_tools") or []
+        included_optional_tools = data.get("included_optional_tools") or []
         excluded_apis = data.get("excluded_apis") or []
         included_apis = data.get("included_apis") or []
+        ls_workspace_folders = data.get("ls_workspace_folders") or ["."]
         additional_workspace_folders = data.get("ls_additional_workspace_folders") or []
+        read_only_memory_patterns = data.get("read_only_memory_patterns") or []
+        ignored_memory_patterns = data.get("ignored_memory_patterns") or []
+        added_modes = data.get("added_modes") or []
+        ls_specific_settings = data.get("ls_specific_settings") or {}
+        initial_prompt = data.get("initial_prompt") or ""
+        encoding = data.get("encoding") or DEFAULT_SOURCE_FILE_ENCODING
+        read_only = bool(data["read_only"]) if data.get("read_only") is not None else False
+        ignore_all_files_in_gitignore = (
+            bool(data["ignore_all_files_in_gitignore"]) if data.get("ignore_all_files_in_gitignore") is not None else True
+        )
 
         if "base_modes" in data and data["base_modes"] is not None:
             log.warning("The base_modes setting in project.yml is deprecated and will be ignored.")
@@ -641,28 +667,28 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
             project_name=data["project_name"],
             language_servers=ls_ids,
             ignored_paths=ignored_paths,
-            ls_workspace_folders=data["ls_workspace_folders"],
+            ls_workspace_folders=ls_workspace_folders,
             ls_additional_workspace_folders=additional_workspace_folders,
             excluded_tools=excluded_tools,
             fixed_tools=fixed_tools,
             included_optional_tools=included_optional_tools,
             excluded_apis=excluded_apis,
             included_apis=included_apis,
-            read_only=data["read_only"],
-            read_only_memory_patterns=data.get("read_only_memory_patterns", []),
-            ignored_memory_patterns=data.get("ignored_memory_patterns", []),
-            ignore_all_files_in_gitignore=data["ignore_all_files_in_gitignore"],
-            initial_prompt=data["initial_prompt"],
-            encoding=data["encoding"],
+            read_only=read_only,
+            read_only_memory_patterns=read_only_memory_patterns,
+            ignored_memory_patterns=ignored_memory_patterns,
+            ignore_all_files_in_gitignore=ignore_all_files_in_gitignore,
+            initial_prompt=initial_prompt,
+            encoding=encoding,
             line_ending=line_ending,
             ls_file_system_sync_strategy=data.get("ls_file_system_sync_strategy"),
             language_backend=language_backend,
             agent_interface=agent_interface,
-            added_modes=data["added_modes"],
+            added_modes=added_modes,
             default_modes=data["default_modes"],
             symbol_info_budget=symbol_info_budget,
             ls_idle_shutdown_minutes=ls_idle_shutdown_minutes,
-            ls_specific_settings=data.get("ls_specific_settings", {}),
+            ls_specific_settings=ls_specific_settings,
             activation_command=data.get("activation_command"),
             activation_command_timeout=activation_command_timeout,
             _local_override_keys=local_override_keys,
@@ -803,21 +829,32 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
             template_config, _ = self._load_yaml_dict(PROJECT_TEMPLATE_FILE, self.YAML_COMMENT_NORMALISATION)
             transfer_yaml_comments(template_config, config_with_comments, self.YAML_COMMENT_NORMALISATION, force_update_all=True)
 
-            # save project.yml
-            save_yaml(config_path, config_with_comments)
+            # prepare project.local.yml payload before modifying project.yml so parse errors do not split state
+            project_local_yml_path = self._project_local_yml_path(project_yml_path)
+            local_config_with_comments: CommentedMap | None = None
+            if save_project_local_yml and self._local_override_keys and os.path.exists(project_local_yml_path):
+                local_config_with_comments, _ = self._load_yaml_dict(
+                    project_local_yml_path, comment_normalisation=YamlCommentNormalisation.NONE, apply_defaults=False
+                )
+                for key in self._local_override_keys:
+                    if key in cur_dict:
+                        local_config_with_comments[key] = cur_dict[key]
 
-            # update project.local.yml to reflect overridden keys if necessary
-            if save_project_local_yml:
-                project_local_yml_path = self._project_local_yml_path(project_yml_path)
-                if self._local_override_keys and os.path.exists(project_local_yml_path):
+            original_project_yml_bytes = Path(config_path).read_bytes() if os.path.exists(config_path) else None
+
+            # save project.yml, rolling it back if saving project.local.yml fails
+            save_yaml(config_path, config_with_comments)
+            if local_config_with_comments is not None:
+                try:
                     log.info("Saving updated local project configuration to %s", project_local_yml_path)
-                    local_config_with_comments, _ = self._load_yaml_dict(
-                        project_local_yml_path, comment_normalisation=YamlCommentNormalisation.NONE, apply_defaults=False
-                    )
-                    for key in self._local_override_keys:
-                        if key in cur_dict:
-                            local_config_with_comments[key] = cur_dict[key]
                     save_yaml(project_local_yml_path, local_config_with_comments)
+                except BaseException:
+                    if original_project_yml_bytes is not None:
+                        try:
+                            write_bytes_atomic(config_path, original_project_yml_bytes)
+                        except BaseException:
+                            log.exception("Failed to roll back %s after %s save failure", config_path, project_local_yml_path)
+                    raise
 
 
 class RegisteredProject(ToStringMixin):
@@ -1013,6 +1050,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
     """
     _projects_at_load: set[str] = field(default_factory=set, repr=False)
     """Project roots present when this configuration instance was last persisted."""
+    _projects_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
 
     # *** static members ***
 
@@ -1020,6 +1058,16 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
     CONFIG_FIELDS_WITH_TYPE_CONVERSION = {"projects", "language_backend", "agent_interface", "line_ending"}
 
     # *** methods ***
+    def __getstate__(self) -> dict[str, Any]:
+        # locks are process-local and cannot be copied or pickled; copies receive a fresh lock
+        state = self.__dict__.copy()
+        state.pop("_projects_lock", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._projects_lock = threading.RLock()
+
     @classmethod
     def get_config_file_creation_date(cls) -> datetime | None:
         """
@@ -1123,9 +1171,16 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
         def get_value_or_default(field_name: str) -> Any:
             nonlocal num_migrations
+            default_value = get_dataclass_default(SerenaConfig, field_name)
             if field_name not in loaded_commented_yaml:
                 num_migrations += 1
-            return loaded_commented_yaml.get(field_name, get_dataclass_default(SerenaConfig, field_name))
+                return default_value
+            value = loaded_commented_yaml[field_name]
+            if value is None and default_value is not None:
+                # normalise explicit nulls on non-nullable settings and persist the concrete value
+                num_migrations += 1
+                return default_value
+            return value
 
         # transfer regular fields that do not require type conversion
         for field_name in instance._iter_config_file_mapped_fields_without_type_conversion():
@@ -1187,7 +1242,8 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         language_backend = get_dataclass_default(SerenaConfig, "language_backend")
         if "language_backend" in loaded_commented_yaml:
             backend_str = loaded_commented_yaml["language_backend"]
-            language_backend = LanguageBackendRegistry.get_instance().resolve(backend_str)
+            if backend_str is not None:
+                language_backend = LanguageBackendRegistry.get_instance().resolve(backend_str)
         else:
             # backward compatibility (migrate Boolean field "jetbrains")
             if "jetbrains" in loaded_commented_yaml:
@@ -1198,10 +1254,11 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         instance.language_backend = language_backend
 
         # determine agent interface
-        agent_interface: AgentInterface | None = get_dataclass_default(SerenaConfig, "agent_interface")
+        agent_interface: AgentInterface = get_dataclass_default(SerenaConfig, "agent_interface")
         if "agent_interface" in loaded_commented_yaml:
             agent_interface_value = loaded_commented_yaml["agent_interface"]
-            agent_interface = AgentInterface.from_str(agent_interface_value)
+            if agent_interface_value is not None:
+                agent_interface = AgentInterface.from_str(agent_interface_value)
         else:
             num_migrations += 1
         instance.agent_interface = agent_interface
@@ -1247,14 +1304,21 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         """
         log.info(f"Found legacy project configuration file {path}, migrating to in-project configuration.")
         try:
-            with open(path, encoding=SERENA_FILE_ENCODING) as f:
-                project_config_data = yaml.safe_load(f)
+            raw_content = path.read_text(encoding=SERENA_FILE_ENCODING)
+            project_config_data = yaml.safe_load(raw_content)
+            if not isinstance(project_config_data, dict) or "project_root" not in project_config_data:
+                raise ValueError(f"Legacy project configuration file {path} is missing 'project_root'")
+            migrated_content = raw_content
             if "project_name" not in project_config_data:
                 project_name = path.stem
-                with open(path, "a", encoding=SERENA_FILE_ENCODING) as f:
-                    f.write(f"\nproject_name: {project_name}")
+                migrated_content = f"{raw_content}\nproject_name: {project_name}\n"
             project_root = project_config_data["project_root"]
-            shutil.move(str(path), ProjectConfig.default_project_yml_path(project_root))
+            target_path = Path(ProjectConfig.default_project_yml_path(project_root))
+            if target_path.exists():
+                raise FileExistsError(f"Target project configuration already exists at {target_path}; refusing to overwrite")
+            os.makedirs(target_path.parent, exist_ok=True)
+            write_file_atomic(str(target_path), migrated_content, encoding=SERENA_FILE_ENCODING)
+            path.unlink()
             return Path(project_root).resolve()
         except Exception as e:
             log.error(f"Error migrating configuration file: {e}")
@@ -1351,16 +1415,17 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         """
         Adds a registered project (deduplicated by resolved root path), persisting the updated project list
         """
-        for existing in self.projects:
-            if existing.matches_root_path(str(registered_project.project_root)):
-                return
-        self.projects.append(registered_project)
-        try:
-            self._persist_projects()
-        except BaseException:
-            if registered_project in self.projects:
-                self.projects.remove(registered_project)
-            raise
+        with self._projects_lock:
+            for existing in self.projects:
+                if existing.matches_root_path(str(registered_project.project_root)):
+                    return
+            self.projects.append(registered_project)
+            try:
+                self._persist_projects()
+            except BaseException:
+                if registered_project in self.projects:
+                    self.projects.remove(registered_project)
+                raise
 
     def remove_registered_project(self, registered_project: RegisteredProject) -> None:
         """
@@ -1374,13 +1439,14 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
         :param registered_project: the project to remove, which must be an element of :attr:`projects`
         """
-        idx = self.projects.index(registered_project)
-        del self.projects[idx]
-        try:
-            self._persist_projects()
-        except BaseException:
-            self.projects.insert(idx, registered_project)
-            raise
+        with self._projects_lock:
+            idx = self.projects.index(registered_project)
+            del self.projects[idx]
+            try:
+                self._persist_projects()
+            except BaseException:
+                self.projects.insert(idx, registered_project)
+                raise
 
     def add_project_from_path(self, project_root: Path | str, asynchronous_autogen: bool = False) -> "Project":
         """
@@ -1420,22 +1486,23 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         return new_project
 
     def remove_project(self, project_name: str) -> None:
-        # find the index of the project with the desired name and remove it
-        removed_idx: int | None = None
-        removed_project: RegisteredProject | None = None
-        for i, project in enumerate(list(self.projects)):
-            if project.project_name == project_name:
-                removed_idx = i
-                removed_project = self.projects.pop(i)
-                break
-        else:
-            raise ValueError(f"Project '{project_name}' not found in Serena configuration; valid project names: {self.project_names}")
-        try:
-            self._persist_projects()
-        except BaseException:
-            if removed_idx is not None and removed_project is not None:
+        with self._projects_lock:
+            matches = [(i, project) for i, project in enumerate(self.projects) if project.project_name == project_name]
+            if not matches:
+                raise ValueError(f"Project '{project_name}' not found in Serena configuration; valid project names: {self.project_names}")
+            if len(matches) > 1:
+                roots = ", ".join(str(p.project_root) for _, p in matches)
+                raise ValueError(
+                    f"Multiple projects found with name '{project_name}' ({roots}). "
+                    f"Use remove_registered_project() or pass a specific path to disambiguate."
+                )
+            removed_idx, removed_project = matches[0]
+            del self.projects[removed_idx]
+            try:
+                self._persist_projects()
+            except BaseException:
                 self.projects.insert(removed_idx, removed_project)
-            raise
+                raise
 
     def is_dashboard_opened_on_launch(self) -> bool:
         """
@@ -1447,15 +1514,16 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
     def save_web_dashboard_open_on_launch(self, value: bool) -> None:
         """Save the dashboard launch preference without persisting transient configuration overrides."""
-        # persist against the latest disk configuration under the shared file lock
-        if self.config_file_path is not None:
-            with FileLock(self.config_file_path + ".lock"):
-                persisted = SerenaConfig.from_config_file(_lock_held=True)
-                persisted.web_dashboard_open_on_launch = value
-                persisted._save()
+        # persist against the latest disk configuration under both the in-process and cross-process locks
+        with self._projects_lock:
+            if self.config_file_path is not None:
+                with FileLock(self.config_file_path + ".lock"):
+                    persisted = SerenaConfig.from_config_file(_lock_held=True)
+                    persisted.web_dashboard_open_on_launch = value
+                    persisted._save()
 
-        # update the running configuration only after persistence succeeds
-        self.web_dashboard_open_on_launch = value
+            # update the running configuration only after persistence succeeds
+            self.web_dashboard_open_on_launch = value
 
     def _persist_projects(self) -> None:
         """Persist this instance's project-list changes without undoing concurrent edits.

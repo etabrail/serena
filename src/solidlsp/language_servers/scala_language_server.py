@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from enum import Enum
 
 import psutil
@@ -167,7 +168,14 @@ class MetalsProgressTracker:
                     self._idle.set()
             log.info(f"Metals progress [{token}] ended: {title}")
 
-    def wait_until_idle(self, timeout: float, start_grace: float, quiet_period: float) -> IndexingOutcome:
+    def wait_until_idle(
+        self,
+        timeout: float,
+        start_grace: float,
+        quiet_period: float,
+        *,
+        should_abort: Callable[[], bool] | None = None,
+    ) -> IndexingOutcome:
         """
         Wait for everything Metals is doing to finish.
 
@@ -179,10 +187,13 @@ class MetalsProgressTracker:
         :param timeout: how long to wait, in seconds, once work is known to be outstanding
         :param start_grace: how long to wait, in seconds, for work to appear at all
         :param quiet_period: how long, in seconds, Metals must report nothing to count as finished
+        :param should_abort: optional predicate checked periodically so shutdown/crash breaks out promptly
         :return: how the wait ended
         """
         grace_deadline = time.monotonic() + start_grace
         while time.monotonic() < grace_deadline:
+            if should_abort is not None and should_abort():
+                return IndexingOutcome.TIMEOUT
             with self._lock:
                 if self._active or self._seen_work:
                     break
@@ -195,13 +206,17 @@ class MetalsProgressTracker:
 
         deadline = time.monotonic() + timeout
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not self._idle.wait(timeout=remaining):
+            if should_abort is not None and should_abort():
                 return IndexingOutcome.TIMEOUT
-            if self._stays_idle(quiet_period, deadline):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return IndexingOutcome.TIMEOUT
+            if not self._idle.wait(timeout=min(0.25, remaining)):
+                continue
+            if self._stays_idle(quiet_period, deadline, should_abort=should_abort):
                 return IndexingOutcome.IDLE
 
-    def _stays_idle(self, quiet_period: float, deadline: float) -> bool:
+    def _stays_idle(self, quiet_period: float, deadline: float, *, should_abort: Callable[[], bool] | None = None) -> bool:
         """
         :param quiet_period: how long, in seconds, nothing new must be reported
         :param deadline: the monotonic time at which to give up regardless
@@ -209,6 +224,8 @@ class MetalsProgressTracker:
         """
         quiet_end = time.monotonic() + quiet_period
         while time.monotonic() < min(quiet_end, deadline):
+            if should_abort is not None and should_abort():
+                return False
             if not self._idle.is_set():
                 return False
             time.sleep(0.05)
@@ -854,6 +871,7 @@ class ScalaLanguageServer(SolidLanguageServer):
             timeout=self._indexing_timeout,
             start_grace=self._indexing_start_grace,
             quiet_period=self._indexing_quiet_period,
+            should_abort=lambda: not self.server_started or not self.server.is_running(),
         )
         if outcome == IndexingOutcome.NO_WORK:
             log.info(f"Metals reported no work within {self._indexing_start_grace:.0f}s; proceeding")

@@ -5,6 +5,7 @@ The REPL through which an LLM executes Python code against Serena's facades.
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import ast
+import contextvars
 import logging
 import re
 import traceback
@@ -23,6 +24,9 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 _CURRENT_REPL_ENTRYPOINT: ContextVar["SerenaReplEntrypoint | None"] = ContextVar("_CURRENT_REPL_ENTRYPOINT", default=None)
+_CURRENT_REPL_SESSIONS: ContextVar[dict[int, tuple[SerenaSession | None, dict[str, Any] | None]] | None] = ContextVar(
+    "_CURRENT_REPL_SESSIONS", default=None
+)
 
 
 class FacadeAvailabilityInfo:
@@ -62,8 +66,6 @@ class SerenaReplEntrypoint:
         """
         self._stats = stats
         self._facades: dict[str, Facade] = {}
-        self._current_session: SerenaSession | None = None
-        self._current_namespace: dict[str, Any] | None = None
         self._facade_availability_info = FacadeAvailabilityInfo()
         registered_facade_names = []
         for facade in facades:
@@ -112,13 +114,31 @@ class SerenaReplEntrypoint:
         external_projects = {facade.get_external_project_() for facade in self._facades.values()}
         return next(iter(external_projects)) if external_projects else None
 
+    @property
+    def _current_session(self) -> SerenaSession | None:
+        current = _CURRENT_REPL_SESSIONS.get()
+        if current is None or id(self) not in current:
+            return None
+        return current[id(self)][0]
+
+    @property
+    def _current_namespace(self) -> dict[str, Any] | None:
+        current = _CURRENT_REPL_SESSIONS.get()
+        if current is None or id(self) not in current:
+            return None
+        return current[id(self)][1]
+
     def set_current_session_(self, session: SerenaSession | None, namespace: dict[str, Any] | None) -> None:
         """
         :param session: the session on whose behalf code is being executed (None if no code is being executed)
         :param namespace: the namespace of the execution (None if no code is being executed)
         """
-        self._current_session = session
-        self._current_namespace = namespace
+        current = dict(_CURRENT_REPL_SESSIONS.get() or {})
+        if session is None and namespace is None:
+            current.pop(id(self), None)
+        else:
+            current[id(self)] = (session, namespace)
+        _CURRENT_REPL_SESSIONS.set(current if current else None)
 
     def _get_persisted_items(self) -> dict[str, Any]:
         assert self._current_namespace is not None, "No code execution in progress"
@@ -318,7 +338,7 @@ class SerenaRepl:
         return self._entrypoint
 
     @classmethod
-    def _represent(cls, obj: Any) -> str:
+    def _represent(cls, obj: Any, *, _seen: frozenset[int] = frozenset()) -> str:
         """
         Renders an arbitrary object as a string for the LLM. Representables render themselves,
         lists and tuples are rendered element-wise (one element per line), everything else via `str`.
@@ -329,9 +349,13 @@ class SerenaRepl:
         if isinstance(obj, Representable):
             return obj.represent()
         if isinstance(obj, list | tuple):
+            obj_id = id(obj)
+            if obj_id in _seen:
+                return "[...]" if isinstance(obj, list) else "(...)"
             if len(obj) == 0:
                 return "[]"
-            return "\n".join(cls._represent(item) for item in obj)
+            next_seen = _seen | {obj_id}
+            return "\n".join(cls._represent(item, _seen=next_seen) for item in obj)
         return str(obj)
 
     @classmethod
@@ -344,7 +368,8 @@ class SerenaRepl:
     def execute(self, code: str, session: SerenaSession | None = None) -> str:
         """
         Executes the given code and renders its result.
-        Executions are expected to be serialised (the entrypoint holds the current session during execution).
+        Each execution runs inside an isolated ``contextvars`` copy so unclosed context managers
+        or abandoned timed-out executions cannot leak session, entrypoint, or project overrides.
 
         :param code: the Python code to execute
         :param session: the client session on whose behalf the code is executed (None for session-less execution,
@@ -352,16 +377,20 @@ class SerenaRepl:
         :return: the representation of the code's result, or a description of the error if execution failed
         """
         namespace = session.repl_namespace if session is not None else {}
-        self._entrypoint.set_current_session_(session, namespace)
-        entrypoint_token = _CURRENT_REPL_ENTRYPOINT.set(self._entrypoint)
-        try:
-            result = self._run(code, namespace)
-        except (Exception, SystemExit) as e:
-            return self._format_error(e, code)
-        finally:
-            _CURRENT_REPL_ENTRYPOINT.reset(entrypoint_token)
-            self._entrypoint.set_current_session_(None, None)
-        return self._represent(result)
+
+        def _execute_in_isolated_context() -> str:
+            self._entrypoint.set_current_session_(session, namespace)
+            entrypoint_token = _CURRENT_REPL_ENTRYPOINT.set(self._entrypoint)
+            try:
+                result = self._run(code, namespace)
+                return self._represent(result)
+            except (Exception, SystemExit) as e:
+                return self._format_error(e, code)
+            finally:
+                _CURRENT_REPL_ENTRYPOINT.reset(entrypoint_token)
+                self._entrypoint.set_current_session_(None, None)
+
+        return contextvars.copy_context().run(_execute_in_isolated_context)
 
     def _run(self, code: str, namespace: dict[str, Any]) -> Any:
         """

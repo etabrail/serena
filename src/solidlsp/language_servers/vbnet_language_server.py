@@ -6,7 +6,7 @@ import logging
 import os
 import platform
 import threading
-from collections.abc import Hashable, Iterable
+from collections.abc import Callable, Hashable, Iterable
 from pathlib import Path
 from typing import Any, cast
 
@@ -101,19 +101,33 @@ _RUNTIME_DEPENDENCIES = [
 ]
 
 
-def breadth_first_file_scan(root_dir: str) -> Iterable[str]:
+def breadth_first_file_scan(root_dir: str, is_ignored_path: Callable[[str], bool] = lambda _: False) -> Iterable[str]:
     """
     Perform a breadth-first scan of files in the given directory.
     Yields file paths in breadth-first order.
     """
     queue = [root_dir]
+    visited_dirs: set[str] = set()
     while queue:
         current_dir = queue.pop(0)
+        try:
+            real_dir = os.path.normcase(os.path.realpath(current_dir))
+        except OSError:
+            continue
+        if real_dir in visited_dirs:
+            continue
+        visited_dirs.add(real_dir)
         try:
             for item in os.listdir(current_dir):
                 if item.startswith("."):
                     continue
                 item_path = os.path.join(current_dir, item)
+                try:
+                    relative_path = os.path.relpath(item_path, root_dir)
+                except ValueError:
+                    continue
+                if is_ignored_path(relative_path):
+                    continue
                 if os.path.isdir(item_path):
                     queue.append(item_path)
                 elif os.path.isfile(item_path):
@@ -578,7 +592,7 @@ class VBNetLanguageServer(SolidLanguageServer):
 
     def _open_solution_and_projects(self) -> None:
         solution_file = None
-        for filename in breadth_first_file_scan(self.repository_root_path):
+        for filename in breadth_first_file_scan(self.repository_root_path, is_ignored_path=self.is_ignored_path):
             if filename.endswith((".sln", ".slnx")):
                 solution_file = filename
                 break
@@ -589,7 +603,7 @@ class VBNetLanguageServer(SolidLanguageServer):
             log.debug(f"Opened solution file: {solution_file}")
 
         project_files = []
-        for filename in breadth_first_file_scan(self.repository_root_path):
+        for filename in breadth_first_file_scan(self.repository_root_path, is_ignored_path=self.is_ignored_path):
             if filename.endswith((".vbproj", ".csproj")):
                 project_files.append(filename)
 

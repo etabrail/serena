@@ -4,7 +4,6 @@ the Nomic Foundation Solidity Language Server (@nomicfoundation/solidity-languag
 """
 # SPDX-License-Identifier: MIT
 
-import glob
 import logging
 import os
 import pathlib
@@ -281,8 +280,31 @@ class SolidityLanguageServer(SolidLanguageServer):
         def window_log_message(msg: dict) -> None:
             log.info(f"LSP: window/logMessage: {msg}")
 
-        # Count .sol files in the project to know when indexing is complete.
-        sol_files = glob.glob(os.path.join(self.repository_root_path, "**", "*.sol"), recursive=True)
+        # Count non-ignored .sol files in the project to know when indexing is complete.
+        sol_files: list[str] = []
+        visited_dirs: set[str] = set()
+        for dirpath, dirnames, filenames in os.walk(self.repository_root_path):
+            try:
+                real_dir = os.path.normcase(os.path.realpath(dirpath))
+            except OSError:
+                continue
+            if real_dir in visited_dirs:
+                dirnames[:] = []
+                continue
+            visited_dirs.add(real_dir)
+            kept_dirs: list[str] = []
+            for d in dirnames:
+                rel_d = os.path.relpath(os.path.join(dirpath, d), self.repository_root_path)
+                if not self.is_ignored_dirname(d) and not self.is_ignored_path(rel_d):
+                    kept_dirs.append(d)
+            dirnames[:] = kept_dirs
+            for fname in filenames:
+                if not fname.endswith(".sol"):
+                    continue
+                full_path = os.path.join(dirpath, fname)
+                rel_f = os.path.relpath(full_path, self.repository_root_path)
+                if not self.is_ignored_path(rel_f):
+                    sol_files.append(full_path)
         expected_count = len(sol_files)
         indexed_count = [0]
         all_indexed = threading.Event()
@@ -385,10 +407,11 @@ class SolidityLanguageServer(SolidLanguageServer):
             with res_lock:
                 fb.ensure_open_in_ls()
                 contents = fb.contents
-                lines = contents.split("\n")
+                lines = TextUtils.split_lines(contents)
+                last_line = lines[-1] if lines else ""
                 end_position = {
-                    "line": len(lines) - 1,
-                    "character": TextUtils.codepoint_col_to_utf16_col(lines[-1], len(lines[-1])),
+                    "line": max(0, len(lines) - 1),
+                    "character": TextUtils.codepoint_col_to_utf16_col(last_line, len(last_line)),
                 }
                 next_version = fb.version + 1
                 self.server.notify.did_change_text_document(
@@ -464,12 +487,7 @@ class SolidityLanguageServer(SolidLanguageServer):
 
     def _get_validation_document_uri(self, relative_file_path: str) -> str:
         absolute_path = pathlib.Path(self.repository_root_path, relative_file_path)
-
-        if os.name != "nt":
-            return absolute_path.as_uri()
-
-        path = absolute_path.as_posix()
-        if len(path) >= 2 and path[1] == ":":
-            path = f"{path[0].lower()}%3A{path[2:]}"
-
-        return f"file:///{path.lstrip('/')}"
+        uri = absolute_path.as_uri()
+        if os.name == "nt" and uri.startswith("file:///") and len(uri) > 10 and uri[9] == ":":
+            uri = f"file:///{uri[8].lower()}%3A{uri[10:]}"
+        return uri

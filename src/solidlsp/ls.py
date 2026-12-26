@@ -1900,14 +1900,14 @@ class SolidLanguageServer(ABC):
                 "range": diagnostic["range"],
             }
             severity = diagnostic.get("severity")
-            if type(severity) is int:
+            if isinstance(severity, int) and not isinstance(severity, bool):
                 try:
                     normalized_diagnostic["severity"] = ls_types.DiagnosticSeverity(severity)
                 except ValueError:
                     pass
 
             code = diagnostic.get("code")
-            if isinstance(code, int | str):
+            if isinstance(code, int | str) and not isinstance(code, bool):
                 normalized_diagnostic["code"] = code
 
             if "source" in diagnostic:
@@ -2323,8 +2323,13 @@ class SolidLanguageServer(ABC):
         pull_diagnostics_failed = False
         pull_diagnostics_authoritative = False
 
-        with self.open_file(relative_file_path):
-            self._prepare_open_document_for_diagnostics(uri)
+        with self.open_file(relative_file_path) as fb:
+            active_uri = self._buffer_uri_or_fallback(fb, uri)
+            active_published_uri = self._get_published_diagnostics_uri(active_uri)
+            if active_published_uri != published_uri:
+                published_uri = active_published_uri
+                diagnostics_before_request = self._get_published_diagnostics_generation(published_uri)
+            self._prepare_open_document_for_diagnostics(active_uri)
             response: Any = None
             # only send pull diagnostics when the server actually supports it; some servers
             # (e.g. Julia's LanguageServer.jl) hard-error and crash the process on unknown methods
@@ -2333,7 +2338,7 @@ class SolidLanguageServer(ABC):
                     response = self.server.send.text_document_diagnostic(
                         {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
                             LSPConstants.TEXT_DOCUMENT: {
-                                LSPConstants.URI: uri,
+                                LSPConstants.URI: active_uri,
                             }
                         }
                     )
@@ -2623,6 +2628,94 @@ class SolidLanguageServer(ABC):
         """Return active companion language servers managed by this composite adapter."""
         return ()
 
+    @staticmethod
+    def _request_companion_raw_document_symbols(
+        companion: "SolidLanguageServer",
+        relative_file_path: str,
+        file_data: LSPFileBuffer | None,
+    ) -> list[SymbolInformation] | list[DocumentSymbol] | None:
+        with companion.open_file(relative_file_path) as companion_fb:
+            if file_data is not None and file_data._is_dirty_in_memory:
+                dirty_contents = file_data.contents
+                if companion_fb.contents != dirty_contents:
+                    was_dirty = companion_fb._is_dirty_in_memory
+                    prev_contents = companion_fb.contents
+                    companion.set_file_buffer_contents(relative_file_path, dirty_contents)
+                    try:
+                        return companion._request_raw_document_symbols(relative_file_path, file_data=companion_fb)
+                    finally:
+                        if was_dirty:
+                            companion.set_file_buffer_contents(relative_file_path, prev_contents)
+                        else:
+                            companion.reload_file_buffer_from_disk(relative_file_path)
+            return companion._request_raw_document_symbols(relative_file_path, file_data=companion_fb)
+
+    @contextmanager
+    def _synced_companion_context(
+        self,
+        companion: "SolidLanguageServer",
+        relative_file_path: str | None = None,
+        *,
+        extra_dirty_buffer: tuple[str, LSPFileBuffer | None] | None = None,
+    ) -> Iterator[LSPFileBuffer | None]:
+        """Open ``relative_file_path`` (if provided) on ``companion`` and mirror any dirty in-memory
+        buffers from ``self`` into ``companion`` for the duration of a delegated request, restoring
+        previous companion buffer state on exit.
+        """
+        dirty_entries: list[tuple[str, str]] = []
+        seen_paths: set[str] = set()
+        own_buffers = getattr(self, "open_file_buffers", None)
+        if own_buffers:
+            _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+            with res_lock:
+                for fb in own_buffers.values():
+                    if fb.ref_count > 0 and fb._is_dirty_in_memory:
+                        rel = PathUtils.get_relative_path(str(fb.abs_path), companion.repository_root_path) or str(fb.abs_path)
+                        norm = os.path.normcase(os.path.normpath(rel))
+                        if norm not in seen_paths:
+                            seen_paths.add(norm)
+                            dirty_entries.append((rel, fb.contents))
+        if extra_dirty_buffer is not None:
+            extra_rel, extra_fb = extra_dirty_buffer
+            if extra_fb is not None and extra_fb._is_dirty_in_memory:
+                norm = os.path.normcase(os.path.normpath(extra_rel))
+                if norm not in seen_paths:
+                    seen_paths.add(norm)
+                    dirty_entries.append((extra_rel, extra_fb.contents))
+
+        restorations: list[tuple[str, bool, str]] = []
+        with ExitStack() as stack:
+            target_fb: LSPFileBuffer | None = None
+            target_norm = os.path.normcase(os.path.normpath(relative_file_path)) if relative_file_path is not None else None
+            if relative_file_path is not None:
+                target_fb = stack.enter_context(companion.open_file(relative_file_path))
+            for rel, dirty_contents in dirty_entries:
+                rel_norm = os.path.normcase(os.path.normpath(rel))
+                if target_fb is not None and rel_norm == target_norm:
+                    comp_fb = target_fb
+                else:
+                    try:
+                        comp_fb = stack.enter_context(companion.open_file(rel))
+                    except Exception:
+                        log.debug("Skipping dirty buffer sync for %s on companion %s", rel, companion.ls_id, exc_info=True)
+                        continue
+                if comp_fb.contents != dirty_contents:
+                    was_dirty = comp_fb._is_dirty_in_memory
+                    prev_contents = comp_fb.contents
+                    companion.set_file_buffer_contents(rel, dirty_contents)
+                    restorations.append((rel, was_dirty, prev_contents))
+            try:
+                yield target_fb
+            finally:
+                for rel, was_dirty, prev_contents in reversed(restorations):
+                    try:
+                        if was_dirty:
+                            companion.set_file_buffer_contents(rel, prev_contents)
+                        else:
+                            companion.reload_file_buffer_from_disk(rel)
+                    except Exception:
+                        log.debug("Failed to restore companion buffer for %s", rel, exc_info=True)
+
     def set_request_timeout(self, timeout: float | None) -> None:
         """
         :param timeout: the timeout, in seconds, for requests to the language server.
@@ -2828,7 +2921,10 @@ class SolidLanguageServer(ABC):
     def strips_utf8_bom_in_document_positions(self) -> bool:
         """
         Returns True if the underlying language server strips a leading UTF-8 BOM before
-        computing LSP character positions (even when the project encoding is plain ``utf-8``).
+        computing character positions in custom authoritative/mutation plans (even when the
+        project encoding is plain ``utf-8``). Standard LSP requests such as
+        ``textDocument/codeAction`` and ``textDocument/formatting`` operate on the open
+        ``TextDocument`` coordinates sent via ``didOpen`` (BOM-inclusive under plain ``utf-8``).
         """
         return False
 
@@ -3260,13 +3356,15 @@ class SolidLanguageServer(ABC):
         with res_lock:
             matched_buffers: list[LSPFileBuffer] = []
             for candidate in self.open_file_buffers.values():
-                if candidate.ref_count <= 0 or not candidate._is_open_in_ls:
+                if candidate.ref_count <= 0:
+                    continue
+                if not candidate._is_open_in_ls and self.can_open_in_ls(candidate):
                     continue
                 if self._reservation_path_identities(candidate.abs_path) & target_identities:
                     matched_buffers.append(candidate)
 
             for fb in matched_buffers:
-                if force:
+                if force or not self.can_open_in_ls(fb):
                     fb.reload_from_disk()
                 else:
                     fb.ensure_open_in_ls()
@@ -3534,15 +3632,18 @@ class SolidLanguageServer(ABC):
         abs_path = self._resolve_workspace_relative_path(relative_file_path)
         uri = abs_path.as_uri()
         _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+        cleared_uris: list[str] = []
         with res_lock:
-            file_buffer = self.open_file_buffers.get(uri)
-            if file_buffer is None:
-                matched = self._find_open_buffers_for_path_locked(abs_path)
-                assert matched, f"File buffer not open for {uri}"
-                file_buffer = matched[0]
-            self._apply_set_contents_to_buffer_locked(file_buffer, new_contents)
-            buffer_uri = file_buffer.uri
-        self._clear_published_diagnostics_for_uri(buffer_uri)
+            matched = self._find_open_buffers_for_path_locked(abs_path)
+            exact_buf = self.open_file_buffers.get(uri)
+            if exact_buf is not None and exact_buf not in matched:
+                matched = [exact_buf, *matched]
+            assert matched, f"File buffer not open for {uri}"
+            for file_buffer in matched:
+                self._apply_set_contents_to_buffer_locked(file_buffer, new_contents)
+                cleared_uris.append(file_buffer.uri)
+        for buffer_uri in cleared_uris:
+            self._clear_published_diagnostics_for_uri(buffer_uri)
         for companion in self._iter_companion_servers():
             companion._sync_open_buffers_set_contents(abs_path, new_contents)
 
@@ -3610,16 +3711,21 @@ class SolidLanguageServer(ABC):
         uri = abs_path.as_uri()
         _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
 
+        cleared_uris: list[str] = []
         with res_lock:
-            # Ensure the file is open
-            file_buffer = self.open_file_buffers.get(uri)
-            if file_buffer is None:
-                matched = self._find_open_buffers_for_path_locked(abs_path)
-                assert matched, f"File buffer not open for {uri}"
-                file_buffer = matched[0]
-            new_l, new_c = self._apply_insert_to_buffer_locked(file_buffer, line, column, text_to_be_inserted)
-            buffer_uri = file_buffer.uri
-        self._clear_published_diagnostics_for_uri(buffer_uri)
+            # Ensure the file is open and update all aliased buffers sharing this physical file
+            matched = self._find_open_buffers_for_path_locked(abs_path)
+            exact_buf = self.open_file_buffers.get(uri)
+            if exact_buf is not None:
+                matched = [exact_buf] + [b for b in matched if b is not exact_buf]
+            assert matched, f"File buffer not open for {uri}"
+            new_l, new_c = self._apply_insert_to_buffer_locked(matched[0], line, column, text_to_be_inserted)
+            cleared_uris.append(matched[0].uri)
+            for alias_buf in matched[1:]:
+                self._apply_insert_to_buffer_locked(alias_buf, line, column, text_to_be_inserted)
+                cleared_uris.append(alias_buf.uri)
+        for buffer_uri in cleared_uris:
+            self._clear_published_diagnostics_for_uri(buffer_uri)
         for companion in self._iter_companion_servers():
             companion._sync_open_buffers_insert(abs_path, line, column, text_to_be_inserted)
         return ls_types.Position(line=new_l, character=new_c)
@@ -3641,16 +3747,21 @@ class SolidLanguageServer(ABC):
         uri = abs_path.as_uri()
         _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
 
+        cleared_uris: list[str] = []
         with res_lock:
-            # Ensure the file is open
-            file_buffer = self.open_file_buffers.get(uri)
-            if file_buffer is None:
-                matched = self._find_open_buffers_for_path_locked(abs_path)
-                assert matched, f"File buffer not open for {uri}"
-                file_buffer = matched[0]
-            deleted_text = self._apply_delete_to_buffer_locked(file_buffer, start, end)
-            buffer_uri = file_buffer.uri
-        self._clear_published_diagnostics_for_uri(buffer_uri)
+            # Ensure the file is open and update all aliased buffers sharing this physical file
+            matched = self._find_open_buffers_for_path_locked(abs_path)
+            exact_buf = self.open_file_buffers.get(uri)
+            if exact_buf is not None:
+                matched = [exact_buf] + [b for b in matched if b is not exact_buf]
+            assert matched, f"File buffer not open for {uri}"
+            deleted_text = self._apply_delete_to_buffer_locked(matched[0], start, end)
+            cleared_uris.append(matched[0].uri)
+            for alias_buf in matched[1:]:
+                self._apply_delete_to_buffer_locked(alias_buf, start, end)
+                cleared_uris.append(alias_buf.uri)
+        for buffer_uri in cleared_uris:
+            self._clear_published_diagnostics_for_uri(buffer_uri)
         for companion in self._iter_companion_servers():
             companion._sync_open_buffers_delete(abs_path, start, end)
         return deleted_text
@@ -3676,6 +3787,7 @@ class SolidLanguageServer(ABC):
             self.skip_ignored_paths = True
             self.enforce_workspace_containment = False
             self.dropped_locations: list[DroppedReferenceLocation] = []
+            self._active_uri: str | None = None
 
         def execute(self) -> list[ls_types.Location]:
             self._ensure_server_started()
@@ -3684,15 +3796,20 @@ class SolidLanguageServer(ABC):
             # arm indexing tracking before didOpen so that the subsequent wait can
             # observe the indexing progress triggered by opening the file
             self.language_server._pre_open_for_cross_file_references()
-            with self.language_server.open_file(self.relative_file_path):
-                self.language_server._wait_for_cross_file_references_if_needed()
+            with self.language_server.open_file(self.relative_file_path) as fb:
+                fb_uri = getattr(fb, "uri", None)
+                self._active_uri = fb_uri if isinstance(fb_uri, str) and fb_uri else None
                 try:
-                    response = self.send_request()
-                except Exception as e:
-                    mapped_exception = self.map_exception(e)
-                    if mapped_exception is not None:
-                        raise mapped_exception from e
-                    raise
+                    self.language_server._wait_for_cross_file_references_if_needed()
+                    try:
+                        response = self.send_request()
+                    except Exception as e:
+                        mapped_exception = self.map_exception(e)
+                        if mapped_exception is not None:
+                            raise mapped_exception from e
+                        raise
+                finally:
+                    self._active_uri = None
 
             result = self.normalize_response(response)
             if t0 is not None:
@@ -3866,7 +3983,9 @@ class SolidLanguageServer(ABC):
 
         def send_request(self) -> object | None:
             return self.language_server._send_definition_request(
-                self.language_server._create_text_document_position_params(self.relative_file_path, self.line, self.column)
+                self.language_server._create_text_document_position_params(
+                    self.relative_file_path, self.line, self.column, uri=self._active_uri
+                )
             )
 
         def normalize_response(self, response: object | None) -> list[ls_types.Location]:
@@ -3960,11 +4079,28 @@ class SolidLanguageServer(ABC):
     def _send_implementation_request(self, implementation_params: ImplementationParams) -> Definition | list[LocationLink] | None:
         return self.server.send.implementation(implementation_params)
 
-    def _create_text_document_position_params(self, relative_file_path: str, line: int, column: int) -> DefinitionParams:
+    @staticmethod
+    def _buffer_uri_or_fallback(fb: object, fallback_uri: str) -> str:
+        fb_uri = getattr(fb, "uri", None)
+        return fb_uri if isinstance(fb_uri, str) and fb_uri else fallback_uri
+
+    def _get_open_buffer_uri_or_resolve(self, relative_file_path: str) -> str:
+        """Return the URI of an already-open matching buffer (handling Windows case/symlink aliases) or resolve fresh."""
+        abs_path = self._resolve_workspace_relative_path(relative_file_path)
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+        with res_lock:
+            matched = self._find_open_buffers_for_path_locked(abs_path)
+            if matched:
+                return matched[0].uri
+        return abs_path.as_uri()
+
+    def _create_text_document_position_params(
+        self, relative_file_path: str, line: int, column: int, *, uri: str | None = None
+    ) -> DefinitionParams:
         return cast(
             DefinitionParams,
             {
-                LSPConstants.TEXT_DOCUMENT: {LSPConstants.URI: self._resolve_file_uri(relative_file_path)},
+                LSPConstants.TEXT_DOCUMENT: {LSPConstants.URI: uri or self._get_open_buffer_uri_or_resolve(relative_file_path)},
                 LSPConstants.POSITION: {
                     LSPConstants.LINE: line,
                     LSPConstants.CHARACTER: column,
@@ -3999,7 +4135,9 @@ class SolidLanguageServer(ABC):
 
         def send_request(self) -> object | None:
             return self.language_server._send_implementation_request(
-                self.language_server._create_text_document_position_params(self.relative_file_path, self.line, self.column),
+                self.language_server._create_text_document_position_params(
+                    self.relative_file_path, self.line, self.column, uri=self._active_uri
+                ),
             )
 
     def request_implementation(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
@@ -4031,7 +4169,7 @@ class SolidLanguageServer(ABC):
     def _send_references_request(self, relative_file_path: str, line: int, column: int) -> list[lsp_types.Location] | None:
         return self.server.send.references(
             {
-                "textDocument": {"uri": self._resolve_file_uri(relative_file_path)},
+                "textDocument": {"uri": self._get_open_buffer_uri_or_resolve(relative_file_path)},
                 "position": {"line": line, "character": column},
                 "context": {"includeDeclaration": False},
             }
@@ -4608,11 +4746,10 @@ class SolidLanguageServer(ABC):
 
         :return: A list of completions
         """
-        with self.open_file(relative_file_path):
-            open_file_buffer = self.open_file_buffers[self._resolve_file_uri(relative_file_path)]
+        with self.open_file(relative_file_path) as open_file_buffer:
             completion_params: LSPTypes.CompletionParams = {
                 "position": {"line": line, "character": column},
-                "textDocument": {"uri": open_file_buffer.uri},
+                "textDocument": {"uri": self._buffer_uri_or_fallback(open_file_buffer, self._resolve_file_uri(relative_file_path))},
                 "context": {"triggerKind": LSPTypes.CompletionTriggerKind.Invoked},
             }
             response: list[LSPTypes.CompletionItem] | LSPTypes.CompletionList | None = None
@@ -4738,9 +4875,11 @@ class SolidLanguageServer(ABC):
         :param file_data: the file data buffer, if already opened. If None, the file will be opened in this method.
         :return: the list of root symbols in the file.
         """
-        with self._open_file_context(relative_file_path, file_buffer=file_data):
+        with self._open_file_context(relative_file_path, file_buffer=file_data) as fb:
             log.debug(f"Requesting document symbols for {relative_file_path} from the Language Server")
-            response = self.server.send.document_symbol({"textDocument": {"uri": self._resolve_file_uri(relative_file_path)}})
+            response = self.server.send.document_symbol(
+                {"textDocument": {"uri": self._buffer_uri_or_fallback(fb, self._resolve_file_uri(relative_file_path))}}
+            )
             return response
 
     def _normalize_symbol_name(self, symbol: RawDocumentSymbol, relative_file_path: str) -> str:
@@ -5228,10 +5367,10 @@ class SolidLanguageServer(ABC):
 
         :return None
         """
-        with self.open_file(relative_file_path):
+        with self.open_file(relative_file_path) as fb:
             response = self.server.send.signature_help(
                 {
-                    "textDocument": {"uri": self._resolve_file_uri(relative_file_path)},
+                    "textDocument": {"uri": self._buffer_uri_or_fallback(fb, self._resolve_file_uri(relative_file_path))},
                     "position": {
                         "line": line,
                         "character": column,
@@ -6407,16 +6546,17 @@ class SolidLanguageServer(ABC):
         :param new_name: The new name for the symbol
         :return: A WorkspaceEdit containing the changes needed to rename the symbol, or None if rename is not supported
         """
-        params = RenameParams(
-            textDocument=ls_types.TextDocumentIdentifier(uri=self._resolve_file_uri(relative_file_path)),
-            position=ls_types.Position(line=line, character=column),
-            newName=new_name,
-        )
-
         # a rename edits every reference, so it needs the same cross-file readiness as a references request;
         # otherwise a server that is still loading the project may answer from the open files only
         self._pre_open_for_cross_file_references()
-        with self.open_file(relative_file_path):
+        with self.open_file(relative_file_path) as fb:
+            params = RenameParams(
+                textDocument=ls_types.TextDocumentIdentifier(
+                    uri=self._buffer_uri_or_fallback(fb, self._resolve_file_uri(relative_file_path))
+                ),
+                position=ls_types.Position(line=line, character=column),
+                newName=new_name,
+            )
             self._wait_for_cross_file_references_if_needed()
             return self.server.send.rename(params)
 
@@ -6531,9 +6671,15 @@ class SolidLanguageServer(ABC):
         direction = "subtypes" if subtypes else "supertypes"
         related_items: list[TypeHierarchyItem] = []
         try:
-            with self.open_file(relative_file_path):
+            with self.open_file(relative_file_path) as fb:
+                fb_uri = getattr(fb, "uri", None)
                 prepared = self.server.send.prepare_type_hierarchy(
-                    self._create_text_document_position_params(relative_file_path, line, column)
+                    self._create_text_document_position_params(
+                        relative_file_path,
+                        line,
+                        column,
+                        uri=fb_uri if isinstance(fb_uri, str) and fb_uri else None,
+                    )
                 )
                 for item in prepared or []:
                     if subtypes:
@@ -6643,9 +6789,16 @@ class SolidLanguageServer(ABC):
         abs_path = self._resolve_workspace_relative_path(relative_path)
         _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
         with self.open_file(relative_path) as fb:
+            cleared_uris: list[str] = []
             with res_lock:
-                self._apply_text_edits_to_buffer_locked(fb, edits)
-            self._clear_published_diagnostics_for_uri(fb.uri)
+                matched = self._find_open_buffers_for_path_locked(abs_path)
+                if fb not in matched:
+                    matched = [fb, *matched]
+                for target_buf in matched:
+                    self._apply_text_edits_to_buffer_locked(target_buf, edits)
+                    cleared_uris.append(target_buf.uri)
+            for buffer_uri in cleared_uris:
+                self._clear_published_diagnostics_for_uri(buffer_uri)
         for companion in self._iter_companion_servers():
             companion._sync_open_buffers_text_edits(abs_path, edits)
 
@@ -6922,9 +7075,9 @@ class SolidLanguageServer(ABC):
             with self.open_file(relative_file_path) as buf:
                 if hasattr(self, "_wait_for_cross_file_references_if_needed") and hasattr(self, "_has_waited_for_cross_file_references"):
                     self._wait_for_cross_file_references_if_needed()
-                buf_uri = getattr(buf, "uri", None) or self._resolve_file_uri(relative_file_path)
+                buf_uri = self._buffer_uri_or_fallback(buf, self._resolve_file_uri(relative_file_path))
                 raw_prepared: Any = self.server.send.prepare_call_hierarchy(
-                    self._create_text_document_position_params(relative_file_path, line, column)
+                    self._create_text_document_position_params(relative_file_path, line, column, uri=buf_uri)
                 )
                 if not raw_prepared:
                     return None, [], True

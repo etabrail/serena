@@ -678,7 +678,7 @@ def test_safe_delete_symbol_succeeds_when_complete_and_unreferenced(monkeypatch:
     result = api.safe_delete_symbol("unusedHelper", relative_path="src/unusedHelper.m")
 
     assert result == SUCCESS_RESULT
-    delete.assert_called_once_with("unusedHelper", relative_file_path="src/unusedHelper.m")
+    delete.assert_called_once_with("/unusedHelper", relative_file_path="src/unusedHelper.m")
 
 
 def test_file_change_notifier_detects_reverted_mtime_and_same_mtime_size_change(tmp_path: Path) -> None:

@@ -82,6 +82,7 @@ from solidlsp.language_servers.vscode_html_language_server import VsCodeHtmlLang
 from solidlsp.ls import (
     CallHierarchyEdge,
     CodeActionItem,
+    DefinitionLocationsResult,
     ImplementationLocationsResult,
     LanguageServerDependencyProvider,
     LSPFileBuffer,
@@ -774,51 +775,39 @@ class AngularLanguageServer(SolidLanguageServer):
     # Request routing — see module docstring for rationale per (op, ext) pair.
     # ---------------------------------------------------------------------
 
-    @staticmethod
-    def _request_companion_raw_document_symbols(
-        companion: SolidLanguageServer,
-        relative_file_path: str,
-        file_data: LSPFileBuffer | None,
-    ) -> list[SymbolInformation] | list[DocumentSymbol] | None:
-        with companion.open_file(relative_file_path) as companion_fb:
-            if file_data is not None and file_data._is_dirty_in_memory:
-                dirty_contents = file_data.contents
-                if companion_fb.contents != dirty_contents:
-                    was_dirty = companion_fb._is_dirty_in_memory
-                    prev_contents = companion_fb.contents
-                    companion.set_file_buffer_contents(relative_file_path, dirty_contents)
-                    try:
-                        return companion._request_raw_document_symbols(relative_file_path, file_data=companion_fb)
-                    finally:
-                        if was_dirty:
-                            companion.set_file_buffer_contents(relative_file_path, prev_contents)
-                        else:
-                            companion.reload_file_buffer_from_disk(relative_file_path)
-            return companion._request_raw_document_symbols(relative_file_path, file_data=companion_fb)
-
     @override
     def _request_raw_document_symbols(
         self, relative_file_path: str, file_data: LSPFileBuffer | None
     ) -> list[SymbolInformation] | list[DocumentSymbol] | None:
         if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            return self._request_companion_raw_document_symbols(self._ts_server, relative_file_path, file_data)
+            with self._synced_companion_context(
+                self._ts_server, relative_file_path, extra_dirty_buffer=(relative_file_path, file_data)
+            ) as comp_fb:
+                return self._ts_server._request_raw_document_symbols(relative_file_path, file_data=comp_fb)
         # ngserver returns -32601 for textDocument/documentSymbol on every .html file.
         # Route to the HTML companion which gives the structural element tree
         # (works on both plain HTML like index.html and Angular templates).
         if self._is_html_template_file(relative_file_path):
             if self._html_server is not None and self._html_server_started:
-                return self._request_companion_raw_document_symbols(self._html_server, relative_file_path, file_data)
+                with self._synced_companion_context(
+                    self._html_server, relative_file_path, extra_dirty_buffer=(relative_file_path, file_data)
+                ) as comp_fb:
+                    return self._html_server._request_raw_document_symbols(relative_file_path, file_data=comp_fb)
             log.debug("HTML companion unavailable for %s; returning None", relative_file_path)
             return None
         return super()._request_raw_document_symbols(relative_file_path, file_data)
 
     @override
-    def request_definition(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
+    def request_definition_with_status(self, relative_file_path: str, line: int, column: int) -> DefinitionLocationsResult:
         if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._ts_server.open_file(relative_file_path):
-                return self._ts_server.request_definition(relative_file_path, line, column)
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_definition_with_status(relative_file_path, line, column)
         # HTML templates: ngserver knows how to resolve template -> component
-        return super().request_definition(relative_file_path, line, column)
+        return super().request_definition_with_status(relative_file_path, line, column)
+
+    @override
+    def request_definition(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
+        return self.request_definition_with_status(relative_file_path, line, column).locations
 
     @override
     def request_references_with_status(self, relative_file_path: str, line: int, column: int) -> ReferenceLocationsResult:
@@ -837,7 +826,7 @@ class AngularLanguageServer(SolidLanguageServer):
             return primary_result
 
         try:
-            with self._ts_server.open_file(relative_file_path):
+            with self._synced_companion_context(self._ts_server, relative_file_path):
                 companion_result = self._ts_server.request_references_with_status(relative_file_path, line, column)
         except SolidLSPException as e:
             # Termination must propagate so tools_base can restart the LS and retry (as in ls.py).
@@ -887,7 +876,7 @@ class AngularLanguageServer(SolidLanguageServer):
     @override
     def request_rename_symbol_edit(self, relative_file_path: str, line: int, column: int, new_name: str) -> ls_types.WorkspaceEdit | None:
         if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._ts_server.open_file(relative_file_path):
+            with self._synced_companion_context(self._ts_server, relative_file_path):
                 return self._ts_server.request_rename_symbol_edit(relative_file_path, line, column, new_name)
         return super().request_rename_symbol_edit(relative_file_path, line, column, new_name)
 
@@ -896,14 +885,16 @@ class AngularLanguageServer(SolidLanguageServer):
         self, relative_file_path: str, line: int, column: int, file_buffer: LSPFileBuffer | None = None
     ) -> ls_types.Hover | None:
         if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._ts_server.open_file(relative_file_path) as ts_buffer:
+            with self._synced_companion_context(
+                self._ts_server, relative_file_path, extra_dirty_buffer=(relative_file_path, file_buffer)
+            ) as ts_buffer:
                 return self._ts_server.request_hover(relative_file_path, line, column, file_buffer=ts_buffer)
         return super().request_hover(relative_file_path, line, column, file_buffer=file_buffer)
 
     @override
     def request_implementation_with_status(self, relative_file_path: str, line: int, column: int) -> ImplementationLocationsResult:
         if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._ts_server.open_file(relative_file_path):
+            with self._synced_companion_context(self._ts_server, relative_file_path):
                 return self._ts_server.request_implementation_with_status(relative_file_path, line, column)
         return ImplementationLocationsResult(
             locations=[],
@@ -956,7 +947,7 @@ class AngularLanguageServer(SolidLanguageServer):
         # edited component before Serena fell back to pull diagnostics. The companion covers both
         # (the @angular/language-service plugin gives it the inline templates) in a measured 1.8s.
         if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._ts_server.open_file(relative_file_path):
+            with self._synced_companion_context(self._ts_server, relative_file_path):
                 return self._ts_server.request_published_text_document_diagnostics(
                     relative_file_path,
                     after_generation=after_generation,
@@ -989,7 +980,7 @@ class AngularLanguageServer(SolidLanguageServer):
         # but for component classes we want the TS error stream, which lives in the
         # companion typescript-language-server.
         if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._ts_server.open_file(relative_file_path):
+            with self._synced_companion_context(self._ts_server, relative_file_path):
                 return self._ts_server.request_text_document_diagnostics(
                     relative_file_path, start_line=start_line, end_line=end_line, min_severity=min_severity
                 )
@@ -1008,13 +999,14 @@ class AngularLanguageServer(SolidLanguageServer):
         insert_spaces: bool = True,
     ) -> list[ls_types.TextEdit]:
         if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            return self._ts_server.request_document_formatting(
-                relative_file_path,
-                start_line=start_line,
-                end_line=end_line,
-                tab_size=tab_size,
-                insert_spaces=insert_spaces,
-            )
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_document_formatting(
+                    relative_file_path,
+                    start_line=start_line,
+                    end_line=end_line,
+                    tab_size=tab_size,
+                    insert_spaces=insert_spaces,
+                )
         return super().request_document_formatting(
             relative_file_path,
             start_line=start_line,
@@ -1033,12 +1025,13 @@ class AngularLanguageServer(SolidLanguageServer):
         only_kinds: Sequence[str] | None = None,
     ) -> list[CodeActionItem]:
         if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            return self._ts_server.request_code_actions(
-                relative_file_path,
-                start_line=start_line,
-                end_line=end_line,
-                only_kinds=only_kinds,
-            )
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_code_actions(
+                    relative_file_path,
+                    start_line=start_line,
+                    end_line=end_line,
+                    only_kinds=only_kinds,
+                )
         return super().request_code_actions(
             relative_file_path,
             start_line=start_line,
@@ -1087,7 +1080,8 @@ class AngularLanguageServer(SolidLanguageServer):
         self, relative_file_path: str, line: int, column: int
     ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
         if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            return self._ts_server.request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
         return super().request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
 
     @override
@@ -1095,5 +1089,6 @@ class AngularLanguageServer(SolidLanguageServer):
         self, relative_file_path: str, line: int, column: int
     ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
         if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            return self._ts_server.request_call_hierarchy_incoming_calls(relative_file_path, line, column)
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_call_hierarchy_incoming_calls(relative_file_path, line, column)
         return super().request_call_hierarchy_incoming_calls(relative_file_path, line, column)

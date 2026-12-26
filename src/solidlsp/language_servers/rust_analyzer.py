@@ -10,6 +10,7 @@ import platform
 import shutil
 import subprocess
 import threading
+import time
 
 from overrides import override
 
@@ -758,6 +759,7 @@ class RustAnalyzer(SolidLanguageServer):
         self.server.on_notification("experimental/serverStatus", check_experimental_status)
 
         log.info("Starting RustAnalyzer server process")
+        self.server_ready.clear()
         self.server.start()
         initialize_params = self._create_initialize_params()
 
@@ -781,7 +783,17 @@ class RustAnalyzer(SolidLanguageServer):
         # readiness cannot hang startup indefinitely (previously this waited with no timeout).
         _SERVER_READY_TIMEOUT = 120.0
         log.info("Waiting for rust-analyzer to signal readiness (quiescent)...")
-        if self.server_ready.wait(timeout=_SERVER_READY_TIMEOUT):
+        deadline = time.monotonic() + _SERVER_READY_TIMEOUT
+        ready = False
+        while time.monotonic() < deadline:
+            remaining = min(0.25, max(0.0, deadline - time.monotonic()))
+            if self.server_ready.wait(timeout=remaining):
+                ready = True
+                break
+            if not self.server_started or not self.server.is_running():
+                log.warning("rust-analyzer stopped while waiting for readiness")
+                break
+        if ready:
             log.info("rust-analyzer ready")
-        else:
+        elif self.server_started and self.server.is_running():
             log.warning("rust-analyzer did not signal readiness within %.0fs; proceeding anyway", _SERVER_READY_TIMEOUT)

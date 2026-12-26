@@ -146,7 +146,7 @@ def search_text(
     :raises: ValueError if the pattern is not valid
     """
     if source_file_path and content is None:
-        with open(source_file_path) as f:
+        with open(source_file_path, encoding="utf-8") as f:
             content = f.read()
 
     if content is None:
@@ -970,49 +970,52 @@ class MultiFileReplacement:
             occurrences_by_file.setdefault(occ.relative_path, []).append(occ)
 
         # pre-verify every affected file and compute all updated contents before mutating disk
-        planned_writes: list[tuple[str, str, str]] = []
+        planned_writes: list[tuple[str, str, str, bytes | None]] = []
         for path, file_occurrences in occurrences_by_file.items():
             with EditedFileContext(path, code_editor) as context:
                 original_content = context.get_original_content()
             if original_content != self._contents[path]:
-                # normalize line endings only for comparison; if normalized text still matches, re-apply on current text
+                # normalize line endings only for comparison; if normalized text still matches, apply
+                # the selected occurrences to the captured snapshot and restore original line endings
                 if original_content.replace("\r\n", "\n") == self._contents[path].replace("\r\n", "\n"):
-                    fresh_by_index = {
-                        o.index_in_file: o for o in self._replacer.find_occurrences([(path, original_content)], self._needle, self._repl)
-                    }
-                    try:
-                        file_occurrences = [fresh_by_index[o.index_in_file] for o in file_occurrences]
-                    except KeyError as e:
-                        raise ValueError(
-                            f"The content of {path} changed while replacing (occurrence index {e} no longer resolves); "
-                            f"no files were modified. Re-run with dry_run=True for current ids."
-                        ) from e
+                    updated_from_snapshot = self._replacer.apply_to_content(self._contents[path], file_occurrences)
+                    updated_lf = updated_from_snapshot.replace("\r\n", "\n")
+                    updated_content = updated_lf.replace("\n", "\r\n") if "\r\n" in original_content else updated_lf
                 else:
                     raise ValueError(
                         f"The content of {path} changed while replacing; no files were modified. Re-run with dry_run=True for current ids."
                     )
-            updated_content = self._replacer.apply_to_content(original_content, file_occurrences)
-            planned_writes.append((path, original_content, updated_content))
+            else:
+                updated_content = self._replacer.apply_to_content(original_content, file_occurrences)
+            abs_path = os.path.join(code_editor.project_root, path)
+            orig_bytes: bytes | None = None
+            if os.path.isfile(abs_path):
+                with open(abs_path, "rb") as orig_f:
+                    orig_bytes = orig_f.read()
+            planned_writes.append((path, original_content, updated_content, orig_bytes))
 
         # apply writes with rollback of already-written files on mid-batch failure
-        applied_backups: list[tuple[str, str]] = []
+        applied_backups: list[tuple[str, str, bytes | None]] = []
         try:
-            for path, original_content, updated_content in planned_writes:
+            for path, original_content, updated_content, orig_bytes in planned_writes:
                 with EditedFileContext(path, code_editor) as context:
                     if context.get_original_content() != original_content:
                         raise ValueError(
                             f"The content of {path} changed concurrently during replacement; "
                             f"rolling back previously modified files. Re-run with dry_run=True for current ids."
                         )
-                    applied_backups.append((path, original_content))
+                    applied_backups.append((path, original_content, orig_bytes))
                     context.set_updated_content(updated_content)
         except BaseException as exc:
             rollback_failures: list[str] = []
-            for path, original_content in reversed(applied_backups):
+            for path, original_content, orig_bytes in reversed(applied_backups):
                 try:
-                    with EditedFileContext(path, code_editor) as context:
-                        if context.get_original_content() != original_content:
-                            context.set_updated_content(original_content)
+                    if orig_bytes is not None:
+                        code_editor.restore_raw_bytes(path, orig_bytes)
+                    else:
+                        with EditedFileContext(path, code_editor) as context:
+                            if context.get_original_content() != original_content:
+                                context.set_updated_content(original_content)
                 except BaseException:
                     rollback_failures.append(path)
             if rollback_failures:

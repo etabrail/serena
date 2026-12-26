@@ -24,21 +24,31 @@ class ExecutionResult(Generic[T], ToStringMixin):
         EXCEPTION = "error"
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self.result_value: T | None = None
         self.status: ExecutionResult.Status | None = None
-        self.exception: Exception | None = None
+        self.exception: BaseException | None = None
 
     def set_result_value(self, value: T) -> None:
-        self.result_value = value
-        self.status = ExecutionResult.Status.SUCCESS
+        with self._lock:
+            if self.status is not None:
+                return
+            self.result_value = value
+            self.status = ExecutionResult.Status.SUCCESS
 
     def set_timed_out(self, exception: TimeoutException) -> None:
-        self.exception = exception
-        self.status = ExecutionResult.Status.TIMEOUT
+        with self._lock:
+            if self.status is not None:
+                return
+            self.exception = exception
+            self.status = ExecutionResult.Status.TIMEOUT
 
-    def set_exception(self, exception: Exception) -> None:
-        self.exception = exception
-        self.status = ExecutionResult.Status.EXCEPTION
+    def set_exception(self, exception: BaseException) -> None:
+        with self._lock:
+            if self.status is not None:
+                return
+            self.exception = exception
+            self.status = ExecutionResult.Status.EXCEPTION
 
 
 def execute_with_timeout(func: Callable[[], T], timeout: float, function_name: str) -> ExecutionResult[T]:
@@ -56,7 +66,7 @@ def execute_with_timeout(func: Callable[[], T], timeout: float, function_name: s
         try:
             value = func()
             execution_result.set_result_value(value)
-        except Exception as e:
+        except BaseException as e:
             execution_result.set_exception(e)
 
     thread = threading.Thread(target=target, daemon=True)

@@ -31,6 +31,7 @@ from solidlsp.language_servers.typescript_language_server import (
 from solidlsp.ls import (
     CallHierarchyEdge,
     CodeActionItem,
+    DefinitionLocationsResult,
     DocumentSymbols,
     LanguageServerDependencyProvider,
     LanguageServerDependencyProviderSinglePath,
@@ -402,16 +403,23 @@ class AstroLanguageServer(SolidLanguageServer):
 
     def _cleanup_indexed_astro_files(self) -> None:
         if not self._indexed_astro_file_uris or self._ts_server is None:
+            self._indexed_astro_file_uris.clear()
             return
         log.debug("Cleaning up %d indexed .astro files", len(self._indexed_astro_file_uris))
-        for uri in self._indexed_astro_file_uris:
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ts_server._ensure_reservation_state()
+        for uri in list(self._indexed_astro_file_uris):
             try:
-                if uri in self._ts_server.open_file_buffers:
-                    file_buffer = self._ts_server.open_file_buffers[uri]
-                    file_buffer.ref_count -= 1
-                    if file_buffer.ref_count == 0:
-                        self._ts_server.server.notify.did_close_text_document({"textDocument": {"uri": uri}})
-                        del self._ts_server.open_file_buffers[uri]
+                with res_lock:
+                    file_buffer = self._ts_server.open_file_buffers.get(uri)
+                    if file_buffer is not None:
+                        file_buffer.ref_count -= 1
+                        if file_buffer.ref_count <= 0:
+                            file_buffer.ref_count = 0
+                            try:
+                                file_buffer.close()
+                            finally:
+                                if self._ts_server.open_file_buffers.get(uri) is file_buffer:
+                                    del self._ts_server.open_file_buffers[uri]
             except Exception as exc:
                 log.debug("Error closing indexed astro file %s: %s", uri, exc)
         self._indexed_astro_file_uris.clear()
@@ -596,7 +604,7 @@ class AstroLanguageServer(SolidLanguageServer):
 
         if _is_ts_file(relative_file_path):
             if self._ts_server is not None:
-                with self._ts_server.open_file(relative_file_path):
+                with self._synced_companion_context(self._ts_server, relative_file_path):
                     ts_result = self._ts_server.request_references_with_status(relative_file_path, line, column)
                 results.append(ts_result)
                 symbol_refs = self._deduplicate_reference_locations(symbol_refs, ts_result.locations)
@@ -607,7 +615,7 @@ class AstroLanguageServer(SolidLanguageServer):
         elif _is_astro_file(relative_file_path):
             if self._ts_server is not None:
                 try:
-                    with self._ts_server.open_file(relative_file_path):
+                    with self._synced_companion_context(self._ts_server, relative_file_path):
                         ts_result = self._ts_server.request_references_with_status(relative_file_path, line, column)
                     results.append(ts_result)
                     symbol_refs = self._deduplicate_reference_locations(symbol_refs, ts_result.locations)
@@ -628,50 +636,35 @@ class AstroLanguageServer(SolidLanguageServer):
     @override
     def request_rename_symbol_edit(self, relative_file_path: str, line: int, column: int, new_name: str) -> ls_types.WorkspaceEdit | None:
         if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            with self._ts_server.open_file(relative_file_path):
+            with self._synced_companion_context(self._ts_server, relative_file_path):
                 return self._ts_server.request_rename_symbol_edit(relative_file_path, line, column, new_name)
         return super().request_rename_symbol_edit(relative_file_path, line, column, new_name)
 
     @override
-    def request_definition(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
+    def request_definition_with_status(self, relative_file_path: str, line: int, column: int) -> DefinitionLocationsResult:
         if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            with self._ts_server.open_file(relative_file_path):
-                return self._ts_server.request_definition(relative_file_path, line, column)
-        return super().request_definition(relative_file_path, line, column)
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_definition_with_status(relative_file_path, line, column)
+        return super().request_definition_with_status(relative_file_path, line, column)
 
-    @staticmethod
-    def _request_companion_raw_document_symbols(
-        companion: SolidLanguageServer,
-        relative_file_path: str,
-        file_data: LSPFileBuffer | None,
-    ) -> list[SymbolInformation] | list[DocumentSymbol] | None:
-        with companion.open_file(relative_file_path) as companion_fb:
-            if file_data is not None and file_data._is_dirty_in_memory:
-                dirty_contents = file_data.contents
-                if companion_fb.contents != dirty_contents:
-                    was_dirty = companion_fb._is_dirty_in_memory
-                    prev_contents = companion_fb.contents
-                    companion.set_file_buffer_contents(relative_file_path, dirty_contents)
-                    try:
-                        return companion._request_raw_document_symbols(relative_file_path, file_data=companion_fb)
-                    finally:
-                        if was_dirty:
-                            companion.set_file_buffer_contents(relative_file_path, prev_contents)
-                        else:
-                            companion.reload_file_buffer_from_disk(relative_file_path)
-            return companion._request_raw_document_symbols(relative_file_path, file_data=companion_fb)
+    @override
+    def request_definition(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
+        return self.request_definition_with_status(relative_file_path, line, column).locations
 
     @override
     def _request_raw_document_symbols(
         self, relative_file_path: str, file_data: LSPFileBuffer | None
     ) -> list[SymbolInformation] | list[DocumentSymbol] | None:
         if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            return self._request_companion_raw_document_symbols(self._ts_server, relative_file_path, file_data)
+            with self._synced_companion_context(
+                self._ts_server, relative_file_path, extra_dirty_buffer=(relative_file_path, file_data)
+            ) as comp_fb:
+                return self._ts_server._request_raw_document_symbols(relative_file_path, file_data=comp_fb)
         return super()._request_raw_document_symbols(relative_file_path, file_data)
 
     @override
     def _document_symbols_cache_fingerprint(self) -> int:
-        return 2
+        return 3
 
     @override
     def _build_document_symbols_from_raw_symbols(self, relative_file_path: str, file_buffer: LSPFileBuffer) -> DocumentSymbols:
@@ -690,7 +683,7 @@ class AstroLanguageServer(SolidLanguageServer):
         min_severity: int = 4,
     ) -> list[ls_types.Diagnostic]:
         if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            with self._ts_server.open_file(relative_file_path):
+            with self._synced_companion_context(self._ts_server, relative_file_path):
                 return self._ts_server.request_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
         return super().request_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
 
@@ -724,15 +717,16 @@ class AstroLanguageServer(SolidLanguageServer):
         allow_cached: bool = True,
     ) -> list[ls_types.Diagnostic] | None:
         if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            return self._ts_server.request_published_text_document_diagnostics(
-                relative_file_path,
-                after_generation=after_generation,
-                timeout=timeout,
-                start_line=start_line,
-                end_line=end_line,
-                min_severity=min_severity,
-                allow_cached=allow_cached,
-            )
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_published_text_document_diagnostics(
+                    relative_file_path,
+                    after_generation=after_generation,
+                    timeout=timeout,
+                    start_line=start_line,
+                    end_line=end_line,
+                    min_severity=min_severity,
+                    allow_cached=allow_cached,
+                )
         return super().request_published_text_document_diagnostics(
             relative_file_path,
             after_generation=after_generation,
@@ -754,13 +748,14 @@ class AstroLanguageServer(SolidLanguageServer):
         insert_spaces: bool = True,
     ) -> list[ls_types.TextEdit]:
         if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            return self._ts_server.request_document_formatting(
-                relative_file_path,
-                start_line=start_line,
-                end_line=end_line,
-                tab_size=tab_size,
-                insert_spaces=insert_spaces,
-            )
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_document_formatting(
+                    relative_file_path,
+                    start_line=start_line,
+                    end_line=end_line,
+                    tab_size=tab_size,
+                    insert_spaces=insert_spaces,
+                )
         return super().request_document_formatting(
             relative_file_path,
             start_line=start_line,
@@ -779,12 +774,13 @@ class AstroLanguageServer(SolidLanguageServer):
         only_kinds: Sequence[str] | None = None,
     ) -> list[CodeActionItem]:
         if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            return self._ts_server.request_code_actions(
-                relative_file_path,
-                start_line=start_line,
-                end_line=end_line,
-                only_kinds=only_kinds,
-            )
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_code_actions(
+                    relative_file_path,
+                    start_line=start_line,
+                    end_line=end_line,
+                    only_kinds=only_kinds,
+                )
         return super().request_code_actions(
             relative_file_path,
             start_line=start_line,
@@ -833,7 +829,8 @@ class AstroLanguageServer(SolidLanguageServer):
         self, relative_file_path: str, line: int, column: int
     ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
         if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            return self._ts_server.request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
         return super().request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
 
     @override
@@ -841,7 +838,8 @@ class AstroLanguageServer(SolidLanguageServer):
         self, relative_file_path: str, line: int, column: int
     ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
         if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            return self._ts_server.request_call_hierarchy_incoming_calls(relative_file_path, line, column)
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_call_hierarchy_incoming_calls(relative_file_path, line, column)
         return super().request_call_hierarchy_incoming_calls(relative_file_path, line, column)
 
     @override

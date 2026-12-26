@@ -90,7 +90,7 @@ class CodeEditor(Generic[TSymbol], ABC):
             parent_dir = os.path.dirname(abs_path)
             os.makedirs(parent_dir, exist_ok=True)
             # write the file atomically to avoid partial writes, normalizing CRLF to LF before newline translation
-            newline = self.line_ending.get_newline_str_for_write(abs_path)
+            newline = self.line_ending.get_newline_str_for_write(abs_path, encoding=self.encoding)
             normalized_contents = contents.replace("\r\n", "\n")
             write_file_atomic(abs_path, normalized_contents, encoding=self.encoding, newline=newline)
             self._on_file_created(relative_path)
@@ -202,8 +202,14 @@ class CodeEditor(Generic[TSymbol], ABC):
     def _save_edited_file(self, edited_file: "CodeEditor.EditedFile") -> None:
         abs_path = os.path.join(self.project_root, edited_file.relative_path)
         new_contents = edited_file.get_contents().replace("\r\n", "\n")
-        newline = self.line_ending.get_newline_str_for_write(abs_path)
+        newline = self.line_ending.get_newline_str_for_write(abs_path, encoding=self.encoding)
         write_file_atomic(abs_path, new_contents, encoding=self.encoding, newline=newline)
+
+    def restore_raw_bytes(self, relative_path: str, raw_bytes: bytes) -> None:
+        """Restore exact raw file bytes on disk (used for lossless rollback without line-ending re-encoding)."""
+        self.project.validate_relative_path(relative_path)
+        abs_path = os.path.join(self.project_root, relative_path)
+        write_bytes_atomic(abs_path, raw_bytes)
 
     @abstractmethod
     def _find_unique_symbol(self, name_path: str, relative_file_path: str) -> TSymbol:
@@ -592,6 +598,32 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                         log.debug("Failed to resync sibling open buffer for %s", abs_path, exc_info=True)
             if hasattr(ls_manager, "send_project_file_events"):
                 ls_manager.send_project_file_events([LanguageServerFileChangeEvent(edited_file.relative_path, FileChangeType.Changed)])
+
+    def restore_raw_bytes(self, relative_path: str, raw_bytes: bytes) -> None:
+        super().restore_raw_bytes(relative_path, raw_bytes)
+        abs_path = Path(os.path.join(self.project_root, relative_path))
+        lang_server = self._get_language_server(relative_path)
+        try:
+            lang_server.resync_open_buffer_for_path(abs_path, force=True)
+        except TypeError:
+            lang_server.resync_open_buffer_for_path(abs_path)
+        except Exception:
+            log.debug("Failed to resync open buffer during rollback for %s", abs_path, exc_info=True)
+        lang_server.invalidate_caches_for_paths([abs_path])
+        ls_manager = getattr(self.project, "language_server_manager", None)
+        if ls_manager is not None:
+            if hasattr(ls_manager, "iter_running_language_servers"):
+                for other_ls in ls_manager.iter_running_language_servers():
+                    if other_ls is lang_server:
+                        continue
+                    try:
+                        other_ls.resync_open_buffer_for_path(abs_path, force=True)
+                    except TypeError:
+                        other_ls.resync_open_buffer_for_path(abs_path)
+                    except Exception:
+                        log.debug("Failed to resync sibling open buffer during rollback for %s", abs_path, exc_info=True)
+            if hasattr(ls_manager, "send_project_file_events"):
+                ls_manager.send_project_file_events([LanguageServerFileChangeEvent(relative_path, FileChangeType.Changed)])
 
     @contextmanager
     def _open_file_context(self, relative_path: str) -> Iterator["CodeEditor.EditedFile"]:
@@ -1633,6 +1665,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         plan: WorkspaceEditPlan,
         *,
         preserve_uniform_eol: bool = False,
+        strip_bom_policy: bool | None = None,
     ) -> "LanguageServerCodeEditor.WorkspaceEditApplyResult":
         """
         Applies a typed :class:`WorkspaceEditPlan` transactionally under
@@ -1714,11 +1747,12 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                     expected_hashes_by_norm[norm] = expected_sha
                     expected_paths_by_norm[norm] = touched_abs
 
-            strip_bom_policy = bool(
-                lang_server.strips_utf8_bom_in_document_positions()
-                if hasattr(lang_server, "strips_utf8_bom_in_document_positions")
-                else False
-            )
+            if strip_bom_policy is None:
+                strip_bom_policy = bool(
+                    lang_server.strips_utf8_bom_in_document_positions()
+                    if hasattr(lang_server, "strips_utf8_bom_in_document_positions")
+                    else False
+                )
 
             # 2. Faithful ordered preflight simulation BEFORE mutating any byte on disk.
             sim_result = self._simulate_workspace_edit_ops(
@@ -2476,6 +2510,11 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             return self.apply_safe_delete_plan(lang_server, name_path_pattern, mutations.plan_safe_delete(target))
 
         # resolve and check references for standard LSP servers
+        target_abs_path = os.path.join(self.project_root, relative_path)
+        pre_check_sha: str | None = None
+        if os.path.isfile(target_abs_path) and not is_symlink_or_junction(target_abs_path):
+            pre_check_sha = hashlib.sha256(Path(target_abs_path).read_bytes()).hexdigest()
+
         symbol = self._symbol_retriever.find_unique(name_path_pattern, substring_matching=False, within_relative_path=relative_path)
         symbol_rel_path = symbol.relative_path
         if symbol_rel_path is None or normalize_platform_path(symbol_rel_path) != normalize_platform_path(relative_path):
@@ -2499,7 +2538,17 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             reason_suffix = f": {coverage.reason}" if coverage.reason else ""
             return f"Cannot safely delete {symbol_name_path}: reference lookup was {coverage.status}{reason_suffix}"
 
-        self.delete_symbol(symbol_name_path, relative_file_path=symbol_rel_path)
+        if pre_check_sha is not None:
+            symbol_abs_path = os.path.join(self.project_root, symbol_rel_path)
+            if not os.path.isfile(symbol_abs_path) or is_symlink_or_junction(symbol_abs_path):
+                raise ValueError(f"Pre-write verification failed: {symbol_rel_path!r} changed or disappeared before safe deletion.")
+            if hashlib.sha256(Path(symbol_abs_path).read_bytes()).hexdigest() != pre_check_sha:
+                raise ValueError(
+                    f"Pre-write content hash mismatch for {symbol_rel_path!r}; file changed during reference verification, aborting deletion."
+                )
+
+        anchored_name_path = symbol_name_path if symbol_name_path.startswith("/") else f"/{symbol_name_path}"
+        self.delete_symbol(anchored_name_path, relative_file_path=symbol_rel_path)
         return "OK"
 
     def rename_symbol(self, name_path: str, relative_path: str, new_name: str) -> str:
@@ -2697,10 +2746,9 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             return self.FormatFileResult(relative_path=relative_path, changed=False, dry_run=dry_run, num_edits=0)
 
         edits = self._normalize_edits_for_eol(raw_edits, target_eol=target_eol)
-        strip_bom_policy = bool(
-            lang_server.strips_utf8_bom_in_document_positions() if hasattr(lang_server, "strips_utf8_bom_in_document_positions") else False
-        )
-        updated_bytes = self._apply_text_edits_to_raw_bytes(orig_bytes, edits, strip_utf8_bom=strip_bom_policy)
+        # Standard LSP textDocument/formatting edits are addressed against the open TextDocument
+        # coordinates sent via didOpen (which retains a leading U+FEFF under plain utf-8).
+        updated_bytes = self._apply_text_edits_to_raw_bytes(orig_bytes, edits, strip_utf8_bom=False)
         if updated_bytes == orig_bytes:
             return self.FormatFileResult(relative_path=relative_path, changed=False, dry_run=dry_run, num_edits=0)
 
@@ -2723,7 +2771,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             workspace_edit=cast(ls_types.WorkspaceEdit, {"changes": {file_uri: edits}}),
             expected_file_hashes=((file_uri, orig_sha),),
         )
-        self._apply_workspace_edit_plan(lang_server, plan, preserve_uniform_eol=True)
+        self._apply_workspace_edit_plan(lang_server, plan, preserve_uniform_eol=True, strip_bom_policy=False)
         return self.FormatFileResult(
             relative_path=relative_path,
             changed=True,
@@ -2920,7 +2968,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             workspace_edit=selected.workspace_edit,
             expected_file_hashes=tuple(expected_hashes),
         )
-        self._apply_workspace_edit_plan(lang_server, plan, preserve_uniform_eol=True)
+        self._apply_workspace_edit_plan(lang_server, plan, preserve_uniform_eol=True, strip_bom_policy=False)
         return self.ApplyCodeActionResult(
             relative_path=relative_path,
             action_id=selected.action_id,
@@ -2938,6 +2986,10 @@ class JetBrainsCodeEditor(CodeEditor[JetBrainsSymbol]):
         super().__init__(project)
 
     def _on_file_created(self, relative_path: str) -> None:
+        self._refresh_file_in_ide(relative_path)
+
+    def restore_raw_bytes(self, relative_path: str, raw_bytes: bytes) -> None:
+        super().restore_raw_bytes(relative_path, raw_bytes)
         self._refresh_file_in_ide(relative_path)
 
     class EditedFile(CodeEditor.EditedFile):

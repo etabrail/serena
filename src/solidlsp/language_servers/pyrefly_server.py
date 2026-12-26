@@ -21,7 +21,7 @@ from typing import Any
 from typing_extensions import override
 
 from solidlsp import ls_types
-from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderUvx, SolidLanguageServer
+from solidlsp.ls import DefiningSymbolResult, LanguageServerDependencyProvider, LanguageServerDependencyProviderUvx, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
@@ -103,6 +103,8 @@ class PyreflyLanguageServer(SolidLanguageServer):
         the request after a short delay instead of surfacing the error to the caller.
         """
         inner_send_request = self.server.send_request
+        if getattr(inner_send_request, "_pyrefly_retry_wrapped", False):
+            return
 
         def send_request_with_retry(method: str, params: dict | None = None, timeout: float | None = None) -> PayloadLike:
             last_exc: SolidLSPException | None = None
@@ -125,6 +127,7 @@ class PyreflyLanguageServer(SolidLanguageServer):
             assert last_exc is not None
             raise last_exc
 
+        send_request_with_retry._pyrefly_retry_wrapped = True  # type: ignore[attr-defined]
         self.server.send_request = send_request_with_retry  # type: ignore[method-assign]
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
@@ -149,16 +152,14 @@ class PyreflyLanguageServer(SolidLanguageServer):
     def is_ignored_dirname(self, dirname: str) -> bool:
         return super().is_ignored_dirname(dirname) or dirname in ["venv", "__pycache__"]
 
-    @override
-    def request_defining_symbol(
+    def _promote_init_to_enclosing_class(
         self,
+        symbol: ls_types.UnifiedSymbolInformation,
         relative_file_path: str,
         line: int,
-        column: int,
-        include_body: bool = False,
-    ) -> ls_types.UnifiedSymbolInformation | None:
-        symbol = super().request_defining_symbol(relative_file_path, line, column, include_body=include_body)
-        if symbol is None or symbol.get("name") != "__init__":
+        include_body: bool,
+    ) -> ls_types.UnifiedSymbolInformation:
+        if symbol.get("name") != "__init__":
             return symbol
 
         # Pyrefly resolves a constructor call (e.g. ``User(...)``) to the class's ``__init__`` method,
@@ -168,13 +169,48 @@ class PyreflyLanguageServer(SolidLanguageServer):
         if location is not None:
             def_path = location.get("relativePath")
             def_line = location.get("range", {}).get("start", {}).get("line")
-            if (def_path, def_line) == (relative_file_path, line):
-                return symbol
+            if def_path is not None:
+                norm_def = os.path.normcase(os.path.normpath(def_path))
+                norm_req = os.path.normcase(os.path.normpath(relative_file_path))
+                if (norm_def, def_line) == (norm_req, line):
+                    return symbol
 
         enclosing = self.request_container_of_symbol(symbol, include_body=include_body)
         if enclosing is not None and enclosing.get("kind") == ls_types.SymbolKind.Class:
             return enclosing
         return symbol
+
+    @override
+    def request_defining_symbol_with_status(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+        include_body: bool = False,
+    ) -> DefiningSymbolResult:
+        result = super().request_defining_symbol_with_status(relative_file_path, line, column, include_body=include_body)
+        if result.symbol is None or result.symbol.get("name") != "__init__":
+            return result
+        promoted = self._promote_init_to_enclosing_class(result.symbol, relative_file_path, line, include_body)
+        if promoted is result.symbol:
+            return result
+        return DefiningSymbolResult(
+            symbol=promoted,
+            status=result.status,
+            reason=result.reason,
+            external_target=result.external_target,
+            dropped_locations=result.dropped_locations,
+        )
+
+    @override
+    def request_defining_symbol(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+        include_body: bool = False,
+    ) -> ls_types.UnifiedSymbolInformation | None:
+        return self.request_defining_symbol_with_status(relative_file_path, line, column, include_body=include_body).symbol
 
     @override
     def _get_language_id_for_file(self, relative_file_path: str) -> str:
@@ -269,6 +305,8 @@ class PyreflyLanguageServer(SolidLanguageServer):
                     self._indexing_complete.set()
 
         # setting up handlers
+        self._indexing_complete.clear()
+        self._active_progress_tokens.clear()
         self.server.on_request("client/registerCapability", do_nothing)
         self.server.on_request("workspace/configuration", workspace_configuration_handler)
         self.server.on_request("window/workDoneProgress/create", work_done_progress_create)

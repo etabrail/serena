@@ -182,13 +182,23 @@ class ClangdLanguageServer(SolidLanguageServer):
             cpp_settings = self._custom_settings or {}
             compile_commands_rel_dir = cpp_settings.get("compile_commands_dir", ".serena")
             compile_commands_dir = os.path.join(self.repository_root_path, compile_commands_rel_dir)
+            compile_commands_path = os.path.join(compile_commands_dir, "compile_commands.json")
+
+            # Never overwrite the user's original compile_commands.json in place
+            if os.path.normcase(os.path.realpath(compile_commands_path)) == os.path.normcase(os.path.realpath(compile_db_path)):
+                log.warning(
+                    "Configured compile_commands_dir %r would overwrite original compile_commands.json; falling back to '.serena'",
+                    compile_commands_rel_dir,
+                )
+                compile_commands_dir = os.path.join(self.repository_root_path, ".serena")
+                compile_commands_path = os.path.join(compile_commands_dir, "compile_commands.json")
+
             os.makedirs(compile_commands_dir, exist_ok=True)
 
-            # Write the transformed compile_commands.json
-            # clangd looks for compile_commands.json in the --compile-commands-dir
-            compile_commands_path = os.path.join(compile_commands_dir, "compile_commands.json")
-            with open(compile_commands_path, "w", encoding="utf-8") as f:
-                json.dump(compile_commands, f, indent=2)
+            # Write the transformed compile_commands.json atomically
+            from serena.util.file_system import write_file_atomic
+
+            write_file_atomic(compile_commands_path, json.dumps(compile_commands, indent=2), encoding="utf-8")
 
             # Track the directory for --compile-commands-dir
 

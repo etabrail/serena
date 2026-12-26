@@ -253,13 +253,17 @@ def check_metals_db_status(project_path: Path) -> tuple[MetalsDbStatus, MetalsLo
     lock_info = parse_h2_lock_file(lock_path)
 
     if lock_info is None:
-        # Lock file exists but couldn't be read - treat as stale
-        log.warning(f"Could not read lock file at {lock_path}, treating as stale")
-        return MetalsDbStatus.STALE_LOCK, MetalsLockInfo(
+        if not lock_path.exists():
+            log.debug(f"Metals lock file disappeared while reading at {lock_path}")
+            return MetalsDbStatus.NO_LOCK, None
+        # Lock file exists but couldn't be read (e.g. held exclusively by a live H2 instance on Windows) —
+        # never auto-delete an unreadable lock.
+        log.warning(f"Could not read lock file at {lock_path}, treating as active instance")
+        return MetalsDbStatus.ACTIVE_INSTANCE, MetalsLockInfo(
             pid=None,
             port=None,
             lock_path=lock_path,
-            is_stale=True,
+            is_stale=False,
             raw_content="<unreadable>",
         )
 

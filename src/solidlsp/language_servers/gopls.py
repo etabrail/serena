@@ -172,7 +172,7 @@ class Gopls(SolidLanguageServer):
     @override
     def _document_symbols_cache_fingerprint(self) -> Hashable:
         normalize_symbol_name_version = 1
-        build_document_symbols_impl_version = 3
+        build_document_symbols_impl_version = 4
         return normalize_symbol_name_version, build_document_symbols_impl_version
 
     @override
@@ -226,18 +226,20 @@ class Gopls(SolidLanguageServer):
             file_lines = file_data.split_lines()
             body_factory = SymbolBodyFactory(file_data)
 
-            # extend ranges recursively, operating on copies so the cached symbols are not mutated.
-            # Children keep their `parent` back-pointer aimed at the original (un-extended) node;
-            # this is intentional and safe, because ancestor traversal only reads name/kind/overload
-            # index (see Symbol.iter_ancestors), none of which the extension changes. Rebinding the
-            # back-pointers would force a deep copy of every extended subtree for no observable gain.
-            def extend_symbol_and_children(symbol: ls_types.UnifiedSymbolInformation) -> ls_types.UnifiedSymbolInformation:
+            # extend ranges recursively on copies and rebind child `parent` back-pointers to the
+            # extended ancestor so parent traversal sees the updated range/body consistently.
+            def extend_symbol_and_children(
+                symbol: ls_types.UnifiedSymbolInformation,
+                parent: ls_types.UnifiedSymbolInformation | None = None,
+            ) -> ls_types.UnifiedSymbolInformation:
                 extended = self._extend_go_symbol_range_to_include_leading_keyword(symbol, file_lines, body_factory)
                 children = symbol.get("children")
+                if extended is symbol and (children or parent is not None):
+                    extended = symbol.copy()
+                if parent is not None:
+                    extended["parent"] = parent
                 if children:
-                    if extended is symbol:
-                        extended = symbol.copy()
-                    extended["children"] = [extend_symbol_and_children(child) for child in children]
+                    extended["children"] = [extend_symbol_and_children(child, extended) for child in children]
                 return extended
 
             extended_root_symbols = [extend_symbol_and_children(sym) for sym in document_symbols.root_symbols]

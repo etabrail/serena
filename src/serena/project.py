@@ -205,7 +205,7 @@ class Project(ToStringMixin):
     def _tostring_additional_entries(self) -> dict[str, Any]:
         return {"root": self.project_root, "name": self.project_name}
 
-    def set_agent(self, agent: "SerenaAgent") -> None:
+    def set_agent(self, agent: "SerenaAgent | None") -> None:
         self._agent = agent
 
     @property

@@ -292,14 +292,12 @@ class SerenaDashboardTrayManager:
             time.sleep(self.ALIVE_CHECK_INTERVAL_SECONDS)
 
             try:
-                dead_ports: list[int] = []
-
                 if self._alive_check_use_pid:
                     with self._lock:
-                        ports_and_processes = [(port, inst.parent_process) for port, inst in self._instances.items()]
+                        ports_and_instances = [(port, inst, inst.parent_process) for port, inst in self._instances.items()]
 
-                    dead_ports = []
-                    for port, process in ports_and_processes:
+                    dead_entries: list[tuple[int, Any]] = []
+                    for port, inst, process in ports_and_instances:
                         is_dead = False
                         try:
                             if not process.is_running():
@@ -308,29 +306,34 @@ class SerenaDashboardTrayManager:
                             # parent process already exited
                             is_dead = True
                         if is_dead:
-                            dead_ports.append(port)
+                            dead_entries.append((port, inst))
                 else:
-                    # collect ports to check
+                    # collect ports and instance references to check
                     with self._lock:
-                        ports_to_check = list(self._instances.keys())
+                        ports_and_instances_no_pid = list(self._instances.items())
 
+                    dead_entries = []
                     # probe each instance
-                    for port in ports_to_check:
+                    for port, inst in ports_and_instances_no_pid:
                         try:
                             url = f"http://127.0.0.1:{port}/heartbeat"
                             req = urllib.request.Request(url, method="GET")
                             with urllib.request.urlopen(req, timeout=1):
                                 pass
                         except Exception:
-                            dead_ports.append(port)
+                            dead_entries.append((port, inst))
 
-                # remove dead instances
-                if dead_ports:
+                # remove only the exact dead instance (do not evict a newer instance that reused the port)
+                if dead_entries:
+                    removed_any = False
                     with self._lock:
-                        for port in dead_ports:
-                            self._instances.pop(port, None)
-                            log.info("Removed unreachable instance on port %d", port)
-                    self._update_menu()
+                        for port, inst in dead_entries:
+                            if self._instances.get(port) is inst:
+                                self._instances.pop(port, None)
+                                removed_any = True
+                                log.info("Removed unreachable instance on port %d", port)
+                    if removed_any:
+                        self._update_menu()
 
                 # terminate if no instances remain
                 with self._lock:

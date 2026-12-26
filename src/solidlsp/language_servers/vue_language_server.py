@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from time import sleep
 from typing import Any, cast
+from urllib.parse import urlparse
 
 from overrides import override
 
@@ -24,6 +25,7 @@ from solidlsp.language_servers.typescript_language_server import (
 from solidlsp.ls import (
     CallHierarchyEdge,
     CodeActionItem,
+    DefinitionLocationsResult,
     ImplementationLocationsResult,
     LanguageServerDependencyProvider,
     LSPFileBuffer,
@@ -355,12 +357,27 @@ class VueLanguageServer(SolidLanguageServer):
         dropped: list[DroppedReferenceLocation],
     ) -> dict[str, Any] | None:
         raw_uri = str(item["uri"])
-        abs_path = PathUtils.uri_to_path(raw_uri)
-        resolved_abs = Path(abs_path).resolve()
+        parsed_uri = urlparse(raw_uri)
+        if parsed_uri.scheme.lower() != "file":
+            dropped.append(DroppedReferenceLocation(uri=raw_uri, reason="invalid_item"))
+            return None
+        if parsed_uri.netloc and parsed_uri.netloc.lower() != "localhost":
+            if parsed_uri.netloc.lower() not in self._get_configured_unc_authorities():
+                dropped.append(DroppedReferenceLocation(uri=raw_uri, reason="outside_repository"))
+                return None
+        try:
+            abs_path = PathUtils.uri_to_path(raw_uri)
+            resolved_abs = Path(abs_path).resolve()
+        except Exception:
+            dropped.append(DroppedReferenceLocation(uri=raw_uri, reason="invalid_item"))
+            return None
         ws_status = self.PathWorkspaceStatus.from_abs_resolved_path(resolved_abs, self)
         if not ws_status.is_in_workspace_folder or ws_status.workspace_root is None:
             log.debug(f"Found reference outside repository: {abs_path}, skipping")
             dropped.append(DroppedReferenceLocation(uri=raw_uri, reason="outside_repository", path=abs_path))
+            return None
+        if not resolved_abs.exists():
+            dropped.append(DroppedReferenceLocation(uri=raw_uri, reason="nonexistent_path", path=abs_path))
             return None
 
         resolved_repo_root = Path(self.repository_root_path).resolve()
@@ -388,20 +405,24 @@ class VueLanguageServer(SolidLanguageServer):
 
     def _send_ts_references_request_with_status(self, relative_file_path: str, line: int, column: int) -> ReferenceLocationsResult:
         assert self._ts_server is not None
-        uri = self._resolve_file_uri(relative_file_path)
-        request_params = {
-            "textDocument": {"uri": uri},
-            "position": {"line": line, "character": column},
-            "context": {"includeDeclaration": True},
-        }
+        self._ts_server._raise_if_crashed()
 
-        with self._ts_server.open_file(relative_file_path):
+        with self._synced_companion_context(self._ts_server, relative_file_path) as comp_fb:
+            uri = comp_fb.uri if comp_fb is not None else self._resolve_file_uri(relative_file_path)
+            request_params = {
+                "textDocument": {"uri": uri},
+                "position": {"line": line, "character": column},
+                "context": {"includeDeclaration": True},
+            }
             response = self._ts_server.handler.send.references(request_params)  # type: ignore[arg-type]
 
         result: list[ls_types.Location] = []
         dropped: list[DroppedReferenceLocation] = []
         if response is not None:
             for item in response:
+                if not isinstance(item, dict) or "uri" not in item:
+                    dropped.append(DroppedReferenceLocation(uri=str(item), reason="invalid_item"))
+                    continue
                 normalized = self._normalize_vue_reference_item(cast(dict[str, Any], item), dropped)
                 if normalized is not None:
                     result.append(ls_types.Location(**normalized))  # type: ignore
@@ -512,24 +533,28 @@ class VueLanguageServer(SolidLanguageServer):
         return self.request_references_with_status(relative_file_path, line, column).locations
 
     @override
-    def request_definition(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
+    def request_definition_with_status(self, relative_file_path: str, line: int, column: int) -> DefinitionLocationsResult:
         self._ensure_ls_operational()
         assert self._ts_server is not None
-        with self._ts_server.open_file(relative_file_path):
-            return self._ts_server.request_definition(relative_file_path, line, column)
+        with self._synced_companion_context(self._ts_server, relative_file_path):
+            return self._ts_server.request_definition_with_status(relative_file_path, line, column)
+
+    @override
+    def request_definition(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
+        return self.request_definition_with_status(relative_file_path, line, column).locations
 
     @override
     def request_implementation_with_status(self, relative_file_path: str, line: int, column: int) -> ImplementationLocationsResult:
         self._ensure_ls_operational()
         assert self._ts_server is not None
-        with self._ts_server.open_file(relative_file_path):
+        with self._synced_companion_context(self._ts_server, relative_file_path):
             return self._ts_server.request_implementation_with_status(relative_file_path, line, column)
 
     @override
     def request_rename_symbol_edit(self, relative_file_path: str, line: int, column: int, new_name: str) -> ls_types.WorkspaceEdit | None:
         self._ensure_ls_operational()
         assert self._ts_server is not None
-        with self._ts_server.open_file(relative_file_path):
+        with self._synced_companion_context(self._ts_server, relative_file_path):
             return self._ts_server.request_rename_symbol_edit(relative_file_path, line, column, new_name)
 
     @override
@@ -542,7 +567,8 @@ class VueLanguageServer(SolidLanguageServer):
     ) -> list[ls_types.Diagnostic]:
         self._ensure_ls_operational()
         assert self._ts_server is not None
-        return self._ts_server.request_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
+        with self._synced_companion_context(self._ts_server, relative_file_path):
+            return self._ts_server.request_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
 
     @override
     def get_published_diagnostics_generation(self, relative_file_path: str) -> int:
@@ -575,15 +601,16 @@ class VueLanguageServer(SolidLanguageServer):
     ) -> list[ls_types.Diagnostic] | None:
         self._ensure_ls_operational()
         if self._ts_server is not None:
-            return self._ts_server.request_published_text_document_diagnostics(
-                relative_file_path,
-                after_generation=after_generation,
-                timeout=timeout,
-                start_line=start_line,
-                end_line=end_line,
-                min_severity=min_severity,
-                allow_cached=allow_cached,
-            )
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_published_text_document_diagnostics(
+                    relative_file_path,
+                    after_generation=after_generation,
+                    timeout=timeout,
+                    start_line=start_line,
+                    end_line=end_line,
+                    min_severity=min_severity,
+                    allow_cached=allow_cached,
+                )
         return super().request_published_text_document_diagnostics(
             relative_file_path,
             after_generation=after_generation,
@@ -606,13 +633,14 @@ class VueLanguageServer(SolidLanguageServer):
     ) -> list[ls_types.TextEdit]:
         self._ensure_ls_operational()
         if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            return self._ts_server.request_document_formatting(
-                relative_file_path,
-                start_line=start_line,
-                end_line=end_line,
-                tab_size=tab_size,
-                insert_spaces=insert_spaces,
-            )
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_document_formatting(
+                    relative_file_path,
+                    start_line=start_line,
+                    end_line=end_line,
+                    tab_size=tab_size,
+                    insert_spaces=insert_spaces,
+                )
         return super().request_document_formatting(
             relative_file_path,
             start_line=start_line,
@@ -656,12 +684,13 @@ class VueLanguageServer(SolidLanguageServer):
     ) -> list[CodeActionItem]:
         self._ensure_ls_operational()
         if self._ts_server is not None:
-            return self._ts_server.request_code_actions(
-                relative_file_path,
-                start_line=start_line,
-                end_line=end_line,
-                only_kinds=only_kinds,
-            )
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_code_actions(
+                    relative_file_path,
+                    start_line=start_line,
+                    end_line=end_line,
+                    only_kinds=only_kinds,
+                )
         return super().request_code_actions(
             relative_file_path,
             start_line=start_line,
@@ -687,7 +716,8 @@ class VueLanguageServer(SolidLanguageServer):
     ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
         self._ensure_ls_operational()
         if self._ts_server is not None:
-            return self._ts_server.request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
         return super().request_call_hierarchy_outgoing_calls(relative_file_path, line, column)
 
     @override
@@ -696,7 +726,8 @@ class VueLanguageServer(SolidLanguageServer):
     ) -> tuple[CallHierarchyItem | None, list[CallHierarchyEdge], bool]:
         self._ensure_ls_operational()
         if self._ts_server is not None:
-            return self._ts_server.request_call_hierarchy_incoming_calls(relative_file_path, line, column)
+            with self._synced_companion_context(self._ts_server, relative_file_path):
+                return self._ts_server.request_call_hierarchy_incoming_calls(relative_file_path, line, column)
         return super().request_call_hierarchy_incoming_calls(relative_file_path, line, column)
 
     @override
@@ -896,23 +927,31 @@ class VueLanguageServer(SolidLanguageServer):
 
     def _cleanup_indexed_vue_files(self) -> None:
         if not self._indexed_vue_file_uris or self._ts_server is None:
+            self._indexed_vue_file_uris.clear()
+            self._vue_files_indexed = False
             return
 
         log.debug(f"Cleaning up {len(self._indexed_vue_file_uris)} indexed Vue files")
-        for uri in self._indexed_vue_file_uris:
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ts_server._ensure_reservation_state()
+        for uri in list(self._indexed_vue_file_uris):
             try:
-                if uri in self._ts_server.open_file_buffers:
-                    file_buffer = self._ts_server.open_file_buffers[uri]
-                    file_buffer.ref_count -= 1
-
-                    if file_buffer.ref_count == 0:
-                        self._ts_server.server.notify.did_close_text_document({"textDocument": {"uri": uri}})
-                        del self._ts_server.open_file_buffers[uri]
-                        log.debug(f"Closed indexed Vue file: {uri}")
+                with res_lock:
+                    file_buffer = self._ts_server.open_file_buffers.get(uri)
+                    if file_buffer is not None:
+                        file_buffer.ref_count -= 1
+                        if file_buffer.ref_count <= 0:
+                            file_buffer.ref_count = 0
+                            try:
+                                file_buffer.close()
+                            finally:
+                                if self._ts_server.open_file_buffers.get(uri) is file_buffer:
+                                    del self._ts_server.open_file_buffers[uri]
+                            log.debug(f"Closed indexed Vue file: {uri}")
             except Exception as e:
                 log.debug(f"Error closing indexed Vue file {uri}: {e}")
 
         self._indexed_vue_file_uris.clear()
+        self._vue_files_indexed = False
 
     def _stop_typescript_server(self) -> None:
         if self._ts_server is not None:
@@ -975,6 +1014,9 @@ class VueLanguageServer(SolidLanguageServer):
             except Exception as e:
                 log.error(f"Error handling tsserver/request: {e}")
 
+        self.server_ready.clear()
+        self._vue_files_indexed = False
+        self._indexed_vue_file_uris.clear()
         self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_request("workspace/configuration", configuration_handler)
         self.server.on_notification("tsserver/request", tsserver_request_notification_handler)

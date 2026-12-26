@@ -207,6 +207,8 @@ class LuauLanguageServer(SolidLanguageServer):
                 return str(direct_path)
 
             for candidate in install_dir.rglob(binary_name):
+                if any(part.startswith("luau-lsp-") for part in candidate.relative_to(install_dir).parts[:-1]):
+                    continue
                 if candidate.is_file():
                     cls._ensure_executable_bit(candidate)
                     return str(candidate)

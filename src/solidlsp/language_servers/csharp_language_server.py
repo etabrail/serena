@@ -151,8 +151,16 @@ def breadth_first_file_scan(root_dir: str, is_ignored_path: Callable[[str], bool
         and ignored files are not yielded
     """
     queue = [root_dir]
+    visited_dirs: set[str] = set()
     while queue:
         current_dir = queue.pop(0)
+        try:
+            real_dir = os.path.normcase(os.path.realpath(current_dir))
+        except OSError:
+            continue
+        if real_dir in visited_dirs:
+            continue
+        visited_dirs.add(real_dir)
         try:
             for item in os.listdir(current_dir):
                 if item.startswith("."):

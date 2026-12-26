@@ -113,7 +113,7 @@ class FSharpLanguageServer(SolidLanguageServer):
 
     @override
     def _document_symbols_cache_fingerprint(self) -> Hashable | None:
-        build_document_symbols_impl_version = 2
+        build_document_symbols_impl_version = 3
         return build_document_symbols_impl_version
 
     @override
@@ -126,10 +126,18 @@ class FSharpLanguageServer(SolidLanguageServer):
 
         file_content = file_buffer.contents
 
-        def fix_symbol_and_children(symbol: ls_types.UnifiedSymbolInformation) -> ls_types.UnifiedSymbolInformation:
+        def fix_symbol_and_children(
+            symbol: ls_types.UnifiedSymbolInformation,
+            parent: ls_types.UnifiedSymbolInformation | None = None,
+        ) -> ls_types.UnifiedSymbolInformation:
             fixed = self._fix_module_selection_range(symbol, file_content)
-            if fixed.get("children"):
-                fixed["children"] = [fix_symbol_and_children(child) for child in fixed["children"]]
+            children = symbol.get("children")
+            if fixed is symbol and (children or parent is not None):
+                fixed = symbol.copy()
+            if parent is not None:
+                fixed["parent"] = parent
+            if children:
+                fixed["children"] = [fix_symbol_and_children(child, fixed) for child in children]
             return fixed
 
         fixed_root_symbols = [fix_symbol_and_children(sym) for sym in document_symbols.root_symbols]

@@ -10,6 +10,7 @@ import re
 import typing
 from abc import ABC
 from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 TCallable = TypeVar("TCallable", bound=Callable[..., Any])
+_FACADE_EXTERNAL_PROJECTS: ContextVar[dict[int, "ExternalProjectExecution"] | None] = ContextVar("_FACADE_EXTERNAL_PROJECTS", default=None)
 
 SUCCESS_RESULT = "OK"
 """the result returned by operations which have no result other than their success"""
@@ -589,16 +591,21 @@ class Facade:
         object.__setattr__(self, "_description", description)
         object.__setattr__(self, "_methods", {})
         object.__setattr__(self, "_types", {t.name: t for t in types})
-        object.__setattr__(self, "_external_project", None)
 
     def set_external_project_(self, external_project: "ExternalProjectExecution | None") -> None:
         """
         :param external_project: the context of the external project being queried (None if the active project is used)
         """
-        object.__setattr__(self, "_external_project", external_project)
+        current = dict(_FACADE_EXTERNAL_PROJECTS.get() or {})
+        if external_project is None:
+            current.pop(id(self), None)
+        else:
+            current[id(self)] = external_project
+        _FACADE_EXTERNAL_PROJECTS.set(current if current else None)
 
     def get_external_project_(self) -> "ExternalProjectExecution | None":
-        return self._external_project
+        current = _FACADE_EXTERNAL_PROJECTS.get()
+        return current.get(id(self)) if current is not None else None
 
     def _add_method(self, method: FacadeMethod) -> None:
         assert method.parent is self

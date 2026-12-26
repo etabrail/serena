@@ -554,7 +554,13 @@ class TextUtils:
             if not text_stepper.step_line():
                 raise InvalidTextLocationError(f"{line=}, {col=}")
 
-        return text_stepper.line_start_idx + col
+        line_start = text_stepper.line_start_idx
+        if text_stepper.step_line():
+            line_end = text_stepper.prev_line_end_idx if text_stepper.is_newline else text_stepper.idx
+        else:
+            line_end = line_start
+
+        return min(line_start + col, line_end)
 
     @staticmethod
     def delete_text_between_positions(text: str, start_line: int, start_col: int, end_line: int, end_col: int) -> tuple[str, str]:

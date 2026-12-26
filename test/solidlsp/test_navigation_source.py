@@ -906,6 +906,7 @@ def test_revision_checked_hover_open_disk_drift_cache_isolation_and_cross_drive(
     cross_file_path.write_bytes(cross_v1.encode("utf-8"))
 
     ls = _make_stub_matlab_ls(root)
+    ls._abs_workspace_folders_all.append(str(extra_dir.resolve()))
     ls.server_started = True
     ls._encoding = "utf-8"
 

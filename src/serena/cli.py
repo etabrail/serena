@@ -46,6 +46,7 @@ from serena.project import Project
 from serena.prompt_factory import SerenaPromptFactory
 from serena.tools import ActivateProjectTool
 from serena.util.cli_util import AutoRegisteringGroup
+from serena.util.file_system import write_bytes_atomic
 from serena.util.logging import MemoryLogHandler
 from solidlsp.ls_config import LanguageServerIdLike, LanguageServerRegistry
 from solidlsp.ls_types import SymbolKind
@@ -557,11 +558,14 @@ class TopLevelCommands(AutoRegisteringGroup):
             context=context_instance,
             modes=modes_selection_def,
         )
-        instr = agent.create_system_prompt()
-        if only_instructions:
-            print(instr)
-        else:
-            print(f"{prefix}\n{instr}\n{postfix}")
+        try:
+            instr = agent.create_system_prompt()
+            if only_instructions:
+                print(instr)
+            else:
+                print(f"{prefix}\n{instr}\n{postfix}")
+        finally:
+            agent.on_shutdown()
 
     @staticmethod
     @click.command(
@@ -673,8 +677,10 @@ class ModeCommands(AutoRegisteringGroup):
             raise FileNotFoundError(
                 f"Internal mode '{from_internal}' not found in {SERENAS_OWN_MODE_YAMLS_DIR}. Available modes: {SerenaAgentMode.list_registered_mode_names()}"
             )
+        if os.path.exists(dest):
+            raise click.ClickException(f"Custom mode '{mode_name}' already exists at {dest}. Use 'mode edit {mode_name}' to modify it.")
         os.makedirs(os.path.dirname(dest), exist_ok=True)
-        shutil.copyfile(src, dest)
+        write_bytes_atomic(dest, Path(src).read_bytes())
         click.echo(f"Created mode '{mode_name}' at {dest}")
         _open_in_editor(dest)
 
@@ -752,8 +758,10 @@ class ContextCommands(AutoRegisteringGroup):
             raise FileNotFoundError(
                 f"Internal context '{from_internal}' not found in {SERENAS_OWN_CONTEXT_YAMLS_DIR}. Available contexts: {SerenaAgentContext.list_registered_context_names()}"
             )
+        if os.path.exists(dest):
+            raise click.ClickException(f"Custom context '{ctx_name}' already exists at {dest}. Use 'context edit {ctx_name}' to modify it.")
         os.makedirs(os.path.dirname(dest), exist_ok=True)
-        shutil.copyfile(src, dest)
+        write_bytes_atomic(dest, Path(src).read_bytes())
         click.echo(f"Created context '{ctx_name}' at {dest}")
         _open_in_editor(dest)
 
@@ -1054,8 +1062,8 @@ class ProjectCommands(AutoRegisteringGroup):
 
         serena_config = SerenaConfig.from_config_file()
         proj = Project.load(os.path.abspath(project), serena_config=serena_config)
-        if os.path.isabs(file):
-            file = os.path.relpath(file, start=proj.project_root)
+        file = os.path.relpath(os.path.abspath(file), start=proj.project_root)
+        proj.validate_relative_path(file)
         if proj.is_ignored_path(file, ignore_non_source_files=True):
             click.echo(f"'{file}' is ignored or declared as non-code file by the project configuration, won't index.")
             exit(1)
@@ -1284,9 +1292,12 @@ class ToolCommands(AutoRegisteringGroup):
             serena_config=SerenaConfig(log_level=logging.INFO).with_headless_mode_overrides(),
             context=serena_context,
         )
-        tool = agent.get_tool_by_name(tool_name)
-        mcp_tool = SerenaMCPFactory.make_mcp_tool(tool)
-        click.echo(mcp_tool.description)
+        try:
+            tool = agent.get_tool_by_name(tool_name)
+            mcp_tool = SerenaMCPFactory.make_mcp_tool(tool)
+            click.echo(mcp_tool.description)
+        finally:
+            agent.on_shutdown()
 
 
 class MemoryCommands(AutoRegisteringGroup):

@@ -48,9 +48,26 @@ CTCP_PATTERN = re.compile(
 )
 
 
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _utf16_col_to_char_offset(line_text: str, utf16_col: int) -> int:
+    if utf16_col <= 0:
+        return 0
+    units = 0
+    for idx, ch in enumerate(line_text):
+        if units >= utf16_col:
+            return idx
+        units += 2 if ord(ch) > 0xFFFF else 1
+    return len(line_text)
+
+
 def _get_line_col(text: str, pos: int) -> tuple[int, int]:
-    lines = text[:pos].split("\n")
-    return len(lines) - 1, len(lines[-1]) if lines else 0
+    clamped = max(0, min(pos, len(text)))
+    lines = text[:clamped].split("\n")
+    line_prefix = lines[-1].rstrip("\r") if lines else ""
+    return len(lines) - 1, _utf16_len(line_prefix)
 
 
 def _find_block_end(text: str, start: int) -> int:
@@ -58,9 +75,11 @@ def _find_block_end(text: str, start: int) -> int:
     while i < len(text):
         ch = text[i]
         if ch == ";" and count > 0:
-            while i < len(text) and text[i] != "\n":
-                i += 1
-            continue
+            line_start = text.rfind("\n", 0, i) + 1
+            if not text[line_start:i].strip(" \t"):
+                while i < len(text) and text[i] != "\n":
+                    i += 1
+                continue
         if ch == "{":
             count += 1
         elif ch == "}":
@@ -68,7 +87,7 @@ def _find_block_end(text: str, start: int) -> int:
             if count == 0:
                 return i
         i += 1
-    return len(text) - 1
+    return max(start, len(text) - 1)
 
 
 def _make_symbol(
@@ -81,16 +100,19 @@ def _make_symbol(
     match_text: str,
 ) -> lsp.DocumentSymbol:
     sl, sc = _get_line_col(text, match_start)
-    bs = text.find("{", match_start)
-    if bs != -1:
-        el, ec = _get_line_col(text, _find_block_end(text, bs))
+    stripped_match = match_text.rstrip("\r\n")
+    sel_end_line, sel_end_col = _get_line_col(text, match_start + len(stripped_match))
+    if stripped_match.rstrip().endswith("{"):
+        bs = text.rfind("{", match_start, match_end)
+        end_idx = _find_block_end(text, bs) + 1
     else:
-        el, ec = _get_line_col(text, match_end)
+        end_idx = match_start + len(stripped_match)
+    el, ec = _get_line_col(text, end_idx)
     return lsp.DocumentSymbol(
         name=name,
         kind=kind,
-        range=lsp.Range(lsp.Position(sl, 0), lsp.Position(el, ec + 1)),
-        selection_range=lsp.Range(lsp.Position(sl, sc), lsp.Position(sl, sc + len(match_text))),
+        range=lsp.Range(lsp.Position(sl, 0), lsp.Position(el, ec)),
+        selection_range=lsp.Range(lsp.Position(sl, sc), lsp.Position(sel_end_line, sel_end_col)),
         detail=detail,
     )
 
@@ -177,28 +199,45 @@ def _get_all_mrc_files() -> list[tuple[str, str, str]]:
     # First, include all files currently open in the workspace
     try:
         for uri, doc in server.workspace.text_documents.items():
-            if uri.endswith(".mrc"):
+            if uri.lower().endswith(".mrc"):
                 # Resolve the filesystem path from the URI
                 from pygls.uris import to_fs_path
 
                 file_path = to_fs_path(uri) or uri
-                norm = os.path.normcase(os.path.normpath(file_path))
-                seen_paths.add(norm)
+                try:
+                    real_norm = os.path.normcase(os.path.realpath(file_path))
+                except OSError:
+                    real_norm = os.path.normcase(os.path.normpath(file_path))
+                if real_norm in seen_paths:
+                    continue
+                seen_paths.add(real_norm)
                 results.append((uri, file_path, doc.source))
     except (RuntimeError, AttributeError):
         pass
 
-    # Then scan workspace roots for any .mrc files not yet opened
+    # Then scan workspace roots for any .mrc files not yet opened (guarding against symlink loops)
+    visited_dirs: set[str] = set()
     for root in _get_workspace_roots():
-        for dirpath, _dirnames, filenames in os.walk(root):
+        for dirpath, dirnames, filenames in os.walk(root):
+            try:
+                real_dir = os.path.normcase(os.path.realpath(dirpath))
+            except OSError:
+                continue
+            if real_dir in visited_dirs:
+                dirnames[:] = []
+                continue
+            visited_dirs.add(real_dir)
             for fname in filenames:
-                if not fname.endswith(".mrc"):
+                if not fname.lower().endswith(".mrc"):
                     continue
                 full_path = os.path.join(dirpath, fname)
-                norm = os.path.normcase(os.path.normpath(full_path))
-                if norm in seen_paths:
+                try:
+                    real_norm = os.path.normcase(os.path.realpath(full_path))
+                except OSError:
+                    real_norm = os.path.normcase(os.path.normpath(full_path))
+                if real_norm in seen_paths:
                     continue
-                seen_paths.add(norm)
+                seen_paths.add(real_norm)
                 try:
                     with open(full_path, encoding="utf-8", errors="replace") as f:
                         source = f.read()
@@ -213,9 +252,9 @@ def _get_all_mrc_files() -> list[tuple[str, str, str]]:
 def _find_symbol_at_position(text: str, line: int, character: int) -> str | None:
     """Find the symbol name at the given position in the text."""
     lines = text.split("\n")
-    if line >= len(lines):
+    if line < 0 or line >= len(lines):
         return None
-    line_text = lines[line]
+    line_text = lines[line].rstrip("\r")
 
     # Check if position is within an alias definition
     for m in ALIAS_PATTERN.finditer(text):
@@ -253,11 +292,13 @@ def _find_symbol_at_position(text: str, line: int, character: int) -> str | None
     for m in CTCP_PATTERN.finditer(text):
         sl, _ = _get_line_col(text, m.start())
         if sl == line:
-            return f"ctcp {m.group(1)}:{m.group(2)}"
+            pat = m.group(3).strip().rstrip(":")
+            return f"ctcp {m.group(1)}:{m.group(2)}" + (f":{pat}" if pat else "")
 
-    # Fall back: extract word at position (for alias call sites)
-    if character < len(line_text):
-        pos = character
+    # Fall back: extract word at position (for alias call sites; character is UTF-16 code units)
+    char_pos = _utf16_col_to_char_offset(line_text, character)
+    if char_pos < len(line_text):
+        pos = char_pos
         # Skip leading $ if cursor is on it (e.g., $format.coins)
         if pos < len(line_text) and line_text[pos] == "$":
             pos += 1
@@ -372,12 +413,13 @@ def references(params: lsp.ReferenceParams) -> list[lsp.Location]:
                 call_pattern = _build_call_pattern(symbol_name)
                 for m in call_pattern.finditer(source):
                     ref_line, ref_col = _get_line_col(source, m.start())
+                    end_line, end_col = _get_line_col(source, m.end())
                     results.append(
                         lsp.Location(
                             uri=uri,
                             range=lsp.Range(
                                 lsp.Position(ref_line, ref_col),
-                                lsp.Position(ref_line, ref_col + len(m.group(0))),
+                                lsp.Position(end_line, end_col),
                             ),
                         )
                     )

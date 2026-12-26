@@ -77,7 +77,7 @@ class ElixirTools(SolidLanguageServer):
         root_path: str | None = None,
     ) -> bool:
         """Check if a path should be ignored for symbol indexing."""
-        if relative_path.endswith("mix.exs"):
+        if os.path.basename(relative_path) == "mix.exs":
             # These are project configuration files, not source code with symbols to index
             return True
 
@@ -141,7 +141,8 @@ class ElixirTools(SolidLanguageServer):
             return expert_in_path
 
         platform_id = PlatformUtils.get_platform_id()
-        expert_dir = os.path.join(cls.ls_resources_dir(solidlsp_settings), "expert")
+        expert_dirname = "expert" if expert_version == EXPERT_VERSION else f"expert-{expert_version}"
+        expert_dir = os.path.join(cls.ls_resources_dir(solidlsp_settings), expert_dirname)
 
         # Define runtime dependencies inline
         runtime_deps = {
@@ -450,12 +451,24 @@ class ElixirTools(SolidLanguageServer):
         # After the first run, subsequent startups are much faster.
         ready_timeout = 300.0  # 5 minutes
         log.debug(f"Waiting up to {ready_timeout}s for Expert to compile and index...")
-        if self.server_ready.wait(timeout=ready_timeout):
+        import time as _time
+
+        deadline = _time.monotonic() + ready_timeout
+        ready = False
+        while _time.monotonic() < deadline:
+            remaining = min(0.25, max(0.0, deadline - _time.monotonic()))
+            if self.server_ready.wait(timeout=remaining):
+                ready = True
+                break
+            if not self.server_started or not self.server.is_running():
+                log.warning("Expert server stopped while waiting for initial readiness")
+                break
+        if ready:
             log.debug("Expert is ready for requests")
-        else:
+        elif self.server_started and self.server.is_running():
             log.warning(f"Expert did not signal readiness within {ready_timeout}s. Proceeding with requests anyway.")
             self.server_ready.set()  # Mark as ready anyway to allow requests
 
-        if mix_exs_uri is not None:
+        if mix_exs_uri is not None and self.server.is_running():
             self.server.notify.did_close_text_document({"textDocument": {"uri": mix_exs_uri}})
             log.debug("Closed mix.exs after Expert is ready")
