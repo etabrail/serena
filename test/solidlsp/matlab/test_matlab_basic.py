@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import time
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -3437,8 +3438,30 @@ class TestMatlabLanguageServerWave9b:
         finally:
             agent.on_shutdown()
 
-    def test_matlab_non_m_overview_does_not_poison_mutations_live(self, tmp_path: Path) -> None:
-        """Live MATLAB check that .mlx/.mlapp symbol overviews fail cleanly without poisoning later mutations."""
+    @staticmethod
+    def _write_packaged_code(path: Path, code: str) -> None:
+        """Write a minimal app or live script which MATLAB can read."""
+        with zipfile.ZipFile(path, "w") as package:
+            package.writestr(
+                "[Content_Types].xml",
+                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Default ContentType="application/vnd.openxmlformats-package.relationships+xml" Extension="rels"/>'
+                '<Default ContentType="application/vnd.mathworks.matlab.code.document+xml" Extension="xml"/></Types>',
+            )
+            package.writestr(
+                "_rels/.rels",
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Target="matlab/document.xml"'
+                ' Type="http://schemas.mathworks.com/matlab/code/2013/relationships/document"/></Relationships>',
+            )
+            package.writestr(
+                "matlab/document.xml",
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>'
+                f'<w:pPr><w:pStyle w:val="code"/></w:pPr><w:r><w:t><![CDATA[{code}]]></w:t></w:r></w:p></w:body></w:document>',
+            )
+
+    def test_matlab_apps_and_live_scripts_block_only_mutations_of_used_functions_live(self, tmp_path: Path) -> None:
+        """Live MATLAB check that .mlx/.mlapp files protect the functions they use and leave other mutations possible."""
         from serena.agent import SerenaAgent
         from serena.config.serena_config import ProjectConfig, RegisteredProject
         from serena.repl.api.lsp_api import LspApi
@@ -3453,6 +3476,8 @@ class TestMatlabLanguageServerWave9b:
             "function y = unused(x)\n    y = x * 2;\nend\n",
             encoding="utf-8",
         )
+        for used in ("inLiveScript", "inApp"):
+            (repo_root / f"{used}.m").write_text(f"function y = {used}(x)\n    y = x;\nend\n", encoding="utf-8")
         (repo_root / "notebook.mlx").write_bytes(b"PK\x03\x04fake-mlx-binary")
         (repo_root / "designer.mlapp").write_bytes(b"PK\x03\x04fake-mlapp-binary")
 
@@ -3482,6 +3507,18 @@ class TestMatlabLanguageServerWave9b:
 
             # Even opening and closing a .mlx file via diagnostics must not poison subsequent mutations
             api.get_diagnostics_for_file("notebook.mlx")
+
+            # functions which readable packages use are protected
+            self._write_packaged_code(repo_root / "notebook.mlx", "unused = 1;\ny = inLiveScript(unused);")
+            self._write_packaged_code(
+                repo_root / "designer.mlapp",
+                "classdef designer < matlab.apps.AppBase\n    methods\n        function run(app)\n"
+                "            disp(inApp(1));\n        end\n    end\nend",
+            )
+            rename_refusal = api.rename_symbol("inApp", "inApp.m", "renamedInApp")
+            assert "[identifier] designer.mlapp:3:17" in rename_refusal, rename_refusal
+            delete_refusal = api.safe_delete_symbol("inLiveScript", "inLiveScript.m")
+            assert "[identifier] notebook.mlx:1:4" in delete_refusal, delete_refusal
 
             rename_msg = api.rename_symbol("helper", "demo.m", "renamedHelper")
             assert "Successfully renamed" in rename_msg, rename_msg

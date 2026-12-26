@@ -1032,6 +1032,9 @@ or legacy `source`/`isDeclaration` site records are rejected as protocol errors.
 
 A MATLAB rename or safe delete returns a summary of the changes or a reason for refusal.
 If the analysis is incomplete, the message includes known blockers, rename collisions and unresolved candidates together.
+Both operations also check the code of App Designer apps (`.mlapp`) and live scripts (`.mlx`), which Serena never edits.
+They are refused if such a file uses the function, class or static method, or if its code cannot be read.
+Names that an app assembles at runtime are not detected, and reference searches do not list uses in these files.
 Blocking references display zero-based line and UTF-16 column coordinates; ranged rename collisions (including
 variable, import, function and class-member binding conflicts) display zero-based line and UTF-16 column coordinates, while
 unranged collisions display only the relative path.

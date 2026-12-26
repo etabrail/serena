@@ -193,6 +193,11 @@ class MatlabMutationRefusal:
         "rename": "Some references cannot be updated automatically.",
         "safeDelete": "Active references remain.",
     }
+    _PACKAGED_CODE_SUFFIXES = (".mlapp", ".mlx")
+    _PACKAGED_CODE_ADVICE = (
+        "Uses in apps (.mlapp) and live scripts (.mlx) must be changed in MATLAB; "
+        "their positions count the lines of code and leave out formatted text."
+    )
 
     def __init__(self, ls: MatlabLanguageServer, method: str) -> None:
         self._ls = ls
@@ -416,6 +421,8 @@ class MatlabMutationRefusal:
 
         # preserve the server's decision independently of admitted counts
         reason_text = self._BLOCKING_REFERENCE_REASONS[operation] if reason == "blocking_references" else self._REASONS[reason]
+        if any(blocker.relative_path.lower().endswith(self._PACKAGED_CODE_SUFFIXES) for blocker in blockers):
+            reason_text += f" {self._PACKAGED_CODE_ADVICE}"
         if operation == "rename":
             return RenameRefusal(
                 code=code,

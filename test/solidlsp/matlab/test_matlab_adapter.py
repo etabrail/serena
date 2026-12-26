@@ -3337,6 +3337,46 @@ def test_matlab_refusal_rejects_malformed_blocking_sites_before_admission(tmp_pa
         ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, target.name), "freshName")
 
 
+@pytest.mark.parametrize("operation", ["rename", "safeDelete"])
+@pytest.mark.parametrize("file_name", ["viewer.mlapp", "analysis.mlx"])
+def test_matlab_refusal_explains_uses_in_apps_and_live_scripts(tmp_path: pathlib.Path, operation: str, file_name: str) -> None:
+    """The refusal names the app or live script and says where its use can be changed."""
+    from serena.code_editor import LanguageServerCodeEditor
+
+    ls, server, root = _setup_mutation_server(tmp_path)
+    target = root / "demo.m"
+    target.write_bytes(b"function demo()\nend\n")
+    packaged = root / file_name
+    packaged.write_bytes(b"package")
+    payload: dict[str, Any] = {
+        "outcome": "refused",
+        "code": "rejected",
+        "reasonCode": "blocking_references",
+        "scan": "complete",
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+        "blockingSites": [
+            {
+                "uri": packaged.as_uri(),
+                "range": {"start": {"line": 3, "character": 4}, "end": {"line": 3, "character": 8}},
+                "role": "identifier",
+            }
+        ],
+    }
+    if operation == "rename":
+        payload["collisions"] = []
+    server.send_request.return_value = payload
+    planner = ls.get_authoritative_mutations()
+    position = _mutation_position(ls, target.name)
+    result = planner.plan_rename(position, "freshName") if operation == "rename" else planner.plan_safe_delete(position)
+    assert isinstance(result, RenameRefusal | SafeDeleteRefusal)
+
+    message = LanguageServerCodeEditor._format_mutation_refusal("demo", result)
+    assert f"[identifier] {file_name}:3:4" in message
+    assert "must be changed in MATLAB" in message
+
+
 def test_matlab_rename_refusal_rejects_retired_literal_collisions_and_expressions(tmp_path: pathlib.Path) -> None:
     """Retired v41 literal collision kinds and collision expressions are protocol errors."""
     ls, server, root = _setup_mutation_server(tmp_path)
