@@ -107,7 +107,7 @@ DEFAULT_SERVER_ARCHIVE_ALLOWED_HOSTS: Final[tuple[str, ...]] = (
 DEFAULT_SERVER_ARCHIVE_URL: str | None = (
     "https://github.com/etabrail/MATLAB-language-server/releases/download/protocol-v56/matlab-language-server-v56-1.3.17.tar.gz"
 )
-DEFAULT_SERVER_ARCHIVE_SHA256: str | None = "e832333cf89daace9a2b61eafb61a0829490271429d9eab9bddbe32103888fce"
+DEFAULT_SERVER_ARCHIVE_SHA256: str | None = "14055ac94305e0f85e5b3de46cd0a51b731ab0e78dbf003f93c8ef6a4e15d7cd"
 
 
 class MatlabLanguageServer(SolidLanguageServer):
