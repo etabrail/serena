@@ -77,6 +77,13 @@ Status of the `main` branch. Changes prior to the next official version change w
       synchronisation is disabled for the LSP backend
 
 * Language Servers:
+  - The installation of language servers which are npm packages is now implemented once, in `NpmInstallation` and
+    `LanguageServerDependencyProviderNpm`.
+    - npm is needed only for the installation, i.e. installed language servers start without it.
+    - `ls_path`, `ls_base_cmd`, `ls_args` and `ls_extra_args` are now supported for `angular`, `elm`, `typescript_vts` and `vue`.
+    - Fix: setting `ls_path` for `astro` or `svelte` failed unless the managed packages had been installed before.
+    - `typescript_version` and `typescript_language_server_version` can now be set for `vue`, too.
+    - An incomplete installation is now repaired instead of causing an error.
   - Fix: on Windows, some language servers searched dependency and build directories if the directory's name was
     spelled in a different case (e.g. `Build` instead of `build`). Upper and lower case is now irrelevant there
     for all languages.

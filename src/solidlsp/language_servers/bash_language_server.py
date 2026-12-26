@@ -6,15 +6,13 @@ Contains various configurations and settings specific to Bash scripting.
 
 import logging
 import os
-import shutil
 import threading
 
 from overrides import override
 
-from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
+from solidlsp.language_servers.npm import LanguageServerDependencyProviderNpm, NpmInstallation, NpmPackage
 from solidlsp.ls import (
     LanguageServerDependencyProvider,
-    LanguageServerDependencyProviderSinglePath,
     SolidLanguageServer,
 )
 from solidlsp.ls_config import LanguageServerConfig
@@ -110,49 +108,23 @@ class BashLanguageServer(SolidLanguageServer):
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
 
-    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
+    class DependencyProvider(LanguageServerDependencyProviderNpm):
+        def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str) -> None:
+            version = custom_settings.get("bash_language_server_version", DEFAULT_BASH_LANGUAGE_SERVER_VERSION)
+            # the unversioned directory is reserved for the initial version
+            install_dirname = "bash-lsp" if version == INITIAL_BASH_LANGUAGE_SERVER_VERSION else f"bash-lsp-{version}"
+            installation = NpmInstallation(
+                os.path.join(ls_resources_dir, install_dirname),
+                [NpmPackage("bash-language-server", version)],
+                registry=custom_settings.get("npm_registry"),
+            )
+            super().__init__(custom_settings, ls_resources_dir, installation, "bash-language-server", launch_args=("start",))
+
+        @override
         def _get_or_install_core_dependency(self) -> str:
-            """
-            Setup runtime dependencies for Bash Language Server and return the command to start the server.
-            """
-            # verify node + npm are available for the bash-language-server install
-            is_node_installed = shutil.which("node") is not None
-            assert is_node_installed, "node is not installed or isn't in PATH. Please install NodeJS and try again."
-            is_npm_installed = shutil.which("npm") is not None
-            assert is_npm_installed, "npm is not installed or isn't in PATH. Please install npm and try again."
-            bash_language_server_version = self._custom_settings.get("bash_language_server_version", DEFAULT_BASH_LANGUAGE_SERVER_VERSION)
-            npm_registry = self._custom_settings.get("npm_registry")
-
-            bash_ls_dir = self._resolve_bash_ls_dir(bash_language_server_version)
-            managed_bin_dir = os.path.join(bash_ls_dir, "node_modules", ".bin")
-            bash_executable_path = os.path.join(managed_bin_dir, "bash-language-server")
-            if os.name == "nt":
-                bash_executable_path += ".cmd"
-
-            # install bash-language-server via npm
-            if not os.path.exists(bash_executable_path):
-                bls_deps = RuntimeDependencyCollection(
-                    [
-                        RuntimeDependency(
-                            id="bash-language-server",
-                            description="bash-language-server package",
-                            command=build_npm_install_command("bash-language-server", bash_language_server_version, npm_registry),
-                            platform_id="any",
-                        ),
-                    ]
-                )
-                log.info("Installing bash-language-server...")
-                bls_deps.install(bash_ls_dir)
-
-            # install ShellCheck binary directly from upstream releases for the current platform
-            self._install_shellcheck_if_missing(bash_ls_dir)
-
-            if not os.path.exists(bash_executable_path):
-                raise FileNotFoundError(
-                    f"bash-language-server executable not found at {bash_executable_path}, something went wrong with the installation."
-                )
-
-            return bash_executable_path
+            executable_path = super()._get_or_install_core_dependency()
+            self._install_shellcheck_if_missing(self._installation.install_dir)
+            return executable_path
 
         @staticmethod
         def _install_shellcheck_if_missing(bash_ls_dir: str) -> None:
@@ -189,26 +161,12 @@ class BashLanguageServer(SolidLanguageServer):
                 current = os.stat(binary_path).st_mode
                 os.chmod(binary_path, current | 0o111)
 
+        @override
         def create_launch_command_env(self) -> dict[str, str]:
-            bash_language_server_version = self._custom_settings.get("bash_language_server_version", DEFAULT_BASH_LANGUAGE_SERVER_VERSION)
-            bash_ls_dir = self._resolve_bash_ls_dir(bash_language_server_version)
-            managed_bin_dir = os.path.join(bash_ls_dir, "node_modules", ".bin")
             return {
-                "PATH": managed_bin_dir + os.pathsep + os.environ.get("PATH", ""),
-                "SHELLCHECK_PATH": _shellcheck_binary_path(bash_ls_dir),
+                "PATH": self._installation.bin_dir + os.pathsep + os.environ.get("PATH", ""),
+                "SHELLCHECK_PATH": _shellcheck_binary_path(self._installation.install_dir),
             }
-
-        def _resolve_bash_ls_dir(self, bash_language_server_version: str) -> str:
-            # legacy unversioned dir reserved for INITIAL; every other version goes into a versioned subdir
-            ls_dirname = (
-                "bash-lsp"
-                if bash_language_server_version == INITIAL_BASH_LANGUAGE_SERVER_VERSION
-                else f"bash-lsp-{bash_language_server_version}"
-            )
-            return os.path.join(self._ls_resources_dir, ls_dirname)
-
-        def _create_launch_command(self, core_path: str) -> list[str]:
-            return [core_path, "start"]
 
     def _create_base_initialize_params(self) -> dict:
         """

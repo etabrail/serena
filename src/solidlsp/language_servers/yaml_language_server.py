@@ -6,10 +6,11 @@ Contains various configurations and settings specific to YAML files.
 
 import logging
 import os
-import shutil
 
-from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
-from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, SolidLanguageServer
+from overrides import override
+
+from solidlsp.language_servers.npm import LanguageServerDependencyProviderNpm, NpmInstallation, NpmPackage
+from solidlsp.ls import LanguageServerDependencyProvider, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.settings import SolidLSPSettings
 
@@ -59,60 +60,17 @@ class YamlLanguageServer(SolidLanguageServer):
             solidlsp_settings,
         )
 
+    @override
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
-        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
-
-    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
-        def _get_or_install_core_dependency(self) -> str:
-            """
-            Setup runtime dependencies for YAML Language Server and return the command to start the server.
-            """
-            # Verify both node and npm are installed
-            is_node_installed = shutil.which("node") is not None
-            assert is_node_installed, "node is not installed or isn't in PATH. Please install NodeJS and try again."
-            is_npm_installed = shutil.which("npm") is not None
-            assert is_npm_installed, "npm is not installed or isn't in PATH. Please install npm and try again."
-            yaml_language_server_version = self._custom_settings.get("yaml_language_server_version", DEFAULT_YAML_LANGUAGE_SERVER_VERSION)
-            npm_registry = self._custom_settings.get("npm_registry")
-
-            deps = RuntimeDependencyCollection(
-                [
-                    RuntimeDependency(
-                        id="yaml-language-server",
-                        description="yaml-language-server package (Red Hat)",
-                        command=build_npm_install_command("yaml-language-server", yaml_language_server_version, npm_registry),
-                        platform_id="any",
-                    ),
-                ]
-            )
-
-            # legacy unversioned dir reserved for INITIAL; every other version goes into a versioned subdir
-            ls_dirname = (
-                "yaml-lsp"
-                if yaml_language_server_version == INITIAL_YAML_LANGUAGE_SERVER_VERSION
-                else f"yaml-lsp-{yaml_language_server_version}"
-            )
-            yaml_ls_dir = os.path.join(self._ls_resources_dir, ls_dirname)
-            yaml_executable_path = os.path.join(yaml_ls_dir, "node_modules", ".bin", "yaml-language-server")
-
-            # Handle Windows executable extension
-            if os.name == "nt":
-                yaml_executable_path += ".cmd"
-
-            if not os.path.exists(yaml_executable_path):
-                log.info(f"YAML Language Server executable not found at {yaml_executable_path}. Installing...")
-                deps.install(yaml_ls_dir)
-                log.info("YAML language server dependencies installed successfully")
-
-            if not os.path.exists(yaml_executable_path):
-                raise FileNotFoundError(
-                    f"yaml-language-server executable not found at {yaml_executable_path}, something went wrong with the installation."
-                )
-
-            return yaml_executable_path
-
-        def _create_launch_command(self, core_path: str) -> list[str]:
-            return [core_path, "--stdio"]
+        version = self._custom_settings.get("yaml_language_server_version", DEFAULT_YAML_LANGUAGE_SERVER_VERSION)
+        # the unversioned directory is reserved for the initial version
+        install_dirname = "yaml-lsp" if version == INITIAL_YAML_LANGUAGE_SERVER_VERSION else f"yaml-lsp-{version}"
+        installation = NpmInstallation(
+            os.path.join(self._ls_resources_dir, install_dirname),
+            [NpmPackage("yaml-language-server", version)],
+            registry=self._custom_settings.get("npm_registry"),
+        )
+        return LanguageServerDependencyProviderNpm(self._custom_settings, self._ls_resources_dir, installation, "yaml-language-server")
 
     def _create_base_initialize_params(self) -> dict:
         """

@@ -9,14 +9,12 @@ import shutil
 import threading
 
 from overrides import override
-from sensai.util.logging import LogTime
 
-from solidlsp.ls import DocumentDiagnosticsResult, SolidLanguageServer
-from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
+from solidlsp.ls import DocumentDiagnosticsResult, LanguageServerDependencyProvider, SolidLanguageServer
+from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.settings import SolidLSPSettings
 
-from .common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
+from .npm import LanguageServerDependencyProviderNpm, NpmInstallation, NpmPackage
 
 log = logging.getLogger(__name__)
 
@@ -47,90 +45,70 @@ class ElmLanguageServer(SolidLanguageServer):
         """
         Creates an ElmLanguageServer instance. This class is not meant to be instantiated directly. Use LanguageServer.create() instead.
         """
-        elm_lsp_executable_path, managed_bin_dir = self._setup_runtime_dependencies(config, solidlsp_settings)
-
-        # Resolve ELM_HOME to absolute path if it's set to a relative path
-        env = {"PATH": (managed_bin_dir + os.pathsep if managed_bin_dir else "") + os.environ.get("PATH", "")}
-        elm_home = os.environ.get("ELM_HOME")
-        if elm_home:
-            if not os.path.isabs(elm_home):
-                # Convert relative ELM_HOME to absolute based on repository root
-                elm_home = os.path.abspath(os.path.join(repository_root_path, elm_home))
-            env["ELM_HOME"] = elm_home
-            log.info(f"Using ELM_HOME: {elm_home}")
-
         super().__init__(
             config,
             repository_root_path,
-            ProcessLaunchInfo(cmd=elm_lsp_executable_path, cwd=repository_root_path, env=env),
+            None,
             "elm",
             solidlsp_settings,
         )
         self._workspace_ready = threading.Event()
 
-    @classmethod
-    def _setup_runtime_dependencies(cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings) -> tuple[list[str], str | None]:
-        """
-        Setup runtime dependencies for Elm Language Server and return the launch command and managed bin dir.
-        """
-        elm_config = solidlsp_settings.get_ls_specific_settings(LanguageServerId.ELM)
-        elm_language_server_version = elm_config.get("elm_language_server_version", DEFAULT_ELM_LANGUAGE_SERVER_VERSION)
-        elm_compiler_version = elm_config.get("elm_compiler_version", DEFAULT_ELM_COMPILER_VERSION)
-        npm_registry = elm_config.get("npm_registry")
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir, self.repository_root_path)
 
-        # Check if elm-language-server and elm are already installed globally
-        system_elm_ls = shutil.which("elm-language-server")
-        system_elm = shutil.which("elm")
-        if system_elm_ls and system_elm:
-            log.info(f"Found system-installed elm-language-server at {system_elm_ls}")
-            return [system_elm_ls, "--stdio"], None
-
-        # Verify node and npm are installed
-        is_node_installed = shutil.which("node") is not None
-        assert is_node_installed, "node is not installed or isn't in PATH. Please install NodeJS and try again."
-        is_npm_installed = shutil.which("npm") is not None
-        assert is_npm_installed, "npm is not installed or isn't in PATH. Please install npm and try again."
-        deps = RuntimeDependencyCollection(
-            [
-                RuntimeDependency(
-                    id="elm-language-server",
-                    description="@elm-tooling/elm-language-server package",
-                    command=build_npm_install_command("@elm-tooling/elm-language-server", elm_language_server_version, npm_registry),
-                    platform_id="any",
-                ),
-                RuntimeDependency(
-                    id="elm",
-                    description="Elm compiler package",
-                    command=build_npm_install_command("elm", elm_compiler_version, npm_registry),
-                    platform_id="any",
-                ),
-            ]
-        )
-
-        # legacy unversioned dir reserved for INITIAL pair; any other version combination goes into a versioned subdir
-        is_initial = (
-            elm_language_server_version == INITIAL_ELM_LANGUAGE_SERVER_VERSION and elm_compiler_version == INITIAL_ELM_COMPILER_VERSION
-        )
-        ls_dirname = "elm-lsp" if is_initial else f"elm-lsp-{elm_language_server_version}-{elm_compiler_version}"
-        elm_ls_dir = os.path.join(cls.ls_resources_dir(solidlsp_settings), ls_dirname)
-        managed_bin_dir = os.path.join(elm_ls_dir, "node_modules", ".bin")
-        elm_bin_name = "elm-language-server.cmd" if os.name == "nt" else "elm-language-server"
-        elm_ls_executable_path = os.path.join(managed_bin_dir, elm_bin_name)
-        elm_compiler_bin = os.path.join(managed_bin_dir, "elm.cmd" if os.name == "nt" else "elm")
-        if not os.path.exists(elm_ls_executable_path):
-            log.info(f"Elm Language Server executable not found at {elm_ls_executable_path}. Installing...")
-            with LogTime("Installation of Elm language server dependencies", logger=log):
-                deps.install(elm_ls_dir)
-        elif not system_elm and not os.path.exists(elm_compiler_bin):
-            log.info("Elm compiler not found on PATH. Installing a managed Elm compiler...")
-            with LogTime("Installation of Elm compiler dependency", logger=log):
-                deps.install(elm_ls_dir)
-
-        if not os.path.exists(elm_ls_executable_path):
-            raise FileNotFoundError(
-                f"elm-language-server executable not found at {elm_ls_executable_path}, something went wrong with the installation."
+    class DependencyProvider(LanguageServerDependencyProviderNpm):
+        def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str, repository_root_path: str) -> None:
+            version = custom_settings.get("elm_language_server_version", DEFAULT_ELM_LANGUAGE_SERVER_VERSION)
+            compiler_version = custom_settings.get("elm_compiler_version", DEFAULT_ELM_COMPILER_VERSION)
+            # the unversioned directory is reserved for the initial versions
+            is_initial = version == INITIAL_ELM_LANGUAGE_SERVER_VERSION and compiler_version == INITIAL_ELM_COMPILER_VERSION
+            installation = NpmInstallation(
+                os.path.join(ls_resources_dir, "elm-lsp" if is_initial else f"elm-lsp-{version}-{compiler_version}"),
+                [NpmPackage("@elm-tooling/elm-language-server", version), NpmPackage("elm", compiler_version)],
+                registry=custom_settings.get("npm_registry"),
             )
-        return [elm_ls_executable_path, "--stdio"], managed_bin_dir
+            super().__init__(
+                custom_settings,
+                ls_resources_dir,
+                installation,
+                "elm-language-server",
+                further_command_names=["elm"] if shutil.which("elm") is None else [],
+            )
+            self._repository_root_path = repository_root_path
+
+        @staticmethod
+        def _find_system_language_server() -> str | None:
+            """
+            :return: the path of the language server which is installed on the system, or None if either the server or
+                the Elm compiler, which it runs, is not installed
+            """
+            ls_path = shutil.which("elm-language-server")
+            return ls_path if shutil.which("elm") is not None else None
+
+        @override
+        def _get_or_install_core_dependency(self) -> str:
+            system_ls_path = self._find_system_language_server()
+            if system_ls_path is not None:
+                log.info(f"Found system-installed elm-language-server at {system_ls_path}")
+                return system_ls_path
+            return super()._get_or_install_core_dependency()
+
+        @override
+        def create_launch_command_env(self) -> dict[str, str]:
+            # make the managed Elm compiler available to the managed language server
+            path = os.environ.get("PATH", "")
+            if self._find_system_language_server() is None:
+                path = self._installation.bin_dir + os.pathsep + path
+            env = {"PATH": path}
+
+            # resolve a relative ELM_HOME based on the repository root
+            elm_home = os.environ.get("ELM_HOME")
+            if elm_home:
+                env["ELM_HOME"] = os.path.abspath(os.path.join(self._repository_root_path, elm_home))
+                log.info(f"Using ELM_HOME: {env['ELM_HOME']}")
+            return env
 
     def _create_base_initialize_params(self) -> dict:
         """

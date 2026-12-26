@@ -5,18 +5,17 @@ Provides PHP specific instantiation of the LanguageServer class using Intelephen
 
 import logging
 import os
-import shutil
 from time import sleep
 
 from overrides import override
 
-from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath
+from solidlsp.ls import LanguageServerDependencyProvider
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.lsp_protocol_handler.lsp_types import Definition, DefinitionParams, DidChangeConfigurationParams, LocationLink
 from solidlsp.settings import SolidLSPSettings
 
 from ..lsp_protocol_handler import lsp_types
-from .common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
+from .npm import LanguageServerDependencyProviderNpm, NpmInstallation, NpmPackage
 from .php_language_server import PhpLanguageServer
 
 log = logging.getLogger(__name__)
@@ -46,44 +45,17 @@ class Intelephense(PhpLanguageServer):
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "completionProvider", "definitionProvider", "documentSymbolProvider")
 
-    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
-        def _get_or_install_core_dependency(self) -> str:
-            """
-            Setup runtime dependencies for Intelephense and return the path to the executable.
-            """
-            # Verify both node and npm are installed
-            is_node_installed = shutil.which("node") is not None
-            assert is_node_installed, "node is not installed or isn't in PATH. Please install NodeJS and try again."
-            is_npm_installed = shutil.which("npm") is not None
-            assert is_npm_installed, "npm is not installed or isn't in PATH. Please install npm and try again."
-            intelephense_version = self._custom_settings.get("intelephense_version", DEFAULT_INTELEPHENSE_VERSION)
-            npm_registry = self._custom_settings.get("npm_registry")
-
-            # legacy unversioned dir reserved for INITIAL; every other version goes into a versioned subdir
-            ls_dirname = "php-lsp" if intelephense_version == INITIAL_INTELEPHENSE_VERSION else f"php-lsp-{intelephense_version}"
-            intelephense_ls_dir = os.path.join(self._ls_resources_dir, ls_dirname)
-            os.makedirs(intelephense_ls_dir, exist_ok=True)
-            intelephense_executable_path = os.path.join(intelephense_ls_dir, "node_modules", ".bin", "intelephense")
-            if not os.path.exists(intelephense_executable_path):
-                deps = RuntimeDependencyCollection(
-                    [
-                        RuntimeDependency(
-                            id="intelephense",
-                            command=build_npm_install_command("intelephense", intelephense_version, npm_registry),
-                            platform_id="any",
-                        )
-                    ]
-                )
-                deps.install(intelephense_ls_dir)
-
-            assert os.path.exists(intelephense_executable_path), (
-                f"intelephense executable not found at {intelephense_executable_path}, something went wrong."
+    class DependencyProvider(LanguageServerDependencyProviderNpm):
+        def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str) -> None:
+            version = custom_settings.get("intelephense_version", DEFAULT_INTELEPHENSE_VERSION)
+            # the unversioned directory is reserved for the initial version
+            install_dirname = "php-lsp" if version == INITIAL_INTELEPHENSE_VERSION else f"php-lsp-{version}"
+            installation = NpmInstallation(
+                os.path.join(ls_resources_dir, install_dirname),
+                [NpmPackage("intelephense", version)],
+                registry=custom_settings.get("npm_registry"),
             )
-
-            return intelephense_executable_path
-
-        def _create_launch_command(self, core_path: str) -> list[str]:
-            return [core_path, "--stdio"]
+            super().__init__(custom_settings, ls_resources_dir, installation, "intelephense")
 
         @override
         def create_launch_command_env(self) -> dict[str, str]:

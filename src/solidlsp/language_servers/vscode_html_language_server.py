@@ -21,12 +21,11 @@ from __future__ import annotations
 
 import logging
 import os
-import shutil
 
 from overrides import override
 
-from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
-from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, SolidLanguageServer
+from solidlsp.language_servers.npm import LanguageServerDependencyProviderNpm, NpmInstallation, NpmPackage
+from solidlsp.ls import LanguageServerDependencyProvider, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.settings import SolidLSPSettings
 
@@ -63,50 +62,16 @@ class VsCodeHtmlLanguageServer(SolidLanguageServer):
 
     @override
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
-        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
-
-    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
-        def _get_or_install_core_dependency(self) -> str:
-            assert shutil.which("node") is not None, "node is not installed or isn't in PATH. Please install NodeJS and try again."
-            assert shutil.which("npm") is not None, "npm is not installed or isn't in PATH. Please install npm and try again."
-
-            package_name = self._custom_settings.get("vscode_langservers_package", DEFAULT_PACKAGE_NAME)
-            package_version = self._custom_settings.get("vscode_langservers_version", DEFAULT_PACKAGE_VERSION)
-            npm_registry = self._custom_settings.get("npm_registry")
-
-            # Versioned subdir keeps a bump from silently reusing a stale binary. The dir
-            # is also isolated from any other LS that defaults to the same npm package,
-            # since users may override ``vscode_langservers_package`` independently per language.
-            ls_dirname = f"vscode-langservers-html-{package_version}"
-            install_dir = os.path.join(self._ls_resources_dir, ls_dirname)
-            executable_path = os.path.join(install_dir, "node_modules", ".bin", LS_BIN_NAME)
-            if os.name == "nt":
-                executable_path += ".cmd"
-
-            if not os.path.exists(executable_path):
-                expected_version = f"{package_name}@{package_version}"
-                log.info("Installing %s for HTML language server...", expected_version)
-                deps = RuntimeDependencyCollection(
-                    [
-                        RuntimeDependency(
-                            id=package_name,
-                            description=f"{package_name} (provides {LS_BIN_NAME})",
-                            command=build_npm_install_command(package_name, package_version, npm_registry),
-                            platform_id="any",
-                        ),
-                    ]
-                )
-                deps.install(install_dir)
-
-            if not os.path.exists(executable_path):
-                raise FileNotFoundError(
-                    f"{LS_BIN_NAME} executable not found at {executable_path}; "
-                    f"npm install of {package_name}@{package_version} did not produce the expected binary."
-                )
-            return executable_path
-
-        def _create_launch_command(self, core_path: str) -> list[str]:
-            return [core_path, "--stdio"]
+        package = NpmPackage(
+            self._custom_settings.get("vscode_langservers_package", DEFAULT_PACKAGE_NAME),
+            self._custom_settings.get("vscode_langservers_version", DEFAULT_PACKAGE_VERSION),
+        )
+        installation = NpmInstallation(
+            os.path.join(self._ls_resources_dir, f"vscode-langservers-html-{package.version}"),
+            [package],
+            registry=self._custom_settings.get("npm_registry"),
+        )
+        return LanguageServerDependencyProviderNpm(self._custom_settings, self._ls_resources_dir, installation, LS_BIN_NAME)
 
     def _create_base_initialize_params(self) -> dict:
         initialize_params: dict = {

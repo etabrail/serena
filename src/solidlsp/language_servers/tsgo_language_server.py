@@ -3,18 +3,17 @@
 import glob
 import logging
 import os
-import shutil
 from typing import Any
 
 from overrides import override
-from sensai.util.logging import LogTime
 
-from solidlsp.ls import LanguageServerDependencyProviderSinglePath
+from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult, Location, TextDocumentSyncKind
+from solidlsp.settings import SolidLSPSettings
 
-from .common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
+from .npm import NpmInstallation, NpmPackage
 from .typescript_language_server import TypeScriptLanguageServer
 
 log = logging.getLogger(__name__)
@@ -37,44 +36,49 @@ class TsgoLanguageServer(TypeScriptLanguageServer):
     INDEXING_START_GRACE = 0.0
 
     class DependencyProvider(LanguageServerDependencyProviderSinglePath):
+        def __init__(
+            self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str, installation: NpmInstallation
+        ) -> None:
+            super().__init__(custom_settings, ls_resources_dir)
+            self._installation = installation
+
+        @override
         def _get_or_install_core_dependency(self) -> str:
-            typescript_version = self._custom_settings.get("typescript_version", DEFAULT_TYPESCRIPT_VERSION)
-            install_dir = os.path.join(self._ls_resources_dir, f"typescript-{typescript_version}")
-            executable_path = self._find_executable(install_dir)
-            if executable_path is not None:
-                return executable_path
-
-            if shutil.which("npm") is None:
-                raise SolidLSPException("npm is not installed or isn't in PATH. Please install NodeJS and try again.")
-            deps = RuntimeDependencyCollection(
-                [
-                    RuntimeDependency(
-                        id="typescript",
-                        description="typescript package",
-                        command=build_npm_install_command("typescript", typescript_version, self._custom_settings.get("npm_registry")),
-                        platform_id="any",
-                    )
-                ]
-            )
-            with LogTime(f"Installation of typescript@{typescript_version}", logger=log):
-                deps.install(install_dir)
-
-            executable_path = self._find_executable(install_dir)
+            executable_path = self._find_executable()
             if executable_path is None:
-                raise FileNotFoundError(
-                    f"No native TypeScript executable found in {install_dir} after installing typescript@{typescript_version}"
-                )
+                self._installation.install()
+                executable_path = self._find_executable()
+                if executable_path is None:
+                    raise FileNotFoundError(
+                        f"No native TypeScript executable found in {self._installation.install_dir} after the installation"
+                    )
             return executable_path
 
-        @staticmethod
-        def _find_executable(install_dir: str) -> str | None:
+        def _find_executable(self) -> str | None:
+            """
+            :return: the path of the native executable, or None if it is not installed
+            """
             executable_name = "tsc.exe" if os.name == "nt" else "tsc"
-            pattern = os.path.join(install_dir, "node_modules", "**", "@typescript", "typescript-*", "lib", executable_name)
+            pattern = os.path.join(self._installation.node_modules_dir, "**", "@typescript", "typescript-*", "lib", executable_name)
             matches = glob.glob(pattern, recursive=True)
             return matches[0] if matches else None
 
+        @override
         def _create_launch_command(self, core_path: str) -> list[str]:
             return [core_path, "--lsp", "--stdio"]
+
+    @override
+    def _create_npm_installation(self) -> NpmInstallation:
+        version = self._custom_settings.get("typescript_version", DEFAULT_TYPESCRIPT_VERSION)
+        return NpmInstallation(
+            os.path.join(self._ls_resources_dir, f"typescript-{version}"),
+            [NpmPackage("typescript", version)],
+            registry=self._custom_settings.get("npm_registry"),
+        )
+
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir, self._create_npm_installation())
 
     @override
     def _create_tsserver_initialization_options(self) -> dict[str, Any]:

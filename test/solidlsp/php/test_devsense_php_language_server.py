@@ -1,6 +1,7 @@
 from pathlib import Path
 from unittest.mock import patch
 
+from solidlsp.language_servers.common import RuntimeDependencyCollection
 from solidlsp.language_servers.devsense_php_language_server import (
     DEFAULT_DEVSENSE_PHP_LS_VERSION,
     DevsensePHPLanguageServer,
@@ -47,11 +48,8 @@ class TestDevsensePHPDependencyProvider:
             installed.touch()
 
         with (
-            patch("solidlsp.language_servers.devsense_php_language_server.shutil.which", return_value="/usr/bin/node"),
-            patch(
-                "solidlsp.language_servers.devsense_php_language_server.RuntimeDependencyCollection._run_command",
-                side_effect=fake_run,
-            ),
+            patch("shutil.which", return_value="/usr/bin/node"),
+            patch.object(RuntimeDependencyCollection, "_run_command", side_effect=fake_run),
         ):
             result = provider._get_or_install_core_dependency()
 

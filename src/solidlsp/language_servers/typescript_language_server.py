@@ -6,20 +6,17 @@ Provides TypeScript specific instantiation of the LanguageServer class. Contains
 import logging
 import os
 import re
-import shutil
 import threading
 import time
 from collections.abc import Hashable
 from typing import Any
 
 from overrides import override
-from sensai.util.logging import LogTime
 
 from solidlsp import ls_types
 from solidlsp.ls import (
     DocumentSymbols,
     LanguageServerDependencyProvider,
-    LanguageServerDependencyProviderSinglePath,
     LSPFileBuffer,
     SolidLanguageServer,
     SymbolBodyFactory,
@@ -30,7 +27,7 @@ from solidlsp.ls_utils import PlatformUtils, TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult, MessageType
 from solidlsp.settings import SolidLSPSettings
 
-from .common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
+from .npm import LanguageServerDependencyProviderNpm, NpmInstallation, NpmPackage
 
 log = logging.getLogger(__name__)
 
@@ -75,25 +72,6 @@ def prefer_non_node_modules_definition(definitions: list[ls_types.Location]) -> 
         if rel_path and "node_modules" not in rel_path:
             return d
     return definitions[0]
-
-
-def _get_install_dir(ls_resources_dir: str, typescript_version: str, typescript_language_server_version: str) -> str:
-    """
-    Determines the directory into which the given combination of TypeScript and typescript-language-server
-    versions is installed.
-
-    :param ls_resources_dir: the language server's resources directory
-    :param typescript_version: the version of the `typescript` package
-    :param typescript_language_server_version: the version of the `typescript-language-server` package
-    :return: the installation directory (which contains the `node_modules` directory)
-    """
-    # legacy unversioned dir reserved for INITIAL pair; any other version combination goes into a versioned subdir
-    is_initial = (
-        typescript_version == INITIAL_TYPESCRIPT_VERSION
-        and typescript_language_server_version == INITIAL_TYPESCRIPT_LANGUAGE_SERVER_VERSION
-    )
-    ls_dirname = "ts-lsp" if is_initial else f"ts-lsp-{typescript_version}-{typescript_language_server_version}"
-    return os.path.join(ls_resources_dir, ls_dirname)
 
 
 class TypeScriptServerCrashedError(SolidLSPException):
@@ -337,67 +315,30 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         else:
             self._handle_server_ready_timeout(server_ready_timeout)
 
+    def _create_npm_installation(self) -> NpmInstallation:
+        """
+        :return: the managed installation of TypeScript and the language server
+        """
+        ts_version = self._custom_settings.get("typescript_version", DEFAULT_TYPESCRIPT_VERSION)
+        ls_version = self._custom_settings.get("typescript_language_server_version", DEFAULT_TYPESCRIPT_LANGUAGE_SERVER_VERSION)
+        # the unversioned directory is reserved for the initial versions
+        is_initial = ts_version == INITIAL_TYPESCRIPT_VERSION and ls_version == INITIAL_TYPESCRIPT_LANGUAGE_SERVER_VERSION
+        return NpmInstallation(
+            os.path.join(self._ls_resources_dir, "ts-lsp" if is_initial else f"ts-lsp-{ts_version}-{ls_version}"),
+            [NpmPackage("typescript", ts_version), NpmPackage("typescript-language-server", ls_version)],
+            registry=self._custom_settings.get("npm_registry"),
+        )
+
+    @override
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
-        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
+        return LanguageServerDependencyProviderNpm(
+            self._custom_settings, self._ls_resources_dir, self._create_npm_installation(), "typescript-language-server"
+        )
 
     @staticmethod
     def _determine_log_level(line: str) -> int:
         """Classify typescript-language-server stderr output to avoid false-positive errors."""
         return SolidLanguageServer._determine_log_level(line)
-
-    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
-        def _get_or_install_core_dependency(self) -> str:
-            """
-            Setup runtime dependencies for TypeScript Language Server and return the path to the executable.
-            """
-            # Get version settings from ls_specific_settings or use defaults
-            language_specific_config = self._custom_settings
-            typescript_version = language_specific_config.get("typescript_version", DEFAULT_TYPESCRIPT_VERSION)
-            typescript_language_server_version = language_specific_config.get(
-                "typescript_language_server_version", DEFAULT_TYPESCRIPT_LANGUAGE_SERVER_VERSION
-            )
-            npm_registry = language_specific_config.get("npm_registry")
-
-            deps = RuntimeDependencyCollection(
-                [
-                    RuntimeDependency(
-                        id="typescript",
-                        description="typescript package",
-                        command=build_npm_install_command("typescript", typescript_version, npm_registry),
-                        platform_id="any",
-                    ),
-                    RuntimeDependency(
-                        id="typescript-language-server",
-                        description="typescript-language-server package",
-                        command=build_npm_install_command("typescript-language-server", typescript_language_server_version, npm_registry),
-                        platform_id="any",
-                    ),
-                ]
-            )
-
-            # Verify both node and npm are installed
-            is_node_installed = shutil.which("node") is not None
-            assert is_node_installed, "node is not installed or isn't in PATH. Please install NodeJS and try again."
-            is_npm_installed = shutil.which("npm") is not None
-            assert is_npm_installed, "npm is not installed or isn't in PATH. Please install npm and try again."
-
-            tsserver_ls_dir = _get_install_dir(self._ls_resources_dir, typescript_version, typescript_language_server_version)
-            tsserver_executable_path = os.path.join(tsserver_ls_dir, "node_modules", ".bin", "typescript-language-server")
-
-            if not os.path.exists(tsserver_executable_path):
-                log.info(f"Typescript Language Server executable not found at {tsserver_executable_path}. Installing...")
-                with LogTime("Installation of TypeScript language server dependencies", logger=log):
-                    deps.install(tsserver_ls_dir)
-                log.info("TypeScript language server dependencies installed successfully")
-
-            if not os.path.exists(tsserver_executable_path):
-                raise FileNotFoundError(
-                    f"typescript-language-server executable not found at {tsserver_executable_path}, something went wrong with the installation."
-                )
-            return tsserver_executable_path
-
-        def _create_launch_command(self, core_path: str) -> list[str]:
-            return [core_path, "--stdio"]
 
     def _get_language_id_for_file(self, relative_file_path: str) -> str:
         # JSX is parsed as TS without this, which silently truncates symbol
@@ -413,12 +354,7 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         :return: the path of the TypeScript ``lib`` directory to which tsserver is to be pinned, i.e. the
             TypeScript installation that is managed by SolidLSP rather than provided by the project
         """
-        install_dir = _get_install_dir(
-            self._ls_resources_dir,
-            self._custom_settings.get("typescript_version", DEFAULT_TYPESCRIPT_VERSION),
-            self._custom_settings.get("typescript_language_server_version", DEFAULT_TYPESCRIPT_LANGUAGE_SERVER_VERSION),
-        )
-        return os.path.join(install_dir, "node_modules", "typescript", "lib")
+        return os.path.join(self._create_npm_installation().get_package_dir("typescript"), "lib")
 
     def _create_tsserver_initialization_options(self) -> dict[str, Any]:
         """

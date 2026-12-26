@@ -42,6 +42,13 @@ To implement a new language server using the DependencyProvider pattern:
     the version can be overridden by the user via the configured `version_setting_key` custom setting
   - Reference implementation: `PyrightServer`
 
+- **`LanguageServerDependencyProviderNpm`** - For language servers distributed as an npm package
+  - Instantiate it with an `NpmInstallation` (directory, pinned packages, registry) and the name of the command which starts the server.
+    Checking for Node.js and npm, installing and verifying the installation are handled by `NpmInstallation`.
+  - Use `NpmInstallation` directly if the server is not started through a command in `node_modules/.bin`
+  - Reference implementations: `JsonLanguageServer` (simple), `BashLanguageServer` (additional dependency and environment),
+    `TsgoLanguageServer` (native executable)
+
 - **`LanguageServerDependencyProviderBaseCommand`** - For the common case where the
   launch command is constructed from a *base command* (which the user can override via custom settings; handled generically)
   - Implement `_create_default_base_command()` to return the default base command (executable + args), downloading/installing
@@ -54,7 +61,7 @@ To implement a new language server using the DependencyProvider pattern:
   otherwise inherit from `...BaseCommand` directly
   - Implement `_get_or_install_core_dependency()` to return the path to the core dependency, downloading/installing it automatically if necessary
   - Implement `_create_launch_command(core_path)` to build the full command from the core path
-  - Reference implementations: `TypeScriptLanguageServer`, `Intelephense`, `ClojureLSP`, `ClangdLanguageServer`
+  - Reference implementations: `ClojureLSP`, `ClangdLanguageServer`
 
 - **`LanguageServerDependencyProvider`** - The root base class, for complex cases with multiple dependencies or custom setup
   - Implement `create_launch_command()` directly (note: no automatic support for user-level launch command overrides in this case)

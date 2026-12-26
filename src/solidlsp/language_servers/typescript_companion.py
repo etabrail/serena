@@ -12,10 +12,12 @@ from abc import ABC, abstractmethod
 from collections.abc import Hashable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Any
 
 from overrides import override
 
 from solidlsp import ls_types
+from solidlsp.language_servers.npm import LanguageServerDependencyProviderNpm, NpmInstallation
 from solidlsp.language_servers.typescript_language_server import TypeScriptLanguageServer, prefer_non_node_modules_definition
 from solidlsp.ls import (
     CallHierarchyEdge,
@@ -31,7 +33,6 @@ from solidlsp.ls import (
 from solidlsp.ls_config import FilenameMatcher, LanguageServerConfig, LanguageServerId, LanguageServerIdLike
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import CallHierarchyItem, DocumentSymbol, SymbolInformation
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.navigation import ImplementationCoverage
 from solidlsp.settings import SolidLSPSettings
 
@@ -62,17 +63,6 @@ class CompanionTypeScriptServer(TypeScriptLanguageServer):
 
     _MAX_FAILED_FILES_IN_ERROR = 10
 
-    class DependencyProvider(TypeScriptLanguageServer.DependencyProvider):
-        """Provides an executable which is already installed."""
-
-        def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str, executable_path: str) -> None:
-            super().__init__(custom_settings, ls_resources_dir)
-            self._executable_path = executable_path
-
-        @override
-        def _get_or_install_core_dependency(self) -> str:
-            return self._executable_path
-
     def __init__(
         self,
         config: LanguageServerConfig,
@@ -81,8 +71,7 @@ class CompanionTypeScriptServer(TypeScriptLanguageServer):
         *,
         source_fn_matcher: FilenameMatcher,
         plugin: TypeScriptPlugin,
-        tsdk_path: str,
-        ts_ls_executable_path: str,
+        npm_installation: NpmInstallation,
     ) -> None:
         """
         :param config: the language server configuration
@@ -90,33 +79,27 @@ class CompanionTypeScriptServer(TypeScriptLanguageServer):
         :param solidlsp_settings: the settings
         :param source_fn_matcher: matches the files which may appear in results; must include the component files
         :param plugin: the plugin to load
-        :param tsdk_path: the path of the `lib` directory of the TypeScript installation to use
-        :param ts_ls_executable_path: the path of the installed typescript-language-server executable
+        :param npm_installation: the installation which contains TypeScript, typescript-language-server and the plugin
         """
         self._plugin = plugin
-        self._tsdk_path = tsdk_path
-        self._ts_ls_executable_path = ts_ls_executable_path
+        self._npm_installation = npm_installation
         super().__init__(config, repository_root_path, solidlsp_settings)
         self._source_fn_matcher = source_fn_matcher
 
     @override
-    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
-        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir, self._ts_ls_executable_path)
+    def _create_npm_installation(self) -> NpmInstallation:
+        return self._npm_installation
 
     @override
     def _get_language_id_for_file(self, relative_file_path: str) -> str:
         return self.get_typescript_language_id(relative_file_path) or self._plugin.language_id
 
     @override
-    def _get_pinned_tsdk_path(self) -> str:
-        return self._tsdk_path
-
-    @override
     def _create_base_initialize_params(self) -> dict:
         params = super()._create_base_initialize_params()
         params["initializationOptions"] = {
             "plugins": [{"name": self._plugin.name, "location": self._plugin.location, "languages": [self._plugin.language_id]}],
-            "tsserver": {"path": self._tsdk_path},
+            "tsserver": {"path": self._get_pinned_tsdk_path()},
         }
         params["capabilities"].setdefault("workspace", {})["executeCommand"] = {"dynamicRegistration": True}
         return params
@@ -175,9 +158,21 @@ class LanguageServerWithTypeScriptCompanion(SolidLanguageServer, ABC):
     A language server for component files, i.e. files which embed TypeScript, which is combined with a companion:
     a :class:`CompanionTypeScriptServer`, which handles the TypeScript and JavaScript files.
 
-    Subclasses define the companion and have to start it. They also combine the references which the two servers find,
-    because neither finds all of them.
+    Subclasses define the packages of both servers, which are installed together, and have to start the companion.
+    They also combine the references which the two servers find, because neither finds all of them.
     """
+
+    _COMMAND_NAME: str
+    """the name of the npm command which starts this server"""
+
+    _TS_PLUGIN_NAME: str
+    """the name of the package which contains the companion's plugin"""
+
+    _TS_PLUGIN_LANGUAGE_ID: str
+    """the LSP identifier of the language whose files the plugin handles"""
+
+    _TS_SERVER_CLASS: type[CompanionTypeScriptServer] = CompanionTypeScriptServer
+    """the class of the companion"""
 
     _COMPONENT_FILE_SUFFIX: str | None = None
     """the filename suffix of component files, if the companion needs to have them loaded"""
@@ -188,7 +183,6 @@ class LanguageServerWithTypeScriptCompanion(SolidLanguageServer, ABC):
         self,
         config: LanguageServerConfig,
         repository_root_path: str,
-        process_launch_info: ProcessLaunchInfo | None,
         language_id: str,
         solidlsp_settings: SolidLSPSettings,
         cache_version_raw_document_symbols: Hashable = 1,
@@ -196,7 +190,7 @@ class LanguageServerWithTypeScriptCompanion(SolidLanguageServer, ABC):
         super().__init__(
             config,
             repository_root_path,
-            process_launch_info,
+            None,
             language_id,
             solidlsp_settings,
             cache_version_raw_document_symbols=cache_version_raw_document_symbols,
@@ -204,14 +198,57 @@ class LanguageServerWithTypeScriptCompanion(SolidLanguageServer, ABC):
         self._ts_server: CompanionTypeScriptServer | None = None
         self._ts_server_started = False
 
-    # region companion lifecycle
+        # ensure that the companion's packages are installed, even if the user provides this server's executable
+        self._npm_installation = self._create_npm_installation()
+        self.tsdk_path = os.path.join(self._npm_installation.get_package_dir("typescript"), "lib")
+        """the path of the `lib` directory of the TypeScript installation which both servers use"""
+        self._npm_installation.ensure_installed(
+            self._npm_installation.get_executable_path("typescript-language-server"),
+            os.path.join(self.tsdk_path, "tsserver.js"),
+            self._npm_installation.get_package_dir(self._TS_PLUGIN_NAME),
+        )
+
+    # region installation
 
     @abstractmethod
+    def _create_npm_installation(self) -> NpmInstallation:
+        """
+        :return: the installation of the packages which provide this server, TypeScript, typescript-language-server and
+            the companion's plugin
+        """
+
+    def _get_setting_or_typescript_setting(self, key: str, default_value: Any = None) -> Any:
+        """
+        :param key: the key of a setting
+        :param default_value: the value to use if the setting is not defined
+        :return: the value of this server's setting or, if it is not defined, of the TypeScript language server's setting
+        """
+        ts_settings = self._solidlsp_settings.get_ls_specific_settings(LanguageServerId.TYPESCRIPT)
+        return self._custom_settings.get(key, ts_settings.get(key, default_value))
+
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return LanguageServerDependencyProviderNpm(
+            self._custom_settings, self._ls_resources_dir, self._create_npm_installation(), self._COMMAND_NAME
+        )
+
+    # endregion
+    # region companion lifecycle
+
     def _create_typescript_server(self, config: LanguageServerConfig) -> CompanionTypeScriptServer:
         """
         :param config: the configuration to use
         :return: the companion (not started)
         """
+        plugin_location = self._npm_installation.get_package_dir(self._TS_PLUGIN_NAME)
+        return self._TS_SERVER_CLASS(
+            config,
+            self.repository_root_path,
+            self._solidlsp_settings,
+            source_fn_matcher=self.get_source_fn_matcher(),
+            plugin=TypeScriptPlugin(self._TS_PLUGIN_NAME, plugin_location, self._TS_PLUGIN_LANGUAGE_ID),
+            npm_installation=self._npm_installation,
+        )
 
     def _create_companion_config(self, ls_id: LanguageServerIdLike) -> LanguageServerConfig:
         """

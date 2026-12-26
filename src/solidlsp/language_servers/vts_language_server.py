@@ -7,18 +7,16 @@ which provides TypeScript language server functionality via VSCode's TypeScript 
 
 import logging
 import os
-import shutil
 import threading
 from typing import cast
 
 from overrides import override
 
-from solidlsp.ls import SolidLanguageServer
-from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
+from solidlsp.ls import LanguageServerDependencyProvider, SolidLanguageServer
+from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.settings import SolidLSPSettings
 
-from .common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
+from .npm import LanguageServerDependencyProviderNpm, NpmInstallation, NpmPackage
 
 log = logging.getLogger(__name__)
 
@@ -57,11 +55,10 @@ class VtsLanguageServer(SolidLanguageServer):
         """
         Creates a VtsLanguageServer instance. This class is not meant to be instantiated directly. Use LanguageServer.create() instead.
         """
-        vts_lsp_executable_path = self._setup_runtime_dependencies(config, solidlsp_settings)
         super().__init__(
             config,
             repository_root_path,
-            ProcessLaunchInfo(cmd=vts_lsp_executable_path, cwd=repository_root_path),
+            None,
             "typescript",
             solidlsp_settings,
         )
@@ -76,44 +73,17 @@ class VtsLanguageServer(SolidLanguageServer):
             return "javascriptreact"
         return self.language_id
 
-    @classmethod
-    def _setup_runtime_dependencies(cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings) -> list[str]:
-        """
-        Setup runtime dependencies for VTS Language Server and return the command to start the server.
-        """
-        vts_config = solidlsp_settings.get_ls_specific_settings(LanguageServerId.TYPESCRIPT_VTS)
-        vtsls_version = vts_config.get("vtsls_version", DEFAULT_VTSLS_VERSION)
-        npm_registry = vts_config.get("npm_registry")
-
-        deps = RuntimeDependencyCollection(
-            [
-                RuntimeDependency(
-                    id="vtsls",
-                    description="vtsls language server package",
-                    command=build_npm_install_command("@vtsls/language-server", vtsls_version, npm_registry),
-                    platform_id="any",
-                ),
-            ]
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        version = self._custom_settings.get("vtsls_version", DEFAULT_VTSLS_VERSION)
+        # the unversioned directory is reserved for the initial version
+        install_dirname = "vts-lsp" if version == INITIAL_VTSLS_VERSION else f"vts-lsp-{version}"
+        installation = NpmInstallation(
+            os.path.join(self._ls_resources_dir, install_dirname),
+            [NpmPackage("@vtsls/language-server", version)],
+            registry=self._custom_settings.get("npm_registry"),
         )
-        # legacy unversioned dir reserved for INITIAL; every other version goes into a versioned subdir
-        ls_dirname = "vts-lsp" if vtsls_version == INITIAL_VTSLS_VERSION else f"vts-lsp-{vtsls_version}"
-        vts_ls_dir = os.path.join(cls.ls_resources_dir(solidlsp_settings), ls_dirname)
-        vts_bin_name = "vtsls.cmd" if os.name == "nt" else "vtsls"
-        vts_executable_path = os.path.join(vts_ls_dir, "node_modules", ".bin", vts_bin_name)
-
-        # Verify both node and npm are installed
-        is_node_installed = shutil.which("node") is not None
-        assert is_node_installed, "node is not installed or isn't in PATH. Please install NodeJS and try again."
-        is_npm_installed = shutil.which("npm") is not None
-        assert is_npm_installed, "npm is not installed or isn't in PATH. Please install npm and try again."
-
-        # Install vtsls if the executable is not yet present (handles interrupted previous installs)
-        if not os.path.exists(vts_executable_path):
-            os.makedirs(vts_ls_dir, exist_ok=True)
-            deps.install(vts_ls_dir)
-
-        assert os.path.exists(vts_executable_path), "vtsls executable not found. Please install @vtsls/language-server and try again."
-        return [vts_executable_path, "--stdio"]
+        return LanguageServerDependencyProviderNpm(self._custom_settings, self._ls_resources_dir, installation, "vtsls")
 
     def _create_base_initialize_params(self) -> dict:
         """

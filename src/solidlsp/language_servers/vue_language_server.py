@@ -6,7 +6,6 @@ Operates in hybrid mode: Vue LS handles .vue files, TypeScript LS handles .ts/.j
 
 import logging
 import os
-import shutil
 import threading
 from pathlib import Path
 from time import sleep
@@ -16,23 +15,18 @@ from urllib.parse import urlparse
 from overrides import override
 
 from solidlsp import ls_types
-from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
-from solidlsp.language_servers.typescript_companion import (
-    CompanionTypeScriptServer,
-    LanguageServerWithTypeScriptCompanion,
-    TypeScriptPlugin,
-)
+from solidlsp.language_servers.npm import NpmInstallation, NpmPackage
+from solidlsp.language_servers.typescript_companion import LanguageServerWithTypeScriptCompanion
 from solidlsp.ls import (
     LSPFileBuffer,
     ReferenceLocationsResult,
 )
-from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
+from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_types import Location, SymbolKind
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler import lsp_types
 from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, ExecuteCommandParams, InitializeResult, SymbolInformation
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.navigation import DroppedReferenceLocation, ReferenceCoverage
 from solidlsp.settings import SolidLSPSettings
 
@@ -46,7 +40,7 @@ class VueLanguageServer(LanguageServerWithTypeScriptCompanion):
     You can pass the following entries in ls_specific_settings["vue"]:
         - vue_language_server_version: Version of @vue/language-server to install (default: "3.1.5")
 
-    Note: TypeScript versions are configured via ls_specific_settings["typescript"]:
+    The following entries can be given there or in ls_specific_settings["typescript"]:
         - typescript_version: Version of TypeScript to install (default: "5.9.3")
         - typescript_language_server_version: Version of typescript-language-server to install (default: "5.1.3")
     """
@@ -55,14 +49,14 @@ class VueLanguageServer(LanguageServerWithTypeScriptCompanion):
 
     _COMPONENT_FILE_SUFFIX = ".vue"
     _IGNORED_DIRNAMES = (*LanguageServerWithTypeScriptCompanion._IGNORED_DIRNAMES, ".nuxt", ".output")
+    _COMMAND_NAME = "vue-language-server"
+    _TS_PLUGIN_NAME = "@vue/typescript-plugin"
+    _TS_PLUGIN_LANGUAGE_ID = "vue"
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        vue_lsp_executable_path, self.tsdk_path, self._ts_ls_cmd = self._setup_runtime_dependencies(config, solidlsp_settings)
-        self._vue_ls_dir = os.path.join(self.ls_resources_dir(solidlsp_settings), "vue-lsp")
         super().__init__(
             config,
             repository_root_path,
-            ProcessLaunchInfo(cmd=vue_lsp_executable_path, cwd=repository_root_path),
             "vue",
             solidlsp_settings,
             cache_version_raw_document_symbols=3,
@@ -74,16 +68,20 @@ class VueLanguageServer(LanguageServerWithTypeScriptCompanion):
         self._stopping_event = threading.Event()
 
     @override
-    def _create_typescript_server(self, config: LanguageServerConfig) -> CompanionTypeScriptServer:
-        plugin_path = os.path.join(self._vue_ls_dir, "node_modules", "@vue", "typescript-plugin")
-        return CompanionTypeScriptServer(
-            config,
-            self.repository_root_path,
-            self._solidlsp_settings,
-            source_fn_matcher=self.get_source_fn_matcher(),
-            plugin=TypeScriptPlugin("@vue/typescript-plugin", plugin_path, "vue"),
-            tsdk_path=self.tsdk_path,
-            ts_ls_executable_path=self._ts_ls_cmd,
+    def _create_npm_installation(self) -> NpmInstallation:
+        version = self._custom_settings.get("vue_language_server_version", "3.1.5")
+        ts_version = self._get_setting_or_typescript_setting("typescript_version", "5.9.3")
+        ts_ls_version = self._get_setting_or_typescript_setting("typescript_language_server_version", "5.1.3")
+        return NpmInstallation(
+            os.path.join(self._ls_resources_dir, "vue-lsp"),
+            [
+                # contains the companion's plugin as a dependency
+                NpmPackage("@vue/language-server", version),
+                NpmPackage("typescript", ts_version),
+                NpmPackage("typescript-language-server", ts_ls_version),
+            ],
+            registry=self._get_setting_or_typescript_setting("npm_registry"),
+            version_marker=f"{version}_{ts_version}_{ts_ls_version}",
         )
 
     @override
@@ -317,95 +315,6 @@ class VueLanguageServer(LanguageServerWithTypeScriptCompanion):
             log.info(f"Total references for {relative_file_path}: {len(symbol_refs)} (symbol refs + file refs, deduplicated)")
 
         return self._merge_reference_results(results, symbol_refs)
-
-    @classmethod
-    def _setup_runtime_dependencies(cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings) -> tuple[list[str], str, str]:
-        is_node_installed = shutil.which("node") is not None
-        assert is_node_installed, "node is not installed or isn't in PATH. Please install NodeJS and try again."
-        is_npm_installed = shutil.which("npm") is not None
-        assert is_npm_installed, "npm is not installed or isn't in PATH. Please install npm and try again."
-
-        # Get TypeScript version settings from TypeScript language server settings
-        typescript_config = solidlsp_settings.get_ls_specific_settings(LanguageServerId.TYPESCRIPT)
-        typescript_version = typescript_config.get("typescript_version", "5.9.3")
-        typescript_language_server_version = typescript_config.get("typescript_language_server_version", "5.1.3")
-        vue_config = solidlsp_settings.get_ls_specific_settings(LanguageServerId.VUE)
-        vue_language_server_version = vue_config.get("vue_language_server_version", "3.1.5")
-        npm_registry = vue_config.get("npm_registry", typescript_config.get("npm_registry"))
-
-        deps = RuntimeDependencyCollection(
-            [
-                RuntimeDependency(
-                    id="vue-language-server",
-                    description="Vue language server package (Volar)",
-                    command=build_npm_install_command("@vue/language-server", vue_language_server_version, npm_registry),
-                    platform_id="any",
-                ),
-                RuntimeDependency(
-                    id="typescript",
-                    description="TypeScript (required for tsdk)",
-                    command=build_npm_install_command("typescript", typescript_version, npm_registry),
-                    platform_id="any",
-                ),
-                RuntimeDependency(
-                    id="typescript-language-server",
-                    description="TypeScript language server (for Vue LS 3.x tsserver forwarding)",
-                    command=build_npm_install_command("typescript-language-server", typescript_language_server_version, npm_registry),
-                    platform_id="any",
-                ),
-            ]
-        )
-
-        vue_ls_dir = os.path.join(cls.ls_resources_dir(solidlsp_settings), "vue-lsp")
-        vue_executable_path = os.path.join(vue_ls_dir, "node_modules", ".bin", "vue-language-server")
-        ts_ls_executable_path = os.path.join(vue_ls_dir, "node_modules", ".bin", "typescript-language-server")
-
-        if os.name == "nt":
-            vue_executable_path += ".cmd"
-            ts_ls_executable_path += ".cmd"
-
-        tsdk_path = os.path.join(vue_ls_dir, "node_modules", "typescript", "lib")
-
-        # Check if installation is needed based on executables AND version
-        version_file = os.path.join(vue_ls_dir, ".installed_version")
-        expected_version = f"{vue_language_server_version}_{typescript_version}_{typescript_language_server_version}"
-
-        needs_install = False
-        if not os.path.exists(vue_executable_path) or not os.path.exists(ts_ls_executable_path):
-            log.info("Vue/TypeScript Language Server executables not found.")
-            needs_install = True
-        elif os.path.exists(version_file):
-            with open(version_file) as f:
-                installed_version = f.read().strip()
-            if installed_version != expected_version:
-                log.info(
-                    f"Vue Language Server version mismatch: installed={installed_version}, expected={expected_version}. Reinstalling..."
-                )
-                needs_install = True
-        else:
-            # No version file exists, assume old installation needs refresh
-            log.info("Vue Language Server version file not found. Reinstalling to ensure correct version...")
-            needs_install = True
-
-        if needs_install:
-            log.info("Installing Vue/TypeScript Language Server dependencies...")
-            deps.install(vue_ls_dir)
-            # Write version marker file
-            with open(version_file, "w") as f:
-                f.write(expected_version)
-            log.info("Vue language server dependencies installed successfully")
-
-        if not os.path.exists(vue_executable_path):
-            raise FileNotFoundError(
-                f"vue-language-server executable not found at {vue_executable_path}, something went wrong with the installation."
-            )
-
-        if not os.path.exists(ts_ls_executable_path):
-            raise FileNotFoundError(
-                f"typescript-language-server executable not found at {ts_ls_executable_path}, something went wrong with the installation."
-            )
-
-        return [vue_executable_path, "--stdio"], tsdk_path, ts_ls_executable_path
 
     def _create_base_initialize_params(self) -> dict:
         initialize_params = {

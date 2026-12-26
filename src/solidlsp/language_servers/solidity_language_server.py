@@ -8,18 +8,16 @@ import logging
 import os
 import pathlib
 import platform
-import shutil
 import threading
 from time import monotonic, sleep
 from typing import Any
 
 from overrides import override
 
-from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
+from solidlsp.language_servers.npm import LanguageServerDependencyProviderNpm, NpmInstallation, NpmPackage
 from solidlsp.ls import (
     DocumentDiagnosticsResult,
     LanguageServerDependencyProvider,
-    LanguageServerDependencyProviderSinglePath,
     LSPConstants,
     SolidLanguageServer,
 )
@@ -97,100 +95,54 @@ class SolidityLanguageServer(SolidLanguageServer):
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
 
-    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
+    class DependencyProvider(LanguageServerDependencyProviderNpm):
         _HOMEDIR_PRELOAD = os.path.join(os.path.dirname(__file__), "solidity_homedir_preload.cjs")
 
-        def _get_or_install_core_dependency(self) -> str:
-            """
-            Install @nomicfoundation/solidity-language-server via npm and return the
-            path to the solidity-language-server executable.
-            """
-            is_node_installed = shutil.which("node") is not None
-            assert is_node_installed, "node is not installed or isn't in PATH. Please install Node.js and try again."
-            is_npm_installed = shutil.which("npm") is not None
-            assert is_npm_installed, "npm is not installed or isn't in PATH. Please install npm and try again."
-            solidity_language_server_version = self._custom_settings.get(
-                "solidity_language_server_version", DEFAULT_SOLIDITY_LANGUAGE_SERVER_VERSION
-            )
-            forge_version = self._custom_settings.get("forge_version", DEFAULT_FORGE_VERSION)
-            npm_registry = self._custom_settings.get("npm_registry")
+        _FORGE_ARCHITECTURES = {"x86_64": "amd64", "amd64": "amd64", "arm64": "arm64", "aarch64": "arm64"}
+        """maps the names of machine architectures to the ones used by the Foundry packages"""
 
-            deps = RuntimeDependencyCollection(
+        def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str) -> None:
+            version = custom_settings.get("solidity_language_server_version", DEFAULT_SOLIDITY_LANGUAGE_SERVER_VERSION)
+            forge_version = custom_settings.get("forge_version", DEFAULT_FORGE_VERSION)
+            # the unversioned directory is reserved for the initial versions
+            is_initial = version == INITIAL_SOLIDITY_LANGUAGE_SERVER_VERSION and forge_version == INITIAL_FORGE_VERSION
+            installation = NpmInstallation(
+                os.path.join(ls_resources_dir, "solidity-lsp" if is_initial else f"solidity-lsp-{version}-{forge_version}"),
                 [
-                    RuntimeDependency(
-                        id="solidity-language-server",
-                        description="Nomic Foundation Solidity Language Server",
-                        command=build_npm_install_command(
-                            "@nomicfoundation/solidity-language-server",
-                            solidity_language_server_version,
-                            npm_registry,
-                        ),
-                        platform_id="any",
-                    ),
-                    RuntimeDependency(
-                        id="forge",
-                        description="Foundry forge CLI",
-                        # the @foundry-rs/forge meta-package's postinstall uses POSIX env-var
-                        # syntax that fails on Windows cmd.exe, so we install the platform-specific
-                        # subpackage directly to bypass it
-                        command=build_npm_install_command(self._get_forge_npm_package(), forge_version, npm_registry),
-                        platform_id="any",
-                    ),
-                ]
+                    NpmPackage("@nomicfoundation/solidity-language-server", version),
+                    # the package for the platform is installed directly, because the installation of the main package
+                    # @foundry-rs/forge runs a script which fails on Windows
+                    NpmPackage(f"@foundry-rs/forge-{self._get_forge_platform()}", forge_version),
+                ],
+                registry=custom_settings.get("npm_registry"),
+            )
+            super().__init__(
+                custom_settings,
+                ls_resources_dir,
+                installation,
+                "nomicfoundation-solidity-language-server",
+                further_command_names=["forge"],
             )
 
-            solidity_ls_dir = self._resolve_solidity_ls_dir(solidity_language_server_version, forge_version)
-            managed_bin_dir = os.path.join(solidity_ls_dir, "node_modules", ".bin")
-            solidity_executable_path = os.path.join(managed_bin_dir, "nomicfoundation-solidity-language-server")
-            forge_executable_path = os.path.join(managed_bin_dir, "forge")
-
-            if os.name == "nt":
-                solidity_executable_path += ".cmd"
-                forge_executable_path += ".cmd"
-
-            if not os.path.exists(solidity_executable_path) or not os.path.exists(forge_executable_path):
-                log.info("Solidity Language Server dependencies missing. Installing...")
-                deps.install(solidity_ls_dir)
-                log.info("Solidity language server dependencies installed successfully.")
-
-            if not os.path.exists(solidity_executable_path):
-                raise FileNotFoundError(
-                    f"nomicfoundation-solidity-language-server executable not found at {solidity_executable_path}. "
-                    "Something went wrong with the installation."
-                )
-
-            return solidity_executable_path
-
-        @staticmethod
-        def _get_forge_npm_package() -> str:
+        @classmethod
+        def _get_forge_platform(cls) -> str:
             """
-            Returns the platform-specific @foundry-rs forge npm subpackage name. Installing
-            the meta-package fails on Windows due to a POSIX-only postinstall script.
+            :return: the name of the current platform which is part of the names of the Foundry packages
             """
+            system = {"Windows": "win32", "Darwin": "darwin"}.get(platform.system(), "linux")
             machine = platform.machine().lower()
-            if machine in ("x86_64", "amd64"):
-                arch = "amd64"
-            elif machine in ("arm64", "aarch64"):
-                arch = "arm64"
-            else:
-                raise RuntimeError(f"Unsupported architecture for foundry forge: {machine}")
+            return f"{system}-{cls._FORGE_ARCHITECTURES.get(machine, machine)}"
 
-            if os.name == "nt":
-                if arch != "amd64":
-                    raise RuntimeError(f"foundry forge does not publish a Windows {arch} npm package")
-                return "@foundry-rs/forge-win32-amd64"
-            if platform.system() == "Darwin":
-                return f"@foundry-rs/forge-darwin-{arch}"
-            return f"@foundry-rs/forge-linux-{arch}"
+        @override
+        def _get_or_install_core_dependency(self) -> str:
+            forge_platform = self._get_forge_platform()
+            if forge_platform not in ("win32-amd64", "darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64"):
+                raise RuntimeError(f"Foundry forge is not available for platform '{forge_platform}'")
+            return super()._get_or_install_core_dependency()
 
+        @override
         def create_launch_command_env(self) -> dict[str, str]:
-            solidity_language_server_version = self._custom_settings.get(
-                "solidity_language_server_version", DEFAULT_SOLIDITY_LANGUAGE_SERVER_VERSION
-            )
-            forge_version = self._custom_settings.get("forge_version", DEFAULT_FORGE_VERSION)
-            solidity_ls_dir = self._resolve_solidity_ls_dir(solidity_language_server_version, forge_version)
-            managed_bin_dir = os.path.join(solidity_ls_dir, "node_modules", ".bin")
-            launch_env = {"PATH": managed_bin_dir + os.pathsep + os.environ.get("PATH", "")}
+            launch_env = {"PATH": self._installation.bin_dir + os.pathsep + os.environ.get("PATH", "")}
 
             if platform.system() == "Darwin":
                 state_dir = self._get_solidity_state_dir()
@@ -220,17 +172,6 @@ class SolidityLanguageServer(SolidLanguageServer):
             if not configured_state_dir:
                 raise ValueError("solidity_state_dir must not be empty")
             return os.path.abspath(os.path.expanduser(configured_state_dir))
-
-        def _resolve_solidity_ls_dir(self, solidity_language_server_version: str, forge_version: str) -> str:
-            # legacy unversioned dir reserved for INITIAL pair; any other combination goes into a versioned subdir
-            is_initial = (
-                solidity_language_server_version == INITIAL_SOLIDITY_LANGUAGE_SERVER_VERSION and forge_version == INITIAL_FORGE_VERSION
-            )
-            ls_dirname = "solidity-lsp" if is_initial else f"solidity-lsp-{solidity_language_server_version}-{forge_version}"
-            return os.path.join(self._ls_resources_dir, ls_dirname)
-
-        def _create_launch_command(self, core_path: str) -> list[str]:
-            return [core_path, "--stdio"]
 
     def _create_base_initialize_params(self) -> dict:
         """Return LSP InitializeParams for the Solidity language server."""

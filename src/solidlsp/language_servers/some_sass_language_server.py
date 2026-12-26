@@ -27,12 +27,11 @@ from __future__ import annotations
 import copy
 import logging
 import os
-import shutil
 
 from overrides import override
 
-from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
-from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, SolidLanguageServer
+from solidlsp.language_servers.npm import LanguageServerDependencyProviderNpm, NpmInstallation, NpmPackage
+from solidlsp.ls import LanguageServerDependencyProvider, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.settings import SolidLSPSettings
 
@@ -99,7 +98,13 @@ class SomeSassLanguageServer(SolidLanguageServer):
 
     @override
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
-        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
+        version = self._custom_settings.get("some_sass_version", DEFAULT_PACKAGE_VERSION)
+        installation = NpmInstallation(
+            os.path.join(self._ls_resources_dir, f"some-sass-{version}"),
+            [NpmPackage("some-sass-language-server", version)],
+            registry=self._custom_settings.get("npm_registry"),
+        )
+        return LanguageServerDependencyProviderNpm(self._custom_settings, self._ls_resources_dir, installation, LS_BIN_NAME)
 
     @override
     def _get_language_id_for_file(self, relative_file_path: str) -> str:
@@ -114,45 +119,6 @@ class SomeSassLanguageServer(SolidLanguageServer):
         if ext == ".css":
             return "css"
         return "scss"
-
-    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
-        def _get_or_install_core_dependency(self) -> str:
-            assert shutil.which("node") is not None, "node is not installed or isn't in PATH. Please install NodeJS and try again."
-            assert shutil.which("npm") is not None, "npm is not installed or isn't in PATH. Please install npm and try again."
-
-            package_version = self._custom_settings.get("some_sass_version", DEFAULT_PACKAGE_VERSION)
-            npm_registry = self._custom_settings.get("npm_registry")
-
-            ls_dirname = f"some-sass-{package_version}"
-            install_dir = os.path.join(self._ls_resources_dir, ls_dirname)
-            executable_path = os.path.join(install_dir, "node_modules", ".bin", LS_BIN_NAME)
-            if os.name == "nt":
-                executable_path += ".cmd"
-
-            if not os.path.exists(executable_path):
-                expected_version = f"some-sass-language-server@{package_version}"
-                log.info("Installing %s...", expected_version)
-                deps = RuntimeDependencyCollection(
-                    [
-                        RuntimeDependency(
-                            id="some-sass-language-server",
-                            description="Some Sass language server (SCSS / Sass / CSS)",
-                            command=build_npm_install_command("some-sass-language-server", package_version, npm_registry),
-                            platform_id="any",
-                        ),
-                    ]
-                )
-                deps.install(install_dir)
-
-            if not os.path.exists(executable_path):
-                raise FileNotFoundError(
-                    f"{LS_BIN_NAME} executable not found at {executable_path}; "
-                    f"npm install of some-sass-language-server@{package_version} did not produce the expected binary."
-                )
-            return executable_path
-
-        def _create_launch_command(self, core_path: str) -> list[str]:
-            return [core_path, "--stdio"]
 
     def _create_base_initialize_params(self) -> dict:
         initialize_params: dict = {

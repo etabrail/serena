@@ -67,20 +67,16 @@ import json
 import logging
 import os
 import pathlib
-import shutil
 import threading
 
 from overrides import override
 
-from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
-from solidlsp.language_servers.typescript_companion import (
-    CompanionTypeScriptServer,
-    LanguageServerWithTypeScriptCompanion,
-    TypeScriptPlugin,
-)
+from solidlsp.language_servers.npm import LanguageServerDependencyProviderNpm, NpmInstallation, NpmPackage
+from solidlsp.language_servers.typescript_companion import LanguageServerWithTypeScriptCompanion
 from solidlsp.language_servers.typescript_language_server import TypeScriptLanguageServer
 from solidlsp.language_servers.vscode_html_language_server import VsCodeHtmlLanguageServer
 from solidlsp.ls import (
+    LanguageServerDependencyProvider,
     LSPFileBuffer,
     ReferenceLocationsResult,
     SolidLanguageServer,
@@ -88,7 +84,6 @@ from solidlsp.ls import (
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, SymbolInformation
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
@@ -100,8 +95,6 @@ DEFAULT_ANGULAR_LANGUAGE_SERVER_VERSION = "21.2.10"
 DEFAULT_ANGULAR_LANGUAGE_SERVICE_VERSION = "21.2.10"
 DEFAULT_TYPESCRIPT_VERSION = "5.9.3"
 DEFAULT_TYPESCRIPT_LANGUAGE_SERVER_VERSION = "5.1.3"
-NGSERVER_BIN = "ngserver"
-TSLS_BIN = "typescript-language-server"
 
 
 class AngularLanguageServer(LanguageServerWithTypeScriptCompanion):
@@ -126,23 +119,14 @@ class AngularLanguageServer(LanguageServerWithTypeScriptCompanion):
     MAX_SEED_SEARCH_DIRS = 2000
 
     _IGNORED_DIRNAMES = (*LanguageServerWithTypeScriptCompanion._IGNORED_DIRNAMES, ".angular", ".nx")
+    _COMMAND_NAME = "ngserver"
+    _TS_PLUGIN_NAME = "@angular/language-service"
+    _TS_PLUGIN_LANGUAGE_ID = "html"
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        ng_executable, self._tsdk_path, self._ts_ls_executable, self._angular_plugin_path, self._install_dir = (
-            self._setup_runtime_dependencies(config, solidlsp_settings)
-        )
-        ng_cmd = [
-            ng_executable,
-            "--stdio",
-            "--tsProbeLocations",
-            os.path.join(self._install_dir, "node_modules"),
-            "--ngProbeLocations",
-            os.path.join(self._install_dir, "node_modules"),
-        ]
         super().__init__(
             config,
             repository_root_path,
-            ProcessLaunchInfo(cmd=ng_cmd, cwd=repository_root_path),
             "angular",
             solidlsp_settings,
         )
@@ -151,15 +135,39 @@ class AngularLanguageServer(LanguageServerWithTypeScriptCompanion):
         self._html_server_started = False
 
     @override
-    def _create_typescript_server(self, config: LanguageServerConfig) -> CompanionTypeScriptServer:
-        return CompanionTypeScriptServer(
-            config,
-            self.repository_root_path,
-            self._solidlsp_settings,
-            source_fn_matcher=self.get_source_fn_matcher(),
-            plugin=TypeScriptPlugin("@angular/language-service", self._angular_plugin_path, "html"),
-            tsdk_path=self._tsdk_path,
-            ts_ls_executable_path=self._ts_ls_executable,
+    def _create_npm_installation(self) -> NpmInstallation:
+        version = self._custom_settings.get("angular_language_server_version", DEFAULT_ANGULAR_LANGUAGE_SERVER_VERSION)
+        service_version = self._custom_settings.get("angular_language_service_version", DEFAULT_ANGULAR_LANGUAGE_SERVICE_VERSION)
+        ts_version = self._get_setting_or_typescript_setting("typescript_version", DEFAULT_TYPESCRIPT_VERSION)
+        ts_ls_version = self._get_setting_or_typescript_setting(
+            "typescript_language_server_version", DEFAULT_TYPESCRIPT_LANGUAGE_SERVER_VERSION
+        )
+        return NpmInstallation(
+            os.path.join(self._ls_resources_dir, f"angular-lsp-{version}-{service_version}-{ts_version}-{ts_ls_version}"),
+            [
+                NpmPackage("typescript", ts_version),
+                NpmPackage(self._TS_PLUGIN_NAME, service_version),
+                NpmPackage("@angular/language-server", version),
+                NpmPackage("typescript-language-server", ts_ls_version),
+            ],
+            registry=self._get_setting_or_typescript_setting("npm_registry"),
+        )
+
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        installation = self._create_npm_installation()
+        return LanguageServerDependencyProviderNpm(
+            self._custom_settings,
+            self._ls_resources_dir,
+            installation,
+            self._COMMAND_NAME,
+            launch_args=[
+                "--stdio",
+                "--tsProbeLocations",
+                installation.node_modules_dir,
+                "--ngProbeLocations",
+                installation.node_modules_dir,
+            ],
         )
 
     @override
@@ -171,91 +179,6 @@ class AngularLanguageServer(LanguageServerWithTypeScriptCompanion):
     @staticmethod
     def _is_html_template_file(file_path: str) -> bool:
         return os.path.splitext(file_path)[1].lower() in (".html", ".htm")
-
-    @classmethod
-    def _setup_runtime_dependencies(
-        cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings
-    ) -> tuple[str, str, str, str, str]:
-        """
-        Install the Angular LS stack into the managed ls_resources_dir.
-
-        :return: tuple of (ngserver_path, tsdk_path, ts_ls_executable_path, angular_plugin_path, install_dir)
-        """
-        assert shutil.which("node") is not None, "node is not installed or isn't in PATH. Please install NodeJS and try again."
-        assert shutil.which("npm") is not None, "npm is not installed or isn't in PATH. Please install npm and try again."
-
-        ng_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.ANGULAR)
-        ts_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.TYPESCRIPT)
-        ls_version = ng_settings.get("angular_language_server_version", DEFAULT_ANGULAR_LANGUAGE_SERVER_VERSION)
-        svc_version = ng_settings.get("angular_language_service_version", DEFAULT_ANGULAR_LANGUAGE_SERVICE_VERSION)
-        ts_version = ng_settings.get("typescript_version", ts_settings.get("typescript_version", DEFAULT_TYPESCRIPT_VERSION))
-        tsls_version = ng_settings.get(
-            "typescript_language_server_version",
-            ts_settings.get("typescript_language_server_version", DEFAULT_TYPESCRIPT_LANGUAGE_SERVER_VERSION),
-        )
-        npm_registry = ng_settings.get("npm_registry", ts_settings.get("npm_registry"))
-
-        # Fully-versioned subdir so a bump of any single package cannot silently reuse
-        # stale companions in a shared node_modules.
-        ls_dirname = f"angular-lsp-{ls_version}-{svc_version}-{ts_version}-{tsls_version}"
-        install_dir = os.path.join(cls.ls_resources_dir(solidlsp_settings), ls_dirname)
-        ng_executable = os.path.join(install_dir, "node_modules", ".bin", NGSERVER_BIN)
-        ts_ls_executable = os.path.join(install_dir, "node_modules", ".bin", TSLS_BIN)
-        if os.name == "nt":
-            ng_executable += ".cmd"
-            ts_ls_executable += ".cmd"
-
-        tsdk_path = os.path.join(install_dir, "node_modules", "typescript", "lib")
-        angular_plugin_path = os.path.join(install_dir, "node_modules", "@angular", "language-service")
-
-        if not (os.path.exists(ng_executable) and os.path.exists(ts_ls_executable)):
-            log.info(
-                "Installing Angular LS stack: ngserver=%s, language-service=%s, typescript=%s, typescript-language-server=%s",
-                ls_version,
-                svc_version,
-                ts_version,
-                tsls_version,
-            )
-            deps = RuntimeDependencyCollection(
-                [
-                    RuntimeDependency(
-                        id="typescript",
-                        description="typescript (tsserver runtime, used by ngserver and the companion TS LS)",
-                        command=build_npm_install_command("typescript", ts_version, npm_registry),
-                        platform_id="any",
-                    ),
-                    RuntimeDependency(
-                        id="@angular/language-service",
-                        description="Angular language service tsserver plugin",
-                        command=build_npm_install_command("@angular/language-service", svc_version, npm_registry),
-                        platform_id="any",
-                    ),
-                    RuntimeDependency(
-                        id="@angular/language-server",
-                        description="Angular language server (ngserver binary)",
-                        command=build_npm_install_command("@angular/language-server", ls_version, npm_registry),
-                        platform_id="any",
-                    ),
-                    RuntimeDependency(
-                        id="typescript-language-server",
-                        description="typescript-language-server (companion LS for .ts operations)",
-                        command=build_npm_install_command("typescript-language-server", tsls_version, npm_registry),
-                        platform_id="any",
-                    ),
-                ]
-            )
-            deps.install(install_dir)
-
-        for path, label in (
-            (ng_executable, NGSERVER_BIN),
-            (ts_ls_executable, TSLS_BIN),
-            (angular_plugin_path, "@angular/language-service"),
-            (os.path.join(tsdk_path, "tsserverlibrary.js"), "typescript/lib/tsserverlibrary.js"),
-        ):
-            if not os.path.exists(path):
-                raise FileNotFoundError(f"Expected {label} at {path} after install, but it was not found.")
-
-        return ng_executable, tsdk_path, ts_ls_executable, angular_plugin_path, install_dir
 
     @override
     def _iter_companion_servers(self) -> tuple[SolidLanguageServer, ...]:
@@ -390,8 +313,8 @@ class AngularLanguageServer(LanguageServerWithTypeScriptCompanion):
                 },
             },
             "initializationOptions": {
-                "ngProbeLocations": [os.path.join(self._install_dir, "node_modules")],
-                "tsProbeLocations": [os.path.join(self._install_dir, "node_modules")],
+                "ngProbeLocations": [self._npm_installation.node_modules_dir],
+                "tsProbeLocations": [self._npm_installation.node_modules_dir],
                 "forceStrictTemplates": False,
             },
         }

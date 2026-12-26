@@ -35,14 +35,13 @@ import hashlib
 import json
 import logging
 import os
-import shutil
 import threading
 from collections.abc import Hashable
 
 from overrides import override
 
-from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
-from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, SolidLanguageServer
+from solidlsp.language_servers.npm import LanguageServerDependencyProviderNpm, NpmInstallation, NpmPackage
+from solidlsp.ls import LanguageServerDependencyProvider, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.settings import SolidLSPSettings
 
@@ -101,7 +100,24 @@ class GraphQLLanguageServer(SolidLanguageServer):
 
     @override
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
-        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
+        version = self._custom_settings.get("graphql_language_service_version", DEFAULT_PACKAGE_VERSION)
+        graphql_version = self._custom_settings.get("graphql_version", DEFAULT_GRAPHQL_VERSION)
+        installation = NpmInstallation(
+            os.path.join(self._ls_resources_dir, f"graphql-lsp-{version}"),
+            [
+                # the peer dependency comes first, such that the requirement is satisfied when the server is added
+                NpmPackage("graphql", graphql_version),
+                NpmPackage("graphql-language-service-cli", version),
+            ],
+            registry=self._custom_settings.get("npm_registry"),
+        )
+        return LanguageServerDependencyProviderNpm(
+            self._custom_settings,
+            self._ls_resources_dir,
+            installation,
+            LS_BIN_NAME,
+            launch_args=("server", "-m", "stream"),  # communicates via stdin/stdout
+        )
 
     @override
     def _raw_document_symbols_cache_fingerprint(self) -> Hashable | None:
@@ -144,54 +160,6 @@ class GraphQLLanguageServer(SolidLanguageServer):
         if not isinstance(package, dict) or "graphql" not in package:
             return None
         return json.dumps(package["graphql"], sort_keys=True).encode()
-
-    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
-        def _get_or_install_core_dependency(self) -> str:
-            assert shutil.which("node") is not None, "node is not installed or isn't in PATH. Please install NodeJS and try again."
-            assert shutil.which("npm") is not None, "npm is not installed or isn't in PATH. Please install npm and try again."
-
-            package_version = self._custom_settings.get("graphql_language_service_version", DEFAULT_PACKAGE_VERSION)
-            graphql_version = self._custom_settings.get("graphql_version", DEFAULT_GRAPHQL_VERSION)
-            npm_registry = self._custom_settings.get("npm_registry")
-
-            ls_dirname = f"graphql-lsp-{package_version}"
-            install_dir = os.path.join(self._ls_resources_dir, ls_dirname)
-            executable_path = os.path.join(install_dir, "node_modules", ".bin", LS_BIN_NAME)
-            if os.name == "nt":
-                executable_path += ".cmd"
-
-            if not os.path.exists(executable_path):
-                log.info("Installing graphql-language-service-cli@%s (with graphql@%s)...", package_version, graphql_version)
-                deps = RuntimeDependencyCollection(
-                    [
-                        # graphql (the peer dependency) is installed first so the CLI's peer requirement
-                        # is already satisfied when it is added.
-                        RuntimeDependency(
-                            id="graphql",
-                            description="graphql (peer dependency of graphql-language-service-cli)",
-                            command=build_npm_install_command("graphql", graphql_version, npm_registry),
-                            platform_id="any",
-                        ),
-                        RuntimeDependency(
-                            id="graphql-language-service-cli",
-                            description="GraphQL language server (graphql-lsp)",
-                            command=build_npm_install_command("graphql-language-service-cli", package_version, npm_registry),
-                            platform_id="any",
-                        ),
-                    ]
-                )
-                deps.install(install_dir)
-
-            if not os.path.exists(executable_path):
-                raise FileNotFoundError(
-                    f"{LS_BIN_NAME} executable not found at {executable_path}; "
-                    f"npm install of graphql-language-service-cli@{package_version} did not produce the expected binary."
-                )
-            return executable_path
-
-        def _create_launch_command(self, core_path: str) -> list[str]:
-            # `server -m stream` runs the LSP over stdio (stdin/stdout).
-            return [core_path, "server", "-m", "stream"]
 
     def _create_base_initialize_params(self) -> dict:
         initialize_params: dict = {

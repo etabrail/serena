@@ -430,6 +430,7 @@ Supported settings:
 
 | Setting | Default | Description |
 |---|---|---|
+| `ls_path` | managed install | Override the `ngserver` executable path. |
 | `angular_language_server_version` | `21.2.10` | Override the bundled `@angular/language-server` npm package version Serena installs. |
 | `angular_language_service_version` | `21.2.10` | Override the bundled `@angular/language-service` tsserver plugin version. |
 | `typescript_version` | `5.9.3` | Override the bundled `typescript` npm package version. Falls back to `ls_specific_settings.typescript.typescript_version` if unset. |
@@ -438,7 +439,7 @@ Supported settings:
 
 Notes:
 - The HTML companion (`vscode-html-language-server`) is configured via `ls_specific_settings.html` — see the HTML section below.
-- `ls_path` is not supported (see note above the AL section).
+- `ls_path` applies to `ngserver` only. Serena still installs the packages, because the companion servers need them.
 
 #### Ansible
 
@@ -654,6 +655,7 @@ Supported settings:
 
 | Setting | Default | Description |
 |---|---|---|
+| `ls_path` | system PATH or managed install | Override the `elm-language-server` executable path. |
 | `elm_language_server_version` | `2.8.0` | Override the npm package version Serena installs when no system `elm-language-server` is found. |
 | `npm_registry` | `null` | Override the npm registry Serena uses for the managed install. |
 
@@ -1489,7 +1491,7 @@ Supported settings:
 
 | Setting | Default | Description |
 |---|---|---|
-| `ls_path` | managed install | Override the `svelteserver` executable path. |
+| `ls_path` | managed install | Override the `svelteserver` executable path. Serena still installs the packages, because the companion server needs them. |
 | `svelte_language_server_version` | `0.18.0` | Override the `svelte-language-server` npm package version Serena installs. |
 | `typescript_version` | `6.0.3` (falls back to `ls_specific_settings.typescript.typescript_version`) | Override the `typescript` npm package version used as the shared tsdk. |
 | `typescript_language_server_version` | `5.1.3` (falls back to `ls_specific_settings.typescript.typescript_language_server_version`) | Override the `typescript-language-server` npm package version for the companion server. |
@@ -1514,6 +1516,7 @@ Supported settings:
 
 | Setting | Default | Description |
 |---|---|---|
+| `ls_path` | managed install | Override the `vtsls` executable path. |
 | `vtsls_version` | `0.2.9` | Override the `@vtsls/language-server` npm package version Serena installs. |
 | `npm_registry` | `null` | Override the npm registry Serena uses for the managed install. |
 | `initialization_options` | `null` | Dict forwarded to vtsls on three LSP channels: the `initializationOptions` field of the `initialize` request, a `workspace/didChangeConfiguration` notification sent right after initialize, and as the response to `workspace/configuration` pull requests (section-scoped). Typical use is Yarn PnP: point `typescript.tsdk` at the Yarn-generated SDK and enable `vtsls.autoUseWorkspaceTsdk`. |
@@ -1563,12 +1566,15 @@ Supported settings:
 
 | Setting | Default | Description |
 |---|---|---|
+| `ls_path` | managed install | Override the `vue-language-server` executable path. Serena still installs the packages, because the companion server needs them. |
 | `vue_language_server_version` | `3.1.5` | Override the bundled `@vue/language-server` npm package version Serena installs. |
+| `typescript_version` | `5.9.3` (falls back to `ls_specific_settings.typescript.typescript_version`) | Override the `typescript` npm package version. |
+| `typescript_language_server_version` | `5.1.3` (falls back to `ls_specific_settings.typescript.typescript_language_server_version`) | Override the `typescript-language-server` npm package version for the companion server. |
 | `npm_registry` | `null` | Override the npm registry Serena uses for the managed install. If unset on `vue`, Serena falls back to `ls_specific_settings.typescript.npm_registry`. |
 | `indexing_timeout` | `30.0` (falls back to `ls_specific_settings.typescript.indexing_timeout`) | Timeout in seconds for the companion TS server to process the project's `.vue` files. On timeout, a warning is logged and cross-file results may be incomplete. |
 
 Notes:
-- `typescript_version`, `typescript_language_server_version` and `indexing_start_grace` are read from `ls_specific_settings.typescript`, not from `ls_specific_settings.vue`.
+- `indexing_start_grace` is read from `ls_specific_settings.typescript`, not from `ls_specific_settings.vue`.
 
 #### YAML
 

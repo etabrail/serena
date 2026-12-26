@@ -6,10 +6,11 @@ Contains various configurations and settings specific to JSON files.
 
 import logging
 import os
-import shutil
 
-from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
-from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, SolidLanguageServer
+from overrides import override
+
+from solidlsp.language_servers.npm import LanguageServerDependencyProviderNpm, NpmInstallation, NpmPackage
+from solidlsp.ls import LanguageServerDependencyProvider, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.settings import SolidLSPSettings
 
@@ -47,59 +48,19 @@ class JsonLanguageServer(SolidLanguageServer):
             solidlsp_settings,
         )
 
+    @override
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
-        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
-
-    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
-        def _get_or_install_core_dependency(self) -> str:
-            """
-            Setup runtime dependencies for JSON Language Server and return the path to the executable.
-            """
-            is_node_installed = shutil.which("node") is not None
-            assert is_node_installed, "node is not installed or isn't in PATH. Please install NodeJS and try again."
-            is_npm_installed = shutil.which("npm") is not None
-            assert is_npm_installed, "npm is not installed or isn't in PATH. Please install npm and try again."
-
-            json_language_server_version = self._custom_settings.get("json_language_server_version", DEFAULT_JSON_LANGUAGE_SERVER_VERSION)
-            npm_registry = self._custom_settings.get("npm_registry")
-
-            deps = RuntimeDependencyCollection(
-                [
-                    RuntimeDependency(
-                        id="vscode-json-languageserver",
-                        description="vscode-json-languageserver package (Microsoft)",
-                        command=build_npm_install_command("vscode-json-languageserver", json_language_server_version, npm_registry),
-                        platform_id="any",
-                    ),
-                ]
-            )
-
-            # legacy unversioned dir reserved for INITIAL; every other version goes into a versioned subdir
-            ls_dirname = (
-                "json-lsp"
-                if json_language_server_version == INITIAL_JSON_LANGUAGE_SERVER_VERSION
-                else f"json-lsp-{json_language_server_version}"
-            )
-            json_ls_dir = os.path.join(self._ls_resources_dir, ls_dirname)
-            json_executable_path = os.path.join(json_ls_dir, "node_modules", ".bin", "vscode-json-languageserver")
-
-            if os.name == "nt":
-                json_executable_path += ".cmd"
-
-            if not os.path.exists(json_executable_path):
-                log.info(f"JSON Language Server executable not found at {json_executable_path}. Installing...")
-                deps.install(json_ls_dir)
-                log.info("JSON language server dependencies installed successfully")
-
-            if not os.path.exists(json_executable_path):
-                raise FileNotFoundError(
-                    f"vscode-json-languageserver executable not found at {json_executable_path}, something went wrong with the installation."
-                )
-
-            return json_executable_path
-
-        def _create_launch_command(self, core_path: str) -> list[str]:
-            return [core_path, "--stdio"]
+        version = self._custom_settings.get("json_language_server_version", DEFAULT_JSON_LANGUAGE_SERVER_VERSION)
+        # the unversioned directory is reserved for the initial version
+        install_dirname = "json-lsp" if version == INITIAL_JSON_LANGUAGE_SERVER_VERSION else f"json-lsp-{version}"
+        installation = NpmInstallation(
+            os.path.join(self._ls_resources_dir, install_dirname),
+            [NpmPackage("vscode-json-languageserver", version)],
+            registry=self._custom_settings.get("npm_registry"),
+        )
+        return LanguageServerDependencyProviderNpm(
+            self._custom_settings, self._ls_resources_dir, installation, "vscode-json-languageserver"
+        )
 
     def _create_base_initialize_params(self) -> dict:
         """

@@ -9,30 +9,22 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
-import shutil
 from typing import Any, cast
 
 from overrides import override
 
 from solidlsp import ls_types
-from solidlsp.language_servers.common import (
-    RuntimeDependency,
-    RuntimeDependencyCollection,
-    build_npm_install_command,
-)
+from solidlsp.language_servers.npm import NpmInstallation, NpmPackage
 from solidlsp.language_servers.typescript_companion import (
     CompanionTypeScriptServer,
     LanguageServerWithTypeScriptCompanion,
-    TypeScriptPlugin,
 )
 from solidlsp.language_servers.typescript_language_server import TypeScriptLanguageServer
 from solidlsp.ls import (
-    LanguageServerDependencyProvider,
-    LanguageServerDependencyProviderSinglePath,
     LSPFileBuffer,
     ReferenceLocationsResult,
 )
-from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
+from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
@@ -80,155 +72,32 @@ class SvelteLanguageServer(LanguageServerWithTypeScriptCompanion):
     _COMPONENT_FILE_SUFFIX = ".svelte"
     _IGNORED_DIRNAMES = (*LanguageServerWithTypeScriptCompanion._IGNORED_DIRNAMES, ".svelte-kit")
 
-    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
-        def __init__(
-            self,
-            custom_settings: SolidLSPSettings.CustomLSSettings,
-            ls_resources_dir: str,
-            ts_settings: SolidLSPSettings.CustomLSSettings,
-        ) -> None:
-            super().__init__(custom_settings, ls_resources_dir)
-            self._ts_settings = ts_settings
-
-        def _get_or_install_core_dependency(self) -> str:
-            assert shutil.which("node") is not None, "node is not installed or isn't in PATH. Please install NodeJS and try again."
-            assert shutil.which("npm") is not None, "npm is not installed or isn't in PATH. Please install npm and try again."
-
-            package_version = self._custom_settings.get("svelte_language_server_version", "0.18.0")
-            npm_registry = self._custom_settings.get("npm_registry", self._ts_settings.get("npm_registry"))
-            typescript_version = self._custom_settings.get("typescript_version", self._ts_settings.get("typescript_version", "6.0.3"))
-            typescript_language_server_version = self._custom_settings.get(
-                "typescript_language_server_version",
-                self._ts_settings.get("typescript_language_server_version", "5.1.3"),
-            )
-            typescript_svelte_plugin_version = self._custom_settings.get("typescript_svelte_plugin_version", "0.3.52")
-
-            # versioned install dir avoids silently reusing stale language-server binaries
-            install_dir = os.path.join(self._ls_resources_dir, f"svelte-lsp-{package_version}")
-            executable_path = os.path.join(install_dir, "node_modules", ".bin", "svelteserver")
-            if os.name == "nt":
-                executable_path += ".cmd"
-
-            # version file encodes all four component versions; mismatch triggers reinstall
-            version_file = os.path.join(install_dir, ".installed_version")
-            expected_version = (
-                f"{package_version}_{typescript_version}_{typescript_language_server_version}_{typescript_svelte_plugin_version}"
-            )
-            needs_install = not os.path.exists(executable_path)
-            if not needs_install:
-                if os.path.exists(version_file):
-                    with open(version_file) as fv:
-                        if fv.read().strip() != expected_version:
-                            needs_install = True
-                else:
-                    # absent version file → old install that predates companion deps
-                    needs_install = True
-
-            if needs_install:
-                log.info(
-                    "Installing svelte-language-server@%s + typescript@%s + typescript-language-server@%s + typescript-svelte-plugin@%s ...",
-                    package_version,
-                    typescript_version,
-                    typescript_language_server_version,
-                    typescript_svelte_plugin_version,
-                )
-                runtime_deps = [
-                    RuntimeDependency(
-                        id="svelte-language-server",
-                        description="Svelte language server",
-                        command=build_npm_install_command("svelte-language-server", package_version, npm_registry),
-                        platform_id="any",
-                    ),
-                    RuntimeDependency(
-                        id="typescript",
-                        description="TypeScript language service",
-                        command=build_npm_install_command("typescript", typescript_version, npm_registry),
-                        platform_id="any",
-                    ),
-                    RuntimeDependency(
-                        id="typescript-language-server",
-                        description="TypeScript language server (companion)",
-                        command=build_npm_install_command("typescript-language-server", typescript_language_server_version, npm_registry),
-                        platform_id="any",
-                    ),
-                    RuntimeDependency(
-                        id="typescript-svelte-plugin",
-                        description="TypeScript plugin for Svelte cross-file awareness",
-                        command=build_npm_install_command("typescript-svelte-plugin", typescript_svelte_plugin_version, npm_registry),
-                        platform_id="any",
-                    ),
-                ]
-                RuntimeDependencyCollection(runtime_deps).install(install_dir)
-                with open(version_file, "w") as fv:
-                    fv.write(expected_version)
-
-            if not os.path.exists(executable_path):
-                raise FileNotFoundError(
-                    f"executable not found at {executable_path}; "
-                    f"npm install of svelte-language-server@{package_version} did not produce the expected binary."
-                )
-            return executable_path
-
-        def _create_launch_command(self, core_path: str) -> list[str]:
-            # stdio suits SolidLSP's subprocess RPC; other hosts may use a different transport.
-            return [core_path, "--stdio"]
-
-    @override
-    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
-        ts_settings = self._solidlsp_settings.get_ls_specific_settings(LanguageServerId.TYPESCRIPT)
-        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir, ts_settings)
+    _COMMAND_NAME = "svelteserver"
+    _TS_PLUGIN_NAME = "typescript-svelte-plugin"
+    _TS_PLUGIN_LANGUAGE_ID = "svelte"
+    _TS_SERVER_CLASS = SvelteTypeScriptServer
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        super().__init__(
-            config,
-            repository_root_path,
-            None,
-            "svelte",
-            solidlsp_settings,
-        )
-        self.tsdk_path = self._get_tsdk_path()
+        super().__init__(config, repository_root_path, "svelte", solidlsp_settings)
         self._lsp_configuration: dict[str, Any] = {}
 
     @override
-    def _create_typescript_server(self, config: LanguageServerConfig) -> SvelteTypeScriptServer:
-        return SvelteTypeScriptServer(
-            config,
-            self.repository_root_path,
-            self._solidlsp_settings,
-            source_fn_matcher=self.get_source_fn_matcher(),
-            plugin=TypeScriptPlugin("typescript-svelte-plugin", self._get_svelte_ts_plugin_path(), "svelte"),
-            tsdk_path=self.tsdk_path,
-            ts_ls_executable_path=self._get_ts_ls_executable(),
-        )
-
-    def _get_tsdk_path(self) -> str:
-        """
-        Compute the local typescript/lib path for the Svelte language server.
-        Asserts if not found, since DependencyProvider guarantees install.
-        """
-        package_version = self._custom_settings.get("svelte_language_server_version", "0.18.0")
-        install_dir = os.path.join(self._ls_resources_dir, f"svelte-lsp-{package_version}")
-        tsdk_candidate = os.path.join(install_dir, "node_modules", "typescript", "lib")
-        assert os.path.isdir(tsdk_candidate), (
-            f"TypeScript SDK not found at expected path: {tsdk_candidate}. Installation via DependencyProvider failed or version mismatch."
-        )
-        return tsdk_candidate
-
-    def _get_install_dir(self) -> str:
-        """:return: versioned install directory for svelte-language-server and companion deps."""
+    def _create_npm_installation(self) -> NpmInstallation:
         version = self._custom_settings.get("svelte_language_server_version", "0.18.0")
-        return os.path.join(self._ls_resources_dir, f"svelte-lsp-{version}")
-
-    def _get_ts_ls_executable(self) -> str:
-        """:return: path to the typescript-language-server binary installed alongside the svelte LS."""
-        path = os.path.join(self._get_install_dir(), "node_modules", ".bin", "typescript-language-server")
-        if os.name == "nt":
-            path += ".cmd"
-        return path
-
-    def _get_svelte_ts_plugin_path(self) -> str:
-        """:return: path to the ``typescript-svelte-plugin`` package directory."""
-        return os.path.join(self._get_install_dir(), "node_modules", "typescript-svelte-plugin")
+        plugin_version = self._custom_settings.get("typescript_svelte_plugin_version", "0.3.52")
+        ts_version = self._get_setting_or_typescript_setting("typescript_version", "6.0.3")
+        ts_ls_version = self._get_setting_or_typescript_setting("typescript_language_server_version", "5.1.3")
+        return NpmInstallation(
+            os.path.join(self._ls_resources_dir, f"svelte-lsp-{version}"),
+            [
+                NpmPackage("svelte-language-server", version),
+                NpmPackage("typescript", ts_version),
+                NpmPackage("typescript-language-server", ts_ls_version),
+                NpmPackage(self._TS_PLUGIN_NAME, plugin_version),
+            ],
+            registry=self._get_setting_or_typescript_setting("npm_registry"),
+            version_marker=f"{version}_{ts_version}_{ts_ls_version}_{plugin_version}",
+        )
 
     def _wrap_notify_send_for_ts_js_mirror(self) -> None:
         """Mirror TS/JS didChange via ``$/onDidChangeTsOrJsFile`` so the server updates TS snapshots.

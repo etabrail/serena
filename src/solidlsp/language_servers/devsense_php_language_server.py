@@ -8,7 +8,6 @@ language-server executable and communicates over LSP stdio.
 
 import logging
 import os
-import shutil
 from time import sleep
 
 from overrides import override
@@ -18,7 +17,7 @@ from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_utils import PlatformId, PlatformUtils
 from solidlsp.settings import SolidLSPSettings
 
-from .common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
+from .npm import NpmInstallation, NpmPackage
 from .php_language_server import PhpLanguageServer
 
 log = logging.getLogger(__name__)
@@ -58,6 +57,17 @@ class DevsensePHPLanguageServer(PhpLanguageServer):
             PlatformId.WIN_arm64: "win32-arm64",
         }
 
+        def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str) -> None:
+            super().__init__(custom_settings, ls_resources_dir)
+            version = custom_settings.get("devsense_php_ls_version", DEFAULT_DEVSENSE_PHP_LS_VERSION)
+            # the unversioned directory is reserved for the initial version
+            install_dirname = "devsense-php-ls" if version == INITIAL_DEVSENSE_PHP_LS_VERSION else f"devsense-php-ls-{version}"
+            self._installation = NpmInstallation(
+                os.path.join(ls_resources_dir, install_dirname),
+                [NpmPackage("devsense-php-ls", version)],
+                registry=custom_settings.get("npm_registry"),
+            )
+
         @classmethod
         def _platform_binary_path(cls, install_dir: str, platform_id: PlatformId) -> str:
             try:
@@ -77,45 +87,14 @@ class DevsensePHPLanguageServer(PhpLanguageServer):
                 binary_name,
             )
 
+        @override
         def _get_or_install_core_dependency(self) -> str:
-            """Install the pinned Devsense npm package and return its platform binary.
-
-            The package's documented platform binary is more reliable than npm's
-            ``node_modules/.bin`` shim, which may be absent until a later npm rebuild.
-            """
-            platform_id = PlatformUtils.get_platform_id()
-            if shutil.which("node") is None:
-                raise RuntimeError("node is not installed or is not in PATH. Please install Node.js and try again.")
-            if shutil.which("npm") is None:
-                raise RuntimeError("npm is not installed or is not in PATH. Please install npm and try again.")
-
-            version = self._custom_settings.get("devsense_php_ls_version", DEFAULT_DEVSENSE_PHP_LS_VERSION)
-            registry = self._custom_settings.get("npm_registry")
-            install_dir_name = "devsense-php-ls" if version == INITIAL_DEVSENSE_PHP_LS_VERSION else f"devsense-php-ls-{version}"
-            install_dir = os.path.join(self._ls_resources_dir, install_dir_name)
-            executable_path = self._platform_binary_path(install_dir, platform_id)
-
-            if not os.path.exists(executable_path):
-                dependencies = RuntimeDependencyCollection(
-                    [
-                        RuntimeDependency(
-                            id="devsense-php-ls",
-                            description="Devsense PHP Language Server",
-                            command=build_npm_install_command("devsense-php-ls", version, registry),
-                            platform_id="any",
-                        )
-                    ]
-                )
-                log.info("Installing devsense-php-ls %s into %s", version, install_dir)
-                dependencies.install(install_dir)
-
-            if not os.path.isfile(executable_path):
-                raise FileNotFoundError(
-                    f"devsense-php-ls platform binary not found at {executable_path}. "
-                    "The npm install may have skipped the matching optional platform dependency."
-                )
+            # use the platform's binary, because the command in node_modules/.bin may be missing until npm rebuilds
+            executable_path = self._platform_binary_path(self._installation.install_dir, PlatformUtils.get_platform_id())
+            self._installation.ensure_installed(executable_path)
             return executable_path
 
+        @override
         def _create_launch_command(self, core_path: str) -> list[str]:
             return [core_path, "--stdio"]
 
