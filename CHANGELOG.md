@@ -53,6 +53,8 @@ Status of the `main` branch. Changes prior to the next official version change w
     (e.g. `sh -c 'echo a; echo b'` ran only `sh -c echo`). A command given as separate arguments is now
     passed through as-is via `exec`; a command given as one string (as in `compose.yaml`) is still split (#2346)
   - Fix: reading, deleting, or moving a nonexistent nested memory topic no longer creates empty parent directories (#2322)
+  - Fix: automatic language detection always chose C++ for projects containing only MATLAB `.m` files, because the
+    extension is shared with Objective-C. Each `.m` file is now attributed to one of the two languages by its content.
 
 * JetBrains:
   - Fix: When applying a non-symbolic edit, do not raise a post-edit exception during IDE file refresh
@@ -70,6 +72,9 @@ Status of the `main` branch. Changes prior to the next official version change w
       synchronisation is disabled for the LSP backend
 
 * Language Servers:
+  - Fix: starting a TypeScript language server always waited for the full indexing timeout (30 s), and the Svelte
+    language server failed to start after 120 s, because start-up awaited progress which the server only reports
+    once a file has been opened
   - Bump the bundled Pyrefly language server to 1.5.3 from 1.2.0. Renaming a file now also rewrites relative imports
     of that file (fixed in Pyrefly v1.3.0).
   - Fix: project-wide symbol searches now remove cached symbols for deleted files, preventing

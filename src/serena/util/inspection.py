@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import logging
+import re
 from collections.abc import Callable, Iterator
-from typing import TypeVar
+from typing import ClassVar, TypeVar
 
 from serena.util.file_system import find_all_non_ignored_files
 from solidlsp.ls_config import LanguageServerId, LanguageServerIdLike
@@ -34,6 +35,51 @@ def iter_subclasses(
                 yield from iterate(subclass)
 
     yield from iterate(cls)
+
+
+class MFileAttribution:
+    """
+    Attributes ``.m`` files, whose extension is shared by MATLAB and Objective-C, to one of the two languages
+    based on their content.
+    """
+
+    _MATLAB_LS_IDS: ClassVar[frozenset[LanguageServerIdLike]] = frozenset({LanguageServerId.MATLAB})
+    _OBJECTIVE_C_LS_IDS: ClassVar[frozenset[LanguageServerIdLike]] = frozenset({LanguageServerId.CPP, LanguageServerId.CPP_CCLS})
+
+    _OBJECTIVE_C_LINE: ClassVar[re.Pattern[bytes]] = re.compile(
+        rb"^[ \t]*(?:#[ \t]*(?:import|include|define|undef|if|ifdef|ifndef|pragma)|@(?:import|interface|implementation|protocol|class))\b",
+        re.MULTILINE,
+    )
+    """a line starting with a preprocessor directive or an Objective-C declaration, neither of which is valid MATLAB"""
+
+    _MAX_BYTES_READ = 65536
+    """the number of leading bytes inspected, which leaves room for long license headers"""
+
+    @classmethod
+    def is_excluded(cls, ls_id: LanguageServerIdLike, file_path: str) -> bool:
+        """
+        :param ls_id: a language server whose filename matcher accepts the file
+        :param file_path: the path of the file
+        :return: whether the file is a ``.m`` file written in the respective other language, i.e. one which the
+            language server cannot analyze
+        """
+        if not file_path.lower().endswith(".m"):
+            return False
+        if ls_id in cls._MATLAB_LS_IDS:
+            return cls._is_objective_c(file_path)
+        if ls_id in cls._OBJECTIVE_C_LS_IDS:
+            return not cls._is_objective_c(file_path)
+        return False
+
+    @classmethod
+    def _is_objective_c(cls, file_path: str) -> bool:
+        try:
+            with open(file_path, "rb") as f:
+                content = f.read(cls._MAX_BYTES_READ)
+        except OSError as e:
+            log.warning("Could not read %s to determine its language; assuming MATLAB: %s", file_path, e)
+            return False
+        return cls._OBJECTIVE_C_LINE.search(content) is not None
 
 
 def compute_language_server_support_composition(
@@ -73,7 +119,7 @@ def compute_language_server_support_composition(
     for file_path in all_files:
         matched_any = False
         for ls_id, matcher in matchers.items():
-            if matcher.is_relevant_file(file_path):
+            if matcher.is_relevant_file(file_path) and not MFileAttribution.is_excluded(ls_id, file_path):
                 ls_file_counts[ls_id] = ls_file_counts.get(ls_id, 0) + 1
                 matched_any = True
         if matched_any:

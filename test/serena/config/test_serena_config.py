@@ -108,6 +108,36 @@ class TestProjectConfigAutogenerate:
 
         assert config.language_servers == [LanguageServerId.PYTHON]
 
+    _MATLAB_FUNCTION = "% Doubles the input.\nfunction y = twice(x)\n    y = cellfun(@double, x) * 2;\nend\n"
+    _OBJECTIVE_C_CLASS = "// Greets.\n#import <Foundation/Foundation.h>\n\n@implementation Hello\n- (void)hello {}\n@end\n"
+
+    @pytest.mark.parametrize(
+        ("files", "expected_language_server"),
+        [
+            pytest.param({"twice.m": _MATLAB_FUNCTION}, LanguageServerId.MATLAB, id="matlab"),
+            pytest.param({"script.m": "x = 1;\ndisp(x)\n"}, LanguageServerId.MATLAB, id="matlab-script"),
+            pytest.param(
+                {"twice.m": _MATLAB_FUNCTION, "thrice.m": _MATLAB_FUNCTION, "mex.c": "int x;"},
+                LanguageServerId.MATLAB,
+                id="matlab-with-mex-sources",
+            ),
+            pytest.param({"Hello.m": _OBJECTIVE_C_CLASS}, LanguageServerId.CPP, id="objective-c"),
+            pytest.param(
+                {"Hello.m": _OBJECTIVE_C_CLASS, "World.m": "/* License */\n" + _OBJECTIVE_C_CLASS, "twice.m": _MATLAB_FUNCTION},
+                LanguageServerId.CPP,
+                id="mostly-objective-c",
+            ),
+        ],
+    )
+    def test_autogenerate_distinguishes_matlab_from_objective_c(self, files: dict[str, str], expected_language_server: LanguageServerId):
+        """Test that `.m` files are attributed to the language they are written in."""
+        for name, content in files.items():
+            (self.project_path / name).write_text(content)
+
+        config = ProjectConfig.autogenerate(self.project_path, self.serena_config, save_to_disk=False)
+
+        assert config.language_servers == [expected_language_server]
+
     def test_autogenerate_saves_to_disk(self):
         """Test that autogenerate can save the configuration to disk."""
         # Create a Go file

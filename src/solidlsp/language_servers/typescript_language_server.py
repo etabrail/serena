@@ -474,12 +474,13 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         # LanguageServer has been shutdown
         ```
         """
+        # reset the state to that of a server which has not reported anything yet (in particular, no active indexing)
         self._crash_message = None
         self.server_ready.clear()
         self.initialize_searcher_command_available.clear()
         with self._progress_lock:
             self._active_progress_tokens.clear()
-            self._indexing_complete.clear()
+            self._indexing_complete.set()
 
         def register_capability_handler(params: dict) -> None:
             assert "registrations" in params

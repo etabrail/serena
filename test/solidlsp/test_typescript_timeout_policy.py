@@ -9,6 +9,9 @@ server processes, so a future refactor cannot silently revert either side.
 
 import threading
 import time
+from collections.abc import Callable
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -101,6 +104,85 @@ class TestSvelteCompanionTimeoutPolicy:
         server = _bare_ts_server(SvelteTypeScriptServer)
         assert server._get_server_ready_timeout() == 30.0
         assert server._get_indexing_timeout() == 120.0
+
+
+class _FakeTypeScriptTransport:
+    """In-memory replacement for the LSP transport, whose server becomes ready as soon as it is initialized."""
+
+    def __init__(self, on_initialized: Callable[["_FakeTypeScriptTransport"], None] = lambda transport: None) -> None:
+        """
+        :param on_initialized: the server's additional behaviour upon being initialized (e.g. reporting progress)
+        """
+        self._on_initialized = on_initialized
+        self._handlers: dict[str, Callable[[Any], Any]] = {}
+        self.send = SimpleNamespace(initialize=lambda params: {"capabilities": self._CAPABILITIES})
+        self.notify = SimpleNamespace(initialized=self._handle_initialized)
+
+    _CAPABILITIES = {
+        "textDocumentSync": 2,
+        "completionProvider": {"triggerCharacters": [".", '"', "'", "/", "@", "<"], "resolveProvider": True},
+    }
+
+    def start(self) -> None:
+        pass
+
+    def on_request(self, method: str, handler: Callable[[Any], Any]) -> None:
+        self._handlers[method] = handler
+
+    def on_notification(self, method: str, handler: Callable[[Any], Any]) -> None:
+        self._handlers[method] = handler
+
+    def emit(self, method: str, params: dict) -> None:
+        self._handlers[method](params)
+
+    def _handle_initialized(self, params: dict) -> None:
+        self._on_initialized(self)
+        self.emit("$/typescriptVersion", {"version": "5.9.3", "source": "bundled"})
+
+
+class TestStartup:
+    """Start-up waits for the project loading which the server reports, and only for that."""
+
+    @staticmethod
+    def _server(monkeypatch: pytest.MonkeyPatch, transport: _FakeTypeScriptTransport, indexing_timeout: float) -> TypeScriptLanguageServer:
+        # the strict companion turns an unjustified wait into an error
+        server = _bare_ts_server(SvelteTypeScriptServer, {"indexing_timeout": indexing_timeout})
+        server.initialize_searcher_command_available = threading.Event()
+        server.server = cast(Any, transport)
+        monkeypatch.setattr(server, "_create_initialize_params", dict)
+        monkeypatch.setattr(server, "_activate_additional_workspaces", lambda: None)
+        return server
+
+    def test_completes_when_server_reports_no_progress(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # tsserver loads a project only once a file is opened, so a fresh server has nothing to report
+        self._server(monkeypatch, _FakeTypeScriptTransport(), indexing_timeout=0.2)._start_server()
+
+    def test_restart_is_unaffected_by_indexing_interrupted_in_previous_run(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def begin_indexing(transport: _FakeTypeScriptTransport) -> None:
+            transport.emit("$/progress", {"token": "interrupted", "value": {"kind": "begin"}})
+
+        server = self._server(monkeypatch, _FakeTypeScriptTransport(begin_indexing), indexing_timeout=0.2)
+        with pytest.raises(TimeoutError):
+            server._start_server()
+
+        server.server = cast(Any, _FakeTypeScriptTransport())
+        server._start_server()
+
+    def test_waits_for_progress_reported_during_startup(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        indexing_ended = threading.Event()
+
+        def index_in_background(transport: _FakeTypeScriptTransport) -> None:
+            transport.emit("$/progress", {"token": "loading", "value": {"kind": "begin"}})
+
+            def end_indexing() -> None:
+                indexing_ended.set()
+                transport.emit("$/progress", {"token": "loading", "value": {"kind": "end"}})
+
+            threading.Timer(0.2, end_indexing).start()
+
+        self._server(monkeypatch, _FakeTypeScriptTransport(index_in_background), indexing_timeout=30.0)._start_server()
+
+        assert indexing_ended.is_set()
 
 
 class TestWaitForIndexingStartOrCompletion:
