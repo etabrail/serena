@@ -5,7 +5,7 @@ These tests validate the functionality of the language server APIs
 like request_document_symbols using the MATLAB test repository.
 
 Requirements:
-    - MATLAB R2021b or later must be installed
+    - MATLAB R2026a or later must be installed
     - MATLAB_PATH environment variable should be set to MATLAB installation directory
     - SERENA_TEST_MATLAB_SERVER_SCRIPT must point to the built maintained server script (out/index.js)
     - Node.js must be installed

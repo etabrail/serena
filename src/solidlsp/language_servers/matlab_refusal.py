@@ -90,7 +90,7 @@ class MatlabMutationRefusal:
         "matlab_unavailable": "MATLAB is unavailable.",
         "indexing_disabled": "MATLAB workspace indexing (index_workspace) is disabled.",
         "edit_unsupported": "The client cannot apply the required workspace operations.",
-        "release_unavailable": "MATLAB release information is unavailable for import resolution.",
+        "release_unavailable": "The MATLAB release is unknown or older than R2026a, so import resolution cannot be verified.",
         "indexing_failed": "Workspace indexing failed.",
         "indexing_timeout": "Workspace indexing timed out.",
         "workspace_incomplete": "Workspace indexing is incomplete.",

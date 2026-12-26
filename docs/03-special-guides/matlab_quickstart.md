@@ -6,7 +6,7 @@ For detailed protocol settings and refusal/coverage semantics, see [MATLAB confi
 
 ## Prerequisites
 
-- **MATLAB R2021b or later** installed and licensed locally (R2024a+ recommended for modern `arguments` blocks and class metadata).
+- **MATLAB R2026a or later** installed and licensed locally on Windows or Linux. macOS may work but is not tested.
 - **Node.js `>=26.0.0`** on `PATH` (both Serena and the server reject Node.js 25 and earlier).
 - **Python 3.11–3.14** (or `uv`) with Serena installed.
 - **Matching MATLAB Language Server checkout** built for Analysis Protocol v56.

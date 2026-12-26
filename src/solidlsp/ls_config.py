@@ -276,7 +276,7 @@ class LanguageServerId(Enum):
     """
     MATLAB = "matlab"
     """MATLAB language server using the maintained MATLAB Language Server protocol.
-    Requires MATLAB R2021b or later, Node.js, and ls_specific_settings.matlab.server_script.
+    Requires MATLAB R2026a or later, Node.js, and ls_specific_settings.matlab.server_script.
     Set MATLAB_PATH environment variable or configure matlab_path in ls_specific_settings.
     """
     MSL = "msl"

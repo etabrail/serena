@@ -5,7 +5,7 @@
 
 Use a clean client checkout and the matching MATLAB-language-server fork.
 Install Git, uv, Python 3.13 and Node.js 26 with npm.
-Use MATLAB R2024a or later with Signal Processing Toolbox for jam-da.
+Use MATLAB R2026a or later with Signal Processing Toolbox for jam-da.
 The pilot used R2026b.
 
 ## Build and test

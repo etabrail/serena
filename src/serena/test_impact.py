@@ -136,7 +136,10 @@ _SERVER_GAP_CODE_TO_KIND: dict[AuthoritativeTestImpactGapCode, TestImpactGapKind
 
 _SERVER_LIMITATION_MESSAGES: dict[AuthoritativeTestImpactLimitation, tuple[TestImpactGapKind, str]] = {
     "workspace_discovery": ("partial_references", "MATLAB workspace discovery was incomplete."),
-    "release_unavailable": ("partial_references", "MATLAB release information was unavailable for import resolution."),
+    "release_unavailable": (
+        "partial_references",
+        "The MATLAB release is unknown or older than R2026a, so import resolution could not be verified.",
+    ),
     "unverified_implementation": ("partial_implementations", "One or more MATLAB implementation declarations could not be verified."),
     "indexing_failed": ("partial_references", "MATLAB workspace indexing failed before completing analysis."),
     "indexing_timeout": ("partial_references", "MATLAB workspace indexing timed out before completing analysis."),

@@ -367,7 +367,7 @@ def test_runtime_matlab_navigation_coverage(tmp_path: pathlib.Path, operation: s
         # distinguish dropped matches from rejected diagnostics without exposing their paths
         warning = result.completeness_warning
         assert warning is not None and "partial" in warning
-        assert warning.count("MATLAB release information") == 1
+        assert warning.count("MATLAB release is unknown") == 1
         rendered = result.represent()
         assert all(name not in rendered for name in ("hiddenLarge", "hiddenCaller", "HiddenChild"))
         if case == "ignored-match":
@@ -388,7 +388,7 @@ def test_runtime_matlab_navigation_coverage(tmp_path: pathlib.Path, operation: s
                 )
             for failure in (by_name, by_position):
                 message = str(failure.value)
-                assert message.count("MATLAB release information") == 1
+                assert message.count("MATLAB release is unknown") == 1
                 assert "hiddenLarge" not in message and "hiddenCaller" not in message
                 if case == "ignored-match":
                     assert message.count("skipped_files=1") == 1 and message.count("dropped_locations=1") == 1

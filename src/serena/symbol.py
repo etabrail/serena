@@ -759,7 +759,7 @@ def format_navigation_coverage(
     if "workspace_discovery" in result.coverage_causes:
         explanations.append("Workspace discovery was incomplete.")
     if "release_unavailable" in result.coverage_causes:
-        explanations.append("MATLAB release information was unavailable. Import precedence could not be verified.")
+        explanations.append("The MATLAB release is unknown or older than R2026a. Import precedence could not be verified.")
     if "unverified_implementation" in result.coverage_causes:
         explanations.append("Some implementations could not be verified.")
     if result.reason:

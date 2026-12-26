@@ -11,7 +11,7 @@ Architecture:
     Flow: Serena -> Node.js Maintained LSP Server -> MATLAB Process -> Code Analysis
 
 Requirements:
-    - MATLAB R2021b or later installed and licensed (``MATLAB_PATH`` or ``matlab_path``)
+    - MATLAB R2026a or later installed and licensed (``MATLAB_PATH`` or ``matlab_path``)
     - Node.js 26.0.0 or later installed on PATH
     - ``ls_specific_settings.matlab.server_script`` pointing to the built maintained server entry script
 """
@@ -116,7 +116,7 @@ class MatlabLanguageServer(SolidLanguageServer):
     MATLAB Language Server protocol (``experimental.matlabAnalysisProtocol``).
 
     Requirements:
-        - MATLAB R2021b or later installed on the system
+        - MATLAB R2026a or later installed on the system
         - Node.js 26.0.0 or later installed on PATH
         - Either ``ls_specific_settings["matlab"]["server_script"]`` pointing to a built server
           entry script, or ``server_archive`` + ``server_archive_sha256`` pointing to a
@@ -755,8 +755,8 @@ class MatlabLanguageServer(SolidLanguageServer):
 
             raise RuntimeError(
                 f"MATLAB installation not found. Set the {MATLAB_PATH_ENV_VAR} environment variable "
-                "to your MATLAB installation directory (e.g., /Applications/MATLAB_R2024b.app on macOS, "
-                "C:\\Program Files\\MATLAB\\R2024b on Windows, or /usr/local/MATLAB/R2024b on Linux)."
+                "to your MATLAB installation directory (e.g., /Applications/MATLAB_R2026b.app on macOS, "
+                "C:\\Program Files\\MATLAB\\R2026b on Windows, or /usr/local/MATLAB/R2026b on Linux)."
             )
 
         def get_matlab_path(self) -> str:
