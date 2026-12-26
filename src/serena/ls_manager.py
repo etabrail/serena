@@ -60,7 +60,7 @@ class LanguageServerFactory:
     def create_language_server(self, ls_id: LanguageServerIdLike) -> SolidLanguageServer:
         ls_config = LanguageServerConfig(
             workspace_folders=self.project_config.ls_workspace_folders,
-            additional_workspace_folders=self.project_config.ls_additional_workspace_folders if self.is_project_trusted else [],
+            additional_workspace_folders=self.project_config.ls_additional_workspace_folders,
             ls_id=ls_id,
             ignored_paths=self.ignored_patterns,
             trace_lsp_communication=self.trace_lsp_communication,

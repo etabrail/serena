@@ -1407,22 +1407,15 @@ class LanguageServerConfig:
         """
         Get the absolute paths of the additional workspace folders, resolving relative paths against the project root.
 
-        Additional workspace folders outside the project root are only honored for trusted projects.
+        Additional workspace folders inside the project root (without symlink escapes or UNC paths) are honored
+        for all projects; folders outside the project root are only honored for trusted projects.
 
         :param project_root: The root path of the project
         :return: List of absolute additional workspace folder paths
         """
-        if not self.is_project_trusted:
-            if self.additional_workspace_folders:
-                log.warning(
-                    "Ignoring additional_workspace_folders %r for untrusted project %s",
-                    self.additional_workspace_folders,
-                    project_root,
-                )
-            return []
         return self._absolute_workspace_folders(
             self.additional_workspace_folders,
             project_root,
-            require_within_root=False,
-            is_project_trusted=True,
+            require_within_root=not self.is_project_trusted,
+            is_project_trusted=self.is_project_trusted,
         )

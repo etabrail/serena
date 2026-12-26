@@ -3,6 +3,7 @@
 import logging
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -166,32 +167,65 @@ added_modes:
             agent.on_shutdown()
 
     def test_untrusted_language_server_config_confines_workspace_folders(self, tmp_path: Path) -> None:
+        from serena.ls_manager import LanguageServerFactory
         from solidlsp.ls_config import LanguageServerConfig
 
         repo = tmp_path / "repo"
         inside = repo / "pkg"
+        in_repo_extra = repo / "matlab" / "src"
         outside = tmp_path / "outside"
         inside.mkdir(parents=True)
+        in_repo_extra.mkdir(parents=True)
         outside.mkdir(parents=True)
 
         untrusted_cfg = LanguageServerConfig(
             ls_id=LanguageServerId.PYTHON,
             workspace_folders=[".", "pkg", str(outside), "../outside", "//attacker-host/share"],
-            additional_workspace_folders=[str(outside), "//attacker-host/share"],
+            additional_workspace_folders=["matlab/src", str(outside), "../outside", "//attacker-host/share"],
             is_project_trusted=False,
         )
         indexed = untrusted_cfg.get_absolute_workspace_folders(str(repo))
         assert len(indexed) == 2
         assert Path(indexed[0]).resolve() == repo.resolve()
         assert Path(indexed[1]).resolve() == inside.resolve()
-        assert untrusted_cfg.get_absolute_additional_workspace_folders(str(repo)) == []
+        # In-repo additional workspace folders (e.g., MATLAB path roots) remain allowed on untrusted
+        # projects while external, traversal, and UNC entries are refused.
+        assert [Path(p).resolve() for p in untrusted_cfg.get_absolute_additional_workspace_folders(str(repo))] == [in_repo_extra.resolve()]
+
+        # LanguageServerFactory must forward ls_additional_workspace_folders with is_project_trusted=False
+        # so confinement happens per entry instead of dropping valid in-repo folders.
+        captured_config: list[LanguageServerConfig] = []
+        proj_cfg = ProjectConfig(
+            project_name="untrusted-matlab",
+            language_servers=[LanguageServerId.PYTHON],
+            ls_workspace_folders=["."],
+            ls_additional_workspace_folders=["matlab/src", str(outside)],
+        )
+        factory = LanguageServerFactory(
+            project_root=str(repo),
+            project_config=proj_cfg,
+            project_data_path=str(repo / ".serena"),
+            encoding="utf-8",
+            ignored_patterns=[],
+            is_project_trusted=False,
+        )
+        with patch("serena.ls_manager.SolidLanguageServer.create", side_effect=lambda cfg, *_a, **_kw: captured_config.append(cfg)):
+            factory.create_language_server(LanguageServerId.PYTHON)
+        assert len(captured_config) == 1
+        assert captured_config[0].is_project_trusted is False
+        assert [Path(p).resolve() for p in captured_config[0].get_absolute_additional_workspace_folders(str(repo))] == [
+            in_repo_extra.resolve()
+        ]
 
         trusted_cfg = LanguageServerConfig(
             ls_id=LanguageServerId.PYTHON,
             workspace_folders=[".", str(outside)],
-            additional_workspace_folders=[str(outside)],
+            additional_workspace_folders=["matlab/src", str(outside)],
             is_project_trusted=True,
         )
-        # workspace_folders still stays confined to project_root; additional_workspace_folders works when trusted
+        # workspace_folders still stays confined to project_root; additional_workspace_folders allows external roots when trusted
         assert [Path(p).resolve() for p in trusted_cfg.get_absolute_workspace_folders(str(repo))] == [repo.resolve()]
-        assert [Path(p).resolve() for p in trusted_cfg.get_absolute_additional_workspace_folders(str(repo))] == [outside.resolve()]
+        assert [Path(p).resolve() for p in trusted_cfg.get_absolute_additional_workspace_folders(str(repo))] == [
+            in_repo_extra.resolve(),
+            outside.resolve(),
+        ]

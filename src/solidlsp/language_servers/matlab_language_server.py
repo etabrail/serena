@@ -1454,6 +1454,8 @@ class MatlabLanguageServer(SolidLanguageServer):
         self.server.on_notification("$/progress", do_nothing)
         self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
         self.server.on_notification("matlab/connection/update/server", do_nothing)
+        self.server.on_notification("matlab/sections", do_nothing)
+        self.server.on_notification("mvmPromptChange", do_nothing)
         self.server.on_notification("mvmStateChange", do_nothing)
         self.server.on_notification("DebugAdaptorEvent", do_nothing)
         self.server.on_notification("telemetry/logdata", do_nothing)
