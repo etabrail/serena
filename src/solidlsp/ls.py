@@ -1609,6 +1609,12 @@ class SolidLanguageServer(ABC):
         """
         return f"{type(self).__name__} does not support textDocument/implementation requests."
 
+    def get_unsupported_type_hierarchy_reason(self) -> str:
+        """
+        Return a human-readable explanation for type hierarchy requests which the running session cannot answer.
+        """
+        return f"{type(self).__name__} does not support textDocument/prepareTypeHierarchy requests."
+
     @classmethod
     def ls_resources_dir(cls, solidlsp_settings: SolidLSPSettings, mkdir: bool = True) -> str:
         """
@@ -6618,13 +6624,25 @@ class SolidLanguageServer(ABC):
         """Whether the language server answered a request with MethodNotFound (-32601), i.e. it does not implement it."""
         return isinstance(e.cause, LSPError) and e.cause.code == ErrorCodes.MethodNotFound
 
+    def _is_type_hierarchy_unsupported_error(self, e: SolidLSPException) -> bool:
+        """
+        Whether the error means that the language server does not implement type hierarchy requests.
+
+        Some servers (e.g. ``tsc --lsp``) answer unknown methods with InvalidRequest instead of MethodNotFound.
+        InvalidRequest is a genuine failure if the server advertises type hierarchy support.
+        """
+        if self._is_method_not_found(e):
+            return True
+        is_invalid_request = isinstance(e.cause, LSPError) and e.cause.code == ErrorCodes.InvalidRequest
+        return is_invalid_request and self._capability_advertised("typeHierarchyProvider", "textDocument/prepareTypeHierarchy") is False
+
     def request_type_hierarchy_subtypes_with_status(
         self, relative_file_path: str, line: int, column: int, include_body: bool = False
     ) -> tuple[list[ls_types.UnifiedSymbolInformation], bool]:
         """
         Like :meth:`request_type_hierarchy_subtypes`, returning ``(symbols, supported)`` where
         ``supported`` is ``False`` when the session disabled type hierarchy or the server
-        answered ``MethodNotFound``.
+        does not implement it.
         """
         result = self.request_type_hierarchy_subtypes_with_coverage(relative_file_path, line, column, include_body=include_body)
         return result.symbols, result.coverage.status != "unsupported"
@@ -6638,6 +6656,17 @@ class SolidLanguageServer(ABC):
         """
         return self._request_type_hierarchy_symbols_with_coverage(
             relative_file_path, line, column, subtypes=True, include_body=include_body
+        )
+
+    def request_type_hierarchy_supertypes_with_coverage(
+        self, relative_file_path: str, line: int, column: int, include_body: bool = False
+    ) -> ImplementingSymbolsResult:
+        """
+        Like :meth:`request_type_hierarchy_supertypes`, returning an :class:`ImplementingSymbolsResult`
+        that records unsupported status and any dropped or unresolvable supertype locations.
+        """
+        return self._request_type_hierarchy_symbols_with_coverage(
+            relative_file_path, line, column, subtypes=False, include_body=include_body
         )
 
     def _request_type_hierarchy_symbols(
@@ -6665,7 +6694,7 @@ class SolidLanguageServer(ABC):
         if not self._is_type_hierarchy_enabled_for_session():
             return ImplementingSymbolsResult(
                 symbols=[],
-                coverage=ImplementationCoverage(unsupported_reason=self.get_unsupported_implementation_reason()),
+                coverage=ImplementationCoverage(unsupported_reason=self.get_unsupported_type_hierarchy_reason()),
             )
 
         direction = "subtypes" if subtypes else "supertypes"
@@ -6688,14 +6717,14 @@ class SolidLanguageServer(ABC):
                         found = self.server.send.type_hierarchy_supertypes({"item": item})
                     related_items.extend(found or [])
         except SolidLSPException as e:
-            if not self._is_method_not_found(e):
+            if not self._is_type_hierarchy_unsupported_error(e):
                 raise
-            # A server without a typeHierarchyProvider answers the request with MethodNotFound; that is
+            # A server without a typeHierarchyProvider rejects the request; that is
             # "no hierarchy known here", not a failure of the caller's question.
             log.info("Type hierarchy (%s) not available from %s: %s", direction, self.ls_id, e)
             return ImplementingSymbolsResult(
                 symbols=[],
-                coverage=ImplementationCoverage(unsupported_reason=self.get_unsupported_implementation_reason()),
+                coverage=ImplementationCoverage(unsupported_reason=self.get_unsupported_type_hierarchy_reason()),
             )
 
         result: list[ls_types.UnifiedSymbolInformation] = []

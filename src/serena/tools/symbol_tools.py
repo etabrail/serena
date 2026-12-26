@@ -279,7 +279,8 @@ class FindTypeHierarchyTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         (the bases it extends, the interfaces it implements) of the type at the given `name_path`, as the language
         server reports them: the direct ones per the LSP specification, though some servers (pyrefly) include the
         indirect ones too. Types defined outside the project (the standard library, installed packages) are not
-        included. Empty when the server provides no type hierarchy.
+        included. When the server provides no type hierarchy, the answer starts with a warning that says so; its empty
+        list then does not mean that there are no related types.
 
         :param name_path: the type's name path
         :param relative_path: the relative path to the file containing the type. Must be a file, not a directory.

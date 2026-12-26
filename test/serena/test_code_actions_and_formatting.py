@@ -13,6 +13,9 @@ from serena.project import Project
 from serena.symbol import LanguageServerSymbolRetriever
 from solidlsp.ls import CodeActionItem, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerId
+from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes
+from solidlsp.lsp_protocol_handler.server import LSPError
 
 
 def _make_editor_and_server(tmp_path: Path, filename: str, raw_bytes: bytes) -> tuple[LanguageServerCodeEditor, MagicMock, Path]:
@@ -602,6 +605,32 @@ def test_type_hierarchy_enabled_by_default_for_non_matlab_servers(tmp_path: Path
     assert subtypes == []
     assert supported is True
     assert called["prepare"] == 1
+
+
+def test_type_hierarchy_failure_of_supporting_server_is_not_reported_as_unsupported(tmp_path: Path) -> None:
+    (tmp_path / "Base.java").write_text("class Base {}\n", encoding="utf-8")
+
+    @contextmanager
+    def _open_file(_rel: str):
+        yield SimpleNamespace(contents="class Base {}\n", uri=(tmp_path / "Base.java").as_uri())
+
+    def _prepare(_params):
+        raise SolidLSPException("rejected", cause=LSPError(ErrorCodes.InvalidRequest, "Invalid request"))
+
+    def _server(capabilities: dict) -> _DummyLS:
+        ls = object.__new__(_DummyLS)
+        ls.repository_root_path = str(tmp_path)
+        ls.server_started = True
+        ls.ls_id = "java"
+        ls.open_file = _open_file
+        ls.server = SimpleNamespace(send=SimpleNamespace(prepare_type_hierarchy=_prepare), get_server_capabilities=lambda: capabilities)
+        return ls
+
+    with pytest.raises(SolidLSPException, match="rejected"):
+        _server({"typeHierarchyProvider": True}).request_type_hierarchy_subtypes("Base.java", 0, 6)
+
+    result = _server({"hoverProvider": True}).request_type_hierarchy_subtypes_with_coverage("Base.java", 0, 6)
+    assert result.coverage.status == "unsupported"
 
 
 def test_apply_code_action_blocks_ignored_create_and_rename_destinations(tmp_path: Path) -> None:

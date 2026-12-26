@@ -1728,7 +1728,7 @@ class TestImpactAnalyzer:
                     )
                 for sub_sym in subtype_res.symbols:
                     enqueue_caller(sub_sym, chain, depth + 1, sym_label, sym_rel)
-        elif not subclasses_only:
+        else:
             add_gap(
                 "partial_implementations",
                 sym_label,

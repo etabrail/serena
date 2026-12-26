@@ -1906,6 +1906,38 @@ class LanguageServerSymbolRetriever:
             symbol_location, subtypes=False, include_body=include_body, include_kinds=include_kinds, exclude_kinds=exclude_kinds
         )
 
+    def find_type_hierarchy_symbols_with_status(
+        self,
+        name_path: str,
+        relative_file_path: str,
+        *,
+        subtypes: bool,
+        include_body: bool = False,
+        include_kinds: Sequence[SymbolKind] | None = None,
+        exclude_kinds: Sequence[SymbolKind] | None = None,
+    ) -> ImplementingLanguageServerSymbolsResult:
+        """
+        Find the subtypes or supertypes of the specified type (see :meth:`find_subtype_symbols` and
+        :meth:`find_supertype_symbols`) together with the coverage of the query, which tells a type without related
+        types from a language server without type hierarchy support.
+
+        :param name_path: the name path of the type. While this can be a matching pattern, it should usually be the
+            full path to ensure uniqueness.
+        :param relative_file_path: the relative path of the file in which the type is defined.
+        :param subtypes: whether to find the subtypes; if False, find the supertypes.
+        :param include_body: whether to include the body of the symbols in the result.
+        :param include_kinds: which kinds of symbols to include in the result.
+        :param exclude_kinds: which kinds of symbols to exclude from the result.
+        """
+        symbol = self.find_unique(name_path, substring_matching=False, within_relative_path=relative_file_path)
+        return self._find_type_hierarchy_symbols_by_location_with_coverage(
+            symbol.location,
+            subtypes=subtypes,
+            include_body=include_body,
+            include_kinds=include_kinds,
+            exclude_kinds=exclude_kinds,
+        )
+
     def _find_subtype_symbols_by_location_with_coverage(
         self,
         symbol_location: LanguageServerSymbolLocation,
@@ -1914,21 +1946,9 @@ class LanguageServerSymbolRetriever:
         include_kinds: Sequence[SymbolKind] | None,
         exclude_kinds: Sequence[SymbolKind] | None,
     ) -> ImplementingLanguageServerSymbolsResult:
-        if not symbol_location.has_position_in_file():
-            raise ValueError("Symbol location does not contain a valid position in a file")
-        assert symbol_location.relative_path is not None
-        assert symbol_location.line is not None
-        assert symbol_location.column is not None
-        lang_server = self.get_language_server(symbol_location.relative_path)
-        result = lang_server.request_type_hierarchy_subtypes_with_coverage(
-            symbol_location.relative_path, symbol_location.line, symbol_location.column, include_body=include_body
+        return self._find_type_hierarchy_symbols_by_location_with_coverage(
+            symbol_location, subtypes=True, include_body=include_body, include_kinds=include_kinds, exclude_kinds=exclude_kinds
         )
-        related = result.symbols
-        if include_kinds is not None:
-            related = [s for s in related if s["kind"] in include_kinds]
-        if exclude_kinds is not None:
-            related = [s for s in related if s["kind"] not in exclude_kinds]
-        return ImplementingLanguageServerSymbolsResult(symbols=[LanguageServerSymbol(s) for s in related], coverage=result.coverage)
 
     def _find_subtype_symbols_by_location_with_status(
         self,
@@ -1955,6 +1975,19 @@ class LanguageServerSymbolRetriever:
         include_kinds: Sequence[SymbolKind] | None,
         exclude_kinds: Sequence[SymbolKind] | None,
     ) -> list[LanguageServerSymbol]:
+        return self._find_type_hierarchy_symbols_by_location_with_coverage(
+            symbol_location, subtypes=subtypes, include_body=include_body, include_kinds=include_kinds, exclude_kinds=exclude_kinds
+        ).symbols
+
+    def _find_type_hierarchy_symbols_by_location_with_coverage(
+        self,
+        symbol_location: LanguageServerSymbolLocation,
+        *,
+        subtypes: bool,
+        include_body: bool,
+        include_kinds: Sequence[SymbolKind] | None,
+        exclude_kinds: Sequence[SymbolKind] | None,
+    ) -> ImplementingLanguageServerSymbolsResult:
         if not symbol_location.has_position_in_file():
             raise ValueError("Symbol location does not contain a valid position in a file")
         assert symbol_location.relative_path is not None
@@ -1962,18 +1995,19 @@ class LanguageServerSymbolRetriever:
         assert symbol_location.column is not None
         lang_server = self.get_language_server(symbol_location.relative_path)
         if subtypes:
-            related = lang_server.request_type_hierarchy_subtypes(
+            result = lang_server.request_type_hierarchy_subtypes_with_coverage(
                 symbol_location.relative_path, symbol_location.line, symbol_location.column, include_body=include_body
             )
         else:
-            related = lang_server.request_type_hierarchy_supertypes(
+            result = lang_server.request_type_hierarchy_supertypes_with_coverage(
                 symbol_location.relative_path, symbol_location.line, symbol_location.column, include_body=include_body
             )
+        related = result.symbols
         if include_kinds is not None:
             related = [s for s in related if s["kind"] in include_kinds]
         if exclude_kinds is not None:
             related = [s for s in related if s["kind"] not in exclude_kinds]
-        return [LanguageServerSymbol(s) for s in related]
+        return ImplementingLanguageServerSymbolsResult(symbols=[LanguageServerSymbol(s) for s in related], coverage=result.coverage)
 
     def find_declaration(
         self,

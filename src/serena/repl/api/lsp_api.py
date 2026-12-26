@@ -2656,8 +2656,8 @@ class LspApi(FacadeApi):
         type hierarchy.
 
         The direct ones per the LSP specification, though some servers (pyrefly) include the indirect ones too.
-        Types defined outside the project are not included, and the result is empty when the server provides no
-        type hierarchy.
+        Types defined outside the project are not included. When the server provides no type hierarchy, the result
+        is empty and its ``completeness_warning`` says so.
 
         :param name_path: the type's name path
         :param relative_path: the relative path to the file containing the type.
@@ -2674,17 +2674,25 @@ class LspApi(FacadeApi):
         self._get_project().ls_sync_file_system_changes()
 
         symbol_retriever = self._create_symbol_retriever()
-        find = symbol_retriever.find_subtype_symbols if direction == "subtypes" else symbol_retriever.find_supertype_symbols
-        symbols = find(
+        result = symbol_retriever.find_type_hierarchy_symbols_with_status(
             name_path,
             relative_file_path=relative_path,
+            subtypes=direction == "subtypes",
             include_body=False,
             include_kinds=self._parse_kinds(include_kinds),
             exclude_kinds=self._parse_kinds(exclude_kinds),
         )
+        completeness_warning = None
+        if result.coverage.status == "unsupported":
+            completeness_warning = f"WARNING: Type hierarchy results are unsupported{format_navigation_coverage(result.coverage)}"
         output_params = SymbolOutputParams(kind=True, relative_path=True, body_location=True, include_info=include_info)
         renderer = LspSymbolCollectionRenderer(self._agent, max_answer_chars, output_params)
-        return LspSymbolCollection(symbols, renderer, self._request_info(symbol_retriever, symbols, output_params))
+        return LspSymbolCollection(
+            result.symbols,
+            renderer,
+            self._request_info(symbol_retriever, result.symbols, output_params),
+            completeness_warning=completeness_warning,
+        )
 
     @facade_method(uses_project_server=True, corresponding_tool=FindDeclarationTool)
     def find_declaration(

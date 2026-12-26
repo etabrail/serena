@@ -962,6 +962,11 @@ class MatlabLanguageServer(SolidLanguageServer):
             return "MATLAB analysis protocol session is not ready."
         return "MATLAB workspace indexing (index_workspace) is disabled; find_implementations is unavailable."
 
+    def get_unsupported_type_hierarchy_reason(self) -> str:
+        if getattr(self, "_protocol_session", None) is None:
+            return "MATLAB analysis protocol session is not ready."
+        return "MATLAB workspace indexing (index_workspace) is disabled; find_type_hierarchy is unavailable."
+
     def supports_struct_shape_for_server(self) -> bool:
         """Struct shape lookup requires enabled workspace indexing on the active MATLAB session."""
         return self._is_index_workspace_enabled()
