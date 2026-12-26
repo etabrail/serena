@@ -39,6 +39,28 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_serena_config_file(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """
+    Redirect ``SerenaConfig._determine_config_file_path`` to a per-test temporary path so tests
+    never mutate the developer's real ``~/.serena/serena_config.yml``, while still honoring
+    explicit ``SERENA_HOME`` overrides made inside a test and preserving the shared
+    ``solidlsp_dir`` language-server binary cache.
+    """
+    initial_serena_home = os.getenv("SERENA_HOME")
+    original_determine = SerenaConfig._determine_config_file_path.__func__
+    isolated_path: list[str | None] = [None]
+
+    def _isolated_determine(cls: type[SerenaConfig]) -> str:
+        if os.getenv("SERENA_HOME") != initial_serena_home:
+            return original_determine(cls)
+        if isolated_path[0] is None:
+            isolated_path[0] = str(tmp_path_factory.mktemp("serena_config") / cls.CONFIG_FILE)
+        return isolated_path[0]
+
+    monkeypatch.setattr(SerenaConfig, "_determine_config_file_path", classmethod(_isolated_determine))
+
+
+@pytest.fixture(autouse=True)
 def _restore_root_logging() -> Iterator[None]:
     """
     Restore the root logger's handlers around every test.
@@ -510,7 +532,7 @@ def _determine_disabled_language_servers() -> list[LanguageServerId]:
     Determine which language server tests are disabled in the current environment.
 
     Every language falls into exactly ONE of the categories below; a language that is not appended
-    here is **category 4 (enabled everywhere)**, e.g. python, typescript, go, java, kotlin-locally.
+    here is **category 4 (enabled everywhere)**, e.g. python, typescript, java, kotlin-locally.
 
     1. ALWAYS DISABLED -- flaky/broken; not worth running anywhere.
     2. DISABLED OFF-CI when a precondition (toolchain/LS) is missing, but EXPECTED ON CI -- guarded
@@ -528,6 +550,8 @@ def _determine_disabled_language_servers() -> list[LanguageServerId]:
     result.append(LanguageServerId.FSHARP)  # F# language server is currently unreliable
 
     # === 2. Disabled off-CI if the precondition is missing; expected to be present on CI ===
+    if (_sh.which("go") is None or _sh.which("gopls") is None) and not is_ci:
+        result.append(LanguageServerId.GO)
     if _sh.which("java") is None and not is_ci:
         result.append(LanguageServerId.BSL)
     if _sh.which("terraform") is None and not is_ci:

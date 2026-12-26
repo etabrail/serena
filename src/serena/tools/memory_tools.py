@@ -50,6 +50,8 @@ class ReadMemoryTool(Tool, MemoryApiMixin):
     def apply(self, memory_name: str) -> str:
         """
         Use to read a memory that is likely to be relevant to the current task, inferring relevance e.g. from the name.
+
+        :param memory_name: the name of the memory to read (may include topic path prefixes such as 'global/' or 'auth/')
         """
         return self._api().read_memory(memory_name)
 
@@ -62,6 +64,8 @@ class ListMemoriesTool(Tool, MemoryApiMixin):
     def apply(self, topic: str = "") -> str:
         """
         Lists available memories, optionally filtered by topic.
+
+        :param topic: optional topic prefix to restrict the listing (e.g. 'auth' or 'global/style'); empty lists all topics
         """
         return self._api().list_memories(topic).represent()
 
@@ -74,6 +78,8 @@ class DeleteMemoryTool(Tool, ToolMarkerCanEdit, MemoryApiMixin):
     def apply(self, memory_name: str) -> str:
         """
         Delete a memory, only call if instructed explicitly or permission was granted by the user.
+
+        :param memory_name: the name of the memory to delete
         """
         return self._api().delete_memory(memory_name)
 
@@ -89,6 +95,9 @@ class RenameMemoryTool(Tool, ToolMarkerCanEdit, MemoryApiMixin):
         The "global" topic should only be used if explicitly instructed.
         References to other memories that are marked with the `mem:` prefix will be updated accordingly.
         References in read-only memories are not affected.
+
+        :param old_name: the current name (or topic path) of the memory to rename or move
+        :param new_name: the target name (or topic path) for the memory
         """
         return self._api().rename_memory(old_name, new_name)
 

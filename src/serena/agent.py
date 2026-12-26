@@ -65,7 +65,9 @@ from serena.session import SerenaSession, SessionRegistry
 from serena.task_executor import TaskExecutor
 from serena.tools import (
     ActivateProjectTool,
+    FindFieldPathUsagesTool,
     GetCurrentConfigTool,
+    GetStructShapeTool,
     InitialInstructionsTool,
     OnboardingTool,
     OpenDashboardTool,
@@ -80,7 +82,7 @@ from serena.tools import (
 from serena.util.gui import system_has_usable_display
 from serena.util.inspection import iter_subclasses
 from serena.util.logging import MemoryLogHandler
-from solidlsp.ls_config import LanguageServerIdLike
+from solidlsp.ls_config import LanguageServerId, LanguageServerIdLike
 from solidlsp.util import subprocess_util
 from solidlsp.util.subprocess_util import subprocess_run
 
@@ -894,10 +896,21 @@ class SerenaAgent:
                 "Applying tool inclusion/exclusion definitions for single-project context based on project '%s'",
                 project.project_name,
             )
+            single_project_excluded_tools = [
+                ActivateProjectTool.get_name_from_cls(),
+                GetCurrentConfigTool.get_name_from_cls(),
+            ]
+            if LanguageServerId.MATLAB not in project.project_config.language_servers:
+                single_project_excluded_tools.extend(
+                    [
+                        FindFieldPathUsagesTool.get_name_from_cls(),
+                        GetStructShapeTool.get_name_from_cls(),
+                    ]
+                )
             tool_inclusion_definitions.append(
                 NamedToolInclusionDefinition(
                     name="SingleProjectExclusions",
-                    excluded_tools=[ActivateProjectTool.get_name_from_cls(), GetCurrentConfigTool.get_name_from_cls()],
+                    excluded_tools=single_project_excluded_tools,
                 )
             )
             if project.is_trusted():

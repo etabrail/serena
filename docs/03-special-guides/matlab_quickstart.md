@@ -11,9 +11,13 @@ For detailed protocol settings and refusal/coverage semantics, see [MATLAB confi
 - **Python 3.11–3.14** (or `uv`) with Serena installed.
 - **Matching MATLAB Language Server checkout** built for Analysis Protocol v56.
 
-## 1. Build or obtain the MATLAB Language Server
+## 1. Obtain or build the MATLAB Language Server
 
-### Option A: Build from a source checkout
+### Option A: Zero-config managed download (default)
+
+Serena pins the official `protocol-v56` release archive (`matlab-language-server-v56-1.3.17.tar.gz`) and its SHA-256 checksum by default. If you omit both `server_script` and `server_archive`, Serena downloads, SHA-256-verifies, and caches the self-contained archive automatically on first MATLAB use (or upfront via `serena download-ls-dependencies matlab`).
+
+### Option B: Build from a source checkout
 
 Clone and package the matching server checkout:
 

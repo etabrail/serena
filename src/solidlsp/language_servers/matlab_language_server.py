@@ -103,9 +103,11 @@ DEFAULT_SERVER_ARCHIVE_ALLOWED_HOSTS: Final[tuple[str, ...]] = (
     "release-assets.githubusercontent.com",
     "objects.githubusercontent.com",
 )
-# Optional pinned v56 release archive for zero-config managed downloads once a GitHub Release is published.
-DEFAULT_SERVER_ARCHIVE_URL: str | None = None
-DEFAULT_SERVER_ARCHIVE_SHA256: str | None = None
+# Pinned v56 release archive for zero-config managed downloads.
+DEFAULT_SERVER_ARCHIVE_URL: str | None = (
+    "https://github.com/etabrail/MATLAB-language-server/releases/download/protocol-v56/matlab-language-server-v56-1.3.17.tar.gz"
+)
+DEFAULT_SERVER_ARCHIVE_SHA256: str | None = "e832333cf89daace9a2b61eafb61a0829490271429d9eab9bddbe32103888fce"
 
 
 class MatlabLanguageServer(SolidLanguageServer):
@@ -1451,6 +1453,10 @@ class MatlabLanguageServer(SolidLanguageServer):
         self.server.on_request("workspace/configuration", workspace_configuration_handler)
         self.server.on_notification("$/progress", do_nothing)
         self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
+        self.server.on_notification("matlab/connection/update/server", do_nothing)
+        self.server.on_notification("mvmStateChange", do_nothing)
+        self.server.on_notification("DebugAdaptorEvent", do_nothing)
+        self.server.on_notification("telemetry/logdata", do_nothing)
 
         try:
             log.info("Starting MATLAB server process")

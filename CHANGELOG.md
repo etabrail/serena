@@ -79,6 +79,9 @@ Status of the `main` branch. Changes prior to the next official version change w
   - Fix: with `python_jedi`, the range of a decorated function or class started at the `def`/`class` line,
     so `insert_before_symbol` inserted content between the decorators and the definition (moving the
     decorators onto the inserted code). The range now starts at the first decorator, as with pyright (#2353)
+  - MATLAB: bump the paired analysis protocol to version 56; closed diagnostic/evidence wire codes replace free-text server `reason` fields across `find_impacted_tests`, `find_referencing_symbols` unresolved owners, `find_field_path_usages`/`get_struct_shape` unresolved candidates, and `find_implementations` unresolved superclasses, with Serena deriving path-safe display explanations after project admission
+  - MATLAB: add SHA-256-verified self-contained `server_archive` download/extraction support (`server_archive`, `server_archive_sha256`, `server_archive_allowed_hosts`) with a pinned zero-config `protocol-v56` release archive fallback, and unblock `initial_instructions` while the MATLAB engine starts asynchronously
+  - MATLAB: bump the paired analysis protocol to version 55; add process-isolated static test-impact selection (`find_impacted_tests`), cooperative LSP cancellation (`$/cancelRequest`) for symbol queries, verified external built-in declarations (`origin: "builtin"`), non-`.m` (`.mlx`/`.mlapp`) mutation isolation, and bounded MATLAB process-tree shutdown
   - MATLAB: keep protocol v54 unchanged; detailed field queries and unresolved examples plus reduced outgoing-call sites now retain zero-based UTF-16 start columns
   - MATLAB: keep the paired analysis protocol at version 54; ASCII lines now take constant-time UTF-16 column conversion paths, and outgoing-call wire decoding is separated from project admission with first-use indexes and direct key-view checks
   - Fix: avoid unsupported implementation and hover requests on language servers without those capabilities (#2335)
@@ -104,8 +107,7 @@ Status of the `main` branch. Changes prior to the next official version change w
     server-owned `resources` inventory instead of parallel touched-file and touched-directory lists, and
     Serena decodes the ordered edit once into an immutable execution plan shared by project admission and
     transactional execution
-  - MATLAB: pass all configured workspace folders to the language server, use published diagnostics without an
-    unsupported pull request, and select the newest valid installed VS Code extension deterministically (#2336, #2338, #2339)
+  - MATLAB: pass all configured workspace folders to the language server and use authoritative pull diagnostics with explicit maintained server configuration (`server_script` or SHA-256-verified `server_archive`, without discovering VS Code extensions)
   - Fix: `get_diagnostics_for_file` reports when no configured language server supports the requested file.
   - Fix: skip directories when discovering Astro source files (#2314)
   - Fix: `find_implementations` can now find TypeScript interface implementations in Vue projects (#2218)

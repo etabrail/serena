@@ -203,14 +203,13 @@ class SerenaMCPFactory:
     @staticmethod
     def _sanitize_for_openai_tools(schema: dict) -> dict:
         """
-        This method was written by GPT-5, I have not reviewed it in detail.
-        Only called when `openai_tool_compatible` is True.
+        Convert a Pydantic/JSON Schema object into an OpenAI-compatible tool schema
+        (used when ``openai_tool_compatible`` is True).
 
-        Make a Pydantic/JSON Schema object compatible with OpenAI tool schema.
         - 'integer' -> 'number' (+ multipleOf: 1)
-        - remove 'null' from union type arrays
+        - remove 'null' from union type arrays and nullable anyOf/oneOf branches
         - coerce integer-only enums to number
-        - best-effort simplify oneOf/anyOf when they only differ by integer/number
+        - simplify oneOf/anyOf unions when branches only differ by integer/number
         """
         s = deepcopy(schema)
 

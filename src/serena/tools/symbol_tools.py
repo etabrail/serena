@@ -364,7 +364,7 @@ class FindFieldPathUsagesTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         require_complete: bool = False,
     ) -> str:
         r"""
-        Finds cross-file struct field-path producers (writes/constructors), readers, and existence checks
+        MATLAB only: Finds cross-file struct field-path producers (writes/constructors), readers, and existence checks
         (such as `isfield`) for a struct field access matched by `regex`, together with per-category
         completeness statuses (`complete`, `partial`, or `unsupported`).
 
@@ -474,7 +474,7 @@ class GetStructShapeTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         include_dead_writes: bool = False,
     ) -> str:
         r"""
-        Discovers the cross-file nested struct field tree (both produced fields with `always`/`conditional`/`never`
+        MATLAB only: Discovers the cross-file nested struct field tree (both produced fields with `always`/`conditional`/`never`
         presence and consumed fields with `required`/`optional`/`never` demand and `has_existence_check`) for a
         struct variable, input parameter, output parameter, or intermediate dotted prefix matched by `regex`.
 

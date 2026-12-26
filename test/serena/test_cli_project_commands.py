@@ -581,6 +581,43 @@ class TestProjectFromCwdMutualExclusivity:
         assert "cannot be used with" in result.output
 
 
+class TestMemoriesCommands:
+    """Tests for 'serena memories' CLI commands on unregistered and missing projects."""
+
+    def test_memories_check_and_list_work_on_unregistered_project_with_project_yml(self, cli_runner, tmp_path: Path):
+        from serena.cli import MemoryCommands
+        from serena.config.serena_config import SerenaConfig
+
+        project_dir = tmp_path / "unregistered_repo"
+        memories_dir = project_dir / ".serena" / "memories"
+        memories_dir.mkdir(parents=True)
+        (project_dir / ".serena" / "project.yml").write_text('project_name: "unregistered_repo"\nlanguage_servers: []\n', encoding="utf-8")
+        (memories_dir / "guide.md").write_text("See `mem:notes`.\n", encoding="utf-8")
+        (memories_dir / "notes.md").write_text("Notes body.\n", encoding="utf-8")
+
+        check_result = cli_runner.invoke(MemoryCommands.check, [str(project_dir)])
+        assert check_result.exit_code == 0, check_result.output
+        assert "No issues" in check_result.output or "0" in check_result.output or check_result.output.strip() != ""
+
+        list_result = cli_runner.invoke(MemoryCommands.list, [str(project_dir)])
+        assert list_result.exit_code == 0, list_result.output
+        assert "guide" in list_result.output and "notes" in list_result.output
+
+        # loading memories from disk must not register the project in global config
+        config = SerenaConfig.from_config_file()
+        assert config.get_registered_project(str(project_dir)) is None
+
+    def test_memories_check_fails_without_project_yml(self, cli_runner, tmp_path: Path):
+        from serena.cli import MemoryCommands
+
+        empty_dir = tmp_path / "not_a_project"
+        empty_dir.mkdir()
+
+        result = cli_runner.invoke(MemoryCommands.check, [str(empty_dir)])
+        assert result.exit_code != 0
+        assert "No Serena project found" in result.output
+
+
 if __name__ == "__main__":
     # For manual testing, you can run this file directly:
     # uv run pytest test/serena/test_cli_project_commands.py -v

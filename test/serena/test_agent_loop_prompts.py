@@ -298,3 +298,72 @@ def test_system_prompt_rendering_across_tools_repl_planning_and_jetbrains(tmp_pa
             assert "lsp.apply_code_action" not in prompt_r
         finally:
             repl_agent.on_shutdown()
+
+
+def test_single_project_gates_matlab_only_field_tools_and_all_mcp_params_are_documented(tmp_path: Path) -> None:
+    from serena.agent import SerenaAgent
+    from serena.config.context_mode import SerenaAgentContext
+    from serena.config.serena_config import AgentInterface, ProjectConfig, RegisteredProject, SerenaConfig
+    from serena.mcp import SerenaFastMCPTool
+    from serena.project import Project
+    from solidlsp.ls_config import LanguageServerId
+
+    # single-project non-MATLAB context omits MATLAB-only field/struct tools
+    py_dir = tmp_path / "py_proj"
+    py_dir.mkdir()
+    py_cfg = SerenaConfig(gui_log_window=False, web_dashboard=False, agent_interface=AgentInterface.TOOLS)
+    py_proj = Project(
+        project_root=str(py_dir),
+        project_config=ProjectConfig(project_name="py_proj", language_servers=[], ignore_all_files_in_gitignore=False),
+        serena_config=py_cfg,
+    )
+    py_cfg.projects = [RegisteredProject.from_project_instance(py_proj)]
+    py_agent = SerenaAgent(project="py_proj", serena_config=py_cfg, context=SerenaAgentContext.load("ide"))
+    try:
+        py_exposed = {t.get_name() for t in py_agent.get_exposed_tool_instances()}
+        assert "find_field_path_usages" not in py_exposed
+        assert "get_struct_shape" not in py_exposed
+    finally:
+        py_agent.on_shutdown()
+
+    # single-project MATLAB context retains both MATLAB field/struct tools
+    mat_dir = tmp_path / "mat_proj"
+    mat_dir.mkdir()
+    mat_cfg = SerenaConfig(gui_log_window=False, web_dashboard=False, agent_interface=AgentInterface.TOOLS)
+    mat_proj = Project(
+        project_root=str(mat_dir),
+        project_config=ProjectConfig(
+            project_name="mat_proj",
+            language_servers=[LanguageServerId.MATLAB],
+            ignore_all_files_in_gitignore=False,
+        ),
+        serena_config=mat_cfg,
+    )
+    mat_cfg.projects = [RegisteredProject.from_project_instance(mat_proj)]
+    mat_agent = SerenaAgent(project="mat_proj", serena_config=mat_cfg, context=SerenaAgentContext.load("ide"))
+    try:
+        mat_exposed = {t.get_name() for t in mat_agent.get_exposed_tool_instances()}
+        assert "find_field_path_usages" in mat_exposed
+        assert "get_struct_shape" in mat_exposed
+    finally:
+        mat_agent.on_shutdown()
+
+    # multi-project tools mode labels MATLAB-only tools and documents every MCP parameter
+    multi_cfg = SerenaConfig(gui_log_window=False, web_dashboard=False, agent_interface=AgentInterface.TOOLS)
+    multi_agent = SerenaAgent(serena_config=multi_cfg, context=SerenaAgentContext.load("desktop-app"))
+    try:
+        schemas = {
+            t.get_name(): SerenaFastMCPTool(t, openai_tool_compatible=False, structured_output=False)
+            for t in multi_agent.get_exposed_tool_instances()
+        }
+        assert schemas["find_field_path_usages"].description.startswith("MATLAB only:")
+        assert schemas["get_struct_shape"].description.startswith("MATLAB only:")
+        missing_param_docs = [
+            (name, param)
+            for name, tool_schema in schemas.items()
+            for param, prop in tool_schema.parameters.get("properties", {}).items()
+            if not prop.get("description")
+        ]
+        assert missing_param_docs == []
+    finally:
+        multi_agent.on_shutdown()

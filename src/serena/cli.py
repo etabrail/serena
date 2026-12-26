@@ -1321,9 +1321,14 @@ class MemoryCommands(AutoRegisteringGroup):
         """
         serena_config = SerenaConfig.from_config_file()
         registered_project = serena_config.get_registered_project(project)
-        if registered_project is None:
-            raise click.UsageError(f"No Serena project found for '{project}'. Create one first.")
-        return registered_project.get_project_instance(serena_config).memory_manager
+        if registered_project is not None:
+            return registered_project.get_project_instance(serena_config).memory_manager
+        if os.path.isdir(project) and os.path.isfile(serena_config.get_project_yml_location(project)):
+            from serena.config.serena_config import ProjectConfigAutoGenerationMode
+            from serena.project import Project
+
+            return Project.load(project, serena_config=serena_config, autogen=ProjectConfigAutoGenerationMode.NONE).memory_manager
+        raise click.UsageError(f"No Serena project found for '{project}'. Create one first.")
 
     @staticmethod
     @click.command(

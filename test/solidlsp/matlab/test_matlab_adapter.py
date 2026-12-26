@@ -140,6 +140,12 @@ def test_matlab_dependency_provider_rejects_invalid_and_obsolete_settings(monkey
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("MATLAB_EXTENSION_PATH", str(tmp_path))
 
+    from solidlsp.language_servers import matlab_language_server as mls_mod
+
+    # Disable pinned default archive so missing-setting validation is exercised directly
+    monkeypatch.setattr(mls_mod, "DEFAULT_SERVER_ARCHIVE_URL", None)
+    monkeypatch.setattr(mls_mod, "DEFAULT_SERVER_ARCHIVE_SHA256", None)
+
     # Validation must fail BEFORE checking Node.js so configuration errors are reported directly
     monkeypatch.setattr("solidlsp.language_servers.matlab_language_server.shutil.which", lambda _name: None)
 
@@ -297,7 +303,13 @@ def test_matlab_verified_server_archive_installation_and_fail_closed_validation(
         MatlabLanguageServer.DependencyProvider._MAX_ARCHIVE_EXTRACTED_BYTES,
     )
 
-    # 4. Zero-config default pin works when DEFAULT_SERVER_ARCHIVE_URL and DEFAULT_SERVER_ARCHIVE_SHA256 are set
+    # 4. Production default archive pin is populated and zero-config download uses it when settings are empty
+    assert mls_mod.DEFAULT_SERVER_ARCHIVE_URL is not None
+    assert mls_mod.DEFAULT_SERVER_ARCHIVE_URL.startswith(
+        "https://github.com/etabrail/MATLAB-language-server/releases/download/protocol-v56/"
+    )
+    assert mls_mod.DEFAULT_SERVER_ARCHIVE_SHA256 is not None and len(mls_mod.DEFAULT_SERVER_ARCHIVE_SHA256) == 64
+
     default_resources = tmp_path / "default-resources"
     default_url = "https://github.com/etabrail/MATLAB-language-server/releases/download/v56/matlab-language-server-v56-1.3.17.tar.gz"
     monkeypatch.setattr(mls_mod, "DEFAULT_SERVER_ARCHIVE_URL", default_url)
