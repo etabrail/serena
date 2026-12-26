@@ -769,22 +769,29 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
 class LspDiagnostics(RepresentableViaRenderer):
     """
     Diagnostics grouped as `relative_path -> severity -> name_path -> diagnostics`; see `grouped.get_dict()`.
+
+    `completeness_warning` is set if the language server has not reported on all inspected files, in which case
+    the absence of diagnostics does not imply the absence of problems.
     """
 
     grouped: GroupedDiagnostics
+    completeness_warning: str | None
 
-    def __init__(self, grouped: GroupedDiagnostics, renderer: "LspDiagnosticsRenderer"):
+    def __init__(self, grouped: GroupedDiagnostics, renderer: "LspDiagnosticsRenderer", completeness_warning: str | None = None):
         """
         :param grouped: the grouped diagnostics
         :param renderer: the renderer to use for representing the diagnostics
+        :param completeness_warning: optional warning surfaced when the language server has not reported on all inspected files
         """
         super().__init__(renderer)
         self.grouped = grouped
+        self.completeness_warning = completeness_warning
 
 
 class LspDiagnosticsRenderer(Renderer[LspDiagnostics]):
     def render(self, obj: LspDiagnostics) -> str:
-        return self._limit_length(self._to_json(obj.grouped.get_dict()))
+        rendered = self._limit_length(self._to_json(obj.grouped.get_dict()))
+        return f"{obj.completeness_warning}\n{rendered}" if obj.completeness_warning else rendered
 
 
 @dataclass(frozen=True)
@@ -2011,8 +2018,30 @@ class LspApi(FacadeApi):
     def _parse_kinds(kinds: Sequence[int]) -> Sequence[SymbolKind] | None:
         return [SymbolKind(k) for k in kinds] if kinds else None
 
-    def _create_diagnostics(self, grouped: GroupedDiagnostics, max_answer_chars: int) -> LspDiagnostics:
-        return LspDiagnostics(grouped, LspDiagnosticsRenderer(self._agent, max_answer_chars))
+    def _create_diagnostics(self, grouped: GroupedDiagnostics, unreported_files: Sequence[str], max_answer_chars: int) -> LspDiagnostics:
+        """
+        :param grouped: the grouped diagnostics
+        :param unreported_files: the relative paths of the inspected files on which the language server has not reported
+        :param max_answer_chars: the maximum length of the representation; -1 for the default
+        """
+        return LspDiagnostics(
+            grouped,
+            LspDiagnosticsRenderer(self._agent, max_answer_chars),
+            completeness_warning=self._format_unreported_files_warning(unreported_files),
+        )
+
+    @staticmethod
+    def _format_unreported_files_warning(unreported_files: Sequence[str], max_listed_files: int = 10) -> str | None:
+        if not unreported_files:
+            return None
+        listed_files = ", ".join(unreported_files[:max_listed_files])
+        num_omitted = len(unreported_files) - max_listed_files
+        if num_omitted > 0:
+            listed_files += f" and {num_omitted} more"
+        return (
+            f"WARNING: The language server did not report diagnostics in time for: {listed_files}. "
+            "It may still be analyzing, so missing diagnostics do not mean that there are no problems; try again."
+        )
 
     # language server management
 
@@ -2785,6 +2814,8 @@ class LspApi(FacadeApi):
 
         Diagnostics are grouped as `relative_path -> severity -> name_path -> diagnostics_results`.
         If a diagnostic cannot be mapped to a symbol, it is grouped under the special name path `<file>`.
+        If the language server does not report in time, the result starts with a warning; the absence of diagnostics
+        is then not significant.
 
         :param relative_path: the relative path to the file to inspect.
         :param start_line: the first 0-based line to include. Defaults to 0.
@@ -2799,12 +2830,12 @@ class LspApi(FacadeApi):
             raise ValueError(f"No configured language server supports this file: {relative_path}")
 
         self._get_project().ls_sync_file_system_changes()
-        diagnostics = symbol_retriever.get_file_diagnostics(
+        result = symbol_retriever.get_file_diagnostics_with_status(
             relative_file_path=relative_path, start_line=start_line, end_line=end_line, min_severity=min_severity
         )
 
         grouped_diagnostics = GroupedDiagnostics()
-        for diagnostic in diagnostics:
+        for diagnostic in result.diagnostics:
             diag_start = diagnostic["range"]["start"]
             owner_symbol = symbol_retriever.find_diagnostic_owner_symbol(
                 relative_file_path=relative_path, line=diag_start["line"], column=diag_start["character"]
@@ -2812,7 +2843,7 @@ class LspApi(FacadeApi):
             name_path = owner_symbol.get_name_path() if owner_symbol is not None else self.FILE_LEVEL_DIAGNOSTIC_BUCKET
             grouped_diagnostics.add(relative_path, name_path, diagnostic)
 
-        return self._create_diagnostics(grouped_diagnostics, max_answer_chars)
+        return self._create_diagnostics(grouped_diagnostics, [] if result.is_reported else [relative_path], max_answer_chars)
 
     @facade_method(uses_project_server=True, corresponding_tool=GetDiagnosticsForSymbolTool)
     def get_diagnostics_for_symbol(
@@ -2828,6 +2859,8 @@ class LspApi(FacadeApi):
 
         When `check_symbol_references` is true, diagnostics for all referencing symbols are also included.
         The result is grouped as `relative_path -> severity -> name_path -> diagnostics_results`.
+        If the language server does not report in time, the result starts with a warning; the absence of diagnostics
+        is then not significant.
 
         :param name_path: the name path of the symbol to inspect.
         :param reference_file: optional file path used to disambiguate the symbol search.
@@ -2842,7 +2875,7 @@ class LspApi(FacadeApi):
         self._get_project().ls_sync_file_system_changes()
 
         symbol_retriever = self._create_symbol_retriever()
-        diagnostics_by_symbol = symbol_retriever.get_symbol_diagnostics(
+        result = symbol_retriever.get_symbol_diagnostics_with_status(
             name_path=name_path,
             reference_file=reference_file or None,
             check_symbol_references=check_symbol_references,
@@ -2850,14 +2883,14 @@ class LspApi(FacadeApi):
         )
 
         grouped_diagnostics = GroupedDiagnostics()
-        for symbol, diagnostics in diagnostics_by_symbol.items():
+        for symbol, diagnostics in result.diagnostics_by_symbol.items():
             relative_path = symbol.relative_path
             if relative_path is None:
                 continue
             for diagnostic in diagnostics:
                 grouped_diagnostics.add(relative_path, symbol.get_name_path(), diagnostic)
 
-        return self._create_diagnostics(grouped_diagnostics, max_answer_chars)
+        return self._create_diagnostics(grouped_diagnostics, result.unreported_files, max_answer_chars)
 
     @staticmethod
     def _validate_only_kinds(only_kinds: Sequence[str] | None) -> list[str] | None:

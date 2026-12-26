@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock
 
+import pytest
+
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_types import DiagnosticSeverity
 
@@ -33,6 +35,8 @@ def _make_base_diagnostics_server(repo_root: Path) -> tuple[_DummySolidLanguageS
     language_server._published_diagnostics_generation_by_uri = {}
     language_server._published_diagnostics_generation = 0
     language_server._published_diagnostics_condition = threading.Condition()
+
+    language_server.open_file_buffers = {}
 
     server_mock = Mock()
     language_server.server = server_mock
@@ -189,3 +193,43 @@ def test_pull_diagnostics_handles_omitted_severity_and_invalid_code(tmp_path: Pa
     assert warning_diag["severity"] == 2
     assert warning_diag["code"] == "W001"
     assert warning_diag["source"] == "lint"
+
+
+class TestDiagnosticsReportStatus:
+    """An answer without diagnostics is only meaningful if the server has reported on the document."""
+
+    @staticmethod
+    def _push_server(repo_root: Path, monkeypatch: pytest.MonkeyPatch, *, publishes_on_open: bool) -> _DummySolidLanguageServer:
+        language_server, _ = _make_base_diagnostics_server(repo_root)
+        monkeypatch.setattr(language_server, "_supports_pull_diagnostics", lambda: False)
+        monkeypatch.setattr(language_server, "_get_published_diagnostics_wait_timeout", lambda _pull_failed: 0.1)
+
+        @contextmanager
+        def open_file(relative_path: str):
+            uri = (repo_root / relative_path).as_uri()
+            if publishes_on_open:
+                language_server._observe_server_notification("textDocument/publishDiagnostics", {"uri": uri, "diagnostics": []})
+            yield Mock(uri=uri)
+            # servers commonly clear the diagnostics of a document which is closed
+            language_server._observe_server_notification("textDocument/publishDiagnostics", {"uri": uri, "diagnostics": []})
+
+        monkeypatch.setattr(language_server, "open_file", open_file)
+        return language_server
+
+    def test_missing_report_is_told_from_clean_document(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        clean = self._push_server(tmp_path, monkeypatch, publishes_on_open=True).request_text_document_diagnostics_with_status("sample.py")
+        assert (clean.diagnostics, clean.is_reported) == ([], True)
+
+        silent_server = self._push_server(tmp_path, monkeypatch, publishes_on_open=False)
+        for _ in range(2):  # the publication upon closing the document in the first round is no report on it
+            silent = silent_server.request_text_document_diagnostics_with_status("sample.py")
+            assert (silent.diagnostics, silent.is_reported) == ([], False)
+
+    def test_empty_pull_response_is_a_report(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        language_server, server_mock = _make_base_diagnostics_server(tmp_path)
+        monkeypatch.setattr(language_server, "_get_published_diagnostics_wait_timeout", lambda _pull_failed: 0.1)
+        server_mock.send.text_document_diagnostic.return_value = {"kind": "full", "items": []}
+
+        result = language_server.request_text_document_diagnostics_with_status("sample.py")
+
+        assert (result.diagnostics, result.is_reported) == ([], True)

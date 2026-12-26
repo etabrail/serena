@@ -29,7 +29,7 @@ from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_types import Hover
 from solidlsp.ls_utils import FileUtils, PathUtils
-from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult
+from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType, FileEvent, InitializeResult
 from solidlsp.settings import SolidLSPSettings
 
 from .common import RuntimeDependency, RuntimeDependencyCollection
@@ -208,6 +208,64 @@ def find_solution_or_project_file(root_dir: str) -> str | None:
     return csproj_file
 
 
+class _RestoredPackagesWatcher:
+    """
+    Watches the files in which NuGet records the packages of a project (`project.assets.json`) on behalf of the
+    language server.
+
+    For a project with unresolved dependencies, the server runs `dotnet restore` itself, but it relies on the client
+    to report the file that the restore has written and does not resolve any references of the project before that.
+    """
+
+    _WATCHED_METHOD = "workspace/didChangeWatchedFiles"
+    _ASSETS_FILENAME = "project.assets.json"
+
+    def __init__(self) -> None:
+        self._last_modified_by_path: dict[Path, int | None] = {}
+        self._reported_paths: set[Path] = set()
+
+    @staticmethod
+    def _last_modified(path: Path) -> int | None:
+        try:
+            return path.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def handle_registration(self, params: dict) -> None:
+        """
+        Starts watching the asset files, if any, for which the server requests file watching.
+        The server requests this for a project before it restores the project.
+
+        :param params: the parameters of a `client/registerCapability` request
+        """
+        for registration in params.get("registrations", []):
+            if registration.get("method") != self._WATCHED_METHOD:
+                continue
+            for watcher in (registration.get("registerOptions") or {}).get("watchers", []):
+                glob_pattern = watcher.get("globPattern")
+                if not isinstance(glob_pattern, dict) or glob_pattern.get("pattern") != self._ASSETS_FILENAME:
+                    continue
+                path = Path(PathUtils.uri_to_path(glob_pattern["baseUri"])) / self._ASSETS_FILENAME
+                self._last_modified_by_path.setdefault(path, self._last_modified(path))
+
+    def pop_changes(self) -> list[FileEvent]:
+        """
+        Each file is reported only once, because the server repeats an unsuccessful restore whenever it reloads
+        the project, such that reporting every change would never come to an end.
+
+        :return: the changes to the watched files which are yet to be reported to the server
+        """
+        changes: list[FileEvent] = []
+        for path, last_modified_before in self._last_modified_by_path.items():
+            last_modified = self._last_modified(path)
+            if path in self._reported_paths or last_modified is None or last_modified == last_modified_before:
+                continue
+            self._reported_paths.add(path)
+            change_type = FileChangeType.Created if last_modified_before is None else FileChangeType.Changed
+            changes.append({"uri": path.as_uri(), "type": change_type})
+        return changes
+
+
 class CSharpLanguageServer(SolidLanguageServer):
     """
     Provides C# specific instantiation of the LanguageServer class using the official Roslyn-based
@@ -248,9 +306,9 @@ class CSharpLanguageServer(SolidLanguageServer):
         # Cache for original Roslyn symbol names with type annotations
         # Key: (relative_file_path, line, character) -> Value: original name
         self._original_symbol_names: dict[tuple[str, int, int], str] = {}
-        # Set once Roslyn confirms it finished (re)loading the solution/projects; reused by
-        # notify_files_created to wait out a reload triggered after startup.
+        # Cleared while a reload of the solution/projects is outstanding, set once Roslyn confirms its completion
         self._project_reload_complete = threading.Event()
+        self._project_reload_complete.set()
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir, self._solidlsp_settings, self.repository_root_path)
@@ -611,6 +669,7 @@ class CSharpLanguageServer(SolidLanguageServer):
 
     def _start_server(self) -> None:
         indexing_complete = threading.Event()
+        restored_packages_watcher = _RestoredPackagesWatcher()
 
         def do_nothing(params: dict) -> None:
             return
@@ -626,9 +685,18 @@ class CSharpLanguageServer(SolidLanguageServer):
             log.log(level_map.get(level, logging.DEBUG), f"LSP: {message_text}")
 
             # workspace/projectInitializationComplete (below) fires too early on a project
-            # *re*-open to signal reload completion; this log line is the reliable one for
-            # notify_files_created's wait.
+            # *re*-open to signal reload completion; this log line is the reliable one.
             if "Completed (re)load of all projects" in message_text:
+                handle_projects_loaded()
+
+        def handle_projects_loaded() -> None:
+            """Have projects which were restored while loading loaded again, now with their packages."""
+            changes = restored_packages_watcher.pop_changes()
+            if changes:
+                log.info("Reloading %d project(s) after their packages were restored", len(changes))
+                self._project_reload_complete.clear()
+                self.server.notify.did_change_watched_files({"changes": changes})
+            else:
                 self._project_reload_complete.set()
 
         def handle_progress(params: dict) -> None:
@@ -718,8 +786,7 @@ class CSharpLanguageServer(SolidLanguageServer):
 
         def handle_register_capability(params: dict) -> None:
             """Handle client/registerCapability requests."""
-            # Just acknowledge the request - we don't need to track these for now
-            return
+            restored_packages_watcher.handle_registration(params)
 
         def handle_project_needs_restore(params: dict) -> None:
             return
@@ -789,6 +856,10 @@ class CSharpLanguageServer(SolidLanguageServer):
             log.info("Indexing complete")
         else:
             log.warning("Timeout waiting for indexing to complete, proceeding anyway")
+
+        # projects which were restored during indexing are reloaded, before which their references are unresolved
+        if not self._project_reload_complete.wait(30):
+            log.warning("Timeout waiting for restored projects to be reloaded, proceeding anyway")
 
     def _force_pull_diagnostics(self, init_response: dict | InitializeResult) -> None:
         """

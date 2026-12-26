@@ -4,7 +4,7 @@ import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import MagicMock, create_autospec, patch
+from unittest.mock import MagicMock, NonCallableMagicMock, create_autospec, patch
 
 import pytest
 
@@ -14,6 +14,7 @@ from serena.ls_manager import LanguageServerFactory
 from serena.project import Project
 from serena.repl.api.lsp_api import LspApi
 from solidlsp import SolidLanguageServer
+from solidlsp.ls import DocumentDiagnosticsResult
 from solidlsp.ls_config import LanguageServerId
 from test.conftest import create_default_serena_config
 
@@ -35,7 +36,9 @@ def _mock_language_server(ls_id: LanguageServerId) -> MagicMock:
 
     # distinguish the servers by the source of their diagnostics
     diagnostic = {**_DIAGNOSTIC, "source": ls_id.get_key(), "severity": 1}
-    server.request_text_document_diagnostics.return_value = [] if ls_id == LanguageServerId.CSHARP else [diagnostic]
+    server.request_text_document_diagnostics_with_status.return_value = DocumentDiagnosticsResult(
+        diagnostics=[] if ls_id == LanguageServerId.CSHARP else [diagnostic]
+    )
     server.request_symbol_at_location.return_value = None
     return server
 
@@ -93,3 +96,19 @@ def test_get_diagnostics_routes_to_supporting_language_server(
 def test_get_diagnostics_returns_empty_result_for_supported_clean_file(tmp_path: Path) -> None:
     with _diagnostics_api(tmp_path, LanguageServerId.CSHARP) as api:
         assert json.loads(api.get_diagnostics_for_file("Program.cs").represent()) == {}
+
+
+@pytest.mark.parametrize("max_answer_chars", [-1, 10])
+def test_get_diagnostics_warns_if_language_server_has_not_reported(tmp_path: Path, max_answer_chars: int) -> None:
+    with _diagnostics_api(tmp_path, LanguageServerId.CSHARP) as api:
+        server = api._get_project().get_language_server_manager_or_raise().get_language_server("Program.cs")
+        assert isinstance(server, NonCallableMagicMock)
+        server.request_text_document_diagnostics_with_status.return_value = DocumentDiagnosticsResult(diagnostics=[], is_reported=False)
+
+        warning, diagnostics = (
+            api.get_diagnostics_for_file("Program.cs", max_answer_chars=max_answer_chars).represent().split("\n", maxsplit=1)
+        )
+
+    assert warning.startswith("WARNING:")
+    assert "Program.cs" in warning
+    assert json.loads(diagnostics) == {}

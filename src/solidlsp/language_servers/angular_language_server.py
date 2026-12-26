@@ -83,6 +83,7 @@ from solidlsp.ls import (
     CallHierarchyEdge,
     CodeActionItem,
     DefinitionLocationsResult,
+    DocumentDiagnosticsResult,
     ImplementationLocationsResult,
     LanguageServerDependencyProvider,
     LSPFileBuffer,
@@ -968,23 +969,23 @@ class AngularLanguageServer(SolidLanguageServer):
         )
 
     @override
-    def request_text_document_diagnostics(
+    def request_text_document_diagnostics_with_status(
         self,
         relative_file_path: str,
         start_line: int = 0,
         end_line: int = -1,
         min_severity: int = 4,
-    ) -> list[ls_types.Diagnostic]:
+    ) -> DocumentDiagnosticsResult:
         # ngserver does not handle pull diagnostics for .ts files in the way tsserver
         # does — it produces template diagnostics on .html attached via templateUrl,
         # but for component classes we want the TS error stream, which lives in the
         # companion typescript-language-server.
         if self._ts_server is not None and self._is_typescript_file(relative_file_path):
             with self._synced_companion_context(self._ts_server, relative_file_path):
-                return self._ts_server.request_text_document_diagnostics(
+                return self._ts_server.request_text_document_diagnostics_with_status(
                     relative_file_path, start_line=start_line, end_line=end_line, min_severity=min_severity
                 )
-        return super().request_text_document_diagnostics(
+        return super().request_text_document_diagnostics_with_status(
             relative_file_path, start_line=start_line, end_line=end_line, min_severity=min_severity
         )
 

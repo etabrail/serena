@@ -537,6 +537,8 @@ class GetDiagnosticsForFileTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         """
         Gets diagnostics for a file. Diagnostics are grouped as `relative_path -> severity -> name_path -> diagnostics_results`.
         If a diagnostic cannot be mapped to a symbol, it is grouped under the special name path `<file>`.
+        If the language server does not report in time, the result starts with a warning; the absence of diagnostics
+        is then not significant.
 
         :param relative_path: the relative path to the file to inspect.
         :param start_line: the first 0-based line to include. Defaults to 0.
@@ -576,6 +578,8 @@ class GetDiagnosticsForSymbolTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         Gets diagnostics for the specified symbol. When `check_symbol_references` is true, diagnostics for all
         referencing symbols are also included. The result is grouped as
         `relative_path -> severity -> name_path -> diagnostics_results`.
+        If the language server does not report in time, the result starts with a warning; the absence of diagnostics
+        is then not significant.
 
         :param name_path: the name path of the symbol to inspect.
         :param reference_file: optional file path used to disambiguate the symbol search.

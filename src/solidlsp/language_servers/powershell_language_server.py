@@ -21,8 +21,7 @@ from pathlib import Path
 
 from overrides import override
 
-from solidlsp import ls_types
-from solidlsp.ls import LSPConstants, RawDocumentSymbol, SolidLanguageServer
+from solidlsp.ls import DocumentDiagnosticsResult, LSPConstants, RawDocumentSymbol, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_types import SymbolKind
 from solidlsp.ls_utils import FileUtils
@@ -415,13 +414,13 @@ class PowerShellLanguageServer(SolidLanguageServer):
         )
 
     @override
-    def request_text_document_diagnostics(
+    def request_text_document_diagnostics_with_status(
         self,
         relative_file_path: str,
         start_line: int = 0,
         end_line: int = -1,
         min_severity: int = 4,
-    ) -> list[ls_types.Diagnostic]:
+    ) -> DocumentDiagnosticsResult:
         uri = self._validate_text_document_diagnostics_request(relative_file_path, start_line, end_line, min_severity)
         published_uri = self._get_published_diagnostics_uri(uri)
         diagnostics_before_request = self._get_published_diagnostics_generation(published_uri)
@@ -441,7 +440,12 @@ class PowerShellLanguageServer(SolidLanguageServer):
                 allow_cached=True,
             )
 
-        if diagnostics is None:
-            return []
-
-        return self._filter_diagnostics(diagnostics, start_line, end_line, min_severity)
+            return self._create_diagnostics_result(
+                diagnostics,
+                relative_file_path=relative_file_path,
+                published_uri=published_uri,
+                diagnostics_before_request=diagnostics_before_request,
+                start_line=start_line,
+                end_line=end_line,
+                min_severity=min_severity,
+            )

@@ -16,7 +16,7 @@ from serena.symbol import (
     ReferencingLanguageServerSymbolsResult,
 )
 from solidlsp import ls_types
-from solidlsp.ls import ImplementingSymbolsResult, ReferencingSymbolsResult
+from solidlsp.ls import DocumentDiagnosticsResult, ImplementingSymbolsResult, ReferencingSymbolsResult
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes, SymbolKind
 from solidlsp.lsp_protocol_handler.server import LSPError
@@ -526,6 +526,22 @@ class TestUnsupportedLanguageServerRequests:
 
         assert exc_info.value is failure
 
+    def test_get_symbol_diagnostics_names_files_without_report(
+        self, retriever_and_language_server: tuple[LanguageServerSymbolRetriever, MagicMock], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        retriever, language_server = retriever_and_language_server
+        symbol = MagicMock()
+        symbol.relative_path = "test_repo/services.py"
+        symbol.get_body_line_numbers.return_value = (1, 5)
+        monkeypatch.setattr(retriever, "find_unique", lambda *_args, **_kwargs: symbol)
+        language_server.request_text_document_diagnostics_with_status.return_value = DocumentDiagnosticsResult(
+            diagnostics=[], is_reported=False
+        )
+
+        result = retriever.get_symbol_diagnostics_with_status("Service")
+
+        assert (result.diagnostics_by_symbol, result.unreported_files) == ({}, ["test_repo/services.py"])
+
     def test_get_symbol_diagnostics_rejects_check_symbol_references_when_unsupported(
         self, retriever_and_language_server: tuple[LanguageServerSymbolRetriever, MagicMock], monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -537,7 +553,7 @@ class TestUnsupportedLanguageServerRequests:
         monkeypatch.setattr(retriever, "find_by_location", lambda _loc: symbol)
         find_refs = MagicMock()
         monkeypatch.setattr(retriever, "find_referencing_symbols_by_location", find_refs)
-        monkeypatch.setattr(retriever, "_get_diagnostics_for_symbol", lambda *_args, **_kwargs: [])
+        monkeypatch.setattr(retriever, "_get_diagnostics_for_symbol", lambda *_args, **_kwargs: DocumentDiagnosticsResult(diagnostics=[]))
 
         assert retriever.get_symbol_diagnostics_by_location(symbol.location, check_symbol_references=False) == {}
 
@@ -636,18 +652,17 @@ class TestUnsupportedLanguageServerRequests:
 
         checked_paths: list[tuple[str, SymbolKind]] = []
 
-        def fake_get_diags(sym: LanguageServerSymbol, min_severity: int) -> list[ls_types.Diagnostic]:
+        def fake_get_diags(sym: LanguageServerSymbol, min_severity: int) -> DocumentDiagnosticsResult:
             assert sym.relative_path is not None
             checked_paths.append((sym.relative_path, sym.symbol_kind))
             if sym.relative_path in {"plainScript.m", "main.m"}:
-                return [
-                    {
-                        "uri": f"file:///repo/{sym.relative_path}",
-                        "message": f"Warning in {sym.name}",
-                        "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 5}},
-                    }
-                ]
-            return []
+                diagnostic: ls_types.Diagnostic = {
+                    "uri": f"file:///repo/{sym.relative_path}",
+                    "message": f"Warning in {sym.name}",
+                    "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 5}},
+                }
+                return DocumentDiagnosticsResult(diagnostics=[diagnostic])
+            return DocumentDiagnosticsResult(diagnostics=[])
 
         monkeypatch.setattr(retriever, "_get_diagnostics_for_symbol", fake_get_diags)
 

@@ -23,6 +23,7 @@ from solidlsp import SolidLanguageServer, ls_types
 from solidlsp.ls import (
     DefinitionCandidate,
     DefinitionResolutionStatus,
+    DocumentDiagnosticsResult,
     ExternalDefinitionTarget,
     FieldPathUsagesResult,
     ImplementingSymbolsResult,
@@ -782,6 +783,21 @@ class DefiningLanguageServerSymbolResult:
     external_target: ExternalDefinitionTarget | None = None
     candidates: list[DefinitionCandidate] = field(default_factory=list)
     dropped_locations: list[DroppedReferenceLocation] = field(default_factory=list)
+
+
+@dataclass(kw_only=True)
+class SymbolDiagnosticsResult:
+    """Diagnostics of symbols, qualified by the files on which the language server has not reported."""
+
+    diagnostics_by_symbol: dict[LanguageServerSymbol, list[ls_types.Diagnostic]]
+    """
+    maps each symbol with diagnostics to the diagnostics that overlap its body range
+    """
+    unreported_files: list[str] = field(default_factory=list)
+    """
+    relative paths of the files for which no report was received in time,
+    such that the absence of diagnostics for their symbols has no significance
+    """
 
 
 @dataclass(kw_only=True)
@@ -2493,8 +2509,27 @@ class LanguageServerSymbolRetriever:
         :param min_severity: minimum LSP severity to include, where 1=Error, 2=Warning, 3=Information, 4=Hint.
         :return: the diagnostics matching the requested constraints.
         """
+        return self.get_file_diagnostics_with_status(relative_file_path, start_line, end_line, min_severity).diagnostics
+
+    def get_file_diagnostics_with_status(
+        self,
+        relative_file_path: str,
+        start_line: int = 0,
+        end_line: int = -1,
+        min_severity: int = 4,
+    ) -> DocumentDiagnosticsResult:
+        """
+        Like :meth:`get_file_diagnostics`, but telling a file without diagnostics from one on which the language
+        server has not reported.
+
+        :param relative_file_path: the relative path to the file.
+        :param start_line: the first 0-based line to include.
+        :param end_line: the last 0-based line to include. `-1` means until end of file.
+        :param min_severity: minimum LSP severity to include, where 1=Error, 2=Warning, 3=Information, 4=Hint.
+        :return: the diagnostics matching the requested constraints and whether they rest on a report of the server.
+        """
         lang_server = self.get_language_server(relative_file_path)
-        return lang_server.request_text_document_diagnostics(
+        return lang_server.request_text_document_diagnostics_with_status(
             relative_file_path=relative_file_path,
             start_line=start_line,
             end_line=end_line,
@@ -2558,24 +2593,24 @@ class LanguageServerSymbolRetriever:
             end_line = start_line
         return start_line, end_line
 
-    def _get_diagnostics_for_symbol(self, symbol: LanguageServerSymbol, min_severity: int) -> list[ls_types.Diagnostic]:
+    def _get_diagnostics_for_symbol(self, symbol: LanguageServerSymbol, min_severity: int) -> DocumentDiagnosticsResult:
         relative_path = symbol.relative_path
         if relative_path is None:
-            return []
+            return DocumentDiagnosticsResult(diagnostics=[])
 
         self._verify_symbol_source_if_present(symbol)
         line_numbers = self._diagnostic_line_numbers(symbol)
         if line_numbers is None:
-            return []
+            return DocumentDiagnosticsResult(diagnostics=[])
         start_line, end_line = line_numbers
-        diagnostics = self.get_file_diagnostics(
+        result = self.get_file_diagnostics_with_status(
             relative_file_path=relative_path,
             start_line=start_line,
             end_line=end_line,
             min_severity=min_severity,
         )
         self._verify_symbol_source_if_present(symbol)
-        return diagnostics
+        return result
 
     @staticmethod
     def _reference_diagnostics_error(coverage: ReferenceCoverage) -> ValueError:
@@ -2590,7 +2625,7 @@ class LanguageServerSymbolRetriever:
         auth_refs: AuthoritativeReferencesResult,
         *,
         min_severity: int,
-    ) -> dict[LanguageServerSymbol, list[ls_types.Diagnostic]]:
+    ) -> SymbolDiagnosticsResult:
         if auth_refs.target is None or auth_refs.coverage.status != "complete":
             raise self._reference_diagnostics_error(auth_refs.coverage)
 
@@ -2635,11 +2670,13 @@ class LanguageServerSymbolRetriever:
             for (index, _current_symbol), diagnostics in zip(grouped_symbols, filtered, strict=True):
                 diagnostics_by_position[index] = diagnostics
 
-        return {
-            current_symbol: diagnostics_by_position[index]
-            for index, current_symbol in enumerate(symbols_to_check.values())
-            if diagnostics_by_position.get(index)
-        }
+        return SymbolDiagnosticsResult(
+            diagnostics_by_symbol={
+                current_symbol: diagnostics_by_position[index]
+                for index, current_symbol in enumerate(symbols_to_check.values())
+                if diagnostics_by_position.get(index)
+            }
+        )
 
     def _collect_symbol_diagnostics(
         self,
@@ -2647,7 +2684,7 @@ class LanguageServerSymbolRetriever:
         *,
         check_symbol_references: bool,
         min_severity: int,
-    ) -> dict[LanguageServerSymbol, list[ls_types.Diagnostic]]:
+    ) -> SymbolDiagnosticsResult:
         self._verify_symbol_source_if_present(symbol)
         symbols_to_check: "OrderedDict[tuple[str | None, int | None, int | None, str], LanguageServerSymbol]" = OrderedDict()
         symbols_to_check[self._symbol_identity(symbol)] = symbol
@@ -2704,11 +2741,14 @@ class LanguageServerSymbolRetriever:
                     normalized_reference_symbol = self._normalize_symbol_for_diagnostics(reference.symbol)
                 symbols_to_check.setdefault(self._symbol_identity(normalized_reference_symbol), normalized_reference_symbol)
 
-        result: dict[LanguageServerSymbol, list[ls_types.Diagnostic]] = {}
+        result = SymbolDiagnosticsResult(diagnostics_by_symbol={})
         for current_symbol in symbols_to_check.values():
-            diagnostics = self._get_diagnostics_for_symbol(current_symbol, min_severity=min_severity)
-            if diagnostics:
-                result[current_symbol] = diagnostics
+            file_result = self._get_diagnostics_for_symbol(current_symbol, min_severity=min_severity)
+            if file_result.diagnostics:
+                result.diagnostics_by_symbol[current_symbol] = file_result.diagnostics
+            relative_path = current_symbol.relative_path
+            if not file_result.is_reported and relative_path is not None and relative_path not in result.unreported_files:
+                result.unreported_files.append(relative_path)
         return result
 
     def get_symbol_diagnostics(
@@ -2726,6 +2766,26 @@ class LanguageServerSymbolRetriever:
         :param check_symbol_references: whether to additionally collect diagnostics for referencing symbols.
         :param min_severity: minimum LSP severity to include, where 1=Error, 2=Warning, 3=Information, 4=Hint.
         :return: a mapping from symbols to the diagnostics that overlap their body ranges.
+        """
+        return self.get_symbol_diagnostics_with_status(
+            name_path, reference_file, check_symbol_references, min_severity
+        ).diagnostics_by_symbol
+
+    def get_symbol_diagnostics_with_status(
+        self,
+        name_path: str,
+        reference_file: str | None = None,
+        check_symbol_references: bool = False,
+        min_severity: int = 4,
+    ) -> SymbolDiagnosticsResult:
+        """
+        Like :meth:`get_symbol_diagnostics`, but also telling on which files the language server has not reported.
+
+        :param name_path: the name path of the symbol to find. It should usually be unique.
+        :param reference_file: optional file path used to disambiguate the symbol search.
+        :param check_symbol_references: whether to additionally collect diagnostics for referencing symbols.
+        :param min_severity: minimum LSP severity to include, where 1=Error, 2=Warning, 3=Information, 4=Hint.
+        :return: the diagnostics by symbol and the files on which the server has not reported.
         """
         if reference_file and check_symbol_references:
             lang_server = self.get_language_server(reference_file)
@@ -2789,7 +2849,7 @@ class LanguageServerSymbolRetriever:
                 include_imports=False,
                 include_body=False,
             )
-            return self._collect_authoritative_symbol_diagnostics(auth_refs, min_severity=min_severity)
+            return self._collect_authoritative_symbol_diagnostics(auth_refs, min_severity=min_severity).diagnostics_by_symbol
 
         symbol = self.find_by_location(symbol_location)
         if symbol is None:
@@ -2806,7 +2866,7 @@ class LanguageServerSymbolRetriever:
             symbol,
             check_symbol_references=check_symbol_references,
             min_severity=min_severity,
-        )
+        ).diagnostics_by_symbol
 
     def get_symbol_overview_with_status(
         self,

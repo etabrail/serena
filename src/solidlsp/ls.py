@@ -160,6 +160,18 @@ class ImplementationLocationsResult:
     coverage: ImplementationCoverage = dataclasses.field(default_factory=ImplementationCoverage)
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class DocumentDiagnosticsResult:
+    """Diagnostics of a document, qualified by whether the language server has reported on the document."""
+
+    diagnostics: list[ls_types.Diagnostic]
+    is_reported: bool = True
+    """
+    whether the diagnostics rest on a report of the language server.
+    If False, the server did not report in time, and the absence of diagnostics has no significance.
+    """
+
+
 @dataclasses.dataclass(kw_only=True)
 class ImplementingSymbolsResult:
     """Implementing symbols and coverage after location-to-symbol resolution."""
@@ -2322,6 +2334,26 @@ class SolidLanguageServer(ABC):
 
         :return: A list of diagnostics for the file
         """
+        return self.request_text_document_diagnostics_with_status(relative_file_path, start_line, end_line, min_severity).diagnostics
+
+    def request_text_document_diagnostics_with_status(
+        self,
+        relative_file_path: str,
+        start_line: int = 0,
+        end_line: int = -1,
+        min_severity: int = 4,
+    ) -> DocumentDiagnosticsResult:
+        """
+        Like :meth:`request_text_document_diagnostics`, but telling a document without diagnostics from one on which
+        the language server has not reported.
+
+        :param relative_file_path: The relative path of the file to retrieve diagnostics for
+        :param start_line: the first 0-based line to include in the result.
+        :param end_line: the last 0-based line to include in the result. `-1` means no upper bound.
+        :param min_severity: minimum LSP severity to include, where 1=Error, 2=Warning, 3=Information, 4=Hint.
+            Diagnostics with lower-or-equal numeric severity are returned.
+        :return: the diagnostics and whether they rest on a report of the language server
+        """
         uri = self._validate_text_document_diagnostics_request(relative_file_path, start_line, end_line, min_severity)
         published_uri = self._get_published_diagnostics_uri(uri)
         diagnostics_before_request = self._get_published_diagnostics_generation(published_uri)
@@ -2396,10 +2428,52 @@ class SolidLanguageServer(ABC):
                 if published_diagnostics is not None:
                     ret = published_diagnostics
 
-        if ret is None:
-            return []
+            return self._create_diagnostics_result(
+                ret,
+                relative_file_path=relative_file_path,
+                published_uri=published_uri,
+                diagnostics_before_request=diagnostics_before_request,
+                start_line=start_line,
+                end_line=end_line,
+                min_severity=min_severity,
+            )
 
-        return self._filter_diagnostics(ret, start_line, end_line, min_severity)
+    def _create_diagnostics_result(
+        self,
+        diagnostics: list[ls_types.Diagnostic] | None,
+        *,
+        relative_file_path: str,
+        published_uri: str,
+        diagnostics_before_request: int,
+        start_line: int,
+        end_line: int,
+        min_severity: int,
+    ) -> DocumentDiagnosticsResult:
+        """
+        Creates the result of a diagnostics request.
+        This must be called while the request holds the document open, because servers may publish an empty report
+        when a document is closed.
+
+        :param diagnostics: the unfiltered diagnostics or None if the server provided none, in which case an empty
+            publication for the document tells that there are none
+        :param relative_file_path: the relative path of the document
+        :param published_uri: the URI under which the server publishes diagnostics for the document
+        :param diagnostics_before_request: the generation of the last publication before the request opened the document
+        :param start_line: the first 0-based line to include in the result.
+        :param end_line: the last 0-based line to include in the result. `-1` means no upper bound.
+        :param min_severity: minimum LSP severity to include
+        """
+        is_reported = diagnostics is not None
+        if not is_reported:
+            # for a document which was already open, an earlier publication still applies, as servers need not repeat it
+            file_buffer = self.find_open_buffer_for_path(str(self._resolve_workspace_relative_path(relative_file_path)))
+            was_open_before_request = file_buffer is not None and file_buffer.ref_count > 1
+            after_generation = -1 if was_open_before_request else diagnostics_before_request
+            is_reported = self._get_published_diagnostics_generation(published_uri) > after_generation
+
+        return DocumentDiagnosticsResult(
+            diagnostics=self._filter_diagnostics(diagnostics or [], start_line, end_line, min_severity), is_reported=is_reported
+        )
 
     def _get_wait_time_for_cross_file_referencing(self) -> float:
         """Meant to be overridden by subclasses for LS that don't have a reliable "finished initializing" signal.

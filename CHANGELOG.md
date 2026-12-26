@@ -65,6 +65,8 @@ Status of the `main` branch. Changes prior to the next official version change w
   - Fix: `find_type_hierarchy` answered `[]` when the language server provides no type hierarchy, which was
     indistinguishable from a type without related types; the answer now starts with a warning. With `typescript_tsgo`,
     the call failed with an error instead.
+  - Fix: `get_diagnostics_for_file` and `get_diagnostics_for_symbol` answered `{}`, as for a file without problems,
+    when the language server had not reported on the file in time; the answer now starts with a warning.
   - `ext` facade:
     - Auto-register a project if a path is given and an  associated `project.yml` is present.
     - Pass project root instead of name to project server to avoid ambiguity when multiple projects share the same name.
@@ -75,6 +77,9 @@ Status of the `main` branch. Changes prior to the next official version change w
       synchronisation is disabled for the LSP backend
 
 * Language Servers:
+  - Fix: C# compile errors were missing from diagnostics until the language server was restarted if the project's
+    packages had not been restored before, as in a fresh clone. The server restores them itself, but Serena did not
+    report the restored packages to it as requested.
   - Fix: starting a TypeScript language server always waited for the full indexing timeout (30 s), and the Svelte
     language server failed to start after 120 s, because start-up awaited progress which the server only reports
     once a file has been opened

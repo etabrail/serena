@@ -15,9 +15,14 @@ from typing import Any
 
 from overrides import override
 
-from solidlsp import ls_types
 from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection, build_npm_install_command
-from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, LSPConstants, SolidLanguageServer
+from solidlsp.ls import (
+    DocumentDiagnosticsResult,
+    LanguageServerDependencyProvider,
+    LanguageServerDependencyProviderSinglePath,
+    LSPConstants,
+    SolidLanguageServer,
+)
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_utils import PathUtils, TextUtils
 from solidlsp.settings import SolidLSPSettings
@@ -388,13 +393,13 @@ class SolidityLanguageServer(SolidLanguageServer):
         return self._get_cached_raw_published_diagnostics(published_uri) or []
 
     @override
-    def request_text_document_diagnostics(
+    def request_text_document_diagnostics_with_status(
         self,
         relative_file_path: str,
         start_line: int = 0,
         end_line: int = -1,
         min_severity: int = 4,
-    ) -> list[ls_types.Diagnostic]:
+    ) -> DocumentDiagnosticsResult:
         self._validate_text_document_diagnostics_request(relative_file_path, start_line, end_line, min_severity)
         uri = self._get_validation_document_uri(relative_file_path)
         diagnostics_before_request = self._get_published_diagnostics_generation(uri)
@@ -480,10 +485,15 @@ class SolidityLanguageServer(SolidLanguageServer):
                             f"(status={self._last_validation_status}): {len(diagnostics)} diagnostic(s)"
                         )
 
-        if diagnostics is None:
-            return []
-
-        return self._filter_diagnostics(diagnostics, start_line, end_line, min_severity)
+            return self._create_diagnostics_result(
+                diagnostics,
+                relative_file_path=relative_file_path,
+                published_uri=uri,
+                diagnostics_before_request=diagnostics_before_request,
+                start_line=start_line,
+                end_line=end_line,
+                min_severity=min_severity,
+            )
 
     def _get_validation_document_uri(self, relative_file_path: str) -> str:
         absolute_path = pathlib.Path(self.repository_root_path, relative_file_path)
