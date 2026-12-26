@@ -105,9 +105,9 @@ DEFAULT_SERVER_ARCHIVE_ALLOWED_HOSTS: Final[tuple[str, ...]] = (
 )
 # Pinned v56 release archive for zero-config managed downloads.
 DEFAULT_SERVER_ARCHIVE_URL: str | None = (
-    "https://github.com/etabrail/MATLAB-language-server/releases/download/protocol-v56.1/matlab-language-server-v56-1.3.17.tar.gz"
+    "https://github.com/etabrail/MATLAB-language-server/releases/download/protocol-v56.2/matlab-language-server-v56-1.3.17.tar.gz"
 )
-DEFAULT_SERVER_ARCHIVE_SHA256: str | None = "8060f3538cb89a9bfb4482d3c1fee48924a9e93eedba4ac8a45feefcc9689c32"
+DEFAULT_SERVER_ARCHIVE_SHA256: str | None = "07cbcce87e06c246571498bf7430f3e0aec8360b6f784f5bb094693de81b251f"
 
 
 class MatlabLanguageServer(SolidLanguageServer):
