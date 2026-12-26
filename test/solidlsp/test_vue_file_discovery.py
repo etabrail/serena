@@ -42,13 +42,14 @@ def test_vue_discovery_excludes_ignored_files(tmp_path: Path, ignored_paths: tup
     assert server._find_component_files() == [str(Path("src/App.vue"))]
 
 
-def test_vue_discovery_preserves_reincluded_files(tmp_path: Path) -> None:
+@pytest.mark.parametrize("ignored_paths", [("src/*.vue", "!src/Keep.vue"), ("src/**", "!src/Keep.vue")])
+def test_vue_discovery_preserves_reincluded_files(tmp_path: Path, ignored_paths: tuple[str, ...]) -> None:
     # create two components with one explicitly included by the ignore patterns
     for name in ("Keep.vue", "Skip.vue"):
         file_path = tmp_path / "src" / name
         file_path.parent.mkdir(parents=True, exist_ok=True)
         file_path.write_text("<template><div /></template>\n")
 
-    server = _VueDiscoveryServer(tmp_path, ("src/*.vue", "!src/Keep.vue"))
+    server = _VueDiscoveryServer(tmp_path, ignored_paths)
 
     assert server._find_component_files() == [str(Path("src/Keep.vue"))]

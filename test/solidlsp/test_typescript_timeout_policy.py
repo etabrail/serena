@@ -423,8 +423,11 @@ class _UnstartedSvelteCompanion(SvelteTypeScriptServer):
     A Svelte companion without a process, which records the files it is asked to open.
     """
 
-    def __init__(self, *, reports_endless_progress: bool = False, open_error: Exception | None = None) -> None:
+    def __init__(
+        self, *, reports_progress: bool = True, reports_endless_progress: bool = False, open_error: Exception | None = None
+    ) -> None:
         """
+        :param reports_progress: whether opening a file leads to a report on indexing
         :param reports_endless_progress: whether opening a file starts indexing which never completes
         :param open_error: the error with which opening a file fails, if any
         """
@@ -434,8 +437,9 @@ class _UnstartedSvelteCompanion(SvelteTypeScriptServer):
         self._indexing_complete = threading.Event()
         self._crash_message = None
         # a conflicting value for the TypeScript server, over which the Svelte server's setting takes precedence
-        self._custom_settings = SolidLSPSettings.CustomLSSettings({"indexing_timeout": 999.0})
+        self._custom_settings = SolidLSPSettings.CustomLSSettings({"indexing_timeout": 999.0, "indexing_start_grace": 0.01})
         self.opened_files: list[str] = []
+        self._reports_progress = reports_progress
         self._reports_endless_progress = reports_endless_progress
         self._open_error = open_error
 
@@ -447,7 +451,7 @@ class _UnstartedSvelteCompanion(SvelteTypeScriptServer):
         with self._progress_lock:
             if self._reports_endless_progress:
                 self._active_progress_tokens.add("stuck-progress")
-            else:
+            elif self._reports_progress:
                 self._indexing_complete.set()
         yield cast(LSPFileBuffer, SimpleNamespace(ref_count=1))
 
@@ -472,9 +476,30 @@ class TestSvelteComponentLoading:
         with pytest.raises(TimeoutError, match="did not complete within 0s .*stuck-progress"):
             server._load_component_files(must_load_all=True)
 
+    def test_waits_for_start_of_indexing_as_configured(self, tmp_path: Path) -> None:
+        (tmp_path / "App.svelte").touch()
+        server = self._svelte_server(_UnstartedSvelteCompanion(reports_progress=False), tmp_path)
+
+        start_time = time.monotonic()
+        server._load_component_files(must_load_all=True)
+
+        assert time.monotonic() - start_time < TypeScriptLanguageServer.INDEXING_START_GRACE / 2
+
+    def test_skips_broken_symlinks(self, tmp_path: Path) -> None:
+        (tmp_path / "App.svelte").touch()
+        try:
+            (tmp_path / "Broken.svelte").symlink_to(tmp_path / "missing.svelte")
+        except OSError:
+            pytest.skip("symbolic links cannot be created")
+        companion = _UnstartedSvelteCompanion()
+
+        self._svelte_server(companion, tmp_path)._load_component_files(must_load_all=True)
+
+        assert companion.opened_files == ["App.svelte"]
+
     def test_loads_components_outside_of_ignored_and_hidden_directories(self, tmp_path: Path) -> None:
-        for directory in (".", "node_modules", ".hidden"):
-            (tmp_path / directory).mkdir(exist_ok=True)
+        for directory in (".", "node_modules", ".hidden", "packages/app/.svelte-kit/generated"):
+            (tmp_path / directory).mkdir(parents=True, exist_ok=True)
             (tmp_path / directory / "App.svelte").touch()
         companion = _UnstartedSvelteCompanion()
 

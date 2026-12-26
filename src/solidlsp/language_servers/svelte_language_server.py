@@ -76,6 +76,7 @@ class SvelteLanguageServer(LanguageServerWithTypeScriptCompanion):
     """
 
     _COMPONENT_FILE_SUFFIX = ".svelte"
+    _IGNORED_DIRNAMES = (*LanguageServerWithTypeScriptCompanion._IGNORED_DIRNAMES, ".svelte-kit")
 
     class DependencyProvider(LanguageServerDependencyProviderSinglePath):
         def __init__(

@@ -164,7 +164,7 @@ class CompanionTypeScriptServer(TypeScriptLanguageServer):
             log.warning(message)
 
         # wait for the files to be processed
-        if self._wait_for_indexing_start_or_completion(timeout=timeout):
+        if self._wait_for_indexing_start_or_completion(timeout=timeout, start_grace=self._get_indexing_start_grace()):
             log.info("Companion TypeScript server finished processing the component files")
         else:
             self._handle_project_indexing_timeout(timeout)
@@ -278,9 +278,10 @@ class LanguageServerWithTypeScriptCompanion(SolidLanguageServer, ABC):
 
     def _find_component_files(self) -> list[str]:
         """
-        :return: the relative paths of the project's component files. The following directories are not traversed:
-            ignored directories, symbolic links and hidden directories in the project root (which hold configuration
-            and the output of tools).
+        :return: the relative paths of the project's component files which are not ignored.
+            The following directories are not traversed: directories with a name that is always ignored, symbolic links
+            and hidden directories in the project root (which hold configuration and the output of tools).
+            Ignore patterns apply to files only, because they may re-include files in an ignored directory.
         """
         assert self._COMPONENT_FILE_SUFFIX is not None
         component_files: list[str] = []
@@ -289,16 +290,11 @@ class LanguageServerWithTypeScriptCompanion(SolidLanguageServer, ABC):
 
             # determine the directories to traverse
             is_root = relative_dir_path == os.curdir
-            dir_names[:] = [
-                name
-                for name in dir_names
-                if not (is_root and name.startswith("."))
-                and not self.is_ignored_path(os.path.normpath(os.path.join(relative_dir_path, name)))
-            ]
+            dir_names[:] = [name for name in dir_names if not (is_root and name.startswith(".")) and not self.is_ignored_dirname(name)]
 
-            # collect the component files
+            # collect the component files, leaving out e.g. broken symbolic links
             for name in file_names:
-                if name.lower().endswith(self._COMPONENT_FILE_SUFFIX):
+                if name.lower().endswith(self._COMPONENT_FILE_SUFFIX) and os.path.isfile(os.path.join(dir_path, name)):
                     relative_path = os.path.normpath(os.path.join(relative_dir_path, name))
                     if not self.is_ignored_path(relative_path):
                         component_files.append(relative_path)

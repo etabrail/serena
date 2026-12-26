@@ -84,6 +84,9 @@ Status of the `main` branch. Changes prior to the next official version change w
     - Svelte: `find_symbol` failed if symbol info was requested
     - Svelte, Astro: `find_implementations` was not supported
   - Vue: the indexing timeout is now configurable (`ls_specific_settings.vue.indexing_timeout`)
+  - Vue, Svelte, Astro: `ls_specific_settings.typescript.indexing_start_grace` now also applies when component files are
+    loaded
+  - Svelte: the output of SvelteKit (`.svelte-kit`) is now always ignored
   - Fix: the VB.NET language server was never told which solution and projects to load, so that each start took
     30 s, diagnostics contained no errors and references in other files were not found. The implementation is now
     shared with C#, such that added files, added projects and unrestored packages are also handled.

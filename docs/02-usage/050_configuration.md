@@ -1499,7 +1499,7 @@ Unlike the plain TypeScript server, the companion is strict about readiness: it 
 indexing timeouts instead of proceeding with a cold or partially indexed program (which would silently degrade
 cross-file renames and references). The companion reads `server_ready_timeout` and `indexing_timeout` from
 `ls_specific_settings.typescript` with raised defaults (30s and 120s respectively); `ls_specific_settings.svelte.indexing_timeout`
-takes precedence for the `.svelte`-file indexing wait.
+takes precedence for the `.svelte`-file indexing wait. `ls_specific_settings.typescript.indexing_start_grace` applies as well.
 
 All four packages are tracked via a version file; changing any version setting triggers a clean reinstall.
 
@@ -1565,7 +1565,7 @@ Supported settings:
 | `indexing_timeout` | `30.0` (falls back to `ls_specific_settings.typescript.indexing_timeout`) | Timeout in seconds for the companion TS server to process the project's `.vue` files. On timeout, a warning is logged and cross-file results may be incomplete. |
 
 Notes:
-- `typescript_version` and `typescript_language_server_version` are read from `ls_specific_settings.typescript`, not from `ls_specific_settings.vue`.
+- `typescript_version`, `typescript_language_server_version` and `indexing_start_grace` are read from `ls_specific_settings.typescript`, not from `ls_specific_settings.vue`.
 
 #### YAML
 
