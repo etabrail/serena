@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from logging import Logger
-from typing import TYPE_CHECKING, Optional, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Optional, TypeVar, cast
 
 import jinja2
 import requests
@@ -1224,7 +1224,11 @@ class SerenaAgent:
         """
         :return: a memory manager for global memories only (no project memories)
         """
-        return MemoryManager(serena_data_folder=None, read_only_memory_patterns=self.serena_config.read_only_memory_patterns)
+        return MemoryManager(
+            serena_data_folder=None,
+            read_only_memory_patterns=self.serena_config.read_only_memory_patterns,
+            ignored_memory_patterns=self.serena_config.ignored_memory_patterns,
+        )
 
     def _get_memory_manager(self) -> MemoryManager:
         """
@@ -1482,6 +1486,13 @@ class SerenaAgent:
             Facade.from_api(ShellApi(self), api_scope, stats),
             Facade.from_api(ExternalProjectsApi(self), api_scope, stats, is_optional=True),
         ]
+
+    def get_primary_repl_entrypoint(self) -> Any:
+        """
+        :return: the primary cached REPL entrypoint if already initialized, without creating a throwaway REPL
+        """
+        with self._prompt_lock:
+            return self._repl.entrypoint if self._repl is not None else None
 
     def get_repl(self) -> SerenaRepl:
         """

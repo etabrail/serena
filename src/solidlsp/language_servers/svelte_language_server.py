@@ -33,7 +33,7 @@ from solidlsp.ls import (
     SolidLanguageServer,
 )
 from solidlsp.ls_config import FilenameMatcher, LanguageServerConfig, LanguageServerId
-from solidlsp.lsp_protocol_handler.lsp_types import CallHierarchyItem
+from solidlsp.lsp_protocol_handler.lsp_types import CallHierarchyItem, DocumentSymbol, SymbolInformation
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
@@ -331,16 +331,27 @@ class SvelteLanguageServer(SolidLanguageServer):
         return os.path.join(self._get_install_dir(), "node_modules", "typescript-svelte-plugin")
 
     def _find_all_svelte_files(self) -> list[str]:
-        """:return: relative paths of all .svelte files in the repo (excluding node_modules and dot-dirs)."""
-        svelte_files = []
-        repo = pathlib.Path(self.repo_path)
-        for svelte_file in repo.rglob("*.svelte"):
-            try:
-                relative = str(svelte_file.relative_to(repo))
-                if "node_modules" not in relative and not relative.startswith("."):
-                    svelte_files.append(relative)
-            except Exception as exc:
-                log.debug("Error processing svelte file %s: %s", svelte_file, exc)
+        """:return: relative paths of all .svelte files in the repo (excluding ignored dirs and non-files)."""
+        svelte_files: list[str] = []
+        repo_root = os.path.abspath(self.repo_path)
+        for root, dirs, files in os.walk(repo_root):
+            dirs[:] = [
+                d
+                for d in dirs
+                if not d.startswith(".") and not self.is_ignored_dirname(d) and not (os.name == "nt" and self.is_ignored_dirname(d.lower()))
+            ]
+            for fname in files:
+                if not fname.lower().endswith(".svelte"):
+                    continue
+                full_path = os.path.join(root, fname)
+                if not os.path.isfile(full_path):
+                    continue
+                try:
+                    relative = os.path.relpath(full_path, repo_root)
+                    if not self.is_ignored_path(relative):
+                        svelte_files.append(relative)
+                except Exception as exc:
+                    log.debug("Error processing svelte file %s: %s", full_path, exc)
         return svelte_files
 
     def _get_companion_indexing_timeout(self) -> float:
@@ -749,24 +760,87 @@ class SvelteLanguageServer(SolidLanguageServer):
                 return self._ts_server.request_definition(relative_file_path, line, column)
         return super().request_definition(relative_file_path, line, column)
 
+    def _mirror_ts_js_change_to_svelte(self, file_buffer: LSPFileBuffer) -> None:
+        """Notify svelteserver of in-memory TS/JS buffer mutations when the file is not opened on svelteserver."""
+        if not file_buffer.is_open_in_ls and _is_ts_file(file_buffer.uri):
+            self.server.notify.send_notification(
+                "$/onDidChangeTsOrJsFile",
+                {"uri": file_buffer.uri, "changes": [{"text": file_buffer.contents}]},
+            )
+
     @override
-    def request_document_symbols(self, relative_file_path: str, file_buffer: LSPFileBuffer | None = None) -> DocumentSymbols:
-        """Delegate document-symbol requests for .ts/.js files to the companion TS server.
+    def _apply_set_contents_to_buffer_locked(self, file_buffer: LSPFileBuffer, new_contents: str) -> None:
+        super()._apply_set_contents_to_buffer_locked(file_buffer, new_contents)
+        self._mirror_ts_js_change_to_svelte(file_buffer)
 
-        The base svelte LS only provides ``documentSymbol`` for .svelte files and returns nothing for
-        .ts/.js files. Without this override, symbols defined in plain .ts/.js modules would be
-        undiscoverable via ``find_symbol``/``get_symbols_overview`` and ``find_referencing_symbols``
-        would fail outright, since it must first locate the target symbol via ``documentSymbol``.
-        Routing .ts/.js files to the companion (svelte-plugin-aware) typescript LS mirrors the
-        existing references/definition/rename delegations.
+    @override
+    def _apply_insert_to_buffer_locked(
+        self, file_buffer: LSPFileBuffer, line: int, column: int, text_to_be_inserted: str
+    ) -> tuple[int, int]:
+        result = super()._apply_insert_to_buffer_locked(file_buffer, line, column, text_to_be_inserted)
+        self._mirror_ts_js_change_to_svelte(file_buffer)
+        return result
 
-        The companion's own ``file_buffer`` is not reused here: the provided buffer (if any) is bound
-        to this svelte LS, so the companion opens and reads the file itself.
-        Falls back to the svelte LS when the companion is unavailable or when the file is .svelte.
-        """
+    @override
+    def _apply_delete_to_buffer_locked(self, file_buffer: LSPFileBuffer, start: ls_types.Position, end: ls_types.Position) -> str:
+        deleted = super()._apply_delete_to_buffer_locked(file_buffer, start, end)
+        self._mirror_ts_js_change_to_svelte(file_buffer)
+        return deleted
+
+    @override
+    def _apply_text_edits_to_buffer_locked(self, file_buffer: LSPFileBuffer, edits: list[ls_types.TextEdit]) -> None:
+        super()._apply_text_edits_to_buffer_locked(file_buffer, edits)
+        self._mirror_ts_js_change_to_svelte(file_buffer)
+
+    @override
+    def _sync_open_buffers_reload(self, abs_path: pathlib.Path) -> None:
+        super()._sync_open_buffers_reload(abs_path)
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+        with res_lock:
+            for fb in self._find_open_buffers_for_path_locked(abs_path):
+                self._mirror_ts_js_change_to_svelte(fb)
+
+    @staticmethod
+    def _request_companion_raw_document_symbols(
+        companion: SolidLanguageServer,
+        relative_file_path: str,
+        file_data: LSPFileBuffer | None,
+    ) -> list[SymbolInformation] | list[DocumentSymbol] | None:
+        with companion.open_file(relative_file_path) as companion_fb:
+            if file_data is not None and file_data._is_dirty_in_memory:
+                dirty_contents = file_data.contents
+                if companion_fb.contents != dirty_contents:
+                    was_dirty = companion_fb._is_dirty_in_memory
+                    prev_contents = companion_fb.contents
+                    companion.set_file_buffer_contents(relative_file_path, dirty_contents)
+                    try:
+                        return companion._request_raw_document_symbols(relative_file_path, file_data=companion_fb)
+                    finally:
+                        if was_dirty:
+                            companion.set_file_buffer_contents(relative_file_path, prev_contents)
+                        else:
+                            companion.reload_file_buffer_from_disk(relative_file_path)
+            return companion._request_raw_document_symbols(relative_file_path, file_data=companion_fb)
+
+    @override
+    def _request_raw_document_symbols(
+        self, relative_file_path: str, file_data: LSPFileBuffer | None
+    ) -> list[SymbolInformation] | list[DocumentSymbol] | None:
         if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            return self._ts_server.request_document_symbols(relative_file_path)
-        return super().request_document_symbols(relative_file_path, file_buffer)
+            return self._request_companion_raw_document_symbols(self._ts_server, relative_file_path, file_data)
+        return super()._request_raw_document_symbols(relative_file_path, file_data)
+
+    @override
+    def _document_symbols_cache_fingerprint(self) -> int:
+        return 2
+
+    @override
+    def _build_document_symbols_from_raw_symbols(self, relative_file_path: str, file_buffer: LSPFileBuffer) -> DocumentSymbols:
+        document_symbols = super()._build_document_symbols_from_raw_symbols(relative_file_path, file_buffer=file_buffer)
+        if _is_ts_file(relative_file_path) and self._ts_server is not None and document_symbols.root_symbols:
+            with self._open_file_context(relative_file_path, file_buffer, open_in_ls=False) as file_data:
+                return self._ts_server._extend_ts_document_symbols(document_symbols, file_data)
+        return document_symbols
 
     @override
     def request_text_document_diagnostics(
@@ -947,4 +1021,4 @@ class SvelteLanguageServer(SolidLanguageServer):
 
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in ["dist", "build", "coverage"]
+        return super().is_ignored_dirname(dirname) or dirname in ["node_modules", "dist", "build", "coverage"]

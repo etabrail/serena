@@ -42,7 +42,7 @@ class CrystalLanguageServer(SolidLanguageServer):
         super().__init__(
             config,
             repository_root_path,
-            ProcessLaunchInfo(cmd=crystal_ls_path, cwd=repository_root_path),
+            ProcessLaunchInfo(cmd=[crystal_ls_path], cwd=repository_root_path),
             "crystal",
             solidlsp_settings,
         )

@@ -475,10 +475,13 @@ class CSharpLanguageServer(SolidLanguageServer):
 
             # Download and install the language server
             log.info(f"Downloading {package_name} version {package_version} from NuGet.org...")
-            package_path = self._download_nuget_package(lang_server_dep)
-
-            # Extract and install
-            self._extract_language_server(lang_server_dep, package_path, server_dir)
+            package_path, temp_extract_root = self._download_nuget_package(lang_server_dep)
+            try:
+                # Extract and install
+                self._extract_language_server(lang_server_dep, package_path, server_dir)
+            finally:
+                if temp_extract_root is not None:
+                    shutil.rmtree(temp_extract_root, ignore_errors=True)
 
             if not server_dll.exists():
                 raise SolidLSPException("Roslyn Language Server DLL not found after extraction")
@@ -513,10 +516,10 @@ class CSharpLanguageServer(SolidLanguageServer):
             server_dir.mkdir(parents=True, exist_ok=True)
             shutil.copytree(source_dir, server_dir, dirs_exist_ok=True)
 
-        def _download_nuget_package(self, dependency: RuntimeDependency) -> Path:
+        def _download_nuget_package(self, dependency: RuntimeDependency) -> tuple[Path, Path | None]:
             """
             Download a NuGet package from NuGet.org and extract it.
-            Returns the path to the extracted package directory.
+            Returns ``(package_extract_dir, temp_root_to_cleanup)``.
             """
             package_name = dependency.package_name
             package_version = dependency.package_version
@@ -527,9 +530,11 @@ class CSharpLanguageServer(SolidLanguageServer):
 
             package_extract_dir = Path(self._ls_resources_dir) / "temp_downloads" / f"{package_name}.{package_version}"
             projected_path = package_extract_dir / (dependency.extract_path or "") / ROSLYN_LONGEST_KNOWN_PACKAGE_MEMBER
+            temp_extract_root: Path | None = None
             if platform.system() == "Windows" and len(str(projected_path)) >= WINDOWS_MAX_PATH:
                 log.warning("Using a short temporary directory for Roslyn package extraction because the configured cache path is too deep")
-                package_extract_dir = Path(tempfile.mkdtemp(prefix="serena-roslyn-")) / package_extract_dir.name
+                temp_extract_root = Path(tempfile.mkdtemp(prefix="serena-roslyn-"))
+                package_extract_dir = temp_extract_root / package_extract_dir.name
             package_extract_dir.parent.mkdir(parents=True, exist_ok=True)
 
             try:
@@ -543,9 +548,11 @@ class CSharpLanguageServer(SolidLanguageServer):
                 )
 
                 log.info(f"Successfully downloaded and extracted {package_name} version {package_version} from NuGet.org")
-                return package_extract_dir
+                return package_extract_dir, temp_extract_root
 
             except Exception as e:
+                if temp_extract_root is not None:
+                    shutil.rmtree(temp_extract_root, ignore_errors=True)
                 raise SolidLSPException(f"Failed to download package {package_name} version {package_version} from NuGet.org: {e}") from e
 
     def _create_base_initialize_params(self) -> dict:

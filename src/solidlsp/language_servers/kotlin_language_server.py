@@ -30,6 +30,7 @@ import pathlib
 import shutil
 import stat
 import threading
+import uuid
 from dataclasses import dataclass
 
 from filelock import FileLock, Timeout
@@ -107,13 +108,19 @@ class KotlinLanguageServer(SolidLanguageServer):
         """
         Creates a Kotlin Language Server instance. This class is not meant to be instantiated directly. Use LanguageServer.create() instead.
         """
-        super().__init__(
-            config,
-            repository_root_path,
-            None,
-            "kotlin",
-            solidlsp_settings,
-        )
+        try:
+            super().__init__(
+                config,
+                repository_root_path,
+                None,
+                "kotlin",
+                solidlsp_settings,
+            )
+        except BaseException:
+            provider = getattr(self, "_dependency_provider", None)
+            if isinstance(provider, self.DependencyProvider):
+                provider.release_storage_lock()
+            raise
 
         # Indexing synchronisation: starts SET (= already done), cleared if the server
         # sends window/workDoneProgress/create (async-indexing servers like KLS v261+),
@@ -149,7 +156,7 @@ class KotlinLanguageServer(SolidLanguageServer):
             try:
                 lock.acquire(timeout=0)
             except Timeout:
-                instance_dir = f"{project_cache_dir}-instance-{os.getpid()}"
+                instance_dir = f"{project_cache_dir}-instance-{os.getpid()}-{uuid.uuid4().hex[:8]}"
                 os.makedirs(instance_dir, exist_ok=True)
                 self._is_fallback_storage_dir = True
                 log.info(

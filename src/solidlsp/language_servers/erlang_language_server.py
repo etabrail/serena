@@ -241,7 +241,7 @@ class ErlangLanguageServer(SolidLanguageServer):
         self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_notification("window/logMessage", window_log_message)
         self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("window/workDoneProgress/create", do_nothing)
+        self.server.on_request("window/workDoneProgress/create", lambda _params: None)
         self.server.on_notification("$/workDoneProgress", do_nothing)
         self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
 

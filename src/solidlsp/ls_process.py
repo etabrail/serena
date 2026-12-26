@@ -302,6 +302,7 @@ class LanguageServerInterface(ABC):
         Exception handlers should check this flag to avoid logging errors that are caused by the interface being stopped.
         """
         self._transport_closed = False
+        self._session_generation = 0
         self._incoming_messages_queue: Queue[bytes] = Queue()
         self._request_timeout = request_timeout
 
@@ -426,6 +427,7 @@ class LanguageServerInterface(ABC):
         """
         self._is_stopping = False
         with self._response_handlers_lock:
+            self._session_generation += 1
             self._transport_closed = False
         self._reset_capabilities()
         self._start()
@@ -815,14 +817,17 @@ class StdioLanguageServer(LanguageServerInterface):
             raise RuntimeError(f"Process terminated immediately with code {process.returncode}. Error: {error_message}")
 
         # start threads to read stdout and stderr of the process
+        session_generation = self._session_generation
         self._stdout_thread = threading.Thread(
             target=self._read_ls_process_stdout,
+            args=(process, session_generation),
             name=f"LSP-stdout-reader:{self.ls_id.get_key()}",
             daemon=True,
         )
         self._stdout_thread.start()
         self._stderr_thread = threading.Thread(
             target=self._read_ls_process_stderr,
+            args=(process,),
             name=f"LSP-stderr-reader:{self.ls_id.get_key()}",
             daemon=True,
         )
@@ -897,12 +902,19 @@ class StdioLanguageServer(LanguageServerInterface):
             data += chunk
         return data
 
-    def _read_ls_process_stdout(self) -> None:
+    def _read_ls_process_stdout(
+        self,
+        process: ManagedSubprocess[bytes] | None = None,
+        session_generation: int | None = None,
+    ) -> None:
         """
         Continuously read from the language server process stdout and handle the messages
         invoking the registered response and notification handlers
         """
-        process = self._process
+        if process is None:
+            process = self._process
+        if session_generation is None:
+            session_generation = self._session_generation
         stdout = process.stdout if process else None
         exception: Exception | None = None
         try:
@@ -937,6 +949,10 @@ class StdioLanguageServer(LanguageServerInterface):
         finally:
             self._safely_close_pipe(stdout)
         log.info("Language server stdout reader thread has terminated")
+        with self._response_handlers_lock:
+            is_current_session = self._session_generation == session_generation
+        if not is_current_session:
+            return
         if not self._is_stopping:
             if exception is None:
                 exception = LanguageServerTerminatedException("Language server stdout read process terminated unexpectedly", self.ls_id)
@@ -944,13 +960,15 @@ class StdioLanguageServer(LanguageServerInterface):
             self._mark_transport_closed_and_cancel(exception)
         else:
             with self._response_handlers_lock:
-                self._transport_closed = True
+                if self._session_generation == session_generation:
+                    self._transport_closed = True
 
-    def _read_ls_process_stderr(self) -> None:
+    def _read_ls_process_stderr(self, process: ManagedSubprocess[bytes] | None = None) -> None:
         """
         Continuously read from the language server process stderr and log the messages
         """
-        process = self._process
+        if process is None:
+            process = self._process
         stderr = process.stderr if process else None
         try:
             while process is not None and stderr is not None:
@@ -1066,8 +1084,12 @@ class TCPLanguageServer(LanguageServerInterface):
                 )
                 time.sleep(min(self._connection_info.retry_interval, remaining))
 
+        session_generation = self._session_generation
+        local_sock = self._sock
+        local_file = self._file
         self._reader_thread: threading.Thread | None = threading.Thread(
             target=self._read_loop,
+            args=(local_sock, local_file, session_generation),
             name=f"LSP-tcp-reader:{self.ls_id.get_key()}",
             daemon=True,
         )
@@ -1126,22 +1148,29 @@ class TCPLanguageServer(LanguageServerInterface):
                     pass
                 self._mark_transport_closed_and_cancel(LanguageServerTerminatedException("TCP send error", self.ls_id, cause=e))
 
-    def _read_loop(self) -> None:
+    def _read_loop(
+        self,
+        local_sock: socket.socket | None = None,
+        local_file: Any = None,
+        session_generation: int | None = None,
+    ) -> None:
         """Read Content-Length-framed LSP messages from the TCP socket and dispatch them."""
         exception: Exception | None = None
-        local_sock = self._sock
-        local_file = self._file
+        if local_sock is None:
+            local_sock = self._sock
+        if local_file is None:
+            local_file = self._file
+        if session_generation is None:
+            session_generation = self._session_generation
         try:
-            while self._sock is not None:
-                f = self._file
+            while local_sock is not None and self._sock is local_sock:
+                f = local_file
                 if f is None:
                     break
-                local_file = f
-                local_sock = self._sock
                 try:
                     line = f.readline()
                 except OSError as exc:
-                    if not self._is_stopping:
+                    if not self._is_stopping and self._session_generation == session_generation:
                         exception = LanguageServerTerminatedException("TCP read error", self.ls_id, cause=exc)
                     break
                 if not line:
@@ -1163,7 +1192,7 @@ class TCPLanguageServer(LanguageServerInterface):
                 try:
                     body = f.read(num_bytes)
                 except OSError as exc:
-                    if not self._is_stopping:
+                    if not self._is_stopping and self._session_generation == session_generation:
                         exception = LanguageServerTerminatedException("TCP read error", self.ls_id, cause=exc)
                     break
                 if len(body) < num_bytes:
@@ -1172,23 +1201,25 @@ class TCPLanguageServer(LanguageServerInterface):
         except Exception as exc:
             exception = LanguageServerTerminatedException("Unexpected error in TCP language server read loop", self.ls_id, cause=exc)
         finally:
-            sock = self._sock or local_sock
-            if self._sock is sock:
+            if local_sock is not None and self._sock is local_sock:
                 self._sock = None
-            f = self._file or local_file
-            if self._file is f:
+            if local_file is not None and self._file is local_file:
                 self._file = None
-            if f is not None:
+            if local_file is not None:
                 try:
-                    f.close()
+                    local_file.close()
                 except Exception:
                     pass
-            if sock is not None:
+            if local_sock is not None:
                 try:
-                    sock.close()
+                    local_sock.close()
                 except Exception:
                     pass
         log.info("TCP language server read loop has terminated")
+        with self._response_handlers_lock:
+            is_current_session = self._session_generation == session_generation
+        if not is_current_session:
+            return
         if not self._is_stopping:
             if exception is None:
                 exception = LanguageServerTerminatedException("TCP language server read loop terminated unexpectedly", self.ls_id)
@@ -1196,4 +1227,5 @@ class TCPLanguageServer(LanguageServerInterface):
             self._mark_transport_closed_and_cancel(exception)
         else:
             with self._response_handlers_lock:
-                self._transport_closed = True
+                if self._session_generation == session_generation:
+                    self._transport_closed = True

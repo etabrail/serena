@@ -69,11 +69,29 @@ class CueLanguageServer(SolidLanguageServer):
     # Directories worth pruning for CUE projects. cue.mod/gen/ contains generated Go->CUE
     # bindings that shouldn't be traversed for symbolic operations; cue.mod/pkg/ holds
     # fetched module dependencies (analogous to node_modules / vendor).
-    _IGNORED_DIRS = frozenset({"cue.mod/gen", "cue.mod/pkg"})
+    _IGNORED_SUBPATHS = frozenset({"cue.mod/gen", "cue.mod/pkg"})
 
     @override
-    def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in self._IGNORED_DIRS
+    def is_ignored_path(
+        self,
+        relative_path: str,
+        ignore_unsupported_files: bool = True,
+        dir_entry: os.DirEntry | None = None,
+        check_path_for_ignored_dirnames: bool = True,
+        root_path: str | None = None,
+    ) -> bool:
+        norm_rel = relative_path.replace("\\", "/").lstrip("./")
+        norm_cmp = norm_rel.lower() if os.name == "nt" else norm_rel
+        for subpath in self._IGNORED_SUBPATHS:
+            if norm_cmp == subpath or norm_cmp.startswith(f"{subpath}/") or f"/{subpath}/" in norm_cmp or norm_cmp.endswith(f"/{subpath}"):
+                return True
+        return super().is_ignored_path(
+            relative_path,
+            ignore_unsupported_files=ignore_unsupported_files,
+            dir_entry=dir_entry,
+            check_path_for_ignored_dirnames=check_path_for_ignored_dirnames,
+            root_path=root_path,
+        )
 
     @classmethod
     def _runtime_dependencies(cls, version: str) -> RuntimeDependencyCollection:

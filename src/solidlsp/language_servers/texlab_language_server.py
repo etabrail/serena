@@ -128,7 +128,7 @@ class TexlabLanguageServer(SolidLanguageServer):
         super().__init__(
             config,
             repository_root_path,
-            ProcessLaunchInfo(cmd=texlab_executable_path, cwd=repository_root_path),
+            ProcessLaunchInfo(cmd=[texlab_executable_path], cwd=repository_root_path),
             "latex",
             solidlsp_settings,
         )

@@ -93,7 +93,7 @@ class QueryProjectTool(Tool, ToolMarkerOptional, ToolMarkerDoesNotRequireActiveP
                 effective_toolset = base_toolset
             if not effective_toolset.includes_name(tool_name):
                 raise ValueError(f"Tool {tool_name} is excluded for project {project_name}.")
-            with tool.agent.active_project_context(project):
+            with tool.agent.active_project_context(project), tool.agent.active_toolset_context(effective_toolset):
                 return tool.apply(**params)
 
     def _is_project_server_required(self, tool: Tool) -> bool:

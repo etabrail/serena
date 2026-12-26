@@ -248,4 +248,4 @@ class HlslLanguageServer(SolidLanguageServer):
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
         """Ignore Unity-specific directories that contain no user-authored shaders."""
-        return super().is_ignored_dirname(dirname) or dirname in {"Library", "Temp", "Logs", "obj", "Packages"}
+        return super().is_ignored_dirname(dirname) or self._matches_dirname(dirname, {"Library", "Temp", "Logs", "obj", "Packages"})

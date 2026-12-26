@@ -37,7 +37,7 @@ class BasedPyrightLanguageServer(SolidLanguageServer):
             config,
             repository_root_path,
             None,
-            str(config.ls_id),
+            "python",
             solidlsp_settings,
         )
 

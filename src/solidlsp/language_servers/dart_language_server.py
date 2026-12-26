@@ -91,7 +91,7 @@ class DartLanguageServer(SolidLanguageServer):
         return symbol["name"].rsplit(".", 1)[-1]
 
     @classmethod
-    def _setup_runtime_dependencies(cls, solidlsp_settings: SolidLSPSettings) -> str:
+    def _setup_runtime_dependencies(cls, solidlsp_settings: SolidLSPSettings) -> list[str]:
         dart_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.DART)
         dart_sdk_version = dart_settings.get("dart_sdk_version", DEFAULT_DART_SDK_VERSION)
         deps = RuntimeDependencyCollection(
@@ -163,7 +163,7 @@ class DartLanguageServer(SolidLanguageServer):
         assert os.path.exists(dart_executable_path)
         os.chmod(dart_executable_path, 0o755)
 
-        return f"{dart_executable_path} language-server --client-id multilspy.dart --client-version 1.2"
+        return [dart_executable_path, "language-server", "--client-id", "multilspy.dart", "--client-version", "1.2"]
 
     def _create_base_initialize_params(self) -> dict:
         """

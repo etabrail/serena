@@ -61,7 +61,9 @@ import urllib.request
 import uuid
 import zipfile
 
-from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection, quote_windows_path
+from overrides import override
+
+from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
@@ -243,7 +245,7 @@ class PascalLanguageServer(SolidLanguageServer):
             return False
 
     @classmethod
-    def _get_latest_version(cls) -> str | None:
+    def _get_latest_version(cls, api_url: str | None = None) -> str | None:
         """Get latest version from GitHub API, return None on failure."""
         try:
             headers = {"Accept": "application/vnd.github.v3+json", "User-Agent": "Serena-LSP"}
@@ -252,7 +254,7 @@ class PascalLanguageServer(SolidLanguageServer):
             if github_token:
                 headers["Authorization"] = f"token {github_token}"
 
-            req = urllib.request.Request(cls.PASLS_API_URL, headers=headers)
+            req = urllib.request.Request(api_url or cls.PASLS_API_URL, headers=headers)
             with urllib.request.urlopen(req, timeout=cls.NETWORK_TIMEOUT) as response:
                 data = json.loads(response.read().decode())
                 return data.get("tag_name")
@@ -310,9 +312,9 @@ class PascalLanguageServer(SolidLanguageServer):
     # ============== SHA256 Checksum ==============
 
     @classmethod
-    def _get_checksums(cls) -> dict[str, str] | None:
+    def _get_checksums(cls, releases_url: str | None = None) -> dict[str, str] | None:
         """Download checksums file from GitHub, return {filename: sha256} dict."""
-        checksums_url = f"{cls.PASLS_RELEASES_URL}/checksums.sha256"
+        checksums_url = f"{releases_url or cls.PASLS_RELEASES_URL}/checksums.sha256"
         try:
             req = urllib.request.Request(checksums_url, headers={"User-Agent": "Serena-LSP"})
             with urllib.request.urlopen(req, timeout=cls.NETWORK_TIMEOUT) as response:
@@ -602,8 +604,9 @@ class PascalLanguageServer(SolidLanguageServer):
                     if not os.path.exists(target_meta):
                         shutil.copytree(backup_meta, target_meta)
 
-            # 9. Clean up downloaded archive and temp directory
-            shutil.rmtree(temp_archive_dir, ignore_errors=True)
+            # 9. Clean up backup directory after successful installation and meta restore
+            if os.path.exists(backup_dir):
+                shutil.rmtree(backup_dir, ignore_errors=True)
 
             log.info("pasls installation completed successfully")
             return True
@@ -619,37 +622,32 @@ class PascalLanguageServer(SolidLanguageServer):
                 except Exception as rollback_error:
                     log.error(f"Rollback failed: {rollback_error}")
 
-            # Clean up temp directories
+            return False
+        finally:
             if os.path.exists(temp_dir):
-                try:
-                    shutil.rmtree(temp_dir)
-                except Exception:
-                    pass
+                shutil.rmtree(temp_dir, ignore_errors=True)
             shutil.rmtree(temp_archive_dir, ignore_errors=True)
 
-            return False
-
     @classmethod
-    def _setup_runtime_dependencies(cls, solidlsp_settings: SolidLSPSettings) -> str:
+    def _setup_runtime_dependencies(cls, solidlsp_settings: SolidLSPSettings) -> list[str]:
         """
         Setup runtime dependencies for Pascal Language Server (pasls).
         Downloads the pinned Serena-supported pasls release with checksum verification.
 
         Returns:
-            str: The command to start the pasls server
+            list[str]: The launch command for the pasls server
 
         """
         pascal_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.PASCAL)
         pasls_version = pascal_settings.get("pasls_version", PASLS_VERSION)
-        cls.PASLS_VERSION = pasls_version
-        cls.PASLS_RELEASES_URL = f"https://github.com/zen010101/pascal-language-server/releases/download/{pasls_version}"
-        cls.PASLS_API_URL = f"https://api.github.com/repos/zen010101/pascal-language-server/releases/tags/{pasls_version}"
+        releases_url = f"https://github.com/zen010101/pascal-language-server/releases/download/{pasls_version}"
+        api_url = f"https://api.github.com/repos/zen010101/pascal-language-server/releases/tags/{pasls_version}"
 
         # Check if pasls is already in PATH
         pasls_in_path = shutil.which("pasls")
         if pasls_in_path:
             log.info(f"Found pasls in PATH: {pasls_in_path}")
-            return quote_windows_path(pasls_in_path)
+            return [pasls_in_path]
 
         # legacy unversioned dir reserved for INITIAL; every other version goes into a versioned subdir
         pasls_dir = (
@@ -670,7 +668,7 @@ class PascalLanguageServer(SolidLanguageServer):
                 RuntimeDependency(
                     id="PascalLanguageServer",
                     description="Pascal Language Server for Linux (x64)",
-                    url=f"{cls.PASLS_RELEASES_URL}/pasls-x86_64-linux.tar.gz",
+                    url=f"{releases_url}/pasls-x86_64-linux.tar.gz",
                     platform_id="linux-x64",
                     archive_type="gztar",
                     binary_name="pasls",
@@ -679,7 +677,7 @@ class PascalLanguageServer(SolidLanguageServer):
                 RuntimeDependency(
                     id="PascalLanguageServer",
                     description="Pascal Language Server for Linux (arm64)",
-                    url=f"{cls.PASLS_RELEASES_URL}/pasls-aarch64-linux.tar.gz",
+                    url=f"{releases_url}/pasls-aarch64-linux.tar.gz",
                     platform_id="linux-arm64",
                     archive_type="gztar",
                     binary_name="pasls",
@@ -688,7 +686,7 @@ class PascalLanguageServer(SolidLanguageServer):
                 RuntimeDependency(
                     id="PascalLanguageServer",
                     description="Pascal Language Server for macOS (x64)",
-                    url=f"{cls.PASLS_RELEASES_URL}/pasls-x86_64-darwin.zip",
+                    url=f"{releases_url}/pasls-x86_64-darwin.zip",
                     platform_id="osx-x64",
                     archive_type="zip",
                     binary_name="pasls",
@@ -697,7 +695,7 @@ class PascalLanguageServer(SolidLanguageServer):
                 RuntimeDependency(
                     id="PascalLanguageServer",
                     description="Pascal Language Server for macOS (arm64)",
-                    url=f"{cls.PASLS_RELEASES_URL}/pasls-aarch64-darwin.zip",
+                    url=f"{releases_url}/pasls-aarch64-darwin.zip",
                     platform_id="osx-arm64",
                     archive_type="zip",
                     binary_name="pasls",
@@ -706,7 +704,7 @@ class PascalLanguageServer(SolidLanguageServer):
                 RuntimeDependency(
                     id="PascalLanguageServer",
                     description="Pascal Language Server for Windows (x64)",
-                    url=f"{cls.PASLS_RELEASES_URL}/pasls-x86_64-win64.zip",
+                    url=f"{releases_url}/pasls-x86_64-win64.zip",
                     platform_id="win-x64",
                     archive_type="zip",
                     binary_name="pasls.exe",
@@ -726,12 +724,12 @@ class PascalLanguageServer(SolidLanguageServer):
             # First install
             log.info("pasls not found, will download...")
             need_download = True
-            latest_version = cls._get_latest_version()
-            checksums = cls._get_checksums()
+            latest_version = cls._get_latest_version(api_url=api_url)
+            checksums = cls._get_checksums(releases_url=releases_url)
         elif cls._should_check_update(pasls_dir):
             # Check for updates
             log.debug("Checking for pasls updates...")
-            latest_version = cls._get_latest_version()
+            latest_version = cls._get_latest_version(api_url=api_url)
             local_version = cls._get_local_version(pasls_dir)
 
             if cls._is_newer_version(latest_version, local_version):
@@ -742,7 +740,7 @@ class PascalLanguageServer(SolidLanguageServer):
                     log.warning("Cannot update pasls: file is in use. Will retry next time.")
                 else:
                     need_download = True
-                    checksums = cls._get_checksums()
+                    checksums = cls._get_checksums(releases_url=releases_url)
             else:
                 log.debug(f"pasls is up to date: {local_version}")
 
@@ -774,7 +772,7 @@ class PascalLanguageServer(SolidLanguageServer):
             pass  # May fail on Windows, ignore
 
         log.info(f"Using pasls at: {pasls_executable_path}")
-        return quote_windows_path(pasls_executable_path)
+        return [pasls_executable_path]
 
     def _create_base_initialize_params(self) -> dict:
         """
@@ -944,6 +942,7 @@ class PascalLanguageServer(SolidLanguageServer):
         else:
             log.info("Pascal server initialization complete")
 
+    @override
     def is_ignored_dirname(self, dirname: str) -> bool:
         """
         Check if a directory should be ignored for Pascal projects.
@@ -960,4 +959,4 @@ class PascalLanguageServer(SolidLanguageServer):
             ".hg",
             "node_modules",
         }
-        return dirname.lower() in ignored_dirs
+        return super().is_ignored_dirname(dirname) or dirname.lower() in ignored_dirs

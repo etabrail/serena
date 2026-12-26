@@ -83,38 +83,36 @@ class OmniSharp(SolidLanguageServer):
             log.error("No *.sln file found in repository")
             raise SolidLSPException("No SLN file found in repository")
 
-        cmd = " ".join(
-            [
-                omnisharp_executable_path,
-                "-lsp",
-                "--encoding",
-                "ascii",
-                "-z",
-                "-s",
-                f'"{slnfilename}"',
-                "--hostPID",
-                str(os.getpid()),
-                "DotNet:enablePackageRestore=false",
-                "--loglevel",
-                "trace",
-                "--plugin",
-                dll_path,
-                "FileOptions:SystemExcludeSearchPatterns:0=**/.git",
-                "FileOptions:SystemExcludeSearchPatterns:1=**/.svn",
-                "FileOptions:SystemExcludeSearchPatterns:2=**/.hg",
-                "FileOptions:SystemExcludeSearchPatterns:3=**/CVS",
-                "FileOptions:SystemExcludeSearchPatterns:4=**/.DS_Store",
-                "FileOptions:SystemExcludeSearchPatterns:5=**/Thumbs.db",
-                "RoslynExtensionsOptions:EnableAnalyzersSupport=true",
-                "FormattingOptions:EnableEditorConfigSupport=true",
-                "RoslynExtensionsOptions:EnableImportCompletion=true",
-                "Sdk:IncludePrereleases=true",
-                "RoslynExtensionsOptions:AnalyzeOpenDocumentsOnly=true",
-                "formattingOptions:useTabs=false",
-                "formattingOptions:tabSize=4",
-                "formattingOptions:indentationSize=4",
-            ]
-        )
+        cmd = [
+            omnisharp_executable_path,
+            "-lsp",
+            "--encoding",
+            "ascii",
+            "-z",
+            "-s",
+            slnfilename,
+            "--hostPID",
+            str(os.getpid()),
+            "DotNet:enablePackageRestore=false",
+            "--loglevel",
+            "trace",
+            "--plugin",
+            dll_path,
+            "FileOptions:SystemExcludeSearchPatterns:0=**/.git",
+            "FileOptions:SystemExcludeSearchPatterns:1=**/.svn",
+            "FileOptions:SystemExcludeSearchPatterns:2=**/.hg",
+            "FileOptions:SystemExcludeSearchPatterns:3=**/CVS",
+            "FileOptions:SystemExcludeSearchPatterns:4=**/.DS_Store",
+            "FileOptions:SystemExcludeSearchPatterns:5=**/Thumbs.db",
+            "RoslynExtensionsOptions:EnableAnalyzersSupport=true",
+            "FormattingOptions:EnableEditorConfigSupport=true",
+            "RoslynExtensionsOptions:EnableImportCompletion=true",
+            "Sdk:IncludePrereleases=true",
+            "RoslynExtensionsOptions:AnalyzeOpenDocumentsOnly=true",
+            "formattingOptions:useTabs=false",
+            "formattingOptions:tabSize=4",
+            "formattingOptions:indentationSize=4",
+        ]
         super().__init__(config, repository_root_path, ProcessLaunchInfo(cmd=cmd, cwd=repository_root_path), "csharp", solidlsp_settings)
 
         self.server_ready = threading.Event()
@@ -205,8 +203,9 @@ class OmniSharp(SolidLanguageServer):
         # legacy unversioned dir reserved for INITIAL; every other version goes into a versioned subdir
         omnisharp_dirname = "OmniSharp" if omnisharp_version == INITIAL_OMNISHARP_VERSION else f"OmniSharp-{omnisharp_version}"
         omnisharp_ls_dir = os.path.join(cls.ls_resources_dir(solidlsp_settings), omnisharp_dirname)
-        if not os.path.exists(omnisharp_ls_dir):
-            os.makedirs(omnisharp_ls_dir)
+        omnisharp_executable_path = os.path.join(omnisharp_ls_dir, runtime_dependencies["OmniSharp"]["binaryName"])
+        if not os.path.exists(omnisharp_executable_path):
+            os.makedirs(omnisharp_ls_dir, exist_ok=True)
             FileUtils.download_and_extract_archive_verified(
                 runtime_dependencies["OmniSharp"]["url"],
                 omnisharp_ls_dir,
@@ -214,7 +213,6 @@ class OmniSharp(SolidLanguageServer):
                 expected_sha256=runtime_dependencies["OmniSharp"].get("integrity"),
                 allowed_hosts=OMNISHARP_ALLOWED_HOSTS,
             )
-        omnisharp_executable_path = os.path.join(omnisharp_ls_dir, runtime_dependencies["OmniSharp"]["binaryName"])
         assert os.path.exists(omnisharp_executable_path)
         os.chmod(omnisharp_executable_path, 0o755)
 
@@ -222,8 +220,9 @@ class OmniSharp(SolidLanguageServer):
             "RazorOmnisharp" if razor_omnisharp_version == INITIAL_RAZOR_OMNISHARP_VERSION else f"RazorOmnisharp-{razor_omnisharp_version}"
         )
         razor_omnisharp_ls_dir = os.path.join(cls.ls_resources_dir(solidlsp_settings), razor_dirname)
-        if not os.path.exists(razor_omnisharp_ls_dir):
-            os.makedirs(razor_omnisharp_ls_dir)
+        razor_omnisharp_dll_path = os.path.join(razor_omnisharp_ls_dir, runtime_dependencies["RazorOmnisharp"]["dll_path"])
+        if not os.path.exists(razor_omnisharp_dll_path):
+            os.makedirs(razor_omnisharp_ls_dir, exist_ok=True)
             FileUtils.download_and_extract_archive_verified(
                 runtime_dependencies["RazorOmnisharp"]["url"],
                 razor_omnisharp_ls_dir,
@@ -231,7 +230,6 @@ class OmniSharp(SolidLanguageServer):
                 expected_sha256=runtime_dependencies["RazorOmnisharp"].get("integrity"),
                 allowed_hosts=OMNISHARP_ALLOWED_HOSTS,
             )
-        razor_omnisharp_dll_path = os.path.join(razor_omnisharp_ls_dir, runtime_dependencies["RazorOmnisharp"]["dll_path"])
         assert os.path.exists(razor_omnisharp_dll_path)
 
         return omnisharp_executable_path, razor_omnisharp_dll_path

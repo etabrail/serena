@@ -46,7 +46,7 @@ class RegalLanguageServer(SolidLanguageServer):
         super().__init__(
             config,
             repository_root_path,
-            ProcessLaunchInfo(cmd=f"{regal_executable_path} language-server", cwd=repository_root_path),
+            ProcessLaunchInfo(cmd=[regal_executable_path, "language-server"], cwd=repository_root_path),
             "rego",
             solidlsp_settings,
         )

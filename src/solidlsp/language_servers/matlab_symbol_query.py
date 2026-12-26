@@ -617,13 +617,14 @@ class MatlabSymbolQuery:
                     continue
 
             rel_path, outside_repository = self._repo_relative_path(canonical_path)
-            if rel_path is None:
-                dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=canonical_path, reason="outside_repository"))
-                continue
-
             if self._query.scope_kind == "workspace" and outside_repository:
                 dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=canonical_path, reason="outside_repository"))
                 continue
+
+            if rel_path is None:
+                # Cross-drive external workspace folder on a non-workspace query scope: fall back to
+                # the canonical absolute path (matching SolidLanguageServer._normalize_workspace_abs_path).
+                rel_path = canonical_path
 
             if not outside_repository:
                 if ls.is_ignored_path(rel_path, check_path_for_ignored_dirnames=True):

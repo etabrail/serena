@@ -791,7 +791,10 @@ class SerenaDashboardAPI:
             if project is None:
                 raise ValueError("No active project")
 
-            return project.memory_manager.move_memory(request_rename_memory.old_name, request_rename_memory.new_name, is_tool_context=False)
+            renaming_message, _ = project.memory_manager.rename_memory_and_propagate_references(
+                request_rename_memory.old_name, request_rename_memory.new_name, is_tool_context=False
+            )
+            return renaming_message
 
         return self._agent.execute_task(run, logged=True, name="RenameMemory")
 
@@ -861,7 +864,7 @@ class SerenaDashboardAPI:
                 rewritten = self._rewrite_yaml_auth_secret(
                     content_to_write,
                     real_secret,
-                    set_if_missing=("auth_secret" in parsed or parsed.get("auth_secret") == self._REDACTED_AUTH_SECRET),
+                    set_if_missing=True,
                 )
                 if rewritten is not None:
                     content_to_write = rewritten

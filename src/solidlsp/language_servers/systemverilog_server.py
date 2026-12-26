@@ -60,7 +60,9 @@ class SystemVerilogLanguageServer(SolidLanguageServer):
                 return system_verible
 
             # 2. Not found in PATH, try to download
-            verible_version = self._custom_settings.get("verible_version", "v0.0-4051-g9fdb4057")
+            default_verible_version = "v0.0-4051-g9fdb4057"
+            verible_version = self._custom_settings.get("verible_version", default_verible_version)
+            is_default_version = verible_version == default_verible_version
             base_url = f"https://github.com/chipsalliance/verible/releases/download/{verible_version}"
 
             deps = RuntimeDependencyCollection(
@@ -72,7 +74,7 @@ class SystemVerilogLanguageServer(SolidLanguageServer):
                         platform_id="linux-x64",
                         archive_type="gztar",
                         binary_name=f"verible-{verible_version}/bin/verible-verilog-ls",
-                        sha256="f52e5920ef63f70620a6086e09dea8bd778147cd7a9ff827bb7de5d6316b1754",
+                        sha256="f52e5920ef63f70620a6086e09dea8bd778147cd7a9ff827bb7de5d6316b1754" if is_default_version else None,
                         allowed_hosts=VERIBLE_ALLOWED_HOSTS,
                     ),
                     RuntimeDependency(
@@ -82,7 +84,7 @@ class SystemVerilogLanguageServer(SolidLanguageServer):
                         platform_id="linux-arm64",
                         archive_type="gztar",
                         binary_name=f"verible-{verible_version}/bin/verible-verilog-ls",
-                        sha256="30dd9c6f6e0f4840d6ba0c9e81ea2774a50b5a1a523a855245f9a9b4beb6b58b",
+                        sha256="30dd9c6f6e0f4840d6ba0c9e81ea2774a50b5a1a523a855245f9a9b4beb6b58b" if is_default_version else None,
                         allowed_hosts=VERIBLE_ALLOWED_HOSTS,
                     ),
                     RuntimeDependency(
@@ -92,7 +94,7 @@ class SystemVerilogLanguageServer(SolidLanguageServer):
                         platform_id="osx-x64",
                         archive_type="gztar",
                         binary_name=f"verible-{verible_version}/bin/verible-verilog-ls",
-                        sha256="9ef92e9ad345285dd593763e10ca61c8532fcf47bbb6cf4448f9a9423882d662",
+                        sha256="9ef92e9ad345285dd593763e10ca61c8532fcf47bbb6cf4448f9a9423882d662" if is_default_version else None,
                         allowed_hosts=VERIBLE_ALLOWED_HOSTS,
                     ),
                     RuntimeDependency(
@@ -102,7 +104,7 @@ class SystemVerilogLanguageServer(SolidLanguageServer):
                         platform_id="osx-arm64",
                         archive_type="gztar",
                         binary_name=f"verible-{verible_version}/bin/verible-verilog-ls",
-                        sha256="9ef92e9ad345285dd593763e10ca61c8532fcf47bbb6cf4448f9a9423882d662",
+                        sha256="9ef92e9ad345285dd593763e10ca61c8532fcf47bbb6cf4448f9a9423882d662" if is_default_version else None,
                         allowed_hosts=VERIBLE_ALLOWED_HOSTS,
                     ),
                     RuntimeDependency(
@@ -112,7 +114,7 @@ class SystemVerilogLanguageServer(SolidLanguageServer):
                         platform_id="win-x64",
                         archive_type="zip",
                         binary_name=f"verible-{verible_version}/bin/verible-verilog-ls.exe",
-                        sha256="729aa244036da4a4f87bc026d33555456fc7f7be79778d983ebe9c893f4a0ca3",
+                        sha256="729aa244036da4a4f87bc026d33555456fc7f7be79778d983ebe9c893f4a0ca3" if is_default_version else None,
                         allowed_hosts=VERIBLE_ALLOWED_HOSTS,
                     ),
                 ]

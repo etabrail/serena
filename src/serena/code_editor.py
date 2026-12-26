@@ -177,7 +177,7 @@ class CodeEditor(Generic[TSymbol], ABC):
             try:
                 yield edited_file
             except BaseException:
-                if edited_file.get_contents() != original_contents:
+                if edited_file.get_contents() != original_contents or (not was_dirty_on_entry and self._is_edited_file_dirty(edited_file)):
                     self._discard_edited_file_changes(edited_file, original_contents, was_dirty_on_entry=was_dirty_on_entry)
                 raise
             if edited_file.get_contents() != original_contents:
@@ -579,8 +579,19 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         lang_server.mark_file_buffer_saved(edited_file.relative_path)
         lang_server.invalidate_caches_for_paths([abs_path])
         ls_manager = getattr(self.project, "language_server_manager", None)
-        if ls_manager is not None and hasattr(ls_manager, "send_project_file_events"):
-            ls_manager.send_project_file_events([LanguageServerFileChangeEvent(edited_file.relative_path, FileChangeType.Changed)])
+        if ls_manager is not None:
+            if hasattr(ls_manager, "iter_running_language_servers"):
+                for other_ls in ls_manager.iter_running_language_servers():
+                    if other_ls is lang_server:
+                        continue
+                    try:
+                        other_ls.resync_open_buffer_for_path(abs_path, force=True)
+                    except TypeError:
+                        other_ls.resync_open_buffer_for_path(abs_path)
+                    except Exception:
+                        log.debug("Failed to resync sibling open buffer for %s", abs_path, exc_info=True)
+            if hasattr(ls_manager, "send_project_file_events"):
+                ls_manager.send_project_file_events([LanguageServerFileChangeEvent(edited_file.relative_path, FileChangeType.Changed)])
 
     @contextmanager
     def _open_file_context(self, relative_path: str) -> Iterator["CodeEditor.EditedFile"]:
@@ -639,7 +650,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             try:
                 yield self._PreparedSymbolEdit(edited_file=edited_file, verified_view=verified_view)
             except BaseException:
-                if edited_file.get_contents() != original_contents:
+                if edited_file.get_contents() != original_contents or (not was_dirty_on_entry and self._is_edited_file_dirty(edited_file)):
                     self._discard_edited_file_changes(edited_file, original_contents, was_dirty_on_entry=was_dirty_on_entry)
                 raise
             if edited_file.get_contents() != original_contents:
@@ -2828,13 +2839,12 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 self._assert_not_ignored_in_project(op.old_abs_path, is_file=old_is_file)
                 self._assert_not_ignored_in_project(op.new_abs_path, is_file=old_is_file)
 
-        strip_bom_policy = bool(
-            lang_server.strips_utf8_bom_in_document_positions() if hasattr(lang_server, "strips_utf8_bom_in_document_positions") else False
-        )
+        # Standard LSP textDocument/codeAction edits are addressed against the open TextDocument
+        # coordinates sent via didOpen (which retains a leading U+FEFF under plain utf-8).
         sim = self._simulate_workspace_edit_ops(
             ops,
             allowed_roots,
-            strip_bom_policy=strip_bom_policy,
+            strip_bom_policy=False,
             preserve_uniform_eol=True,
         )
         # Re-verify every materialized source & destination path (catches recursive directory deletes/renames)

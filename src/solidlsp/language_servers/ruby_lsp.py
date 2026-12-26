@@ -52,6 +52,8 @@ class RubyLsp(SolidLanguageServer):
         # Set timeout for ruby-lsp requests - ruby-lsp is fast
         self.set_request_timeout(30.0)  # 30 seconds for initialization and requests
 
+    _IGNORED_SUBPATHS = frozenset({"public/packs", "public/webpack", "public/assets"})
+
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
         """Override to ignore Ruby-specific directories that cause performance issues."""
@@ -65,12 +67,31 @@ class RubyLsp(SolidLanguageServer):
             "doc",  # Generated documentation
             "node_modules",  # Node modules (for Rails with JS)
             "storage",  # Active Storage files (Rails)
-            "public/packs",  # Webpacker output
-            "public/webpack",  # Webpack output
-            "public/assets",  # Rails compiled assets
             ".ruby-lsp",
         ]
         return super().is_ignored_dirname(dirname) or dirname in ruby_ignored_dirs
+
+    @override
+    def is_ignored_path(
+        self,
+        relative_path: str,
+        ignore_unsupported_files: bool = True,
+        dir_entry: os.DirEntry | None = None,
+        check_path_for_ignored_dirnames: bool = True,
+        root_path: str | None = None,
+    ) -> bool:
+        norm_rel = relative_path.replace("\\", "/").lstrip("./")
+        norm_cmp = norm_rel.lower() if os.name == "nt" else norm_rel
+        for subpath in self._IGNORED_SUBPATHS:
+            if norm_cmp == subpath or norm_cmp.startswith(f"{subpath}/") or f"/{subpath}/" in norm_cmp or norm_cmp.endswith(f"/{subpath}"):
+                return True
+        return super().is_ignored_path(
+            relative_path,
+            ignore_unsupported_files=ignore_unsupported_files,
+            dir_entry=dir_entry,
+            check_path_for_ignored_dirnames=check_path_for_ignored_dirnames,
+            root_path=root_path,
+        )
 
     @override
     def _get_wait_time_for_cross_file_referencing(self) -> float:

@@ -109,18 +109,19 @@ def parse_h2_lock_file(lock_path: Path) -> MetalsLockInfo | None:
     if pid_match:
         pid = int(pid_match.group(1))
 
-    # Check if the process is still alive
+    # Check if the process is still alive (only mark stale when confirmed dead)
     is_stale = False
     if pid is not None:
-        is_stale = not is_metals_process_alive(pid)
+        alive = _check_metals_process_alive(pid)
+        is_stale = alive is False
     elif port is not None:
         # If we have a port but no PID, try to find a Metals process using that port
-        is_stale = not _is_port_in_use_by_metals(port)
+        port_active = _is_port_in_use_by_metals(port)
+        is_stale = port_active is False
     else:
-        # Can't determine - assume stale if lock exists but we can't parse it
-        # and no Metals processes are running for this project
+        # Unparsable lock file: treat conservatively as non-stale so active databases are never corrupted
         log.debug(f"Could not parse PID or port from lock file: {lock_path}")
-        is_stale = True  # Conservative: treat unparsable as stale
+        is_stale = False
 
     return MetalsLockInfo(
         pid=pid,
@@ -129,6 +130,27 @@ def parse_h2_lock_file(lock_path: Path) -> MetalsLockInfo | None:
         is_stale=is_stale,
         raw_content=content[:200],  # Truncate for logging
     )
+
+
+def _check_metals_process_alive(pid: int) -> bool | None:
+    """Return True if pid is a live Metals process, False if confirmed dead/non-Metals, or None if indeterminate."""
+    try:
+        import psutil
+
+        proc = psutil.Process(pid)
+        if not proc.is_running():
+            return False
+
+        cmdline = " ".join(proc.cmdline()).lower()
+        return _is_metals_cmdline(cmdline)
+    except (psutil.NoSuchProcess, psutil.ZombieProcess):
+        return False
+    except (psutil.AccessDenied, OSError) as e:
+        log.debug(f"Cannot verify process {pid} due to permissions/OS error: {e}")
+        return None
+    except Exception as e:
+        log.debug(f"Error checking process {pid}: {e}")
+        return None
 
 
 def is_metals_process_alive(pid: int) -> bool:
@@ -142,22 +164,7 @@ def is_metals_process_alive(pid: int) -> bool:
         True if the process exists and appears to be a Metals LSP server.
 
     """
-    try:
-        import psutil
-
-        proc = psutil.Process(pid)
-        if not proc.is_running():
-            return False
-
-        # Check if this is actually a Metals process
-        cmdline = " ".join(proc.cmdline()).lower()
-        return _is_metals_cmdline(cmdline)
-
-    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-        return False
-    except Exception as e:
-        log.debug(f"Error checking process {pid}: {e}")
-        return False
+    return _check_metals_process_alive(pid) is True
 
 
 def _is_metals_cmdline(cmdline: str) -> bool:
@@ -177,25 +184,38 @@ def _is_metals_cmdline(cmdline: str) -> bool:
     )
 
 
-def _is_port_in_use_by_metals(port: int) -> bool:
-    """Check if the given port is in use by a Metals process."""
+def _is_port_in_use_by_metals(port: int) -> bool | None:
+    """Return True if port is held by Metals, False if confirmed unused, or None if indeterminate."""
+    import socket
+
     try:
         import psutil
 
+        had_indeterminate_listener = False
         for conn in psutil.net_connections(kind="tcp"):
             if conn.laddr.port == port and conn.status == "LISTEN":
+                if conn.pid is None:
+                    had_indeterminate_listener = True
+                    continue
                 try:
                     proc = psutil.Process(conn.pid)
                     cmdline = " ".join(proc.cmdline()).lower()
                     if _is_metals_cmdline(cmdline):
                         return True
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                except psutil.NoSuchProcess:
                     pass
-        return False
+                except (psutil.AccessDenied, OSError):
+                    had_indeterminate_listener = True
+        return None if had_indeterminate_listener else False
     except (psutil.AccessDenied, OSError) as e:
-        # On some systems, net_connections requires elevated privileges
-        log.debug(f"Could not check port {port}: {e}")
-        return False
+        # On restricted systems (e.g. non-root macOS), probe loopback directly: a live listener confirms
+        # active use, while inability to inspect connections remains indeterminate (never auto-delete).
+        log.debug(f"Could not inspect TCP connections for port {port}: {e}")
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return True
+        except OSError:
+            return None
 
 
 def check_metals_db_status(project_path: Path) -> tuple[MetalsDbStatus, MetalsLockInfo | None]:

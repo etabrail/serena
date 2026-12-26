@@ -11,6 +11,7 @@ from serena.tools import ListQueryableProjectsTool, QueryProjectTool
 
 from ..external_project import ExternalProjectExecution
 from ..facade import FacadeApi, facade_method
+from ..repl import SerenaRepl, SerenaReplEntrypoint
 from ..representable import JsonObject, JsonObjectRenderer
 
 if TYPE_CHECKING:
@@ -24,20 +25,39 @@ class ExternalProjectContextManager:
     executed in the project's server. Contexts cannot be nested.
     """
 
-    def __init__(self, agent: "SerenaAgent", project_name_or_root: str, read_only: bool) -> None:
+    def __init__(
+        self,
+        agent: "SerenaAgent",
+        project_name_or_root: str,
+        read_only: bool,
+        entrypoint: SerenaReplEntrypoint | None = None,
+    ) -> None:
         """
         :param agent: the agent
         :param project_name_or_root: the name (or root path) of the registered external project
         :param read_only: whether the context is read-only
+        :param entrypoint: optional explicit REPL entrypoint to bind the external project on
         """
         self._agent = agent
         self._project_name_or_root = project_name_or_root
         self._active_project_context = None
-        self._entrypoint = None
+        self._explicit_entrypoint = entrypoint
+        self._entrypoint: SerenaReplEntrypoint | None = None
         self._read_only = read_only
 
+    def _resolve_entrypoint(self) -> SerenaReplEntrypoint:
+        if self._explicit_entrypoint is not None:
+            return self._explicit_entrypoint
+        active_entrypoint = SerenaRepl.get_current_entrypoint()
+        if active_entrypoint is not None:
+            return active_entrypoint
+        primary_entrypoint = self._agent.get_primary_repl_entrypoint()
+        if primary_entrypoint is not None:
+            return primary_entrypoint
+        return self._agent.get_repl().entrypoint
+
     def __enter__(self) -> None:
-        entrypoint = self._agent.get_repl().entrypoint
+        entrypoint = self._resolve_entrypoint()
         if entrypoint.get_external_project_() is not None:
             raise ValueError("External project contexts cannot be nested")
 

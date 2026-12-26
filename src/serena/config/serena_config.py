@@ -1355,7 +1355,12 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
             if existing.matches_root_path(str(registered_project.project_root)):
                 return
         self.projects.append(registered_project)
-        self._persist_projects()
+        try:
+            self._persist_projects()
+        except BaseException:
+            if registered_project in self.projects:
+                self.projects.remove(registered_project)
+            raise
 
     def remove_registered_project(self, registered_project: RegisteredProject) -> None:
         """
@@ -1369,8 +1374,13 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
         :param registered_project: the project to remove, which must be an element of :attr:`projects`
         """
-        self.projects.remove(registered_project)
-        self._persist_projects()
+        idx = self.projects.index(registered_project)
+        del self.projects[idx]
+        try:
+            self._persist_projects()
+        except BaseException:
+            self.projects.insert(idx, registered_project)
+            raise
 
     def add_project_from_path(self, project_root: Path | str, asynchronous_autogen: bool = False) -> "Project":
         """
@@ -1411,13 +1421,21 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
     def remove_project(self, project_name: str) -> None:
         # find the index of the project with the desired name and remove it
+        removed_idx: int | None = None
+        removed_project: RegisteredProject | None = None
         for i, project in enumerate(list(self.projects)):
             if project.project_name == project_name:
-                del self.projects[i]
+                removed_idx = i
+                removed_project = self.projects.pop(i)
                 break
         else:
             raise ValueError(f"Project '{project_name}' not found in Serena configuration; valid project names: {self.project_names}")
-        self._persist_projects()
+        try:
+            self._persist_projects()
+        except BaseException:
+            if removed_idx is not None and removed_project is not None:
+                self.projects.insert(removed_idx, removed_project)
+            raise
 
     def is_dashboard_opened_on_launch(self) -> bool:
         """

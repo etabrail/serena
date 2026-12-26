@@ -27,6 +27,7 @@ from solidlsp import ls_types
 from solidlsp.dependency_provider import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath
 from solidlsp.ls import DocumentSymbols, LSPFileBuffer, SolidLanguageServer, SymbolBodyFactory
 from solidlsp.ls_config import LanguageServerConfig
+from solidlsp.ls_utils import TextUtils
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.subprocess_util import subprocess_run
 
@@ -225,13 +226,13 @@ class NixLanguageServer(SolidLanguageServer):
             return symbol
 
         line = lines[end_line]
+        cp_end_char = TextUtils.utf16_col_to_codepoint_col(line, end_char)
 
-        # Check if there's a semicolon immediately after the current range end. The column is used as a string
-        # index, as Serena's symbol bodies and editor use it; converted from UTF-16 here alone, a write-back of a
-        # body after an astral character would delete the character after the semicolon.
-        if end_char < len(line) and line[end_char] == ";":
+        # Check if there's a semicolon immediately after the current range end.
+        if cp_end_char < len(line) and line[cp_end_char] == ";":
+            new_utf16_end = TextUtils.codepoint_col_to_utf16_col(line, cp_end_char + 1)
             # Extend range to include the semicolon
-            new_range = {"start": range_info["start"], "end": {"line": end_line, "character": end_char + 1}}
+            new_range = {"start": range_info["start"], "end": {"line": end_line, "character": new_utf16_end}}
 
             # Create modified symbol with extended range. The body the parent computed covers the old
             # range; left in place, find_symbol would show it without the semicolon while
@@ -253,7 +254,7 @@ class NixLanguageServer(SolidLanguageServer):
 
     @override
     def _document_symbols_cache_fingerprint(self) -> Hashable | None:
-        build_document_symbols_version = 4
+        build_document_symbols_version = 5
         return build_document_symbols_version
 
     @override

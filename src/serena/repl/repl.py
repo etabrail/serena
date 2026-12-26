@@ -8,6 +8,7 @@ import ast
 import logging
 import re
 import traceback
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
     from ..tools.tools_base import Tool
 
 log = logging.getLogger(__name__)
+_CURRENT_REPL_ENTRYPOINT: ContextVar["SerenaReplEntrypoint | None"] = ContextVar("_CURRENT_REPL_ENTRYPOINT", default=None)
 
 
 class FacadeAvailabilityInfo:
@@ -332,6 +334,13 @@ class SerenaRepl:
             return "\n".join(cls._represent(item) for item in obj)
         return str(obj)
 
+    @classmethod
+    def get_current_entrypoint(cls) -> SerenaReplEntrypoint | None:
+        """
+        :return: the REPL entrypoint currently executing code in this context, if any
+        """
+        return _CURRENT_REPL_ENTRYPOINT.get()
+
     def execute(self, code: str, session: SerenaSession | None = None) -> str:
         """
         Executes the given code and renders its result.
@@ -344,11 +353,13 @@ class SerenaRepl:
         """
         namespace = session.repl_namespace if session is not None else {}
         self._entrypoint.set_current_session_(session, namespace)
+        entrypoint_token = _CURRENT_REPL_ENTRYPOINT.set(self._entrypoint)
         try:
             result = self._run(code, namespace)
         except (Exception, SystemExit) as e:
             return self._format_error(e, code)
         finally:
+            _CURRENT_REPL_ENTRYPOINT.reset(entrypoint_token)
             self._entrypoint.set_current_session_(None, None)
         return self._represent(result)
 

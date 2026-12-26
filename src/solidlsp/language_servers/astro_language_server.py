@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import logging
 import os
-import pathlib
 import shutil
 from collections.abc import Sequence
 from typing import Any
@@ -41,7 +40,7 @@ from solidlsp.ls import (
 )
 from solidlsp.ls_config import FilenameMatcher, LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.lsp_protocol_handler.lsp_types import CallHierarchyItem
+from solidlsp.lsp_protocol_handler.lsp_types import CallHierarchyItem, DocumentSymbol, SymbolInformation
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
@@ -321,15 +320,26 @@ class AstroLanguageServer(SolidLanguageServer):
         return os.path.join(self._get_install_dir(), "node_modules", "@astrojs", "ts-plugin")
 
     def _find_all_astro_files(self) -> list[str]:
-        astro_files = []
-        repo = pathlib.Path(self.repo_path)
-        for astro_file in repo.rglob("*.astro"):
-            try:
-                relative = str(astro_file.relative_to(repo))
-                if "node_modules" not in relative and not relative.startswith(".") and astro_file.is_file():
-                    astro_files.append(relative)
-            except Exception as exc:
-                log.debug("Error processing astro file %s: %s", astro_file, exc)
+        astro_files: list[str] = []
+        repo_root = os.path.abspath(self.repo_path)
+        for root, dirs, files in os.walk(repo_root):
+            dirs[:] = [
+                d
+                for d in dirs
+                if not d.startswith(".") and not self.is_ignored_dirname(d) and not (os.name == "nt" and self.is_ignored_dirname(d.lower()))
+            ]
+            for fname in files:
+                if not fname.lower().endswith(".astro"):
+                    continue
+                full_path = os.path.join(root, fname)
+                if not os.path.isfile(full_path):
+                    continue
+                try:
+                    relative = os.path.relpath(full_path, repo_root)
+                    if not self.is_ignored_path(relative):
+                        astro_files.append(relative)
+                except Exception as exc:
+                    log.debug("Error processing astro file %s: %s", full_path, exc)
         return astro_files
 
     def _get_companion_indexing_timeout(self) -> float:
@@ -629,11 +639,47 @@ class AstroLanguageServer(SolidLanguageServer):
                 return self._ts_server.request_definition(relative_file_path, line, column)
         return super().request_definition(relative_file_path, line, column)
 
+    @staticmethod
+    def _request_companion_raw_document_symbols(
+        companion: SolidLanguageServer,
+        relative_file_path: str,
+        file_data: LSPFileBuffer | None,
+    ) -> list[SymbolInformation] | list[DocumentSymbol] | None:
+        with companion.open_file(relative_file_path) as companion_fb:
+            if file_data is not None and file_data._is_dirty_in_memory:
+                dirty_contents = file_data.contents
+                if companion_fb.contents != dirty_contents:
+                    was_dirty = companion_fb._is_dirty_in_memory
+                    prev_contents = companion_fb.contents
+                    companion.set_file_buffer_contents(relative_file_path, dirty_contents)
+                    try:
+                        return companion._request_raw_document_symbols(relative_file_path, file_data=companion_fb)
+                    finally:
+                        if was_dirty:
+                            companion.set_file_buffer_contents(relative_file_path, prev_contents)
+                        else:
+                            companion.reload_file_buffer_from_disk(relative_file_path)
+            return companion._request_raw_document_symbols(relative_file_path, file_data=companion_fb)
+
     @override
-    def request_document_symbols(self, relative_file_path: str, file_buffer: LSPFileBuffer | None = None) -> DocumentSymbols:
+    def _request_raw_document_symbols(
+        self, relative_file_path: str, file_data: LSPFileBuffer | None
+    ) -> list[SymbolInformation] | list[DocumentSymbol] | None:
         if _is_ts_file(relative_file_path) and self._ts_server is not None:
-            return self._ts_server.request_document_symbols(relative_file_path)
-        return super().request_document_symbols(relative_file_path, file_buffer)
+            return self._request_companion_raw_document_symbols(self._ts_server, relative_file_path, file_data)
+        return super()._request_raw_document_symbols(relative_file_path, file_data)
+
+    @override
+    def _document_symbols_cache_fingerprint(self) -> int:
+        return 2
+
+    @override
+    def _build_document_symbols_from_raw_symbols(self, relative_file_path: str, file_buffer: LSPFileBuffer) -> DocumentSymbols:
+        document_symbols = super()._build_document_symbols_from_raw_symbols(relative_file_path, file_buffer=file_buffer)
+        if _is_ts_file(relative_file_path) and self._ts_server is not None and document_symbols.root_symbols:
+            with self._open_file_context(relative_file_path, file_buffer, open_in_ls=False) as file_data:
+                return self._ts_server._extend_ts_document_symbols(document_symbols, file_data)
+        return document_symbols
 
     @override
     def request_text_document_diagnostics(
@@ -820,6 +866,7 @@ class AstroLanguageServer(SolidLanguageServer):
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
         return super().is_ignored_dirname(dirname) or dirname in [
+            "node_modules",
             "dist",
             "build",
             "coverage",

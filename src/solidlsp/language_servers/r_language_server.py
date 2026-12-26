@@ -24,12 +24,15 @@ class RLanguageServer(SolidLanguageServer):
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
         # For R projects, ignore common directories
-        return super().is_ignored_dirname(dirname) or dirname in [
-            "renv",  # R environment management
-            "packrat",  # Legacy R package management
-            ".Rproj.user",  # RStudio project files
-            "vignettes",  # Package vignettes (often large)
-        ]
+        return super().is_ignored_dirname(dirname) or self._matches_dirname(
+            dirname,
+            [
+                "renv",  # R environment management
+                "packrat",  # Legacy R package management
+                ".Rproj.user",  # RStudio project files
+                "vignettes",  # Package vignettes (often large)
+            ],
+        )
 
     @staticmethod
     def _check_r_installation() -> None:

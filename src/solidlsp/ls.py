@@ -39,7 +39,7 @@ from solidlsp.dependency_provider import (
 from solidlsp.initialize_params import DefaultInitializeParamsBuilder, InitializeParamsBuilder
 from solidlsp.ls_config import FilenameMatcher, LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.ls_process import DEFAULT_LS_REQUEST_TIMEOUT, LanguageServerInterface, StdioLanguageServer
+from solidlsp.ls_process import DEFAULT_LS_REQUEST_TIMEOUT, LanguageServerInterface, StdioLanguageServer, TCPLanguageServer
 from solidlsp.ls_types import UnifiedSymbolInformation
 from solidlsp.ls_utils import FileUtils, PathUtils, TextUtils
 from solidlsp.lsp_protocol_handler import lsp_types
@@ -2652,7 +2652,13 @@ class SolidLanguageServer(ABC):
         matcher = getattr(self, "_source_fn_matcher", None)
         if matcher is not None:
             return matcher
-        return self.ls_id.get_source_fn_matcher()
+        ls_id = getattr(self, "ls_id", None)
+        if ls_id is None:
+            cfg = getattr(self, "config", None)
+            ls_id = getattr(cfg, "ls_id", None) if cfg is not None else None
+        if ls_id is None:
+            return FilenameMatcher("*")
+        return ls_id.get_source_fn_matcher()
 
     class ProjectEntry(ABC):
         @abstractmethod
@@ -3176,20 +3182,29 @@ class SolidLanguageServer(ABC):
                 assert fb.uri == uri
                 assert fb.ref_count >= 1
                 fb.ref_count += 1
+                buffer_uri = uri
             else:
-                version = 0
-                language_id = self._get_language_id_for_file(relative_file_path)
-                fb = LSPFileBuffer(
-                    abs_path=absolute_file_path,
-                    uri=uri,
-                    encoding=self._encoding,
-                    version=version,
-                    language_id=language_id,
-                    ref_count=1,
-                    language_server=self,
-                    open_in_ls=False,
-                )
-                self.open_file_buffers[uri] = fb
+                existing_fb = self._find_lexical_alias_buffer_locked(absolute_file_path)
+                if existing_fb is not None:
+                    fb = existing_fb
+                    assert fb.ref_count >= 1
+                    fb.ref_count += 1
+                    buffer_uri = fb.uri
+                else:
+                    version = 0
+                    language_id = self._get_language_id_for_file(relative_file_path)
+                    fb = LSPFileBuffer(
+                        abs_path=absolute_file_path,
+                        uri=uri,
+                        encoding=self._encoding,
+                        version=version,
+                        language_id=language_id,
+                        ref_count=1,
+                        language_server=self,
+                        open_in_ls=False,
+                    )
+                    self.open_file_buffers[uri] = fb
+                    buffer_uri = uri
 
             try:
                 if open_in_ls:
@@ -3197,8 +3212,8 @@ class SolidLanguageServer(ABC):
             except BaseException:
                 fb.ref_count -= 1
                 if fb.ref_count == 0:
-                    if self.open_file_buffers.get(uri) is fb:
-                        del self.open_file_buffers[uri]
+                    if self.open_file_buffers.get(buffer_uri) is fb:
+                        del self.open_file_buffers[buffer_uri]
                     fb.close()
                 raise
 
@@ -3211,8 +3226,8 @@ class SolidLanguageServer(ABC):
                     try:
                         fb.close()
                     finally:
-                        if self.open_file_buffers.get(uri) is fb:
-                            del self.open_file_buffers[uri]
+                        if self.open_file_buffers.get(buffer_uri) is fb:
+                            del self.open_file_buffers[buffer_uri]
 
     def find_open_buffer_for_path(self, abs_path: str) -> LSPFileBuffer | None:
         """
@@ -3305,6 +3320,14 @@ class SolidLanguageServer(ABC):
             change = sync.get("change")
             return change == 2
         return True
+
+    def _find_lexical_alias_buffer_locked(self, abs_path: Path | str) -> LSPFileBuffer | None:
+        """Return an open buffer whose lexical normalized path matches ``abs_path`` (e.g. case alias); caller holds ``res_lock``."""
+        target_lex = os.path.normcase(os.path.normpath(os.path.abspath(str(abs_path))))
+        for fb in self.open_file_buffers.values():
+            if fb.ref_count > 0 and os.path.normcase(os.path.normpath(os.path.abspath(fb.abs_path))) == target_lex:
+                return fb
+        return None
 
     def _find_open_buffers_for_path_locked(self, abs_path: Path | str) -> list[LSPFileBuffer]:
         """Return all open buffers matching ``abs_path`` across case/symlink identities; caller holds ``res_lock``."""
@@ -3512,10 +3535,14 @@ class SolidLanguageServer(ABC):
         uri = abs_path.as_uri()
         _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
         with res_lock:
-            assert uri in self.open_file_buffers
-            file_buffer = self.open_file_buffers[uri]
+            file_buffer = self.open_file_buffers.get(uri)
+            if file_buffer is None:
+                matched = self._find_open_buffers_for_path_locked(abs_path)
+                assert matched, f"File buffer not open for {uri}"
+                file_buffer = matched[0]
             self._apply_set_contents_to_buffer_locked(file_buffer, new_contents)
-        self._clear_published_diagnostics_for_uri(uri)
+            buffer_uri = file_buffer.uri
+        self._clear_published_diagnostics_for_uri(buffer_uri)
         for companion in self._iter_companion_servers():
             companion._sync_open_buffers_set_contents(abs_path, new_contents)
 
@@ -3545,8 +3572,11 @@ class SolidLanguageServer(ABC):
             be opened in the LS later by calling the `ensure_open_in_ls` method on the returned LSPFileBuffer.
         """
         if file_buffer is not None:
-            expected_uri = self._resolve_file_uri(relative_file_path)
-            assert file_buffer.uri == expected_uri, f"Inconsistency between provided {file_buffer.uri=} and {expected_uri=}"
+            expected_path = self._resolve_workspace_relative_path(relative_file_path)
+            expected_uri = expected_path.as_uri()
+            if file_buffer.uri != expected_uri:
+                same_path = bool(self._reservation_path_identities(file_buffer.abs_path) & self._reservation_path_identities(expected_path))
+                assert same_path, f"Inconsistency between provided {file_buffer.uri=} and {expected_uri=}"
             if open_in_ls:
                 self.ensure_buffer_open_in_ls(file_buffer)
             yield file_buffer
@@ -3582,10 +3612,14 @@ class SolidLanguageServer(ABC):
 
         with res_lock:
             # Ensure the file is open
-            assert uri in self.open_file_buffers
-            file_buffer = self.open_file_buffers[uri]
+            file_buffer = self.open_file_buffers.get(uri)
+            if file_buffer is None:
+                matched = self._find_open_buffers_for_path_locked(abs_path)
+                assert matched, f"File buffer not open for {uri}"
+                file_buffer = matched[0]
             new_l, new_c = self._apply_insert_to_buffer_locked(file_buffer, line, column, text_to_be_inserted)
-        self._clear_published_diagnostics_for_uri(uri)
+            buffer_uri = file_buffer.uri
+        self._clear_published_diagnostics_for_uri(buffer_uri)
         for companion in self._iter_companion_servers():
             companion._sync_open_buffers_insert(abs_path, line, column, text_to_be_inserted)
         return ls_types.Position(line=new_l, character=new_c)
@@ -3609,10 +3643,14 @@ class SolidLanguageServer(ABC):
 
         with res_lock:
             # Ensure the file is open
-            assert uri in self.open_file_buffers
-            file_buffer = self.open_file_buffers[uri]
+            file_buffer = self.open_file_buffers.get(uri)
+            if file_buffer is None:
+                matched = self._find_open_buffers_for_path_locked(abs_path)
+                assert matched, f"File buffer not open for {uri}"
+                file_buffer = matched[0]
             deleted_text = self._apply_delete_to_buffer_locked(file_buffer, start, end)
-        self._clear_published_diagnostics_for_uri(uri)
+            buffer_uri = file_buffer.uri
+        self._clear_published_diagnostics_for_uri(buffer_uri)
         for companion in self._iter_companion_servers():
             companion._sync_open_buffers_delete(abs_path, start, end)
         return deleted_text
@@ -3774,21 +3812,30 @@ class SolidLanguageServer(ABC):
             if self.skip_ignored_paths:
                 if cross_drive_workspace_root is not None:
                     ws_rel_path = str(pathlib.Path(abs_path).resolve().relative_to(cross_drive_workspace_root))
-                    if (
-                        "is_ignored_path" not in self.language_server.__dict__
-                        and type(self.language_server).is_ignored_path is SolidLanguageServer.is_ignored_path
-                    ):
-                        is_ignored = self.language_server.is_ignored_path(ws_rel_path, root_path=cross_drive_workspace_root)
-                    elif "is_ignored_path" in self.language_server.__dict__:
+                    if "is_ignored_path" in self.language_server.__dict__:
                         is_ignored = self.language_server.is_ignored_path(ws_rel_path)
                     else:
-                        is_ignored = SolidLanguageServer.is_ignored_path(
-                            self.language_server, ws_rel_path, root_path=cross_drive_workspace_root
-                        ) or self.language_server.is_ignored_path(ws_rel_path)
+                        is_ignored = self.language_server.is_ignored_path(ws_rel_path, root_path=str(cross_drive_workspace_root))
                     if is_ignored:
                         log.info("%s found symbol in ignored path: %s", self.request_name, rel_path_str)
                         self.dropped_locations.append(DroppedReferenceLocation(uri=uri, reason="ignored_path", path=rel_path_str))
                         return None
+                elif PathUtils.has_parent_segment(rel_path_str):
+                    matched_folder, matched_abs = self.language_server._match_workspace_folder(abs_path)
+                    if matched_folder is not None:
+                        try:
+                            ws_rel_path = os.path.relpath(matched_abs, matched_folder)
+                        except ValueError:
+                            ws_rel_path = ""
+                        if ws_rel_path and ws_rel_path != "." and not PathUtils.has_parent_segment(ws_rel_path):
+                            if "is_ignored_path" in self.language_server.__dict__:
+                                is_ignored = self.language_server.is_ignored_path(ws_rel_path)
+                            else:
+                                is_ignored = self.language_server.is_ignored_path(ws_rel_path, root_path=matched_folder)
+                            if is_ignored:
+                                log.info("%s found symbol in ignored path: %s", self.request_name, rel_path_str)
+                                self.dropped_locations.append(DroppedReferenceLocation(uri=uri, reason="ignored_path", path=rel_path_str))
+                                return None
                 elif self.language_server.is_ignored_path(rel_path_str):
                     log.info("%s found symbol in ignored path: %s", self.request_name, rel_path_str)
                     self.dropped_locations.append(DroppedReferenceLocation(uri=uri, reason="ignored_path", path=rel_path_str))
@@ -4145,25 +4192,9 @@ class SolidLanguageServer(ABC):
             return True
         if ws_rel_path == ".":
             return False
-        is_same_as_repo_root = os.path.normcase(os.path.normpath(effective_root)) == os.path.normcase(os.path.normpath(repo_root))
-        if not is_same_as_repo_root:
-            try:
-                is_same_as_repo_root = os.path.normcase(os.path.normpath(effective_root)) == os.path.normcase(
-                    os.path.normpath(str(Path(repo_root).resolve()))
-                )
-            except OSError:
-                pass
-        if not is_same_as_repo_root:
-            if "is_ignored_path" not in self.__dict__ and type(self).is_ignored_path is SolidLanguageServer.is_ignored_path:
-                return self.is_ignored_path(ws_rel_path, root_path=effective_root, ignore_unsupported_files=ignore_unsupported_files)
-            if "is_ignored_path" in self.__dict__:
-                return bool(self.is_ignored_path(ws_rel_path))
-            return SolidLanguageServer.is_ignored_path(
-                self, ws_rel_path, root_path=effective_root, ignore_unsupported_files=ignore_unsupported_files
-            ) or self.is_ignored_path(ws_rel_path, ignore_unsupported_files=ignore_unsupported_files)
         if "is_ignored_path" in self.__dict__:
             return bool(self.is_ignored_path(ws_rel_path))
-        return bool(self.is_ignored_path(ws_rel_path, ignore_unsupported_files=ignore_unsupported_files))
+        return bool(self.is_ignored_path(ws_rel_path, root_path=effective_root, ignore_unsupported_files=ignore_unsupported_files))
 
     def _normalize_workspace_abs_path(
         self,
@@ -6638,13 +6669,9 @@ class SolidLanguageServer(ABC):
         try:
             self._start_server()
         except BaseException:
-            # `_start_server()` may raise after already spawning the primary or a companion
-            # process (so `is_running()` can be False on partial composite startup). Stop
-            # whenever any primary or companion process is running so no process leaks.
-            if self._has_any_running_process():
-                self.stop()
-            else:
-                self.server_started = False
+            # Always invoke `stop()` on startup failure so partial processes, descendant daemons,
+            # storage locks, and warm-up buffers are cleaned up even when the child already exited.
+            self.stop()
             raise
         return self
 
@@ -6656,7 +6683,9 @@ class SolidLanguageServer(ABC):
         :param shutdown_timeout: time, in seconds, to wait for the server to shutdown gracefully before killing it
         """
         try:
-            self.server.stop(timeout=shutdown_timeout)
+            server = getattr(self, "server", None)
+            if server is not None and (isinstance(server, StdioLanguageServer | TCPLanguageServer) or server.is_running()):
+                server.stop(timeout=shutdown_timeout)
         except Exception as e:
             log.warning(f"Exception while shutting down language server: {e}")
         finally:

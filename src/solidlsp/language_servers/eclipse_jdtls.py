@@ -940,8 +940,8 @@ class EclipseJDTLS(SolidLanguageServer):
             log.warning("use_system_java_home is set but JAVA_HOME is not set in environment, falling back to bundled JRE for Gradle")
 
         # bundled runtime fallback...
-        log.info(f"Using bundled JRE for Gradle: {self.runtime_dependency_paths.jre_path}")
-        return self.runtime_dependency_paths.jre_path
+        log.info(f"Using bundled JRE home for Gradle: {self.runtime_dependency_paths.jre_home_path}")
+        return self.runtime_dependency_paths.jre_home_path
 
     def _resolve_null_analysis_mode(self) -> NullAnalysisMode:
         """
@@ -1297,7 +1297,8 @@ class EclipseJDTLS(SolidLanguageServer):
                                 "enabled": gradle_import_enabled,
                                 "wrapper": {"enabled": gradle_wrapper_enabled},
                                 "version": None,
-                                "home": "abs(static/gradle-7.3.3)",
+                                "home": self.runtime_dependency_paths.gradle_path,
+                                "java": {"home": gradle_java_home},
                                 "offline": {"enabled": False},
                                 "arguments": None,
                                 "jvmArguments": None,
@@ -1408,12 +1409,6 @@ class EclipseJDTLS(SolidLanguageServer):
             assert "path" in runtime
             assert os.path.exists(runtime["path"]), f"Runtime required for eclipse_jdtls at path {runtime['path']} does not exist"
 
-        gradle_settings = initialize_params["initializationOptions"]["settings"]["java"]["import"]["gradle"]
-        # In upstream-jdtls mode we don't ship a Gradle distribution — Buildship will use the project's
-        # ./gradlew wrapper or a system-installed Gradle via its standard discovery rules.
-        if self.runtime_dependency_paths.gradle_path is not None:
-            gradle_settings["home"] = self.runtime_dependency_paths.gradle_path
-        gradle_settings["java"] = {"home": gradle_java_home}
         return initialize_params
 
     def _start_server(self) -> None:

@@ -70,13 +70,16 @@ class PowerShellLanguageServer(SolidLanguageServer):
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
         # For PowerShell projects, ignore common build/output directories
-        return super().is_ignored_dirname(dirname) or dirname in [
-            "bin",
-            "obj",
-            ".vscode",
-            "TestResults",
-            "Output",
-        ]
+        return super().is_ignored_dirname(dirname) or self._matches_dirname(
+            dirname,
+            [
+                "bin",
+                "obj",
+                ".vscode",
+                "TestResults",
+                "Output",
+            ],
+        )
 
     @staticmethod
     def _get_pwsh_path() -> str | None:

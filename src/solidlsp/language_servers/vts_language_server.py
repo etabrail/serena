@@ -83,7 +83,7 @@ class VtsLanguageServer(SolidLanguageServer):
         return self.language_id
 
     @classmethod
-    def _setup_runtime_dependencies(cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings) -> str:
+    def _setup_runtime_dependencies(cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings) -> list[str]:
         """
         Setup runtime dependencies for VTS Language Server and return the command to start the server.
         """
@@ -104,7 +104,8 @@ class VtsLanguageServer(SolidLanguageServer):
         # legacy unversioned dir reserved for INITIAL; every other version goes into a versioned subdir
         ls_dirname = "vts-lsp" if vtsls_version == INITIAL_VTSLS_VERSION else f"vts-lsp-{vtsls_version}"
         vts_ls_dir = os.path.join(cls.ls_resources_dir(solidlsp_settings), ls_dirname)
-        vts_executable_path = os.path.join(vts_ls_dir, "vtsls")
+        vts_bin_name = "vtsls.cmd" if os.name == "nt" else "vtsls"
+        vts_executable_path = os.path.join(vts_ls_dir, "node_modules", ".bin", vts_bin_name)
 
         # Verify both node and npm are installed
         is_node_installed = shutil.which("node") is not None
@@ -112,15 +113,13 @@ class VtsLanguageServer(SolidLanguageServer):
         is_npm_installed = shutil.which("npm") is not None
         assert is_npm_installed, "npm is not installed or isn't in PATH. Please install npm and try again."
 
-        # Install vtsls if not already installed
-        if not os.path.exists(vts_ls_dir):
+        # Install vtsls if the executable is not yet present (handles interrupted previous installs)
+        if not os.path.exists(vts_executable_path):
             os.makedirs(vts_ls_dir, exist_ok=True)
             deps.install(vts_ls_dir)
 
-        vts_executable_path = os.path.join(vts_ls_dir, "node_modules", ".bin", "vtsls")
-
         assert os.path.exists(vts_executable_path), "vtsls executable not found. Please install @vtsls/language-server and try again."
-        return f"{vts_executable_path} --stdio"
+        return [vts_executable_path, "--stdio"]
 
     def _create_base_initialize_params(self) -> dict:
         """

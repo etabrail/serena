@@ -136,7 +136,7 @@ class FSharpLanguageServer(SolidLanguageServer):
         return DocumentSymbols(fixed_root_symbols)
 
     @classmethod
-    def _setup_runtime_dependencies(cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings) -> str:
+    def _setup_runtime_dependencies(cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings) -> list[str]:
         """
         Setup runtime dependencies for F# Language Server and return the command to start the server.
         """
@@ -192,7 +192,7 @@ class FSharpLanguageServer(SolidLanguageServer):
             )
 
         # FsAutoComplete uses --lsp flag for LSP mode
-        return f"{fsautocomplete_path} --adaptive-lsp-server-enabled --project-graph-enabled --use-fcs-transparent-compiler"
+        return [fsautocomplete_path, "--adaptive-lsp-server-enabled", "--project-graph-enabled", "--use-fcs-transparent-compiler"]
 
     def _create_base_initialize_params(self) -> dict:
         """

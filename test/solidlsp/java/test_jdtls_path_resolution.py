@@ -168,7 +168,7 @@ class TestGradleJavaHomeInitializeSettings:
 
         server = _make_uninitialized_jdtls(repo, {"use_system_java_home": False}, runtime_paths)
 
-        assert _gradle_java_home(server._create_base_initialize_params()) == runtime_paths.jre_path
+        assert _gradle_java_home(server._create_base_initialize_params()) == runtime_paths.jre_home_path
 
     def test_uses_bundled_runtime_for_gradle_when_requested_java_home_is_unset(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -181,7 +181,7 @@ class TestGradleJavaHomeInitializeSettings:
 
         server = _make_uninitialized_jdtls(repo, {"use_system_java_home": True}, runtime_paths)
 
-        assert _gradle_java_home(server._create_base_initialize_params()) == runtime_paths.jre_path
+        assert _gradle_java_home(server._create_base_initialize_params()) == runtime_paths.jre_home_path
 
     def test_missing_explicit_gradle_java_home_raises(self, tmp_path: Path) -> None:
         """Verify missing explicit Gradle Java home remains a configuration error."""

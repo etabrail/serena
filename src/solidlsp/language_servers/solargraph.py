@@ -34,11 +34,11 @@ class Solargraph(SolidLanguageServer):
         Creates a Solargraph instance. This class is not meant to be instantiated directly.
         Use LanguageServer.create() instead.
         """
-        solargraph_executable_path = self._setup_runtime_dependencies(config, repository_root_path)
+        solargraph_cmd = self._setup_runtime_dependencies(config, repository_root_path)
         super().__init__(
             config,
             repository_root_path,
-            ProcessLaunchInfo(cmd=f"{solargraph_executable_path} stdio", cwd=repository_root_path),
+            ProcessLaunchInfo(cmd=[*solargraph_cmd, "stdio"], cwd=repository_root_path),
             "ruby",
             solidlsp_settings,
         )
@@ -67,7 +67,7 @@ class Solargraph(SolidLanguageServer):
         return super().is_ignored_dirname(dirname) or dirname in ruby_ignored_dirs
 
     @staticmethod
-    def _setup_runtime_dependencies(config: LanguageServerConfig, repository_root_path: str) -> str:
+    def _setup_runtime_dependencies(config: LanguageServerConfig, repository_root_path: str) -> list[str]:
         """
         Setup runtime dependencies for Solargraph and return the command to start the server.
         """
@@ -85,7 +85,7 @@ class Solargraph(SolidLanguageServer):
                     log.warning(f"Warning: Ruby {major}.{minor}.{patch} detected. Solargraph works best with Ruby 2.6+")
 
         except subprocess.CalledProcessError as e:
-            error_msg = e.stderr.decode() if e.stderr else "Unknown error"
+            error_msg = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "Unknown error")
             raise RuntimeError(
                 f"Error checking Ruby installation: {error_msg}. Please ensure Ruby is properly installed and in PATH."
             ) from e
@@ -153,7 +153,7 @@ class Solargraph(SolidLanguageServer):
 
             if solargraph_in_bundle:
                 log.info("Found solargraph in Gemfile.lock")
-                return f"{bundle_path} exec solargraph"
+                return [bundle_path, "exec", "solargraph"]
             else:
                 log.warning(
                     "solargraph not found in Gemfile.lock. Please add 'gem \"solargraph\"' to your Gemfile and run 'bundle install'",
@@ -165,7 +165,7 @@ class Solargraph(SolidLanguageServer):
         solargraph_path = find_executable_with_extensions("solargraph")
         if solargraph_path:
             log.info(f"Found solargraph at: {solargraph_path}")
-            return solargraph_path
+            return [solargraph_path]
 
         # Fallback to gem exec (for non-Bundler projects or when global solargraph not found)
         if not is_bundler_project:
@@ -187,9 +187,9 @@ class Solargraph(SolidLanguageServer):
                     log.info("Installing Solargraph...")
                     subprocess_run(dependency["installCommand"].split(), check=True, capture_output=True, cwd=repository_root_path)
 
-                return "gem exec solargraph"
+                return ["gem", "exec", "solargraph"]
             except subprocess.CalledProcessError as e:
-                error_msg = e.stderr.decode() if e.stderr else str(e)
+                error_msg = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or str(e))
                 raise RuntimeError(
                     f"Failed to check or install Solargraph: {error_msg}\nPlease try installing manually: gem install solargraph"
                 ) from e

@@ -73,7 +73,7 @@ class CCLS(SolidLanguageServer):
         return (
             super().is_ignored_dirname(dirname)
             or dirname == ".ccls-cache"
-            or (is_unreal_engine_project(self.repository_root_path) and dirname in UE_IGNORED_DIRNAMES)
+            or (is_unreal_engine_project(self.repository_root_path) and self._matches_dirname(dirname, UE_IGNORED_DIRNAMES))
         )
 
     class DependencyProvider(LanguageServerDependencyProviderSinglePath):

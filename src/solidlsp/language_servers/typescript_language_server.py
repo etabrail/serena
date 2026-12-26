@@ -198,8 +198,7 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         :raises TypeScriptServerCrashedError: if tsserver reported an abnormal exit.
         """
         result = self._indexing_complete.wait(timeout=timeout)
-        if result:
-            self._raise_if_crashed()
+        self._raise_if_crashed()
         return result
 
     def _wait_for_indexing_start_or_completion(self, timeout: float, start_grace: float | None = None) -> bool:
@@ -502,6 +501,9 @@ class TypeScriptLanguageServer(SolidLanguageServer):
             if crash_text is not None:
                 log.warning(f"tsserver reported an abnormal exit: {crash_text}")
                 self._crash_message = f"tsserver exited abnormally: {crash_text}"
+                with self._progress_lock:
+                    self._indexing_complete.set()
+                self.server_ready.set()
 
         def handle_typescript_version(params: dict) -> None:
             """
@@ -697,6 +699,31 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         return 3
 
     @override
+    @override
+    def stop(self, shutdown_timeout: float = 2.0) -> None:
+        with self._progress_lock:
+            self._indexing_complete.set()
+        self.server_ready.set()
+        super().stop(shutdown_timeout)
+
+    def _extend_ts_document_symbols(self, document_symbols: DocumentSymbols, file_data: LSPFileBuffer) -> DocumentSymbols:
+        if not document_symbols.root_symbols:
+            return document_symbols
+        file_lines = file_data.split_lines()
+        body_factory = SymbolBodyFactory(file_data)
+
+        def extend_symbol_and_children(symbol: ls_types.UnifiedSymbolInformation) -> ls_types.UnifiedSymbolInformation:
+            extended = self._extend_ts_symbol_range_to_include_leading_keyword(symbol, file_lines, body_factory)
+            extended = self._extend_ts_symbol_range_to_include_trailing_semicolon(extended, file_lines, body_factory)
+            children = symbol.get("children")
+            if children:
+                if extended is symbol:
+                    extended = symbol.copy()
+                extended["children"] = [extend_symbol_and_children(child) for child in children]
+            return extended
+
+        return DocumentSymbols([extend_symbol_and_children(sym) for sym in document_symbols.root_symbols])
+
     def _build_document_symbols_from_raw_symbols(self, relative_file_path: str, file_buffer: LSPFileBuffer) -> DocumentSymbols:
         # Override to extend single `const`/`let`/`var` declaration ranges on both ends: a leading
         # `export` and the declaration keyword, and a trailing statement-terminating semicolon.
@@ -715,25 +742,7 @@ class TypeScriptLanguageServer(SolidLanguageServer):
 
         # obtain the file lines and a body factory to recompute the bodies of extended symbols
         with self._open_file_context(relative_file_path, file_buffer, open_in_ls=False) as file_data:
-            file_lines = file_data.split_lines()
-            body_factory = SymbolBodyFactory(file_data)
-
-            # extend ranges recursively, operating on copies so the cached symbols are not mutated;
-            # see Gopls._build_document_symbols_from_raw_symbols for why child `parent` back-pointers are left aimed
-            # at the original (un-extended) nodes
-            def extend_symbol_and_children(symbol: ls_types.UnifiedSymbolInformation) -> ls_types.UnifiedSymbolInformation:
-                extended = self._extend_ts_symbol_range_to_include_leading_keyword(symbol, file_lines, body_factory)
-                extended = self._extend_ts_symbol_range_to_include_trailing_semicolon(extended, file_lines, body_factory)
-                children = symbol.get("children")
-                if children:
-                    if extended is symbol:
-                        extended = symbol.copy()
-                    extended["children"] = [extend_symbol_and_children(child) for child in children]
-                return extended
-
-            extended_root_symbols = [extend_symbol_and_children(sym) for sym in document_symbols.root_symbols]
-
-        return DocumentSymbols(extended_root_symbols)
+            return self._extend_ts_document_symbols(document_symbols, file_data)
 
     def _extend_ts_symbol_range_to_include_leading_keyword(
         self,

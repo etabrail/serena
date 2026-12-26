@@ -213,7 +213,7 @@ class TerraformLS(SolidLanguageServer):
         super().__init__(
             config,
             repository_root_path,
-            ProcessLaunchInfo(cmd=f"{terraform_ls_executable_path} serve", cwd=repository_root_path),
+            ProcessLaunchInfo(cmd=[terraform_ls_executable_path, "serve"], cwd=repository_root_path),
             "terraform",
             solidlsp_settings,
         )

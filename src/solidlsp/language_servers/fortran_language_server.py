@@ -36,17 +36,20 @@ class FortranLanguageServer(SolidLanguageServer):
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
         # For Fortran projects, ignore common build directories
-        return super().is_ignored_dirname(dirname) or dirname in [
-            "build",
-            "Build",
-            "BUILD",
-            "bin",
-            "lib",
-            "mod",  # Module files directory
-            "obj",  # Object files directory
-            ".cmake",
-            "CMakeFiles",
-        ]
+        return super().is_ignored_dirname(dirname) or self._matches_dirname(
+            dirname,
+            [
+                "build",
+                "Build",
+                "BUILD",
+                "bin",
+                "lib",
+                "mod",  # Module files directory
+                "obj",  # Object files directory
+                ".cmake",
+                "CMakeFiles",
+            ],
+        )
 
     def _fix_fortls_selection_range(
         self, symbol: ls_types.UnifiedSymbolInformation, file_content: str

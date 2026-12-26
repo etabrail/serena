@@ -39,11 +39,10 @@ class ElmLanguageServer(SolidLanguageServer):
         """
         Creates an ElmLanguageServer instance. This class is not meant to be instantiated directly. Use LanguageServer.create() instead.
         """
-        elm_lsp_executable_path = self._setup_runtime_dependencies(config, solidlsp_settings)
-        managed_bin_dir = os.path.join(self.ls_resources_dir(solidlsp_settings), "elm-lsp", "node_modules", ".bin")
+        elm_lsp_executable_path, managed_bin_dir = self._setup_runtime_dependencies(config, solidlsp_settings)
 
         # Resolve ELM_HOME to absolute path if it's set to a relative path
-        env = {"PATH": managed_bin_dir + os.pathsep + os.environ.get("PATH", "")}
+        env = {"PATH": (managed_bin_dir + os.pathsep if managed_bin_dir else "") + os.environ.get("PATH", "")}
         elm_home = os.environ.get("ELM_HOME")
         if elm_home:
             if not os.path.isabs(elm_home):
@@ -70,9 +69,9 @@ class ElmLanguageServer(SolidLanguageServer):
         ]
 
     @classmethod
-    def _setup_runtime_dependencies(cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings) -> list[str]:
+    def _setup_runtime_dependencies(cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings) -> tuple[list[str], str | None]:
         """
-        Setup runtime dependencies for Elm Language Server and return the command to start the server.
+        Setup runtime dependencies for Elm Language Server and return the launch command and managed bin dir.
         """
         elm_config = solidlsp_settings.get_ls_specific_settings(LanguageServerId.ELM)
         elm_language_server_version = elm_config.get("elm_language_server_version", DEFAULT_ELM_LANGUAGE_SERVER_VERSION)
@@ -84,7 +83,7 @@ class ElmLanguageServer(SolidLanguageServer):
         system_elm = shutil.which("elm")
         if system_elm_ls and system_elm:
             log.info(f"Found system-installed elm-language-server at {system_elm_ls}")
-            return [system_elm_ls, "--stdio"]
+            return [system_elm_ls, "--stdio"], None
 
         # Verify node and npm are installed
         is_node_installed = shutil.which("node") is not None
@@ -114,12 +113,15 @@ class ElmLanguageServer(SolidLanguageServer):
         )
         ls_dirname = "elm-lsp" if is_initial else f"elm-lsp-{elm_language_server_version}-{elm_compiler_version}"
         elm_ls_dir = os.path.join(cls.ls_resources_dir(solidlsp_settings), ls_dirname)
-        elm_ls_executable_path = os.path.join(elm_ls_dir, "node_modules", ".bin", "elm-language-server")
+        managed_bin_dir = os.path.join(elm_ls_dir, "node_modules", ".bin")
+        elm_bin_name = "elm-language-server.cmd" if os.name == "nt" else "elm-language-server"
+        elm_ls_executable_path = os.path.join(managed_bin_dir, elm_bin_name)
+        elm_compiler_bin = os.path.join(managed_bin_dir, "elm.cmd" if os.name == "nt" else "elm")
         if not os.path.exists(elm_ls_executable_path):
             log.info(f"Elm Language Server executable not found at {elm_ls_executable_path}. Installing...")
             with LogTime("Installation of Elm language server dependencies", logger=log):
                 deps.install(elm_ls_dir)
-        elif not system_elm:
+        elif not system_elm and not os.path.exists(elm_compiler_bin):
             log.info("Elm compiler not found on PATH. Installing a managed Elm compiler...")
             with LogTime("Installation of Elm compiler dependency", logger=log):
                 deps.install(elm_ls_dir)
@@ -128,7 +130,7 @@ class ElmLanguageServer(SolidLanguageServer):
             raise FileNotFoundError(
                 f"elm-language-server executable not found at {elm_ls_executable_path}, something went wrong with the installation."
             )
-        return [elm_ls_executable_path, "--stdio"]
+        return [elm_ls_executable_path, "--stdio"], managed_bin_dir
 
     def _create_base_initialize_params(self) -> dict:
         """

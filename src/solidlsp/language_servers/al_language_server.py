@@ -18,7 +18,6 @@ from pathlib import Path
 from overrides import override
 
 from solidlsp import ls_types
-from solidlsp.language_servers.common import quote_windows_path
 from solidlsp.ls import DocumentSymbols, LSPFileBuffer, RawDocumentSymbol, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_types import SymbolKind
@@ -182,7 +181,7 @@ class ALLanguageServer(SolidLanguageServer):
             return False
 
     @classmethod
-    def _setup_runtime_dependencies(cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings) -> str:
+    def _setup_runtime_dependencies(cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings) -> list[str]:
         """
         Setup runtime dependencies for AL Language Server and return the command to start the server.
 
@@ -324,7 +323,7 @@ class ALLanguageServer(SolidLanguageServer):
         ]
 
     @classmethod
-    def _prepare_executable(cls, executable_path: str, system: str) -> str:
+    def _prepare_executable(cls, executable_path: str, system: str) -> list[str]:
         """
         Prepare the executable by setting permissions and handling path quoting.
 
@@ -346,11 +345,10 @@ class ALLanguageServer(SolidLanguageServer):
         log.info(f"Using AL Language Server executable: {executable_path}")
 
         # The AL Language Server uses stdio for LSP communication by default
-        # Use the utility function to handle Windows path quoting
-        return quote_windows_path(executable_path)
+        return [executable_path]
 
     @classmethod
-    def _get_language_server_command_fallback(cls) -> str:
+    def _get_language_server_command_fallback(cls) -> list[str]:
         """
         Get the command to start the AL language server.
 
@@ -416,8 +414,7 @@ class ALLanguageServer(SolidLanguageServer):
         log.info(f"Using AL Language Server executable: {executable}")
 
         # The AL Language Server uses stdio for LSP communication (no --stdio flag needed)
-        # Use the utility function to handle Windows path quoting
-        return quote_windows_path(executable)
+        return [executable]
 
     @classmethod
     def _find_al_extension_in_vscode(cls) -> str | None:
@@ -669,8 +666,8 @@ class ALLanguageServer(SolidLanguageServer):
                         "workspacePath": self.repository_root_path,
                         "setActiveWorkspace": True,
                     },
-                    "timeout": 2,  # Quick timeout since this is optional
                 },
+                timeout=2,
             )
             log.debug(f"Set active workspace result: {result}")
         except Exception as e:
@@ -711,7 +708,11 @@ class ALLanguageServer(SolidLanguageServer):
         }
 
         # Check parent class ignore list first, then AL-specific
-        return super().is_ignored_dirname(dirname) or dirname in al_ignore_dirs
+        if super().is_ignored_dirname(dirname):
+            return True
+        if os.name == "nt":
+            return dirname.lower() in {d.lower() for d in al_ignore_dirs}
+        return dirname in al_ignore_dirs
 
     # ===== Phase 1: Custom AL Command Implementations =====
 
@@ -763,7 +764,7 @@ class ALLanguageServer(SolidLanguageServer):
 
         try:
             # Use a very short timeout since this is just a status check
-            response = self.server.send_request("al/hasProjectClosureLoadedRequest", {"timeout": 1})
+            response = self.server.send_request("al/hasProjectClosureLoadedRequest", {}, timeout=1)
             # Response can be boolean directly, dict with 'loaded' field, or None
             if isinstance(response, bool):
                 return response

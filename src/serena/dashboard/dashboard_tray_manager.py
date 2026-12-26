@@ -136,13 +136,13 @@ class SerenaDashboardTrayManager:
 
         @self._app.route("/register", methods=["POST"])
         def register() -> dict[str, str]:
-            data = request.get_json()
+            data = request.get_json(silent=True)
             if not isinstance(data, dict):
                 abort(400)
             raw_port = data.get("port")
             raw_pid = data.get("pid")
             raw_started_at = data.get("started_at")
-            if type(raw_port) is not int or type(raw_pid) is not int or not isinstance(raw_started_at, int | float):
+            if type(raw_port) is not int or type(raw_pid) is not int or not isinstance(raw_started_at, str) or not raw_started_at.strip():
                 abort(400)
             try:
                 validated_url = self._validate_dashboard_url(data.get("dashboard_url"), raw_port)

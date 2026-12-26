@@ -11,7 +11,7 @@ import threading
 from collections.abc import Sequence
 from pathlib import Path
 from time import sleep
-from typing import Any
+from typing import Any, cast
 
 from overrides import override
 
@@ -197,6 +197,7 @@ class VueLanguageServer(SolidLanguageServer):
         self._ls_operational_ready_event = threading.Event()
         self._ls_operational_lock = threading.Lock()
         self._ls_operational_thread: threading.Thread | None = None
+        self._stopping_event = threading.Event()
 
     def _warm_up_ls_operational_state(self) -> None:
         """Warm up the Vue language server operational state asynchronously."""
@@ -223,16 +224,28 @@ class VueLanguageServer(SolidLanguageServer):
                 return
 
             # validate server availability
-            if not self.server_started:
+            stopping = getattr(self, "_stopping_event", None)
+            if not self.server_started or (stopping is not None and stopping.is_set()):
                 raise SolidLSPException("Language Server not started")
 
-            # wait for cross-file reference readiness
+            # wait for cross-file reference readiness (interruptible by stop())
             if not self._has_waited_for_cross_file_references:
-                sleep(self._get_wait_time_for_cross_file_referencing())
+                wait_time = self._get_wait_time_for_cross_file_referencing()
+                if stopping is not None:
+                    if stopping.wait(timeout=wait_time):
+                        raise SolidLSPException("Language Server not started")
+                else:
+                    sleep(wait_time)
                 self._has_waited_for_cross_file_references = True
+
+            if not self.server_started or (stopping is not None and stopping.is_set()):
+                raise SolidLSPException("Language Server not started")
 
             # index Vue files on the companion TypeScript server
             self._ensure_vue_files_indexed_on_ts_server()
+
+            if not self.server_started or (stopping is not None and stopping.is_set()):
+                raise SolidLSPException("Language Server not started")
 
             # publish operational readiness
             self._ls_operational_ready_event.set()
@@ -336,6 +349,43 @@ class VueLanguageServer(SolidLanguageServer):
 
         return self.server.send.references(request_params)  # type: ignore[arg-type]
 
+    def _normalize_vue_reference_item(
+        self,
+        item: dict[str, Any],
+        dropped: list[DroppedReferenceLocation],
+    ) -> dict[str, Any] | None:
+        raw_uri = str(item["uri"])
+        abs_path = PathUtils.uri_to_path(raw_uri)
+        resolved_abs = Path(abs_path).resolve()
+        ws_status = self.PathWorkspaceStatus.from_abs_resolved_path(resolved_abs, self)
+        if not ws_status.is_in_workspace_folder or ws_status.workspace_root is None:
+            log.debug(f"Found reference outside repository: {abs_path}, skipping")
+            dropped.append(DroppedReferenceLocation(uri=raw_uri, reason="outside_repository", path=abs_path))
+            return None
+
+        resolved_repo_root = Path(self.repository_root_path).resolve()
+        resolved_ws_root = Path(ws_status.workspace_root).resolve()
+        in_repo = resolved_abs.is_relative_to(resolved_repo_root)
+        if in_repo:
+            rel_path = str(resolved_abs.relative_to(resolved_repo_root))
+            if self.is_ignored_path(rel_path):
+                log.debug(f"Ignoring reference in {rel_path}")
+                dropped.append(DroppedReferenceLocation(uri=raw_uri, reason="ignored_path", path=rel_path))
+                return None
+        else:
+            ws_rel_path = str(resolved_abs.relative_to(resolved_ws_root))
+            if self.is_ignored_path(ws_rel_path, root_path=str(resolved_ws_root)):
+                log.debug(f"Ignoring external reference in {ws_rel_path}")
+                dropped.append(DroppedReferenceLocation(uri=raw_uri, reason="ignored_path", path=ws_rel_path))
+                return None
+            rel_path = PathUtils.get_relative_path(str(resolved_abs), str(resolved_repo_root)) or str(resolved_abs)
+
+        new_item: dict[str, Any] = {}
+        new_item.update(item)
+        new_item["absolutePath"] = str(abs_path)
+        new_item["relativePath"] = rel_path
+        return new_item
+
     def _send_ts_references_request_with_status(self, relative_file_path: str, line: int, column: int) -> ReferenceLocationsResult:
         assert self._ts_server is not None
         uri = self._resolve_file_uri(relative_file_path)
@@ -352,25 +402,9 @@ class VueLanguageServer(SolidLanguageServer):
         dropped: list[DroppedReferenceLocation] = []
         if response is not None:
             for item in response:
-                abs_path = PathUtils.uri_to_path(item["uri"])
-                resolved_abs = Path(abs_path).resolve()
-                ws_status = self.PathWorkspaceStatus.from_abs_resolved_path(resolved_abs, self)
-                if not ws_status.is_in_workspace_folder or ws_status.workspace_root is None:
-                    log.debug(f"Found reference outside repository: {abs_path}, skipping")
-                    dropped.append(DroppedReferenceLocation(uri=item["uri"], reason="outside_repository", path=abs_path))
-                    continue
-
-                rel_path = os.path.relpath(str(resolved_abs), self.repository_root_path)
-                if self.is_ignored_path(rel_path):
-                    log.debug(f"Ignoring reference in {rel_path}")
-                    dropped.append(DroppedReferenceLocation(uri=item["uri"], reason="ignored_path", path=rel_path))
-                    continue
-
-                new_item: dict = {}
-                new_item.update(item)
-                new_item["absolutePath"] = str(abs_path)
-                new_item["relativePath"] = rel_path
-                result.append(ls_types.Location(**new_item))  # type: ignore
+                normalized = self._normalize_vue_reference_item(cast(dict[str, Any], item), dropped)
+                if normalized is not None:
+                    result.append(ls_types.Location(**normalized))  # type: ignore
 
         return self._normalized_reference_locations(result, dropped)
 
@@ -423,25 +457,9 @@ class VueLanguageServer(SolidLanguageServer):
                     dropped.append(DroppedReferenceLocation(uri=str(item), reason="invalid_item"))
                     continue
 
-                abs_path = PathUtils.uri_to_path(item["uri"])
-                resolved_abs = Path(abs_path).resolve()
-                ws_status = self.PathWorkspaceStatus.from_abs_resolved_path(resolved_abs, self)
-                if not ws_status.is_in_workspace_folder or ws_status.workspace_root is None:
-                    log.warning(f"Found file reference outside repository: {abs_path}, skipping")
-                    dropped.append(DroppedReferenceLocation(uri=str(item["uri"]), reason="outside_repository", path=abs_path))
-                    continue
-
-                rel_path = os.path.relpath(str(resolved_abs), self.repository_root_path)
-                if self.is_ignored_path(rel_path):
-                    log.debug(f"Ignoring file reference in {rel_path}")
-                    dropped.append(DroppedReferenceLocation(uri=str(item["uri"]), reason="ignored_path", path=rel_path))
-                    continue
-
-                new_item: dict = {}
-                new_item.update(item)
-                new_item["absolutePath"] = str(abs_path)
-                new_item["relativePath"] = rel_path
-                ret.append(Location(**new_item))  # type: ignore
+                normalized = self._normalize_vue_reference_item(item, dropped)
+                if normalized is not None:
+                    ret.append(Location(**normalized))  # type: ignore
 
             log.debug(f"Found {len(ret)} file references for {relative_file_path}")
             return self._normalized_reference_locations(ret, dropped)
@@ -984,6 +1002,7 @@ class VueLanguageServer(SolidLanguageServer):
             log.info("Vue server initialization complete")
 
         # kick off asynchronous operational warm-up
+        self._stopping_event.clear()
         self._ls_operational_ready_event.clear()
         self._ls_operational_thread = threading.Thread(
             target=self._warm_up_ls_operational_state,
@@ -993,24 +1012,25 @@ class VueLanguageServer(SolidLanguageServer):
         self._ls_operational_thread.start()
 
     def _find_tsconfig_for_file(self, file_path: str) -> str | None:
+        repo_root_path = Path(self.repository_root_path).resolve()
         if not file_path:
-            tsconfig_path = os.path.join(self.repository_root_path, "tsconfig.json")
-            return tsconfig_path if os.path.exists(tsconfig_path) else None
+            tsconfig_path = repo_root_path / "tsconfig.json"
+            return str(tsconfig_path) if tsconfig_path.exists() else None
 
-        current_dir = os.path.dirname(file_path)
-        repo_root = os.path.abspath(self.repository_root_path)
-
-        while current_dir and current_dir.startswith(repo_root):
-            tsconfig_path = os.path.join(current_dir, "tsconfig.json")
-            if os.path.exists(tsconfig_path):
-                return tsconfig_path
-            parent = os.path.dirname(current_dir)
-            if parent == current_dir:
+        current_path = Path(os.path.dirname(file_path)).resolve()
+        while current_path == repo_root_path or repo_root_path in current_path.parents:
+            tsconfig_path = current_path / "tsconfig.json"
+            if tsconfig_path.exists():
+                return str(tsconfig_path)
+            if current_path == repo_root_path:
                 break
-            current_dir = parent
+            parent = current_path.parent
+            if parent == current_path:
+                break
+            current_path = parent
 
-        tsconfig_path = os.path.join(repo_root, "tsconfig.json")
-        return tsconfig_path if os.path.exists(tsconfig_path) else None
+        tsconfig_path = repo_root_path / "tsconfig.json"
+        return str(tsconfig_path) if tsconfig_path.exists() else None
 
     @override
     def _get_wait_time_for_cross_file_referencing(self) -> float:
@@ -1018,9 +1038,19 @@ class VueLanguageServer(SolidLanguageServer):
 
     @override
     def stop(self, shutdown_timeout: float = 5.0) -> None:
+        # Signal warm-up to exit immediately and wake any companion indexing wait BEFORE
+        # acquiring `_ls_operational_lock`, so shutdown cannot stall behind warm-up sleeps.
+        stopping = getattr(self, "_stopping_event", None)
+        if stopping is not None:
+            stopping.set()
+        self.server_started = False
+        ts_server = self._ts_server
+        if ts_server is not None:
+            with ts_server._progress_lock:
+                ts_server._indexing_complete.set()
+
         # serialize shutdown with operational warm-up
         with self._ls_operational_lock:
-            self.server_started = False
             self._ls_operational_ready_event.clear()
             self._cleanup_indexed_vue_files()
             self._stop_typescript_server()

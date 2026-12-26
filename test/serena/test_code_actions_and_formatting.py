@@ -131,7 +131,9 @@ def test_apply_code_action_dry_run_apply_and_refusals(tmp_path: Path) -> None:
                     "textDocument": {"uri": uri, "version": 1},
                     "edits": [
                         {
-                            "range": {"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 5}},
+                            # Standard LSP TextDocument coordinates count leading U+FEFF on line 0:
+                            # "\ufeffx = 1" -> index 6 is immediately after "1".
+                            "range": {"start": {"line": 0, "character": 6}, "end": {"line": 0, "character": 6}},
                             "newText": ";",
                         }
                     ],
