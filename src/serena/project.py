@@ -863,15 +863,27 @@ class Project(ToStringMixin):
             return
 
         # start the language server (if the LS manager is active)
+        started_in_manager = False
         if self.language_server_manager is None:
             log.info("Language server manager is not active; skipping language server startup for the new language.")
         else:
             log.info("Adding and starting the language server '%s' ...", ls_id.get_key())
             self.language_server_manager.add_language_server(ls_id)
+            started_in_manager = True
 
         # update the project configuration and re-baseline file-change polling for the expanded language set
         self.project_config.language_servers.append(ls_id)
-        self.save_config()
+        try:
+            self.save_config()
+        except BaseException:
+            if ls_id in self.project_config.language_servers:
+                self.project_config.language_servers.remove(ls_id)
+            if started_in_manager and self.language_server_manager is not None:
+                try:
+                    self.language_server_manager.remove_language_server(ls_id)
+                except Exception:
+                    log.debug("Failed to roll back added language server %s after config save error", ls_id.get_key(), exc_info=True)
+            raise
         if self.language_server_manager is not None:
             self.language_server_manager.reset_file_change_baseline()
 
@@ -887,9 +899,14 @@ class Project(ToStringMixin):
         if ls_id not in self.project_config.language_servers:
             log.info(f"Language {ls_id.get_key()} is not present in the project configuration.")
             return
-        # update the project configuration
-        self.project_config.language_servers.remove(ls_id)
-        self.save_config()
+        # update the project configuration, rolling back in-memory state if persistence fails
+        removed_index = self.project_config.language_servers.index(ls_id)
+        self.project_config.language_servers.pop(removed_index)
+        try:
+            self.save_config()
+        except BaseException:
+            self.project_config.language_servers.insert(removed_index, ls_id)
+            raise
 
         # stop the language server (if the LS manager is active) and re-baseline file-change polling
         if self.language_server_manager is None:
@@ -906,6 +923,12 @@ class Project(ToStringMixin):
         if self.language_server_manager:
             return self.language_server_manager.sync_file_system_changes()
         return 0
+
+    def prepare_for_activation(self) -> None:
+        """Reset shutdown state so a previously deactivated project can be reactivated."""
+        with self._lifecycle_lock:
+            self._is_shut_down = False
+            self._language_server_manager_init_error = None
 
     def shutdown(self, timeout: float = 2.0) -> None:
         """

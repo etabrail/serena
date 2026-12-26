@@ -464,8 +464,10 @@ class SvelteLanguageServer(SolidLanguageServer):
             raise
         except Exception:
             log.exception("Error starting companion SvelteTypeScriptServer; TS-side operations degrade to svelte LS")
-            self._ts_server = None
-            self._ts_server_started = False
+            self._stop_typescript_server()
+        except BaseException:
+            self._stop_typescript_server()
+            raise
 
     def _stop_typescript_server(self) -> None:
         """Shut down the companion TypeScript server if running."""
@@ -639,13 +641,15 @@ class SvelteLanguageServer(SolidLanguageServer):
 
         for loc in a:
             start = loc["range"]["start"]
-            seen.add((loc["uri"], start["line"], start["character"]))
+            loc_key = os.path.normcase(loc["absolutePath"]) if "absolutePath" in loc else loc["uri"]
+            seen.add((loc_key, start["line"], start["character"]))
 
         deduped_refs = list(a)
 
         for loc in b:
             start = loc["range"]["start"]
-            key = (loc["uri"], start["line"], start["character"])
+            loc_key = os.path.normcase(loc["absolutePath"]) if "absolutePath" in loc else loc["uri"]
+            key = (loc_key, start["line"], start["character"])
 
             if key not in seen:
                 seen.add(key)
@@ -776,6 +780,55 @@ class SvelteLanguageServer(SolidLanguageServer):
             with self._ts_server.open_file(relative_file_path):
                 return self._ts_server.request_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
         return super().request_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
+
+    @override
+    def get_published_diagnostics_generation(self, relative_file_path: str) -> int:
+        if _is_ts_file(relative_file_path) and self._ts_server is not None:
+            return self._ts_server.get_published_diagnostics_generation(relative_file_path)
+        return super().get_published_diagnostics_generation(relative_file_path)
+
+    @override
+    def get_cached_published_text_document_diagnostics(
+        self,
+        relative_file_path: str,
+        start_line: int = 0,
+        end_line: int = -1,
+        min_severity: int = 4,
+    ) -> list[ls_types.Diagnostic] | None:
+        if _is_ts_file(relative_file_path) and self._ts_server is not None:
+            return self._ts_server.get_cached_published_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
+        return super().get_cached_published_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
+
+    @override
+    def request_published_text_document_diagnostics(
+        self,
+        relative_file_path: str,
+        after_generation: int = -1,
+        timeout: float = 2.5,
+        start_line: int = 0,
+        end_line: int = -1,
+        min_severity: int = 4,
+        allow_cached: bool = True,
+    ) -> list[ls_types.Diagnostic] | None:
+        if _is_ts_file(relative_file_path) and self._ts_server is not None:
+            return self._ts_server.request_published_text_document_diagnostics(
+                relative_file_path,
+                after_generation=after_generation,
+                timeout=timeout,
+                start_line=start_line,
+                end_line=end_line,
+                min_severity=min_severity,
+                allow_cached=allow_cached,
+            )
+        return super().request_published_text_document_diagnostics(
+            relative_file_path,
+            after_generation=after_generation,
+            timeout=timeout,
+            start_line=start_line,
+            end_line=end_line,
+            min_severity=min_severity,
+            allow_cached=allow_cached,
+        )
 
     @override
     def request_document_formatting(

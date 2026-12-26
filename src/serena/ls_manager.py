@@ -205,7 +205,10 @@ class LanguageServerManager:
         # causing suboptimal agent behaviour.
         if exceptions:
             for ls in language_servers.values():
-                ls.stop()
+                try:
+                    ls.stop()
+                except Exception:
+                    log.debug("Failed to stop language server %s during init cleanup", ls.ls_id.get_key(), exc_info=True)
             failure_messages = "\n".join([f"{ls_id.get_key()}: {e}" for ls_id, e in exceptions.items()])
             raise LanguageServerManagerInitialisationError(f"Failed to start {len(exceptions)} language server(s):\n{failure_messages}")
 
@@ -314,6 +317,8 @@ class LanguageServerManager:
         :return: the newly created language server
         """
         with self._lock:
+            if self._stopped.is_set():
+                raise RuntimeError("LanguageServerManager has been shut down; cannot add language server")
             if ls_id in self._language_servers:
                 raise ValueError(f"Language server {ls_id.get_key()} already present")
             return self._create_and_start_language_server(ls_id)
@@ -1155,9 +1160,12 @@ class LanguageServerFileChangeNotifier:
                         exc_info=e,
                     )
 
-            # send the didChangeWatchedFiles notification to the language server
+            # send the didChangeWatchedFiles notification to the language server and its companions
             try:
-                ls.server.notify.did_change_watched_files(params)
+                if isinstance(ls, SolidLanguageServer):
+                    ls.notify_watched_files_changed(params)
+                else:
+                    ls.server.notify.did_change_watched_files(params)
             except Exception as e:
                 log.error("Failed to notify language server of watched file changes", exc_info=e)
 

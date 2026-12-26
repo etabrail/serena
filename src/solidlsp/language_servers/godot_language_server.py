@@ -12,9 +12,10 @@ import os
 from collections.abc import Callable
 from typing import Any
 
-from solidlsp.ls import DocumentSymbols, LSPFileBuffer, SolidLanguageServer
+from solidlsp.ls import DocumentSymbols, LSPFileBuffer, SolidLanguageServer, SymbolBodyFactory
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_process import LanguageServerInterface, TCPConnectionInfo, TCPLanguageServer
+from solidlsp.ls_utils import TextUtils
 from solidlsp.lsp_protocol_handler.server import StringDict
 from solidlsp.settings import SolidLSPSettings
 
@@ -158,15 +159,16 @@ class GodotLanguageServer(SolidLanguageServer):
         """
         document_symbols = super()._build_document_symbols_from_raw_symbols(relative_file_path, file_buffer)
         lines = file_buffer.split_lines()
+        body_factory = SymbolBodyFactory(file_buffer)
         for root_symbol in document_symbols.root_symbols:
-            self._fix_symbol_ranges(root_symbol, lines)
+            self._fix_symbol_ranges(root_symbol, lines, body_factory)
         return document_symbols
 
     def _document_symbols_cache_fingerprint(self) -> int:
         return self._DOCUMENT_SYMBOLS_CACHE_VERSION
 
     @staticmethod
-    def _fix_range_end(rng: Any, lines: list[str]) -> None:
+    def _fix_range_end(rng: Any, lines: list[str]) -> bool:
         """Correct a Godot GDScript parser off-by-one in an LSP ``Range``'s end position, in place.
 
         Godot's ``gdscript_parser.cpp`` closes a node's range using the *next* lookahead token
@@ -180,28 +182,57 @@ class GodotLanguageServer(SolidLanguageServer):
         Only that exact, measured overshoot is corrected; a larger one is not this bug and is left
         alone rather than guessed at.
         """
+        if not isinstance(rng, dict):
+            return False
         end = rng.get("end")
         if end is None:
-            return
+            return False
         end_line, end_char = end.get("line"), end.get("character")
         if end_line is None or end_char is None or not (0 <= end_line < len(lines)):
-            return
-        # The correct one-past-the-end column for this line is len(lines[end_line]).
-        correct_end_char = len(lines[end_line])
+            return False
+        # The correct one-past-the-end UTF-16 column for this line.
+        correct_end_char = TextUtils.codepoint_col_to_utf16_col(lines[end_line], len(lines[end_line]))
         if end_char == correct_end_char + 1:
             end["character"] = correct_end_char
+            return True
+        return False
 
     @staticmethod
-    def _fix_symbol_ranges(symbol: Any, lines: list[str]) -> None:
-        """Recursively apply :meth:`_fix_range_end` to a (raw or unified) symbol and its children."""
+    def _copy_and_fix_range(rng: Any, lines: list[str]) -> tuple[Any, bool]:
+        if not isinstance(rng, dict) or rng.get("end") is None:
+            return rng, False
+        copied = rng.copy()
+        copied["end"] = rng["end"].copy()
+        if GodotLanguageServer._fix_range_end(copied, lines):
+            return copied, True
+        return rng, False
+
+    @staticmethod
+    def _fix_symbol_ranges(symbol: Any, lines: list[str], body_factory: SymbolBodyFactory | None = None) -> None:
+        """Recursively apply :meth:`_fix_range_end` to a symbol and its children without mutating shared range dicts."""
+        changed = False
         location = symbol.get("location")
-        if location is not None:
-            GodotLanguageServer._fix_range_end(location.get("range", {}), lines)
+        if location is not None and "range" in location:
+            fixed_loc_range, loc_changed = GodotLanguageServer._copy_and_fix_range(location["range"], lines)
+            if loc_changed:
+                fixed_location = location.copy()
+                fixed_location["range"] = fixed_loc_range
+                symbol["location"] = fixed_location
+                changed = True
         symbol_range = symbol.get("range")
         if symbol_range is not None:
-            GodotLanguageServer._fix_range_end(symbol_range, lines)
+            fixed_sym_range, sym_changed = GodotLanguageServer._copy_and_fix_range(symbol_range, lines)
+            if sym_changed:
+                symbol["range"] = fixed_sym_range
+                changed = True
         selection_range = symbol.get("selectionRange")
         if selection_range is not None:
-            GodotLanguageServer._fix_range_end(selection_range, lines)
+            fixed_sel_range, sel_changed = GodotLanguageServer._copy_and_fix_range(selection_range, lines)
+            if sel_changed:
+                symbol["selectionRange"] = fixed_sel_range
+                changed = True
+        if changed and body_factory is not None and "body" in symbol:
+            symbol.pop("body", None)
+            symbol["body"] = body_factory.create_symbol_body(symbol)
         for child in symbol.get("children") or []:
-            GodotLanguageServer._fix_symbol_ranges(child, lines)
+            GodotLanguageServer._fix_symbol_ranges(child, lines, body_factory)

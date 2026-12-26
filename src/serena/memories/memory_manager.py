@@ -540,8 +540,11 @@ class MemoryManager:
             old_mode = None
         fd, tmp_name = tempfile.mkstemp(dir=str(new_path.parent), prefix=new_path.name + ".", suffix=".tmp")
         tmp_path = Path(tmp_name)
+        fd_owned = True
         try:
-            with os.fdopen(fd, "wb") as f:
+            f = os.fdopen(fd, "wb")
+            fd_owned = False
+            with f:
                 f.write(raw_bytes)
                 f.flush()
                 os.fsync(f.fileno())
@@ -569,6 +572,11 @@ class MemoryManager:
                     raise FileExistsError(f"Memory {new_name} already exists.")
                 os.rename(tmp_path, new_path)
         except BaseException:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             if os.path.lexists(tmp_path):
                 try:
                     tmp_path.unlink()
@@ -658,8 +666,9 @@ class MemoryManager:
         total_updates = 0
         try:
             for target_name, original_content, updated_content, n_replacements in planned_updates:
-                self.save_memory(target_name, updated_content, is_tool_context=is_tool_context)
+                # record rollback entry before writing so an interrupt after os.replace still restores the file
                 written_backups.append((target_name, original_content))
+                self.save_memory(target_name, updated_content, is_tool_context=is_tool_context)
                 total_updates += n_replacements
         except BaseException:
             # restore already-rewritten memories and reverse the rename on mid-batch failure

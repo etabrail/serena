@@ -338,7 +338,7 @@ class VueLanguageServer(SolidLanguageServer):
 
     def _send_ts_references_request_with_status(self, relative_file_path: str, line: int, column: int) -> ReferenceLocationsResult:
         assert self._ts_server is not None
-        uri = PathUtils.path_to_uri(os.path.join(self.repository_root_path, relative_file_path))
+        uri = self._resolve_file_uri(relative_file_path)
         request_params = {
             "textDocument": {"uri": uri},
             "position": {"line": line, "character": column},
@@ -350,26 +350,26 @@ class VueLanguageServer(SolidLanguageServer):
 
         result: list[ls_types.Location] = []
         dropped: list[DroppedReferenceLocation] = []
-        resolved_repo_root = Path(self.repository_root_path).resolve()
         if response is not None:
             for item in response:
                 abs_path = PathUtils.uri_to_path(item["uri"])
                 resolved_abs = Path(abs_path).resolve()
-                if not resolved_abs.is_relative_to(resolved_repo_root):
+                ws_status = self.PathWorkspaceStatus.from_abs_resolved_path(resolved_abs, self)
+                if not ws_status.is_in_workspace_folder or ws_status.workspace_root is None:
                     log.debug(f"Found reference outside repository: {abs_path}, skipping")
                     dropped.append(DroppedReferenceLocation(uri=item["uri"], reason="outside_repository", path=abs_path))
                     continue
 
-                rel_path = resolved_abs.relative_to(resolved_repo_root)
-                if self.is_ignored_path(str(rel_path)):
+                rel_path = os.path.relpath(str(resolved_abs), self.repository_root_path)
+                if self.is_ignored_path(rel_path):
                     log.debug(f"Ignoring reference in {rel_path}")
-                    dropped.append(DroppedReferenceLocation(uri=item["uri"], reason="ignored_path", path=str(rel_path)))
+                    dropped.append(DroppedReferenceLocation(uri=item["uri"], reason="ignored_path", path=rel_path))
                     continue
 
                 new_item: dict = {}
                 new_item.update(item)
                 new_item["absolutePath"] = str(abs_path)
-                new_item["relativePath"] = str(rel_path)
+                new_item["relativePath"] = rel_path
                 result.append(ls_types.Location(**new_item))  # type: ignore
 
         return self._normalized_reference_locations(result, dropped)
@@ -380,8 +380,7 @@ class VueLanguageServer(SolidLanguageServer):
     def _request_file_references_with_status(self, relative_file_path: str) -> ReferenceLocationsResult:
         self._ensure_ls_operational()
 
-        absolute_file_path = os.path.join(self.repository_root_path, relative_file_path)
-        uri = PathUtils.path_to_uri(absolute_file_path)
+        uri = self._resolve_file_uri(relative_file_path)
 
         request_params = {"textDocument": {"uri": uri}}
 
@@ -418,7 +417,6 @@ class VueLanguageServer(SolidLanguageServer):
 
             ret: list[Location] = []
             dropped: list[DroppedReferenceLocation] = []
-            resolved_repo_root = Path(self.repository_root_path).resolve()
             for item in response:
                 if not isinstance(item, dict) or "uri" not in item:
                     log.debug(f"Skipping invalid location item: {item}")
@@ -427,21 +425,22 @@ class VueLanguageServer(SolidLanguageServer):
 
                 abs_path = PathUtils.uri_to_path(item["uri"])
                 resolved_abs = Path(abs_path).resolve()
-                if not resolved_abs.is_relative_to(resolved_repo_root):
+                ws_status = self.PathWorkspaceStatus.from_abs_resolved_path(resolved_abs, self)
+                if not ws_status.is_in_workspace_folder or ws_status.workspace_root is None:
                     log.warning(f"Found file reference outside repository: {abs_path}, skipping")
                     dropped.append(DroppedReferenceLocation(uri=str(item["uri"]), reason="outside_repository", path=abs_path))
                     continue
 
-                rel_path = resolved_abs.relative_to(resolved_repo_root)
-                if self.is_ignored_path(str(rel_path)):
+                rel_path = os.path.relpath(str(resolved_abs), self.repository_root_path)
+                if self.is_ignored_path(rel_path):
                     log.debug(f"Ignoring file reference in {rel_path}")
-                    dropped.append(DroppedReferenceLocation(uri=str(item["uri"]), reason="ignored_path", path=str(rel_path)))
+                    dropped.append(DroppedReferenceLocation(uri=str(item["uri"]), reason="ignored_path", path=rel_path))
                     continue
 
                 new_item: dict = {}
                 new_item.update(item)
                 new_item["absolutePath"] = str(abs_path)
-                new_item["relativePath"] = str(rel_path)
+                new_item["relativePath"] = rel_path
                 ret.append(Location(**new_item))  # type: ignore
 
             log.debug(f"Found {len(ret)} file references for {relative_file_path}")
@@ -475,11 +474,13 @@ class VueLanguageServer(SolidLanguageServer):
 
             seen = set()
             for ref in symbol_refs:
-                key = (ref["uri"], ref["range"]["start"]["line"], ref["range"]["start"]["character"])
+                loc_key = os.path.normcase(ref["absolutePath"]) if "absolutePath" in ref else ref["uri"]
+                key = (loc_key, ref["range"]["start"]["line"], ref["range"]["start"]["character"])
                 seen.add(key)
 
             for file_ref in file_refs_result.locations:
-                key = (file_ref["uri"], file_ref["range"]["start"]["line"], file_ref["range"]["start"]["character"])
+                loc_key = os.path.normcase(file_ref["absolutePath"]) if "absolutePath" in file_ref else file_ref["uri"]
+                key = (loc_key, file_ref["range"]["start"]["line"], file_ref["range"]["start"]["character"])
                 if key not in seen:
                     symbol_refs.append(file_ref)
                     seen.add(key)
@@ -524,6 +525,56 @@ class VueLanguageServer(SolidLanguageServer):
         self._ensure_ls_operational()
         assert self._ts_server is not None
         return self._ts_server.request_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
+
+    @override
+    def get_published_diagnostics_generation(self, relative_file_path: str) -> int:
+        if self._ts_server is not None:
+            return self._ts_server.get_published_diagnostics_generation(relative_file_path)
+        return super().get_published_diagnostics_generation(relative_file_path)
+
+    @override
+    def get_cached_published_text_document_diagnostics(
+        self,
+        relative_file_path: str,
+        start_line: int = 0,
+        end_line: int = -1,
+        min_severity: int = 4,
+    ) -> list[ls_types.Diagnostic] | None:
+        if self._ts_server is not None:
+            return self._ts_server.get_cached_published_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
+        return super().get_cached_published_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
+
+    @override
+    def request_published_text_document_diagnostics(
+        self,
+        relative_file_path: str,
+        after_generation: int = -1,
+        timeout: float = 2.5,
+        start_line: int = 0,
+        end_line: int = -1,
+        min_severity: int = 4,
+        allow_cached: bool = True,
+    ) -> list[ls_types.Diagnostic] | None:
+        self._ensure_ls_operational()
+        if self._ts_server is not None:
+            return self._ts_server.request_published_text_document_diagnostics(
+                relative_file_path,
+                after_generation=after_generation,
+                timeout=timeout,
+                start_line=start_line,
+                end_line=end_line,
+                min_severity=min_severity,
+                allow_cached=allow_cached,
+            )
+        return super().request_published_text_document_diagnostics(
+            relative_file_path,
+            after_generation=after_generation,
+            timeout=timeout,
+            start_line=start_line,
+            end_line=end_line,
+            min_severity=min_severity,
+            allow_cached=allow_cached,
+        )
 
     @override
     def request_document_formatting(
@@ -800,10 +851,9 @@ class VueLanguageServer(SolidLanguageServer):
 
             self._ts_server_started = True
             log.info("Companion TypeScript server ready")
-        except Exception as e:
+        except BaseException as e:
             log.error(f"Error starting TypeScript server: {e}")
-            self._ts_server = None
-            self._ts_server_started = False
+            self._stop_typescript_server()
             raise
 
     def _forward_tsserver_request(self, method: str, params: dict) -> Any:

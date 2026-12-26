@@ -432,11 +432,11 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
             local_override_keys: list[str] = []
             if save_to_disk:
                 cls._assert_untrusted_config_path_safe(Path(project_root), project_yml_path, is_trusted=is_trusted)
+                cls._assert_untrusted_config_path_safe(Path(project_root), project_local_yml_path, is_trusted=is_trusted)
                 log.info("Saving project configuration to %s", project_yml_path)
                 os.makedirs(os.path.dirname(project_yml_path) or ".", exist_ok=True)
                 with cls._save_lock, FileLock(project_yml_path + ".lock"):
                     save_yaml(project_yml_path, config_with_comments)
-                    cls._assert_untrusted_config_path_safe(Path(project_root), project_local_yml_path, is_trusted=is_trusted)
                     if not os.path.exists(project_local_yml_path):
                         from serena.util.file_system import write_bytes_atomic
 
@@ -1476,14 +1476,27 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
                     handled_project_paths.add(project_path)
 
             persisted.projects = combined_projects
-            normalized_removed = {os.path.normcase(os.path.normpath(p)) for p in removed_paths}
-            normalized_combined = {os.path.normcase(os.path.normpath(str(p.project_root))) for p in combined_projects}
+
+            def _path_keys(raw_path: str) -> set[str]:
+                keys = {os.path.normcase(os.path.normpath(raw_path))}
+                try:
+                    keys.add(os.path.normcase(os.path.realpath(raw_path)))
+                except OSError:
+                    pass
+                return keys
+
+            normalized_removed: set[str] = set()
+            for p in removed_paths:
+                normalized_removed.update(_path_keys(p))
+            normalized_combined: set[str] = set()
+            for p in combined_projects:
+                normalized_combined.update(_path_keys(str(p.project_root)))
             persisted._unloaded_project_paths = [
                 raw_path
                 for raw_path in persisted._unloaded_project_paths
                 if raw_path not in removed_paths
-                and os.path.normcase(os.path.normpath(raw_path)) not in normalized_removed
-                and os.path.normcase(os.path.normpath(raw_path)) not in normalized_combined
+                and not (_path_keys(raw_path) & normalized_removed)
+                and not (_path_keys(raw_path) & normalized_combined)
             ]
             persisted._save()
             self._projects_at_load = current_paths

@@ -277,8 +277,7 @@ class TaploServer(SolidLanguageServer):
 
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
-        if dirname == ".vscode":
+        if self._matches_dirname(dirname, (".vscode",)):
             # special case, one might want to analyze toml files in .vscode
             return False
-        dirnames_to_ignore = ["target", ".cargo", "node_modules"]
-        return dirname in dirnames_to_ignore or super().is_ignored_dirname(dirname)
+        return self._matches_dirname(dirname, ("target", ".cargo", "node_modules")) or super().is_ignored_dirname(dirname)

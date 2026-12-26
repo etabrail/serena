@@ -446,7 +446,7 @@ class AngularLanguageServer(SolidLanguageServer):
                 self._ts_server.server_ready.set()
             self._ts_server_started = True
             log.info("Companion TypeScript server ready")
-        except Exception:
+        except BaseException:
             # Stop before dropping the reference. The companion spawns its node process in
             # `server.start()` and only *then* initializes, so every failure after that point --
             # an initialize timeout, or one of the capability asserts on the response -- would
@@ -506,6 +506,9 @@ class AngularLanguageServer(SolidLanguageServer):
             # swallowed, so an orphaned process would never be surfaced by a propagating exception.
             log.exception("Error starting companion HTML server; .html documentSymbol will return []")
             self._stop_html_server()
+        except BaseException:
+            self._stop_html_server()
+            raise
 
     def _stop_html_server(self) -> None:
         if self._html_server is not None:
@@ -651,7 +654,7 @@ class AngularLanguageServer(SolidLanguageServer):
             self.server.notify.initialized({})
             self._warm_up_project()
             self._activate_additional_workspaces()
-        except Exception:
+        except BaseException:
             self._stop_typescript_server()
             self._stop_html_server()
             try:
@@ -771,20 +774,40 @@ class AngularLanguageServer(SolidLanguageServer):
     # Request routing — see module docstring for rationale per (op, ext) pair.
     # ---------------------------------------------------------------------
 
+    @staticmethod
+    def _request_companion_raw_document_symbols(
+        companion: SolidLanguageServer,
+        relative_file_path: str,
+        file_data: LSPFileBuffer | None,
+    ) -> list[SymbolInformation] | list[DocumentSymbol] | None:
+        with companion.open_file(relative_file_path) as companion_fb:
+            if file_data is not None and file_data._is_dirty_in_memory:
+                dirty_contents = file_data.contents
+                if companion_fb.contents != dirty_contents:
+                    was_dirty = companion_fb._is_dirty_in_memory
+                    prev_contents = companion_fb.contents
+                    companion.set_file_buffer_contents(relative_file_path, dirty_contents)
+                    try:
+                        return companion._request_raw_document_symbols(relative_file_path, file_data=companion_fb)
+                    finally:
+                        if was_dirty:
+                            companion.set_file_buffer_contents(relative_file_path, prev_contents)
+                        else:
+                            companion.reload_file_buffer_from_disk(relative_file_path)
+            return companion._request_raw_document_symbols(relative_file_path, file_data=companion_fb)
+
     @override
     def _request_raw_document_symbols(
         self, relative_file_path: str, file_data: LSPFileBuffer | None
     ) -> list[SymbolInformation] | list[DocumentSymbol] | None:
         if self._ts_server is not None and self._is_typescript_file(relative_file_path):
-            with self._ts_server.open_file(relative_file_path):
-                return self._ts_server._request_raw_document_symbols(relative_file_path, file_data=None)
+            return self._request_companion_raw_document_symbols(self._ts_server, relative_file_path, file_data)
         # ngserver returns -32601 for textDocument/documentSymbol on every .html file.
         # Route to the HTML companion which gives the structural element tree
         # (works on both plain HTML like index.html and Angular templates).
         if self._is_html_template_file(relative_file_path):
             if self._html_server is not None and self._html_server_started:
-                with self._html_server.open_file(relative_file_path):
-                    return self._html_server._request_raw_document_symbols(relative_file_path, file_data=None)
+                return self._request_companion_raw_document_symbols(self._html_server, relative_file_path, file_data)
             log.debug("HTML companion unavailable for %s; returning None", relative_file_path)
             return None
         return super()._request_raw_document_symbols(relative_file_path, file_data)

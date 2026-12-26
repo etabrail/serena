@@ -1094,13 +1094,19 @@ class SerenaAgent:
         :return: parameters for prompt rendering depending on the current agent interface, language backend and active tools/methods
         """
         with self._prompt_lock:
-            if self._prompt_params is not None:
+            project_overrides = _ACTIVE_PROJECT_OVERRIDES.get()
+            tools_overrides = _ACTIVE_TOOLS_OVERRIDES.get()
+            has_context_override = (project_overrides is not None and id(self) in project_overrides) or (
+                tools_overrides is not None and id(self) in tools_overrides
+            )
+            if self._prompt_params is not None and not has_context_override:
                 return self._prompt_params
 
             if self._agent_interface == AgentInterface.TOOLS:
                 # available tool names are simply the active tools
-                available_tool_names = set(self._active_tools.tool_names)
-                available_tool_marker_names = set(self._active_tools.tool_marker_names)
+                active_tools = self.get_active_tools()
+                available_tool_names = set(active_tools.tool_names)
+                available_tool_marker_names = set(active_tools.tool_marker_names)
 
                 tool_name_mapping = dict(ToolSet.LEGACY_TOOL_NAME_MAPPING)
                 class_replacements = self._language_backend.get_lsp_tool_class_replacements()
@@ -1144,12 +1150,14 @@ class SerenaAgent:
             else:
                 raise ValueError()
 
-            self._prompt_params = self.PromptParams(
+            prompt_params = self.PromptParams(
                 available_tools=available_tool_names,
                 available_markers=available_tool_marker_names,
                 tool_names_mapping=tool_name_mapping,
             )
-            return self._prompt_params
+            if not has_context_override:
+                self._prompt_params = prompt_params
+            return prompt_params
 
     @staticmethod
     def _format_prompt_tag(text: str, tag: str, tag_name_attr: str | None = None) -> str:
@@ -1639,6 +1647,7 @@ class SerenaAgent:
                     f"Switching language backend from {self._language_backend} to {desired_backend} for project '{project.project_name}'"
                 )
                 self._language_backend = desired_backend
+            project.prepare_for_activation()
             self._active_project = project
             project.set_agent(self)
 

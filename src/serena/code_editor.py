@@ -49,7 +49,7 @@ from solidlsp.ls import (
 from solidlsp.ls_exceptions import StaleSymbolSourceError
 from solidlsp.ls_process import request_cancellation_scope
 from solidlsp.ls_utils import PathUtils, TextStepper, TextUtils
-from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType, FileEvent
+from solidlsp.lsp_protocol_handler.lsp_types import DidChangeWatchedFilesParams, FileChangeType, FileEvent
 from solidlsp.navigation import BoundNameTarget
 from solidlsp.symbol_source import (
     OpenSourceEvidence,
@@ -181,7 +181,13 @@ class CodeEditor(Generic[TSymbol], ABC):
                     self._discard_edited_file_changes(edited_file, original_contents, was_dirty_on_entry=was_dirty_on_entry)
                 raise
             if edited_file.get_contents() != original_contents:
-                self._save_edited_file(edited_file)
+                try:
+                    self._save_edited_file(edited_file)
+                except BaseException:
+                    self._discard_edited_file_changes(edited_file, original_contents, was_dirty_on_entry=was_dirty_on_entry)
+                    raise
+            elif not was_dirty_on_entry and self._is_edited_file_dirty(edited_file):
+                self._discard_edited_file_changes(edited_file, original_contents, was_dirty_on_entry=False)
 
     @staticmethod
     def _is_edited_file_dirty(edited_file: "CodeEditor.EditedFile") -> bool:
@@ -567,15 +573,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         lang_server = (
             edited_file._lang_server if isinstance(edited_file, self.EditedFile) else self._get_language_server(edited_file.relative_path)
         )
-        try:
-            super()._save_edited_file(edited_file)
-        except BaseException:
-            # resync open buffer with disk so sibling open handles do not retain failed writes
-            try:
-                lang_server.reload_file_buffer_from_disk(edited_file.relative_path)
-            except Exception:
-                log.debug("Failed to reload buffer after save error for %s", edited_file.relative_path, exc_info=True)
-            raise
+        super()._save_edited_file(edited_file)
 
         abs_path = Path(os.path.join(self.project_root, edited_file.relative_path))
         lang_server.mark_file_buffer_saved(edited_file.relative_path)
@@ -645,7 +643,13 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                     self._discard_edited_file_changes(edited_file, original_contents, was_dirty_on_entry=was_dirty_on_entry)
                 raise
             if edited_file.get_contents() != original_contents:
-                self._save_edited_file(edited_file)
+                try:
+                    self._save_edited_file(edited_file)
+                except BaseException:
+                    self._discard_edited_file_changes(edited_file, original_contents, was_dirty_on_entry=was_dirty_on_entry)
+                    raise
+            elif not was_dirty_on_entry and self._is_edited_file_dirty(edited_file):
+                self._discard_edited_file_changes(edited_file, original_contents, was_dirty_on_entry=False)
 
     def _relative_path_from_uri(self, uri: str) -> str:
         return os.path.relpath(PathUtils.uri_to_path(uri), self.project_root)
@@ -1187,6 +1191,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                     servers_to_notify.append(other_ls)
 
         changes: list[FileEvent] = [{"uri": event.uri, "type": event.change_type} for event in final_changes.events]
+        watched_params: DidChangeWatchedFilesParams = {"changes": changes}
         changed_paths = [
             Path(PathUtils.uri_to_path(event.uri)) for event in final_changes.events if event.change_type == FileChangeType.Changed
         ]
@@ -1198,7 +1203,10 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             if target_ls is lang_server:
                 target_ls.invalidate_caches_for_paths(mutated_abs_paths, dir_prefixes)
                 if changes and target_ls.is_running():
-                    target_ls.server.notify.did_change_watched_files({"changes": changes})
+                    if isinstance(target_ls, SolidLanguageServer):
+                        target_ls.notify_watched_files_changed(watched_params)
+                    else:
+                        target_ls.server.notify.did_change_watched_files(watched_params)
                 continue
 
             try:
@@ -1207,7 +1215,10 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 log.debug("Failed to invalidate caches on sibling LS %s", target_ls.ls_id, exc_info=True)
             if changes and target_ls.is_running():
                 try:
-                    target_ls.server.notify.did_change_watched_files({"changes": changes})
+                    if isinstance(target_ls, SolidLanguageServer):
+                        target_ls.notify_watched_files_changed(watched_params)
+                    else:
+                        target_ls.server.notify.did_change_watched_files(watched_params)
                 except Exception:
                     log.debug("Failed to send didChangeWatchedFiles to sibling LS %s", target_ls.ls_id, exc_info=True)
             if target_ls.is_running():
@@ -1218,7 +1229,10 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                         log.debug("Failed to close activation buffer on sibling LS for %s", deleted_path, exc_info=True)
                 for changed_path in changed_paths:
                     try:
-                        target_ls.resync_open_buffer_for_path(changed_path)
+                        try:
+                            target_ls.resync_open_buffer_for_path(changed_path, force=True)
+                        except TypeError:
+                            target_ls.resync_open_buffer_for_path(changed_path)
                     except Exception:
                         log.debug("Failed to resync open buffer on sibling LS for %s", changed_path, exc_info=True)
 

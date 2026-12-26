@@ -33,6 +33,7 @@ class ExternalProjectContextManager:
         self._agent = agent
         self._project_name_or_root = project_name_or_root
         self._active_project_context = None
+        self._entrypoint = None
         self._read_only = read_only
 
     def __enter__(self) -> None:
@@ -48,17 +49,31 @@ class ExternalProjectContextManager:
             raise ValueError(f"Project '{self._project_name_or_root}' is not registered and cannot be queried")
         project = registered_project.get_project_instance(self._agent.serena_config)
         project.set_agent(self._agent)
-        self._active_project_context = self._agent.active_project_context(project)
-        self._active_project_context.__enter__()
+        active_project_context = self._agent.active_project_context(project)
+        active_project_context.__enter__()
 
         # switch the facades to the external project, always honoring read_only project configs
-        effective_read_only = self._read_only or project.project_config.read_only
-        entrypoint.set_external_project_(ExternalProjectExecution(str(registered_project.project_root), effective_read_only, self._agent))
+        try:
+            effective_read_only = self._read_only or project.project_config.read_only
+            entrypoint.set_external_project_(
+                ExternalProjectExecution(str(registered_project.project_root), effective_read_only, self._agent)
+            )
+        except BaseException:
+            active_project_context.__exit__(None, None, None)
+            raise
+        self._entrypoint = entrypoint
+        self._active_project_context = active_project_context
 
     def __exit__(self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None) -> None:
-        self._agent.get_repl().entrypoint.set_external_project_(None)
-        assert self._active_project_context is not None
-        self._active_project_context.__exit__(exc_type, exc_value, traceback)
+        try:
+            if self._entrypoint is not None:
+                self._entrypoint.set_external_project_(None)
+        finally:
+            self._entrypoint = None
+            active_project_context = self._active_project_context
+            self._active_project_context = None
+            assert active_project_context is not None
+            active_project_context.__exit__(exc_type, exc_value, traceback)
 
 
 class ExternalProjectsApi(FacadeApi):

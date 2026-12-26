@@ -12,6 +12,7 @@ import platform
 import re
 import stat
 import time
+from collections.abc import Iterable
 from pathlib import Path
 
 from overrides import override
@@ -845,6 +846,42 @@ class ALLanguageServer(SolidLanguageServer):
     def request_document_symbols(self, relative_file_path: str, file_buffer: LSPFileBuffer | None = None) -> DocumentSymbols:
         relative_file_path = self._normalize_path(relative_file_path)
         return super().request_document_symbols(relative_file_path, file_buffer=file_buffer)
+
+    def _purge_al_original_names_for_file(self, relative_file_path: str) -> None:
+        key_path = self._normalize_path(relative_file_path)
+        for cache_key in [k for k in self._al_original_names if k[0] == key_path]:
+            self._al_original_names.pop(cache_key, None)
+
+    @override
+    def _build_document_symbols_from_raw_symbols(self, relative_file_path: str, file_buffer: LSPFileBuffer) -> DocumentSymbols:
+        self._purge_al_original_names_for_file(relative_file_path)
+        return super()._build_document_symbols_from_raw_symbols(relative_file_path, file_buffer)
+
+    @override
+    def invalidate_caches_for_paths(
+        self,
+        abs_paths: Iterable[Path | str],
+        dir_prefixes: Iterable[Path | str] = (),
+    ) -> None:
+        norm_exact: set[str] = set()
+        for p in abs_paths:
+            norm_exact.update(self._reservation_path_identities(p))
+        norm_prefixes: set[str] = set()
+        for d in dir_prefixes:
+            norm_prefixes.update(self._reservation_prefix_identities(d))
+        for cache_key in list(self._al_original_names.keys()):
+            candidate = Path(self.repository_root_path, cache_key[0])
+            if any(
+                ident in norm_exact or any((ident.rstrip(os.sep) + os.sep) == pfx or ident.startswith(pfx) for pfx in norm_prefixes)
+                for ident in self._reservation_path_identities(candidate)
+            ):
+                self._al_original_names.pop(cache_key, None)
+        super().invalidate_caches_for_paths(abs_paths, dir_prefixes)
+
+    @override
+    def stop(self, shutdown_timeout: float = 2.0) -> None:
+        self._al_original_names.clear()
+        super().stop(shutdown_timeout)
 
     def _normalize_symbol_name(self, symbol: RawDocumentSymbol, relative_file_path: str) -> str:
         # Override to normalize AL symbol names by stripping object type and ID metadata.

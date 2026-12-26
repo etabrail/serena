@@ -13,8 +13,8 @@ import threading
 import uuid
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Callable, Hashable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from copy import copy
 from dataclasses import dataclass
 from pathlib import Path, PurePath
@@ -1344,17 +1344,26 @@ class LSPFileBuffer:
 
     def mark_saved_to_disk(self) -> None:
         """Mark the current in-memory buffer contents as persisted to disk and refresh stat tracking."""
-        if self._contents is not None and "\r\n" in self._contents:
-            self._contents = self._contents.replace("\r\n", "\n")
-            self._content_hash = None
+        contents_changed = False
+        if self._contents is not None and ("\r\n" in self._contents or "\r" in self._contents):
+            normalized = self._contents.replace("\r\n", "\n").replace("\r", "\n")
+            if normalized != self._contents:
+                self._contents = normalized
+                self._content_hash = None
+                contents_changed = True
         self._is_dirty_in_memory = False
         try:
             saved_stat = self._get_file_stat_signature()
         except OSError:
             saved_stat = None
         self._read_file_stat = saved_stat
-        if self._is_open_in_ls and not self._needs_ls_sync:
-            self._read_file_stat_passed_to_ls = saved_stat
+        if self._is_open_in_ls:
+            if contents_changed:
+                self._needs_ls_sync = True
+                self._read_file_stat_passed_to_ls = None
+                self._open_in_ls()
+            elif not self._needs_ls_sync:
+                self._read_file_stat_passed_to_ls = saved_stat
 
     def reload_from_disk(self) -> None:
         """Discard unsaved in-memory edits, reload from disk, and resync the language server if open."""
@@ -1509,15 +1518,21 @@ class SolidLanguageServer(ABC):
     """
     _cache_loader = SafePickleLoader(allowed_classes=[*_SYMBOL_CACHE_TYPES, *_LS_SPECIFIC_SETTINGS_TYPES])
 
+    @staticmethod
+    def _matches_dirname(dirname: str, names: Collection[str]) -> bool:
+        """Match a directory name against ``names``, case-insensitively on Windows."""
+        if os.name == "nt":
+            lowered = dirname.lower()
+            return any(lowered == candidate.lower() for candidate in names)
+        return dirname in names
+
     # To be overridden and extended by subclasses
     def is_ignored_dirname(self, dirname: str) -> bool:
         """
         A language-specific condition for directories that should always be ignored. For example, venv
         in Python and node_modules in JS/TS should be ignored always.
         """
-        if os.name == "nt":
-            return dirname.lower() in {d.lower() for d in self._ALWAYS_IGNORED_DIRS}
-        return dirname in self._ALWAYS_IGNORED_DIRS
+        return self._matches_dirname(dirname, self._ALWAYS_IGNORED_DIRS)
 
     @staticmethod
     def _determine_log_level(line: str) -> int:
@@ -2387,11 +2402,20 @@ class SolidLanguageServer(ABC):
         """
         Called when one or more files were newly created on disk (detected outside of Serena's own file
         tools, e.g. by :class:`serena.ls_manager.LanguageServerFileChangeNotifier`), before those files are
-        opened via :meth:`open_file`. The default implementation does nothing: a `didChangeWatchedFiles`
-        notification followed by an open/close cycle is enough for most backends to fold a new file into
-        their index. Override this for a language server whose project system needs an explicit reload to
-        become aware of a file that did not exist when the project was first loaded.
+        opened via :meth:`open_file`. The default implementation forwards to any companion servers: a
+        `didChangeWatchedFiles` notification followed by an open/close cycle is enough for most backends
+        to fold a new file into their index. Override this for a language server whose project system needs
+        an explicit reload to become aware of a file that did not exist when the project was first loaded.
         """
+        for companion in self._iter_companion_servers():
+            companion.notify_files_created(relative_file_paths)
+
+    def notify_watched_files_changed(self, params: lsp_types.DidChangeWatchedFilesParams) -> None:
+        """Send ``workspace/didChangeWatchedFiles`` to this server and any running companion servers."""
+        if self.server.is_running():
+            self.server.notify.did_change_watched_files(params)
+        for companion in self._iter_companion_servers():
+            companion.notify_watched_files_changed(params)
 
     # --- Cross-workspace / additional workspace folder support ---
 
@@ -2420,10 +2444,13 @@ class SolidLanguageServer(ABC):
             :param path: an absolute, resolved Path instance
             :param ls: the language server instance
             """
-            for workspace in ls._abs_workspace_folders_all:
+            workspaces = getattr(ls, "_abs_workspace_folders_all", None)
+            if workspaces is None:
+                workspaces = [str(Path(ls.repository_root_path).resolve())]
+            for workspace in workspaces:
                 if path.is_relative_to(workspace):
                     return SolidLanguageServer.PathWorkspaceStatus(
-                        ls=ls, is_in_workspace_folder=True, workspace_root=workspace, resolve_abs_path=path
+                        ls=ls, is_in_workspace_folder=True, workspace_root=str(workspace), resolve_abs_path=path
                     )
             return SolidLanguageServer.PathWorkspaceStatus(ls=ls, is_in_workspace_folder=False, resolve_abs_path=path)
 
@@ -2754,7 +2781,7 @@ class SolidLanguageServer(ABC):
             for part in dir_parts:
                 if not part:  # Skip empty parts (e.g., from leading '/')
                     continue
-                if self.is_ignored_dirname(part):
+                if self.is_ignored_dirname(part) or (os.name == "nt" and self.is_ignored_dirname(part.lower())):
                     return True
 
         # apply the unsupported-extension rule to files
@@ -2882,7 +2909,7 @@ class SolidLanguageServer(ABC):
         effective_token = transaction_token if transaction_token is not None else _ACTIVE_TRANSACTION_TOKEN.get()
         identities = self._reservation_path_identities(abs_path)
         with res_lock:
-            return any(
+            reserved_here = any(
                 self._is_path_reserved_locked(
                     norm,
                     reserved_paths,
@@ -2892,6 +2919,12 @@ class SolidLanguageServer(ABC):
                 )
                 for norm in identities
             )
+        if reserved_here:
+            return True
+        return any(
+            companion.is_path_reserved(abs_path, transaction_token=transaction_token, ignore_owner=ignore_owner)
+            for companion in self._iter_companion_servers()
+        )
 
     def _get_open_buffers_affecting_locked(
         self,
@@ -2919,6 +2952,8 @@ class SolidLanguageServer(ABC):
         with res_lock:
             for prefix in prefixes:
                 reserved_prefixes.setdefault(prefix, set()).add(transaction_token)
+        for companion in self._iter_companion_servers():
+            companion.add_reserved_prefix(transaction_token, dir_path)
         return prefixes
 
     def add_persistent_excluded_prefix(self, dir_path: Path | str) -> tuple[str, ...]:
@@ -2940,6 +2975,8 @@ class SolidLanguageServer(ABC):
                     owners.discard(transaction_token)
                     if not owners:
                         reserved_prefixes.pop(pfx, None)
+        for companion in self._iter_companion_servers():
+            companion.remove_reserved_prefix(transaction_token, normalized_prefix)
 
     @contextmanager
     def reserve_paths(
@@ -2948,6 +2985,7 @@ class SolidLanguageServer(ABC):
         dir_prefixes: Iterable[Path | str] = (),
         *,
         require_no_open_buffers: bool = False,
+        _transaction_token: str | None = None,
     ) -> Iterator[str]:
         """
         Atomically reserves exact file paths and directory descendant prefixes (both lexical
@@ -2957,53 +2995,70 @@ class SolidLanguageServer(ABC):
         reservation (preventing check-then-register races).
         """
         _tx_lock, res_lock, reserved_paths, reserved_prefixes = self._ensure_reservation_state()
-        token = uuid.uuid4().hex
+        exact_list = list(exact_paths)
+        prefix_list = list(dir_prefixes)
+        token = _transaction_token if _transaction_token is not None else uuid.uuid4().hex
         norm_exact: set[str] = set()
-        for p in exact_paths:
+        for p in exact_list:
             norm_exact.update(self._reservation_path_identities(p))
         norm_prefixes: set[str] = set()
-        for d in dir_prefixes:
+        for d in prefix_list:
             norm_prefixes.update(self._reservation_prefix_identities(d))
 
-        with res_lock:
-            if require_no_open_buffers:
-                open_buffers = self._get_open_buffers_affecting_locked(norm_exact, norm_prefixes)
-                blocking_buffers = [fb for fb in open_buffers if not (fb._is_workspace_activation_buffer and fb.ref_count == 1)]
-                if blocking_buffers:
-                    open_paths = ", ".join(str(fb.abs_path) for fb in blocking_buffers)
-                    raise ValueError(
-                        f"Cannot apply workspace edit while affected file buffer(s) are still open (ref_count > 0): {open_paths}"
-                    )
-                for fb in open_buffers:
-                    fb.ref_count = 0
-                    try:
-                        fb.close()
-                    finally:
-                        if self.open_file_buffers.get(fb.uri) is fb:
-                            del self.open_file_buffers[fb.uri]
-            for p in norm_exact:
-                reserved_paths.setdefault(p, set()).add(token)
-            for prefix in norm_prefixes:
-                reserved_prefixes.setdefault(prefix, set()).add(token)
-
-        ctx_token = _ACTIVE_TRANSACTION_TOKEN.set(token)
-        try:
-            yield token
-        finally:
-            _ACTIVE_TRANSACTION_TOKEN.reset(ctx_token)
+        with ExitStack() as stack:
             with res_lock:
+                if require_no_open_buffers:
+                    open_buffers = self._get_open_buffers_affecting_locked(norm_exact, norm_prefixes)
+                    blocking_buffers = [fb for fb in open_buffers if not (fb._is_workspace_activation_buffer and fb.ref_count == 1)]
+                    if blocking_buffers:
+                        open_paths = ", ".join(str(fb.abs_path) for fb in blocking_buffers)
+                        raise ValueError(
+                            f"Cannot apply workspace edit while affected file buffer(s) are still open (ref_count > 0): {open_paths}"
+                        )
+                    for fb in open_buffers:
+                        fb.ref_count = 0
+                        try:
+                            fb.close()
+                        finally:
+                            if self.open_file_buffers.get(fb.uri) is fb:
+                                del self.open_file_buffers[fb.uri]
                 for p in norm_exact:
-                    owners = reserved_paths.get(p)
-                    if owners is not None:
-                        owners.discard(token)
-                        if not owners:
-                            reserved_paths.pop(p, None)
+                    reserved_paths.setdefault(p, set()).add(token)
                 for prefix in norm_prefixes:
-                    owners = reserved_prefixes.get(prefix)
-                    if owners is not None:
-                        owners.discard(token)
-                        if not owners:
-                            reserved_prefixes.pop(prefix, None)
+                    reserved_prefixes.setdefault(prefix, set()).add(token)
+
+            def _release_local() -> None:
+                with res_lock:
+                    for p in norm_exact:
+                        owners = reserved_paths.get(p)
+                        if owners is not None:
+                            owners.discard(token)
+                            if not owners:
+                                reserved_paths.pop(p, None)
+                    for prefix in norm_prefixes:
+                        owners = reserved_prefixes.get(prefix)
+                        if owners is not None:
+                            owners.discard(token)
+                            if not owners:
+                                reserved_prefixes.pop(prefix, None)
+
+            stack.callback(_release_local)
+            for companion in self._iter_companion_servers():
+                stack.enter_context(
+                    companion.reserve_paths(
+                        exact_list,
+                        prefix_list,
+                        require_no_open_buffers=require_no_open_buffers,
+                        _transaction_token=token,
+                    )
+                )
+
+            ctx_token = _ACTIVE_TRANSACTION_TOKEN.set(token) if _transaction_token is None else None
+            try:
+                yield token
+            finally:
+                if ctx_token is not None:
+                    _ACTIVE_TRANSACTION_TOKEN.reset(ctx_token)
 
     def get_open_buffers_affecting_paths(
         self,
@@ -3015,14 +3070,19 @@ class SolidLanguageServer(ABC):
         matches any path in ``exact_paths`` or resides inside any directory in ``dir_prefixes``.
         """
         _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+        exact_list = list(exact_paths)
+        prefix_list = list(dir_prefixes)
         norm_exact: set[str] = set()
-        for p in exact_paths:
+        for p in exact_list:
             norm_exact.update(self._reservation_path_identities(p))
         norm_prefixes: set[str] = set()
-        for d in dir_prefixes:
+        for d in prefix_list:
             norm_prefixes.update(self._reservation_prefix_identities(d))
         with res_lock:
-            return self._get_open_buffers_affecting_locked(norm_exact, norm_prefixes)
+            matched = self._get_open_buffers_affecting_locked(norm_exact, norm_prefixes)
+        for companion in self._iter_companion_servers():
+            matched.extend(companion.get_open_buffers_affecting_paths(exact_list, prefix_list))
+        return matched
 
     def invalidate_caches_for_paths(
         self,
@@ -3246,62 +3306,230 @@ class SolidLanguageServer(ABC):
             return change == 2
         return True
 
+    def _find_open_buffers_for_path_locked(self, abs_path: Path | str) -> list[LSPFileBuffer]:
+        """Return all open buffers matching ``abs_path`` across case/symlink identities; caller holds ``res_lock``."""
+        target_identities = self._reservation_path_identities(abs_path)
+        return [
+            fb
+            for fb in self.open_file_buffers.values()
+            if fb.ref_count > 0 and (self._reservation_path_identities(fb.abs_path) & target_identities)
+        ]
+
+    def _apply_set_contents_to_buffer_locked(self, file_buffer: LSPFileBuffer, new_contents: str) -> None:
+        next_version = file_buffer.version + 1
+        if file_buffer.is_open_in_ls:
+            self.server.notify.did_change_text_document(
+                {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
+                    LSPConstants.TEXT_DOCUMENT: {
+                        LSPConstants.VERSION: next_version,
+                        LSPConstants.URI: file_buffer.uri,
+                    },
+                    LSPConstants.CONTENT_CHANGES: [
+                        {
+                            LSPConstants.TEXT: new_contents,
+                        }
+                    ],
+                }
+            )
+            file_buffer.apply_in_memory_change(new_contents, synced_version=next_version)
+        else:
+            file_buffer.apply_in_memory_change(new_contents)
+
+    def _apply_insert_to_buffer_locked(
+        self, file_buffer: LSPFileBuffer, line: int, column: int, text_to_be_inserted: str
+    ) -> tuple[int, int]:
+        if file_buffer.is_open_in_ls:
+            file_buffer.ensure_open_in_ls()
+        old_contents = file_buffer.contents
+        abs_idx, _eff_line, _eff_cp, lsp_line, lsp_col, needs_leading_newline = TextUtils.canonicalize_codepoint_position(
+            old_contents, line, column, allow_past_eof_append=True
+        )
+        effective_text = ("\n" + text_to_be_inserted) if needs_leading_newline else text_to_be_inserted
+        new_contents = old_contents[:abs_idx] + effective_text + old_contents[abs_idx:]
+        new_l, new_c = TextUtils.get_line_col_from_index(new_contents, abs_idx + len(effective_text))
+
+        next_version = file_buffer.version + 1
+        if file_buffer.is_open_in_ls:
+            if self._supports_incremental_text_document_sync():
+                content_changes: list[dict[str, Any]] = [
+                    {
+                        LSPConstants.RANGE: {
+                            "start": {"line": lsp_line, "character": lsp_col},
+                            "end": {"line": lsp_line, "character": lsp_col},
+                        },
+                        "text": effective_text,
+                    }
+                ]
+            else:
+                content_changes = [{LSPConstants.TEXT: new_contents}]
+            self.server.notify.did_change_text_document(
+                {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
+                    LSPConstants.TEXT_DOCUMENT: {
+                        LSPConstants.VERSION: next_version,
+                        LSPConstants.URI: file_buffer.uri,
+                    },
+                    LSPConstants.CONTENT_CHANGES: content_changes,
+                }
+            )
+            file_buffer.apply_in_memory_change(new_contents, synced_version=next_version)
+        else:
+            file_buffer.apply_in_memory_change(new_contents)
+        return new_l, new_c
+
+    def _apply_delete_to_buffer_locked(self, file_buffer: LSPFileBuffer, start: ls_types.Position, end: ls_types.Position) -> str:
+        if file_buffer.is_open_in_ls:
+            file_buffer.ensure_open_in_ls()
+        old_contents = file_buffer.contents
+        start_idx, start_line, start_cp, lsp_start_line, lsp_start_col, _ = TextUtils.canonicalize_codepoint_position(
+            old_contents, start["line"], start["character"]
+        )
+        end_idx, end_line, end_cp, lsp_end_line, lsp_end_col, _ = TextUtils.canonicalize_codepoint_position(
+            old_contents, end["line"], end["character"]
+        )
+        if start_idx > end_idx:
+            raise ValueError(f"Start position ({start_line=}, {start_cp=}) is after end position ({end_line=}, {end_cp=})")
+
+        deleted_text = old_contents[start_idx:end_idx]
+        new_contents = old_contents[:start_idx] + old_contents[end_idx:]
+
+        next_version = file_buffer.version + 1
+        if file_buffer.is_open_in_ls:
+            if self._supports_incremental_text_document_sync():
+                content_changes: list[dict[str, Any]] = [
+                    {
+                        LSPConstants.RANGE: {
+                            "start": {"line": lsp_start_line, "character": lsp_start_col},
+                            "end": {"line": lsp_end_line, "character": lsp_end_col},
+                        },
+                        "text": "",
+                    }
+                ]
+            else:
+                content_changes = [{LSPConstants.TEXT: new_contents}]
+            self.server.notify.did_change_text_document(
+                {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
+                    LSPConstants.TEXT_DOCUMENT: {
+                        LSPConstants.VERSION: next_version,
+                        LSPConstants.URI: file_buffer.uri,
+                    },
+                    LSPConstants.CONTENT_CHANGES: content_changes,
+                }
+            )
+            file_buffer.apply_in_memory_change(new_contents, synced_version=next_version)
+        else:
+            file_buffer.apply_in_memory_change(new_contents)
+        return deleted_text
+
+    def _apply_text_edits_to_buffer_locked(self, file_buffer: LSPFileBuffer, edits: list[ls_types.TextEdit]) -> None:
+        if file_buffer.is_open_in_ls:
+            file_buffer.ensure_open_in_ls()
+        new_contents = TextUtils.apply_lsp_text_edits(file_buffer.contents, [cast(dict, e) for e in edits])
+        self._apply_set_contents_to_buffer_locked(file_buffer, new_contents)
+
+    def _sync_open_buffers_set_contents(self, abs_path: Path, new_contents: str) -> None:
+        if not self.server_started:
+            return
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+        cleared_uris: list[str] = []
+        with res_lock:
+            for fb in self._find_open_buffers_for_path_locked(abs_path):
+                self._apply_set_contents_to_buffer_locked(fb, new_contents)
+                cleared_uris.append(fb.uri)
+        for uri in cleared_uris:
+            self._clear_published_diagnostics_for_uri(uri)
+        for companion in self._iter_companion_servers():
+            companion._sync_open_buffers_set_contents(abs_path, new_contents)
+
+    def _sync_open_buffers_insert(self, abs_path: Path, line: int, column: int, text_to_be_inserted: str) -> None:
+        if not self.server_started:
+            return
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+        cleared_uris: list[str] = []
+        with res_lock:
+            for fb in self._find_open_buffers_for_path_locked(abs_path):
+                self._apply_insert_to_buffer_locked(fb, line, column, text_to_be_inserted)
+                cleared_uris.append(fb.uri)
+        for uri in cleared_uris:
+            self._clear_published_diagnostics_for_uri(uri)
+        for companion in self._iter_companion_servers():
+            companion._sync_open_buffers_insert(abs_path, line, column, text_to_be_inserted)
+
+    def _sync_open_buffers_delete(self, abs_path: Path, start: ls_types.Position, end: ls_types.Position) -> None:
+        if not self.server_started:
+            return
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+        cleared_uris: list[str] = []
+        with res_lock:
+            for fb in self._find_open_buffers_for_path_locked(abs_path):
+                self._apply_delete_to_buffer_locked(fb, start, end)
+                cleared_uris.append(fb.uri)
+        for uri in cleared_uris:
+            self._clear_published_diagnostics_for_uri(uri)
+        for companion in self._iter_companion_servers():
+            companion._sync_open_buffers_delete(abs_path, start, end)
+
+    def _sync_open_buffers_text_edits(self, abs_path: Path, edits: list[ls_types.TextEdit]) -> None:
+        if not self.server_started:
+            return
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+        cleared_uris: list[str] = []
+        with res_lock:
+            for fb in self._find_open_buffers_for_path_locked(abs_path):
+                self._apply_text_edits_to_buffer_locked(fb, edits)
+                cleared_uris.append(fb.uri)
+        for uri in cleared_uris:
+            self._clear_published_diagnostics_for_uri(uri)
+        for companion in self._iter_companion_servers():
+            companion._sync_open_buffers_text_edits(abs_path, edits)
+
+    def _sync_open_buffers_mark_saved(self, abs_path: Path) -> None:
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+        with res_lock:
+            for fb in self._find_open_buffers_for_path_locked(abs_path):
+                fb.mark_saved_to_disk()
+        for companion in self._iter_companion_servers():
+            companion._sync_open_buffers_mark_saved(abs_path)
+
+    def _sync_open_buffers_reload(self, abs_path: Path) -> None:
+        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+        cleared_uris: list[str] = []
+        with res_lock:
+            for fb in self._find_open_buffers_for_path_locked(abs_path):
+                fb.reload_from_disk()
+                cleared_uris.append(fb.uri)
+        for uri in cleared_uris:
+            self._clear_published_diagnostics_for_uri(uri)
+        for companion in self._iter_companion_servers():
+            companion._sync_open_buffers_reload(abs_path)
+
     def set_file_buffer_contents(self, relative_file_path: str, new_contents: str) -> None:
         """Replace an open buffer's contents and notify the language server via full-document ``didChange``."""
         if not self.server_started:
             log.error("set_file_buffer_contents called before Language Server started")
             raise SolidLSPException("Language Server not started")
 
-        uri = self._resolve_file_uri(relative_file_path)
+        abs_path = self._resolve_workspace_relative_path(relative_file_path)
+        uri = abs_path.as_uri()
         _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
         with res_lock:
             assert uri in self.open_file_buffers
             file_buffer = self.open_file_buffers[uri]
-            next_version = file_buffer.version + 1
-            if file_buffer.is_open_in_ls:
-                self.server.notify.did_change_text_document(
-                    {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
-                        LSPConstants.TEXT_DOCUMENT: {
-                            LSPConstants.VERSION: next_version,
-                            LSPConstants.URI: file_buffer.uri,
-                        },
-                        LSPConstants.CONTENT_CHANGES: [
-                            {
-                                LSPConstants.TEXT: new_contents,
-                            }
-                        ],
-                    }
-                )
-                file_buffer.apply_in_memory_change(new_contents, synced_version=next_version)
-            else:
-                file_buffer.apply_in_memory_change(new_contents)
+            self._apply_set_contents_to_buffer_locked(file_buffer, new_contents)
         self._clear_published_diagnostics_for_uri(uri)
         for companion in self._iter_companion_servers():
-            if companion.find_open_buffer_for_path(str(self._resolve_workspace_relative_path(relative_file_path))) is not None:
-                companion.set_file_buffer_contents(relative_file_path, new_contents)
+            companion._sync_open_buffers_set_contents(abs_path, new_contents)
 
     def mark_file_buffer_saved(self, relative_file_path: str) -> None:
-        """Mark an open buffer clean after persisting its edits to disk."""
-        uri = self._resolve_file_uri(relative_file_path)
-        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
-        with res_lock:
-            file_buffer = self.open_file_buffers.get(uri)
-            if file_buffer is not None:
-                file_buffer.mark_saved_to_disk()
-        for companion in self._iter_companion_servers():
-            companion.mark_file_buffer_saved(relative_file_path)
+        """Mark open buffer(s) matching ``relative_file_path`` clean after persisting edits to disk."""
+        abs_path = self._resolve_workspace_relative_path(relative_file_path)
+        self._sync_open_buffers_mark_saved(abs_path)
 
     def reload_file_buffer_from_disk(self, relative_file_path: str) -> None:
-        """Discard unsaved in-memory edits on an open buffer and resync from disk."""
-        uri = self._resolve_file_uri(relative_file_path)
-        _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
-        with res_lock:
-            file_buffer = self.open_file_buffers.get(uri)
-            if file_buffer is not None:
-                file_buffer.reload_from_disk()
+        """Discard unsaved in-memory edits on open buffer(s) matching ``relative_file_path`` and resync from disk."""
+        abs_path = self._resolve_workspace_relative_path(relative_file_path)
+        uri = abs_path.as_uri()
+        self._sync_open_buffers_reload(abs_path)
         self._clear_published_diagnostics_for_uri(uri)
-        for companion in self._iter_companion_servers():
-            companion.reload_file_buffer_from_disk(relative_file_path)
 
     @contextmanager
     def _open_file_context(
@@ -3348,54 +3576,18 @@ class SolidLanguageServer(ABC):
             log.error("insert_text_at_position called before Language Server started")
             raise SolidLSPException("Language Server not started")
 
-        uri = self._resolve_file_uri(relative_file_path)
+        abs_path = self._resolve_workspace_relative_path(relative_file_path)
+        uri = abs_path.as_uri()
         _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
 
         with res_lock:
             # Ensure the file is open
             assert uri in self.open_file_buffers
-
             file_buffer = self.open_file_buffers[uri]
-            if file_buffer.is_open_in_ls:
-                file_buffer.ensure_open_in_ls()
-            old_contents = file_buffer.contents
-            abs_idx, _eff_line, _eff_cp, lsp_line, lsp_col, needs_leading_newline = TextUtils.canonicalize_codepoint_position(
-                old_contents, line, column, allow_past_eof_append=True
-            )
-            effective_text = ("\n" + text_to_be_inserted) if needs_leading_newline else text_to_be_inserted
-            new_contents = old_contents[:abs_idx] + effective_text + old_contents[abs_idx:]
-            new_l, new_c = TextUtils.get_line_col_from_index(new_contents, abs_idx + len(effective_text))
-
-            next_version = file_buffer.version + 1
-            if file_buffer.is_open_in_ls:
-                if self._supports_incremental_text_document_sync():
-                    content_changes: list[dict[str, Any]] = [
-                        {
-                            LSPConstants.RANGE: {
-                                "start": {"line": lsp_line, "character": lsp_col},
-                                "end": {"line": lsp_line, "character": lsp_col},
-                            },
-                            "text": effective_text,
-                        }
-                    ]
-                else:
-                    content_changes = [{LSPConstants.TEXT: new_contents}]
-                self.server.notify.did_change_text_document(
-                    {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
-                        LSPConstants.TEXT_DOCUMENT: {
-                            LSPConstants.VERSION: next_version,
-                            LSPConstants.URI: file_buffer.uri,
-                        },
-                        LSPConstants.CONTENT_CHANGES: content_changes,
-                    }
-                )
-                file_buffer.apply_in_memory_change(new_contents, synced_version=next_version)
-            else:
-                file_buffer.apply_in_memory_change(new_contents)
+            new_l, new_c = self._apply_insert_to_buffer_locked(file_buffer, line, column, text_to_be_inserted)
         self._clear_published_diagnostics_for_uri(uri)
         for companion in self._iter_companion_servers():
-            if companion.find_open_buffer_for_path(str(self._resolve_workspace_relative_path(relative_file_path))) is not None:
-                companion.insert_text_at_position(relative_file_path, line, column, text_to_be_inserted)
+            companion._sync_open_buffers_insert(abs_path, line, column, text_to_be_inserted)
         return ls_types.Position(line=new_l, character=new_c)
 
     def delete_text_between_positions(
@@ -3411,59 +3603,18 @@ class SolidLanguageServer(ABC):
             log.error("delete_text_between_positions called before Language Server started")
             raise SolidLSPException("Language Server not started")
 
-        uri = self._resolve_file_uri(relative_file_path)
+        abs_path = self._resolve_workspace_relative_path(relative_file_path)
+        uri = abs_path.as_uri()
         _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
 
         with res_lock:
             # Ensure the file is open
             assert uri in self.open_file_buffers
-
             file_buffer = self.open_file_buffers[uri]
-            if file_buffer.is_open_in_ls:
-                file_buffer.ensure_open_in_ls()
-            old_contents = file_buffer.contents
-            start_idx, start_line, start_cp, lsp_start_line, lsp_start_col, _ = TextUtils.canonicalize_codepoint_position(
-                old_contents, start["line"], start["character"]
-            )
-            end_idx, end_line, end_cp, lsp_end_line, lsp_end_col, _ = TextUtils.canonicalize_codepoint_position(
-                old_contents, end["line"], end["character"]
-            )
-            if start_idx > end_idx:
-                raise ValueError(f"Start position ({start_line=}, {start_cp=}) is after end position ({end_line=}, {end_cp=})")
-
-            deleted_text = old_contents[start_idx:end_idx]
-            new_contents = old_contents[:start_idx] + old_contents[end_idx:]
-
-            next_version = file_buffer.version + 1
-            if file_buffer.is_open_in_ls:
-                if self._supports_incremental_text_document_sync():
-                    content_changes: list[dict[str, Any]] = [
-                        {
-                            LSPConstants.RANGE: {
-                                "start": {"line": lsp_start_line, "character": lsp_start_col},
-                                "end": {"line": lsp_end_line, "character": lsp_end_col},
-                            },
-                            "text": "",
-                        }
-                    ]
-                else:
-                    content_changes = [{LSPConstants.TEXT: new_contents}]
-                self.server.notify.did_change_text_document(
-                    {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
-                        LSPConstants.TEXT_DOCUMENT: {
-                            LSPConstants.VERSION: next_version,
-                            LSPConstants.URI: file_buffer.uri,
-                        },
-                        LSPConstants.CONTENT_CHANGES: content_changes,
-                    }
-                )
-                file_buffer.apply_in_memory_change(new_contents, synced_version=next_version)
-            else:
-                file_buffer.apply_in_memory_change(new_contents)
+            deleted_text = self._apply_delete_to_buffer_locked(file_buffer, start, end)
         self._clear_published_diagnostics_for_uri(uri)
         for companion in self._iter_companion_servers():
-            if companion.find_open_buffer_for_path(str(self._resolve_workspace_relative_path(relative_file_path))) is not None:
-                companion.delete_text_between_positions(relative_file_path, start, end)
+            companion._sync_open_buffers_delete(abs_path, start, end)
         return deleted_text
 
     def _send_definition_request(self, definition_params: DefinitionParams) -> Definition | list[LocationLink] | None:
@@ -6458,36 +6609,22 @@ class SolidLanguageServer(ABC):
         """
         if not edits:
             return
+        abs_path = self._resolve_workspace_relative_path(relative_path)
         _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
         with self.open_file(relative_path) as fb:
             with res_lock:
-                if fb.is_open_in_ls:
-                    fb.ensure_open_in_ls()
-                # Resolve, validate, and apply every edit atomically against the original snapshot
-                # before mutating buffer state or notifying the language server.
-                new_contents = TextUtils.apply_lsp_text_edits(fb.contents, [cast(dict, e) for e in edits])
-                next_version = fb.version + 1
-                if fb.is_open_in_ls:
-                    self.server.notify.did_change_text_document(
-                        {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
-                            LSPConstants.TEXT_DOCUMENT: {
-                                LSPConstants.VERSION: next_version,
-                                LSPConstants.URI: fb.uri,
-                            },
-                            LSPConstants.CONTENT_CHANGES: [
-                                {
-                                    LSPConstants.TEXT: new_contents,
-                                }
-                            ],
-                        }
-                    )
-                    fb.apply_in_memory_change(new_contents, synced_version=next_version)
-                else:
-                    fb.apply_in_memory_change(new_contents)
+                self._apply_text_edits_to_buffer_locked(fb, edits)
             self._clear_published_diagnostics_for_uri(fb.uri)
         for companion in self._iter_companion_servers():
-            if companion.find_open_buffer_for_path(str(self._resolve_workspace_relative_path(relative_path))) is not None:
-                companion.apply_text_edits_to_file(relative_path, edits)
+            companion._sync_open_buffers_text_edits(abs_path, edits)
+
+    def _has_any_running_process(self) -> bool:
+        server = getattr(self, "server", None)
+        return (
+            self.is_running()
+            or bool(server is not None and server.is_running())
+            or any(c._has_any_running_process() for c in self._iter_companion_servers())
+        )
 
     def start(self) -> "SolidLanguageServer":
         """
@@ -6501,10 +6638,10 @@ class SolidLanguageServer(ABC):
         try:
             self._start_server()
         except BaseException:
-            # `_start_server()` may raise after already spawning the underlying process (a
-            # capability assertion, initialize() timeout, or cancellation firing post-spawn). Stop it here
-            # so a failed or cancelled start never leaves an orphaned process behind, regardless of caller.
-            if self.is_running():
+            # `_start_server()` may raise after already spawning the primary or a companion
+            # process (so `is_running()` can be False on partial composite startup). Stop
+            # whenever any primary or companion process is running so no process leaks.
+            if self._has_any_running_process():
                 self.stop()
             else:
                 self.server_started = False

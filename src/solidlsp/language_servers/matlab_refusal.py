@@ -122,6 +122,7 @@ class MatlabMutationRefusal:
         "constructor_only_delete": "A constructor cannot be deleted separately from its class.",
         "external_base_method": "The name conflicts with an external base-class method.",
         "external_base_property": "The name conflicts with an external base-class property.",
+        "external_restricts_subclassing": "An external superclass restricts subclassing.",
         "function_based_unit_test": "The function participates in a function-based test.",
         "function_based_unit_test_hook": "The function is a test hook.",
         "hierarchy_cycle": "The class hierarchy contains a cycle.",

@@ -61,8 +61,11 @@ def write_file_atomic(path: str, content: str, *, encoding: str, newline: str | 
     except FileNotFoundError:
         existing_mode = None
     fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=os.path.basename(path) + ".", suffix=".tmp")
+    fd_owned = True
     try:
-        with os.fdopen(fd, "w", encoding=encoding, newline=newline) as f:
+        f = os.fdopen(fd, "w", encoding=encoding, newline=newline)
+        fd_owned = False
+        with f:
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
@@ -73,6 +76,11 @@ def write_file_atomic(path: str, content: str, *, encoding: str, newline: str | 
         os.chmod(tmp_path, existing_mode if existing_mode is not None else _new_file_mode())
         _replace_with_retry(tmp_path, path)
     except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_path)
         except OSError:
@@ -98,8 +106,11 @@ def write_bytes_atomic(path: str, data: bytes, *, forbid_symlink: bool = False) 
         existing_mode = None
     target_dir = os.path.dirname(target_path) or "."
     fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=os.path.basename(target_path) + ".", suffix=".tmp")
+    fd_owned = True
     try:
-        with os.fdopen(fd, "wb") as f:
+        f = os.fdopen(fd, "wb")
+        fd_owned = False
+        with f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
@@ -108,6 +119,11 @@ def write_bytes_atomic(path: str, data: bytes, *, forbid_symlink: bool = False) 
             raise ValueError(f"Refusing atomic byte write to symbolic link: {path!r}")
         _replace_with_retry(tmp_path, target_path)
     except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_path)
         except OSError:

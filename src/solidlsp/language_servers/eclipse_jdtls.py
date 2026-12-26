@@ -17,7 +17,7 @@ import threading
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path, PurePath
-from time import sleep
+from time import monotonic, sleep
 from typing import Any
 
 from overrides import override
@@ -1478,7 +1478,15 @@ class EclipseJDTLS(SolidLanguageServer):
 
         if not self._service_ready_event.is_set():
             log.info("Waiting for service to be ready ...")
-            self._service_ready_event.wait()
+            service_ready_timeout = 120.0
+            deadline = monotonic() + service_ready_timeout
+            while not self._service_ready_event.wait(timeout=0.25):
+                if not self.server.is_running():
+                    raise SolidLSPException("Eclipse JDTLS process terminated before signaling ServiceReady")
+                if monotonic() >= deadline:
+                    raise SolidLSPException(
+                        f"Timed out waiting for Eclipse JDTLS ServiceReady notification after {service_ready_timeout:.0f}s"
+                    )
         log.info("Service is ready")
 
         if not self._project_ready_event.is_set():

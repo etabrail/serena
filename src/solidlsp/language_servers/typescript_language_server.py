@@ -26,7 +26,7 @@ from solidlsp.ls import (
 )
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.ls_utils import PlatformUtils
+from solidlsp.ls_utils import PlatformUtils, TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult, MessageType
 from solidlsp.settings import SolidLSPSettings
 
@@ -825,12 +825,13 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         if end_line >= len(file_lines):
             return symbol
         line = file_lines[end_line]
-        if end_char >= len(line) or line[end_char] != ";":
+        cp_end_char = TextUtils.utf16_col_to_codepoint_col(line, end_char)
+        if cp_end_char >= len(line) or line[cp_end_char] != ";":
             return symbol
 
         # extend the range end past the semicolon, updating both the symbol range and its
         # location range so the replacement range covers it
-        new_end = ls_types.Position(line=end_line, character=end_char + 1)
+        new_end = ls_types.Position(line=end_line, character=TextUtils.codepoint_col_to_utf16_col(line, cp_end_char + 1))
         extended = symbol.copy()
         extended["range"] = ls_types.Range(start=range_info["start"], end=new_end)
         location = extended.get("location")

@@ -19,6 +19,7 @@ from overrides import override
 from serena.util.dotnet import DotNETUtil
 from serena.util.file_system import match_path
 from solidlsp.ls import (
+    DocumentSymbols,
     LanguageServerDependencyProvider,
     LSPFileBuffer,
     RawDocumentSymbol,
@@ -248,7 +249,43 @@ class CSharpLanguageServer(SolidLanguageServer):
 
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
-        return super().is_ignored_dirname(dirname) or dirname in ["bin", "obj", "packages", ".vs"]
+        return super().is_ignored_dirname(dirname) or self._matches_dirname(dirname, ("bin", "obj", "packages", ".vs"))
+
+    def _purge_original_symbol_names_for_file(self, relative_file_path: str) -> None:
+        key_path = self._document_symbols_cache_key(relative_file_path)
+        for cache_key in [k for k in self._original_symbol_names if k[0] == key_path]:
+            self._original_symbol_names.pop(cache_key, None)
+
+    @override
+    def _build_document_symbols_from_raw_symbols(self, relative_file_path: str, file_buffer: LSPFileBuffer) -> DocumentSymbols:
+        self._purge_original_symbol_names_for_file(relative_file_path)
+        return super()._build_document_symbols_from_raw_symbols(relative_file_path, file_buffer)
+
+    @override
+    def invalidate_caches_for_paths(
+        self,
+        abs_paths: Iterable[Path | str],
+        dir_prefixes: Iterable[Path | str] = (),
+    ) -> None:
+        norm_exact: set[str] = set()
+        for p in abs_paths:
+            norm_exact.update(self._reservation_path_identities(p))
+        norm_prefixes: set[str] = set()
+        for d in dir_prefixes:
+            norm_prefixes.update(self._reservation_prefix_identities(d))
+        for cache_key in list(self._original_symbol_names.keys()):
+            candidate = Path(self.repository_root_path, cache_key[0])
+            if any(
+                ident in norm_exact or any((ident.rstrip(os.sep) + os.sep) == pfx or ident.startswith(pfx) for pfx in norm_prefixes)
+                for ident in self._reservation_path_identities(candidate)
+            ):
+                self._original_symbol_names.pop(cache_key, None)
+        super().invalidate_caches_for_paths(abs_paths, dir_prefixes)
+
+    @override
+    def stop(self, shutdown_timeout: float = 2.0) -> None:
+        self._original_symbol_names.clear()
+        super().stop(shutdown_timeout)
 
     @override
     def request_hover(self, relative_file_path: str, line: int, column: int, file_buffer: LSPFileBuffer | None = None) -> Hover | None:
@@ -264,7 +301,8 @@ class CSharpLanguageServer(SolidLanguageServer):
             return None
 
         # Check if we have an original name for this position
-        original_name = self._original_symbol_names.get((relative_file_path, line, column))
+        key_path = self._document_symbols_cache_key(relative_file_path)
+        original_name = self._original_symbol_names.get((key_path, line, column))
 
         if original_name and "contents" in hover:
             contents = hover["contents"]
@@ -301,7 +339,7 @@ class CSharpLanguageServer(SolidLanguageServer):
                 if start and "line" in start and "character" in start:
                     line = start["line"]
                     char = start["character"]
-                    cache_key = (relative_file_path, line, char)
+                    cache_key = (self._document_symbols_cache_key(relative_file_path), line, char)
                     self._original_symbol_names[cache_key] = original_name
 
             # Populate 'detail' field with type/signature information (for UnifiedSymbolInformation)
