@@ -57,13 +57,8 @@ from solidlsp.ls import (
     ImplementationLocationsResult,
     LanguageServerDependencyProvider,
     LSPFileBuffer,
-    MutationPlan,
-    MutationSynced,
-    MutationSyncFailure,
     ReferenceLocationsResult,
-    SealedPlan,
     SolidLanguageServer,
-    StalePlan,
     SymbolBody,
     SymbolQuery,
     SymbolQueryResult,
@@ -73,14 +68,8 @@ from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
 from solidlsp.ls_utils import FileUtils
 from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, SymbolInformation
-from solidlsp.navigation import (
-    AuthoritativeMutations,
-    AuthoritativeNavigation,
-    BoundPositionTarget,
-    ImplementationCoverage,
-    NavigationPosition,
-    ReferenceCoverage,
-)
+from solidlsp.mutations import AuthoritativeMutations, MutationPlan, MutationSynced, MutationSyncFailure, SealedPlan, StalePlan
+from solidlsp.navigation import AuthoritativeNavigation, BoundPositionTarget, ImplementationCoverage, NavigationPosition, ReferenceCoverage
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.symbol_source import SymbolSourceSnapshot
 from solidlsp.test_impact import AuthoritativeTestImpact

@@ -19,9 +19,10 @@ from solidlsp.language_servers.matlab_refusal import MatlabMutationRefusal
 from solidlsp.language_servers.svelte_language_server import SvelteLanguageServer
 from solidlsp.language_servers.typescript_language_server import TypeScriptLanguageServer
 from solidlsp.language_servers.vue_language_server import VueLanguageServer
-from solidlsp.ls import LSPFileBuffer, RenameRefusal, SolidLanguageServer, SymbolBody, SymbolBodyFactory
+from solidlsp.ls import LSPFileBuffer, SolidLanguageServer, SymbolBody, SymbolBodyFactory
 from solidlsp.ls_utils import TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType
+from solidlsp.mutations import RenameRefusal
 
 
 class _FakeCompositeLS(SolidLanguageServer):

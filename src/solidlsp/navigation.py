@@ -11,7 +11,7 @@ import dataclasses
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
 from functools import cached_property
-from typing import TYPE_CHECKING, Literal, Self, get_args
+from typing import Literal, Self, get_args
 
 from sensai.util.string import ToStringMixin
 
@@ -20,9 +20,6 @@ from solidlsp.ls_exceptions import InvalidTextLocationError
 from solidlsp.ls_types import SymbolKind
 from solidlsp.ls_utils import TextUtils
 from solidlsp.symbol_source import SymbolSourceSnapshot, VerifiedSourceView
-
-if TYPE_CHECKING:
-    from solidlsp.ls import MutationPlan, RenameRefusal, SafeDeleteRefusal
 
 
 class SymbolBody(ToStringMixin):
@@ -345,18 +342,6 @@ class BoundNameTarget:
 
 
 BoundSymbolTarget = BoundNameTarget | BoundPositionTarget
-
-
-class AuthoritativeMutations(ABC):
-    """Plan complete workspace edits against an explicit source revision."""
-
-    @abstractmethod
-    def plan_rename(self, target: BoundSymbolTarget, new_name: str) -> MutationPlan | RenameRefusal:
-        """Plan a rename or return the reason for refusing the request."""
-
-    @abstractmethod
-    def plan_safe_delete(self, target: BoundSymbolTarget) -> MutationPlan | SafeDeleteRefusal:
-        """Plan a deletion or return the reason for refusing the request."""
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

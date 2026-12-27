@@ -10,17 +10,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
-from solidlsp.ls import (
-    DocumentTextEdit,
-    MutationPlan,
-    MutationSynced,
-    MutationSyncFailure,
-    ResourceRename,
-    SealedPlan,
-    StalePlan,
-)
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import PathUtils
+from solidlsp.mutations import DocumentTextEdit, MutationPlan, MutationSynced, MutationSyncFailure, ResourceRename, SealedPlan, StalePlan
 
 if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer

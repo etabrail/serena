@@ -6,7 +6,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 import shutil
 import sys
 import tempfile
@@ -21,35 +20,30 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Generic, Literal, Self, TypeVar, cast
-from urllib.parse import urlparse
 
 from serena.jetbrains.jetbrains_plugin_client import JetBrainsPluginClient, ServerNotFoundError
 from serena.symbol import JetBrainsSymbol, LanguageServerSymbol, LanguageServerSymbolRetriever, PositionInFile, Symbol
+from serena.workspace_edit import BoundCreate, BoundDelete, BoundOperation, BoundRename, BoundTextEdit, WorkspaceEditPaths
 from solidlsp import SolidLanguageServer, ls_types
-from solidlsp.ls import (
-    CodeActionItem,
+from solidlsp.ls import CodeActionItem, LSPFileBuffer
+from solidlsp.ls_exceptions import StaleSymbolSourceError
+from solidlsp.ls_process import request_cancellation_scope
+from solidlsp.ls_utils import PathUtils, TextStepper, TextUtils
+from solidlsp.lsp_protocol_handler.lsp_types import DidChangeWatchedFilesParams, FileChangeType, FileEvent
+from solidlsp.mutations import (
     CommittedSyncFailedError,
-    DocumentTextEdit,
-    LSPFileBuffer,
-    MutationOperation,
     MutationPlan,
     MutationSyncFailure,
     RenameBindingConflict,
     RenameRefusal,
     RenameResourceConflict,
     RenameSiteConflict,
-    ResourceCreate,
-    ResourceDelete,
     ResourceRename,
     SafeDeleteRefusal,
     StalePlan,
     WorkspaceEditPlan,
     WorkspaceEditRollbackError,
 )
-from solidlsp.ls_exceptions import StaleSymbolSourceError
-from solidlsp.ls_process import request_cancellation_scope
-from solidlsp.ls_utils import PathUtils, TextStepper, TextUtils
-from solidlsp.lsp_protocol_handler.lsp_types import DidChangeWatchedFilesParams, FileChangeType, FileEvent
 from solidlsp.navigation import BoundNameTarget
 from solidlsp.symbol_source import (
     OpenSourceEvidence,
@@ -63,7 +57,6 @@ from .util.file_proxy import FileProxy
 from .util.file_system import is_symlink_or_junction, normalize_platform_path, write_bytes_atomic, write_file_atomic
 
 log = logging.getLogger(__name__)
-_WINDOWS_RESERVED_DEVICE_NAME_RE = re.compile(r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", re.IGNORECASE)
 TSymbol = TypeVar("TSymbol", bound=Symbol)
 
 
@@ -700,35 +693,6 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         return os.path.relpath(PathUtils.uri_to_path(uri), self.project_root)
 
     @dataclass(frozen=True)
-    class _ParsedTextDocumentEdit:
-        uri: str
-        abs_path: str
-        edits: list[ls_types.TextEdit]
-
-    @dataclass(frozen=True)
-    class _ParsedDeleteFile:
-        uri: str
-        abs_path: str
-        recursive: bool
-        ignore_if_not_exists: bool
-
-    @dataclass(frozen=True)
-    class _ParsedRenameFile:
-        old_uri: str
-        old_abs_path: str
-        new_uri: str
-        new_abs_path: str
-        overwrite: bool
-        ignore_if_exists: bool
-
-    @dataclass(frozen=True)
-    class _ParsedCreateFile:
-        uri: str
-        abs_path: str
-        overwrite: bool
-        ignore_if_exists: bool
-
-    @dataclass(frozen=True)
     class WorkspaceEditApplyResult:
         executed_operations: list[str] = field(default_factory=list)
         changed_uris: list[str] = field(default_factory=list)
@@ -743,113 +707,6 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         events: tuple["LanguageServerCodeEditor._FinalStateEvent", ...]
         changed_uris: tuple[str, ...]
 
-    def _get_allowed_roots(self, lang_server: SolidLanguageServer | None) -> list[str]:
-        roots: list[str] = [os.path.realpath(self.project_root)]
-        seen = {os.path.normcase(roots[0])}
-        if lang_server is not None:
-            for folder in getattr(lang_server, "_abs_workspace_folders_all", ()) or ():
-                if not isinstance(folder, str):
-                    continue
-                resolved = os.path.realpath(folder)
-                key = os.path.normcase(resolved)
-                if key not in seen:
-                    seen.add(key)
-                    roots.append(resolved)
-        return roots
-
-    @staticmethod
-    def _is_within_root(target_real: str, root_real: str) -> bool:
-        try:
-            Path(os.path.normcase(target_real)).relative_to(Path(os.path.normcase(root_real)))
-            return True
-        except ValueError:
-            return False
-
-    def _validate_and_resolve_uri(
-        self,
-        uri: str,
-        allowed_roots: list[str],
-        *,
-        forbid_root_itself: bool = False,
-        forbid_symlink: bool = False,
-    ) -> str:
-        if not isinstance(uri, str) or not uri.lower().startswith("file://"):
-            raise ValueError(f"WorkspaceEdit URI must be a canonical file:// URI, got: {uri!r}")
-        parsed = urlparse(uri)
-        netloc = parsed.netloc.lower()
-        if netloc and netloc != "localhost":
-            allowed_unc: set[str] = set()
-            for root in allowed_roots:
-                if root.startswith(("\\\\", "//")):
-                    host = root.lstrip("\\/").split("\\", 1)[0].split("/", 1)[0].lower()
-                    if host:
-                        allowed_unc.add(host)
-            if netloc not in allowed_unc:
-                raise ValueError(f"WorkspaceEdit URI references unauthorized remote host {netloc!r}: {uri!r}")
-        abs_path = PathUtils.uri_to_path(uri)
-        return self._validate_and_canonicalize_path(
-            abs_path,
-            allowed_roots,
-            forbid_root_itself=forbid_root_itself,
-            forbid_symlink=forbid_symlink,
-        )
-
-    def _validate_and_canonicalize_path(
-        self,
-        abs_path: str,
-        allowed_roots: list[str],
-        *,
-        forbid_root_itself: bool = False,
-        forbid_symlink: bool = False,
-    ) -> str:
-        if forbid_symlink and is_symlink_or_junction(abs_path):
-            raise ValueError(f"Refusing workspace mutation on symbolic link: {abs_path!r}")
-        if sys.platform == "win32":
-            isreserved_fn = getattr(os.path, "isreserved", None)
-            if callable(isreserved_fn) and isreserved_fn(abs_path):
-                raise ValueError(f"Refusing workspace mutation on reserved Windows device name: {abs_path!r}")
-            _drive, tail = os.path.splitdrive(abs_path)
-            for comp in re.split(r"[\\/]+", tail):
-                if not comp:
-                    continue
-                cleaned = comp.rstrip(" .")
-                if cleaned and _WINDOWS_RESERVED_DEVICE_NAME_RE.match(cleaned):
-                    raise ValueError(f"Refusing workspace mutation on reserved Windows device name: {abs_path!r}")
-        # Check every existing ancestor component for symlink/reparse substitution
-        real_path = os.path.realpath(abs_path)
-        parent_dir = os.path.dirname(abs_path) or abs_path
-        parent_real = os.path.realpath(parent_dir)
-
-        target_contained = any(self._is_within_root(real_path, root) for root in allowed_roots)
-        parent_contained = any(self._is_within_root(parent_real, root) for root in allowed_roots)
-        if not (target_contained and parent_contained):
-            raise ValueError(f"WorkspaceEdit path {abs_path!r} (resolved {real_path!r}) escapes allowed workspace roots {allowed_roots!r}")
-
-        # Reject deleting/renaming ANY allowed root OR any ancestor containing a nested workspace root
-        if forbid_root_itself:
-            for root in allowed_roots:
-                if self._is_within_root(root, real_path):
-                    raise ValueError(f"Refusing to delete or rename workspace root directory: {abs_path!r}")
-
-        # Bind the parent directory to its canonical real path while preserving the requested
-        # lexical basename (critical on case-insensitive Windows so `Foo.m -> foo.m` does not
-        # collapse into a no-op `Foo.m -> Foo.m` via `os.path.realpath()`!).
-        return os.path.join(parent_real, os.path.basename(abs_path))
-
-    @staticmethod
-    def _parse_strict_bool_option(options: object, key: str, default: bool = False) -> bool:
-        if options is None:
-            return default
-        if not isinstance(options, dict):
-            raise ValueError(f"WorkspaceEdit resource operation 'options' must be an object, got {type(options).__name__}")
-        options_dict = cast(dict[str, Any], options)
-        if key not in options_dict:
-            return default
-        value = options_dict[key]
-        if type(value) is not bool:
-            raise ValueError(f"WorkspaceEdit option '{key}' must be a boolean, got {value!r}")
-        return value
-
     @staticmethod
     def _rename_with_retry(src: str, dst: str, *, attempts: int = 10, delay_s: float = 0.05) -> None:
         for attempt in range(attempts):
@@ -860,142 +717,6 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 if attempt == attempts - 1:
                     raise
                 time.sleep(delay_s)
-
-    def _parse_workspace_edit_ops(
-        self,
-        workspace_edit: ls_types.WorkspaceEdit,
-        allowed_roots: list[str],
-    ) -> list["_ParsedTextDocumentEdit | _ParsedDeleteFile | _ParsedRenameFile | _ParsedCreateFile"]:
-        ops: list[
-            LanguageServerCodeEditor._ParsedTextDocumentEdit
-            | LanguageServerCodeEditor._ParsedDeleteFile
-            | LanguageServerCodeEditor._ParsedRenameFile
-            | LanguageServerCodeEditor._ParsedCreateFile
-        ] = []
-
-        # Strict LSP 3.17 precedence: execute ONLY `documentChanges` in array order when present;
-        # `changes` is strictly a fallback when `documentChanges` is absent.
-        if "documentChanges" in workspace_edit and workspace_edit["documentChanges"] is not None:
-            for change in workspace_edit["documentChanges"]:
-                if not isinstance(change, dict):
-                    raise ValueError(f"Invalid documentChange entry: {change!r}")
-                has_text_doc_fields = "textDocument" in change or "edits" in change
-                has_resource_fields = "kind" in change or "oldUri" in change or "newUri" in change or "uri" in change or "options" in change
-                if has_text_doc_fields and has_resource_fields:
-                    raise ValueError(f"Invalid documentChange entry mixing TextDocumentEdit and resource-operation fields: {change!r}")
-                if "textDocument" in change and "edits" in change:
-                    edits_list = list(change["edits"])
-                    if not edits_list:
-                        continue
-                    uri = change["textDocument"]["uri"]
-                    abs_path = self._validate_and_resolve_uri(uri, allowed_roots, forbid_symlink=True)
-                    ops.append(self._ParsedTextDocumentEdit(uri=uri, abs_path=abs_path, edits=edits_list))
-                elif "kind" in change:
-                    kind = change["kind"]
-                    options = change.get("options")
-                    if kind == "delete":
-                        uri = change["uri"]
-                        abs_path = self._validate_and_resolve_uri(uri, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
-                        ops.append(
-                            self._ParsedDeleteFile(
-                                uri=uri,
-                                abs_path=abs_path,
-                                recursive=self._parse_strict_bool_option(options, "recursive", False),
-                                ignore_if_not_exists=self._parse_strict_bool_option(options, "ignoreIfNotExists", False),
-                            )
-                        )
-                    elif kind == "rename":
-                        old_uri = change["oldUri"]
-                        new_uri = change["newUri"]
-                        old_abs = self._validate_and_resolve_uri(old_uri, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
-                        new_abs = self._validate_and_resolve_uri(new_uri, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
-                        ops.append(
-                            self._ParsedRenameFile(
-                                old_uri=old_uri,
-                                old_abs_path=old_abs,
-                                new_uri=new_uri,
-                                new_abs_path=new_abs,
-                                overwrite=self._parse_strict_bool_option(options, "overwrite", False),
-                                ignore_if_exists=self._parse_strict_bool_option(options, "ignoreIfExists", False),
-                            )
-                        )
-                    elif kind == "create":
-                        uri = change["uri"]
-                        abs_path = self._validate_and_resolve_uri(uri, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
-                        ops.append(
-                            self._ParsedCreateFile(
-                                uri=uri,
-                                abs_path=abs_path,
-                                overwrite=self._parse_strict_bool_option(options, "overwrite", False),
-                                ignore_if_exists=self._parse_strict_bool_option(options, "ignoreIfExists", False),
-                            )
-                        )
-                    else:
-                        raise ValueError(f"Unhandled document change kind: {change}; Please report to Serena developers.")
-                else:
-                    raise ValueError(f"Unhandled document change format: {change}; Please report to Serena developers.")
-        elif "changes" in workspace_edit and workspace_edit["changes"] is not None:
-            for uri, edits in workspace_edit["changes"].items():
-                edits_list = list(edits)
-                if not edits_list:
-                    continue
-                abs_path = self._validate_and_resolve_uri(uri, allowed_roots, forbid_symlink=True)
-                ops.append(self._ParsedTextDocumentEdit(uri=uri, abs_path=abs_path, edits=edits_list))
-
-        return ops
-
-    def _resolve_mutation_operations(
-        self,
-        operations: tuple[MutationOperation, ...],
-        allowed_roots: list[str],
-    ) -> list["_ParsedTextDocumentEdit | _ParsedDeleteFile | _ParsedRenameFile | _ParsedCreateFile"]:
-        """Bind the plan's immutable operations to absolute paths without re-interpreting the wire edit."""
-        ops: list[
-            LanguageServerCodeEditor._ParsedTextDocumentEdit
-            | LanguageServerCodeEditor._ParsedDeleteFile
-            | LanguageServerCodeEditor._ParsedRenameFile
-            | LanguageServerCodeEditor._ParsedCreateFile
-        ] = []
-        for operation in operations:
-            if isinstance(operation, DocumentTextEdit):
-                abs_path = self._validate_and_resolve_uri(operation.uri, allowed_roots, forbid_symlink=True)
-                ops.append(self._ParsedTextDocumentEdit(uri=operation.uri, abs_path=abs_path, edits=list(operation.edits)))
-            elif isinstance(operation, ResourceDelete):
-                abs_path = self._validate_and_resolve_uri(operation.uri, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
-                ops.append(
-                    self._ParsedDeleteFile(
-                        uri=operation.uri,
-                        abs_path=abs_path,
-                        recursive=operation.recursive,
-                        ignore_if_not_exists=operation.ignore_if_not_exists,
-                    )
-                )
-            elif isinstance(operation, ResourceRename):
-                old_abs = self._validate_and_resolve_uri(operation.old_uri, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
-                new_abs = self._validate_and_resolve_uri(operation.new_uri, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
-                ops.append(
-                    self._ParsedRenameFile(
-                        old_uri=operation.old_uri,
-                        old_abs_path=old_abs,
-                        new_uri=operation.new_uri,
-                        new_abs_path=new_abs,
-                        overwrite=operation.overwrite,
-                        ignore_if_exists=operation.ignore_if_exists,
-                    )
-                )
-            elif isinstance(operation, ResourceCreate):
-                abs_path = self._validate_and_resolve_uri(operation.uri, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
-                ops.append(
-                    self._ParsedCreateFile(
-                        uri=operation.uri,
-                        abs_path=abs_path,
-                        overwrite=operation.overwrite,
-                        ignore_if_exists=operation.ignore_if_exists,
-                    )
-                )
-            else:
-                raise ValueError(f"Unhandled mutation operation: {operation!r}")
-        return ops
 
     def _apply_text_edits_to_raw_bytes(
         self,
@@ -1321,8 +1042,8 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
 
     def _simulate_workspace_edit_ops(
         self,
-        ops: list["_ParsedTextDocumentEdit | _ParsedDeleteFile | _ParsedRenameFile | _ParsedCreateFile"],
-        allowed_roots: list[str],
+        ops: list[BoundOperation],
+        paths: WorkspaceEditPaths,
         *,
         strip_bom_policy: bool,
         preserve_uniform_eol: bool = False,
@@ -1468,8 +1189,8 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             materialized_disk_dirs.add(norm)
 
         for op in ops:
-            if isinstance(op, self._ParsedTextDocumentEdit):
-                self._validate_and_canonicalize_path(op.abs_path, allowed_roots, forbid_symlink=True)
+            if isinstance(op, BoundTextEdit):
+                paths.canonical_path(op.abs_path)
                 norm = _sim_norm(op.abs_path)
                 kind, cur_bytes, from_disk = _sim_get(op.abs_path)
                 if kind != "file" or cur_bytes is None:
@@ -1485,9 +1206,9 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 sim_state[norm] = ("file", updated_bytes, False)
                 _record_affected(op.abs_path)
 
-            elif isinstance(op, self._ParsedDeleteFile):
+            elif isinstance(op, BoundDelete):
                 has_non_text_ops = True
-                self._validate_and_canonicalize_path(op.abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
+                paths.canonical_path(op.abs_path, resource=True)
                 norm = _sim_norm(op.abs_path)
                 kind, cur_bytes, from_disk = _sim_get(op.abs_path)
                 if kind == "absent":
@@ -1516,14 +1237,10 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                         required_existing_file_norms.add(norm)
                     sim_state[norm] = ("absent", None, False)
 
-            elif isinstance(op, self._ParsedRenameFile):
+            elif isinstance(op, BoundRename):
                 has_non_text_ops = True
-                old_canonical = self._validate_and_canonicalize_path(
-                    op.old_abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True
-                )
-                new_canonical = self._validate_and_canonicalize_path(
-                    op.new_abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True
-                )
+                old_canonical = paths.canonical_path(op.old_abs_path, resource=True)
+                new_canonical = paths.canonical_path(op.new_abs_path, resource=True)
                 old_norm = _sim_norm(old_canonical)
                 new_norm = _sim_norm(new_canonical)
                 old_kind, old_bytes, old_from_disk = _sim_get(old_canonical)
@@ -1634,9 +1351,9 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                     sim_state[old_norm] = ("absent", None, False)
                     sim_state[new_norm] = ("file", old_bytes, False)
 
-            elif isinstance(op, self._ParsedCreateFile):
+            elif isinstance(op, BoundCreate):
                 has_non_text_ops = True
-                self._validate_and_canonicalize_path(op.abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True)
+                paths.canonical_path(op.abs_path, resource=True)
                 norm = _sim_norm(op.abs_path)
                 kind, cur_bytes, from_disk = _sim_get(op.abs_path)
                 if kind != "absent":
@@ -1682,32 +1399,12 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         if isinstance(plan, MutationPlan):
             plan = deepcopy(plan)
             lang_server.admit_mutation_plan(plan)
-        allowed_roots = self._get_allowed_roots(lang_server)
-        if isinstance(plan, MutationPlan):
-            ops = self._resolve_mutation_operations(plan.operations, allowed_roots)
-        else:
-            ops = self._parse_workspace_edit_ops(plan.workspace_edit, allowed_roots)
+        paths = WorkspaceEditPaths(self.project_root, lang_server)
+        ops = paths.bind(plan)
         if not ops:
             return self.WorkspaceEditApplyResult()
 
-        # Reserve prefixes for EVERY RenameFile old/new path and EVERY recursive or existing-dir
-        # DeleteFile regardless of initial existence/type so chained directory ops (A->B, B->C)
-        # never leave destination descendants unreserved or evade require_no_open_buffers.
-        exact_paths: list[str] = []
-        dir_prefixes: list[str] = []
-        for op in ops:
-            if isinstance(op, self._ParsedTextDocumentEdit | self._ParsedCreateFile):
-                exact_paths.append(op.abs_path)
-            elif isinstance(op, self._ParsedDeleteFile):
-                exact_paths.append(op.abs_path)
-                if op.recursive or (os.path.isdir(op.abs_path) and not is_symlink_or_junction(op.abs_path)):
-                    dir_prefixes.append(op.abs_path)
-            elif isinstance(op, self._ParsedRenameFile):
-                exact_paths.append(op.old_abs_path)
-                exact_paths.append(op.new_abs_path)
-                dir_prefixes.append(op.old_abs_path)
-                dir_prefixes.append(op.new_abs_path)
-
+        exact_paths, dir_prefixes = paths.reservations(ops)
         tx_lock = lang_server._ensure_reservation_state()[0]
         ls_manager = getattr(self.project, "language_server_manager", None)
         if ls_manager is not None and hasattr(ls_manager, "hold_file_change_poll_lock"):
@@ -1729,7 +1426,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
 
                 expected_hashes_by_norm = {}
                 for touched_uri, expected_sha in plan.plan_token.resources.file_hashes.items():
-                    touched_abs = self._validate_and_resolve_uri(touched_uri, allowed_roots, forbid_symlink=True)
+                    touched_abs = paths.resolve_uri(touched_uri)
                     norm = self._path_identity_key(touched_abs)
                     if norm in expected_hashes_by_norm and expected_hashes_by_norm[norm] != expected_sha:
                         raise ValueError(
@@ -1740,7 +1437,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             elif plan.expected_file_hashes is not None:
                 expected_hashes_by_norm = {}
                 for touched_uri, expected_sha in plan.expected_file_hashes:
-                    touched_abs = self._validate_and_resolve_uri(touched_uri, allowed_roots, forbid_symlink=True)
+                    touched_abs = paths.resolve_uri(touched_uri)
                     norm = self._path_identity_key(touched_abs)
                     if norm in expected_hashes_by_norm and expected_hashes_by_norm[norm] != expected_sha:
                         raise ValueError(
@@ -1759,7 +1456,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             # 2. Faithful ordered preflight simulation BEFORE mutating any byte on disk.
             sim_result = self._simulate_workspace_edit_ops(
                 ops,
-                allowed_roots,
+                paths,
                 strip_bom_policy=strip_bom_policy,
                 preserve_uniform_eol=preserve_uniform_eol,
             )
@@ -1879,8 +1576,8 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
 
             try:
                 for op in ops:
-                    if isinstance(op, self._ParsedTextDocumentEdit):
-                        target_path = self._validate_and_canonicalize_path(op.abs_path, allowed_roots, forbid_symlink=True)
+                    if isinstance(op, BoundTextEdit):
+                        target_path = paths.canonical_path(op.abs_path)
                         target_path = _record_initial_path(target_path)
                         orig_bytes = Path(target_path).read_bytes()
                         _verify_file_bytes(target_path, orig_bytes)
@@ -1898,10 +1595,8 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                         mutated_abs_paths.add(Path(target_path))
                         executed_ops_desc.append(f"edit:{target_path}")
 
-                    elif isinstance(op, self._ParsedDeleteFile):
-                        target_path = self._validate_and_canonicalize_path(
-                            op.abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True
-                        )
+                    elif isinstance(op, BoundDelete):
+                        target_path = paths.canonical_path(op.abs_path, resource=True)
                         if not os.path.lexists(target_path):
                             if op.ignore_if_not_exists:
                                 continue
@@ -1941,13 +1636,9 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                             mutated_abs_paths.add(Path(target_path))
                             executed_ops_desc.append(f"delete:{target_path}")
 
-                    elif isinstance(op, self._ParsedRenameFile):
-                        old_path = self._validate_and_canonicalize_path(
-                            op.old_abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True
-                        )
-                        new_path = self._validate_and_canonicalize_path(
-                            op.new_abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True
-                        )
+                    elif isinstance(op, BoundRename):
+                        old_path = paths.canonical_path(op.old_abs_path, resource=True)
+                        new_path = paths.canonical_path(op.new_abs_path, resource=True)
                         if not os.path.lexists(old_path):
                             raise FileNotFoundError(f"RenameFile source does not exist: {old_path!r}")
 
@@ -2166,10 +1857,8 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                         mutated_abs_paths.add(Path(new_path))
                         executed_ops_desc.append(f"rename:{old_path}->{new_path}")
 
-                    elif isinstance(op, self._ParsedCreateFile):
-                        target_path = self._validate_and_canonicalize_path(
-                            op.abs_path, allowed_roots, forbid_root_itself=True, forbid_symlink=True
-                        )
+                    elif isinstance(op, BoundCreate):
+                        target_path = paths.canonical_path(op.abs_path, resource=True)
                         if os.path.lexists(target_path):
                             if os.path.isdir(target_path):
                                 raise IsADirectoryError(f"CreateFile destination is an existing directory: {target_path!r}")
@@ -2751,12 +2440,8 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         and enforcing pre-write SHA-256 TOCTOU checks under ``tx_lock``.
         """
         lang_server = self._symbol_retriever.get_language_server(relative_path)
-        allowed_roots = self._get_allowed_roots(lang_server)
-        canonical_path = self._validate_and_canonicalize_path(
-            os.path.join(self.project_root, relative_path),
-            allowed_roots,
-            forbid_symlink=True,
-        )
+        paths = WorkspaceEditPaths(self.project_root, lang_server)
+        canonical_path = paths.canonical_path(os.path.join(self.project_root, relative_path))
         if not os.path.isfile(canonical_path):
             raise FileNotFoundError(f"Cannot format missing file: {relative_path}")
         orig_bytes = Path(canonical_path).read_bytes()
@@ -2844,12 +2529,8 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             raise ValueError("Provide either action_id or title to select a code action.")
 
         lang_server = self._symbol_retriever.get_language_server(relative_path)
-        allowed_roots = self._get_allowed_roots(lang_server)
-        canonical_target = self._validate_and_canonicalize_path(
-            os.path.join(self.project_root, relative_path),
-            allowed_roots,
-            forbid_symlink=True,
-        )
+        paths = WorkspaceEditPaths(self.project_root, lang_server)
+        canonical_target = paths.canonical_path(os.path.join(self.project_root, relative_path))
         if not os.path.isfile(canonical_target):
             raise FileNotFoundError(f"Cannot apply code action on missing file: {relative_path}")
         initial_target_norm = os.path.normcase(os.path.realpath(canonical_target))
@@ -2904,13 +2585,13 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                 "and cannot be applied automatically."
             )
 
-        ops = self._parse_workspace_edit_ops(selected.workspace_edit, allowed_roots)
+        ops = paths.bind(WorkspaceEditPlan(selected.workspace_edit))
         for op in ops:
-            if isinstance(op, self._ParsedCreateFile):
+            if isinstance(op, BoundCreate):
                 self._assert_not_ignored_in_project(op.abs_path, is_file=True)
-            elif isinstance(op, self._ParsedTextDocumentEdit | self._ParsedDeleteFile):
+            elif isinstance(op, BoundTextEdit | BoundDelete):
                 self._assert_not_ignored_in_project(op.abs_path)
-            elif isinstance(op, self._ParsedRenameFile):
+            elif isinstance(op, BoundRename):
                 old_is_file = not os.path.isdir(op.old_abs_path) if os.path.exists(op.old_abs_path) else True
                 self._assert_not_ignored_in_project(op.old_abs_path, is_file=old_is_file)
                 self._assert_not_ignored_in_project(op.new_abs_path, is_file=old_is_file)
@@ -2919,7 +2600,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         # coordinates sent via didOpen (which retains a leading U+FEFF under plain utf-8).
         sim = self._simulate_workspace_edit_ops(
             ops,
-            allowed_roots,
+            paths,
             strip_bom_policy=False,
             preserve_uniform_eol=True,
         )

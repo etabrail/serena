@@ -14,7 +14,9 @@ from solidlsp.language_servers.matlab_navigation_files import validate_lsp_range
 from solidlsp.language_servers.matlab_refusal import MatlabMutationRefusal
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.language_servers.matlab_targets import MatlabTargets
-from solidlsp.ls import (
+from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.mutations import (
+    AuthoritativeMutations,
     DocumentTextEdit,
     MutationOperation,
     MutationPlan,
@@ -25,8 +27,7 @@ from solidlsp.ls import (
     ResourceRename,
     SafeDeleteRefusal,
 )
-from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.navigation import AuthoritativeMutations, BoundSymbolTarget
+from solidlsp.navigation import BoundSymbolTarget
 
 if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer

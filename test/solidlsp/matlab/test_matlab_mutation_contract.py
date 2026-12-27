@@ -15,7 +15,11 @@ import pytest
 from serena.code_editor import LanguageServerCodeEditor
 from solidlsp.language_servers.matlab_mutation import MatlabAuthoritativeMutations
 from solidlsp.language_servers.matlab_refusal import MatlabMutationRefusal
-from solidlsp.ls import (
+from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.ls_utils import PathUtils
+from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType, LSPErrorCodes
+from solidlsp.lsp_protocol_handler.server import LSPError
+from solidlsp.mutations import (
     CommittedSyncFailedError,
     DocumentTextEdit,
     MutationPlan,
@@ -29,10 +33,6 @@ from solidlsp.ls import (
     SealedPlan,
     StalePlan,
 )
-from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.ls_utils import PathUtils
-from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType, LSPErrorCodes
-from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import BoundNameTarget, BoundPositionTarget, NavigationPosition, NavigationRange
 from test.solidlsp.matlab.contract_fixtures import MatlabContractFixture
 from test.solidlsp.matlab.test_matlab_navigation_contract import (

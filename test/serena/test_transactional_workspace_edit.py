@@ -21,16 +21,19 @@ from serena.ls_manager import LanguageServerFileChangeNotifier
 from serena.repl.api.lsp_api import LspApi
 from solidlsp import SolidLanguageServer, ls_types
 from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabLanguageServer
-from solidlsp.ls import (
+from solidlsp.ls import LSPFileBuffer, PathReservedError
+from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
+from solidlsp.ls_exceptions import InvalidTextLocationError, SolidLSPException
+from solidlsp.ls_utils import FileUtils, TextUtils
+from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType
+from solidlsp.mutations import (
     CommittedSyncFailedError,
     DocumentTextEdit,
-    LSPFileBuffer,
     MutationPlan,
     MutationPlanToken,
     MutationResourceInventory,
     MutationSynced,
     MutationSyncFailure,
-    PathReservedError,
     ResourceCreate,
     ResourceDelete,
     ResourceRename,
@@ -40,10 +43,6 @@ from solidlsp.ls import (
     WorkspaceEditPlan,
     WorkspaceEditRollbackError,
 )
-from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
-from solidlsp.ls_exceptions import InvalidTextLocationError, SolidLSPException
-from solidlsp.ls_utils import FileUtils, TextUtils
-from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType
 from solidlsp.navigation import BoundPositionTarget, NavigationPosition
 from solidlsp.util.cache import RelativePathCache
 
@@ -308,6 +307,35 @@ def test_path_reservations_block_external_open_and_notifier_skips_reserved(tmp_p
 # =============================================================================
 # 3. Transactional LSP 3.17 WorkspaceEdit Applier
 # =============================================================================
+
+
+def test_workspace_edit_applies_text_to_both_sides_of_an_ordered_move(tmp_path: Path) -> None:
+    server, _ = _make_dummy_ls(tmp_path)
+    editor, _ = _make_code_editor(tmp_path, server)
+    draft = tmp_path / "draft.m"
+    final = tmp_path / "final.m"
+
+    # the second edit addresses the text produced before the move
+    plan = WorkspaceEditPlan(
+        workspace_edit={
+            "documentChanges": [
+                {"kind": "create", "uri": draft.as_uri()},
+                {
+                    "textDocument": {"uri": draft.as_uri(), "version": None},
+                    "edits": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "a = 1;"}],
+                },
+                {"kind": "rename", "oldUri": draft.as_uri(), "newUri": final.as_uri()},
+                {
+                    "textDocument": {"uri": final.as_uri(), "version": None},
+                    "edits": [{"range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 5}}, "newText": "2"}],
+                },
+            ]
+        }
+    )
+    editor._apply_workspace_edit_plan(server, plan)
+
+    assert not draft.exists()
+    assert final.read_text(encoding="utf-8") == "a = 2;"
 
 
 def test_transactional_applier_document_changes_precedence_additional_roots_and_child_before_parent_delete(

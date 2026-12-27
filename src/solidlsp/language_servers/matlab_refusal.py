@@ -16,7 +16,8 @@ from solidlsp.language_servers.matlab_diagnostics import (
 )
 from solidlsp.language_servers.matlab_navigation_files import parse_range
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
-from solidlsp.ls import (
+from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.mutations import (
     BlockingSite,
     MutationDecision,
     ReferenceScan,
@@ -31,7 +32,6 @@ from solidlsp.ls import (
     RenameSiteConflictCause,
     SafeDeleteRefusal,
 )
-from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.navigation import NON_DECLARATION_REFERENCE_ROLES, DroppedLocationReason, NavigationRange, ReferenceRole
 
 if TYPE_CHECKING:

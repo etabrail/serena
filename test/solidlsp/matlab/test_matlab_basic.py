@@ -25,9 +25,9 @@ from serena.project import Project
 from serena.symbol import LanguageServerSymbolLocation, LanguageServerSymbolRetriever
 from solidlsp import SolidLanguageServer
 from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
-from solidlsp.ls import MutationPlan, SealedPlan, StalePlan
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
+from solidlsp.mutations import MutationPlan, SealedPlan, StalePlan
 from solidlsp.navigation import BoundPositionTarget, NavigationPosition
 from test.conftest import create_default_serena_config, language_server_tests_enabled, start_ls_context
 from test.solidlsp.conftest import format_symbol_for_assert, has_malformed_name, request_all_symbols

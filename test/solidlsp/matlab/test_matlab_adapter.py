@@ -13,8 +13,12 @@ from solidlsp import ls_types
 from solidlsp.field_analysis import FieldCoverageCause
 from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabLanguageServer
 from solidlsp.language_servers.matlab_refusal import MatlabMutationRefusal
-from solidlsp.ls import (
-    ImplementationLocationsResult,
+from solidlsp.ls import ImplementationLocationsResult
+from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
+from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes
+from solidlsp.lsp_protocol_handler.server import LSPError
+from solidlsp.mutations import (
     MutationPlan,
     MutationPlanToken,
     MutationSynced,
@@ -28,10 +32,6 @@ from solidlsp.ls import (
     SafeDeleteRefusal,
     SealedPlan,
 )
-from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
-from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes
-from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import (
     BoundNameTarget,
     BoundPositionTarget,
