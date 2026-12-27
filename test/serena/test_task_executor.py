@@ -1,3 +1,4 @@
+import threading
 import time
 
 import pytest
@@ -126,19 +127,22 @@ def test_task_executor_cancellation_via_task_info(executor):
     assert (end_time - start_time) < 9, "Cancelled task did not stop in time"
 
 
-def test_task_executor_timeout_cancels_cooperative_token_before_next_task(executor):
+@pytest.mark.parametrize("is_caller_timeout", [False, True], ids=["task_timeout", "caller_timeout"])
+def test_task_executor_timeout_cancels_cooperative_token_before_next_task(executor, is_caller_timeout: bool):
     """
-    Tests that when a running task exceeds its timeout, its cooperative cancellation token is
-    signaled so the worker unwinds before the next queued task starts.
+    Tests that when a running task exceeds its own timeout or the one of the caller waiting for its result,
+    its cooperative cancellation token is signaled so the worker unwinds before the next queued task starts.
     """
     from solidlsp.ls_process import RequestCancelledError, get_current_request_cancellation_token
 
     events: list[str] = []
+    is_task1_running = threading.Event()
 
     def cooperative_slow_task():
         token = get_current_request_cancellation_token()
         assert token is not None
         events.append("task1_start")
+        is_task1_running.set()
         try:
             if token.wait(timeout=5.0):
                 raise RequestCancelledError("cancelled")
@@ -152,14 +156,19 @@ def test_task_executor_timeout_cancels_cooperative_token_before_next_task(execut
         events.append("task2_run")
         return "ok"
 
-    task1 = executor.issue_task(cooperative_slow_task, name="coop_slow", timeout=0.1)
+    # only one of the two timeouts applies, such that they do not compete
+    task1 = executor.issue_task(cooperative_slow_task, name="coop_slow", timeout=None if is_caller_timeout else 0.5)
     task2 = executor.issue_task(follow_up_task, name="follow_up", timeout=5.0)
 
-    with pytest.raises(TimeoutError):
-        task1.result(timeout=0.1)
-    assert task2.result(timeout=5.0) == "ok"
-    assert "swallowed_exception" not in events
-    assert events.index("task1_unwind") < events.index("task2_run")
+    if is_caller_timeout:
+        # a task which is not yet running would be cancelled without being executed
+        assert is_task1_running.wait(timeout=5.0)
+        with pytest.raises(TimeoutError):
+            task1.result(timeout=0.1)
+
+    assert task2.result(timeout=10.0) == "ok"
+    assert task1.future.cancelled()
+    assert events == ["task1_start", "task1_unwind", "task2_run"]
 
 
 def test_task_info_cancel_signals_cooperative_token(executor):
