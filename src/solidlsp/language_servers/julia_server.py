@@ -5,7 +5,6 @@ import os
 import platform
 import shutil
 import subprocess
-from typing import Any
 
 from overrides import override
 
@@ -156,24 +155,9 @@ class JuliaLanguageServer(SolidLanguageServer):
         }
 
     @override
-    def _prepare_launch(self) -> None:
-        def workspace_configuration(params: dict) -> list[Any]:
-            """
-            Respond to LanguageServer.jl's workspace/configuration pull request.
-
-            The server requests a flat list of julia.* settings (in particular julia.lint.run,
-            position 11 in the response). Returning ``None`` for each entry causes the server to
-            apply its built-in defaults — including ``runlinter = true`` — which is what we want
-            for diagnostics to be produced.
-            """
-            items = params.get("items", []) if isinstance(params, dict) else []
-            return [None for _ in items]
-
-        self.server.on_request("workspace/configuration", workspace_configuration)
-
-    @override
     def _complete_startup(self) -> None:
         # nudge the server to pull config: LanguageServer.jl only invokes request_julia_config
         # from its workspace/didChangeConfiguration handler, so without this notification the
         # server never asks us for julia.lint.run and runlinter stays disabled (no diagnostics).
-        self.server.notify.workspace_did_change_configuration({"settings": {}})
+        # It then applies its defaults, which include the linter, since we do not define any settings.
+        self._send_workspace_configuration()

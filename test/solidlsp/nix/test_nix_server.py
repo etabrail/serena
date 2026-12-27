@@ -12,6 +12,7 @@ import pytest
 from solidlsp.language_servers.nixd_ls import NixLanguageServer, _utf16_column_to_index, _utf16_offsets
 from solidlsp.ls import DocumentSymbols, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
+from solidlsp.lsp_protocol_handler.lsp_types import ConfigurationParams
 from solidlsp.settings import SolidLSPSettings
 
 
@@ -73,7 +74,6 @@ def test_default_nixd_settings_use_schema_valid_options_map() -> None:
         "formatting": {"command": ["nixpkgs-fmt"]},
         "options": {},
     }
-    assert NixLanguageServer._get_workspace_configuration({"items": [{"section": "nixd.options"}]}, settings) == [{}]
 
 
 def test_config_path_loads_bare_nixd_settings_object(tmp_path: Path) -> None:
@@ -124,37 +124,6 @@ def test_config_document_must_be_an_object(tmp_path: Path, document: object) -> 
         NixLanguageServer._load_nixd_settings(settings)
 
 
-def test_workspace_configuration_preserves_order_and_resolves_nested_sections() -> None:
-    settings = {
-        "formatting": {"command": ["alejandra"]},
-        "options": {"nixos": {"expr": "flake.nixosConfigurations.host.options"}},
-    }
-    params = {
-        "items": [
-            {"section": "nixd.options.nixos"},
-            {"section": "editor"},
-            {"section": "nixd.formatting"},
-            {"section": "nixd"},
-            {"scopeUri": "file:///workspace"},
-            "invalid-item",
-        ]
-    }
-
-    assert NixLanguageServer._get_workspace_configuration(params, settings) == [
-        {"expr": "flake.nixosConfigurations.host.options"},
-        {},
-        {"command": ["alejandra"]},
-        settings,
-        {},
-        {},
-    ]
-
-
-@pytest.mark.parametrize("params", [None, [], {"items": "invalid"}])
-def test_workspace_configuration_rejects_malformed_params(params: object) -> None:
-    assert NixLanguageServer._get_workspace_configuration(params, {}) == []
-
-
 def test_initialization_and_workspace_configuration_share_effective_settings(tmp_path: Path) -> None:
     config_path = tmp_path / "nixd-settings.json"
     config_path.write_text(
@@ -185,38 +154,8 @@ def test_initialization_and_workspace_configuration_share_effective_settings(tmp
         "options": {"nixos": {"expr": "flake.nixosConfigurations.host.options"}},
         "diagnostic": {"suppress": ["sema-extra-with"]},
     }
-    assert server._get_workspace_configuration({"items": [{"section": "nixd"}]}, effective_settings) == [effective_settings]
-
-
-def test_start_registers_configuration_handler_before_start_and_initialize(tmp_path: Path) -> None:
-    server = _make_server(tmp_path)
-    events: list[str] = []
-    request_handlers: dict[str, Any] = {}
-
-    def on_request(method: str, handler: Any) -> None:
-        events.append(f"request:{method}")
-        request_handlers[method] = handler
-
-    def initialize(_params: object) -> dict[str, Any]:
-        events.append("initialize")
-        return {
-            "capabilities": {
-                "textDocumentSync": 1,
-                "definitionProvider": True,
-                "documentSymbolProvider": True,
-                "referencesProvider": True,
-            }
-        }
-
-    language_server_interface = cast(Any, server.server)
-    language_server_interface.on_request.side_effect = on_request
-    language_server_interface.start.side_effect = lambda: events.append("start")
-    language_server_interface.send.initialize.side_effect = initialize
-
-    server._start_server()
-
-    assert events.index("request:workspace/configuration") < events.index("start") < events.index("initialize")
-    assert request_handlers["workspace/configuration"]({"items": [{"section": "nixd.formatting"}]}) == [{"command": ["nixpkgs-fmt"]}]
+    params: ConfigurationParams = {"items": [{"section": "nixd"}, {"section": "nixd.formatting"}, {"section": "nixd.nixpkgs"}]}
+    assert server._create_workspace_configuration().get_requested(params) == [effective_settings, {"command": ["alejandra"]}, None]
 
 
 def test_hover_retries_transient_empty_response(tmp_path: Path) -> None:

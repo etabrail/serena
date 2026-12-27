@@ -8,6 +8,7 @@ import logging
 import os
 import threading
 from collections.abc import Callable
+from typing import Any
 
 from overrides import override
 
@@ -19,6 +20,7 @@ from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.file_scan import breadth_first_file_scan
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 log = logging.getLogger(__name__)
 
@@ -197,6 +199,19 @@ class OmniSharp(SolidLanguageServer):
 
         return omnisharp_executable_path, razor_omnisharp_dll_path
 
+    @staticmethod
+    def _load_options() -> dict[str, Any]:
+        """
+        :return: the options of OmniSharp, structured as in `omnisharp.json`
+        """
+        with open(os.path.join(os.path.dirname(__file__), "omnisharp", "workspace_did_change_configuration.json"), encoding="utf-8") as f:
+            return json.load(f)
+
+    @override
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+        # the server requests the sections `csharp` and `omnisharp`, which it treats alike
+        return WorkspaceConfiguration({"csharp": self._load_options()})
+
     @override
     def _prepare_launch(self) -> None:
         def register_capability_handler(params: dict) -> None:
@@ -207,120 +222,7 @@ class OmniSharp(SolidLanguageServer):
                 if registration["method"] == "textDocument/references":
                     self.references_available.set()
 
-        def workspace_configuration_handler(params: dict) -> list[dict]:
-            # TODO: We do not know the appropriate way to handle this request. Should ideally contact the OmniSharp dev team
-            return [
-                {
-                    "RoslynExtensionsOptions": {
-                        "EnableDecompilationSupport": False,
-                        "EnableAnalyzersSupport": True,
-                        "EnableImportCompletion": True,
-                        "EnableAsyncCompletion": False,
-                        "DocumentAnalysisTimeoutMs": 30000,
-                        "DiagnosticWorkersThreadCount": 18,
-                        "AnalyzeOpenDocumentsOnly": True,
-                        "InlayHintsOptions": {
-                            "EnableForParameters": False,
-                            "ForLiteralParameters": False,
-                            "ForIndexerParameters": False,
-                            "ForObjectCreationParameters": False,
-                            "ForOtherParameters": False,
-                            "SuppressForParametersThatDifferOnlyBySuffix": False,
-                            "SuppressForParametersThatMatchMethodIntent": False,
-                            "SuppressForParametersThatMatchArgumentName": False,
-                            "EnableForTypes": False,
-                            "ForImplicitVariableTypes": False,
-                            "ForLambdaParameterTypes": False,
-                            "ForImplicitObjectCreation": False,
-                        },
-                        "LocationPaths": None,
-                    },
-                    "FormattingOptions": {
-                        "OrganizeImports": False,
-                        "EnableEditorConfigSupport": True,
-                        "NewLine": "\n",
-                        "UseTabs": False,
-                        "TabSize": 4,
-                        "IndentationSize": 4,
-                        "SpacingAfterMethodDeclarationName": False,
-                        "SeparateImportDirectiveGroups": False,
-                        "SpaceWithinMethodDeclarationParenthesis": False,
-                        "SpaceBetweenEmptyMethodDeclarationParentheses": False,
-                        "SpaceAfterMethodCallName": False,
-                        "SpaceWithinMethodCallParentheses": False,
-                        "SpaceBetweenEmptyMethodCallParentheses": False,
-                        "SpaceAfterControlFlowStatementKeyword": True,
-                        "SpaceWithinExpressionParentheses": False,
-                        "SpaceWithinCastParentheses": False,
-                        "SpaceWithinOtherParentheses": False,
-                        "SpaceAfterCast": False,
-                        "SpaceBeforeOpenSquareBracket": False,
-                        "SpaceBetweenEmptySquareBrackets": False,
-                        "SpaceWithinSquareBrackets": False,
-                        "SpaceAfterColonInBaseTypeDeclaration": True,
-                        "SpaceAfterComma": True,
-                        "SpaceAfterDot": False,
-                        "SpaceAfterSemicolonsInForStatement": True,
-                        "SpaceBeforeColonInBaseTypeDeclaration": True,
-                        "SpaceBeforeComma": False,
-                        "SpaceBeforeDot": False,
-                        "SpaceBeforeSemicolonsInForStatement": False,
-                        "SpacingAroundBinaryOperator": "single",
-                        "IndentBraces": False,
-                        "IndentBlock": True,
-                        "IndentSwitchSection": True,
-                        "IndentSwitchCaseSection": True,
-                        "IndentSwitchCaseSectionWhenBlock": True,
-                        "LabelPositioning": "oneLess",
-                        "WrappingPreserveSingleLine": True,
-                        "WrappingKeepStatementsOnSingleLine": True,
-                        "NewLinesForBracesInTypes": True,
-                        "NewLinesForBracesInMethods": True,
-                        "NewLinesForBracesInProperties": True,
-                        "NewLinesForBracesInAccessors": True,
-                        "NewLinesForBracesInAnonymousMethods": True,
-                        "NewLinesForBracesInControlBlocks": True,
-                        "NewLinesForBracesInAnonymousTypes": True,
-                        "NewLinesForBracesInObjectCollectionArrayInitializers": True,
-                        "NewLinesForBracesInLambdaExpressionBody": True,
-                        "NewLineForElse": True,
-                        "NewLineForCatch": True,
-                        "NewLineForFinally": True,
-                        "NewLineForMembersInObjectInit": True,
-                        "NewLineForMembersInAnonymousTypes": True,
-                        "NewLineForClausesInQuery": True,
-                    },
-                    "FileOptions": {
-                        "SystemExcludeSearchPatterns": [
-                            "**/node_modules/**/*",
-                            "**/bin/**/*",
-                            "**/obj/**/*",
-                            "**/.git/**/*",
-                            "**/.git",
-                            "**/.svn",
-                            "**/.hg",
-                            "**/CVS",
-                            "**/.DS_Store",
-                            "**/Thumbs.db",
-                        ],
-                        "ExcludeSearchPatterns": [],
-                    },
-                    "RenameOptions": {
-                        "RenameOverloads": False,
-                        "RenameInStrings": False,
-                        "RenameInComments": False,
-                    },
-                    "ImplementTypeOptions": {
-                        "InsertionBehavior": 0,
-                        "PropertyGenerationBehavior": 0,
-                    },
-                    "DotNetCliOptions": {"LocationPaths": None},
-                    "Plugins": {"LocationPaths": None},
-                }
-            ]
-
         self.server.on_request("client/registerCapability", register_capability_handler)
-        self.server.on_request("workspace/configuration", workspace_configuration_handler)
 
     @override
     def _process_initialize_response(self, init_response: InitializeResult) -> None:
@@ -334,8 +236,7 @@ class OmniSharp(SolidLanguageServer):
 
     @override
     def _complete_startup(self) -> None:
-        with open(os.path.join(os.path.dirname(__file__), "omnisharp", "workspace_did_change_configuration.json"), encoding="utf-8") as f:
-            self.server.notify.workspace_did_change_configuration({"settings": json.load(f)})
+        self.server.notify.workspace_did_change_configuration({"settings": self._load_options()})
 
         missing_capabilities = [
             name

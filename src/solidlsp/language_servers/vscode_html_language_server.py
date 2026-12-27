@@ -81,7 +81,3 @@ class VsCodeHtmlLanguageServer(SolidLanguageServer):
                 "provideFormatter": False,
             },
         }
-
-    @override
-    def _prepare_launch(self) -> None:
-        self.server.on_request("workspace/configuration", lambda _params: [{}])

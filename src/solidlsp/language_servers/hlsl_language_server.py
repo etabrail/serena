@@ -6,7 +6,6 @@ Supports HLSL, GLSL, and WGSL shader file formats.
 
 import logging
 import os
-from typing import Any
 
 from overrides import override
 
@@ -15,6 +14,7 @@ from solidlsp.ls import LanguageServerDependencyProvider, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_utils import PlatformId, PlatformUtils
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 from .common import RuntimeDependency, RuntimeDependencyCollection
 
@@ -101,14 +101,6 @@ class HlslLanguageServer(SolidLanguageServer):
         }
 
     @override
-    def _prepare_launch(self) -> None:
-        def on_configuration_request(params: Any) -> list[dict]:
-            """Respond to workspace/configuration requests.
-
-            shader-language-server requests config with section 'shader-validator'.
-            Return empty config to use defaults.
-            """
-            items = params.get("items", []) if isinstance(params, dict) else []
-            return [{}] * len(items)
-
-        self.server.on_request("workspace/configuration", on_configuration_request)
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+        # an empty section lets the server use its defaults
+        return WorkspaceConfiguration({"shader-validator": {}})

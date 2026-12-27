@@ -25,6 +25,7 @@ from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError, PayloadLike
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 log = logging.getLogger(__name__)
 
@@ -232,20 +233,19 @@ class PyreflyLanguageServer(SolidLanguageServer):
         }
 
     @override
-    def _prepare_launch(self) -> None:
-        def workspace_configuration_handler(params: dict) -> list[dict]:
-            items = params.get("items", []) if isinstance(params, dict) else []
-            log.info("Pyrefly workspace/configuration request received: %d items", len(items))
-            config = {
-                "pythonPath": sys.executable,
-                "pyrefly": {
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+        return WorkspaceConfiguration(
+            {
+                "python": {
+                    "pythonPath": sys.executable,
                     # Ensure workspace-wide analysis parity with VSCode's project mode behavior.
-                    "diagnosticMode": "workspace",
-                },
+                    "pyrefly": {"diagnosticMode": "workspace"},
+                }
             }
-            return [config.copy() for _ in items]
+        )
 
-        self.server.on_request("workspace/configuration", workspace_configuration_handler)
+    @override
+    def _prepare_launch(self) -> None:
         self._progress.expect_work()
 
         # retry requests that pyrefly cancels while re-indexing the workspace in the background

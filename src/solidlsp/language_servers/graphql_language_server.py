@@ -161,17 +161,6 @@ class GraphQLLanguageServer(SolidLanguageServer):
             return None
         return json.dumps(package["graphql"], sort_keys=True).encode()
 
-    @staticmethod
-    def _handle_workspace_configuration(params: dict) -> list[dict]:
-        # graphql-language-service-server issues workspace/configuration after initialize to
-        # fetch its ``graphql-config`` settings. The LSP contract requires one response entry
-        # per requested item; leaving it unanswered stops the server from building its schema
-        # cache, which makes documentSymbol / definition come back empty. We reply with an
-        # empty settings object per item so the server falls back to the on-disk
-        # ``.graphqlrc`` / ``graphql.config.*`` it discovers at the workspace root.
-        items = params.get("items", []) if isinstance(params, dict) else []
-        return [{} for _ in items] or [{}]
-
     @override
     def _prepare_launch(self) -> None:
         def window_log_message(msg: dict) -> None:
@@ -225,7 +214,6 @@ class GraphQLLanguageServer(SolidLanguageServer):
                     self.server_ready.set()
 
         self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_request("workspace/configuration", self._handle_workspace_configuration)
 
     @override
     def _complete_startup(self) -> None:
@@ -233,7 +221,7 @@ class GraphQLLanguageServer(SolidLanguageServer):
         # workspace/didChangeConfiguration without needing any file to be opened first.
         # Doing this here — and waiting for the readiness log — avoids a race where the
         # very first documentSymbol request arrives before the caches exist and returns [].
-        self.server.notify.workspace_did_change_configuration({"settings": {}})
+        self._send_workspace_configuration()
         if not self.server_ready.wait(timeout=30.0):
             log.warning("Timed out waiting for GraphQL language server caches to initialize; proceeding anyway")
             self.server_ready.set()

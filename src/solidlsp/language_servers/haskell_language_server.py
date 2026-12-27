@@ -7,7 +7,6 @@ import logging
 import os
 import shutil
 import time
-from typing import Any
 
 from overrides import override
 
@@ -15,6 +14,7 @@ from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 log = logging.getLogger(__name__)
 
@@ -147,34 +147,17 @@ class HaskellLanguageServer(SolidLanguageServer):
         }
 
     @override
-    def _prepare_launch(self) -> None:
-        def workspace_configuration_handler(params: dict) -> Any:
-            """Handle workspace/configuration requests from HLS"""
-            log.info(f"HLS requesting configuration: {params}")
-
-            # Configuration matching VS Code settings and initialization options
-            haskell_config = {
-                "formattingProvider": "ormolu",
-                "checkProject": True,
-                "plugin": {"importLens": {"codeActionsOn": False, "codeLensOn": False}, "hlint": {"codeActionsOn": False}},
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+        # corresponds to the settings in VS Code and to the initialization options
+        return WorkspaceConfiguration(
+            {
+                "haskell": {
+                    "formattingProvider": "ormolu",
+                    "checkProject": True,
+                    "plugin": {"importLens": {"codeActionsOn": False, "codeLensOn": False}, "hlint": {"codeActionsOn": False}},
+                }
             }
-
-            # HLS expects array of config items matching requested sections
-            if isinstance(params, dict) and "items" in params:
-                result = []
-                for item in params["items"]:
-                    section = item.get("section", "")
-                    if section == "haskell":
-                        result.append(haskell_config)
-                    else:
-                        result.append({})
-                log.info(f"Returning configuration: {result}")
-                return result
-
-            # Fallback: return single config
-            return [haskell_config]
-
-        self.server.on_request("workspace/configuration", workspace_configuration_handler)
+        )
 
     @override
     def _complete_startup(self) -> None:

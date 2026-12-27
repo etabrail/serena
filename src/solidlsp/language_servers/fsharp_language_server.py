@@ -299,16 +299,9 @@ class FSharpLanguageServer(SolidLanguageServer):
 
             log.log(level, f"FsAutoComplete Message: {message}")
 
-        def handle_workspace_configuration(params: dict) -> list:
-            """Handle workspace/configuration requests from the LSP server."""
-            # Return empty configuration for now
-            items = params.get("items", [])
-            return [None] * len(items)
-
         # Register custom handlers
         self.server.on_notification("window/logMessage", handle_window_log_message)
         self.server.on_notification("window/showMessage", handle_window_show_message)
-        self.server.on_request("workspace/configuration", handle_workspace_configuration)
 
         log.info("Starting FsAutoComplete F# language server process")
 

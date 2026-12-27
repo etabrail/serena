@@ -59,10 +59,6 @@ class FatouLanguageServer(SolidLanguageServer):
 
     @override
     def _prepare_launch(self) -> None:
-        def do_nothing(_params: object) -> None:
-            return
-
-        self.server.on_request("workspace/diagnostic/refresh", do_nothing)
         self._progress.expect_work()
 
     @override

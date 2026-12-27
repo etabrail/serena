@@ -8,13 +8,13 @@ which provides TypeScript language server functionality via VSCode's TypeScript 
 import logging
 import os
 import threading
-from typing import cast
 
 from overrides import override
 
 from solidlsp.ls import LanguageServerDependencyProvider, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 from .npm import LanguageServerDependencyProviderNpm, NpmInstallation, NpmPackage
 
@@ -105,20 +105,12 @@ class VtsLanguageServer(SolidLanguageServer):
 
         return initialize_params
 
-    def _get_effective_settings(self) -> dict:
-        """
-        :return: the settings which are passed to the server as initialization options, upon request and via notification
-        """
-        return cast(dict, self._create_initialize_params()["initializationOptions"])
+    @override
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+        return WorkspaceConfiguration(self._get_effective_initialization_options())
 
     @override
     def _prepare_launch(self) -> None:
-        init_options = self._get_effective_settings()
-
-        def workspace_configuration_handler(params: dict) -> list[object]:
-            # vtsls requests the whole configuration (empty section) during startup
-            return [init_options.get(item["section"], {}) if item.get("section") else init_options for item in params["items"]]
-
         def check_experimental_status(params: dict) -> None:
             """
             Also listen for experimental/serverStatus as a backup signal
@@ -126,7 +118,6 @@ class VtsLanguageServer(SolidLanguageServer):
             if params.get("quiescent") is True:
                 self.server_ready.set()
 
-        self.server.on_request("workspace/configuration", workspace_configuration_handler)
         self.server.on_notification("experimental/serverStatus", check_experimental_status)
 
     @override
@@ -135,9 +126,7 @@ class VtsLanguageServer(SolidLanguageServer):
         # to initializationOptions and workspace/configuration pulls). Push the same
         # effective settings on all three channels for maximum compatibility,
         # e.g. so that `typescript.tsdk` is honoured for Yarn PnP projects.
-        init_options = self._get_effective_settings()
-        if init_options:
-            self.server.notify.workspace_did_change_configuration({"settings": init_options})
+        self._send_workspace_configuration()
 
         if self.server_ready.wait(timeout=1.0):
             log.info("VTS server is ready")

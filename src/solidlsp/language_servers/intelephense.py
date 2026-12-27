@@ -11,8 +11,9 @@ from overrides import override
 
 from solidlsp.ls import LanguageServerDependencyProvider
 from solidlsp.ls_config import LanguageServerConfig
-from solidlsp.lsp_protocol_handler.lsp_types import Definition, DefinitionParams, DidChangeConfigurationParams, LocationLink
+from solidlsp.lsp_protocol_handler.lsp_types import Definition, DefinitionParams, LocationLink
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 from ..lsp_protocol_handler import lsp_types
 from .npm import LanguageServerDependencyProviderNpm, NpmInstallation, NpmPackage
@@ -86,22 +87,22 @@ class Intelephense(PhpLanguageServer):
         return {"initializationOptions": initialization_options}
 
     @override
-    def _complete_startup(self) -> None:
-        # push the files configuration: the file associations derived from the source-file matcher
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+        # the files configuration consists of the file associations derived from the source-file matcher
         # (the default extensions plus any configured via `file_filter`), such that Intelephense
         # indexes the same set of files that Serena's symbol tools treat as PHP sources (#1710),
-        # and the configured maximum file size. This cannot be passed in
-        # the initialize request: Intelephense reads configuration exclusively from
-        # workspace/didChangeConfiguration (its initializationOptions only cover storagePath,
-        # globalStoragePath, clearCache and licenceKey).
-        associations = [f"*{ext}" for ext in self.get_source_fn_matcher().file_extensions]
-        files_config: dict[str, list[str] | int] = {"associations": associations}
+        # and the configured maximum file size
+        files_config: dict[str, list[str] | int] = {"associations": [f"*{ext}" for ext in self.get_source_fn_matcher().file_extensions]}
         max_file_size = self._custom_settings.get("maxFileSize")
         if max_file_size is not None:
             files_config["maxSize"] = int(max_file_size)
-        intelephense_config: DidChangeConfigurationParams = {"settings": {"intelephense": {"files": files_config}}}
-        log.info(f"Sending workspace/didChangeConfiguration with files configuration: {files_config}")
-        self.server.notify.workspace_did_change_configuration(intelephense_config)
+        return WorkspaceConfiguration({"intelephense": {"files": files_config}})
+
+    @override
+    def _complete_startup(self) -> None:
+        # Intelephense reads its settings exclusively from workspace/didChangeConfiguration
+        # (its initializationOptions only cover storagePath, globalStoragePath, clearCache and licenceKey)
+        self._send_workspace_configuration()
 
         # Intelephense server is typically ready immediately after initialization
         # TODO: This is probably incorrect; the server does send an initialized notification, which we could wait for!

@@ -351,10 +351,6 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         self._crash_message = None
         self.server_ready.clear()
 
-        def configuration_handler(params: dict) -> list:
-            items = params.get("items", [])
-            return [{} for _ in items]
-
         def window_log_message(msg: dict) -> None:
             log.info(f"LSP: window/logMessage: {msg}")
             crash_text = self._tsserver_exit_message(msg)
@@ -374,7 +370,6 @@ class TypeScriptLanguageServer(SolidLanguageServer):
             log.info(f"TypeScript server version notification received: {params}")
             self.server_ready.set()
 
-        self.server.on_request("workspace/configuration", configuration_handler)
         self.server.on_notification("window/logMessage", window_log_message)
         self.server.on_notification("$/typescriptVersion", handle_typescript_version)
 

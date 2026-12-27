@@ -316,9 +316,6 @@ class AngularLanguageServer(LanguageServerWithTypeScriptCompanion):
             log.info("Angular project loading finished")
             self.server_ready.set()
 
-        # Standard LSP boilerplate
-        self.server.on_request("workspace/configuration", lambda _params: [{}])
-
         # Angular-specific notifications (custom protocol from ngserver)
         self.server.on_notification("angular/projectLoadingStart", do_nothing)
         self.server.on_notification("angular/projectLoadingFinish", angular_project_loading_finish)

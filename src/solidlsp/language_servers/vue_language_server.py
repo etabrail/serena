@@ -358,10 +358,6 @@ class VueLanguageServer(LanguageServerWithTypeScriptCompanion):
     def _prepare_launch(self) -> None:
         self._start_typescript_server()
 
-        def configuration_handler(params: dict) -> list:
-            items = params.get("items", [])
-            return [{} for _ in items]
-
         def window_log_message(msg: dict) -> None:
             log.info(f"LSP: window/logMessage: {msg}")
             message_text = msg.get("message", "")
@@ -395,7 +391,6 @@ class VueLanguageServer(LanguageServerWithTypeScriptCompanion):
                 log.error(f"Error handling tsserver/request: {e}")
 
         self.server_ready.clear()
-        self.server.on_request("workspace/configuration", configuration_handler)
         self.server.on_notification("tsserver/request", tsserver_request_notification_handler)
         self.server.on_notification("window/logMessage", window_log_message)
 

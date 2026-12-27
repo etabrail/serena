@@ -32,6 +32,7 @@ from solidlsp.ls_utils import PlatformUtils
 from solidlsp.lsp_protocol_handler.lsp_types import DocumentSymbol, InitializeResult, SymbolInformation
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.subprocess_util import subprocess_run
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 log = logging.getLogger(__name__)
 
@@ -1323,9 +1324,12 @@ class EclipseJDTLS(SolidLanguageServer):
         assert "executeCommandProvider" not in capabilities
 
     @override
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+        return WorkspaceConfiguration(self._get_effective_initialization_options()["settings"])
+
+    @override
     def _complete_startup(self) -> None:
-        settings = self._create_initialize_params()["initializationOptions"]["settings"]  # type: ignore
-        self.server.notify.workspace_did_change_configuration({"settings": settings})
+        self._send_workspace_configuration()
 
         service_ready_timeout = 120.0
         log.info("Waiting for service to be ready ...")

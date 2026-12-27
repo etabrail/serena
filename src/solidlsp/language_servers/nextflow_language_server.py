@@ -34,6 +34,7 @@ from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.lsp_protocol_handler import lsp_types
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 log = logging.getLogger(__name__)
 
@@ -199,24 +200,23 @@ class NextflowLanguageServer(SolidLanguageServer):
             },
         }
 
-    def _create_configuration_settings(self) -> dict:
-        """
-        Returns the settings pushed via workspace/didChangeConfiguration, which is what makes the server
-        scan the workspace (see ``_start_server``).
-        """
+    @override
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
         exclude_patterns = self._custom_settings.get("exclude_patterns", DEFAULT_EXCLUDE_PATTERNS)
         if not isinstance(exclude_patterns, list):
             log.warning("The 'exclude_patterns' setting should be a list of strings. Ignoring the provided value: %s", exclude_patterns)
             exclude_patterns = DEFAULT_EXCLUDE_PATTERNS
-        return {
-            "nextflow": {
-                "debug": False,
-                # deliberately not the server's default of "warnings": the value must differ from the
-                # defaults for the configuration change to trigger the workspace scan
-                "errorReportingMode": _SCAN_TRIGGERING_ERROR_REPORTING_MODE,
-                "files": {"exclude": exclude_patterns},
+        return WorkspaceConfiguration(
+            {
+                "nextflow": {
+                    "debug": False,
+                    # deliberately not the server's default of "warnings": the value must differ from the
+                    # defaults for the configuration change to trigger the workspace scan
+                    "errorReportingMode": _SCAN_TRIGGERING_ERROR_REPORTING_MODE,
+                    "files": {"exclude": exclude_patterns},
+                }
             }
-        }
+        )
 
     @override
     def _prepare_launch(self) -> None:
@@ -229,7 +229,7 @@ class NextflowLanguageServer(SolidLanguageServer):
         # URL differ from what it currently holds. Without this notification, every symbol request
         # answers with an empty result, as does every request which is answered before the scan ends.
         self._progress.expect_work()
-        self.server.notify.workspace_did_change_configuration({"settings": self._create_configuration_settings()})
+        self._send_workspace_configuration()
 
         self._progress.wait_until_idle(_WORKSPACE_SCAN_TIMEOUT)
 

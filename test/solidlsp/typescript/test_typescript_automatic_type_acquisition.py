@@ -98,6 +98,7 @@ def test_vts_sends_consistent_effective_configuration(tmp_path: Path, custom_set
     transport.on_request.side_effect = handlers.__setitem__
     server.server = transport
 
+    server._register_default_message_handlers()
     server._start_server()
 
     assert transport.send.initialize.call_args.args[0]["initializationOptions"] == expected
@@ -106,7 +107,7 @@ def test_vts_sends_consistent_effective_configuration(tmp_path: Path, custom_set
         expected,
         expected,
         expected["typescript"],
-        {},
+        None,
     ]
     assert transport.notify.workspace_did_change_configuration.call_args.args[0] == {"settings": expected}
     assert custom_settings == original_settings

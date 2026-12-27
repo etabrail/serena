@@ -390,6 +390,10 @@ nested dictionaries). Internally constructed keys that you do not define are lef
 * If Serena does not construct any `initializationOptions` for the language server, your custom
   options are used as-is.
 
+Some language servers request their settings at runtime instead of reading them from the `initialize` request.
+For `lua`, `nix`, `svelte`, `typescript_vts` and `yaml`, Serena answers such requests with the resulting options, i.e. your
+custom options apply in this case, too.
+
 Example:
 
 ```yaml
@@ -1611,6 +1615,19 @@ Supported settings:
 | `ls_path` | managed install | Override the `yaml-language-server` executable path. |
 | `yaml_language_server_version` | `1.19.2` | Override the npm package version Serena installs when `ls_path` is not set. |
 | `npm_registry` | `null` | Override the npm registry Serena uses for the managed install. |
+
+By default, files are not validated against the public schemas of [SchemaStore](https://www.schemastore.org), as this requires the
+language server to download them. To enable this, override the initialization options as follows (the URL is required):
+
+```yaml
+ls_specific_settings:
+  yaml:
+    initializationOptions:
+      yaml:
+        schemaStore:
+          enable: true
+          url: https://www.schemastore.org/api/json/catalog.json
+```
 
 (custom-prompts)=
 ### Custom Prompts

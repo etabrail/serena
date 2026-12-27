@@ -17,6 +17,7 @@ from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_process import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 _SERVER_SCRIPT = """
 import json, sys
@@ -25,6 +26,17 @@ def send(message):
     body = json.dumps({"jsonrpc": "2.0", **message}).encode()
     sys.stdout.buffer.write(b"Content-Length: %d\\r\\n\\r\\n" % len(body) + body)
     sys.stdout.buffer.flush()
+
+REQUESTS = {
+    "client/registerCapability": {"registrations": []},
+    "window/workDoneProgress/create": {"token": 2},
+    "workspace/workspaceFolders": None,
+    "workspace/configuration": {"items": [{"section": "python.analysis"}, {"section": "editor.tabSize"}, {}]},
+    "workspace/applyEdit": {"edit": {"changes": {}}},
+    "workspace/diagnostic/refresh": None,
+    "workspace/semanticTokens/refresh": None,
+}
+replies = {}
 
 while True:
     length = 0
@@ -40,17 +52,12 @@ while True:
         send({"method": "window/logMessage", "params": {"type": 3, "message": "project loaded"}})
         send({"method": "$/progress", "params": {"token": 1, "value": {"kind": "end"}}})
         send({"method": "textDocument/publishDiagnostics", "params": {"uri": "file:///a.py", "diagnostics": []}})
-        send({"id": "r1", "method": "client/registerCapability", "params": {"registrations": []}})
-    elif message.get("id") == "r1":
-        registration_error = message.get("error")
-        send({"id": "r2", "method": "window/workDoneProgress/create", "params": {"token": 2}})
-    elif message.get("id") == "r2":
-        token_creation_error = message.get("error")
-        send({"id": "r3", "method": "workspace/workspaceFolders"})
-    elif message.get("id") == "r3":
-        send({"method": "test/replies", "params": {
-            "registrationError": registration_error, "tokenCreationError": token_creation_error, "workspaceFolders": message.get("result")
-        }})
+        for method, params in REQUESTS.items():
+            send({"id": method, "method": method, "params": params})
+    elif message.get("id") in REQUESTS:
+        replies[message["id"]] = message["error"] if "error" in message else message["result"]
+        if len(replies) == len(REQUESTS):
+            send({"method": "test/replies", "params": replies})
     elif message.get("method") == "shutdown":
         send({"id": message["id"], "result": None})
     elif message.get("method") == "exit":
@@ -82,6 +89,9 @@ class _MinimalLanguageServer(SolidLanguageServer):
 
     def _create_base_initialize_params(self) -> dict:
         return {"capabilities": {}}
+
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+        return WorkspaceConfiguration({"python": {"analysis": {"strict": True}}})
 
     def _prepare_launch(self) -> None:
         def handle_replies(params: dict) -> None:
@@ -129,9 +139,13 @@ def test_start_returns_once_server_is_operational_and_handles_common_messages(tm
     with ls.start_server_context():
         assert ls.is_running()
         assert ls.client_replies == {
-            "registrationError": None,
-            "tokenCreationError": None,
-            "workspaceFolders": [{"uri": tmp_path.as_uri(), "name": tmp_path.name}],
+            "client/registerCapability": None,
+            "window/workDoneProgress/create": None,
+            "workspace/workspaceFolders": [{"uri": tmp_path.as_uri(), "name": tmp_path.name}],
+            "workspace/configuration": [{"strict": True}, None, {"python": {"analysis": {"strict": True}}}],
+            "workspace/applyEdit": {"applied": False},
+            "workspace/diagnostic/refresh": None,
+            "workspace/semanticTokens/refresh": None,
         }
 
     assert warnings == []

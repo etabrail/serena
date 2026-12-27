@@ -77,6 +77,13 @@ Status of the `main` branch. Changes prior to the next official version change w
       synchronisation is disabled for the LSP backend
 
 * Language Servers:
+  - The settings which language servers request or are notified of at runtime are now defined in one place per language server
+    (`_create_workspace_configuration`), and the respective messages are handled once, for all language servers.
+    - Fix: the settings for `lua` never took effect, e.g. diagnostics reported the known globals (`vim`, `describe` etc.) as undefined.
+    - Fix: the settings for `yaml` never took effect. The public schemas of SchemaStore are still not used by default, but can be
+      enabled via `initializationOptions`.
+    - Settings which Serena does not define are now consistently reported as such, such that language servers apply their defaults.
+    - Requests of language servers to refresh information or to apply edits are now answered for all language servers.
   - The work which language servers report (e.g. indexing) is now tracked once, by `WorkDoneProgressTracker` in `ls_progress.py`,
     which every language server implementation can use to wait until its server is ready.
     - Requests to create a progress token (`window/workDoneProgress/create`) are now answered for all language servers.

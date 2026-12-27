@@ -156,8 +156,8 @@ def _create_base_initialize_params(self) -> dict:
 
 * Do not repeat default capabilities, and do not copy the capabilities of an editor: claiming a feature
   which SolidLSP does not support (e.g. `snippetTextEdit`) causes the server to send unusable results.
-* A capability which obliges the client to answer requests requires a handler, e.g. `workspace.configuration`
-  requires one for `workspace/configuration` (see `_prepare_launch` below).
+* Declare `workspace.configuration` only if the server is to request its settings at runtime. Some servers ignore
+  their initialization options in this case, so provide the settings as described below.
 * If the server leaves features which it can register dynamically out of its initialize response, override
   `_create_initialize_params_builder` and construct `DefaultInitializeParamsBuilder` with
   `prefer_static_registration=True`.
@@ -168,8 +168,9 @@ Do not override it unless the sequence itself is unsuitable; adapt the following
 * `_REQUIRED_SERVER_CAPABILITIES`: capabilities without which the server cannot be used (start-up fails if one is missing).
   `_EXPECTED_SERVER_CAPABILITIES`: capabilities whose absence is merely logged as a warning.
 * `_prepare_launch`: register handlers for server-specific messages and reset readiness state.
-  Log messages, progress, published diagnostics, capability registrations and queries of the workspace folders
-  are already handled by default; register a handler for them only if the server requires special treatment.
+  Log messages, progress, published diagnostics, capability registrations, requests to refresh or to apply edits
+  and queries of the workspace folders and settings are already handled by default;
+  register a handler for them only if the server requires special treatment.
 * `_process_initialize_response`: further checks of the server's response (call `super()` first).
 * `_complete_startup`: send settings and wait until the server is ready to answer requests, always with a timeout.
 
@@ -209,6 +210,22 @@ def _complete_startup(self) -> None:
     if not self._wait_for_signal(self._indexing_complete, timeout=30):
         log.warning("The server did not report that it has indexed the project; proceeding anyway")
 ```
+
+If the server obtains settings other than via the initialization options, define them in `_create_workspace_configuration`:
+
+```python
+@override
+def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+    return WorkspaceConfiguration({"newLanguage": {"lint": {"enabled": False}}})
+```
+
+* Requests for settings (`workspace/configuration`) are answered on this basis. A setting which is not defined is
+  reported as such (`null`), whereupon servers apply their defaults; define a section as empty (`{}`) if the server
+  cannot cope with this.
+* If the server must be notified of its settings (`workspace/didChangeConfiguration`), call
+  `self._send_workspace_configuration()` in `_complete_startup`.
+* If the settings are the same as the initialization options, use `self._get_effective_initialization_options()`, which
+  includes the options configured by the user.
 
 Notes:
 - The builder resolves `workspaceFolders` from the language server config (indexed

@@ -37,6 +37,8 @@ from dataclasses import dataclass
 from typing import Any, ClassVar, Final, Literal, cast
 from urllib.parse import urlparse
 
+from overrides import override
+
 from serena.util.file_system import is_symlink_or_junction
 from solidlsp import ls_types
 from solidlsp.language_servers.matlab_field_analysis import MatlabFieldAnalysisDecoder
@@ -90,6 +92,7 @@ from solidlsp.symbol_source import (
     VerifiedSourceView,
 )
 from solidlsp.test_impact import AuthoritativeTestImpact
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 log = logging.getLogger(__name__)
 
@@ -1353,33 +1356,27 @@ class MatlabLanguageServer(SolidLanguageServer):
             self._protocol_session = None
             self.server_ready.clear()
 
+    @override
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+        return WorkspaceConfiguration(
+            {
+                "MATLAB": {
+                    "installPath": self._matlab_path,
+                    "matlabConnectionTiming": "onStart",
+                    "indexWorkspace": self._is_index_workspace_enabled(),
+                    "prewarmGraphics": False,
+                    "telemetry": False,
+                    "defaultEditor": False,
+                    "ignoredPaths": self._get_ordered_ignored_paths(),
+                    "ignoredPathsBaseUri": pathlib.Path(self.repository_root_path).resolve().as_uri(),
+                }
+            }
+        )
+
     def _start_server(self) -> None:
         """Start the MATLAB Language Server, require the exact analysis protocol and wait for readiness."""
         self._protocol_session = None
         index_workspace = self._parse_index_workspace_setting(getattr(self, "_custom_settings", None))
-
-        def workspace_configuration_handler(params: dict) -> list:
-            """Handle workspace/configuration request from the server."""
-            items = params.get("items", [])
-            result = []
-            for item in items:
-                section = item.get("section", "")
-                if section == "MATLAB":
-                    result.append(
-                        {
-                            "installPath": self._matlab_path,
-                            "matlabConnectionTiming": "onStart",
-                            "indexWorkspace": self._is_index_workspace_enabled(),
-                            "prewarmGraphics": False,
-                            "telemetry": False,
-                            "defaultEditor": False,
-                            "ignoredPaths": self._get_ordered_ignored_paths(),
-                            "ignoredPathsBaseUri": pathlib.Path(self.repository_root_path).resolve().as_uri(),
-                        }
-                    )
-                else:
-                    result.append({})
-            return result
 
         def do_nothing(params: dict) -> None:
             return
@@ -1395,7 +1392,6 @@ class MatlabLanguageServer(SolidLanguageServer):
                 self.server_ready.set()
 
         self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_request("workspace/configuration", workspace_configuration_handler)
         self.server.on_notification("matlab/connection/update/server", do_nothing)
         self.server.on_notification("matlab/sections", do_nothing)
         self.server.on_notification("mvmPromptChange", do_nothing)

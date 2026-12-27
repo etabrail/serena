@@ -100,6 +100,7 @@ from solidlsp.symbol_source import SymbolSourceSnapshot
 from solidlsp.test_impact import AuthoritativeTestImpact
 from solidlsp.util.cache import RelativePathCache
 from solidlsp.util.pickle_util import SafePickleLoader
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 RawDocumentSymbol = Union[DocumentSymbol, SymbolInformation]
 """
@@ -3042,6 +3043,27 @@ class SolidLanguageServer(ABC):
         and waiting until the server has loaded the project.
         """
 
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+        """
+        Defines the settings which the server requests at runtime (`workspace/configuration`) or of which it must be notified
+        (see `_send_workspace_configuration`).
+
+        :return: the settings; by default, there are none, such that the server applies its own defaults
+        """
+        return WorkspaceConfiguration()
+
+    def _send_workspace_configuration(self) -> None:
+        """
+        Notifies the server of its settings (`workspace/didChangeConfiguration`).
+        """
+        self.server.notify.workspace_did_change_configuration({"settings": self._create_workspace_configuration().get_all()})
+
+    def _get_effective_initialization_options(self) -> dict[str, Any]:
+        """
+        :return: the initialization options which are passed to the server, including the ones which the user configured
+        """
+        return cast(dict[str, Any], self._create_initialize_params().get("initializationOptions") or {})
+
     def _wait_for_signal(self, signal: threading.Event, timeout: float) -> bool:
         """
         Waits for a signal which is set when the server sends a particular message, unless the server stops running.
@@ -3072,6 +3094,13 @@ class SolidLanguageServer(ABC):
         # published diagnostics are processed by the notification observer
         self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
         self.server.on_request("workspace/workspaceFolders", lambda _: self._lsp_workspace_folders)
+        self.server.on_request("workspace/configuration", lambda params: self._create_workspace_configuration().get_requested(params))
+        # edits are applied only if they are the result of a request by SolidLSP
+        self.server.on_request("workspace/applyEdit", lambda _: {"applied": False})
+        # there is nothing to refresh, since the respective information is requested whenever it is needed,
+        # but servers may shut down if the request is rejected (e.g. the Kotlin language server)
+        for feature in ("codeLens", "diagnostic", "inlayHint", "inlineValue", "semanticTokens"):
+            self.server.on_request(f"workspace/{feature}/refresh", do_nothing)
 
     def _get_language_id_for_file(self, relative_file_path: str) -> str:
         """

@@ -26,6 +26,7 @@ from solidlsp.ls import (
 )
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 log = logging.getLogger(__name__)
 
@@ -79,7 +80,6 @@ class SvelteLanguageServer(LanguageServerWithTypeScriptCompanion):
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         super().__init__(config, repository_root_path, "svelte", solidlsp_settings)
-        self._lsp_configuration: dict[str, Any] = {}
 
     @override
     def _create_npm_installation(self) -> NpmInstallation:
@@ -137,8 +137,6 @@ class SvelteLanguageServer(LanguageServerWithTypeScriptCompanion):
         keys expected by ``svelte-language-server`` plugins (svelte, prettier, emmet,
         typescript, javascript, js/ts, css, less, scss, html). Caller-supplied overrides
         from ``initialization_options_configuration`` are deep-merged on top.
-        The resulting dict is also stored as :attr:`_lsp_configuration` so
-        ``workspace/configuration`` requests can be answered with real values.
         """
         # base configuration mirroring all plugin-sections from svelte-vscode initializationOptions
         lsp_config: dict[str, Any] = {
@@ -160,8 +158,6 @@ class SvelteLanguageServer(LanguageServerWithTypeScriptCompanion):
                 lsp_config[key] = {**lsp_config[key], **val}
             else:
                 lsp_config[key] = val
-
-        self._lsp_configuration = lsp_config
 
         initialize_params: dict = {
             "capabilities": {
@@ -186,28 +182,11 @@ class SvelteLanguageServer(LanguageServerWithTypeScriptCompanion):
         return initialize_params
 
     @override
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+        return WorkspaceConfiguration(self._get_effective_initialization_options()["configuration"])
+
+    @override
     def _prepare_launch(self) -> None:
-        def configuration_handler(params: dict) -> list:
-            items = params.get("items", [])
-            result = []
-            for item in items:
-                section = item.get("section", "") if isinstance(item, dict) else ""
-                result.append(self._lsp_configuration.get(section, {}))
-            return result
-
-        def workspace_apply_edit_handler(_params: dict) -> dict[str, Any]:
-            return {"applied": False}
-
-        def do_nothing(_params: dict) -> None:
-            pass
-
-        self.server.on_request("workspace/applyEdit", workspace_apply_edit_handler)
-        self.server.on_request("workspace/configuration", configuration_handler)
-        self.server.on_request("workspace/diagnostic/refresh", do_nothing)
-        # `inlayHint` is singular per the LSP spec; the previous `inlayHints`
-        # spelling matched no real request and was therefore never invoked.
-        self.server.on_request("workspace/inlayHint/refresh", do_nothing)
-        self.server.on_request("workspace/semanticTokens/refresh", do_nothing)
         self._wrap_notify_send_for_ts_js_mirror()
 
     @override

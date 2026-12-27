@@ -21,6 +21,7 @@ from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_types import SymbolKind
 from solidlsp.ls_utils import PlatformId
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 log = logging.getLogger(__name__)
 
@@ -144,3 +145,8 @@ class LuaLanguageServer(SolidLanguageServer):
                 },
             },
         }
+
+    @override
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+        # the server does not read these settings from the initialization options
+        return WorkspaceConfiguration({"Lua": self._get_effective_initialization_options()})

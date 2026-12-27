@@ -31,6 +31,7 @@ from solidlsp.ls import LanguageServerDependencyProvider, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_utils import FileUtils, PlatformId
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 log = logging.getLogger(__name__)
 
@@ -171,10 +172,6 @@ class LuauLanguageServer(SolidLanguageServer):
             )
         return security_level
 
-    @classmethod
-    def _get_workspace_configuration(cls, custom_settings: SolidLSPSettings.CustomLSSettings) -> dict[str, dict[str, str]]:
-        return {"platform": {"type": cls._get_platform_type(custom_settings)}}
-
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         super().__init__(config, repository_root_path, None, "luau", solidlsp_settings)
         self.server_ready = threading.Event()
@@ -194,12 +191,11 @@ class LuauLanguageServer(SolidLanguageServer):
         }
 
     @override
-    def _prepare_launch(self) -> None:
-        def workspace_configuration_handler(params: dict) -> list:
-            items = params.get("items", [])
-            config = self._get_workspace_configuration(self._custom_settings)
-            return [config for _ in items]
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+        return WorkspaceConfiguration({"luau-lsp": {"platform": {"type": self._get_platform_type(self._custom_settings)}}})
 
+    @override
+    def _prepare_launch(self) -> None:
         def window_log_message(msg: dict) -> None:
             message_text = msg.get("message", "")
             log.info("LSP: window/logMessage: %s", message_text)
@@ -207,7 +203,6 @@ class LuauLanguageServer(SolidLanguageServer):
                 log.info("Luau language server signaled readiness")
                 self.server_ready.set()
 
-        self.server.on_request("workspace/configuration", workspace_configuration_handler)
         self.server.on_notification("window/logMessage", window_log_message)
 
     @override

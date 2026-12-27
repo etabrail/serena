@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any
 
 from overrides import override
 
@@ -97,31 +96,6 @@ class AstroLanguageServer(LanguageServerWithTypeScriptCompanion):
                 },
             },
         }
-
-    @override
-    def _prepare_launch(self) -> None:
-        def configuration_handler(params: dict) -> list:
-            items = params.get("items", [])
-            results = []
-            for item in items:
-                section = item.get("section", "") if isinstance(item, dict) else ""
-                if section.endswith(".customData"):
-                    results.append([])
-                else:
-                    results.append({})
-            return results
-
-        def workspace_apply_edit_handler(_params: dict) -> dict[str, Any]:
-            return {"applied": False}
-
-        def do_nothing(_params: dict) -> None:
-            pass
-
-        self.server.on_request("workspace/applyEdit", workspace_apply_edit_handler)
-        self.server.on_request("workspace/configuration", configuration_handler)
-        self.server.on_request("workspace/diagnostic/refresh", do_nothing)
-        self.server.on_request("workspace/inlayHint/refresh", do_nothing)
-        self.server.on_request("workspace/semanticTokens/refresh", do_nothing)
 
     @override
     def _complete_startup(self) -> None:

@@ -24,6 +24,7 @@ from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_types import Hover
 from solidlsp.lsp_protocol_handler.lsp_types import DiagnosticSeverity, InitializeResult
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 log = logging.getLogger(__name__)
 
@@ -280,13 +281,14 @@ class HaxeLanguageServer(SolidLanguageServer):
         self._progress.expect_work()
 
     @override
-    def _complete_startup(self) -> None:
-        # LS doesn't properly initialise without a workspace_did_change_configuration notification here.
-        config_settings: dict = {}
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
         haxe_path = self._custom_settings.get("haxePath")
-        if haxe_path:
-            config_settings["haxePath"] = haxe_path
-        self.server.notify.workspace_did_change_configuration({"settings": config_settings})
+        return WorkspaceConfiguration({"haxePath": haxe_path} if haxe_path else None)
+
+    @override
+    def _complete_startup(self) -> None:
+        # the server does not properly initialise unless it is notified of its settings
+        self._send_workspace_configuration()
 
         self._progress.wait_until_idle(self._COMPILATION_TIMEOUT)
 

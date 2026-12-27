@@ -115,14 +115,3 @@ class CueLanguageServer(SolidLanguageServer):
             },
             "initializationOptions": {},
         }
-
-    @override
-    def _prepare_launch(self) -> None:
-        def workspace_configuration_handler(params: dict) -> list[dict]:
-            # cue lsp asks the client for its configuration shortly after initialization
-            # and will not start servicing requests until it gets a reply. We return an
-            # empty object per requested item — cue's defaults are fine for our use.
-            items = params.get("items", []) if isinstance(params, dict) else []
-            return [{} for _ in items]
-
-        self.server.on_request("workspace/configuration", workspace_configuration_handler)

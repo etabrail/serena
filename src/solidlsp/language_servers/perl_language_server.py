@@ -7,16 +7,15 @@ Note: Windows is not supported as Nix itself doesn't support Windows natively.
 
 import logging
 import time
-from typing import Any
 
 from overrides import override
 
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import FilenameMatcher, LanguageServerConfig, LanguageServerId
-from solidlsp.lsp_protocol_handler.lsp_types import DidChangeConfigurationParams
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.subprocess_util import subprocess_run
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 log = logging.getLogger(__name__)
 
@@ -141,32 +140,23 @@ class PerlLanguageServer(SolidLanguageServer):
             "initializationOptions": {},
         }
 
-    def _create_perl_configuration(self) -> dict[str, Any]:
-        """
-        :return: the settings which Perl::LanguageServer both requests and expects to be notified of
-        """
-        return {
-            "perlInc": [self.repository_root_path, "."],
-            "fileFilter": self._file_filter,
-            "ignoreDirs": self._ignore_dirs,
-        }
-
     @override
-    def _prepare_launch(self) -> None:
-        def workspace_configuration_handler(params: Any) -> list[dict[str, Any]]:
-            log.info(f"Received workspace/configuration request: {params}")
-            return [self._create_perl_configuration()]
-
-        self.server.on_request("workspace/configuration", workspace_configuration_handler)
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+        return WorkspaceConfiguration(
+            {
+                "perl": {
+                    "perlInc": [self.repository_root_path, "."],
+                    "fileFilter": self._file_filter,
+                    "ignoreDirs": self._ignore_dirs,
+                }
+            }
+        )
 
     @override
     def _complete_startup(self) -> None:
-        # Send workspace configuration to Perl::LanguageServer
         # Perl::LanguageServer requires didChangeConfiguration to set perlInc, fileFilter, and ignoreDirs
         # See: Perl::LanguageServer::Methods::workspace::_rpcnot_didChangeConfiguration
-        perl_config: DidChangeConfigurationParams = {"settings": {"perl": self._create_perl_configuration()}}
-        log.info(f"Sending workspace/didChangeConfiguration notification with config: {perl_config}")
-        self.server.notify.workspace_did_change_configuration(perl_config)
+        self._send_workspace_configuration()
 
         # Perl::LanguageServer needs time to index files and resolve cross-file references
         # Without this delay, requests for definitions/references may return empty results

@@ -119,9 +119,10 @@ class TestLuauDependencyProvider:
         assert docs_path == str(tmp_path / "luau-en-us.json")
         assert (tmp_path / "luau-en-us.json").read_bytes() == b"docs"
 
-    def test_workspace_configuration_uses_configured_platform(self) -> None:
-        config = LuauLanguageServer._get_workspace_configuration(SolidLSPSettings.CustomLSSettings({"platform": "standard"}))
-        assert config == {"platform": {"type": "standard"}}
+    def test_server_is_configured_with_configured_platform(self, tmp_path: Path) -> None:
+        ls = LuauLanguageServer.__new__(LuauLanguageServer)
+        ls._custom_settings = SolidLSPSettings.CustomLSSettings({"platform": "standard"})
+        assert ls._create_workspace_configuration().get("luau-lsp.platform.type") == "standard"
 
     def test_invalid_platform_raises(self, tmp_path: Path) -> None:
         provider = _make_provider(tmp_path, {"platform": "invalid"})

@@ -13,6 +13,7 @@ from solidlsp.language_servers.npm import LanguageServerDependencyProviderNpm, N
 from solidlsp.ls import LanguageServerDependencyProvider, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 log = logging.getLogger(__name__)
 
@@ -79,7 +80,8 @@ class YamlLanguageServer(SolidLanguageServer):
         return {
             "initializationOptions": {
                 "yaml": {
-                    "schemaStore": {"enable": True, "url": "https://www.schemastore.org/api/json/catalog.json"},
+                    # the public schema catalogue is not downloaded unless the user enables it
+                    "schemaStore": {"enable": False, "url": "https://www.schemastore.org/api/json/catalog.json"},
                     "format": {"enable": True},
                     "validate": True,
                     "hover": True,
@@ -87,3 +89,8 @@ class YamlLanguageServer(SolidLanguageServer):
                 }
             },
         }
+
+    @override
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+        # the server does not read these settings from the initialization options
+        return WorkspaceConfiguration(self._get_effective_initialization_options())

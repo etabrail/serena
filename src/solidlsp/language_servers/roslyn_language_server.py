@@ -29,8 +29,36 @@ from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType, FileEvent, InitializeResult
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.file_scan import breadth_first_file_scan
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 log = logging.getLogger(__name__)
+
+
+class _RoslynWorkspaceConfiguration(WorkspaceConfiguration):
+    """
+    The settings of Roslyn, which requests a large number of individual settings, e.g.
+    `csharp|type_members.dotnet_member_insertion_location`, such that some are defined by patterns rather than individually.
+    """
+
+    @override
+    def get(self, path: str) -> Any:
+        if path.startswith(("dotnet", "csharp")):
+            if any(keyword in path for keyword in ("enable", "show", "suppress", "navigate")):
+                return False
+            if "scope" in path:
+                return "openFiles"
+
+        match path:
+            case "dotnet_member_insertion_location":
+                return "with_other_members_of_the_same_kind"
+            case "dotnet_property_generation_behavior":
+                return "prefer_throwing_properties"
+            case "tab_width" | "indent_size":
+                return 4
+            case "insert_final_newline":
+                return True
+            case _:
+                return None
 
 
 class _RestoredPackagesWatcher:
@@ -304,29 +332,9 @@ class RoslynLanguageServer(SolidLanguageServer, ABC):
             },
         }
 
-    @staticmethod
-    def _get_configuration_value(section: str) -> Any:
-        """
-        :param section: the name of a configuration section which the server requests
-        :return: the value of the section; None for the server's default
-        """
-        if section.startswith(("dotnet", "csharp")):
-            if any(keyword in section for keyword in ("enable", "show", "suppress", "navigate")):
-                return False
-            if "scope" in section:
-                return "openFiles"
-
-        match section:
-            case "dotnet_member_insertion_location":
-                return "with_other_members_of_the_same_kind"
-            case "dotnet_property_generation_behavior":
-                return "prefer_throwing_properties"
-            case "tab_width" | "indent_size":
-                return 4
-            case "insert_final_newline":
-                return True
-            case _:
-                return None
+    @override
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+        return _RoslynWorkspaceConfiguration()
 
     def _start_server(self) -> None:
         indexing_complete = threading.Event()
@@ -357,10 +365,6 @@ class RoslynLanguageServer(SolidLanguageServer, ABC):
             else:
                 self._project_reload_complete.set()
 
-        def handle_workspace_configuration(params: dict) -> list:
-            """Handle workspace/configuration requests from the server."""
-            return [self._get_configuration_value(item.get("section", "")) for item in params.get("items", [])]
-
         def handle_register_capability(params: dict) -> None:
             """Handle client/registerCapability requests."""
             restored_packages_watcher.handle_registration(params)
@@ -374,7 +378,6 @@ class RoslynLanguageServer(SolidLanguageServer, ABC):
         # Set up notification handlers
         self.server.on_notification("window/logMessage", window_log_message)
         self.server.on_notification("workspace/projectInitializationComplete", handle_workspace_indexing_complete)
-        self.server.on_request("workspace/configuration", handle_workspace_configuration)
         self.server.on_request("client/registerCapability", handle_register_capability)
         self.server.on_request("workspace/_roslyn_projectNeedsRestore", handle_project_needs_restore)
 

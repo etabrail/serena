@@ -34,7 +34,6 @@ from serena.util.thread import ExecutionResult, execute_with_timeout
 from solidlsp.language_servers.clangd_language_server import ClangdLanguageServer
 from solidlsp.language_servers.jedi_server import JediServer
 from solidlsp.language_servers.msl_lsp_server import _find_symbol_at_position, parse_symbols
-from solidlsp.language_servers.some_sass_language_server import SOMESASS_INIT_OPTIONS, SomeSassLanguageServer
 from solidlsp.ls import CodeActionItem
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.ls_process import LanguageServerInterface
@@ -347,7 +346,7 @@ def test_ls_process_generation_guard_prevents_stale_transport_close() -> None:
     assert transport._transport_closed is True
 
 
-def test_jedi_bom_decorators_clangd_original_db_and_somesass_isolation(tmp_path: Path) -> None:
+def test_jedi_bom_decorators_and_clangd_original_db(tmp_path: Path) -> None:
     assert JediServer._find_decorator_starts("\ufeff@dec\ndef foo():\n    pass\n") == {(1, 4): (0, 1)}
 
     orig_raw = json.dumps([{"directory": "sub", "command": "cc -c a.c", "file": "a.c"}])
@@ -362,7 +361,3 @@ def test_jedi_bom_decorators_clangd_original_db_and_somesass_isolation(tmp_path:
     assert cc_path.read_text(encoding="utf-8") == orig_raw
     transformed = json.loads((tmp_path / ".serena" / "compile_commands.json").read_text(encoding="utf-8"))
     assert os.path.isabs(transformed[0]["directory"])
-
-    resp = SomeSassLanguageServer._handle_workspace_configuration({"items": [{"section": "somesass"}]})
-    resp[0]["mutated_marker"] = True
-    assert "mutated_marker" not in SOMESASS_INIT_OPTIONS["somesass"]

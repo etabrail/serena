@@ -12,6 +12,7 @@ from overrides import override
 from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 log = logging.getLogger(__name__)
 
@@ -93,16 +94,15 @@ class DenoLanguageServer(SolidLanguageServer):
         }
 
     @override
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+        # empty sections let the server proceed with its defaults
+        return WorkspaceConfiguration({"deno": {}, "javascript": {}, "typescript": {}})
+
+    @override
     def _prepare_launch(self) -> None:
         def do_nothing(params: dict) -> None:
             return
 
-        def configuration_handler(params: dict) -> list:
-            # deno lsp requests workspace/configuration during startup; return an empty
-            # settings object per requested item so it proceeds with its defaults.
-            return [{} for _ in params.get("items", [])]
-
-        self.server.on_request("workspace/configuration", configuration_handler)
         # Deno-specific notifications emitted after config discovery; no action needed.
         self.server.on_notification("deno/didRefreshDenoConfigurationTree", do_nothing)
         self.server.on_notification("deno/didChangeDenoConfiguration", do_nothing)

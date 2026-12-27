@@ -34,6 +34,7 @@ from solidlsp.language_servers.npm import LanguageServerDependencyProviderNpm, N
 from solidlsp.ls import LanguageServerDependencyProvider, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 log = logging.getLogger(__name__)
 
@@ -125,26 +126,6 @@ class SomeSassLanguageServer(SolidLanguageServer):
             "initializationOptions": copy.deepcopy(SOMESASS_INIT_OPTIONS),
         }
 
-    @staticmethod
-    def _handle_workspace_configuration(params: dict) -> list[dict]:
-        # Some Sass calls workspace/configuration after init to fetch ``somesass`` and
-        # ``editor`` sections. The LSP contract is one entry per requested item, in order.
-        # We respond with our pinned somesass slice for the somesass section and an empty
-        # dict for everything else (currently only ``editor``).
-        items = params.get("items", []) if isinstance(params, dict) else []
-        result: list[dict] = []
-        for item in items:
-            section = (item or {}).get("section") if isinstance(item, dict) else None
-            if section == "somesass":
-                result.append(copy.deepcopy(SOMESASS_INIT_OPTIONS["somesass"]))  # type: ignore[arg-type]
-            else:
-                # ``editor`` is the only other section Some Sass currently asks for; an unknown
-                # section means upstream added a new config slice we should consider supplying.
-                if section not in (None, "editor"):
-                    log.debug("workspace/configuration: unknown section %r; responding with empty dict", section)
-                result.append({})
-        return result or [{}]
-
     @override
-    def _prepare_launch(self) -> None:
-        self.server.on_request("workspace/configuration", self._handle_workspace_configuration)
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+        return WorkspaceConfiguration(SOMESASS_INIT_OPTIONS)

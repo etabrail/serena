@@ -740,6 +740,7 @@ def _start_mock_matlab_server(
     language_server._has_waited_for_cross_file_references = False
     language_server._create_initialize_params = Mock(return_value={})
 
+    language_server._register_default_message_handlers()
     language_server._start_server()
     return language_server, server, request_handlers
 
@@ -796,7 +797,7 @@ def test_matlab_protocol_handshake_accepts_current_version_and_serves_workspace_
             "ignoredPaths": ignored_patterns,
             "ignoredPathsBaseUri": (tmp_path / "repo").resolve().as_uri(),
         },
-        {},
+        None,
     ]
 
 

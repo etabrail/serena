@@ -25,6 +25,7 @@ from solidlsp.ls_utils import FileUtils
 from solidlsp.lsp_protocol_handler.lsp_types import Definition, DefinitionParams, LocationLink
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 log = logging.getLogger(__name__)
 
@@ -526,6 +527,30 @@ class ALLanguageServer(SolidLanguageServer):
 
         return self
 
+    @override
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+        # the settings comprise assembly paths, package caches and code analysis settings
+        return WorkspaceConfiguration(
+            {
+                "workspacePath": self.repository_root_path,
+                "alResourceConfigurationSettings": {
+                    "assemblyProbingPaths": ["./.netpackages"],
+                    "codeAnalyzers": [],
+                    "enableCodeAnalysis": False,
+                    "backgroundCodeAnalysis": "Project",
+                    "packageCachePaths": ["./.alpackages"],
+                    "ruleSetPath": None,
+                    "enableCodeActions": True,
+                    "incrementalBuild": False,
+                    "outputAnalyzerStatistics": True,
+                    "enableExternalRulesets": True,
+                },
+                "setActiveWorkspace": True,
+                "expectedProjectReferenceDefinitions": [],
+                "activeWorkspaceClosure": [self.repository_root_path],
+            }
+        )
+
     def _post_initialize_al_workspace(self) -> None:
         """
         Post-initialization setup for AL Language Server.
@@ -541,31 +566,8 @@ class ALLanguageServer(SolidLanguageServer):
         # No sleep needed - server is already initialized
 
         # Send workspace configuration first
-        # This tells AL about assembly paths, package caches, and code analysis settings
         try:
-            self.server.send_notification(
-                "workspace/didChangeConfiguration",
-                {
-                    "settings": {
-                        "workspacePath": self.repository_root_path,
-                        "alResourceConfigurationSettings": {
-                            "assemblyProbingPaths": ["./.netpackages"],
-                            "codeAnalyzers": [],
-                            "enableCodeAnalysis": False,
-                            "backgroundCodeAnalysis": "Project",
-                            "packageCachePaths": ["./.alpackages"],
-                            "ruleSetPath": None,
-                            "enableCodeActions": True,
-                            "incrementalBuild": False,
-                            "outputAnalyzerStatistics": True,
-                            "enableExternalRulesets": True,
-                        },
-                        "setActiveWorkspace": True,
-                        "expectedProjectReferenceDefinitions": [],
-                        "activeWorkspaceClosure": [self.repository_root_path],
-                    }
-                },
-            )
+            self._send_workspace_configuration()
             log.debug("Sent workspace configuration")
         except Exception as e:
             log.warning(f"Failed to send workspace config: {e}")

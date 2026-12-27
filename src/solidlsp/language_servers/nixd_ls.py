@@ -30,6 +30,7 @@ from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_utils import TextUtils
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.subprocess_util import subprocess_run
+from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 log = logging.getLogger(__name__)
 
@@ -350,35 +351,6 @@ class NixLanguageServer(SolidLanguageServer):
             )
         return settings
 
-    @staticmethod
-    def _resolve_nixd_configuration_section(settings: dict[str, Any], section: object) -> Any:
-        """Resolve a ``nixd`` configuration section from the effective settings."""
-        if section == "nixd":
-            return deepcopy(settings)
-        if not isinstance(section, str) or not section.startswith("nixd."):
-            return {}
-
-        value: Any = settings
-        for key in section.removeprefix("nixd.").split("."):
-            if not key or not isinstance(value, dict) or key not in value:
-                return {}
-            value = value[key]
-        return deepcopy(value)
-
-    @classmethod
-    def _get_workspace_configuration(cls, params: object, settings: dict[str, Any]) -> list[Any]:
-        """Return configuration values matching each requested item in order."""
-        if not isinstance(params, dict):
-            return []
-
-        items = params.get("items", [])
-        if not isinstance(items, list):
-            return []
-
-        return [
-            cls._resolve_nixd_configuration_section(settings, item.get("section") if isinstance(item, dict) else None) for item in items
-        ]
-
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         custom_settings = solidlsp_settings.get_ls_specific_settings(config.ls_id)
         self._nixd_settings = self._load_nixd_settings(custom_settings)
@@ -423,12 +395,5 @@ class NixLanguageServer(SolidLanguageServer):
         return False
 
     @override
-    def _prepare_launch(self) -> None:
-        nixd_settings = self._create_initialize_params().get("initializationOptions", {})
-        if not isinstance(nixd_settings, dict):
-            nixd_settings = {}
-
-        def workspace_configuration_handler(params: dict) -> list:
-            return self._get_workspace_configuration(params, nixd_settings)
-
-        self.server.on_request("workspace/configuration", workspace_configuration_handler)
+    def _create_workspace_configuration(self) -> WorkspaceConfiguration:
+        return WorkspaceConfiguration({"nixd": self._get_effective_initialization_options()})
