@@ -7,7 +7,7 @@ import pathlib
 import subprocess
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -22,6 +22,7 @@ from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes, LSPErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
+from solidlsp.test_impact import AuthoritativeTestImpactResult, TestImpactSeedSpec
 from test.solidlsp.matlab.contract_fixtures import MatlabContractFixture
 from test.solidlsp.matlab.contract_stdio import PairedMatlabServer, resolve_paired_stdio_server
 
@@ -244,11 +245,56 @@ def test_runtime_matlab_test_impact_two_hop_and_git_diff(tmp_path: pathlib.Path)
         assert via_git.impacted_tests == direct.impacted_tests
         assert via_git.suggested_command == direct.suggested_command
 
+        # share one file across two seeds and reach the suite from the closer root
+        shared = ls.get_authoritative_test_impact().resolve_test_impact(
+            [
+                TestImpactSeedSpec(relative_path="helper.m"),
+                TestImpactSeedSpec(relative_path="helper.m", name_path="/helper"),
+                TestImpactSeedSpec(relative_path="wrapper.m"),
+                TestImpactSeedSpec(relative_path="wrapper.m", name_path="/missing"),
+            ],
+            max_depth=1,
+            max_nodes=3,
+        )
+        assert shared.visited_symbol_count == 3
+        assert shared.analyzed_non_test_count == 2
+        first, alias, direct_seed, missing = shared.seed_results
+        assert first.roots == alias.roots
+        assert missing.roots == ()
+        (selection,) = shared.selections
+        assert selection.chain[0] == direct_seed.roots[0]
+        assert [entity.name_path for entity in selection.chain] == ["wrapper", "WrapperTest/testWrapper"]
+
+        # keep the original seed position when several seeds share a source
+        (seed_gap,) = [gap for gap in shared.gaps if gap.stage == "seed"]
+        assert (seed_gap.seed_index, seed_gap.relative_path, seed_gap.code) == (3, "wrapper.m", "unresolved_seed")
         stats = _read_stats(stats_path)
-        assert stats["rpcCounts"].get("matlab/resolveTestImpact") == 2
+        assert stats["rpcCounts"].get("matlab/resolveTestImpact") == 3
         assert stats["didOpenUris"] == []
     finally:
         ls.stop()
+
+    # retain the visible seed but omit the selection if the project excludes its intermediate caller
+    restricted, _ = _launch_paired_server(
+        scenario_dir / "restricted",
+        repo_root=repo_root,
+        fixture_payload=fixture_payload,
+        stdio_harness=stdio_harness,
+        server_package_json=server_package_json,
+        ignored_paths=["wrapper.m"],
+    )
+    try:
+        restricted.start()
+        filtered = restricted.get_authoritative_test_impact().resolve_test_impact(
+            [TestImpactSeedSpec(relative_path="helper.m")], max_depth=4, max_nodes=128
+        )
+        (visible,) = filtered.seed_results
+        assert [root.name_path for root in visible.roots] == ["helper"]
+        assert filtered.omitted_roots_count == 0
+        assert filtered.omitted_selections_count == 1
+        assert filtered.selections == ()
+    finally:
+        restricted.stop()
 
 
 def test_runtime_matlab_test_impact_framework_bases_and_missing_metadata(tmp_path: pathlib.Path) -> None:
@@ -985,55 +1031,18 @@ def test_runtime_matlab_test_impact_two_suite_command_and_v54_rejection(tmp_path
         assert stats["rpcCounts"].get("matlab/resolveTestImpact") == 1
         assert stats["didOpenUris"] == []
 
-        # Closed-schema rejection on tampered wire payload (extra key + chainIds[0] not a seed root)
+        # submit each peer response through the public test-impact request
         provider = ls.get_authoritative_test_impact()
-        with pytest.raises(SolidLSPException, match="Invalid matlab/resolveTestImpact response"):
-            provider._decode_and_admit_response(  # type: ignore[attr-defined]
-                {"outcome": "unsupported", "code": "indexing_disabled", "extra": True},
-                submitted_snapshots=(),
-                seed_source_ids=(),
-                max_nodes=128,
-            )
-        inv_snap, _ = ls.get_authoritative_navigation().capture_source_view("Invoice.m")
-        with pytest.raises(SolidLSPException, match="does not identify any seed root"):
-            provider._decode_and_admit_response(  # type: ignore[attr-defined]
-                {
-                    "outcome": "analyzed",
-                    "files": [
-                        {
-                            "revision": {
-                                "uri": inv_snap.uri,
-                                "lifecycleState": "closed",
-                                "rawByteSha256": inv_snap.evidence.raw_byte_sha256,  # type: ignore[union-attr]
-                            },
-                            "entities": [
-                                {
-                                    "id": "e0",
-                                    "entityKind": "symbol",
-                                    "name": "Invoice",
-                                    "namePath": "Invoice",
-                                    "containerName": "",
-                                    "symbolKind": 5,
-                                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 3}},
-                                    "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 16}},
-                                }
-                            ],
-                        }
-                    ],
-                    "seedResults": [{"seedIndex": 0, "rootIds": []}],
-                    "selections": [{"suiteId": "e0", "kind": "unittest_class", "runnable": True, "chainIds": ["e0"]}],
-                    "visitedSymbolCount": 1,
-                    "analyzedNonTestCount": 0,
-                    "gaps": [],
-                    "limitations": [],
-                    "failedFiles": [],
-                    "skippedFiles": [],
-                },
-                submitted_snapshots=(inv_snap,),
-                seed_source_ids=(0,),
-                max_nodes=128,
-            )
+        seed = TestImpactSeedSpec(relative_path="Invoice.m")
 
+        def resolve_response(payload: dict[str, Any]) -> AuthoritativeTestImpactResult:
+            with patch.object(ls.server, "send_request", return_value=payload):
+                return provider.resolve_test_impact([seed], max_depth=4, max_nodes=128)
+
+        with pytest.raises(SolidLSPException, match="Invalid matlab/resolveTestImpact response"):
+            resolve_response({"outcome": "unsupported", "code": "indexing_disabled", "extra": True})
+
+        inv_snap, _ = ls.get_authoritative_navigation().capture_source_view("Invoice.m")
         valid_file_group = {
             "revision": {
                 "uri": inv_snap.uri,
@@ -1053,128 +1062,37 @@ def test_runtime_matlab_test_impact_two_suite_command_and_v54_rejection(tmp_path
                 }
             ],
         }
+        analyzed: dict[str, Any] = {
+            "outcome": "analyzed",
+            "files": [valid_file_group],
+            "seedResults": [{"seedIndex": 0, "rootIds": ["e0"]}],
+            "selections": [],
+            "visitedSymbolCount": 1,
+            "analyzedNonTestCount": 0,
+            "gaps": [],
+            "limitations": [],
+            "failedFiles": [],
+            "skippedFiles": [],
+        }
+
+        # test chain membership and count bounds
+        suite = {"suiteId": "e0", "kind": "unittest_class", "runnable": True, "chainIds": ["e0"]}
+        with pytest.raises(SolidLSPException, match="does not identify any seed root"):
+            resolve_response(analyzed | {"seedResults": [{"seedIndex": 0, "rootIds": []}], "selections": [suite]})
         with pytest.raises(SolidLSPException, match="analyzedNonTestCount"):
-            provider._decode_and_admit_response(  # type: ignore[attr-defined]
-                {
-                    "outcome": "analyzed",
-                    "files": [valid_file_group],
-                    "seedResults": [{"seedIndex": 0, "rootIds": ["e0"]}],
-                    "selections": [],
-                    "visitedSymbolCount": 1,
-                    "analyzedNonTestCount": 2,
-                    "gaps": [],
-                    "limitations": [],
-                    "failedFiles": [],
-                    "skippedFiles": [],
-                },
-                submitted_snapshots=(inv_snap,),
-                seed_source_ids=(0,),
-                max_nodes=128,
-            )
+            resolve_response(analyzed | {"analyzedNonTestCount": 2})
         with pytest.raises(SolidLSPException, match="distinct seed root count"):
-            provider._decode_and_admit_response(  # type: ignore[attr-defined]
-                {
-                    "outcome": "analyzed",
-                    "files": [valid_file_group],
-                    "seedResults": [{"seedIndex": 0, "rootIds": ["e0"]}],
-                    "selections": [],
-                    "visitedSymbolCount": 0,
-                    "analyzedNonTestCount": 0,
-                    "gaps": [],
-                    "limitations": [],
-                    "failedFiles": [],
-                    "skippedFiles": [],
-                },
-                submitted_snapshots=(inv_snap,),
-                seed_source_ids=(0,),
-                max_nodes=128,
-            )
+            resolve_response(analyzed | {"visitedSymbolCount": 0})
         with pytest.raises(SolidLSPException, match="duplicate id"):
-            provider._decode_and_admit_response(  # type: ignore[attr-defined]
-                {
-                    "outcome": "analyzed",
-                    "files": [valid_file_group],
-                    "seedResults": [{"seedIndex": 0, "rootIds": ["e0"]}],
-                    "selections": [{"suiteId": "e0", "kind": "unittest_class", "runnable": True, "chainIds": ["e0", "e0"]}],
-                    "visitedSymbolCount": 1,
-                    "analyzedNonTestCount": 0,
-                    "gaps": [],
-                    "limitations": [],
-                    "failedFiles": [],
-                    "skippedFiles": [],
-                },
-                submitted_snapshots=(inv_snap,),
-                seed_source_ids=(0,),
-                max_nodes=128,
-            )
-        # v56 forbids wire reason strings and duplicate (stage, code, anchor) entries on TestImpactGap
+            resolve_response(analyzed | {"selections": [suite | {"chainIds": ["e0", "e0"]}]})
+
+        # require unique gap anchors and generate explanations locally
+        gap = {"stage": "classification", "code": "unknown_hierarchy_legality"}
         with pytest.raises(SolidLSPException, match="duplicate gap"):
-            provider._decode_and_admit_response(  # type: ignore[attr-defined]
-                {
-                    "outcome": "analyzed",
-                    "files": [valid_file_group],
-                    "seedResults": [{"seedIndex": 0, "rootIds": ["e0"]}],
-                    "selections": [],
-                    "visitedSymbolCount": 1,
-                    "analyzedNonTestCount": 0,
-                    "gaps": [
-                        {"stage": "classification", "code": "unknown_hierarchy_legality", "entityId": "e0"},
-                        {"stage": "classification", "code": "unknown_hierarchy_legality", "entityId": "e0"},
-                    ],
-                    "limitations": [],
-                    "failedFiles": [],
-                    "skippedFiles": [],
-                },
-                submitted_snapshots=(inv_snap,),
-                seed_source_ids=(0,),
-                max_nodes=128,
-            )
+            resolve_response(analyzed | {"gaps": [gap | {"entityId": "e0"}] * 2})
         with pytest.raises(SolidLSPException, match="invalid keys"):
-            provider._decode_and_admit_response(  # type: ignore[attr-defined]
-                {
-                    "outcome": "analyzed",
-                    "files": [valid_file_group],
-                    "seedResults": [{"seedIndex": 0, "rootIds": ["e0"]}],
-                    "selections": [],
-                    "visitedSymbolCount": 1,
-                    "analyzedNonTestCount": 0,
-                    "gaps": [
-                        {
-                            "stage": "classification",
-                            "code": "unknown_hierarchy_legality",
-                            "reason": "Legacy v55 gap prose is forbidden in v56.",
-                        }
-                    ],
-                    "limitations": [],
-                    "failedFiles": [],
-                    "skippedFiles": [],
-                },
-                submitted_snapshots=(inv_snap,),
-                seed_source_ids=(0,),
-                max_nodes=128,
-            )
-        unanchored_res = provider._decode_and_admit_response(  # type: ignore[attr-defined]
-            {
-                "outcome": "analyzed",
-                "files": [valid_file_group],
-                "seedResults": [{"seedIndex": 0, "rootIds": ["e0"]}],
-                "selections": [],
-                "visitedSymbolCount": 1,
-                "analyzedNonTestCount": 0,
-                "gaps": [
-                    {
-                        "stage": "classification",
-                        "code": "unknown_hierarchy_legality",
-                    }
-                ],
-                "limitations": [],
-                "failedFiles": [],
-                "skippedFiles": [],
-            },
-            submitted_snapshots=(inv_snap,),
-            seed_source_ids=(0,),
-            max_nodes=128,
-        )
+            resolve_response(analyzed | {"gaps": [gap | {"reason": "Legacy v55 gap prose is forbidden in v56."}]})
+        unanchored_res = resolve_response(analyzed | {"gaps": [gap]})
         assert len(unanchored_res.gaps) == 1
         assert unanchored_res.gaps[0].code == "unknown_hierarchy_legality"
         assert "omitted" in unanchored_res.gaps[0].reason
