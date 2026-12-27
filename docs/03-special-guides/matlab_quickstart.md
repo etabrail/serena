@@ -102,6 +102,7 @@ serena project health-check
 ### Operational expectations
 
 - **Cold startup:** `initial_instructions` returns immediately while the local MATLAB engine (MVM) boots asynchronously in the background (~10–15 seconds on first semantic query). If your MCP client enforces a short per-tool timeout on the first semantic call, raise it (for example `MCP_TIMEOUT`).
+- **Workspace index:** The first query or rename which needs the whole workspace parses every MATLAB file, which takes about 70 ms per file. The parsed code is kept in `.serena/cache/matlab/parse_results.cache`, so later sessions parse only files whose content or path changed. All files are parsed again after an update of MATLAB or of the language server. The file contains the source code of the project; it can be deleted at any time. The default server download does not support this yet, so it requires a newer server configured via `server_script` or `server_archive`.
 - **Memory footprint & idle reclamation:** Each live Serena MATLAB session spawns an isolated local MATLAB backend (~2+ GiB RSS) so concurrent workspaces never share a MATLAB search path or class cache. To automatically reclaim RAM across multiple worktrees or repositories, set `ls_idle_shutdown_minutes` in global `~/.serena/serena_config.yml` (or per-project `.serena/project.yml`):
 
 ```yaml

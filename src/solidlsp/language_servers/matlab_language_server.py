@@ -1368,6 +1368,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                     "defaultEditor": False,
                     "ignoredPaths": self._get_ordered_ignored_paths(),
                     "ignoredPathsBaseUri": pathlib.Path(self.repository_root_path).resolve().as_uri(),
+                    "indexCacheFolder": str(self.cache_dir.resolve()) if self._persist_caches else None,
                 }
             }
         )

@@ -1778,8 +1778,8 @@ class SolidLanguageServer(ABC):
         # initialise symbol caches (refuse symlinked cache paths in untrusted projects)
         project_data_path = Path(self._solidlsp_settings.project_data_path)
         self.cache_dir = project_data_path / self.CACHE_FOLDER_NAME / self.ls_id.get_key()
-        persist_caches = self._is_cache_dir_safe_for_disk(project_data_path, self.cache_dir)
-        if persist_caches:
+        self._persist_caches = self._is_cache_dir_safe_for_disk(project_data_path, self.cache_dir)
+        if self._persist_caches:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
         else:
             log.warning(
@@ -1792,7 +1792,7 @@ class SolidLanguageServer(ABC):
             self._raw_document_symbols_cache_version(),
             loader=self._cache_loader,
             root_path=self.repository_root_path,
-            persist_to_disk=persist_caches,
+            persist_to_disk=self._persist_caches,
         )
         self._document_symbols_cache: RelativePathCache[DocumentSymbols] = RelativePathCache(
             self.cache_dir / self.DOCUMENT_SYMBOL_CACHE_FILENAME,
@@ -1800,7 +1800,7 @@ class SolidLanguageServer(ABC):
             self._document_symbols_cache_version(),
             loader=self._cache_loader,
             root_path=self.repository_root_path,
-            persist_to_disk=persist_caches,
+            persist_to_disk=self._persist_caches,
         )
 
         self.server_started = False

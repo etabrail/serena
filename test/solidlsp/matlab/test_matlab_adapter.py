@@ -738,6 +738,8 @@ def _start_mock_matlab_server(
     language_server._open_file_buffers_lock = threading.Lock()
     language_server._protocol_session = None
     language_server._has_waited_for_cross_file_references = False
+    language_server.cache_dir = tmp_path / "cache" / "matlab"
+    language_server._persist_caches = True
     language_server._create_initialize_params = Mock(return_value={})
 
     language_server._register_default_message_handlers()
@@ -796,9 +798,14 @@ def test_matlab_protocol_handshake_accepts_current_version_and_serves_workspace_
             "defaultEditor": False,
             "ignoredPaths": ignored_patterns,
             "ignoredPathsBaseUri": (tmp_path / "repo").resolve().as_uri(),
+            "indexCacheFolder": str((tmp_path / "cache" / "matlab").resolve()),
         },
         None,
     ]
+
+    # the server must not write to a cache folder which Serena itself considers unsafe
+    language_server._persist_caches = False
+    assert request_handlers["workspace/configuration"]({"items": [{"section": "MATLAB.indexCacheFolder"}]}) == [None]
 
 
 @pytest.mark.parametrize(

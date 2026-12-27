@@ -171,6 +171,10 @@ Status of the `main` branch. Changes prior to the next official version change w
     Renames are also faster, as the server looks up the names of all files with a single MATLAB call.
     The default server download includes both, whereas a server configured via `server_script` or `server_archive`
     has to be updated; protocol version 56 is unchanged.
+  - MATLAB: the first request which needs the workspace index is answered faster from the second session on, as the parsed
+    code is kept in the project's cache folder (`parse_results.cache`) and only changed files are parsed again.
+    The default server download does not include this yet, so a newer server has to be configured via
+    `server_script` or `server_archive`; protocol version 56 is unchanged.
   - **Breaking:** MATLAB support requires MATLAB R2026a or later (previously R2021b) and is tested on Windows and Linux only.
     With an older release, `rename_symbol` and `safe_delete_symbol` refuse and search results are marked as incomplete.
     The default server download is now the release `protocol-v56.3`, which enforces this. A server configured via
