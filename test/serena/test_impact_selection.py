@@ -25,6 +25,7 @@ from serena.test_impact import (
     ImpactedTestsResult,
     ImpactedTestTarget,
     MatlabTestCommandFormatter,
+    TestClassifierRegistry,
     TestImpactAnalyzer,
     TestImpactGap,
     _to_posix_rel_path,
@@ -328,6 +329,41 @@ def test_matlab_command_formatter_filters_runnable_with_zero_disk_reads_and_form
     )
 
 
+def test_objective_c_test_selection_uses_the_generic_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "BillingTests.m").write_text(
+        "#import <XCTest/XCTest.h>\n@interface BillingTests : XCTestCase\n@end\n"
+        "@implementation BillingTests\n- (void)testInvoice {}\n@end\n",
+        encoding="utf-8",
+    )
+    project = _make_project(tmp_path, [LanguageServerId.CPP])
+    retriever, _ls = _attach_mock_ls(project, monkeypatch, supported_suffixes=(".m",), supports_impl=False)
+    suite = _make_symbol(tmp_path, "BillingTests.m", "BillingTests", SymbolKind.Class, line=1, col=11)
+    monkeypatch.setattr(
+        retriever, "get_symbol_overview_with_status", lambda rel, depth: LanguageServerSymbolQueryResult(symbols=[suite], scope_kind="file")
+    )
+
+    result = TestImpactAnalyzer(project, retriever).analyze(relative_paths=["BillingTests.m"])
+    assert [target.relative_path for target in result.impacted_tests] == ["BillingTests.m"]
+    assert result.suggested_command is None
+
+
+def test_mixed_command_covers_every_runnable_test_group(tmp_path: Path) -> None:
+    matlab = ImpactedTestTarget(
+        relative_path="InvoiceTest.m", test_symbol="InvoiceTest", test_kind="unittest_class", distance=0, call_chain=("InvoiceTest",)
+    )
+    script = ImpactedTestTarget(
+        relative_path="billing.test.ts", test_symbol=None, test_kind="test_file", distance=0, call_chain=("billing",)
+    )
+    registry = TestClassifierRegistry()
+
+    # a single command must cover both the MATLAB and TypeScript tests
+    assert registry.format_suggested_command([matlab, script], str(tmp_path), authoritative_paths={matlab.relative_path}) is None
+    (tmp_path / "package.json").write_text('{"scripts": {"test": "vitest"}}', encoding="utf-8")
+    assert registry.format_suggested_command([matlab, script], str(tmp_path), authoritative_paths={matlab.relative_path}) == (
+        "matlab -batch \"assertSuccess(runtests('InvoiceTest.m'))\" && npx vitest run billing.test.ts"
+    )
+
+
 def test_mixed_language_coalescing_shared_budget_and_zero_remaining_short_circuit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "a.m").write_text("function a()\nend\n", encoding="utf-8")
     (tmp_path / "b.py").write_text("def b(): pass\n", encoding="utf-8")
@@ -580,6 +616,49 @@ def test_python_pytest_impact_selection_and_helper_expansion(tmp_path: Path, mon
     assert result.impacted_tests[0].test_symbol == "TestCalc/test_basic"
     assert result.impacted_tests[0].test_kind == "unittest_method"
     assert result.suggested_command == "pytest test_core.py::TestCalc::test_basic"
+
+
+def test_pytest_selection_matches_test_prefix_and_nested_classes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "test_billing.py"
+    (tmp_path / path).write_text(
+        "def testInvoice(): pass\n"
+        "class TestBilling:\n"
+        "    def testPayment(self): pass\n"
+        "    class TestRefunds:\n"
+        "        def test_partial(self): pass\n"
+        "        def setup_method(self): pass\n",
+        encoding="utf-8",
+    )
+    project = _make_project(tmp_path, [LanguageServerId.PYTHON])
+    retriever, _ls = _attach_mock_ls(project, monkeypatch, supported_suffixes=(".py",), supports_impl=False)
+    symbols = [
+        _make_symbol(tmp_path, path, "testInvoice", SymbolKind.Function, line=0, col=4),
+        _make_symbol(tmp_path, path, "testPayment", SymbolKind.Method, line=2, col=8, name_path="TestBilling/testPayment"),
+        _make_symbol(tmp_path, path, "test_partial", SymbolKind.Method, line=4, col=12, name_path="TestBilling/TestRefunds/test_partial"),
+    ]
+    nested = "TestBilling/TestRefunds"
+    declarations = [
+        *symbols,
+        _make_symbol(tmp_path, path, "TestRefunds", SymbolKind.Class, line=3, col=10, name_path=nested),
+        _make_symbol(tmp_path, path, "setup_method", SymbolKind.Method, line=5, col=12, name_path=f"{nested}/setup_method"),
+    ]
+    monkeypatch.setattr(
+        retriever,
+        "find_with_status",
+        lambda pattern, **kw: LanguageServerSymbolQueryResult(
+            symbols=[s for s in declarations if s.get_name_path() == pattern], scope_kind="file"
+        ),
+    )
+    analyzer = TestImpactAnalyzer(project, retriever)
+    result = analyzer.analyze(relative_paths=[path], name_paths=[s.get_name_path() for s in symbols], max_depth=0)
+    assert result.suggested_command == (
+        "pytest test_billing.py::TestBilling::TestRefunds::test_partial test_billing.py::TestBilling::testPayment test_billing.py::testInvoice"
+    )
+
+    # a nested fixture applies to its own class
+    setup = analyzer.analyze(relative_paths=[path], name_paths=[f"{nested}/setup_method"], max_depth=0)
+    assert setup.suggested_command == "pytest test_billing.py::TestBilling::TestRefunds"
+    assert [gap.symbol for gap in setup.frontier_gaps if gap.kind == "max_depth_reached"] == [f"{path}::{nested}"]
 
 
 def test_partial_frontier_depth_cap_node_cap_and_renderer_shortening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -982,7 +1061,7 @@ def test_generic_seed_cap_reports_all_skipped_seeds(tmp_path: Path, monkeypatch:
         MagicMock(return_value=ReferencingLanguageServerSymbolsResult(references=[], coverage=ReferenceCoverage())),
     )
 
-    res = TestImpactAnalyzer(project, retriever).analyze(relative_paths=["s0.py", "s1.py", "s2.py"], max_nodes=1)
+    res = TestImpactAnalyzer(project, retriever).analyze(relative_paths=["s0.py", "s1.py", "s2.py", "s0.py"], max_nodes=1)
     assert res.status == "partial"
     capped_paths = {g.relative_path for g in res.frontier_gaps if g.kind == "max_nodes_reached"}
     assert capped_paths == {"s1.py", "s2.py"}

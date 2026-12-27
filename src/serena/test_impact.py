@@ -390,20 +390,19 @@ class PythonTestClassifier(TestClassifier):
             return None
         name_path = symbol.get_name_path()
         parts = [_OVERLOAD_SUFFIX_RE.sub("", p) for p in name_path.split("/") if p]
-        if symbol.symbol_kind == SymbolKind.Class and symbol.name.startswith("Test"):
+
+        # pytest collects test* functions at module scope and inside nested Test* classes
+        containers = parts[:-1]
+        in_test_scope = all(name.startswith("Test") for name in containers)
+        if symbol.symbol_kind == SymbolKind.Class and symbol.name.startswith("Test") and in_test_scope:
             return TestClassification(kind="unittest_class", test_symbol="/".join(parts))
         if symbol.symbol_kind in (SymbolKind.Function, SymbolKind.Method):
             if symbol.name in _PYTHON_LIFECYCLE_HOOKS:
-                if len(parts) >= 2 and parts[0].startswith("Test"):
-                    return TestClassification(kind="unittest_class", test_symbol=parts[0])
+                if containers and in_test_scope:
+                    return TestClassification(kind="unittest_class", test_symbol="/".join(containers))
                 return TestClassification(kind="test_file", test_symbol=None)
-            if symbol.name.startswith("test_"):
-                if len(parts) == 1:
-                    return TestClassification(kind="function_test", test_symbol=parts[0])
-                # Only treat as pytest method if enclosing container is a Test* class (not a nested helper function)
-                if len(parts) == 2 and parts[0].startswith("Test"):
-                    return TestClassification(kind="unittest_method", test_symbol=f"{parts[0]}/{parts[1]}")
-                return None
+            if in_test_scope and symbol.name.startswith("test"):
+                return TestClassification(kind="unittest_method" if containers else "function_test", test_symbol="/".join(parts))
         if symbol.symbol_kind in (SymbolKind.File, SymbolKind.Module):
             return TestClassification(kind="test_file", test_symbol=None)
         return None
@@ -676,14 +675,18 @@ class TestClassifierRegistry:
         targets: Sequence[ImpactedTestTarget],
         project_root: str,
         *,
+        authoritative_paths: set[str],
         matlab_formatter: MatlabTestCommandFormatter | None = None,
     ) -> str | None:
+        """Return one command for all runnable targets when each group has a runner."""
         if not targets:
             return None
         formatter = matlab_formatter or MatlabTestCommandFormatter()
         grouped: dict[MatlabTestCommandFormatter | TestClassifier, list[ImpactedTestTarget]] = {}
         for target in targets:
-            if formatter.supports_path(target.relative_path):
+            if not target.runnable:
+                continue
+            if target.relative_path in authoritative_paths and formatter.supports_path(target.relative_path):
                 grouped.setdefault(formatter, []).append(target)
             else:
                 clf = self.for_path(target.relative_path)
@@ -694,8 +697,9 @@ class TestClassifierRegistry:
                 cmd = strategy.format_suggested_command(group_targets)
             else:
                 cmd = strategy.format_suggested_command(group_targets, project_root)
-            if cmd:
-                commands.append(cmd)
+            if not cmd:
+                return None
+            commands.append(cmd)
         return " && ".join(commands) if commands else None
 
 
@@ -987,10 +991,8 @@ class TestImpactAnalyzer:
             test_symbol: str | None = f"{sel.suite.name_path}/{sel.procedure}"
         elif sel.kind == "unittest_class":
             test_symbol = sel.suite.name_path
-        elif sel.kind == "function_test":
-            terminal = sel.chain[-1]
-            test_symbol = terminal.name if terminal.entity_kind == "symbol" else None
         else:
+            # file selections can end at a fixture such as setupOnce
             test_symbol = None
         return rel_path, test_symbol, sel.kind, distance, call_chain, sel.runnable
 
@@ -1118,7 +1120,7 @@ class TestImpactAnalyzer:
         saw_any_seed_query = False
         had_seed_partial = False
 
-        for rel_path, maybe_name_path in group_seeds:
+        for rel_path, maybe_name_path in dict.fromkeys(group_seeds):
             if hit_seed_node_cap:
                 add_gap(
                     "max_nodes_reached",
@@ -1290,7 +1292,9 @@ class TestImpactAnalyzer:
                     class_sym: LanguageServerSymbol | None = sym if sym.symbol_kind == SymbolKind.Class else None
                     class_rel = sym_rel
                     if class_sym is None and classification.test_symbol:
-                        class_name = classification.test_symbol.split("/")[0]
+                        class_name = classification.test_symbol
+                        if classification.kind == "unittest_method":
+                            class_name = class_name.rsplit("/", 1)[0]
                         matched_res = self._retriever.find_with_status(class_name, substring_matching=False, within_relative_path=class_rel)
                         if matched_res.coverage.status != "complete":
                             add_gap(
@@ -1500,6 +1504,7 @@ class TestImpactAnalyzer:
         file_cache: dict[str, str] = {}
         noted_best_effort_backends: set[str] = set()
         impacted_by_key: dict[tuple[str, str | None, bool], ImpactedTestTarget] = {}
+        authoritative_paths: set[str] = set()
         seed_labels: list[str] = []
         seen_seed_labels: set[str] = set()
 
@@ -1543,6 +1548,7 @@ class TestImpactAnalyzer:
                     g.code in ("seed_failed", "seed_skipped_size_limit") for g in auth_res.gaps
                 ):
                     has_seed_blocking_partial = True
+                authoritative_paths.update(_to_posix_rel_path(sel.suite.relative_path) for sel in auth_res.selections)
                 self._project_authoritative_result(
                     auth_res,
                     group.seeds,
@@ -1582,6 +1588,7 @@ class TestImpactAnalyzer:
         suggested_command = self._classifiers.format_suggested_command(
             sorted_tests,
             self._project.project_root,
+            authoritative_paths=authoritative_paths,
             matlab_formatter=self._matlab_formatter,
         )
 

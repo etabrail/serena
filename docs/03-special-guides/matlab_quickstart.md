@@ -122,6 +122,10 @@ All Phase 2 and Phase 3 semantic tools are enabled by default in both `tools` an
 - **Diagnostics, formatting, and quick-fixes (`get_diagnostics_for_file`, `get_diagnostics_for_symbol`, `format_file`, `get_code_actions`, `apply_code_action`):** Authoritative pull diagnostics, canonical `formatCode.m` formatting preserving CRLF and UTF-8 BOM, and TOCTOU-checked MLINT `(CAN FIX)` quick-fixes with dry-run previews.
 - **Process-isolated static test-impact selection (`find_impacted_tests`):** Classifies `matlab.unittest.TestCase` / `perftest` / `uitest` classes and `functiontests` suites and traces reverse callers/subtypes (including `from_git_diff=True`), returning a `matlab -batch "assertSuccess(runtests(...))"` command without executing user tests inside the LSP MVM.
 
+For a MATLAB `functiontests` suite, the selected target is the file. The call chain identifies the function that led to it, including setup and teardown hooks. The result omits `test_symbol` for these file selections.
+
+In a mixed-language project, Serena suggests a command only when it can run every selected runnable target.
+
 ## Fail-closed completeness
 
 Pass `require_complete=True` on safety-critical queries across all seven coverage-aware tools:

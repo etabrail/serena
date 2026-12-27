@@ -631,6 +631,12 @@ def test_runtime_matlab_test_impact_function_tests_scripts_and_empty(tmp_path: p
             ("test_named_script.m", "test_file"),
         }
 
+        # setupOnce affects the whole suite and remains visible in the call chain
+        suite = next(t for t in fn_res.impacted_tests if t.test_kind == "function_test")
+        assert suite.call_chain == ("fnHelper.m::fnHelper", "fnSuiteTest.m::setupOnce")
+        assert suite.test_symbol is None
+        assert fn_res.suggested_command == "matlab -batch \"assertSuccess(runtests({'fnSuiteTest.m', 'test_named_script.m'}))\""
+
         # Standalone localfunctions does NOT establish a function_test suite
         standalone_res = analyzer.analyze(relative_paths=["exportFns.m"], name_paths=["testLookalike"])
         assert standalone_res.impacted_tests == ()
