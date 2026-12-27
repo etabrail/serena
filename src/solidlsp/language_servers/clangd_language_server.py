@@ -4,22 +4,23 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 from collections.abc import Hashable
 
 from overrides import override
 
 from solidlsp.language_servers.common import UE_IGNORED_DIRNAMES
-from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, ProcessLaunchInfo, SolidLanguageServer
+from solidlsp.language_servers.release import LanguageServerDependencyProviderRelease, Release, ReleaseAsset
+from solidlsp.ls import LanguageServerDependencyProvider, ProcessLaunchInfo, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.ls_utils import PlatformId, PlatformUtils
 from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult
 from solidlsp.settings import SolidLSPSettings
 
-from .common import RuntimeDependency, RuntimeDependencyCollection, is_unreal_engine_project
+from .common import is_unreal_engine_project
 
 log = logging.getLogger(__name__)
-
-CLANGD_ALLOWED_HOSTS = ("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")
 
 
 class ClangdLanguageServer(SolidLanguageServer):
@@ -34,6 +35,20 @@ class ClangdLanguageServer(SolidLanguageServer):
         - clangd_version: Override the pinned Clangd version downloaded by Serena
           (default: the bundled Serena version).
     """
+
+    RELEASE = Release(
+        program_name="clangd",
+        default_version="19.1.2",
+        base_url="https://github.com/clangd/clangd/releases/download/{version}",
+        assets={
+            PlatformId.LINUX_x64: ReleaseAsset("clangd-linux-{version}.zip", "clangd_{version}/bin/clangd"),
+            PlatformId.OSX_x64: ReleaseAsset("clangd-mac-{version}.zip", "clangd_{version}/bin/clangd"),
+            PlatformId.OSX_arm64: ReleaseAsset("clangd-mac-{version}.zip", "clangd_{version}/bin/clangd"),
+            PlatformId.WIN_x64: ReleaseAsset("clangd-windows-{version}.zip", "clangd_{version}/bin/clangd.exe"),
+        },
+        install_dir_name="clangd",
+        installation_hint="Most package managers provide it. See https://clangd.llvm.org/installation for more details.",
+    )
 
     _REQUIRED_SERVER_CAPABILITIES = ("completionProvider",)
     _IGNORED_DIRNAMES = (".ccls-cache",)
@@ -227,94 +242,15 @@ class ClangdLanguageServer(SolidLanguageServer):
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
 
-    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
-        def _get_or_install_core_dependency(self) -> str:
-            """
-            Setup runtime dependencies for ClangdLanguageServer and return the path to the executable.
-            """
-            import shutil
+    class DependencyProvider(LanguageServerDependencyProviderRelease):
+        def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str) -> None:
+            super().__init__(custom_settings, ls_resources_dir, ClangdLanguageServer.RELEASE, version_setting_key="clangd_version")
 
-            clangd_version = self._custom_settings.get("clangd_version", "19.1.2")
-            default_version = clangd_version == "19.1.2"
-
-            deps = RuntimeDependencyCollection(
-                [
-                    RuntimeDependency(
-                        id="Clangd",
-                        description="Clangd for Linux (x64)",
-                        url=f"https://github.com/clangd/clangd/releases/download/{clangd_version}/clangd-linux-{clangd_version}.zip",
-                        platform_id="linux-x64",
-                        archive_type="zip",
-                        binary_name=f"clangd_{clangd_version}/bin/clangd",
-                        sha256="7c09614eff857d590e4502ef516f035ff94cfb8b795de14ece5afbc53a206caf" if default_version else None,
-                        allowed_hosts=CLANGD_ALLOWED_HOSTS,
-                    ),
-                    RuntimeDependency(
-                        id="Clangd",
-                        description="Clangd for Windows (x64)",
-                        url=f"https://github.com/clangd/clangd/releases/download/{clangd_version}/clangd-windows-{clangd_version}.zip",
-                        platform_id="win-x64",
-                        archive_type="zip",
-                        binary_name=f"clangd_{clangd_version}/bin/clangd.exe",
-                        sha256="5b6ceb0f85d63fa0c2c9aab31c29bebd41dc11da1f160ef21bc2fea93270a20d" if default_version else None,
-                        allowed_hosts=CLANGD_ALLOWED_HOSTS,
-                    ),
-                    RuntimeDependency(
-                        id="Clangd",
-                        description="Clangd for macOS (x64)",
-                        url=f"https://github.com/clangd/clangd/releases/download/{clangd_version}/clangd-mac-{clangd_version}.zip",
-                        platform_id="osx-x64",
-                        archive_type="zip",
-                        binary_name=f"clangd_{clangd_version}/bin/clangd",
-                        sha256="d3b329b3f58602c57ca6501d255147af1bccad3691b1cb0c12c258fcd2da1be3" if default_version else None,
-                        allowed_hosts=CLANGD_ALLOWED_HOSTS,
-                    ),
-                    RuntimeDependency(
-                        id="Clangd",
-                        description="Clangd for macOS (Arm64)",
-                        url=f"https://github.com/clangd/clangd/releases/download/{clangd_version}/clangd-mac-{clangd_version}.zip",
-                        platform_id="osx-arm64",
-                        archive_type="zip",
-                        binary_name=f"clangd_{clangd_version}/bin/clangd",
-                        sha256="d3b329b3f58602c57ca6501d255147af1bccad3691b1cb0c12c258fcd2da1be3" if default_version else None,
-                        allowed_hosts=CLANGD_ALLOWED_HOSTS,
-                    ),
-                ]
-            )
-
-            clangd_ls_dir = os.path.join(self._ls_resources_dir, "clangd")
-
-            try:
-                dep = deps.get_single_dep_for_current_platform()
-            except RuntimeError:
-                dep = None
-
-            if dep is None:
-                # No prebuilt binary available, look for system-installed clangd
-                clangd_executable_path = shutil.which("clangd")
-                if not clangd_executable_path:
-                    raise FileNotFoundError(
-                        "Clangd is not installed on your system.\n"
-                        + "Please install clangd using your system package manager:\n"
-                        + "  Ubuntu/Debian: sudo apt-get install clangd\n"
-                        + "  Fedora/RHEL: sudo dnf install clang-tools-extra\n"
-                        + "  Arch Linux: sudo pacman -S clang\n"
-                        + "See https://clangd.llvm.org/installation for more details."
-                    )
-                log.info(f"Using system-installed clangd at {clangd_executable_path}")
-            else:
-                # Standard download and install for platforms with prebuilt binaries
-                clangd_executable_path = deps.binary_path(clangd_ls_dir)
-                if not os.path.exists(clangd_executable_path):
-                    log.info(f"Clangd executable not found at {clangd_executable_path}. Downloading from {dep.url}")
-                    _ = deps.install(clangd_ls_dir)
-                if not os.path.exists(clangd_executable_path):
-                    raise FileNotFoundError(
-                        f"Clangd executable not found at {clangd_executable_path}.\n"
-                        + "Make sure you have installed clangd. See https://clangd.llvm.org/installation"
-                    )
-                os.chmod(clangd_executable_path, 0o755)
-            return clangd_executable_path
+        def _find_system_executable(self) -> str | None:
+            # use an existing installation only if there is no release for the platform
+            if PlatformUtils.get_platform_id() in self._release.assets:
+                return None
+            return shutil.which("clangd")
 
         def _create_launch_command(self, core_path: str) -> list[str]:
             # --background-index enables clangd to index all files in the project,

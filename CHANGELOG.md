@@ -77,6 +77,16 @@ Status of the `main` branch. Changes prior to the next official version change w
       synchronisation is disabled for the LSP backend
 
 * Language Servers:
+  - The installation of language servers which are published as prebuilt files is now implemented once, in `Release` and
+    `LanguageServerDependencyProviderRelease`. Their checksums are now part of the central checksum file.
+    - `ls_path`, `ls_base_cmd`, `ls_args` and `ls_extra_args` are now supported for `dart`, `latex`, `lua` and `terraform`.
+    - `phpantom_version` now accepts versions other than the bundled one.
+    - Unsupported platforms are reported consistently, along with a hint on how to install the language server.
+    - Fix: the platform detection failed on Linux distributions with musl (e.g. Alpine) for Python versions before 3.14.
+    - Fix: when setting `ls_path` for `bash`, ShellCheck was expected in the managed installation, even if it was not there.
+      It is now looked up in PATH in this case.
+    - The managed downloads for `luau` on 32-bit Windows and for `toml` on FreeBSD, which used files for other platforms, are
+      no longer supported.
   - The definition of a language server in `LanguageServerId` now comprises its implementation, file types and flags.
     Previously, they were spread over several methods.
   - The installation of language servers which are npm packages is now implemented once, in `NpmInstallation` and

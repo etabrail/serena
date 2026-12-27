@@ -9,92 +9,16 @@ You can pass the following entries in ``ls_specific_settings["toml"]``:
 # SPDX-License-Identifier: MIT
 
 import logging
-import os
-import platform
-import shutil
-import stat
 
 from overrides import override
 
-from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, SolidLanguageServer
+from solidlsp.language_servers.release import LanguageServerDependencyProviderRelease, Release, ReleaseAsset
+from solidlsp.ls import LanguageServerDependencyProvider, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
-from solidlsp.ls_utils import FileUtils
+from solidlsp.ls_utils import PlatformId
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
-
-TAPLO_ALLOWED_HOSTS = ("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")
-
-# Version pinning convention (see eclipse_jdtls.py for the full spec):
-#   INITIAL_* — frozen forever; legacy unversioned install dir is reserved for it.
-#   DEFAULT_* — bumped on upgrades; goes into a versioned subdir.
-# To update: download each release file and run: sha256sum <filename>, copy values into DEFAULT_*.
-INITIAL_TAPLO_VERSION = "0.10.0"
-INITIAL_TAPLO_SHA256_CHECKSUMS: dict[str, str] = {
-    "taplo-windows-x86_64.zip": "1615eed140039bd58e7089109883b1c434de5d6de8f64a993e6e8c80ca57bdf9",
-    "taplo-windows-x86.zip": "b825701daab10dcfc0251e6d668cd1a9c0e351e7f6762dd20844c3f3f3553aa0",
-    "taplo-darwin-x86_64.gz": "898122cde3a0b1cd1cbc2d52d3624f23338218c91b5ddb71518236a4c2c10ef2",
-    "taplo-darwin-aarch64.gz": "713734314c3e71894b9e77513c5349835eefbd52908445a0d73b0c7dc469347d",
-    "taplo-linux-x86_64.gz": "8fe196b894ccf9072f98d4e1013a180306e17d244830b03986ee5e8eabeb6156",
-    "taplo-linux-aarch64.gz": "033681d01eec8376c3fd38fa3703c79316f5e14bb013d859943b60a07bccdcc3",
-    "taplo-linux-armv7.gz": "6b728896afe2573522f38b8e668b1ff40eb5928fd9d6d0c253ecae508274d417",
-}
-DEFAULT_TAPLO_VERSION = "0.10.0"
-DEFAULT_TAPLO_SHA256_CHECKSUMS: dict[str, str] = {
-    "taplo-windows-x86_64.zip": "1615eed140039bd58e7089109883b1c434de5d6de8f64a993e6e8c80ca57bdf9",
-    "taplo-windows-x86.zip": "b825701daab10dcfc0251e6d668cd1a9c0e351e7f6762dd20844c3f3f3553aa0",
-    "taplo-darwin-x86_64.gz": "898122cde3a0b1cd1cbc2d52d3624f23338218c91b5ddb71518236a4c2c10ef2",
-    "taplo-darwin-aarch64.gz": "713734314c3e71894b9e77513c5349835eefbd52908445a0d73b0c7dc469347d",
-    "taplo-linux-x86_64.gz": "8fe196b894ccf9072f98d4e1013a180306e17d244830b03986ee5e8eabeb6156",
-    "taplo-linux-aarch64.gz": "033681d01eec8376c3fd38fa3703c79316f5e14bb013d859943b60a07bccdcc3",
-    "taplo-linux-armv7.gz": "6b728896afe2573522f38b8e668b1ff40eb5928fd9d6d0c253ecae508274d417",
-}
-
-
-def _taplo_sha(version: str, archive_filename: str) -> str | None:
-    if version == INITIAL_TAPLO_VERSION:
-        return INITIAL_TAPLO_SHA256_CHECKSUMS.get(archive_filename)
-    if version == DEFAULT_TAPLO_VERSION:
-        return DEFAULT_TAPLO_SHA256_CHECKSUMS.get(archive_filename)
-    return None
-
-
-def _get_taplo_download_url(version: str = DEFAULT_TAPLO_VERSION) -> tuple[str, str]:
-    """
-    Get the appropriate Taplo download URL for the current platform.
-
-    Returns:
-        Tuple of (download_url, executable_name)
-
-    """
-    system = platform.system().lower()
-    machine = platform.machine().lower()
-
-    # Map machine architecture to Taplo naming convention
-    arch_map = {
-        "x86_64": "x86_64",
-        "amd64": "x86_64",
-        "x86": "x86",
-        "i386": "x86",
-        "i686": "x86",
-        "aarch64": "aarch64",
-        "arm64": "aarch64",
-        "armv7l": "armv7",
-    }
-
-    arch = arch_map.get(machine, "x86_64")  # Default to x86_64
-
-    if system == "windows":
-        filename = f"taplo-windows-{arch}.zip"
-        executable = "taplo.exe"
-    elif system == "darwin":
-        filename = f"taplo-darwin-{arch}.gz"
-        executable = "taplo"
-    else:  # Linux and others
-        filename = f"taplo-linux-{arch}.gz"
-        executable = "taplo"
-
-    return f"https://github.com/tamasfe/taplo/releases/download/{version}/{filename}", executable
 
 
 class TaploServer(SolidLanguageServer):
@@ -102,6 +26,27 @@ class TaploServer(SolidLanguageServer):
     Provides TOML specific instantiation of the LanguageServer class using Taplo.
     Taplo is a TOML toolkit with LSP support for validation, formatting, and schema support.
     """
+
+    RELEASE = Release(
+        program_name="taplo",
+        default_version="0.10.0",
+        base_url="https://github.com/tamasfe/taplo/releases/download/{version}",
+        assets={
+            PlatformId.LINUX_x64: ReleaseAsset("taplo-linux-x86_64.gz", "taplo"),
+            PlatformId.LINUX_arm64: ReleaseAsset("taplo-linux-aarch64.gz", "taplo"),
+            PlatformId.LINUX_arm: ReleaseAsset("taplo-linux-armv7.gz", "taplo"),
+            PlatformId.LINUX_MUSL_x64: ReleaseAsset("taplo-linux-x86_64.gz", "taplo"),
+            PlatformId.LINUX_MUSL_arm64: ReleaseAsset("taplo-linux-aarch64.gz", "taplo"),
+            PlatformId.OSX_x64: ReleaseAsset("taplo-darwin-x86_64.gz", "taplo"),
+            PlatformId.OSX_arm64: ReleaseAsset("taplo-darwin-aarch64.gz", "taplo"),
+            PlatformId.WIN_x64: ReleaseAsset("taplo-windows-x86_64.zip", "taplo.exe"),
+            PlatformId.WIN_x86: ReleaseAsset("taplo-windows-x86.zip", "taplo.exe"),
+        },
+        install_dir_name="taplo-{version}",
+        legacy_version="0.10.0",
+        legacy_install_dir_name="taplo",
+        installation_hint="It can be installed with `cargo install taplo-cli --locked`.",
+    )
 
     _EXPECTED_SERVER_CAPABILITIES = ("documentSymbolProvider",)
     _IGNORED_DIRNAMES = ("target", ".cargo", "node_modules")
@@ -136,79 +81,14 @@ class TaploServer(SolidLanguageServer):
         )
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
-        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
-
-    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
-        def _get_or_install_core_dependency(self) -> str:
-            """
-            Setup runtime dependencies for Taplo and return the command to start the server.
-            """
-            # First check if taplo is already installed system-wide
-            system_taplo = shutil.which("taplo")
-            if system_taplo:
-                log.info(f"Using system-installed Taplo at: {system_taplo}")
-                return system_taplo
-
-            # Setup local installation directory; legacy unversioned dir reserved for INITIAL only
-            taplo_version = self._custom_settings.get("taplo_version", DEFAULT_TAPLO_VERSION)
-            ls_dirname = "taplo" if taplo_version == INITIAL_TAPLO_VERSION else f"taplo-{taplo_version}"
-            taplo_dir = os.path.join(self._ls_resources_dir, ls_dirname)
-            os.makedirs(taplo_dir, exist_ok=True)
-            _, executable_name = _get_taplo_download_url(taplo_version)
-            taplo_executable = os.path.join(taplo_dir, executable_name)
-
-            if os.path.exists(taplo_executable) and os.access(taplo_executable, os.X_OK):
-                log.info(f"Using cached Taplo at: {taplo_executable}")
-                return taplo_executable
-
-            # Download and install Taplo
-            log.info(f"Taplo not found. Downloading version {taplo_version}...")
-            self._download_taplo(taplo_dir, taplo_executable, taplo_version)
-
-            if not os.path.exists(taplo_executable):
-                raise FileNotFoundError(
-                    f"Taplo executable not found at {taplo_executable}. "
-                    "Installation may have failed. Try installing manually: cargo install taplo-cli --locked"
-                )
-
-            return taplo_executable
-
-        def _create_launch_command(self, core_path: str) -> list[str]:
-            return [core_path, "lsp", "stdio"]
-
-        @classmethod
-        def _download_taplo(cls, install_dir: str, executable_path: str, version: str = DEFAULT_TAPLO_VERSION) -> None:
-            """Download and extract Taplo binary using the shared verified download helper."""
-            download_url, _ = _get_taplo_download_url(version)
-            archive_filename = os.path.basename(download_url)
-            # only verify the SHA when the resolved version is one of our pinned ones (INITIAL or current DEFAULT)
-            expected_hash = _taplo_sha(version, archive_filename)
-            if expected_hash is None and version in (INITIAL_TAPLO_VERSION, DEFAULT_TAPLO_VERSION):
-                raise RuntimeError(f"No SHA256 checksum configured for Taplo archive: {archive_filename}")
-
-            try:
-                log.info(f"Downloading Taplo from: {download_url}")
-                archive_type = "zip" if archive_filename.endswith(".zip") else "gz"
-                target_path = install_dir if archive_type == "zip" else executable_path
-                FileUtils.download_and_extract_archive_verified(
-                    download_url,
-                    target_path,
-                    archive_type,
-                    expected_sha256=expected_hash,
-                    allowed_hosts=TAPLO_ALLOWED_HOSTS,
-                )
-
-                # Make executable on Unix systems
-                if os.name != "nt":
-                    os.chmod(executable_path, os.stat(executable_path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-
-                log.info(f"Taplo installed successfully at: {executable_path}")
-
-            except Exception as e:
-                log.error(f"Failed to download Taplo: {e}")
-                raise RuntimeError(
-                    f"Failed to download Taplo from {download_url}. Try installing manually: cargo install taplo-cli --locked"
-                ) from e
+        return LanguageServerDependencyProviderRelease(
+            self._custom_settings,
+            self._ls_resources_dir,
+            self.RELEASE,
+            version_setting_key="taplo_version",
+            launch_args=("lsp", "stdio"),
+            system_command="taplo",
+        )
 
     def _create_base_initialize_params(self) -> dict:
         """

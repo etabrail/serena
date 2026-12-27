@@ -2,23 +2,17 @@
 # SPDX-License-Identifier: MIT
 
 import logging
-import os
 import subprocess
 import time
 from collections.abc import Hashable
-from typing import ClassVar
 
 from overrides import override
 
-from solidlsp.dependency_provider import (
-    DownloadedDependency,
-    DownloadedDependencyHashDatabase,
-    LanguageServerDependencyProvider,
-    LanguageServerDependencyProviderSinglePath,
-)
+from solidlsp.dependency_provider import LanguageServerDependencyProvider
+from solidlsp.language_servers.release import LanguageServerDependencyProviderRelease, Release, ReleaseAsset
 from solidlsp.ls import RawDocumentSymbol, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
-from solidlsp.ls_utils import PlatformId, PlatformUtils, is_running_in_ci
+from solidlsp.ls_utils import PlatformId, is_running_in_ci
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.subprocess_util import subprocess_run
 
@@ -32,34 +26,26 @@ The character that replaces the `/` in the `name/arity` identifiers reported by 
 real function, type or macro name (unlike `@`, which is a legal atom character).
 """
 
-# NOTE: after bumping the ELP version, re-run scripts/update_downloaded_dependency_hashes.py and
-# commit the resulting changes to src/solidlsp/resources/downloaded_dependency_hashes.json; a stale
-# hash database means unverified downloads locally and a CI failure.
-ELP_VERSION = "2026-08-10"
-ELP_OTP_BUILD = "27.3"
-ELP_ALLOWED_HOSTS = (
-    "github.com",
-    "release-assets.githubusercontent.com",
-    "objects.githubusercontent.com",
-)
-
-# ELP publishes platform-specific builds. The OTP 27.3 build is the oldest currently available
-# release asset and can run on newer Erlang/OTP versions, as documented by ELP.
-ELP_ASSET_PLATFORM_BY_ID: dict[PlatformId, str] = {
-    PlatformId.LINUX_x64: "linux-x86_64-unknown-linux-gnu",
-    PlatformId.LINUX_arm64: "linux-aarch64-unknown-linux-gnu",
-    PlatformId.OSX_x64: "macos-x86_64-apple-darwin",
-    PlatformId.OSX_arm64: "macos-aarch64-apple-darwin",
-    PlatformId.WIN_x64: "windows-x86_64-pc-windows-msvc",
-}
-
-ELP_EXECUTABLE_NAME_BY_PLATFORM_ID: dict[PlatformId, str] = {
-    platform_id: "elp.exe" if platform_id.is_windows() else "elp" for platform_id in ELP_ASSET_PLATFORM_BY_ID
-}
-
 
 class ErlangLanguageServer(SolidLanguageServer):
     """Language server for Erlang using the official Erlang Language Platform."""
+
+    # The OTP 27.3 build is the oldest currently available release asset and can run on newer Erlang/OTP versions,
+    # as documented by ELP.
+    RELEASE = Release(
+        program_name="ELP",
+        default_version="2026-08-10",
+        base_url="https://github.com/WhatsApp/erlang-language-platform/releases/download/{version}",
+        assets={
+            PlatformId.LINUX_x64: ReleaseAsset("elp-linux-x86_64-unknown-linux-gnu-otp-27.3.tar.gz", "elp"),
+            PlatformId.LINUX_arm64: ReleaseAsset("elp-linux-aarch64-unknown-linux-gnu-otp-27.3.tar.gz", "elp"),
+            PlatformId.OSX_x64: ReleaseAsset("elp-macos-x86_64-apple-darwin-otp-27.3.tar.gz", "elp"),
+            PlatformId.OSX_arm64: ReleaseAsset("elp-macos-aarch64-apple-darwin-otp-27.3.tar.gz", "elp"),
+            PlatformId.WIN_x64: ReleaseAsset("elp-windows-x86_64-pc-windows-msvc-otp-27.3.tar.gz", "elp.exe"),
+        },
+        install_dir_name="elp-{version}-{platform}",
+        installation_hint="See https://github.com/WhatsApp/erlang-language-platform for more details.",
+    )
 
     _IGNORED_DIRNAMES = (
         "_build",  # rebar3 build artifacts
@@ -71,58 +57,6 @@ class ErlangLanguageServer(SolidLanguageServer):
         "_checkouts",
         "cover",
     )
-
-    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
-        """Downloads the pinned official ELP release asset for the current platform."""
-
-        _SUPPORTED_PLATFORM_IDS: ClassVar[frozenset[PlatformId]] = frozenset(ELP_ASSET_PLATFORM_BY_ID)
-
-        @classmethod
-        def _create_dep_elp(cls, platform_id: PlatformId, elp_version: str | None = None) -> DownloadedDependency:
-            elp_version = elp_version or ELP_VERSION
-            asset_platform = ELP_ASSET_PLATFORM_BY_ID[platform_id]
-            asset_name = f"elp-{asset_platform}-otp-{ELP_OTP_BUILD}.tar.gz"
-            return DownloadedDependency(
-                url=f"https://github.com/WhatsApp/erlang-language-platform/releases/download/{elp_version}/{asset_name}",
-                archive_type="gztar",
-                allowed_hosts=ELP_ALLOWED_HOSTS,
-            )
-
-        @classmethod
-        def update_dep_hashes(cls) -> None:
-            deps = [cls._create_dep_elp(platform_id) for platform_id in ELP_ASSET_PLATFORM_BY_ID]
-            with DownloadedDependencyHashDatabase.get_instance().update_context() as db:
-                for dep in deps:
-                    db.update(dep)
-
-        def _get_or_install_core_dependency(self) -> str:
-            """Return the managed ELP executable, downloading the pinned release asset if necessary."""
-            platform_id = PlatformUtils.get_platform_id()
-            if platform_id not in self._SUPPORTED_PLATFORM_IDS:
-                raise RuntimeError(
-                    f"ELP is not available for platform {platform_id}. Install a compatible ELP binary "
-                    "from https://github.com/WhatsApp/erlang-language-platform/releases and set "
-                    "ls_specific_settings.erlang.ls_path."
-                )
-
-            install_dir = os.path.join(self._ls_resources_dir, f"elp-{ELP_VERSION}-{platform_id.value}")
-            executable_path = os.path.join(install_dir, ELP_EXECUTABLE_NAME_BY_PLATFORM_ID[platform_id])
-
-            if not os.path.exists(executable_path):
-                log.info("Downloading ELP %s for %s", ELP_VERSION, platform_id.value)
-                self._create_dep_elp(platform_id).download_to(install_dir)
-
-            if not os.path.exists(executable_path):
-                raise FileNotFoundError(f"ELP executable not found at {executable_path} after installation")
-
-            if not platform_id.is_windows():
-                os.chmod(executable_path, 0o755)
-
-            log.info("ELP binary ready at: %s", executable_path)
-            return executable_path
-
-        def _create_launch_command(self, core_path: str) -> list[str]:
-            return [core_path, "server"]
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
@@ -154,7 +88,7 @@ class ErlangLanguageServer(SolidLanguageServer):
 
     @override
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
-        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
+        return LanguageServerDependencyProviderRelease(self._custom_settings, self._ls_resources_dir, self.RELEASE, launch_args=("server",))
 
     @override
     def _document_symbols_cache_fingerprint(self) -> Hashable:

@@ -5,55 +5,23 @@ Contains various configurations and settings specific to Markdown.
 # SPDX-License-Identifier: MIT
 
 import logging
-import os
 from collections.abc import Hashable
 
 from overrides import override
 
+from solidlsp.language_servers.release import LanguageServerDependencyProviderRelease, Release, ReleaseAsset
 from solidlsp.ls import (
     DocumentSymbols,
     LanguageServerDependencyProvider,
-    LanguageServerDependencyProviderSinglePath,
     LSPFileBuffer,
     SolidLanguageServer,
 )
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_types import SymbolKind, UnifiedSymbolInformation
+from solidlsp.ls_utils import PlatformId
 from solidlsp.settings import SolidLSPSettings
 
-from .common import RuntimeDependency, RuntimeDependencyCollection
-
 log = logging.getLogger(__name__)
-
-MARKSMAN_ALLOWED_HOSTS = ("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")
-
-# Version pinning convention (see eclipse_jdtls.py for the full spec):
-#   INITIAL_* — frozen forever; legacy unversioned install dir is reserved for it.
-#   DEFAULT_* — bumped on upgrades; goes into a versioned subdir.
-INITIAL_MARKSMAN_VERSION = "2024-12-18"
-INITIAL_MARKSMAN_SHA256_BY_PLATFORM = {
-    "linux-x64": "b9cb666c643dfd9b699811fdfc445ed4c56be65c1d878c21d46847f0d7b0e475",
-    "linux-arm64": "b8d6972a56f3f9b7bbbf7c77ef8998e3b66fa82fb03c01398e224144486c9e73",
-    "osx-x64": "7e18803966231a33ee107d0d26f69b41f2f0dc1332c52dd9729c2e29fb77be83",
-    "osx-arm64": "7e18803966231a33ee107d0d26f69b41f2f0dc1332c52dd9729c2e29fb77be83",
-    "win-x64": "39de9df039c8b0d627ac5918a9d8792ad20fc49e2461d1f5c906975c016799ec",
-}
-DEFAULT_MARKSMAN_VERSION = "2024-12-18"
-DEFAULT_MARKSMAN_SHA256_BY_PLATFORM = {
-    "linux-x64": "b9cb666c643dfd9b699811fdfc445ed4c56be65c1d878c21d46847f0d7b0e475",
-    "linux-arm64": "b8d6972a56f3f9b7bbbf7c77ef8998e3b66fa82fb03c01398e224144486c9e73",
-    "osx-x64": "7e18803966231a33ee107d0d26f69b41f2f0dc1332c52dd9729c2e29fb77be83",
-    "osx-arm64": "7e18803966231a33ee107d0d26f69b41f2f0dc1332c52dd9729c2e29fb77be83",
-    "win-x64": "39de9df039c8b0d627ac5918a9d8792ad20fc49e2461d1f5c906975c016799ec",
-}
-
-
-def _marksman_sha(version: str, platform_key: str) -> str | None:
-    if version == INITIAL_MARKSMAN_VERSION:
-        return INITIAL_MARKSMAN_SHA256_BY_PLATFORM[platform_key]
-    if version == DEFAULT_MARKSMAN_VERSION:
-        return DEFAULT_MARKSMAN_SHA256_BY_PLATFORM[platform_key]
-    return None
 
 
 class Marksman(SolidLanguageServer):
@@ -65,88 +33,24 @@ class Marksman(SolidLanguageServer):
           Serena (default: the bundled Serena version).
     """
 
+    RELEASE = Release(
+        program_name="marksman",
+        default_version="2024-12-18",
+        base_url="https://github.com/artempyanykh/marksman/releases/download/{version}",
+        assets={
+            PlatformId.LINUX_x64: ReleaseAsset("marksman-linux-x64", "marksman"),
+            PlatformId.LINUX_arm64: ReleaseAsset("marksman-linux-arm64", "marksman"),
+            PlatformId.OSX_x64: ReleaseAsset("marksman-macos", "marksman"),
+            PlatformId.OSX_arm64: ReleaseAsset("marksman-macos", "marksman"),
+            PlatformId.WIN_x64: ReleaseAsset("marksman.exe", "marksman.exe"),
+        },
+        install_dir_name="marksman-{version}",
+        legacy_version="2024-12-18",
+        installation_hint="See https://github.com/artempyanykh/marksman for more details.",
+    )
+
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "completionProvider", "definitionProvider")
     _IGNORED_DIRNAMES = ("node_modules", ".obsidian", ".vitepress", ".vuepress")
-
-    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
-        @classmethod
-        def _runtime_dependencies(cls, version: str) -> RuntimeDependencyCollection:
-            marksman_releases = f"https://github.com/artempyanykh/marksman/releases/download/{version}"
-            return RuntimeDependencyCollection(
-                [
-                    RuntimeDependency(
-                        id="marksman",
-                        url=f"{marksman_releases}/marksman-linux-x64",
-                        platform_id="linux-x64",
-                        archive_type="binary",
-                        binary_name="marksman",
-                        sha256=_marksman_sha(version, "linux-x64"),
-                        allowed_hosts=MARKSMAN_ALLOWED_HOSTS,
-                    ),
-                    RuntimeDependency(
-                        id="marksman",
-                        url=f"{marksman_releases}/marksman-linux-arm64",
-                        platform_id="linux-arm64",
-                        archive_type="binary",
-                        binary_name="marksman",
-                        sha256=_marksman_sha(version, "linux-arm64"),
-                        allowed_hosts=MARKSMAN_ALLOWED_HOSTS,
-                    ),
-                    RuntimeDependency(
-                        id="marksman",
-                        url=f"{marksman_releases}/marksman-macos",
-                        platform_id="osx-x64",
-                        archive_type="binary",
-                        binary_name="marksman",
-                        sha256=_marksman_sha(version, "osx-x64"),
-                        allowed_hosts=MARKSMAN_ALLOWED_HOSTS,
-                    ),
-                    RuntimeDependency(
-                        id="marksman",
-                        url=f"{marksman_releases}/marksman-macos",
-                        platform_id="osx-arm64",
-                        archive_type="binary",
-                        binary_name="marksman",
-                        sha256=_marksman_sha(version, "osx-arm64"),
-                        allowed_hosts=MARKSMAN_ALLOWED_HOSTS,
-                    ),
-                    RuntimeDependency(
-                        id="marksman",
-                        url=f"{marksman_releases}/marksman.exe",
-                        platform_id="win-x64",
-                        archive_type="binary",
-                        binary_name="marksman.exe",
-                        sha256=_marksman_sha(version, "win-x64"),
-                        allowed_hosts=MARKSMAN_ALLOWED_HOSTS,
-                    ),
-                ]
-            )
-
-        def _get_or_install_core_dependency(self) -> str:
-            """Setup runtime dependencies for marksman and return the command to start the server."""
-            marksman_version = self._custom_settings.get("marksman_version", DEFAULT_MARKSMAN_VERSION)
-            deps = self._runtime_dependencies(marksman_version)
-            dependency = deps.get_single_dep_for_current_platform()
-
-            # legacy unversioned dir reserved for INITIAL; every other version goes into a versioned subdir
-            marksman_ls_dir = (
-                self._ls_resources_dir
-                if marksman_version == INITIAL_MARKSMAN_VERSION
-                else os.path.join(self._ls_resources_dir, f"marksman-{marksman_version}")
-            )
-            marksman_executable_path = deps.binary_path(marksman_ls_dir)
-            if not os.path.exists(marksman_executable_path):
-                log.info(
-                    f"Downloading marksman from {dependency.url} to {marksman_ls_dir}",
-                )
-                deps.install(marksman_ls_dir)
-            if not os.path.exists(marksman_executable_path):
-                raise FileNotFoundError(f"Download failed? Could not find marksman executable at {marksman_executable_path}")
-            os.chmod(marksman_executable_path, 0o755)
-            return marksman_executable_path
-
-        def _create_launch_command(self, core_path: str) -> list[str]:
-            return [core_path, "server"]
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
@@ -162,7 +66,9 @@ class Marksman(SolidLanguageServer):
         )
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
-        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
+        return LanguageServerDependencyProviderRelease(
+            self._custom_settings, self._ls_resources_dir, self.RELEASE, version_setting_key="marksman_version", launch_args=("server",)
+        )
 
     def _document_symbols_cache_fingerprint(self) -> Hashable | None:
         request_document_symbols_override_version = 1

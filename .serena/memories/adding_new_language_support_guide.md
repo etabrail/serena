@@ -49,6 +49,18 @@ To implement a new language server using the DependencyProvider pattern:
   - Reference implementations: `JsonLanguageServer` (simple), `BashLanguageServer` (additional dependency and environment),
     `TsgoLanguageServer` (native executable)
 
+- **`LanguageServerDependencyProviderRelease`** - For language servers which are published as prebuilt files,
+  e.g. as the assets of a GitHub release
+  - Declare the release as the class attribute `RELEASE` of the language server class: a `Release` defines the pinned version,
+    the base URL, the installation directory and, for each supported platform, the `ReleaseAsset` with the path of the program.
+  - Instantiate the provider with the release and, as applicable, the custom setting for the version, the launch arguments and
+    the command which is preferred if it is in PATH.
+  - Run `scripts/update_downloaded_dependency_hashes.py`, which finds the release by itself, and commit the resulting JSON changes.
+    Repeat this after changing the pinned version.
+  - When adding a release, omit `legacy_version`: it is reserved for versions which were once installed in a directory without version.
+  - Reference implementations: `CueLanguageServer` (simple), `TaploServer` (system command), `ClangdLanguageServer` (own provider subclass),
+    `PowerShellLanguageServer` (uses the `Release` without the provider)
+
 - **`LanguageServerDependencyProviderBaseCommand`** - For the common case where the
   launch command is constructed from a *base command* (which the user can override via custom settings; handled generically)
   - Implement `_create_default_base_command()` to return the default base command (executable + args), downloading/installing
@@ -61,7 +73,7 @@ To implement a new language server using the DependencyProvider pattern:
   otherwise inherit from `...BaseCommand` directly
   - Implement `_get_or_install_core_dependency()` to return the path to the core dependency, downloading/installing it automatically if necessary
   - Implement `_create_launch_command(core_path)` to build the full command from the core path
-  - Reference implementations: `ClojureLSP`, `ClangdLanguageServer`
+  - Reference implementations: `BSLLanguageServer`, `NextflowLanguageServer`
 
 - **`LanguageServerDependencyProvider`** - The root base class, for complex cases with multiple dependencies or custom setup
   - Implement `create_launch_command()` directly (note: no automatic support for user-level launch command overrides in this case)
@@ -76,7 +88,10 @@ You should look at at least one existing implementation of each base class to un
 
 #### Downloading Runtime Dependencies
 
-Use `DownloadedDependency` (in `solidlsp.dependency_provider`), which bundles the URL, 
+If a dependency is published as one file per platform, declare a `Release` (see above), which can also be used for additional
+dependencies such as ShellCheck in `BashLanguageServer`.
+
+Otherwise, use `DownloadedDependency` (in `solidlsp.dependency_provider`), which bundles the URL, 
 archive type, allowed hosts and checksum verification behind a single `download_to()` call:
 
 ```python
@@ -115,7 +130,7 @@ Consequences for your implementation:
 
 Reference implementation: `EclipseJDTLS.DependencyProvider` 
 
-Note that several older language servers still define hashes locally in constants and 
+Note that some older language servers still define hashes locally in constants and 
 call `FileUtils.download_and_extract_archive_verified`directly. Do not apply this legacy approach.
 
 ### 1.2 LSP Initialization

@@ -47,16 +47,11 @@ def test_analyzer_status_notification_is_handled_after_startup(
     settings = SolidLSPSettings(
         solidlsp_dir=str(tmp_path / "global"),
         project_data_path=str(tmp_path / "project"),
-        ls_specific_settings={LanguageServerId.DART: {}},
+        ls_specific_settings={LanguageServerId.DART: {"ls_path": str(tmp_path / "dart")}},
     )
     server_interface = _FakeLanguageServerInterface()
 
     with (
-        patch.object(
-            DartLanguageServer,
-            "_setup_runtime_dependencies",
-            return_value=str(tmp_path / "dart-sdk"),
-        ),
         patch.object(
             DartLanguageServer,
             "_create_language_server_interface",
@@ -96,16 +91,11 @@ def test_start_waits_for_analysis_readiness_signal(
     settings = SolidLSPSettings(
         solidlsp_dir=str(tmp_path / "global"),
         project_data_path=str(tmp_path / "project"),
-        ls_specific_settings={LanguageServerId.DART: {}},
+        ls_specific_settings={LanguageServerId.DART: {"ls_path": str(tmp_path / "dart")}},
     )
     server_interface = _FakeLanguageServerInterface()
 
     with (
-        patch.object(
-            DartLanguageServer,
-            "_setup_runtime_dependencies",
-            return_value=str(tmp_path / "dart-sdk"),
-        ),
         patch.object(
             DartLanguageServer,
             "_create_language_server_interface",
@@ -146,16 +136,11 @@ def test_start_proceeds_after_readiness_timeout_if_no_signal_arrives(
     settings = SolidLSPSettings(
         solidlsp_dir=str(tmp_path / "global"),
         project_data_path=str(tmp_path / "project"),
-        ls_specific_settings={LanguageServerId.DART: {}},
+        ls_specific_settings={LanguageServerId.DART: {"ls_path": str(tmp_path / "dart")}},
     )
     server_interface = _FakeLanguageServerInterface()
 
     with (
-        patch.object(
-            DartLanguageServer,
-            "_setup_runtime_dependencies",
-            return_value=str(tmp_path / "dart-sdk"),
-        ),
         patch.object(
             DartLanguageServer,
             "_create_language_server_interface",

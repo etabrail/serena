@@ -21,42 +21,17 @@ from pathlib import Path
 
 from overrides import override
 
+from solidlsp.language_servers.release import Release, ReleaseAsset
 from solidlsp.ls import DocumentDiagnosticsResult, LSPConstants, RawDocumentSymbol, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_types import SymbolKind
-from solidlsp.ls_utils import FileUtils
+from solidlsp.ls_utils import PlatformId
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.subprocess_util import subprocess_run
 
 log = logging.getLogger(__name__)
 
-# PowerShell Editor Services version to download
-# Version pinning convention (see eclipse_jdtls.py for the full spec):
-#   INITIAL_* — frozen forever; legacy unversioned install dir is reserved for it.
-#   DEFAULT_* — bumped on upgrades; goes into a versioned subdir.
-INITIAL_PSES_VERSION = "4.4.0"
-INITIAL_PSES_SHA256 = "690b91092989a0f66e6f43986166aaef69d64b559a9fda51feed882e1103fbcc"
-DEFAULT_PSES_VERSION = "4.4.0"
-DEFAULT_PSES_SHA256 = "690b91092989a0f66e6f43986166aaef69d64b559a9fda51feed882e1103fbcc"
-
-
-def _pses_sha(version: str) -> str | None:
-    if version == INITIAL_PSES_VERSION:
-        return INITIAL_PSES_SHA256
-    if version == DEFAULT_PSES_VERSION:
-        return DEFAULT_PSES_SHA256
-    return None
-
-
-def _pses_install_dir(ls_resources_dir: str, version: str) -> Path:
-    # legacy unversioned dir reserved for INITIAL; every other version goes into a versioned subdir
-    if version == INITIAL_PSES_VERSION:
-        return Path(ls_resources_dir) / "powershell"
-    return Path(ls_resources_dir) / f"powershell-{version}"
-
-
-PSES_ALLOWED_HOSTS = ("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")
 PSSCRIPTANALYZER_VERSION = "1.25.0"
 
 
@@ -65,6 +40,17 @@ class PowerShellLanguageServer(SolidLanguageServer):
     Provides PowerShell specific instantiation of the LanguageServer class using PowerShell Editor Services.
     Contains various configurations and settings specific to PowerShell scripting.
     """
+
+    RELEASE = Release(
+        program_name="PowerShell Editor Services",
+        default_version="4.4.0",
+        base_url="https://github.com/PowerShell/PowerShellEditorServices/releases/download/v{version}",
+        assets=dict.fromkeys(PlatformId, ReleaseAsset("PowerShellEditorServices.zip", "PowerShellEditorServices/Start-EditorServices.ps1")),
+        install_dir_name="powershell-{version}",
+        legacy_version="4.4.0",
+        legacy_install_dir_name="powershell",
+        installation_hint="See https://github.com/PowerShell/PowerShellEditorServices for more details.",
+    )
 
     _IGNORED_DIRNAMES = ("bin", "obj", ".vscode", "TestResults", "Output")
 
@@ -108,48 +94,6 @@ class PowerShellLanguageServer(SolidLanguageServer):
         return None
 
     @classmethod
-    def _get_pses_path(cls, solidlsp_settings: SolidLSPSettings) -> str | None:
-        """Get the path to PowerShell Editor Services installation."""
-        ps_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.POWERSHELL)
-        pses_version = ps_settings.get("pses_version", DEFAULT_PSES_VERSION)
-        install_dir = _pses_install_dir(cls.ls_resources_dir(solidlsp_settings), pses_version)
-        start_script = install_dir / "PowerShellEditorServices" / "Start-EditorServices.ps1"
-
-        if start_script.exists():
-            return str(start_script)
-
-        return None
-
-    @classmethod
-    def _download_pses(cls, solidlsp_settings: SolidLSPSettings) -> str:
-        """Download and install PowerShell Editor Services."""
-        ps_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.POWERSHELL)
-        pses_version = ps_settings.get("pses_version", DEFAULT_PSES_VERSION)
-        download_url = (
-            f"https://github.com/PowerShell/PowerShellEditorServices/releases/download/v{pses_version}/PowerShellEditorServices.zip"
-        )
-
-        # Create installation directory; legacy unversioned dir reserved for INITIAL only
-        install_dir = _pses_install_dir(cls.ls_resources_dir(solidlsp_settings), pses_version)
-        install_dir.mkdir(parents=True, exist_ok=True)
-
-        log.info(f"Downloading PowerShell Editor Services from {download_url}...")
-        FileUtils.download_and_extract_archive_verified(
-            download_url,
-            str(install_dir),
-            "zip",
-            expected_sha256=_pses_sha(pses_version),
-            allowed_hosts=PSES_ALLOWED_HOSTS,
-        )
-
-        start_script = install_dir / "PowerShellEditorServices" / "Start-EditorServices.ps1"
-        if not start_script.exists():
-            raise RuntimeError(f"Failed to find Start-EditorServices.ps1 after extraction at {start_script}")
-
-        log.info(f"PowerShell Editor Services installed at: {install_dir}")
-        return str(start_script)
-
-    @classmethod
     def _setup_runtime_dependency(cls, solidlsp_settings: SolidLSPSettings) -> tuple[str, str, str]:
         """
         Check if required PowerShell runtime dependencies are available.
@@ -167,17 +111,14 @@ class PowerShellLanguageServer(SolidLanguageServer):
                 "Please install PowerShell 7+ from https://github.com/PowerShell/PowerShell"
             )
 
-        # Check for PowerShell Editor Services
-        pses_path = cls._get_pses_path(solidlsp_settings)
-        if not pses_path:
-            log.info("PowerShell Editor Services not found. Downloading...")
-            pses_path = cls._download_pses(solidlsp_settings)
+        # install PowerShell Editor Services if necessary
+        ps_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.POWERSHELL)
+        pses_version = ps_settings.get("pses_version", cls.RELEASE.default_version)
+        pses_path = cls.RELEASE.ensure_installed(cls.ls_resources_dir(solidlsp_settings), pses_version)
 
         # The bundled modules path is the directory containing PowerShellEditorServices
         bundled_modules_path = str(Path(pses_path).parent)
-        psscriptanalyzer_version = solidlsp_settings.get_ls_specific_settings(LanguageServerId.POWERSHELL).get(
-            "psscriptanalyzer_version", PSSCRIPTANALYZER_VERSION
-        )
+        psscriptanalyzer_version = ps_settings.get("psscriptanalyzer_version", PSSCRIPTANALYZER_VERSION)
         psscriptanalyzer_path = Path(bundled_modules_path) / "PSScriptAnalyzer" / psscriptanalyzer_version
 
         def _ps_quote(value: str) -> str:

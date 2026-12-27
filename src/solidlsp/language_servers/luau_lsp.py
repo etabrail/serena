@@ -21,48 +21,18 @@ See: https://github.com/JohnnyMorganz/luau-lsp
 # SPDX-License-Identifier: MIT
 
 import logging
-import platform
-import shutil
 import threading
 from pathlib import Path
 
 from overrides import override
 
-from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, SolidLanguageServer
+from solidlsp.language_servers.release import LanguageServerDependencyProviderRelease, Release, ReleaseAsset
+from solidlsp.ls import LanguageServerDependencyProvider, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
-from solidlsp.ls_utils import FileUtils
+from solidlsp.ls_utils import FileUtils, PlatformId
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
-
-LUAU_LSP_ALLOWED_HOSTS = ("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")
-
-# Version pinning convention (see eclipse_jdtls.py for the full spec):
-#   INITIAL_* — frozen forever; legacy unversioned install dir is reserved for it.
-#   DEFAULT_* — bumped on upgrades; goes into a versioned subdir.
-INITIAL_LUAU_LSP_VERSION = "1.63.0"
-INITIAL_LUAU_LSP_SHA256_BY_ASSET = {
-    "luau-lsp-linux-x86_64.zip": "e4b633ad9a2c15437f60f9e721263f79aa0da606867d8458f0e159a325bf2db8",
-    "luau-lsp-linux-arm64.zip": "355be010f337a6772df6255c92e1fb28a59d194abe5c570453f4186472244355",
-    "luau-lsp-macos.zip": "01c1d6dd5fee27295b2968915dabb08c192192c46d9fe9c97bf31a130c96b8cb",
-    "luau-lsp-win64.zip": "eea596d47dc1c94a61ba1b78e6472bb4445bc3309780751515e6ab0a0abba57d",
-}
-DEFAULT_LUAU_LSP_VERSION = "1.63.0"
-DEFAULT_LUAU_LSP_SHA256_BY_ASSET = {
-    "luau-lsp-linux-x86_64.zip": "e4b633ad9a2c15437f60f9e721263f79aa0da606867d8458f0e159a325bf2db8",
-    "luau-lsp-linux-arm64.zip": "355be010f337a6772df6255c92e1fb28a59d194abe5c570453f4186472244355",
-    "luau-lsp-macos.zip": "01c1d6dd5fee27295b2968915dabb08c192192c46d9fe9c97bf31a130c96b8cb",
-    "luau-lsp-win64.zip": "eea596d47dc1c94a61ba1b78e6472bb4445bc3309780751515e6ab0a0abba57d",
-}
-
-
-def _luau_lsp_sha(version: str, asset_name: str) -> str | None:
-    if version == INITIAL_LUAU_LSP_VERSION:
-        return INITIAL_LUAU_LSP_SHA256_BY_ASSET.get(asset_name)
-    if version == DEFAULT_LUAU_LSP_VERSION:
-        return DEFAULT_LUAU_LSP_SHA256_BY_ASSET.get(asset_name)
-    return None
-
 
 # Luau built-in docs CDN
 LUAU_DOCS_URL = "https://luau-lsp.pages.dev/api-docs/luau-en-us.json"
@@ -85,6 +55,25 @@ class LuauLanguageServer(SolidLanguageServer):
     Luau is the programming language used by Roblox (a typed superset of Lua 5.1).
     """
 
+    RELEASE = Release(
+        program_name="luau-lsp",
+        default_version="1.63.0",
+        base_url="https://github.com/JohnnyMorganz/luau-lsp/releases/download/{version}",
+        assets={
+            PlatformId.LINUX_x64: ReleaseAsset("luau-lsp-linux-x86_64.zip", "luau-lsp"),
+            PlatformId.LINUX_arm64: ReleaseAsset("luau-lsp-linux-arm64.zip", "luau-lsp"),
+            PlatformId.LINUX_MUSL_x64: ReleaseAsset("luau-lsp-linux-x86_64.zip", "luau-lsp"),
+            PlatformId.LINUX_MUSL_arm64: ReleaseAsset("luau-lsp-linux-arm64.zip", "luau-lsp"),
+            PlatformId.OSX_x64: ReleaseAsset("luau-lsp-macos.zip", "luau-lsp"),
+            PlatformId.OSX_arm64: ReleaseAsset("luau-lsp-macos.zip", "luau-lsp"),
+            PlatformId.WIN_x64: ReleaseAsset("luau-lsp-win64.zip", "luau-lsp.exe"),
+            PlatformId.WIN_arm64: ReleaseAsset("luau-lsp-win64.zip", "luau-lsp.exe"),
+        },
+        install_dir_name="luau-lsp-{version}",
+        legacy_version="1.63.0",
+        installation_hint="It can be built from source, see https://github.com/JohnnyMorganz/luau-lsp.",
+    )
+
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "documentSymbolProvider", "referencesProvider")
     _IGNORED_DIRNAMES = (
         "node_modules",
@@ -96,12 +85,15 @@ class LuauLanguageServer(SolidLanguageServer):
         ".cache",
     )
 
-    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
-        def _get_or_install_core_dependency(self) -> str:
-            luau_lsp_path = shutil.which("luau-lsp")
-            if luau_lsp_path is not None:
-                return luau_lsp_path
-            return self._download_luau_lsp()
+    class DependencyProvider(LanguageServerDependencyProviderRelease):
+        def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str) -> None:
+            super().__init__(
+                custom_settings,
+                ls_resources_dir,
+                LuauLanguageServer.RELEASE,
+                version_setting_key="luau_lsp_version",
+                system_command="luau-lsp",
+            )
 
         def _create_launch_command(self, core_path: str) -> list[str]:
             definitions_path, docs_path = self._resolve_support_files()
@@ -112,38 +104,6 @@ class LuauLanguageServer(SolidLanguageServer):
             if docs_path is not None:
                 cmd.append(f"--docs={docs_path}")
             return cmd
-
-        def _download_luau_lsp(self) -> str:
-            luau_lsp_version = self._custom_settings.get("luau_lsp_version", DEFAULT_LUAU_LSP_VERSION)
-            # legacy unversioned dir reserved for INITIAL; every other version goes into a versioned subdir
-            install_dir = (
-                Path(self._ls_resources_dir)
-                if luau_lsp_version == INITIAL_LUAU_LSP_VERSION
-                else Path(self._ls_resources_dir) / f"luau-lsp-{luau_lsp_version}"
-            )
-            install_dir.mkdir(parents=True, exist_ok=True)
-
-            binary_path = self._find_existing_binary(install_dir)
-            if binary_path is not None:
-                return binary_path
-
-            asset_name = self._get_luau_lsp_asset_name()
-            download_url = f"https://github.com/JohnnyMorganz/luau-lsp/releases/download/{luau_lsp_version}/{asset_name}"
-
-            log.info("Downloading luau-lsp %s from %s", luau_lsp_version, download_url)
-            FileUtils.download_and_extract_archive_verified(
-                download_url,
-                str(install_dir),
-                "zip",
-                expected_sha256=_luau_lsp_sha(luau_lsp_version, asset_name),
-                allowed_hosts=LUAU_LSP_ALLOWED_HOSTS,
-            )
-
-            binary_path = self._find_existing_binary(install_dir)
-            if binary_path is None:
-                raise RuntimeError("Failed to find luau-lsp executable after extraction")
-
-            return binary_path
 
         def _resolve_support_files(self) -> tuple[str | None, str | None]:
             platform_type = LuauLanguageServer._get_platform_type(self._custom_settings)
@@ -194,53 +154,6 @@ class LuauLanguageServer(SolidLanguageServer):
                 log.warning("Failed to download %s: %s", description, exc)
                 return None
 
-        @classmethod
-        def _find_existing_binary(cls, install_dir: Path) -> str | None:
-            binary_name = cls._get_binary_name()
-            direct_path = install_dir / binary_name
-            if direct_path.exists():
-                cls._ensure_executable_bit(direct_path)
-                return str(direct_path)
-
-            for candidate in install_dir.rglob(binary_name):
-                if any(part.startswith("luau-lsp-") for part in candidate.relative_to(install_dir).parts[:-1]):
-                    continue
-                if candidate.is_file():
-                    cls._ensure_executable_bit(candidate)
-                    return str(candidate)
-
-            return None
-
-        @staticmethod
-        def _ensure_executable_bit(binary_path: Path) -> None:
-            if platform.system() != "Windows":
-                binary_path.chmod(0o755)
-
-        @staticmethod
-        def _get_binary_name() -> str:
-            return "luau-lsp.exe" if platform.system() == "Windows" else "luau-lsp"
-
-        @staticmethod
-        def _get_luau_lsp_asset_name() -> str:
-            system = platform.system()
-            machine = platform.machine().lower()
-
-            if system == "Linux":
-                if machine in ["x86_64", "amd64"]:
-                    return "luau-lsp-linux-x86_64.zip"
-                if machine in ["aarch64", "arm64"]:
-                    return "luau-lsp-linux-arm64.zip"
-                raise RuntimeError(
-                    f"Unsupported Linux architecture: {machine}. "
-                    "luau-lsp only provides linux-x86_64 and linux-arm64 binaries. "
-                    "Please build from source: https://github.com/JohnnyMorganz/luau-lsp"
-                )
-            if system == "Darwin":
-                return "luau-lsp-macos.zip"
-            if system == "Windows":
-                return "luau-lsp-win64.zip"
-            raise RuntimeError(f"Unsupported operating system: {system}")
-
     @staticmethod
     def _get_platform_type(custom_settings: SolidLSPSettings.CustomLSSettings) -> str:
         platform_type = custom_settings.get("platform", "roblox")
@@ -262,12 +175,12 @@ class LuauLanguageServer(SolidLanguageServer):
     def _get_workspace_configuration(cls, custom_settings: SolidLSPSettings.CustomLSSettings) -> dict[str, dict[str, str]]:
         return {"platform": {"type": cls._get_platform_type(custom_settings)}}
 
-    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
-        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
-
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         super().__init__(config, repository_root_path, None, "luau", solidlsp_settings)
         self.server_ready = threading.Event()
+
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
 
     def _create_base_initialize_params(self) -> dict:
         """

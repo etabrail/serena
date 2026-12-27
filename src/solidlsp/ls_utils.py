@@ -1088,6 +1088,7 @@ class PlatformId(str, Enum):
     LINUX_x86 = "linux-x86"
     LINUX_x64 = "linux-x64"
     LINUX_arm64 = "linux-arm64"
+    LINUX_arm = "linux-arm"
     LINUX_MUSL_x64 = "linux-musl-x64"
     LINUX_MUSL_arm64 = "linux-musl-arm64"
     FREEBSD_x64 = "freebsd-x64"
@@ -1131,11 +1132,13 @@ class PlatformUtils:
             "aarch64": "arm64",
             "arm64": "arm64",
             "ARM64": "arm64",
+            "armv7l": "arm",
         }
         if system in system_map and machine in machine_map:
             platform_id = system_map[system] + "-" + machine_map[machine]
             if system == "Linux" and bitness == "64bit":
-                libc = platform.libc_ver()[0]
+                # musl is reported only by recent Python versions, others report an empty string
+                libc = platform.libc_ver()[0] or "musl"
                 if libc != "glibc":
                     # Format: linux-musl-arch (e.g., linux-musl-arm64)
                     platform_id = f"{system_map[system]}-{libc}-{machine_map[machine]}"

@@ -4,45 +4,14 @@ import logging
 import os
 import shutil
 
+from solidlsp.dependency_provider import LanguageServerDependencyProvider
+from solidlsp.language_servers.release import LanguageServerDependencyProviderRelease, Release, ReleaseAsset
 from solidlsp.ls import SolidLanguageServer
-from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
-from solidlsp.ls_utils import PlatformUtils
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
+from solidlsp.ls_config import LanguageServerConfig
+from solidlsp.ls_utils import PlatformId
 from solidlsp.settings import SolidLSPSettings
 
-from .common import RuntimeDependency, RuntimeDependencyCollection
-
 log = logging.getLogger(__name__)
-
-TERRAFORM_LS_ALLOWED_HOSTS = ("releases.hashicorp.com",)
-
-# Version pinning convention (see eclipse_jdtls.py for the full spec):
-#   INITIAL_* — frozen forever; legacy unversioned install dir is reserved for it.
-#   DEFAULT_* — bumped on upgrades; goes into a versioned subdir.
-INITIAL_TERRAFORM_LS_VERSION = "0.36.5"
-INITIAL_TERRAFORM_LS_SHA256_BY_PLATFORM = {
-    "osx-arm64": "fee8743aa71fe2d8b0b9b91283b844cfa57d58457306a62e53a8f38d143cec8c",
-    "osx-x64": "17c5c480f8eec7e528292565f1c05d5097a41edf7ef8ee2a9f3a18d288a1415a",
-    "linux-arm64": "724f45029f32d02d88b1952c7d1526c59fc8cd5dae49e31b9fed676a83f6cae7",
-    "linux-x64": "37e645cc54fd03e863157e2a3e773e7a5ff1d6cb3d045e4c20860cac1f550a44",
-    "win-x64": "a9223462cac9e1c0e6ba33043fbf9fb4483609b6970b5681a6306b04366698ec",
-}
-DEFAULT_TERRAFORM_LS_VERSION = "0.36.5"
-DEFAULT_TERRAFORM_LS_SHA256_BY_PLATFORM = {
-    "osx-arm64": "fee8743aa71fe2d8b0b9b91283b844cfa57d58457306a62e53a8f38d143cec8c",
-    "osx-x64": "17c5c480f8eec7e528292565f1c05d5097a41edf7ef8ee2a9f3a18d288a1415a",
-    "linux-arm64": "724f45029f32d02d88b1952c7d1526c59fc8cd5dae49e31b9fed676a83f6cae7",
-    "linux-x64": "37e645cc54fd03e863157e2a3e773e7a5ff1d6cb3d045e4c20860cac1f550a44",
-    "win-x64": "a9223462cac9e1c0e6ba33043fbf9fb4483609b6970b5681a6306b04366698ec",
-}
-
-
-def _terraform_ls_sha(version: str, platform_key: str) -> str | None:
-    if version == INITIAL_TERRAFORM_LS_VERSION:
-        return INITIAL_TERRAFORM_LS_SHA256_BY_PLATFORM[platform_key]
-    if version == DEFAULT_TERRAFORM_LS_VERSION:
-        return DEFAULT_TERRAFORM_LS_SHA256_BY_PLATFORM[platform_key]
-    return None
 
 
 class TerraformLS(SolidLanguageServer):
@@ -53,6 +22,23 @@ class TerraformLS(SolidLanguageServer):
         - terraform_ls_version: Override the pinned terraform-ls version downloaded
           by Serena (default: the bundled Serena version).
     """
+
+    RELEASE = Release(
+        program_name="terraform-ls",
+        default_version="0.36.5",
+        base_url="https://releases.hashicorp.com/terraform-ls/{version}",
+        assets={
+            PlatformId.LINUX_x64: ReleaseAsset("terraform-ls_{version}_linux_amd64.zip", "terraform-ls"),
+            PlatformId.LINUX_arm64: ReleaseAsset("terraform-ls_{version}_linux_arm64.zip", "terraform-ls"),
+            PlatformId.OSX_x64: ReleaseAsset("terraform-ls_{version}_darwin_amd64.zip", "terraform-ls"),
+            PlatformId.OSX_arm64: ReleaseAsset("terraform-ls_{version}_darwin_arm64.zip", "terraform-ls"),
+            PlatformId.WIN_x64: ReleaseAsset("terraform-ls_{version}_windows_amd64.zip", "terraform-ls.exe"),
+        },
+        install_dir_name="terraform-ls-{version}",
+        legacy_version="0.36.5",
+        allowed_hosts=("releases.hashicorp.com",),
+        installation_hint="See https://github.com/hashicorp/terraform-ls for more details.",
+    )
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "completionProvider", "definitionProvider")
     _IGNORED_DIRNAMES = (".terraform", "terraform.tfstate.d")
@@ -101,7 +87,6 @@ class TerraformLS(SolidLanguageServer):
             terraform_cli_path = os.environ.get("TERRAFORM_CLI_PATH")
             if terraform_cli_path:
                 log.debug(f"Trying TERRAFORM_CLI_PATH: {terraform_cli_path}")
-                # TODO: use binary name from runtime dependencies if we keep this code
                 if os.name == "nt":
                     terraform_binary = os.path.join(terraform_cli_path, "terraform.exe")
                 else:
@@ -116,105 +101,31 @@ class TerraformLS(SolidLanguageServer):
             "See https://developer.hashicorp.com/terraform/tutorials/aws-get-started/install-cli for instructions."
         )
 
-    @classmethod
-    def _setup_runtime_dependencies(cls, solidlsp_settings: SolidLSPSettings) -> str:
-        """
-        Setup runtime dependencies for terraform-ls.
-        Downloads and installs terraform-ls if not already present.
-        """
-        cls._ensure_tf_command_available()
-        terraform_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.TERRAFORM)
-        terraform_ls_version = terraform_settings.get("terraform_ls_version", DEFAULT_TERRAFORM_LS_VERSION)
-        platform_id = PlatformUtils.get_platform_id()
-        deps = RuntimeDependencyCollection(
-            [
-                RuntimeDependency(
-                    id="TerraformLS",
-                    description="terraform-ls for macOS (ARM64)",
-                    url=f"https://releases.hashicorp.com/terraform-ls/{terraform_ls_version}/terraform-ls_{terraform_ls_version}_darwin_arm64.zip",
-                    platform_id="osx-arm64",
-                    archive_type="zip",
-                    binary_name="terraform-ls",
-                    sha256=_terraform_ls_sha(terraform_ls_version, "osx-arm64"),
-                    allowed_hosts=TERRAFORM_LS_ALLOWED_HOSTS,
-                ),
-                RuntimeDependency(
-                    id="TerraformLS",
-                    description="terraform-ls for macOS (x64)",
-                    url=f"https://releases.hashicorp.com/terraform-ls/{terraform_ls_version}/terraform-ls_{terraform_ls_version}_darwin_amd64.zip",
-                    platform_id="osx-x64",
-                    archive_type="zip",
-                    binary_name="terraform-ls",
-                    sha256=_terraform_ls_sha(terraform_ls_version, "osx-x64"),
-                    allowed_hosts=TERRAFORM_LS_ALLOWED_HOSTS,
-                ),
-                RuntimeDependency(
-                    id="TerraformLS",
-                    description="terraform-ls for Linux (ARM64)",
-                    url=f"https://releases.hashicorp.com/terraform-ls/{terraform_ls_version}/terraform-ls_{terraform_ls_version}_linux_arm64.zip",
-                    platform_id="linux-arm64",
-                    archive_type="zip",
-                    binary_name="terraform-ls",
-                    sha256=_terraform_ls_sha(terraform_ls_version, "linux-arm64"),
-                    allowed_hosts=TERRAFORM_LS_ALLOWED_HOSTS,
-                ),
-                RuntimeDependency(
-                    id="TerraformLS",
-                    description="terraform-ls for Linux (x64)",
-                    url=f"https://releases.hashicorp.com/terraform-ls/{terraform_ls_version}/terraform-ls_{terraform_ls_version}_linux_amd64.zip",
-                    platform_id="linux-x64",
-                    archive_type="zip",
-                    binary_name="terraform-ls",
-                    sha256=_terraform_ls_sha(terraform_ls_version, "linux-x64"),
-                    allowed_hosts=TERRAFORM_LS_ALLOWED_HOSTS,
-                ),
-                RuntimeDependency(
-                    id="TerraformLS",
-                    description="terraform-ls for Windows (x64)",
-                    url=f"https://releases.hashicorp.com/terraform-ls/{terraform_ls_version}/terraform-ls_{terraform_ls_version}_windows_amd64.zip",
-                    platform_id="win-x64",
-                    archive_type="zip",
-                    binary_name="terraform-ls.exe",
-                    sha256=_terraform_ls_sha(terraform_ls_version, "win-x64"),
-                    allowed_hosts=TERRAFORM_LS_ALLOWED_HOSTS,
-                ),
-            ]
-        )
-        dependency = deps.get_single_dep_for_current_platform()
+    class DependencyProvider(LanguageServerDependencyProviderRelease):
+        def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str) -> None:
+            super().__init__(
+                custom_settings, ls_resources_dir, TerraformLS.RELEASE, version_setting_key="terraform_ls_version", launch_args=("serve",)
+            )
 
-        # legacy unversioned dir reserved for INITIAL; every other version goes into a versioned subdir
-        install_dir = (
-            cls.ls_resources_dir(solidlsp_settings)
-            if terraform_ls_version == INITIAL_TERRAFORM_LS_VERSION
-            else os.path.join(cls.ls_resources_dir(solidlsp_settings), f"terraform-ls-{terraform_ls_version}")
-        )
-        terraform_ls_executable_path = deps.binary_path(install_dir)
-        if not os.path.exists(terraform_ls_executable_path):
-            log.info(f"Downloading terraform-ls from {dependency.url}")
-            deps.install(install_dir)
-
-        assert os.path.exists(terraform_ls_executable_path), f"terraform-ls executable not found at {terraform_ls_executable_path}"
-
-        # Make the executable file executable on Unix-like systems
-        if platform_id.value != "win-x64":
-            os.chmod(terraform_ls_executable_path, 0o755)
-
-        return terraform_ls_executable_path
+        def _get_or_install_core_dependency(self) -> str:
+            TerraformLS._ensure_tf_command_available()
+            return super()._get_or_install_core_dependency()
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
         Creates a TerraformLS instance. This class is not meant to be instantiated directly. Use LanguageServer.create() instead.
         """
-        terraform_ls_executable_path = self._setup_runtime_dependencies(solidlsp_settings)
-
         super().__init__(
             config,
             repository_root_path,
-            ProcessLaunchInfo(cmd=[terraform_ls_executable_path, "serve"], cwd=repository_root_path),
+            None,
             "terraform",
             solidlsp_settings,
         )
         self.request_id = 0
+
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
 
     def _create_base_initialize_params(self) -> dict:
         """

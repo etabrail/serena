@@ -625,7 +625,8 @@ Supported settings:
 
 | Setting | Default | Description |
 |---|---|---|
-| `dart_sdk_version` | `3.7.1` | Override the Dart SDK version Serena downloads. |
+| `ls_path` | managed download | Override the `dart` executable path. |
+| `dart_sdk_version` | `3.7.1` | Override the Dart SDK version Serena downloads when `ls_path` is not set. |
 
 #### Elixir
 
@@ -921,6 +922,16 @@ ls_specific_settings:
     jvm_options: "-Xmx4G -XX:+UseG1GC"
 ```
 
+#### LaTeX
+
+Serena uses [texlab](https://github.com/latex-lsp/texlab) for LaTeX support.
+
+Supported settings:
+
+| Setting | Default | Description |
+|---|---|---|
+| `ls_path` | managed download | Override the `texlab` executable path. |
+
 #### Lean 4
 
 Serena uses `lean --server` for Lean 4 support.
@@ -939,6 +950,7 @@ Supported settings:
 
 | Setting | Default | Description |
 |---|---|---|
+| `ls_path` | auto-detected or managed download | Override the `lua-language-server` executable path. |
 | `lua_language_server_version` | `3.15.0` | Override the bundled `lua-language-server` version Serena downloads when it cannot use an existing installation from PATH or common install locations. |
 
 #### EmmyLua Analyzer
@@ -1256,6 +1268,17 @@ Supported settings:
 | `phpactor_version` | `2025.12.21.1` | Override the Phpactor PHAR version Serena downloads when `ls_path` is not set. |
 | `ignore_vendor` | `true` | Ignore directories named `vendor` while indexing the project. |
 
+#### PHP (`PHPantom`)
+
+Serena uses [PHPantom](https://github.com/PHPantom-dev/phpantom_lsp) for the experimental `php_phpantom` language key.
+
+Supported settings:
+
+| Setting | Default | Description |
+|---|---|---|
+| `ls_path` | system PATH or managed download | Override the `phpantom_lsp` executable path. |
+| `phpantom_version` | `0.8.0` | Override the PHPantom version Serena downloads when `ls_path` is not set and no system installation is found. |
+
 #### PHP (`Devsense`)
 
 Serena provides the experimental `php_devsense` language key for the standalone [Devsense PHP Language Server](https://www.npmjs.com/package/devsense-php-ls).
@@ -1439,7 +1462,8 @@ Supported settings:
 
 | Setting | Default | Description |
 |---|---|---|
-| `terraform_ls_version` | `0.36.5` | Override the `terraform-ls` version Serena downloads. Terraform itself must still be installed and available in PATH. |
+| `ls_path` | managed download | Override the `terraform-ls` executable path. |
+| `terraform_ls_version` | `0.36.5` | Override the `terraform-ls` version Serena downloads when `ls_path` is not set. Terraform itself must still be installed and available in PATH. |
 
 #### TOML
 

@@ -80,41 +80,12 @@ class TestLuauDependencyProvider:
     def test_get_or_install_core_dependency_uses_system_binary(self, tmp_path: Path) -> None:
         provider = _make_provider(tmp_path)
 
-        with patch("solidlsp.language_servers.luau_lsp.shutil.which", return_value="/usr/bin/luau-lsp"):
-            with patch.object(
-                provider,
-                "_download_luau_lsp",
-                side_effect=AssertionError("_download_luau_lsp should not be called when luau-lsp is on PATH"),
+        with patch("shutil.which", return_value="/usr/bin/luau-lsp"):
+            with patch(
+                "solidlsp.ls_utils.FileUtils.download_and_extract_archive_verified",
+                side_effect=AssertionError("nothing should be downloaded when luau-lsp is on PATH"),
             ):
                 assert provider._get_or_install_core_dependency() == "/usr/bin/luau-lsp"
-
-    def test_download_luau_lsp_extracts_binary_into_ls_resources_dir(self, tmp_path: Path) -> None:
-        provider = _make_provider(tmp_path)
-
-        def fake_extract(
-            url: str,
-            target_path: str,
-            archive_type: str,
-            expected_sha256: str | None = None,
-            allowed_hosts: tuple[str, ...] | list[str] | None = None,
-        ) -> None:
-            del url, archive_type, expected_sha256, allowed_hosts
-            nested_dir = Path(target_path) / "nested"
-            nested_dir.mkdir(parents=True, exist_ok=True)
-            (nested_dir / "luau-lsp").write_text("#!/bin/sh\n", encoding="utf-8")
-
-        with patch("solidlsp.language_servers.luau_lsp.platform.system", return_value="Linux"):
-            with patch("solidlsp.language_servers.luau_lsp.platform.machine", return_value="aarch64"):
-                with patch(
-                    "solidlsp.language_servers.luau_lsp.FileUtils.download_and_extract_archive_verified",
-                    side_effect=fake_extract,
-                ):
-                    binary_path = provider._download_luau_lsp()
-
-        resolved_binary = Path(binary_path)
-        assert resolved_binary.exists()
-        assert resolved_binary.name == "luau-lsp"
-        assert str(resolved_binary).startswith(str(tmp_path))
 
     def test_download_roblox_support_files_writes_into_ls_resources_dir(self, tmp_path: Path) -> None:
         provider = _make_provider(tmp_path)

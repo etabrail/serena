@@ -291,3 +291,21 @@ def test_extract_tar_archive_rejects_symlinks_and_content_length_rejects_negativ
         with pytest.raises(ValueError, match="Invalid Content-Length"):
             content_length(bad_header)
     assert content_length(b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n") is None
+
+
+@pytest.mark.parametrize(
+    ("machine", "bitness", "libc", "expected"),
+    [
+        ("x86_64", "64bit", "glibc", PlatformId.LINUX_x64),
+        ("aarch64", "64bit", "musl", PlatformId.LINUX_MUSL_arm64),
+        ("x86_64", "64bit", "", PlatformId.LINUX_MUSL_x64),
+        ("armv7l", "32bit", "glibc", PlatformId.LINUX_arm),
+    ],
+)
+def test_linux_platform_detection(monkeypatch: pytest.MonkeyPatch, machine: str, bitness: str, libc: str, expected: PlatformId) -> None:
+    """Python versions before 3.14 report an empty string instead of the name of the musl libc."""
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("platform.machine", lambda: machine)
+    monkeypatch.setattr("platform.architecture", lambda: (bitness, "ELF"))
+    monkeypatch.setattr("platform.libc_ver", lambda: (libc, ""))
+    assert PlatformUtils.get_platform_id() == expected

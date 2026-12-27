@@ -9,13 +9,10 @@ def _test_erlang_available() -> str:
         if not erlang_version:
             return "Erlang/OTP is not installed or not in PATH"
 
-        if not hasattr(ErlangLanguageServer, "DependencyProvider"):
-            return "ELP dependency provider is unavailable"
-
         from solidlsp.ls_utils import PlatformUtils
 
         current_platform = PlatformUtils.get_platform_id()
-        if current_platform not in ErlangLanguageServer.DependencyProvider._SUPPORTED_PLATFORM_IDS:
+        if current_platform not in ErlangLanguageServer.RELEASE.assets:
             return f"ELP does not provide a binary for platform {current_platform}"
 
         # Check if rebar3 is available (required by the Erlang fixture project).
