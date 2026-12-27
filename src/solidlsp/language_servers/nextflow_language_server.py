@@ -18,7 +18,6 @@ You can configure the following options in ls_specific_settings (in serena_confi
 import logging
 import os
 import shutil
-import threading
 from collections.abc import Hashable
 from pathlib import Path
 
@@ -92,12 +91,6 @@ class NextflowLanguageServer(SolidLanguageServer):
             "nextflow",
             solidlsp_settings,
         )
-
-        # The workspace scan is asynchronous and reported via $/progress under the "initialize" token;
-        # requests answered before it ends see an empty AST cache.
-        self._scan_complete = threading.Event()
-        self._active_progress_tokens: set[str] = set()
-        self._progress_lock = threading.Lock()
 
         # Whether the server's deferred workspace scan has been observed to complete
         # (see _flush_deferred_workspace_scan).
@@ -227,49 +220,18 @@ class NextflowLanguageServer(SolidLanguageServer):
 
     @override
     def _prepare_launch(self) -> None:
-        def work_done_progress_create(params: dict) -> dict:
-            token = str(params.get("token", ""))
-            with self._progress_lock:
-                self._active_progress_tokens.add(token)
-                self._scan_complete.clear()
-            return {}
-
-        def progress_handler(params: dict) -> None:
-            token = str(params.get("token", ""))
-            value = params.get("value", {})
-            kind = value.get("kind")
-            if kind == "begin":
-                with self._progress_lock:
-                    self._active_progress_tokens.add(token)
-                    self._scan_complete.clear()
-                log.info("Nextflow LS progress [%s]: started - %s", token, value.get("title", ""))
-            elif kind == "report":
-                log.debug("Nextflow LS progress [%s]: %s", token, value.get("message", ""))
-            elif kind == "end":
-                with self._progress_lock:
-                    self._active_progress_tokens.discard(token)
-                    if not self._active_progress_tokens:
-                        self._scan_complete.set()
-                log.info("Nextflow LS progress [%s]: ended", token)
-
         self._workspace_scan_flushed = False
-        self.server.on_request("window/workDoneProgress/create", work_done_progress_create)
-        self.server.on_notification("$/progress", progress_handler)
 
     @override
     def _complete_startup(self) -> None:
         # The server does not index anything on `initialized`; it (re-)scans the workspace only when a
         # configuration change arrives whose error reporting mode, exclude patterns or plugin registry
         # URL differ from what it currently holds. Without this notification, every symbol request
-        # answers with an empty result.
-        self._scan_complete.clear()
+        # answers with an empty result, as does every request which is answered before the scan ends.
+        self._progress.expect_work()
         self.server.notify.workspace_did_change_configuration({"settings": self._create_configuration_settings()})
 
-        log.info("Waiting for the Nextflow workspace scan to complete...")
-        if self._scan_complete.wait(timeout=_WORKSPACE_SCAN_TIMEOUT):
-            log.info("Nextflow LS ready")
-        else:
-            log.warning("Nextflow LS did not signal scan completion within %.0fs; proceeding anyway", _WORKSPACE_SCAN_TIMEOUT)
+        self._progress.wait_until_idle(_WORKSPACE_SCAN_TIMEOUT)
 
     def _flush_deferred_workspace_scan(self, relative_file_path: str) -> None:
         """

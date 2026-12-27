@@ -8,7 +8,6 @@ import os
 import pathlib
 import shutil
 import tempfile
-import threading
 import urllib.request
 import zipfile
 
@@ -64,11 +63,6 @@ class HaxeLanguageServer(SolidLanguageServer):
             "haxe",
             solidlsp_settings,
         )
-
-        self._server_ready = threading.Event()
-        self._server_ready.set()
-        self._active_progress_tokens: set[str] = set()
-        self._progress_lock = threading.Lock()
 
     @override
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
@@ -266,9 +260,7 @@ class HaxeLanguageServer(SolidLanguageServer):
     @override
     def _prepare_launch(self) -> None:
         def diagnostics_handler(params: dict) -> None:
-            """Signal compilation complete when diagnostics arrive.
-            Defers if progress tokens are still active to avoid a race condition.
-            """
+            """Processes published diagnostics, which indicate that the server has compiled the project."""
             uri = params.get("uri", "unknown")
             diags = params.get("diagnostics", [])
             errors = [d for d in diags if d.get("severity") == DiagnosticSeverity.Error]
@@ -277,58 +269,15 @@ class HaxeLanguageServer(SolidLanguageServer):
             else:
                 log.info("Haxe LSP diagnostics for %s: clean (%d total)", uri, len(diags))
 
-            with self._progress_lock:
-                if not self._active_progress_tokens:
-                    log.info("Haxe LSP: no active progress tokens — signalling compilation complete")
-                    self._server_ready.set()
-                else:
-                    log.info(
-                        "Haxe LSP: diagnostics received but %d progress tokens still active — deferring",
-                        len(self._active_progress_tokens),
-                    )
+            self._progress.cancel_expected_work()
 
-        def work_done_progress_create(params: dict) -> dict:
-            """Handle window/workDoneProgress/create — clear compilation event until tokens finish."""
-            token = str(params.get("token", ""))
-            log.debug(f"Haxe LSP workDoneProgress/create: token={token!r}")
-            with self._progress_lock:
-                self._active_progress_tokens.add(token)
-                self._server_ready.clear()
-            return {}
-
-        def progress_handler(params: dict) -> None:
-            """Track $/progress begin/end to detect when all async compilation work finishes."""
-            token = str(params.get("token", ""))
-            value = params.get("value", {})
-            kind = value.get("kind")
-            if kind == "begin":
-                title = value.get("title", "")
-                log.info(f"Haxe LSP progress [{token}]: started - {title}")
-                with self._progress_lock:
-                    self._active_progress_tokens.add(token)
-                    self._server_ready.clear()
-            elif kind == "report":
-                pct = value.get("percentage")
-                msg = value.get("message", "")
-                pct_str = f" ({pct}%)" if pct is not None else ""
-                log.debug(f"Haxe LSP progress [{token}]: {msg}{pct_str}")
-            elif kind == "end":
-                msg = value.get("message", "")
-                log.info(f"Haxe LSP progress [{token}]: ended - {msg}")
-                with self._progress_lock:
-                    self._active_progress_tokens.discard(token)
-                    if not self._active_progress_tokens:
-                        self._server_ready.set()
-
-        self.server.on_request("window/workDoneProgress/create", work_done_progress_create)
-        self.server.on_notification("$/progress", progress_handler)
         self.server.on_notification("textDocument/publishDiagnostics", diagnostics_handler)
 
     @override
     def _process_initialize_response(self, init_response: InitializeResult) -> None:
         super()._process_initialize_response(init_response)
 
-        self._server_ready.clear()
+        self._progress.expect_work()
 
     @override
     def _complete_startup(self) -> None:
@@ -339,14 +288,7 @@ class HaxeLanguageServer(SolidLanguageServer):
             config_settings["haxePath"] = haxe_path
         self.server.notify.workspace_did_change_configuration({"settings": config_settings})
 
-        log.info("Waiting for Haxe LSP compilation to complete...")
-        if self._server_ready.wait(timeout=self._COMPILATION_TIMEOUT):
-            log.info("Haxe server compilation completed, server ready")
-        else:
-            log.warning(
-                "Haxe LSP did not signal compilation completion within %.0fs — responses may be incomplete",
-                self._COMPILATION_TIMEOUT,
-            )
+        self._progress.wait_until_idle(self._COMPILATION_TIMEOUT)
 
     @override
     def request_hover(self, relative_file_path: str, line: int, column: int, file_buffer: LSPFileBuffer | None = None) -> Hover | None:

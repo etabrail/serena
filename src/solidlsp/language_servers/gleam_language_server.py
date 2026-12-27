@@ -10,7 +10,6 @@ compiler itself (https://gleam.run).
 import logging
 import shutil
 import subprocess
-import threading
 
 from overrides import override
 
@@ -24,14 +23,14 @@ from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
 
-# Gleam LSP emits $/progress (begin/end) while resolving/downloading project
-# dependencies on first start. Once dependencies are resolved, symbol, reference,
-# hover and diagnostics queries are served synchronously — no further
-# compile-wait or per-request retry is needed (this was verified against
-# gleam 1.17 on Windows: cross-file references return immediately once the
-# dependency-download progress phase ends).
-_INITIAL_PROGRESS_BEGIN_TIMEOUT = 10  # seconds to wait for the first $/progress begin
-_INITIAL_PROGRESS_IDLE_TIMEOUT = 180  # seconds to wait for all progress phases to end
+# Gleam LSP reports the download of a project's dependencies as work-done progress. Once dependencies
+# are resolved, symbol, reference, hover and diagnostics queries are served synchronously — no further
+# compile-wait or per-request retry is needed (this was verified against gleam 1.17 on Windows:
+# cross-file references return immediately once the download has ended).
+_DEPENDENCY_DOWNLOAD_START_GRACE = 10
+"""the time, in seconds, within which the server begins to download dependencies if any are missing"""
+_DEPENDENCY_DOWNLOAD_TIMEOUT = 180
+"""the maximum time, in seconds, to wait for the dependencies to be downloaded"""
 
 
 class GleamLanguageServer(SolidLanguageServer):
@@ -53,11 +52,6 @@ class GleamLanguageServer(SolidLanguageServer):
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         super().__init__(config, repository_root_path, None, "gleam", solidlsp_settings)
-        self._progress_lock = threading.Lock()
-        self._active_progress_tokens: set[str | int] = set()
-        self._first_progress_seen = threading.Event()
-        self._idle = threading.Event()
-        self._idle.set()  # optimistic: assume ready until a $/progress begin arrives
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
@@ -134,46 +128,11 @@ class GleamLanguageServer(SolidLanguageServer):
 
     @override
     def _prepare_launch(self) -> None:
-        def on_progress(params: dict) -> None:
-            token = params.get("token")
-            value = params.get("value", {})
-            if not isinstance(value, dict) or token is None:
-                return
-            kind = value.get("kind")
-            with self._progress_lock:
-                if kind == "begin":
-                    self._active_progress_tokens.add(token)
-                    self._first_progress_seen.set()
-                    self._idle.clear()
-                    log.info(
-                        "Gleam LSP: progress begin (token=%s), active=%d",
-                        token,
-                        len(self._active_progress_tokens),
-                    )
-                elif kind == "end":
-                    self._active_progress_tokens.discard(token)
-                    if not self._active_progress_tokens:
-                        self._idle.set()
-                        log.info("Gleam LSP: all progress phases finished")
-
-        self.server.on_notification("$/progress", on_progress)
+        self._progress.expect_work()
 
         # Pre-fetch dependencies so the LSP's own dependency-download phase is short.
         self._download_dependencies()
 
     @override
     def _complete_startup(self) -> None:
-        # Wait for Gleam's initial dependency-download progress to finish.
-        # Gleam emits $/progress begin/end for dependency resolution on first start; once all
-        # phases end, queries are served synchronously. If no progress is reported within the
-        # short begin-timeout, dependencies were already resolved and the server is ready.
-        if not self._first_progress_seen.wait(timeout=_INITIAL_PROGRESS_BEGIN_TIMEOUT):
-            log.info(
-                "Gleam LSP: no $/progress within %ss, assuming ready (dependencies already resolved)",
-                _INITIAL_PROGRESS_BEGIN_TIMEOUT,
-            )
-        elif not self._idle.wait(timeout=_INITIAL_PROGRESS_IDLE_TIMEOUT):
-            log.warning(
-                "Gleam LSP: timed out waiting for initial progress after %ss, proceeding anyway",
-                _INITIAL_PROGRESS_IDLE_TIMEOUT,
-            )
+        self._progress.wait_until_idle(_DEPENDENCY_DOWNLOAD_TIMEOUT, start_grace=_DEPENDENCY_DOWNLOAD_START_GRACE)

@@ -19,8 +19,6 @@ import os
 import re
 import shutil
 import subprocess
-import threading
-import time
 
 from overrides import override
 
@@ -31,6 +29,7 @@ from solidlsp.ls import (
     SolidLanguageServer,
 )
 from solidlsp.ls_config import LanguageServerConfig
+from solidlsp.ls_progress import ServerWorkOutcome
 from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.subprocess_util import subprocess_run
@@ -111,83 +110,6 @@ class BSLLanguageServer(SolidLanguageServer):
     BSL (1C:Enterprise / OneScript) language server integration for Serena.
     """
 
-    class _StartupProgressTracker:
-        """Tracks startup progress cycles and waits for a quiet interval after initialization."""
-
-        def __init__(self) -> None:
-            self._condition = threading.Condition()
-            self._active_tokens: set[str | int] = set()
-            self._initialized_at: float | None = None
-            self._last_activity = time.monotonic()
-            self._completed_cycle = False
-            self._ready = False
-
-        def create(self, params: dict) -> None:
-            """Registers a work-done token before its first progress notification."""
-            self._update(params["token"], "create")
-
-        def progress(self, params: dict) -> None:
-            """Records work-done notifications, ignoring partial-result progress."""
-            value = params.get("value")
-            if isinstance(value, dict) and value.get("kind") in {"begin", "report", "end"}:
-                self._update(params["token"], value["kind"])
-
-        def _update(self, token: str | int, kind: str) -> None:
-            with self._condition:
-                self._last_activity = time.monotonic()
-                if kind in {"create", "begin"}:
-                    self._active_tokens.add(token)
-                    self._ready = False
-                elif kind == "end":
-                    if token in self._active_tokens and self._initialized_at is not None:
-                        self._completed_cycle = True
-                    self._active_tokens.discard(token)
-                self._condition.notify_all()
-
-        def initialized(self) -> None:
-            """Starts the post-initialization observation window."""
-            with self._condition:
-                self._initialized_at = time.monotonic()
-                self._completed_cycle = False
-                self._ready = False
-
-        def is_ready(self) -> bool:
-            """Whether progress confirmed that startup has settled."""
-            with self._condition:
-                return self._ready
-
-        def wait(self, timeout: float = 120.0, grace: float = 2.0, settle: float = 0.5) -> None:
-            """Waits for settled progress, falling back if no progress is supported.
-
-            :param timeout: maximum time to wait after initialization, in seconds.
-            :param grace: observation window without post-initialization activity, in seconds.
-            :param settle: quiet interval after completed progress, in seconds.
-            """
-            with self._condition:
-                if self._initialized_at is None:
-                    raise RuntimeError("BSL startup progress observation requires initialized")
-                deadline = self._initialized_at + timeout
-                while True:
-                    now = time.monotonic()
-                    if self._completed_cycle and not self._active_tokens:
-                        quiet_until = max(self._last_activity, self._initialized_at) + settle
-                        if now >= quiet_until:
-                            self._ready = True
-                            log.info("BSL LSP startup progress complete")
-                            return
-                        wake_at = quiet_until
-                    elif self._last_activity < self._initialized_at and not self._active_tokens:
-                        wake_at = self._initialized_at + grace
-                        if now >= wake_at:
-                            log.info("BSL LSP sent no startup progress; using fallback readiness")
-                            return
-                    else:
-                        wake_at = deadline
-                    if now >= deadline:
-                        log.warning("BSL LSP startup progress did not complete within %.0fs; proceeding anyway", timeout)
-                        return
-                    self._condition.wait(max(0.0, min(wake_at, deadline) - now))
-
     def __init__(
         self,
         config: LanguageServerConfig,
@@ -201,7 +123,7 @@ class BSLLanguageServer(SolidLanguageServer):
             "bsl",
             solidlsp_settings,
         )
-        self._startup_progress = self._StartupProgressTracker()
+        self._has_reported_startup_work = False
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
@@ -257,20 +179,17 @@ class BSLLanguageServer(SolidLanguageServer):
         }
 
     @override
-    def _prepare_launch(self) -> None:
-        self._startup_progress = self._StartupProgressTracker()
-        self.server.on_request("window/workDoneProgress/create", self._startup_progress.create)
-        self.server.on_notification("$/progress", self._startup_progress.progress)
-
-    @override
     def _process_initialize_response(self, init_response: InitializeResult) -> None:
         super()._process_initialize_response(init_response)
 
-        self._startup_progress.initialized()
+        self._progress.expect_work()
 
     @override
     def _complete_startup(self) -> None:
-        self._startup_progress.wait()
+        # the server may not report its work, e.g. if there are no files to analyse, and pauses between the steps of its analysis
+        outcome = self._progress.wait_until_idle(timeout=120.0, start_grace=2.0, quiet_period=0.5)
+        self._has_reported_startup_work = outcome == ServerWorkOutcome.IDLE
 
     def _get_wait_time_for_cross_file_referencing(self) -> float:
-        return 0.0 if self._startup_progress.is_ready() else super()._get_wait_time_for_cross_file_referencing()
+        is_known_to_be_ready = self._has_reported_startup_work and not self._progress.has_active_work()
+        return 0.0 if is_known_to_be_ready else super()._get_wait_time_for_cross_file_referencing()

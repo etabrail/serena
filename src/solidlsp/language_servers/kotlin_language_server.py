@@ -30,7 +30,6 @@ import pathlib
 import shutil
 import stat
 import threading
-import time
 import uuid
 from dataclasses import dataclass
 
@@ -123,14 +122,7 @@ class KotlinLanguageServer(SolidLanguageServer):
                 provider.release_storage_lock()
             raise
 
-        # Indexing synchronisation: starts SET (= already done), cleared if the server
-        # sends window/workDoneProgress/create (async-indexing servers like KLS v261+),
-        # set again once all progress tokens have ended.
-        self._indexing_complete = threading.Event()
-        self._indexing_complete.set()
         self._intellij_server_ready = threading.Event()
-        self._active_progress_tokens: set[str] = set()
-        self._progress_lock = threading.Lock()
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir, str(self.cache_dir))
@@ -392,9 +384,6 @@ class KotlinLanguageServer(SolidLanguageServer):
         if isinstance(self._dependency_provider, self.DependencyProvider):
             self._dependency_provider.ensure_storage_dir_claimed()
         self._intellij_server_ready.clear()
-        with self._progress_lock:
-            self._active_progress_tokens.clear()
-            self._indexing_complete.set()
 
         def execute_client_command_handler(params: dict) -> list:
             return []
@@ -410,43 +399,6 @@ class KotlinLanguageServer(SolidLanguageServer):
             log.info("Kotlin IntelliJ language server reported that it is ready")
             self._intellij_server_ready.set()
 
-        def work_done_progress_create(params: dict) -> dict:
-            """Handle window/workDoneProgress/create: the server is about to report async progress.
-            Clear the indexing-complete event so _start_server waits until all tokens finish.
-            This is triggered by newer KLS versions (261+) that index asynchronously after initialized.
-            Older versions (0.253.x) never send this, so _indexing_complete stays set and wait() returns instantly.
-            """
-            token = str(params.get("token", ""))
-            log.debug(f"Kotlin LSP workDoneProgress/create: token={token!r}")
-            with self._progress_lock:
-                self._active_progress_tokens.add(token)
-                self._indexing_complete.clear()
-            return {}
-
-        def progress_handler(params: dict) -> None:
-            """Track $/progress begin/end to detect when all async indexing work finishes."""
-            token = str(params.get("token", ""))
-            value = params.get("value", {})
-            kind = value.get("kind")
-            if kind == "begin":
-                title = value.get("title", "")
-                log.info(f"Kotlin LSP progress [{token}]: started - {title}")
-                with self._progress_lock:
-                    self._active_progress_tokens.add(token)
-                    self._indexing_complete.clear()
-            elif kind == "report":
-                pct = value.get("percentage")
-                msg = value.get("message", "")
-                pct_str = f" ({pct}%)" if pct is not None else ""
-                log.debug(f"Kotlin LSP progress [{token}]: {msg}{pct_str}")
-            elif kind == "end":
-                msg = value.get("message", "")
-                log.info(f"Kotlin LSP progress [{token}]: ended - {msg}")
-                with self._progress_lock:
-                    self._active_progress_tokens.discard(token)
-                    if not self._active_progress_tokens:
-                        self._indexing_complete.set()
-
         # We advertise `refreshSupport` for these features in the client
         # capabilities above, so the server is entitled to send the matching
         # refresh requests. Without a handler the client answers
@@ -460,8 +412,6 @@ class KotlinLanguageServer(SolidLanguageServer):
         self.server.on_notification("window/showMessage", window_log_message)
         self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)
         self.server.on_request("workspace/diagnostic/refresh", do_nothing)
-        self.server.on_request("window/workDoneProgress/create", work_done_progress_create)
-        self.server.on_notification("$/progress", progress_handler)
         self.server.on_notification("intellij/ready-for-test", intellij_server_ready)
         self.server.on_notification("$/logTrace", do_nothing)
         self.server.on_notification("$/cancelRequest", do_nothing)
@@ -489,30 +439,19 @@ class KotlinLanguageServer(SolidLanguageServer):
 
         self.server.notify.initialized({})
 
-        # Wait for workspace import and async indexing to complete.
-        # - Older KLS (0.253.x): indexing is synchronous inside `initialize`, no $/progress is sent,
-        #   _indexing_complete stays SET -> wait() returns immediately.
-        # - Newer KLS (261+): server sends window/workDoneProgress/create after initialized,
-        #   which clears the event; wait() blocks until all progress tokens end.
-        # - IntelliJ-based KLS (262.4739+): server sends intellij/ready-for-test after
-        #   its workspace import and indexing phase completes.
-        _INDEXING_TIMEOUT = 120.0
-        log.info("Waiting for Kotlin LSP indexing to complete (if async)...")
-        ready_event = self._intellij_server_ready if wait_for_intellij_ready else self._indexing_complete
-        deadline = time.monotonic() + _INDEXING_TIMEOUT
-        ready = False
-        while time.monotonic() < deadline:
-            remaining = min(0.25, max(0.0, deadline - time.monotonic()))
-            if ready_event.wait(timeout=remaining):
-                ready = True
-                break
-            if not self.server_started or not self.server.is_running():
-                log.warning("Kotlin LSP stopped while waiting for indexing completion")
-                break
-        if ready:
-            log.info("Kotlin LSP ready")
-        elif self.server_started and self.server.is_running():
-            log.warning("Kotlin LSP did not signal indexing completion within %.0fs; proceeding anyway", _INDEXING_TIMEOUT)
+        # wait for the workspace import and indexing, on which the generations of the server report differently:
+        # - IntelliJ-based KLS (262.4739+) sends intellij/ready-for-test once both have completed.
+        # - Newer KLS (261+) reports its asynchronous indexing as work-done progress.
+        # - Older KLS (0.253.x) indexes synchronously inside `initialize` and reports nothing.
+        indexing_timeout = 120.0
+        if wait_for_intellij_ready:
+            log.info("Waiting for Kotlin LSP to signal indexing completion...")
+            if self._wait_for_signal(self._intellij_server_ready, indexing_timeout):
+                log.info("Kotlin LSP ready")
+            else:
+                log.warning("Kotlin LSP did not signal indexing completion within %.0fs; proceeding anyway", indexing_timeout)
+        else:
+            self._progress.wait_until_idle(indexing_timeout)
 
     @override
     def _get_wait_time_for_cross_file_referencing(self) -> float:

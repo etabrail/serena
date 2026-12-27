@@ -204,6 +204,7 @@ def test_start_stops_process_when_start_server_is_cancelled_post_spawn() -> None
     server.repository_root_path = "/tmp/project"
     server.server_started = False
     server.server = MagicMock()
+    server._progress = MagicMock()
     server.server.is_running.return_value = True
 
     with pytest.raises(RequestCancelledError):

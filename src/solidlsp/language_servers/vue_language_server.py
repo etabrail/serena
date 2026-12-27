@@ -459,8 +459,7 @@ class VueLanguageServer(LanguageServerWithTypeScriptCompanion):
         self.server_started = False
         ts_server = self._ts_server
         if ts_server is not None:
-            with ts_server._progress_lock:
-                ts_server._indexing_complete.set()
+            ts_server.interrupt_waits()
 
         # serialize shutdown with operational warm-up
         with self._ls_operational_lock:

@@ -7,7 +7,6 @@ import logging
 import os
 import re
 import threading
-import time
 from collections.abc import Hashable
 from typing import Any
 
@@ -177,14 +176,9 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         # tracking asynchronous diagnostics publication
         self._published_diagnostics_timeout = 5.0
 
-        # tracking project indexing progress
-        self._progress_lock = threading.Lock()
-        self._active_progress_tokens: set[str] = set()
-        self._indexing_complete = threading.Event()
-        self._indexing_complete.set()  # Initially set (no active work)
         # set from window/logMessage when tsserver reports its own abnormal exit;
-        # a crash mid-indexing still drains _active_progress_tokens via a $/progress
-        # "end" event, so that alone cannot distinguish a crash from real completion
+        # a crash mid-indexing still ends the reported work, which therefore does not
+        # distinguish a crash from real completion
         self._crash_message: str | None = None
 
     def _raise_if_crashed(self) -> None:
@@ -201,66 +195,19 @@ class TypeScriptLanguageServer(SolidLanguageServer):
             return message_text
         return None
 
-    def wait_for_indexing(self, timeout: float) -> bool:
-        """Block until all $/progress tokens complete.
-
-        :param timeout: Maximum seconds to wait.
-        :return: True if indexing completed, False on timeout.
-        :raises TypeScriptServerCrashedError: if tsserver reported an abnormal exit.
+    def _wait_for_indexing(self, timeout: float, start_grace: float | None = None) -> bool:
         """
-        result = self._indexing_complete.wait(timeout=timeout)
+        Waits until the server has finished loading and indexing projects.
+
+        :param timeout: the maximum time to wait, in seconds
+        :param start_grace: the maximum time to wait for the server to begin, in seconds, if it is not certain that it has
+            anything to index; if None, it may begin at any time before the timeout
+        :return: whether the server has nothing left to index
+        :raises TypeScriptServerCrashedError: if tsserver reported an abnormal exit
+        """
+        outcome = self._progress.wait_until_idle(timeout, start_grace=start_grace)
         self._raise_if_crashed()
-        return result
-
-    def _wait_for_indexing_start_or_completion(self, timeout: float, start_grace: float | None = None) -> bool:
-        """Wait until TypeScript indexing has started and drained, or provably never started.
-
-        :param timeout: Maximum seconds to wait once active indexing progress is observed.
-        :param start_grace: Maximum seconds to wait for progress to begin after opening files.
-        :return: True if indexing completed or no progress began within the grace period, False on timeout.
-        :raises TypeScriptServerCrashedError: if tsserver reported an abnormal exit.
-        """
-        grace = self.INDEXING_START_GRACE if start_grace is None else start_grace
-
-        # wait for progress to begin
-        progress_deadline = time.monotonic() + grace
-        while time.monotonic() < progress_deadline:
-            with self._progress_lock:
-                if self._active_progress_tokens:
-                    break
-                if self._indexing_complete.is_set():
-                    self._raise_if_crashed()
-                    return True
-            time.sleep(0.05)
-
-        # treat absent progress as ready
-        with self._progress_lock:
-            has_active_progress = bool(self._active_progress_tokens)
-            if not has_active_progress:
-                self._indexing_complete.set()
-                self._raise_if_crashed()
-                return True
-
-        # wait for active progress to drain
-        return self.wait_for_indexing(timeout=timeout)
-
-    def expect_indexing(self) -> None:
-        """Signal that new files are about to be opened and async indexing should be awaited.
-
-        Clears the internal indexing-complete event so that a subsequent
-        :meth:`wait_for_indexing` call blocks until all $/progress tokens
-        complete (or the timeout expires).
-        """
-        self._indexing_complete.clear()
-
-    def describe_indexing_state(self) -> str:
-        """:return: compact diagnostic state for TypeScript indexing progress."""
-        with self._progress_lock:
-            active_tokens = sorted(token for token in self._active_progress_tokens if token)
-            complete = self._indexing_complete.is_set()
-
-        token_text = ", ".join(active_tokens) if active_tokens else "<none>"
-        return f"complete={complete}, active_progress_tokens={token_text}"
+        return outcome.is_ready()
 
     def _get_server_ready_timeout(self) -> float:
         """:return: maximum seconds to wait for the TypeScript server-ready signal."""
@@ -286,14 +233,9 @@ class TypeScriptLanguageServer(SolidLanguageServer):
     def _handle_project_indexing_timeout(self, timeout: float) -> None:
         """Handle a TypeScript project-indexing timeout.
 
-        The base TypeScript server keeps the historical permissive behavior. Strict companion
+        The base TypeScript server keeps the historical permissive behavior and proceeds. Strict companion
         servers override this hook to fail before serving requests from a partially indexed program.
         """
-        log.warning(
-            "TypeScript project indexing did not complete within %.0fs; proceeding anyway (%s)",
-            timeout,
-            self.describe_indexing_state(),
-        )
 
     @override
     def _process_initialize_response(self, init_response: InitializeResult) -> None:
@@ -405,12 +347,9 @@ class TypeScriptLanguageServer(SolidLanguageServer):
 
     @override
     def _prepare_launch(self) -> None:
-        # reset the state to that of a server which has not reported anything yet (in particular, no active indexing)
+        # reset the state to that of a server which has not reported anything yet
         self._crash_message = None
         self.server_ready.clear()
-        with self._progress_lock:
-            self._active_progress_tokens.clear()
-            self._indexing_complete.set()
 
         def configuration_handler(params: dict) -> list:
             items = params.get("items", [])
@@ -422,8 +361,8 @@ class TypeScriptLanguageServer(SolidLanguageServer):
             if crash_text is not None:
                 log.warning(f"tsserver reported an abnormal exit: {crash_text}")
                 self._crash_message = f"tsserver exited abnormally: {crash_text}"
-                with self._progress_lock:
-                    self._indexing_complete.set()
+                # tsserver will not finish the work which it has begun
+                self._progress.reset()
                 self.server_ready.set()
 
         def handle_typescript_version(params: dict) -> None:
@@ -435,68 +374,17 @@ class TypeScriptLanguageServer(SolidLanguageServer):
             log.info(f"TypeScript server version notification received: {params}")
             self.server_ready.set()
 
-        def work_done_progress_create(params: dict) -> dict:
-            """Handle window/workDoneProgress/create: the server is about to report async progress.
-
-            Clear the indexing-complete event so callers waiting on it will block until
-            all progress tokens finish. This is sent by typescript-language-server when
-            tsserver starts processing files (e.g. "Initializing JS/TS language features...").
-            """
-            token = str(params.get("token", ""))
-            log.debug(f"TypeScript LSP workDoneProgress/create: token={token!r}")
-            with self._progress_lock:
-                self._active_progress_tokens.add(token)
-                self._indexing_complete.clear()
-            return {}
-
-        def progress_handler(params: dict) -> None:
-            """Track $/progress begin/end to detect when all async work finishes.
-
-            typescript-language-server sends $/progress for project loading operations
-            like "Initializing JS/TS language features...". When all progress tokens
-            complete (kind='end'), _indexing_complete is set.
-            """
-            token = str(params.get("token", ""))
-            value = params.get("value", {})
-            kind = value.get("kind")
-            if kind == "begin":
-                title = value.get("title", "")
-                log.info(f"TypeScript LSP progress [{token}]: started - {title}")
-                with self._progress_lock:
-                    self._active_progress_tokens.add(token)
-                    self._indexing_complete.clear()
-            elif kind == "report":
-                pct = value.get("percentage")
-                msg = value.get("message", "")
-                pct_str = f" ({pct}%)" if pct is not None else ""
-                log.debug(f"TypeScript LSP progress [{token}]: {msg}{pct_str}")
-            elif kind == "end":
-                msg = value.get("message", "")
-                log.info(f"TypeScript LSP progress [{token}]: ended - {msg}")
-                with self._progress_lock:
-                    self._active_progress_tokens.discard(token)
-                    if not self._active_progress_tokens:
-                        self._indexing_complete.set()
-
         self.server.on_request("workspace/configuration", configuration_handler)
         self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_request("window/workDoneProgress/create", work_done_progress_create)
-        self.server.on_notification("$/progress", progress_handler)
         self.server.on_notification("$/typescriptVersion", handle_typescript_version)
 
     @override
     def _complete_startup(self) -> None:
         self._wait_for_server_ready()
 
-        # Wait for any async project loading to complete.
-        # typescript-language-server may send $/progress for "Initializing JS/TS
-        # language features…" after initialized. If no progress is sent,
-        # _indexing_complete stays SET and wait() returns immediately.
+        # wait for any project loading which typescript-language-server has reported upon being initialized
         indexing_timeout = self._get_indexing_timeout()
-        log.info("Waiting for TypeScript project indexing to complete (if async)...")
-        if self.wait_for_indexing(timeout=indexing_timeout):
-            log.info("TypeScript project indexing complete")
-        else:
+        if not self._wait_for_indexing(indexing_timeout):
             self._handle_project_indexing_timeout(indexing_timeout)
 
         self._activate_additional_workspaces()
@@ -534,19 +422,11 @@ class TypeScriptLanguageServer(SolidLanguageServer):
 
     @override
     def _signal_expect_indexing(self) -> None:
-        self.expect_indexing()
+        self._progress.expect_work()
 
     @override
     def _wait_for_additional_workspace_indexing(self) -> None:
-        timeout = self._get_indexing_timeout()
-        if self.wait_for_indexing(timeout=timeout):
-            log.info("Additional workspace indexing complete")
-        else:
-            log.warning(
-                "Additional workspace indexing did not complete within %.0fs; proceeding anyway (%s)",
-                timeout,
-                self.describe_indexing_state(),
-            )
+        self._wait_for_indexing(self._get_indexing_timeout())
 
     @override
     def _get_published_diagnostics_uri(self, request_uri: str) -> str:
@@ -565,7 +445,7 @@ class TypeScriptLanguageServer(SolidLanguageServer):
     @override
     def _pre_open_for_cross_file_references(self) -> None:
         if not self._has_waited_for_cross_file_references:
-            self.expect_indexing()
+            self._progress.expect_work()
 
     @override
     def _wait_for_cross_file_references_if_needed(self) -> None:
@@ -575,27 +455,11 @@ class TypeScriptLanguageServer(SolidLanguageServer):
 
         timeout = self._get_indexing_timeout()
         if not self._has_waited_for_cross_file_references:
-            start_grace = self._get_indexing_start_grace()
-            self._log_cross_file_indexing_wait_outcome(
-                self._wait_for_indexing_start_or_completion(timeout=timeout, start_grace=start_grace), timeout
-            )
+            self._wait_for_indexing(timeout, start_grace=self._get_indexing_start_grace())
             self._has_waited_for_cross_file_references = True
-            return
-
-        # The latch above only covers the first query; a later one can still open a file from a
-        # project tsserver has not loaded before, starting a fresh $/progress cycle to drain.
-        with self._progress_lock:
-            indexing_in_progress = bool(self._active_progress_tokens)
-        if indexing_in_progress:
-            self._log_cross_file_indexing_wait_outcome(self.wait_for_indexing(timeout=timeout), timeout)
-
-    def _log_cross_file_indexing_wait_outcome(self, completed: bool, timeout: float) -> None:
-        if completed:
-            log.info("TypeScript cross-file indexing complete")
-        else:
-            log.warning(
-                "TypeScript cross-file indexing did not complete within %.0fs; proceeding (%s)", timeout, self.describe_indexing_state()
-            )
+        elif self._progress.has_active_work():
+            # a later query can still open a file from a project tsserver has not loaded before
+            self._wait_for_indexing(timeout)
 
     @override
     def _get_preferred_definition(self, definitions: list[ls_types.Location]) -> ls_types.Location:
@@ -607,10 +471,15 @@ class TypeScriptLanguageServer(SolidLanguageServer):
 
     @override
     def stop(self, shutdown_timeout: float = 2.0) -> None:
-        with self._progress_lock:
-            self._indexing_complete.set()
-        self.server_ready.set()
+        self.interrupt_waits()
         super().stop(shutdown_timeout)
+
+    def interrupt_waits(self) -> None:
+        """
+        Ends all waits for the server's readiness and for the completion of its work.
+        """
+        self._progress.reset()
+        self.server_ready.set()
 
     def _extend_ts_document_symbols(self, document_symbols: DocumentSymbols, file_data: LSPFileBuffer) -> DocumentSymbols:
         if not document_symbols.root_symbols:

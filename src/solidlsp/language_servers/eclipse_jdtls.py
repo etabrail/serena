@@ -17,7 +17,7 @@ import threading
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path, PurePath
-from time import monotonic, sleep
+from time import sleep
 from typing import Any
 
 from overrides import override
@@ -1327,28 +1327,20 @@ class EclipseJDTLS(SolidLanguageServer):
         settings = self._create_initialize_params()["initializationOptions"]["settings"]  # type: ignore
         self.server.notify.workspace_did_change_configuration({"settings": settings})
 
-        if not self._service_ready_event.is_set():
-            log.info("Waiting for service to be ready ...")
-            service_ready_timeout = 120.0
-            deadline = monotonic() + service_ready_timeout
-            while not self._service_ready_event.wait(timeout=0.25):
-                if not self.server.is_running():
-                    raise SolidLSPException("Eclipse JDTLS process terminated before signaling ServiceReady")
-                if monotonic() >= deadline:
-                    raise SolidLSPException(
-                        f"Timed out waiting for Eclipse JDTLS ServiceReady notification after {service_ready_timeout:.0f}s"
-                    )
+        service_ready_timeout = 120.0
+        log.info("Waiting for service to be ready ...")
+        if not self._wait_for_signal(self._service_ready_event, service_ready_timeout):
+            if not self.server.is_running():
+                raise SolidLSPException("Eclipse JDTLS process terminated before signaling ServiceReady")
+            raise SolidLSPException(f"Timed out waiting for Eclipse JDTLS ServiceReady notification after {service_ready_timeout:.0f}s")
         log.info("Service is ready")
 
-        if not self._project_ready_event.is_set():
-            log.info("Waiting for project to be ready ...")
-            project_ready_timeout = 20  # Hotfix: Using timeout until we figure out why sometimes we don't get the project ready event
-            if self._project_ready_event.wait(timeout=project_ready_timeout):
-                log.info("Project is ready")
-            else:
-                log.warning("Did not receive project ready status within %d seconds; proceeding anyway", project_ready_timeout)
-        else:
+        log.info("Waiting for project to be ready ...")
+        project_ready_timeout = 20  # Hotfix: Using timeout until we figure out why sometimes we don't get the project ready event
+        if self._wait_for_signal(self._project_ready_event, project_ready_timeout):
             log.info("Project is ready")
+        else:
+            log.warning("Did not receive project ready status within %d seconds; proceeding anyway", project_ready_timeout)
 
     @override
     def _request_hover(self, file_buffer: LSPFileBuffer, line: int, column: int) -> ls_types.Hover | None:

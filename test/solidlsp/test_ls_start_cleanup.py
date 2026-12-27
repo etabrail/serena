@@ -25,6 +25,7 @@ def _make_server(is_running: bool) -> _RaisingLanguageServer:
     server.server_started = False
     server.server = MagicMock()
     server.server.is_running.return_value = is_running
+    server._progress = MagicMock()
     return server
 
 

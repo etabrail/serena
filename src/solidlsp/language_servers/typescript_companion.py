@@ -119,7 +119,7 @@ class CompanionTypeScriptServer(TypeScriptLanguageServer):
         log.info("Loading %d component files on companion TypeScript server", len(relative_file_paths))
 
         # track progress from before the first file is opened, since it may be reported immediately
-        self.expect_indexing()
+        self._progress.expect_work()
 
         # open the files
         failed_files: list[str] = []
@@ -147,9 +147,7 @@ class CompanionTypeScriptServer(TypeScriptLanguageServer):
             log.warning(message)
 
         # wait for the files to be processed
-        if self._wait_for_indexing_start_or_completion(timeout=timeout, start_grace=self._get_indexing_start_grace()):
-            log.info("Companion TypeScript server finished processing the component files")
-        else:
+        if not self._wait_for_indexing(timeout, start_grace=self._get_indexing_start_grace()):
             self._handle_project_indexing_timeout(timeout)
 
 

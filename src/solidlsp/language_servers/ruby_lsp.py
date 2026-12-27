@@ -13,7 +13,6 @@ import logging
 import os
 import shutil
 import subprocess
-import threading
 
 from overrides import override
 
@@ -59,7 +58,6 @@ class RubyLsp(SolidLanguageServer):
         super().__init__(
             config, repository_root_path, ProcessLaunchInfo(cmd=ruby_lsp_executable, cwd=repository_root_path), "ruby", solidlsp_settings
         )
-        self.analysis_complete = threading.Event()
 
         # Set timeout for ruby-lsp requests - ruby-lsp is fast
         self.set_request_timeout(30.0)  # 30 seconds for initialization and requests
@@ -382,40 +380,10 @@ class RubyLsp(SolidLanguageServer):
         def lang_status_handler(params: dict) -> None:
             log.info(f"LSP: language/status: {params}")
             if params.get("type") == "ready":
-                log.info("ruby-lsp service is ready.")
-                self.analysis_complete.set()
-
-        def progress_handler(params: dict) -> None:
-            # ruby-lsp sends progress notifications during indexing
-            log.debug(f"LSP: $/progress: {params}")
-            if "value" in params:
-                value = params["value"]
-                # Check for completion indicators
-                if value.get("kind") == "end":
-                    log.info("ruby-lsp indexing complete ($/progress end)")
-                    self.analysis_complete.set()
-                elif value.get("kind") == "begin":
-                    log.info("ruby-lsp indexing started ($/progress begin)")
-                elif "percentage" in value:
-                    percentage = value.get("percentage", 0)
-                    log.debug(f"ruby-lsp indexing progress: {percentage}%")
-            # Handle direct progress format (fallback)
-            elif "token" in params and "value" in params:
-                token = params.get("token")
-                if isinstance(token, str) and "indexing" in token.lower():
-                    value = params.get("value", {})
-                    if value.get("kind") == "end" or value.get("percentage") == 100:
-                        log.info("ruby-lsp indexing complete (token progress)")
-                        self.analysis_complete.set()
-
-        def window_work_done_progress_create(params: dict) -> dict:
-            """Handle workDoneProgress/create requests from ruby-lsp"""
-            log.debug(f"LSP: window/workDoneProgress/create: {params}")
-            return {}
+                self._progress.cancel_expected_work()
 
         self.server.on_notification("language/status", lang_status_handler)
-        self.server.on_notification("$/progress", progress_handler)
-        self.server.on_request("window/workDoneProgress/create", window_work_done_progress_create)
+        self._progress.expect_work()
 
     @override
     def _process_initialize_response(self, init_response: InitializeResult) -> None:
@@ -432,12 +400,5 @@ class RubyLsp(SolidLanguageServer):
 
     @override
     def _complete_startup(self) -> None:
-        # Wait for ruby-lsp to complete its initial indexing
-        # ruby-lsp has fast indexing
-        log.info("Waiting for ruby-lsp to complete initial indexing...")
-        if self.analysis_complete.wait(timeout=30.0):
-            log.info("ruby-lsp initial indexing complete, server ready")
-        else:
-            log.warning("Timeout waiting for ruby-lsp indexing completion, proceeding anyway")
-            # Fallback: assume indexing is complete after timeout
-            self.analysis_complete.set()
+        # wait for the initial indexing
+        self._progress.wait_until_idle(timeout=30.0)

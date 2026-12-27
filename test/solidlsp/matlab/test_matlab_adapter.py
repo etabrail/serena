@@ -913,6 +913,7 @@ def test_matlab_start_failure_stops_process_and_clears_readiness(tmp_path: pathl
     language_server._matlab_path = "matlab"
     language_server._custom_settings = SolidLSPSettings.CustomLSSettings({})
     language_server.server = server
+    language_server._progress = Mock()
     language_server.server_started = False
     language_server.server_ready = threading.Event()
     language_server._protocol_session = None
@@ -10451,7 +10452,6 @@ def test_matlab_filename_matcher_includes_uppercase_m_and_timeout_logs_warning(
     _server.is_running.return_value = False
     with (
         patch.object(MatlabLanguageServer, "_SERVER_READY_TIMEOUT_S", 10.0),
-        patch.object(MatlabLanguageServer, "_SERVER_READY_POLL_INTERVAL_S", 0.01),
         pytest.raises(SolidLSPException, match="terminated before becoming ready"),
     ):
         language_server._start_server()

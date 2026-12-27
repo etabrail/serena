@@ -77,6 +77,11 @@ Status of the `main` branch. Changes prior to the next official version change w
       synchronisation is disabled for the LSP backend
 
 * Language Servers:
+  - The work which language servers report (e.g. indexing) is now tracked once, by `WorkDoneProgressTracker` in `ls_progress.py`,
+    which every language server implementation can use to wait until its server is ready.
+    - Requests to create a progress token (`window/workDoneProgress/create`) are now answered for all language servers.
+    - Waiting for a language server ends as soon as the server stops running.
+    - `scala`: Serena no longer waits for the full `indexing_timeout` if Metals has no work to do after a file was opened.
   - The client capabilities which Serena declares to language servers are now defined once, in `initialize_params.py`.
     Language server implementations specify only deviations, and overriding `_create_base_initialize_params` is optional.
     - Serena no longer claims to support features which it does not use (e.g. semantic tokens, inlay hints or folding ranges).

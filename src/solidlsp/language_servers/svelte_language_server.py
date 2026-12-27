@@ -47,7 +47,7 @@ class SvelteTypeScriptServer(CompanionTypeScriptServer):
     @override
     def _handle_project_indexing_timeout(self, timeout: float) -> None:
         raise TimeoutError(
-            f"Svelte companion TypeScript server project indexing did not complete within {timeout:.0f}s ({self.describe_indexing_state()})"
+            f"Svelte companion TypeScript server project indexing did not complete within {timeout:.0f}s ({self._progress.describe()})"
         )
 
 
@@ -198,13 +198,9 @@ class SvelteLanguageServer(LanguageServerWithTypeScriptCompanion):
         def workspace_apply_edit_handler(_params: dict) -> dict[str, Any]:
             return {"applied": False}
 
-        def work_done_progress_create(_params: dict) -> dict:
-            return {}
-
         def do_nothing(_params: dict) -> None:
             pass
 
-        self.server.on_request("window/workDoneProgress/create", work_done_progress_create)
         self.server.on_request("workspace/applyEdit", workspace_apply_edit_handler)
         self.server.on_request("workspace/configuration", configuration_handler)
         self.server.on_request("workspace/diagnostic/refresh", do_nothing)

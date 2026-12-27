@@ -38,6 +38,7 @@ class _FakeCompositeLS(SolidLanguageServer):
         self.server_mock.is_running.return_value = True
         self.server_mock.notify = MagicMock()
         self.server = self.server_mock
+        self._progress = MagicMock()
         self._published_diagnostics = {}
         self._raw_published_diagnostics = {}
         self._published_diagnostics_generation = 0

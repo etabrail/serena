@@ -167,7 +167,6 @@ class ErlangLanguageServer(SolidLanguageServer):
         def do_nothing(params: dict) -> None:
             return
 
-        self.server.on_request("window/workDoneProgress/create", lambda _params: None)
         self.server.on_notification("$/workDoneProgress", do_nothing)
 
     @override

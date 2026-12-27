@@ -357,48 +357,9 @@ class RoslynLanguageServer(SolidLanguageServer, ABC):
             else:
                 self._project_reload_complete.set()
 
-        def handle_progress(params: dict) -> None:
-            """Handle progress notifications from the language server."""
-            token = params.get("token", "")
-            value = params.get("value", {})
-
-            # Log raw progress for debugging
-            log.debug(f"Progress notification received: {params}")
-
-            # Handle different progress notification types
-            kind = value.get("kind")
-
-            if kind == "begin":
-                title = value.get("title", "Operation in progress")
-                message = value.get("message", "")
-                percentage = value.get("percentage")
-
-                if percentage is not None:
-                    log.debug(f"Progress [{token}]: {title} - {message} ({percentage}%)")
-                else:
-                    log.info(f"Progress [{token}]: {title} - {message}")
-
-            elif kind == "report":
-                message = value.get("message", "")
-                percentage = value.get("percentage")
-
-                if percentage is not None:
-                    log.info(f"Progress [{token}]: {message} ({percentage}%)")
-                elif message:
-                    log.info(f"Progress [{token}]: {message}")
-
-            elif kind == "end":
-                message = value.get("message", "Operation completed")
-                log.info(f"Progress [{token}]: {message}")
-
         def handle_workspace_configuration(params: dict) -> list:
             """Handle workspace/configuration requests from the server."""
             return [self._get_configuration_value(item.get("section", "")) for item in params.get("items", [])]
-
-        def handle_work_done_progress_create(params: dict) -> None:
-            """Handle work done progress create requests."""
-            # Just acknowledge the request
-            return
 
         def handle_register_capability(params: dict) -> None:
             """Handle client/registerCapability requests."""
@@ -412,10 +373,8 @@ class RoslynLanguageServer(SolidLanguageServer, ABC):
 
         # Set up notification handlers
         self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", handle_progress)
         self.server.on_notification("workspace/projectInitializationComplete", handle_workspace_indexing_complete)
         self.server.on_request("workspace/configuration", handle_workspace_configuration)
-        self.server.on_request("window/workDoneProgress/create", handle_work_done_progress_create)
         self.server.on_request("client/registerCapability", handle_register_capability)
         self.server.on_request("workspace/_roslyn_projectNeedsRestore", handle_project_needs_restore)
 

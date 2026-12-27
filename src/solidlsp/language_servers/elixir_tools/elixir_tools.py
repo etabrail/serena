@@ -348,13 +348,8 @@ class ElixirTools(SolidLanguageServer):
                     self._building_project = False
                     self.server_ready.set()
 
-        def work_done_progress_create(params: Any) -> None:
-            """Handle window/workDoneProgress/create requests from Expert."""
-            return
-
         self.server.on_notification("window/logMessage", window_log_message)
         self.server.on_notification("$/progress", check_server_ready)
-        self.server.on_request("window/workDoneProgress/create", work_done_progress_create)
 
     @override
     def _complete_startup(self) -> None:
@@ -386,21 +381,9 @@ class ElixirTools(SolidLanguageServer):
         # After the first run, subsequent startups are much faster.
         ready_timeout = 300.0  # 5 minutes
         log.debug(f"Waiting up to {ready_timeout}s for Expert to compile and index...")
-        import time as _time
-
-        deadline = _time.monotonic() + ready_timeout
-        ready = False
-        while _time.monotonic() < deadline:
-            remaining = min(0.25, max(0.0, deadline - _time.monotonic()))
-            if self.server_ready.wait(timeout=remaining):
-                ready = True
-                break
-            if not self.server_started or not self.server.is_running():
-                log.warning("Expert server stopped while waiting for initial readiness")
-                break
-        if ready:
+        if self._wait_for_signal(self.server_ready, ready_timeout):
             log.debug("Expert is ready for requests")
-        elif self.server_started and self.server.is_running():
+        else:
             log.warning(f"Expert did not signal readiness within {ready_timeout}s. Proceeding with requests anyway.")
             self.server_ready.set()  # Mark as ready anyway to allow requests
 

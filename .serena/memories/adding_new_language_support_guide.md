@@ -173,9 +173,28 @@ Do not override it unless the sequence itself is unsuitable; adapt the following
 * `_process_initialize_response`: further checks of the server's response (call `super()` first).
 * `_complete_startup`: send settings and wait until the server is ready to answer requests, always with a timeout.
 
+How to wait depends on the way in which the server indicates its readiness:
+
+* The server reports its work, e.g. indexing, via `$/progress`: use `self._progress`, which tracks the work of every server.
+  Call `expect_work()` before the event which causes the server to begin and `wait_until_idle(...)` thereafter;
+  specify `start_grace` if the server may have nothing to do and `quiet_period` if it pauses between pieces of work.
+  Most servers report progress only to clients which declare `window.workDoneProgress` (see above).
+* The server sends a message of its own: set a `threading.Event` in the message's handler and wait with
+  `_wait_for_signal`, which also returns if the server stops running.
+
 ```python
 _REQUIRED_SERVER_CAPABILITIES = ("definitionProvider", "referencesProvider", "documentSymbolProvider")
 
+# if the server reports its indexing via $/progress
+@override
+def _prepare_launch(self) -> None:
+    self._progress.expect_work()
+
+@override
+def _complete_startup(self) -> None:
+    self._progress.wait_until_idle(timeout=30, start_grace=5)
+
+# if the server sends a message of its own
 @override
 def _prepare_launch(self) -> None:
     def handle_status(params: dict) -> None:
@@ -187,8 +206,8 @@ def _prepare_launch(self) -> None:
 
 @override
 def _complete_startup(self) -> None:
-    if not self._indexing_complete.wait(timeout=30):
-        log.warning("Timeout waiting for the server to index the project; proceeding anyway")
+    if not self._wait_for_signal(self._indexing_complete, timeout=30):
+        log.warning("The server did not report that it has indexed the project; proceeding anyway")
 ```
 
 Notes:

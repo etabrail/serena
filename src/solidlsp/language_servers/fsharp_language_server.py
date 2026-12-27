@@ -305,16 +305,10 @@ class FSharpLanguageServer(SolidLanguageServer):
             items = params.get("items", [])
             return [None] * len(items)
 
-        def handle_work_done_progress_create(params: dict) -> None:
-            """Handle window/workDoneProgress/create requests from the LSP server."""
-            # Just acknowledge the request - we don't need to track progress for now
-            return
-
         # Register custom handlers
         self.server.on_notification("window/logMessage", handle_window_log_message)
         self.server.on_notification("window/showMessage", handle_window_show_message)
         self.server.on_request("workspace/configuration", handle_workspace_configuration)
-        self.server.on_request("window/workDoneProgress/create", handle_work_done_progress_create)
 
         log.info("Starting FsAutoComplete F# language server process")
 

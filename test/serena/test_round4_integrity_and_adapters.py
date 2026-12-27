@@ -25,7 +25,6 @@ from solidlsp.language_servers.nixd_ls import NixLanguageServer
 from solidlsp.language_servers.pascal_server import PascalLanguageServer
 from solidlsp.language_servers.ruby_lsp import RubyLsp
 from solidlsp.language_servers.svelte_language_server import SvelteLanguageServer
-from solidlsp.language_servers.typescript_language_server import TypeScriptLanguageServer, TypeScriptServerCrashedError
 from solidlsp.language_servers.vue_language_server import VueLanguageServer
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import FilenameMatcher, LanguageServerConfig, LanguageServerId
@@ -374,7 +373,7 @@ def test_vue_stop_interrupts_warmup_sleep_and_tsconfig_lookup_respects_boundarie
     assert not t.is_alive()
 
 
-def test_svelte_mirrors_ts_js_mutations_and_ts_crash_unblocks_wait_for_indexing(tmp_path: Path) -> None:
+def test_svelte_mirrors_ts_js_mutations(tmp_path: Path) -> None:
     ts_file = tmp_path / "mod.ts"
     ts_file.write_text("export const a = 1;\n", encoding="utf-8")
 
@@ -401,16 +400,6 @@ def test_svelte_mirrors_ts_js_mutations_and_ts_crash_unblocks_wait_for_indexing(
         "$/onDidChangeTsOrJsFile",
         {"uri": ts_file.resolve().as_uri(), "changes": [{"text": "export const a = 2;\n"}]},
     )
-
-    # TypeScriptLanguageServer crash must immediately wake wait_for_indexing and raise
-    ts = object.__new__(TypeScriptLanguageServer)
-    ts._progress_lock = threading.Lock()
-    ts._active_progress_tokens = {"1"}
-    ts._indexing_complete = threading.Event()
-    ts.server_ready = threading.Event()
-    ts._crash_message = "tsserver exited abnormally: signal SIGABRT"
-    with pytest.raises(TypeScriptServerCrashedError):
-        ts.wait_for_indexing(timeout=0.01)
 
 
 def test_metals_lock_is_never_marked_stale_on_access_denied_or_unparsable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

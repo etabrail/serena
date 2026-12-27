@@ -14,9 +14,7 @@ import logging
 import os
 import pathlib
 import sys
-import threading
 import time
-from typing import Any
 
 from typing_extensions import override
 
@@ -67,8 +65,6 @@ class PyreflyLanguageServer(SolidLanguageServer):
             solidlsp_settings,
         )
         self._ensure_workspace_pyrefly_config()
-        self._indexing_complete = threading.Event()
-        self._active_progress_tokens: set[Any] = set()
 
     def _ensure_workspace_pyrefly_config(self) -> None:
         """
@@ -249,37 +245,13 @@ class PyreflyLanguageServer(SolidLanguageServer):
             }
             return [config.copy() for _ in items]
 
-        def work_done_progress_create(params: dict) -> None:
-            return
-
-        def on_progress(params: dict) -> None:
-            token = params.get("token")
-            value = params.get("value", {})
-            kind = value.get("kind")
-            if kind == "begin":
-                self._active_progress_tokens.add(token)
-                log.info("Pyrefly progress begin: %s (token=%s)", value.get("title", ""), token)
-            elif kind == "end":
-                self._active_progress_tokens.discard(token)
-                log.info("Pyrefly progress end (token=%s)", token)
-                if not self._active_progress_tokens:
-                    self._indexing_complete.set()
-
-        # setting up handlers
-        self._indexing_complete.clear()
-        self._active_progress_tokens.clear()
         self.server.on_request("workspace/configuration", workspace_configuration_handler)
-        self.server.on_request("window/workDoneProgress/create", work_done_progress_create)
-        self.server.on_notification("$/progress", on_progress)
+        self._progress.expect_work()
 
         # retry requests that pyrefly cancels while re-indexing the workspace in the background
         self._install_mutation_retry()
 
     @override
     def _complete_startup(self) -> None:
-        # wait for pyrefly to finish initial workspace indexing
-        log.info("Waiting for pyrefly to complete initial workspace indexing...")
-        if self._indexing_complete.wait(timeout=30.0):
-            log.info("Pyrefly initial indexing complete, server ready")
-        else:
-            log.warning("Timeout waiting for pyrefly indexing completion, proceeding anyway")
+        # wait for the initial indexing of the workspace
+        self._progress.wait_until_idle(timeout=30.0)

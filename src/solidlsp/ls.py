@@ -40,6 +40,7 @@ from solidlsp.initialize_params import DefaultInitializeParamsBuilder, Initializ
 from solidlsp.ls_config import FilenameMatcher, LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_process import DEFAULT_LS_REQUEST_TIMEOUT, LanguageServerInterface, StdioLanguageServer, TCPLanguageServer
+from solidlsp.ls_progress import WorkDoneProgressTracker
 from solidlsp.ls_types import UnifiedSymbolInformation
 from solidlsp.ls_utils import FileUtils, PathUtils, TextUtils
 from solidlsp.lsp_protocol_handler import lsp_types
@@ -1820,6 +1821,8 @@ class SolidLanguageServer(ABC):
         self.server.on_any_notification(self._observe_server_notification)
         self._lsp_workspace_folders: Sequence[WorkspaceFolder] | None = None
         """the workspace folders which were passed to the language server"""
+        self._progress = WorkDoneProgressTracker(self.server, type(self).__name__)
+        """the work, such as indexing, which the language server reports"""
         self._register_default_message_handlers()
 
         # create a pathspec matcher from the given patterns
@@ -3039,6 +3042,21 @@ class SolidLanguageServer(ABC):
         and waiting until the server has loaded the project.
         """
 
+    def _wait_for_signal(self, signal: threading.Event, timeout: float) -> bool:
+        """
+        Waits for a signal which is set when the server sends a particular message, unless the server stops running.
+
+        :param signal: the signal
+        :param timeout: the maximum time to wait, in seconds
+        :return: whether the signal is set
+        """
+        server_check_interval = 0.25
+        deadline = monotonic() + timeout
+        while not signal.wait(timeout=max(0.0, min(server_check_interval, deadline - monotonic()))):
+            if monotonic() >= deadline or not self.server_started or not self.server.is_running():
+                return signal.is_set()
+        return True
+
     def _register_default_message_handlers(self) -> None:
         """
         Registers handlers for the messages which servers commonly send and which require no server-specific treatment.
@@ -3051,7 +3069,6 @@ class SolidLanguageServer(ABC):
             return
 
         self.server.on_notification("window/logMessage", log_message)
-        self.server.on_notification("$/progress", do_nothing)
         # published diagnostics are processed by the notification observer
         self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
         self.server.on_request("workspace/workspaceFolders", lambda _: self._lsp_workspace_folders)
@@ -6989,6 +7006,7 @@ class SolidLanguageServer(ABC):
         """
         log.info(f"Starting language server {self.language_server.ls_id} for {self.language_server.repository_root_path}")
         self._clear_published_diagnostics_cache()
+        self._progress.reset()
         self.server_started = True
         try:
             self._start_server()

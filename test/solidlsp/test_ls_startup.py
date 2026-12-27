@@ -43,9 +43,14 @@ while True:
         send({"id": "r1", "method": "client/registerCapability", "params": {"registrations": []}})
     elif message.get("id") == "r1":
         registration_error = message.get("error")
-        send({"id": "r2", "method": "workspace/workspaceFolders"})
+        send({"id": "r2", "method": "window/workDoneProgress/create", "params": {"token": 2}})
     elif message.get("id") == "r2":
-        send({"method": "test/replies", "params": {"registrationError": registration_error, "workspaceFolders": message.get("result")}})
+        token_creation_error = message.get("error")
+        send({"id": "r3", "method": "workspace/workspaceFolders"})
+    elif message.get("id") == "r3":
+        send({"method": "test/replies", "params": {
+            "registrationError": registration_error, "tokenCreationError": token_creation_error, "workspaceFolders": message.get("result")
+        }})
     elif message.get("method") == "shutdown":
         send({"id": message["id"], "result": None})
     elif message.get("method") == "exit":
@@ -125,6 +130,7 @@ def test_start_returns_once_server_is_operational_and_handles_common_messages(tm
         assert ls.is_running()
         assert ls.client_replies == {
             "registrationError": None,
+            "tokenCreationError": None,
             "workspaceFolders": [{"uri": tmp_path.as_uri(), "name": tmp_path.name}],
         }
 

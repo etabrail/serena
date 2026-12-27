@@ -23,20 +23,23 @@ from solidlsp.language_servers.typescript_companion import CompanionPreparationE
 from solidlsp.language_servers.typescript_language_server import TypeScriptLanguageServer, TypeScriptServerCrashedError
 from solidlsp.ls import LSPFileBuffer
 from solidlsp.ls_config import LanguageServerId
+from solidlsp.ls_progress import WorkDoneProgressTracker
 from solidlsp.settings import SolidLSPSettings
+from test.solidlsp.util.fake_server import FakeLanguageServerInterface
 
 
-def _bare_ts_server(cls: type[TypeScriptLanguageServer], custom_settings: dict | None = None) -> TypeScriptLanguageServer:
+def _bare_ts_server(
+    cls: type[TypeScriptLanguageServer], custom_settings: dict | None = None, interface: FakeLanguageServerInterface | None = None
+) -> TypeScriptLanguageServer:
     """Create an instance without running __init__ (no process, no repo scan), setting only the
     state the timeout machinery touches; same technique as test_rename_didopen.py.
     """
     server = object.__new__(cls)
+    server.server = cast(Any, interface or FakeLanguageServerInterface())
     server.server_ready = threading.Event()
-    server._progress_lock = threading.Lock()
-    server._active_progress_tokens = set()
-    server._indexing_complete = threading.Event()
-    server._indexing_complete.set()  # mirrors __init__: initially no active work
+    server._progress = WorkDoneProgressTracker(server.server, cls.__name__)
     server._crash_message = None  # mirrors __init__: no crash observed yet
+    server._has_waited_for_cross_file_references = False
     server._custom_settings = SolidLSPSettings.CustomLSSettings(custom_settings)
     return server
 
@@ -54,8 +57,6 @@ class TestBaseTypeScriptTimeoutPolicy:
 
     def test_indexing_timeout_proceeds(self) -> None:
         server = _bare_ts_server(TypeScriptLanguageServer)
-        server.expect_indexing()
-        server._active_progress_tokens.add("indexing-1")
 
         server._handle_project_indexing_timeout(30.0)  # must not raise
 
@@ -90,17 +91,16 @@ class TestSvelteCompanionTimeoutPolicy:
         assert not server.server_ready.is_set()  # a strict server must not fake readiness
 
     def test_indexing_timeout_raises_with_diagnostic_state(self) -> None:
-        server = _bare_ts_server(SvelteTypeScriptServer)
-        server.expect_indexing()
-        server._active_progress_tokens.add("initializing-js-ts-features")
+        interface = FakeLanguageServerInterface()
+        server = _bare_ts_server(SvelteTypeScriptServer, interface=interface)
+        interface.begin_work("646a4e19", "Initializing JS/TS language features")
 
         with pytest.raises(TimeoutError) as exc_info:
             server._handle_project_indexing_timeout(120.0)
 
         message = str(exc_info.value)
         assert "did not complete within 120s" in message
-        assert "complete=False" in message
-        assert "initializing-js-ts-features" in message
+        assert "Initializing JS/TS language features" in message
 
     def test_companion_timeout_defaults_are_raised(self) -> None:
         server = _bare_ts_server(SvelteTypeScriptServer)
@@ -108,144 +108,90 @@ class TestSvelteCompanionTimeoutPolicy:
         assert server._get_indexing_timeout() == 120.0
 
 
-class _FakeTypeScriptTransport:
-    """In-memory replacement for the LSP transport, whose server becomes ready as soon as it is initialized."""
+class _FakeTypeScriptServerInterface(FakeLanguageServerInterface):
+    """
+    Behaves like typescript-language-server, which becomes ready shortly after it is initialized.
+    """
 
-    def __init__(self, on_initialized: Callable[["_FakeTypeScriptTransport"], None] = lambda transport: None) -> None:
+    def __init__(self, on_initialized: Callable[[FakeLanguageServerInterface], None] = lambda server: None) -> None:
         """
         :param on_initialized: the server's additional behaviour upon being initialized (e.g. reporting progress)
         """
-        self._on_initialized = on_initialized
-        self._handlers: dict[str, Callable[[Any], Any]] = {}
-        self.send = SimpleNamespace(initialize=lambda params: {"capabilities": self._CAPABILITIES})
-        self.notify = SimpleNamespace(initialized=self._handle_initialized)
 
-    _CAPABILITIES = {
-        "textDocumentSync": 2,
-        "completionProvider": {"triggerCharacters": [".", '"', "'", "/", "@", "<"], "resolveProvider": True},
-    }
+        def become_ready(server: FakeLanguageServerInterface) -> None:
+            on_initialized(server)
+            server.emit("$/typescriptVersion", {"version": "5.9.3", "source": "bundled"})
 
-    def start(self) -> None:
-        pass
-
-    def on_request(self, method: str, handler: Callable[[Any], Any]) -> None:
-        self._handlers[method] = handler
-
-    def on_notification(self, method: str, handler: Callable[[Any], Any]) -> None:
-        self._handlers[method] = handler
-
-    def emit(self, method: str, params: dict) -> None:
-        self._handlers[method](params)
-
-    def _handle_initialized(self, params: dict) -> None:
-        self._on_initialized(self)
-        self.emit("$/typescriptVersion", {"version": "5.9.3", "source": "bundled"})
+        capabilities = {
+            "textDocumentSync": 2,
+            "completionProvider": {"triggerCharacters": [".", '"', "'", "/", "@", "<"], "resolveProvider": True},
+        }
+        super().__init__({"capabilities": capabilities}, become_ready)
 
 
 class TestStartup:
     """Start-up waits for the project loading which the server reports, and only for that."""
 
     @staticmethod
-    def _server(monkeypatch: pytest.MonkeyPatch, transport: _FakeTypeScriptTransport, indexing_timeout: float) -> TypeScriptLanguageServer:
+    def _server(
+        monkeypatch: pytest.MonkeyPatch, interface: FakeLanguageServerInterface, indexing_timeout: float
+    ) -> TypeScriptLanguageServer:
         # the strict companion turns an unjustified wait into an error
-        server = _bare_ts_server(SvelteTypeScriptServer, {"indexing_timeout": indexing_timeout})
-        server.server = cast(Any, transport)
+        server = _bare_ts_server(SvelteTypeScriptServer, {"indexing_timeout": indexing_timeout}, interface)
+        server.ls_id = LanguageServerId.TYPESCRIPT
+        server.repository_root_path = "."
+        monkeypatch.setattr(server, "_clear_published_diagnostics_cache", lambda: None)
         monkeypatch.setattr(server, "_create_initialize_params", dict)
         monkeypatch.setattr(server, "_activate_additional_workspaces", lambda: None)
         return server
 
     def test_completes_when_server_reports_no_progress(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # tsserver loads a project only once a file is opened, so a fresh server has nothing to report
-        self._server(monkeypatch, _FakeTypeScriptTransport(), indexing_timeout=0.2)._start_server()
+        self._server(monkeypatch, _FakeTypeScriptServerInterface(), indexing_timeout=0.2).start()
 
     def test_restart_is_unaffected_by_indexing_interrupted_in_previous_run(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        def begin_indexing(transport: _FakeTypeScriptTransport) -> None:
-            transport.emit("$/progress", {"token": "interrupted", "value": {"kind": "begin"}})
+        is_first_run = True
 
-        server = self._server(monkeypatch, _FakeTypeScriptTransport(begin_indexing), indexing_timeout=0.2)
+        def begin_indexing_in_first_run(interface: FakeLanguageServerInterface) -> None:
+            if is_first_run:
+                interface.begin_work("interrupted")
+
+        server = self._server(monkeypatch, _FakeTypeScriptServerInterface(begin_indexing_in_first_run), indexing_timeout=0.2)
         with pytest.raises(TimeoutError):
-            server._start_server()
+            server.start()
 
-        server.server = cast(Any, _FakeTypeScriptTransport())
-        server._start_server()
+        is_first_run = False
+        server.start()
 
     def test_waits_for_progress_reported_during_startup(self, monkeypatch: pytest.MonkeyPatch) -> None:
         indexing_ended = threading.Event()
 
-        def index_in_background(transport: _FakeTypeScriptTransport) -> None:
-            transport.emit("$/progress", {"token": "loading", "value": {"kind": "begin"}})
+        def index_in_background(interface: FakeLanguageServerInterface) -> None:
+            interface.begin_work("loading")
 
             def end_indexing() -> None:
                 indexing_ended.set()
-                transport.emit("$/progress", {"token": "loading", "value": {"kind": "end"}})
+                interface.end_work("loading")
 
             threading.Timer(0.2, end_indexing).start()
 
-        self._server(monkeypatch, _FakeTypeScriptTransport(index_in_background), indexing_timeout=30.0)._start_server()
+        self._server(monkeypatch, _FakeTypeScriptServerInterface(index_in_background), indexing_timeout=30.0).start()
 
         assert indexing_ended.is_set()
 
 
-class TestWaitForIndexingStartOrCompletion:
-    def test_returns_false_when_active_progress_never_completes(self) -> None:
-        server = _bare_ts_server(TypeScriptLanguageServer)
-        server.expect_indexing()
-        server._active_progress_tokens.add("stuck-progress")
-
-        assert server._wait_for_indexing_start_or_completion(timeout=0.1, start_grace=0.0) is False
-
-    def test_treats_absent_progress_as_ready(self) -> None:
-        server = _bare_ts_server(TypeScriptLanguageServer)
-        server.expect_indexing()
-
-        assert server._wait_for_indexing_start_or_completion(timeout=30.0, start_grace=0.0) is True
-        assert server._indexing_complete.is_set()
-
-    def test_returns_immediately_when_no_indexing_expected(self) -> None:
-        # _indexing_complete is initially set; a long grace must not block in that case
-        server = _bare_ts_server(TypeScriptLanguageServer)
-
-        start = time.monotonic()
-        assert server._wait_for_indexing_start_or_completion(timeout=30.0, start_grace=30.0) is True
-        # must return via the early is_set() check, not sit out the 30s grace; the path is
-        # pure in-memory, so a 10s bound cannot flake on a slow runner
-        assert time.monotonic() - start < 10.0
-
-    def test_returns_true_when_progress_completes(self) -> None:
-        server = _bare_ts_server(TypeScriptLanguageServer)
-        server.expect_indexing()
-        server._active_progress_tokens.add("indexing-1")
-
-        def finish_indexing() -> None:
-            with server._progress_lock:
-                server._active_progress_tokens.clear()
-            server._indexing_complete.set()
-
-        timer = threading.Timer(0.05, finish_indexing)
-        timer.start()
-        try:
-            # both timer orderings pass: an early fire takes the absent-progress branch,
-            # which sets the event itself, while a late fire wakes Event.wait; ordering
-            # cannot flake this test. It fails only if the spawned thread does not run
-            # within the 30s ceiling, which means the runner is hung.
-            assert server._wait_for_indexing_start_or_completion(timeout=30.0, start_grace=0.0) is True
-        finally:
-            timer.cancel()
-
-
 class TestTsserverCrashDetection:
     """oraios/serena#1814: typescript-language-server sends a $/progress "end" for the
-    in-flight token as part of tearing its connection down after tsserver dies, which
-    _wait_for_indexing_start_or_completion previously could not distinguish from a real
-    completion: find_referencing_symbols returned {} with isError: false instead of
-    surfacing the crash. window/logMessage does carry the crash independently; these
-    tests drive the exact begin/crash-log/end sequence from the reporter's log and pin
-    that every wait path now raises instead of reporting silent success.
+    in-flight token as part of tearing its connection down after tsserver dies, which does not
+    differ from a real completion. window/logMessage carries the crash independently; these
+    tests pin that a cross-file query raises instead of returning an empty result as if it were
+    complete, irrespective of when the crash occurs.
     """
 
+    _CRASH_LOG_MESSAGE = {"type": 1, "message": "[lspserver] [tsclient] [tsserver] Exited. Code: null. Signal: SIGABRT"}
+
     def test_tsserver_exit_message_matches_sigabrt_line(self) -> None:
-        msg = {"type": 1, "message": "[lspserver] [tsclient] [tsserver] Exited. Code: null. Signal: SIGABRT"}
-        assert TypeScriptLanguageServer._tsserver_exit_message(msg) == msg["message"]
+        assert TypeScriptLanguageServer._tsserver_exit_message(self._CRASH_LOG_MESSAGE) == self._CRASH_LOG_MESSAGE["message"]
 
     def test_tsserver_exit_message_ignores_non_error_type(self) -> None:
         # type 3 (Info) is what a clean shutdown/log line would carry, not type 1 (Error)
@@ -256,165 +202,94 @@ class TestTsserverCrashDetection:
         msg = {"type": 1, "message": "Some other tsserver error unrelated to process exit"}
         assert TypeScriptLanguageServer._tsserver_exit_message(msg) is None
 
-    def test_raise_if_crashed_is_a_noop_when_no_crash_observed(self) -> None:
-        server = _bare_ts_server(TypeScriptLanguageServer)
-        server._raise_if_crashed()  # must not raise
+    @staticmethod
+    def _launched_server(interface: FakeLanguageServerInterface) -> TypeScriptLanguageServer:
+        server = _bare_ts_server(TypeScriptLanguageServer, {"indexing_start_grace": 0.05}, interface)
+        server._prepare_launch()
+        return server
 
-    def test_raise_if_crashed_raises_with_recorded_message(self) -> None:
-        server = _bare_ts_server(TypeScriptLanguageServer)
-        server._crash_message = "tsserver exited abnormally: [tsserver] Exited. Code: null. Signal: SIGABRT"
+    @pytest.mark.parametrize("has_begun_indexing", [True, False])
+    def test_crash_before_first_query_is_reported(self, has_begun_indexing: bool) -> None:
+        interface = FakeLanguageServerInterface()
+        server = self._launched_server(interface)
 
+        server._pre_open_for_cross_file_references()
+        if has_begun_indexing:
+            interface.begin_work("646a4e19")
+        interface.emit("window/logMessage", self._CRASH_LOG_MESSAGE)
+        if has_begun_indexing:
+            interface.end_work("646a4e19")
+
+        for _ in range(2):  # the crash must be reported to every query, not only to the first one
+            with pytest.raises(TypeScriptServerCrashedError, match="SIGABRT"):
+                server._wait_for_cross_file_references_if_needed()
+
+    def test_crash_during_indexing_ends_wait(self) -> None:
+        interface = FakeLanguageServerInterface()
+        server = self._launched_server(interface)
+        server._pre_open_for_cross_file_references()
+        interface.begin_work("646a4e19")
+
+        threading.Timer(0.1, lambda: interface.emit("window/logMessage", self._CRASH_LOG_MESSAGE)).start()
+
+        start = time.monotonic()
         with pytest.raises(TypeScriptServerCrashedError, match="SIGABRT"):
-            server._raise_if_crashed()
+            server._wait_for_cross_file_references_if_needed()
+        assert time.monotonic() - start < TypeScriptLanguageServer.INDEXING_PROGRESS_TIMEOUT / 2
 
-    def test_wait_for_indexing_raises_when_progress_end_follows_a_crash(self) -> None:
-        """Drives the reporter's exact sequence: $/progress begin, the SIGABRT window/logMessage,
-        then $/progress end (teardown), the same "end" that previously read as success.
-        """
-        server = _bare_ts_server(TypeScriptLanguageServer)
-        server.expect_indexing()
-        server._active_progress_tokens.add("646a4e19")
+    def test_crash_after_first_query_is_reported(self) -> None:
+        interface = FakeLanguageServerInterface()
+        server = self._launched_server(interface)
+        server._wait_for_cross_file_references_if_needed()
 
-        # window/logMessage handler's effect: record the crash independently of progress state
-        server._crash_message = "tsserver exited abnormally: [tsserver] Exited. Code: null. Signal: SIGABRT"
-        # $/progress end (teardown): drains the token and sets indexing_complete, exactly as a
-        # real completion would
-        server._active_progress_tokens.discard("646a4e19")
-        server._indexing_complete.set()
-
-        with pytest.raises(TypeScriptServerCrashedError, match="SIGABRT"):
-            server.wait_for_indexing(timeout=1.0)
-
-    def test_wait_for_indexing_returns_true_on_clean_completion(self) -> None:
-        """Same $/progress begin/end shape as the crash test, without a crash message: must still
-        return True, not regress the ordinary success path.
-        """
-        server = _bare_ts_server(TypeScriptLanguageServer)
-        server.expect_indexing()
-        server._active_progress_tokens.add("646a4e19")
-        server._active_progress_tokens.discard("646a4e19")
-        server._indexing_complete.set()
-
-        assert server.wait_for_indexing(timeout=1.0) is True
-
-    def test_wait_for_indexing_start_or_completion_raises_via_early_is_set_branch(self) -> None:
-        """Covers the early "if self._indexing_complete.is_set(): return True" branch, which is
-        reached (not the tail wait_for_indexing() call) when begin+crash+end all land before the
-        first poll iteration observes an active token.
-        """
-        server = _bare_ts_server(TypeScriptLanguageServer)
-        server.expect_indexing()
-        server._crash_message = "tsserver exited abnormally: [tsserver] Exited. Code: null. Signal: SIGABRT"
-        server._indexing_complete.set()  # progress already drained by the time we start waiting
-
-        with pytest.raises(TypeScriptServerCrashedError, match="SIGABRT"):
-            server._wait_for_indexing_start_or_completion(timeout=1.0, start_grace=1.0)
-
-    def test_wait_for_indexing_start_or_completion_raises_via_absent_progress_branch(self) -> None:
-        """Covers the "treat absent progress as ready" branch: no active token observed within the
-        start grace, but a crash was already recorded.
-        """
-        server = _bare_ts_server(TypeScriptLanguageServer)
-        server.expect_indexing()
-        server._crash_message = "tsserver exited abnormally: [tsserver] Exited. Code: null. Signal: SIGABRT"
-
-        with pytest.raises(TypeScriptServerCrashedError, match="SIGABRT"):
-            server._wait_for_indexing_start_or_completion(timeout=1.0, start_grace=0.05)
-
-    def test_wait_for_cross_file_references_propagates_the_crash(self) -> None:
-        """The actual call path find_referencing_symbols drives (ls.py's SymbolLocationRequest.execute
-        calls this with no surrounding try/except) must raise, not silently log "indexing complete"
-        and let the caller receive an empty result.
-        """
-        server = _bare_ts_server(TypeScriptLanguageServer)
-        server._has_waited_for_cross_file_references = False
-        server.expect_indexing()
-        server._crash_message = "tsserver exited abnormally: [tsserver] Exited. Code: null. Signal: SIGABRT"
+        interface.emit("window/logMessage", self._CRASH_LOG_MESSAGE)
 
         with pytest.raises(TypeScriptServerCrashedError, match="SIGABRT"):
             server._wait_for_cross_file_references_if_needed()
 
-        # the crash must be reported, not swallowed into a false "we've already waited" state
-        assert server._has_waited_for_cross_file_references is False
 
-    def test_wait_for_cross_file_references_raises_after_the_latch_when_a_crash_was_observed(self) -> None:
-        """A crash observed after the first query has latched _has_waited_for_cross_file_references
-        must still surface on the next query. The latch skips the wait, and the wait is the only
-        place that checks _crash_message, so without a check here tsserver's teardown $/progress
-        "end" leaves nothing to raise and find_referencing_symbols returns {} with isError false.
-        """
-        server = _bare_ts_server(TypeScriptLanguageServer)
-        server._has_waited_for_cross_file_references = True
-        server._crash_message = "tsserver exited abnormally: [tsserver] Exited. Code: null. Signal: SIGKILL"
-
-        with pytest.raises(TypeScriptServerCrashedError, match="SIGKILL"):
-            server._wait_for_cross_file_references_if_needed()
-
-
-class TestWaitForCrossFileReferencesUsesConfiguredGrace:
-    """The actual find-references call path (not just the helper in isolation) must honor
-    indexing_start_grace: this is the mechanism behind oraios/serena#1586, where a large
-    project's tsserver takes longer than the (previously hardcoded, unconfigurable) grace to
-    even start reporting progress, so the first cross-file reference query silently races a
-    still-loading project and returns incomplete results.
+class TestWaitForCrossFileReferences:
+    """A large project's tsserver can take longer than the default grace to even start reporting
+    progress, such that the first cross-file reference query races a still-loading project and
+    returns incomplete results; indexing_start_grace addresses this (oraios/serena#1586).
     """
 
-    def test_configured_grace_bounds_the_real_call_path(self) -> None:
+    def test_configured_grace_bounds_first_wait_only(self) -> None:
         server = _bare_ts_server(TypeScriptLanguageServer, {"indexing_start_grace": 0.05})
-        server._has_waited_for_cross_file_references = False
-        server.expect_indexing()  # mirrors _pre_open_for_cross_file_references having already run
 
-        start = time.monotonic()
-        server._wait_for_cross_file_references_if_needed()
-        elapsed = time.monotonic() - start
+        for _ in range(2):
+            server._pre_open_for_cross_file_references()
+            start = time.monotonic()
+            server._wait_for_cross_file_references_if_needed()
+            # bounded by the configured 0.05s grace, not the 5.0s default
+            assert time.monotonic() - start < 1.0
 
-        assert server._has_waited_for_cross_file_references is True
-        # bounded by the configured 0.05s grace, not the 5.0s default (let alone the old 2.0s one)
-        assert elapsed < 1.0
-
-    def test_second_call_is_a_noop_regardless_of_grace(self) -> None:
-        server = _bare_ts_server(TypeScriptLanguageServer, {"indexing_start_grace": 0.05})
-        server._has_waited_for_cross_file_references = True
-
-        start = time.monotonic()
-        server._wait_for_cross_file_references_if_needed()
-        assert time.monotonic() - start < 0.1
-
-    def test_second_call_drains_a_progress_token_already_in_flight(self) -> None:
+    def test_later_query_waits_for_newly_loaded_project(self) -> None:
         """oraios/serena#1937: a later cross-file query can open a file from a project tsserver
-        has not loaded yet (e.g. a monorepo package), starting a fresh $/progress cycle. The
-        once-only latch must not let that query return while the fresh token is still active.
+        has not loaded yet (e.g. a monorepo package), which must be awaited as well.
         """
-        server = _bare_ts_server(TypeScriptLanguageServer, {"indexing_start_grace": 0.05})
-        server._has_waited_for_cross_file_references = True
-        server._active_progress_tokens.add("tsserver/project-b-load")
-        server._indexing_complete.clear()
-
-        def _drain_shortly() -> None:
-            time.sleep(0.2)
-            with server._progress_lock:
-                server._active_progress_tokens.discard("tsserver/project-b-load")
-                server._indexing_complete.set()
-
-        threading.Thread(target=_drain_shortly, daemon=True).start()
-
-        start = time.monotonic()
+        interface = FakeLanguageServerInterface()
+        server = _bare_ts_server(TypeScriptLanguageServer, interface=interface)
         server._wait_for_cross_file_references_if_needed()
-        elapsed = time.monotonic() - start
+        interface.begin_work("tsserver/project-b-load")
+        loading_ended = threading.Event()
 
-        # proves the wait actually blocked for the still-active token, not a fast no-op return
-        assert elapsed >= 0.15
-        assert server._active_progress_tokens == set()
+        def end_loading() -> None:
+            loading_ended.set()
+            interface.end_work("tsserver/project-b-load")
 
-    def test_second_call_proceeds_on_timeout_while_a_token_never_drains(self) -> None:
-        server = _bare_ts_server(TypeScriptLanguageServer, {"indexing_timeout": 0.05})
-        server._has_waited_for_cross_file_references = True
-        server._active_progress_tokens.add("tsserver/project-b-load")
-        server._indexing_complete.clear()
+        threading.Timer(0.2, end_loading).start()
+        server._wait_for_cross_file_references_if_needed()
 
-        server._wait_for_cross_file_references_if_needed()  # must log and return, not raise or hang
+        assert loading_ended.is_set()
 
-        assert server._active_progress_tokens == {"tsserver/project-b-load"}
+    def test_query_proceeds_if_indexing_does_not_end(self) -> None:
+        interface = FakeLanguageServerInterface()
+        server = _bare_ts_server(TypeScriptLanguageServer, {"indexing_timeout": 0.05}, interface)
+        interface.begin_work("tsserver/project-b-load")
+
+        for _ in range(2):
+            server._wait_for_cross_file_references_if_needed()  # must log and return, not raise or hang
 
 
 class _UnstartedSvelteCompanion(SvelteTypeScriptServer):
@@ -430,10 +305,9 @@ class _UnstartedSvelteCompanion(SvelteTypeScriptServer):
         :param reports_endless_progress: whether opening a file starts indexing which never completes
         :param open_error: the error with which opening a file fails, if any
         """
+        self._interface = FakeLanguageServerInterface()
         self.server_ready = threading.Event()
-        self._progress_lock = threading.Lock()
-        self._active_progress_tokens = set()
-        self._indexing_complete = threading.Event()
+        self._progress = WorkDoneProgressTracker(cast(Any, self._interface), type(self).__name__)
         self._crash_message = None
         # a conflicting value for the TypeScript server, over which the Svelte server's setting takes precedence
         self._custom_settings = SolidLSPSettings.CustomLSSettings({"indexing_timeout": 999.0, "indexing_start_grace": 0.01})
@@ -447,11 +321,10 @@ class _UnstartedSvelteCompanion(SvelteTypeScriptServer):
         if self._open_error is not None:
             raise self._open_error
         self.opened_files.append(relative_file_path)
-        with self._progress_lock:
-            if self._reports_endless_progress:
-                self._active_progress_tokens.add("stuck-progress")
-            elif self._reports_progress:
-                self._indexing_complete.set()
+        if self._reports_progress:
+            self._interface.begin_work("indexing", "Indexing")
+            if not self._reports_endless_progress:
+                self._interface.end_work("indexing")
         yield cast(LSPFileBuffer, SimpleNamespace(ref_count=1))
 
 
@@ -472,7 +345,7 @@ class TestSvelteComponentLoading:
         (tmp_path / "App.svelte").touch()
         server = self._svelte_server(_UnstartedSvelteCompanion(reports_endless_progress=True), tmp_path)
 
-        with pytest.raises(TimeoutError, match="did not complete within 0s .*stuck-progress"):
+        with pytest.raises(TimeoutError, match="did not complete within 0s .*Indexing"):
             server._load_component_files(must_load_all=True)
 
     def test_waits_for_start_of_indexing_as_configured(self, tmp_path: Path) -> None:

@@ -114,13 +114,9 @@ class AstroLanguageServer(LanguageServerWithTypeScriptCompanion):
         def workspace_apply_edit_handler(_params: dict) -> dict[str, Any]:
             return {"applied": False}
 
-        def work_done_progress_create(_params: dict) -> dict:
-            return {}
-
         def do_nothing(_params: dict) -> None:
             pass
 
-        self.server.on_request("window/workDoneProgress/create", work_done_progress_create)
         self.server.on_request("workspace/applyEdit", workspace_apply_edit_handler)
         self.server.on_request("workspace/configuration", configuration_handler)
         self.server.on_request("workspace/diagnostic/refresh", do_nothing)

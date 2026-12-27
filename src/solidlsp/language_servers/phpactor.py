@@ -7,13 +7,11 @@ import hashlib
 import logging
 import re
 import shutil
-import threading
 
 from overrides import override
 
 from solidlsp.language_servers.release import LanguageServerDependencyProviderRelease, Release, ReleaseAsset
 from solidlsp.ls import LanguageServerDependencyProvider
-from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import PlatformId
 from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult
@@ -103,15 +101,6 @@ class PhpactorServer(PhpLanguageServer):
         def _create_launch_command(self, core_path: str) -> list[str]:
             return ["php", core_path, "language-server"]
 
-    def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        super().__init__(config, repository_root_path, solidlsp_settings)
-
-        # tracking the workspace indexing that Phpactor reports as work-done progress
-        self._progress_lock = threading.Lock()
-        self._active_progress_tokens: set[str] = set()
-        self._indexing_started = threading.Event()
-        self._indexing_complete = threading.Event()
-
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
 
@@ -168,27 +157,6 @@ class PhpactorServer(PhpLanguageServer):
             "initializationOptions": initialization_options,
         }
 
-    def _on_progress(self, params: dict) -> None:
-        """Track the work-done progress tokens Phpactor reports, the workspace index among them.
-
-        :param params: the `$/progress` notification's `ProgressParams`
-        """
-        token = str(params.get("token", ""))
-        value = params.get("value") or {}
-        kind = value.get("kind")
-        if kind == "begin":
-            with self._progress_lock:
-                self._active_progress_tokens.add(token)
-                self._indexing_complete.clear()
-            self._indexing_started.set()
-            log.info(f"Phpactor progress [{token}] started: {value.get('title')}")
-        elif kind == "end":
-            with self._progress_lock:
-                self._active_progress_tokens.discard(token)
-                if not self._active_progress_tokens:
-                    self._indexing_complete.set()
-            log.info(f"Phpactor progress [{token}] ended: {value.get('message')}")
-
     @override
     def _wait_for_cross_file_references_if_needed(self) -> None:
         if self._has_waited_for_cross_file_references:
@@ -197,26 +165,14 @@ class PhpactorServer(PhpLanguageServer):
         # Phpactor answers reference queries from its index and reconciles the open documents with
         # it first, so a query issued before the initial index has been written returns nothing at
         # all -- and its dirty-document tracker even raises if the index directory is still absent.
-        # Wait for the indexing progress Phpactor reports rather than for a fixed period.
         timeout = float(self._custom_settings.get("indexing_timeout", self.INDEXING_TIMEOUT))
         start_grace = float(self._custom_settings.get("indexing_start_grace", self.INDEXING_START_GRACE))
-        if not self._indexing_started.wait(timeout=start_grace):
-            log.warning(f"Phpactor reported no indexing progress within {start_grace:.0f}s; proceeding")
-        elif not self._indexing_complete.wait(timeout=timeout):
-            with self._progress_lock:
-                outstanding = ", ".join(sorted(self._active_progress_tokens)) or "<none>"
-            log.warning(f"Phpactor indexing did not complete within {timeout:.0f}s; proceeding (outstanding tokens: {outstanding})")
-        else:
-            log.info("Phpactor indexing complete")
+        self._progress.wait_until_idle(timeout, start_grace=start_grace)
         self._has_waited_for_cross_file_references = True
 
     @override
     def _prepare_launch(self) -> None:
-        def do_nothing(params: dict) -> None:
-            return
-
-        self.server.on_request("window/workDoneProgress/create", do_nothing)
-        self.server.on_notification("$/progress", self._on_progress)
+        self._progress.expect_work()
 
     @override
     def _process_initialize_response(self, init_response: InitializeResult) -> None:
