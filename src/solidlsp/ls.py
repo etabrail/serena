@@ -58,6 +58,7 @@ from solidlsp.lsp_protocol_handler.lsp_types import (
     SymbolInformation,
     SymbolKind,
     TypeHierarchyItem,
+    WorkspaceFolder,
 )
 from solidlsp.lsp_protocol_handler.server import (
     LSPError,
@@ -1817,6 +1818,8 @@ class SolidLanguageServer(ABC):
         the low-level language server interface
         """
         self.server.on_any_notification(self._observe_server_notification)
+        self._lsp_workspace_folders: Sequence[WorkspaceFolder] | None = None
+        """the workspace folders which were passed to the language server"""
         self._register_default_message_handlers()
 
         # create a pathspec matcher from the given patterns
@@ -3038,7 +3041,7 @@ class SolidLanguageServer(ABC):
 
     def _register_default_message_handlers(self) -> None:
         """
-        Registers handlers for the notifications which servers commonly send and which require no server-specific treatment.
+        Registers handlers for the messages which servers commonly send and which require no server-specific treatment.
         """
 
         def log_message(params: dict) -> None:
@@ -3051,6 +3054,7 @@ class SolidLanguageServer(ABC):
         self.server.on_notification("$/progress", do_nothing)
         # published diagnostics are processed by the notification observer
         self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
+        self.server.on_request("workspace/workspaceFolders", lambda _: self._lsp_workspace_folders)
 
     def _get_language_id_for_file(self, relative_file_path: str) -> str:
         """
@@ -7040,11 +7044,10 @@ class SolidLanguageServer(ABC):
     def _create_initialize_params_builder(self) -> InitializeParamsBuilder:
         return DefaultInitializeParamsBuilder(self)
 
-    @abstractmethod
-    def _create_base_initialize_params(self) -> dict | InitializeParams:
+    def _create_base_initialize_params(self) -> dict:
         """
-        Subclasses should override this method to provide server-specific InitializeParams settings,
-        which provide the basis for the InitializeParams object sent to the language server during initialization.
+        Subclasses should override this method if the language server requires specific settings in the InitializeParams
+        object which is sent to it during initialization, e.g. `initializationOptions`.
 
         The returned dictionary is passed to the builder constructed by _create_initialize_params_builder()
         in order to create the final InitializeParams object.
@@ -7056,10 +7059,15 @@ class SolidLanguageServer(ABC):
         - rootPath
         - rootUri
         - clientInfo
+        - locale
         - workspaceFolders
+
+        It also provides the default client capabilities. Hence `capabilities` shall contain only the entries in which
+        the server requires values that differ from the defaults; they take precedence over the defaults at every level.
 
         :return: the base InitializeParams settings
         """
+        return {}
 
     def _create_initialize_params(self) -> InitializeParams:
         """
@@ -7067,6 +7075,8 @@ class SolidLanguageServer(ABC):
         """
         params = self._create_initialize_params_builder().with_base_options(self._create_base_initialize_params()).build()
         self._register_content_modified_retry_methods(params)
+
+        self._lsp_workspace_folders = params.get("workspaceFolders")
         return params
 
     def _get_cached_raw_published_diagnostics(self, uri: str) -> list[dict[str, Any]] | None:

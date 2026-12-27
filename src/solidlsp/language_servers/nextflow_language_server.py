@@ -198,25 +198,9 @@ class NextflowLanguageServer(SolidLanguageServer):
         return {
             "capabilities": {
                 "textDocument": {
-                    "synchronization": {"dynamicRegistration": True, "didSave": True},
-                    "completion": {"dynamicRegistration": True, "completionItem": {"snippetSupport": False}},
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "definition": {"dynamicRegistration": True, "linkSupport": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                        "hierarchicalDocumentSymbolSupport": True,
-                    },
-                    "documentLink": {"dynamicRegistration": True},
-                    "callHierarchy": {"dynamicRegistration": True},
-                    "rename": {"dynamicRegistration": True, "prepareSupport": True},
+                    "completion": {"completionItem": {"snippetSupport": False}},
+                    "definition": {"linkSupport": True},
                     "publishDiagnostics": {"relatedInformation": True},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "symbol": {"dynamicRegistration": True, "symbolKind": {"valueSet": list(range(1, 27))}},
                 },
                 "window": {"workDoneProgress": True},
             },

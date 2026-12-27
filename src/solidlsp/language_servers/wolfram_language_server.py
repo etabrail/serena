@@ -50,20 +50,7 @@ class WolframLanguageServer(SolidLanguageServer):
 
     def _create_base_initialize_params(self) -> dict:
         return {
-            "capabilities": {
-                "workspace": {"workspaceFolders": True},
-                "textDocument": {
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "formatting": {"dynamicRegistration": True},
-                    "publishDiagnostics": {"relatedInformation": True},
-                },
-            },
+            "capabilities": {"textDocument": {"publishDiagnostics": {"relatedInformation": True}}},
         }
 
 

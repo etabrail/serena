@@ -65,35 +65,9 @@ class QmlLanguageServer(SolidLanguageServer):
         ``processId``, ``rootPath``, ``rootUri`` and ``workspaceFolders`` are populated by the
         default ``InitializeParamsBuilder`` and must not be set here.
         """
-        initialize_params = {
-            "locale": "en",
+        return {
             "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "definition": {"dynamicRegistration": True, "linkSupport": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "completion": {
-                        "dynamicRegistration": True,
-                        "completionItem": {
-                            "snippetSupport": True,
-                            "documentationFormat": ["markdown", "plaintext"],
-                        },
-                    },
-                    "hover": {
-                        "dynamicRegistration": True,
-                        "contentFormat": ["markdown", "plaintext"],
-                    },
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "configuration": True,
-                },
+                "textDocument": {"definition": {"linkSupport": True}},
+                "workspace": {"configuration": True},
             },
         }
-        return initialize_params

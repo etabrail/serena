@@ -508,46 +508,13 @@ def test_is_matlab_available_uses_server_discovery_and_requires_script_file(monk
     assert _is_matlab_available() is False
 
 
-def test_workspace_folders_request_returns_indexed_and_additional_roots(tmp_path) -> None:
-    root = tmp_path / "repo"
-    src = root / "matlab" / "src"
-    config = root / "matlab" / "config"
-    config.mkdir(parents=True)
-    src.mkdir(parents=True)
-
-    server = Mock()
-    server.send.initialize.return_value = {"capabilities": _valid_protocol_capabilities()}
-    request_handlers = {}
-    server.on_request.side_effect = lambda method, handler: request_handlers.__setitem__(method, handler)
-
-    language_server = object.__new__(MatlabLanguageServer)
-    language_server.repository_root_path = str(root)
-    language_server._abs_workspace_folders_all = [str(root), str(src), str(config)]
-    language_server._matlab_path = "matlab"
-    language_server._custom_settings = SolidLSPSettings.CustomLSSettings({})
-    language_server.server = server
-    language_server.server_ready = threading.Event()
-    language_server.server_ready.set()
-    language_server._protocol_session = None
-    language_server._has_waited_for_cross_file_references = False
-    language_server._create_initialize_params = Mock(return_value={})
-
-    language_server._start_server()
-
-    assert request_handlers["workspace/workspaceFolders"]({}) == [
-        {"uri": root.as_uri(), "name": root.name},
-        {"uri": src.as_uri(), "name": src.name},
-        {"uri": config.as_uri(), "name": config.name},
-    ]
-
-
 def test_matlab_client_capabilities_declare_pull_diagnostics() -> None:
     language_server = object.__new__(MatlabLanguageServer)
 
     initialize_params = language_server._create_base_initialize_params()
     diagnostic_cap = initialize_params["capabilities"]["textDocument"]["diagnostic"]
 
-    assert diagnostic_cap == {"dynamicRegistration": False, "relatedDocumentSupport": False}
+    assert diagnostic_cap == {"dynamicRegistration": False}
 
 
 def _make_diagnostics_test_server(authoritative: bool, *, mock_filter: bool = True) -> tuple[MatlabLanguageServer, Mock, Mock]:
@@ -711,12 +678,10 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
     language_server = object.__new__(MatlabLanguageServer)
 
     initialize_params = language_server._create_base_initialize_params()
-    text_doc_caps = initialize_params["capabilities"]["textDocument"]
     workspace_caps = initialize_params["capabilities"]["workspace"]
     general_caps = initialize_params["capabilities"]["general"]
     experimental_caps = initialize_params["capabilities"]["experimental"]
 
-    assert text_doc_caps["implementation"] == {"dynamicRegistration": True}
     assert workspace_caps["configuration"] is True
     assert workspace_caps["didChangeWatchedFiles"] == {"dynamicRegistration": True}
     assert workspace_caps["workspaceEdit"] == {

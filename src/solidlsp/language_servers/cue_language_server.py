@@ -100,37 +100,21 @@ class CueLanguageServer(SolidLanguageServer):
 
     def _create_base_initialize_params(self) -> dict:
         """Returns the init params for ``cue lsp``."""
-        result = {
+        return {
             "capabilities": {
                 "workspace": {
                     "applyEdit": True,
                     "workspaceEdit": {"documentChanges": True},
-                    "symbol": {"symbolKind": {"valueSet": list(range(1, 27))}},
-                    "workspaceFolders": True,
                     "configuration": True,
                 },
                 "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
                     "publishDiagnostics": {"relatedInformation": True, "tagSupport": {"valueSet": [1, 2]}},
-                    "definition": {"linkSupport": True, "dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "hover": {"contentFormat": ["markdown", "plaintext"], "dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "completion": {
-                        "dynamicRegistration": True,
-                        "completionItem": {"snippetSupport": False, "documentationFormat": ["markdown", "plaintext"]},
-                    },
+                    "definition": {"linkSupport": True},
+                    "completion": {"completionItem": {"snippetSupport": False}},
                 },
-                "general": {"positionEncodings": ["utf-16"]},
             },
             "initializationOptions": {},
-            "trace": "off",
         }
-        return result
 
     @override
     def _prepare_launch(self) -> None:

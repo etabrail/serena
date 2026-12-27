@@ -47,30 +47,6 @@ class MslLanguageServer(SolidLanguageServer):
         )
         self.server_ready = threading.Event()
 
-    def _create_base_initialize_params(self) -> dict:
-        """Returns the initialize params for the mSL Language Server."""
-        initialize_params = {
-            "locale": "en",
-            "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "references": {"dynamicRegistration": True},
-                    "definition": {"dynamicRegistration": True},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "symbol": {"dynamicRegistration": True},
-                },
-            },
-        }
-        return initialize_params
-
     @override
     def _prepare_launch(self) -> None:
         def window_log_message(msg: dict) -> None:

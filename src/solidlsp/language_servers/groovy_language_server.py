@@ -259,23 +259,7 @@ class GroovyLanguageServer(SolidLanguageServer):
         """
         Returns the initialize params for the Groovy Language Server.
         """
-        initialize_params = {
-            "capabilities": {
-                "textDocument": {
-                    "synchronization": {"dynamicRegistration": True, "didSave": True},
-                    "completion": {"dynamicRegistration": True},
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {"dynamicRegistration": True},
-                    "workspaceSymbol": {"dynamicRegistration": True},
-                    "signatureHelp": {"dynamicRegistration": True},
-                    "rename": {"dynamicRegistration": True},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                },
-            },
+        return {
             "initializationOptions": {
                 "settings": {
                     "groovy": {
@@ -286,4 +270,3 @@ class GroovyLanguageServer(SolidLanguageServer):
                 },
             },
         }
-        return initialize_params

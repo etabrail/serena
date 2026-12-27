@@ -115,21 +115,7 @@ class Gopls(SolidLanguageServer):
         """
         Returns the initialize params for the Go Language Server.
         """
-        initialize_params: dict = {
-            "locale": "en",
-            "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "definition": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                },
-                "workspace": {"workspaceFolders": True, "didChangeConfiguration": {"dynamicRegistration": True}},
-            },
-        }
+        initialize_params: dict = {}
 
         # Apply gopls-specific settings via initializationOptions
         # Serena applies gopls settings at initialization time via initializationOptions

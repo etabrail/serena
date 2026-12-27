@@ -475,8 +475,7 @@ class ALLanguageServer(SolidLanguageServer):
         """
         Returns the initialize params for the AL Language Server.
         """
-        # AL requires extensive capabilities based on VS Code trace
-        initialize_params = {
+        return {
             "capabilities": {
                 "workspace": {
                     "applyEdit": True,
@@ -488,48 +487,13 @@ class ALLanguageServer(SolidLanguageServer):
                     },
                     "configuration": True,
                     "didChangeWatchedFiles": {"dynamicRegistration": True},
-                    "symbol": {"dynamicRegistration": True, "symbolKind": {"valueSet": list(range(1, 27))}},
                     "executeCommand": {"dynamicRegistration": True},
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "workspaceFolders": True,
                 },
-                "textDocument": {
-                    "synchronization": {"dynamicRegistration": True, "willSave": True, "willSaveWaitUntil": True, "didSave": True},
-                    "completion": {
-                        "dynamicRegistration": True,
-                        "contextSupport": True,
-                        "completionItem": {
-                            "snippetSupport": True,
-                            "commitCharactersSupport": True,
-                            "documentationFormat": ["markdown", "plaintext"],
-                            "deprecatedSupport": True,
-                            "preselectSupport": True,
-                        },
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "definition": {"dynamicRegistration": True, "linkSupport": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentHighlight": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                        "hierarchicalDocumentSymbolSupport": True,
-                    },
-                    "codeAction": {"dynamicRegistration": True},
-                    "formatting": {"dynamicRegistration": True},
-                    "rangeFormatting": {"dynamicRegistration": True},
-                    "rename": {"dynamicRegistration": True, "prepareSupport": True},
-                },
-                "window": {
-                    "showMessage": {"messageActionItem": {"additionalPropertiesSupport": True}},
-                    "showDocument": {"support": True},
-                    "workDoneProgress": True,
-                },
+                "textDocument": {"definition": {"linkSupport": True}},
+                "window": {"workDoneProgress": True},
             },
             "trace": "verbose",
         }
-
-        return initialize_params
 
     @override
     def _prepare_launch(self) -> None:

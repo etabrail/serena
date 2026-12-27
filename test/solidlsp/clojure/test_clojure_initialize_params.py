@@ -38,5 +38,3 @@ def test_base_initialize_params_keep_existing_workspace_capabilities(
 
     assert workspace["applyEdit"] is True
     assert workspace["workspaceEdit"] == {"documentChanges": True}
-    assert workspace["workspaceFolders"] is True
-    assert workspace["symbol"]["symbolKind"]["valueSet"] == list(range(1, 27))

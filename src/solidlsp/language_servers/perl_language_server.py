@@ -137,25 +137,9 @@ class PerlLanguageServer(SolidLanguageServer):
         Returns the initialize params for Perl::LanguageServer.
         Based on the expected structure from Perl::LanguageServer::Methods::_rpcreq_initialize.
         """
-        initialize_params = {
-            "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {"dynamicRegistration": True},
-                    "hover": {"dynamicRegistration": True},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "symbol": {"dynamicRegistration": True},
-                },
-            },
+        return {
             "initializationOptions": {},
         }
-
-        return initialize_params
 
     def _create_perl_configuration(self) -> dict[str, Any]:
         """

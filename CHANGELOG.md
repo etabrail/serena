@@ -77,6 +77,11 @@ Status of the `main` branch. Changes prior to the next official version change w
       synchronisation is disabled for the LSP backend
 
 * Language Servers:
+  - The client capabilities which Serena declares to language servers are now defined once, in `initialize_params.py`.
+    Language server implementations specify only deviations, and overriding `_create_base_initialize_params` is optional.
+    - Serena no longer claims to support features which it does not use (e.g. semantic tokens, inlay hints or folding ranges).
+    - Fix: code actions for `rust` could insert snippet placeholders (e.g. `$0`) into the code.
+    - Requests of language servers for the workspace folders (`workspace/workspaceFolders`) are now answered.
   - The installation of language servers which are published as prebuilt files is now implemented once, in `Release` and
     `LanguageServerDependencyProviderRelease`. Their checksums are now part of the central checksum file.
     - `ls_path`, `ls_base_cmd`, `ls_args` and `ls_extra_args` are now supported for `dart`, `latex`, `lua` and `terraform`.

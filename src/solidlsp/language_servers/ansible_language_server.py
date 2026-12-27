@@ -232,31 +232,7 @@ class AnsibleLanguageServer(SolidLanguageServer):
                 )
             _deep_merge(ansible_settings, user_settings)
 
-        initialize_params = {
-            "locale": "en",
-            "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "completion": {"dynamicRegistration": True, "completionItem": {"snippetSupport": True}},
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "codeAction": {"dynamicRegistration": True},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "symbol": {"dynamicRegistration": True},
-                },
-            },
-            "initializationOptions": {"ansible": ansible_settings},
-        }
-        return initialize_params
+        return {"initializationOptions": {"ansible": ansible_settings}}
 
     @override
     def _prepare_launch(self) -> None:

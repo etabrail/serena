@@ -88,14 +88,7 @@ class DartLanguageServer(SolidLanguageServer):
         """
         Returns the initialize params for the Dart Language Server.
         """
-        initialize_params = {
-            "capabilities": {
-                "textDocument": {
-                    "documentSymbol": {
-                        "hierarchicalDocumentSymbolSupport": True,
-                    }
-                }
-            },
+        return {
             "initializationOptions": {
                 "onlyAnalyzeProjectsWithOpenFiles": False,
                 "closingLabels": False,
@@ -105,8 +98,6 @@ class DartLanguageServer(SolidLanguageServer):
             },
             "trace": "verbose",
         }
-
-        return initialize_params
 
     @override
     def _prepare_launch(self) -> None:

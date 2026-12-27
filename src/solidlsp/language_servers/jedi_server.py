@@ -122,9 +122,7 @@ class JediServer(SolidLanguageServer):
         """
         Returns the initialize params for the Jedi Language Server.
         """
-        initialize_params = {
-            "locale": "en",
-            # Note: this is not necessarily the minimal set of capabilities...
+        return {
             "capabilities": {
                 "workspace": {
                     "applyEdit": True,
@@ -137,74 +135,18 @@ class JediServer(SolidLanguageServer):
                     },
                     "configuration": True,
                     "didChangeWatchedFiles": {"dynamicRegistration": True, "relativePatternSupport": True},
-                    "symbol": {
-                        "dynamicRegistration": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                        "tagSupport": {"valueSet": [1]},
-                        "resolveSupport": {"properties": ["location.range"]},
-                    },
-                    "workspaceFolders": True,
-                    "fileOperations": {
-                        "dynamicRegistration": True,
-                        "didCreate": True,
-                        "didRename": True,
-                        "didDelete": True,
-                        "willCreate": True,
-                        "willRename": True,
-                        "willDelete": True,
-                    },
-                    "inlineValue": {"refreshSupport": True},
-                    "inlayHint": {"refreshSupport": True},
                     "diagnostics": {"refreshSupport": True},
                 },
                 "textDocument": {
                     "publishDiagnostics": {
                         "relatedInformation": True,
-                        "versionSupport": False,
                         "tagSupport": {"valueSet": [1, 2]},
                         "codeDescriptionSupport": True,
                         "dataSupport": True,
                     },
-                    "synchronization": {"dynamicRegistration": True, "willSave": True, "willSaveWaitUntil": True, "didSave": True},
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "signatureHelp": {
-                        "dynamicRegistration": True,
-                        "signatureInformation": {
-                            "documentationFormat": ["markdown", "plaintext"],
-                            "parameterInformation": {"labelOffsetSupport": True},
-                            "activeParameterSupport": True,
-                        },
-                        "contextSupport": True,
-                    },
-                    "definition": {"dynamicRegistration": True, "linkSupport": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentHighlight": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "tagSupport": {"valueSet": [1]},
-                        "labelSupport": True,
-                    },
-                    "documentLink": {"dynamicRegistration": True, "tooltipSupport": True},
-                    "typeDefinition": {"dynamicRegistration": True, "linkSupport": True},
-                    "implementation": {"dynamicRegistration": True, "linkSupport": True},
-                    "declaration": {"dynamicRegistration": True, "linkSupport": True},
-                    "selectionRange": {"dynamicRegistration": True},
-                    "callHierarchy": {"dynamicRegistration": True},
-                    "linkedEditingRange": {"dynamicRegistration": True},
-                    "typeHierarchy": {"dynamicRegistration": True},
-                    "inlineValue": {"dynamicRegistration": True},
-                    "inlayHint": {
-                        "dynamicRegistration": True,
-                        "resolveSupport": {"properties": ["tooltip", "textEdits", "label.tooltip", "label.location", "label.command"]},
-                    },
-                    "diagnostic": {"dynamicRegistration": True, "relatedDocumentSupport": False},
-                },
-                "notebookDocument": {"synchronization": {"dynamicRegistration": True, "executionSummarySupport": True}},
-                "experimental": {
-                    "serverStatusNotification": True,
-                    "openServerLogs": True,
+                    "definition": {"linkSupport": True},
+                    "implementation": {"linkSupport": True},
+                    "diagnostic": {"dynamicRegistration": True},
                 },
             },
             # See https://github.com/pappasam/jedi-language-server?tab=readme-ov-file
@@ -216,7 +158,6 @@ class JediServer(SolidLanguageServer):
             },
             "trace": "verbose",
         }
-        return initialize_params
 
     @override
     def _process_initialize_response(self, init_response: InitializeResult) -> None:

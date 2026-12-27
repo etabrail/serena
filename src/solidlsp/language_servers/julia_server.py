@@ -138,28 +138,22 @@ class JuliaLanguageServer(SolidLanguageServer):
         """
         Returns the initialize params for the Julia Language Server.
         """
-        initialize_params: dict = {
+        return {
             "capabilities": {
                 # workspace.configuration MUST be true: LanguageServer.jl pulls all julia.lint.*
                 # settings via workspace/configuration after initialize. Without it, the server
                 # skips that codepath and runlinter stays disabled, so no diagnostics ever arrive.
-                "workspace": {"workspaceFolders": True, "configuration": True},
+                "workspace": {"configuration": True},
                 "textDocument": {
                     "publishDiagnostics": {
                         "relatedInformation": True,
-                        "versionSupport": False,
                         "tagSupport": {"valueSet": [DiagnosticTag.Unnecessary, DiagnosticTag.Deprecated]},
                         "codeDescriptionSupport": True,
                         "dataSupport": True,
                     },
-                    "synchronization": {"dynamicRegistration": True, "didSave": True},
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {"dynamicRegistration": True},
                 },
             },
         }
-        return initialize_params
 
     @override
     def _prepare_launch(self) -> None:

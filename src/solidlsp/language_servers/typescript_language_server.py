@@ -385,8 +385,7 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         return {"tsserver": {"path": tsdk_path}}
 
     def _create_base_initialize_params(self) -> dict:
-        initialize_params = {
-            "locale": "en",
+        return {
             # Disable Automatic Type Acquisition (ATA): with ATA enabled, tsserver fetches
             # @types/* packages from npm in the background during indexing, which makes startup
             # slow, network-dependent, and nondeterministic (and can hang on offline/locked-down
@@ -396,35 +395,13 @@ class TypeScriptLanguageServer(SolidLanguageServer):
                 **self._create_tsserver_initialization_options(),
             },
             "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "completion": {"dynamicRegistration": True, "completionItem": {"snippetSupport": True}},
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "signatureHelp": {"dynamicRegistration": True},
-                    "codeAction": {"dynamicRegistration": True},
-                    "rename": {"dynamicRegistration": True, "prepareSupport": True},
-                    "publishDiagnostics": {"relatedInformation": True},
-                    "typeHierarchy": {"dynamicRegistration": True},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "configuration": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "symbol": {"dynamicRegistration": True},
-                },
+                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+                "workspace": {"configuration": True},
                 "window": {
                     "workDoneProgress": True,  # Enables $/progress notifications for project loading
                 },
             },
         }
-        return initialize_params
 
     @override
     def _prepare_launch(self) -> None:

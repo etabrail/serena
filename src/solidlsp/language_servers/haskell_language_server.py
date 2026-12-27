@@ -108,8 +108,7 @@ class HaskellLanguageServer(SolidLanguageServer):
         """
         Returns the initialize params for the Haskell Language Server.
         """
-        initialize_params = {
-            "locale": "en",
+        return {
             "capabilities": {
                 "workspace": {
                     "applyEdit": True,
@@ -122,169 +121,21 @@ class HaskellLanguageServer(SolidLanguageServer):
                     },
                     "configuration": True,
                     "didChangeWatchedFiles": {"dynamicRegistration": True, "relativePatternSupport": True},
-                    "symbol": {
-                        "dynamicRegistration": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                        "tagSupport": {"valueSet": [1]},
-                        "resolveSupport": {"properties": ["location.range"]},
-                    },
                     "executeCommand": {"dynamicRegistration": True},
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "workspaceFolders": True,
-                    "semanticTokens": {"refreshSupport": True},
                 },
                 "textDocument": {
                     "publishDiagnostics": {
                         "relatedInformation": True,
-                        "versionSupport": False,
                         "tagSupport": {"valueSet": [1, 2]},
                         "codeDescriptionSupport": True,
                         "dataSupport": True,
                     },
-                    "synchronization": {"dynamicRegistration": True, "willSave": True, "willSaveWaitUntil": True, "didSave": True},
-                    "completion": {
-                        "dynamicRegistration": True,
-                        "contextSupport": True,
-                        "completionItem": {
-                            "snippetSupport": True,
-                            "commitCharactersSupport": True,
-                            "documentationFormat": ["markdown", "plaintext"],
-                            "deprecatedSupport": True,
-                            "preselectSupport": True,
-                            "tagSupport": {"valueSet": [1]},
-                            "insertReplaceSupport": True,
-                            "resolveSupport": {"properties": ["documentation", "detail", "additionalTextEdits"]},
-                            "insertTextModeSupport": {"valueSet": [1, 2]},
-                            "labelDetailsSupport": True,
-                        },
-                        "insertTextMode": 2,
-                        "completionItemKind": {
-                            "valueSet": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]
-                        },
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "signatureHelp": {
-                        "dynamicRegistration": True,
-                        "signatureInformation": {
-                            "documentationFormat": ["markdown", "plaintext"],
-                            "parameterInformation": {"labelOffsetSupport": True},
-                            "activeParameterSupport": True,
-                        },
-                        "contextSupport": True,
-                    },
-                    "definition": {"dynamicRegistration": True, "linkSupport": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentHighlight": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "tagSupport": {"valueSet": [1]},
-                        "labelSupport": True,
-                    },
-                    "codeAction": {
-                        "dynamicRegistration": True,
-                        "isPreferredSupport": True,
-                        "disabledSupport": True,
-                        "dataSupport": True,
-                        "resolveSupport": {"properties": ["edit"]},
-                        "codeActionLiteralSupport": {
-                            "codeActionKind": {
-                                "valueSet": [
-                                    "",
-                                    "quickfix",
-                                    "refactor",
-                                    "refactor.extract",
-                                    "refactor.inline",
-                                    "refactor.rewrite",
-                                    "source",
-                                    "source.organizeImports",
-                                ]
-                            }
-                        },
-                        "honorsChangeAnnotations": False,
-                    },
-                    "formatting": {"dynamicRegistration": True},
-                    "rangeFormatting": {"dynamicRegistration": True},
-                    "onTypeFormatting": {"dynamicRegistration": True},
-                    "rename": {
-                        "dynamicRegistration": True,
-                        "prepareSupport": True,
-                        "prepareSupportDefaultBehavior": 1,
-                        "honorsChangeAnnotations": True,
-                    },
-                    "documentLink": {"dynamicRegistration": True, "tooltipSupport": True},
-                    "typeDefinition": {"dynamicRegistration": True, "linkSupport": True},
-                    "implementation": {"dynamicRegistration": True, "linkSupport": True},
-                    "colorProvider": {"dynamicRegistration": True},
-                    "foldingRange": {
-                        "dynamicRegistration": True,
-                        "rangeLimit": 5000,
-                        "lineFoldingOnly": True,
-                        "foldingRangeKind": {"valueSet": ["comment", "imports", "region"]},
-                    },
-                    "declaration": {"dynamicRegistration": True, "linkSupport": True},
-                    "selectionRange": {"dynamicRegistration": True},
-                    "callHierarchy": {"dynamicRegistration": True},
-                    "semanticTokens": {
-                        "dynamicRegistration": True,
-                        "tokenTypes": [
-                            "namespace",
-                            "type",
-                            "class",
-                            "enum",
-                            "interface",
-                            "struct",
-                            "typeParameter",
-                            "parameter",
-                            "variable",
-                            "property",
-                            "enumMember",
-                            "event",
-                            "function",
-                            "method",
-                            "macro",
-                            "keyword",
-                            "modifier",
-                            "comment",
-                            "string",
-                            "number",
-                            "regexp",
-                            "operator",
-                        ],
-                        "tokenModifiers": [
-                            "declaration",
-                            "definition",
-                            "readonly",
-                            "static",
-                            "deprecated",
-                            "abstract",
-                            "async",
-                            "modification",
-                            "documentation",
-                            "defaultLibrary",
-                        ],
-                        "formats": ["relative"],
-                        "requests": {"range": True, "full": {"delta": True}},
-                        "multilineTokenSupport": False,
-                        "overlappingTokenSupport": False,
-                    },
-                    "linkedEditingRange": {"dynamicRegistration": True},
+                    "definition": {"linkSupport": True},
+                    "codeAction": {"honorsChangeAnnotations": False},
+                    "rename": {"honorsChangeAnnotations": True},
+                    "implementation": {"linkSupport": True},
                 },
-                "window": {
-                    "showMessage": {"messageActionItem": {"additionalPropertiesSupport": True}},
-                    "showDocument": {"support": True},
-                    "workDoneProgress": True,
-                },
-                "general": {
-                    "staleRequestSupport": {"cancel": True, "retryOnContentModified": []},
-                    "regularExpressions": {"engine": "ECMAScript", "version": "ES2020"},
-                    "markdown": {
-                        "parser": "marked",
-                        "version": "1.1.0",
-                    },
-                    "positionEncodings": ["utf-16"],
-                },
+                "window": {"workDoneProgress": True},
             },
             "initializationOptions": {
                 "haskell": {
@@ -294,7 +145,6 @@ class HaskellLanguageServer(SolidLanguageServer):
             },
             "trace": "verbose",
         }
-        return initialize_params
 
     @override
     def _prepare_launch(self) -> None:

@@ -135,22 +135,32 @@ call `FileUtils.download_and_extract_archive_verified`directly. Do not apply thi
 
 ### 1.2 LSP Initialization
 
-Override `_create_base_initialize_params` to provide server-specific initialization
-parameters. The common keys — `processId`, `rootPath`, `rootUri`, `clientInfo` and
-`workspaceFolders` — are set centrally by the `InitializeParamsBuilder` (see
-`src/solidlsp/initialize_params.py`), so your override MUST NOT set them. Just return
-the server-specific settings (typically `capabilities` and `initializationOptions`):
+The initialization parameters are created centrally by the `InitializeParamsBuilder` (see
+`src/solidlsp/initialize_params.py`). This includes the common keys — `processId`, `rootPath`,
+`rootUri`, `clientInfo`, `locale` and `workspaceFolders` — and the client capabilities, which
+describe SolidLSP and are therefore the same for all servers by default.
+
+Override `_create_base_initialize_params` only if the server requires more than this, and return
+nothing but the deviations. `capabilities` are merged into the defaults at every level, with
+your values taking precedence:
 
 ```python
+@override
 def _create_base_initialize_params(self) -> dict:
-    """Return language-specific initialization parameters (server-specific keys only)."""
     return {
-        "capabilities": {
-            # Language-specific capabilities
-        },
-        # "initializationOptions": {...},  # if the server needs them
+        # the server reports the progress of its indexing only to clients with this capability
+        "capabilities": {"window": {"workDoneProgress": True}},
+        "initializationOptions": {"index": True},
     }
 ```
+
+* Do not repeat default capabilities, and do not copy the capabilities of an editor: claiming a feature
+  which SolidLSP does not support (e.g. `snippetTextEdit`) causes the server to send unusable results.
+* A capability which obliges the client to answer requests requires a handler, e.g. `workspace.configuration`
+  requires one for `workspace/configuration` (see `_prepare_launch` below).
+* If the server leaves features which it can register dynamically out of its initialize response, override
+  `_create_initialize_params_builder` and construct `DefaultInitializeParamsBuilder` with
+  `prefer_static_registration=True`.
 
 `SolidLanguageServer._start_server` launches the server and performs the initialization handshake.
 Do not override it unless the sequence itself is unsuitable; adapt the following instead (all optional):
@@ -158,8 +168,8 @@ Do not override it unless the sequence itself is unsuitable; adapt the following
 * `_REQUIRED_SERVER_CAPABILITIES`: capabilities without which the server cannot be used (start-up fails if one is missing).
   `_EXPECTED_SERVER_CAPABILITIES`: capabilities whose absence is merely logged as a warning.
 * `_prepare_launch`: register handlers for server-specific messages and reset readiness state.
-  Log messages, progress, published diagnostics and capability registrations are already handled by default;
-  register a handler for them only if the server requires special treatment.
+  Log messages, progress, published diagnostics, capability registrations and queries of the workspace folders
+  are already handled by default; register a handler for them only if the server requires special treatment.
 * `_process_initialize_response`: further checks of the server's response (call `super()` first).
 * `_complete_startup`: send settings and wait until the server is ready to answer requests, always with a timeout.
 

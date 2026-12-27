@@ -76,28 +76,7 @@ class YamlLanguageServer(SolidLanguageServer):
         """
         Returns the initialize params for the YAML Language Server.
         """
-        initialize_params = {
-            "locale": "en",
-            "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "completion": {"dynamicRegistration": True, "completionItem": {"snippetSupport": True}},
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "codeAction": {"dynamicRegistration": True},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "symbol": {"dynamicRegistration": True},
-                },
-            },
+        return {
             "initializationOptions": {
                 "yaml": {
                     "schemaStore": {"enable": True, "url": "https://www.schemastore.org/api/json/catalog.json"},
@@ -108,4 +87,3 @@ class YamlLanguageServer(SolidLanguageServer):
                 }
             },
         }
-        return initialize_params

@@ -74,35 +74,13 @@ class VsCodeHtmlLanguageServer(SolidLanguageServer):
         return LanguageServerDependencyProviderNpm(self._custom_settings, self._ls_resources_dir, installation, LS_BIN_NAME)
 
     def _create_base_initialize_params(self) -> dict:
-        initialize_params: dict = {
-            "locale": "en",
-            "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "completion": {"dynamicRegistration": True, "completionItem": {"snippetSupport": True}},
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "rename": {"dynamicRegistration": True, "prepareSupport": True},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "symbol": {"dynamicRegistration": True},
-                },
-            },
+        return {
             "initializationOptions": {
                 "embeddedLanguages": {"css": True, "javascript": True},
                 "handledSchemas": ["file"],
                 "provideFormatter": False,
             },
         }
-        return initialize_params
 
     @override
     def _prepare_launch(self) -> None:

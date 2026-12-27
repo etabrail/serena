@@ -841,60 +841,15 @@ class MatlabLanguageServer(SolidLanguageServer):
 
     def _create_base_initialize_params(self) -> dict:
         """Return the initialize params for the MATLAB Language Server."""
-        initialize_params = {
-            "locale": "en",
+        return {
             "capabilities": {
                 "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "completion": {
-                        "dynamicRegistration": True,
-                        "completionItem": {"snippetSupport": True},
-                    },
-                    "definition": {"dynamicRegistration": True},
-                    "implementation": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "typeHierarchy": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "signatureHelp": {"dynamicRegistration": True},
-                    "codeAction": {
-                        "dynamicRegistration": True,
-                        "codeActionLiteralSupport": {
-                            "codeActionKind": {
-                                "valueSet": [
-                                    "",
-                                    "quickfix",
-                                    "refactor",
-                                    "refactor.extract",
-                                    "refactor.inline",
-                                    "refactor.rewrite",
-                                    "source",
-                                    "source.organizeImports",
-                                    "source.fixAll",
-                                ]
-                            }
-                        },
-                        "disabledSupport": True,
-                        "dataSupport": True,
-                        "resolveSupport": {"properties": ["edit"]},
-                        "honorsChangeAnnotations": True,
-                    },
-                    "formatting": {"dynamicRegistration": True},
-                    "rangeFormatting": {"dynamicRegistration": True},
-                    "rename": {"dynamicRegistration": True, "prepareSupport": True},
-                    "diagnostic": {"dynamicRegistration": False, "relatedDocumentSupport": False},
+                    "diagnostic": {"dynamicRegistration": False},
                     "publishDiagnostics": {"relatedInformation": True},
                 },
                 "workspace": {
-                    "workspaceFolders": True,
                     "configuration": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
                     "didChangeWatchedFiles": {"dynamicRegistration": True},
-                    "symbol": {"dynamicRegistration": True},
                     "workspaceEdit": {
                         "documentChanges": True,
                         "resourceOperations": ["delete", "rename"],
@@ -917,7 +872,6 @@ class MatlabLanguageServer(SolidLanguageServer):
                 "experimental": self._MatlabAnalysisProtocolSession.client_experimental_capabilities(),
             },
         }
-        return initialize_params
 
     def _require_protocol_session(self) -> _MatlabAnalysisProtocolSession:
         """Return the active validated protocol session or raise if the server is not ready."""
@@ -1413,13 +1367,6 @@ class MatlabLanguageServer(SolidLanguageServer):
         self._protocol_session = None
         index_workspace = self._parse_index_workspace_setting(getattr(self, "_custom_settings", None))
 
-        def workspace_folders_handler(params: dict) -> list:
-            """Handle workspace/workspaceFolders request from the server."""
-            return [
-                {"uri": pathlib.Path(path).as_uri(), "name": os.path.basename(os.path.normpath(path))}
-                for path in self._abs_workspace_folders_all
-            ]
-
         def workspace_configuration_handler(params: dict) -> list:
             """Handle workspace/configuration request from the server."""
             items = params.get("items", [])
@@ -1457,7 +1404,6 @@ class MatlabLanguageServer(SolidLanguageServer):
                 self.server_ready.set()
 
         self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_request("workspace/workspaceFolders", workspace_folders_handler)
         self.server.on_request("workspace/configuration", workspace_configuration_handler)
         self.server.on_notification("matlab/connection/update/server", do_nothing)
         self.server.on_notification("matlab/sections", do_nothing)

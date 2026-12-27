@@ -56,35 +56,6 @@ class SystemVerilogLanguageServer(SolidLanguageServer):
         )
 
     def _create_base_initialize_params(self) -> dict:
-        initialize_params = {
-            "locale": "en",
-            "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "completion": {
-                        "dynamicRegistration": True,
-                        "completionItem": {"snippetSupport": True},
-                    },
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "hover": {
-                        "dynamicRegistration": True,
-                        "contentFormat": ["markdown", "plaintext"],
-                    },
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "codeAction": {"dynamicRegistration": True},
-                    "formatting": {"dynamicRegistration": True},
-                    "documentHighlight": {"dynamicRegistration": True},
-                    "publishDiagnostics": {"relatedInformation": True},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                },
-            },
+        return {
+            "capabilities": {"textDocument": {"publishDiagnostics": {"relatedInformation": True}}},
         }
-        return initialize_params

@@ -361,25 +361,8 @@ class RubyLsp(SolidLanguageServer):
 
         initialize_params = {
             "capabilities": {
-                "workspace": {
-                    "workspaceEdit": {"documentChanges": True},
-                    "configuration": True,
-                },
-                "window": {
-                    "workDoneProgress": True,
-                },
-                "textDocument": {
-                    "documentSymbol": {
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "completion": {
-                        "completionItem": {
-                            "snippetSupport": True,
-                            "commitCharactersSupport": True,
-                        }
-                    },
-                },
+                "workspace": {"workspaceEdit": {"documentChanges": True}, "configuration": True},
+                "window": {"workDoneProgress": True},
             },
             "initializationOptions": {
                 # ruby-lsp enables all features by default, so we don't need to specify enabledFeatures

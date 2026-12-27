@@ -79,36 +79,16 @@ class TyLanguageServer(SolidLanguageServer):
         """
         Returns the initialize params for the Ty language server.
         """
-        initialize_params = {
+        return {
             "capabilities": {
                 "workspace": {
                     "workspaceEdit": {"documentChanges": True},
-                    "didChangeConfiguration": {"dynamicRegistration": True},
                     "didChangeWatchedFiles": {"dynamicRegistration": True},
-                    "symbol": {
-                        "dynamicRegistration": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
                 },
                 "textDocument": {
-                    "synchronization": {
-                        "dynamicRegistration": True,
-                        "willSave": True,
-                        "willSaveWaitUntil": True,
-                        "didSave": True,
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "definition": {"dynamicRegistration": True, "linkSupport": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                        "hierarchicalDocumentSymbolSupport": True,
-                    },
-                    "implementation": {"dynamicRegistration": True, "linkSupport": True},
+                    "definition": {"linkSupport": True},
+                    "implementation": {"linkSupport": True},
                     "publishDiagnostics": {"relatedInformation": True},
-                    "typeHierarchy": {"dynamicRegistration": True},
                 },
             },
         }
-        return initialize_params

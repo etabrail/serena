@@ -95,34 +95,14 @@ class Lean4LanguageServer(SolidLanguageServer):
         """
         Returns the initialize params for the Lean 4 Language Server.
         """
-        initialize_params = {
+        return {
             "capabilities": {
                 "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "definition": {"dynamicRegistration": True, "linkSupport": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "completion": {
-                        "dynamicRegistration": True,
-                        "completionItem": {
-                            "snippetSupport": True,
-                            "documentationFormat": ["markdown", "plaintext"],
-                        },
-                    },
+                    "definition": {"linkSupport": True},
                     "publishDiagnostics": {"relatedInformation": True},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
                 },
             },
         }
-        return initialize_params
 
     @override
     def _prepare_launch(self) -> None:

@@ -117,19 +117,7 @@ class DevsensePHPLanguageServer(PhpLanguageServer):
             initialize_options["php.version"] = php_version
 
         return {
-            "locale": "en",
             "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                },
                 "workspace": {
                     "applyEdit": True,
                     "workspaceEdit": {
@@ -139,9 +127,6 @@ class DevsensePHPLanguageServer(PhpLanguageServer):
                         "normalizesLineEndings": True,
                         "changeAnnotationSupport": {"groupsOnLabel": True},
                     },
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "symbol": {"dynamicRegistration": True},
                 },
             },
             "initializationOptions": initialize_options,

@@ -220,33 +220,14 @@ class HaxeLanguageServer(SolidLanguageServer):
             init_options["haxePath"] = haxe_path
 
         initialize_params = {
-            "locale": "en",
             "capabilities": {
                 "textDocument": {
                     "publishDiagnostics": {
                         "relatedInformation": True,
-                        "versionSupport": False,
                         "tagSupport": {"valueSet": [1, 2]},
                         "codeDescriptionSupport": True,
                         "dataSupport": True,
                     },
-                    "synchronization": {"dynamicRegistration": True, "didSave": True},
-                    "completion": {"completionItem": {"snippetSupport": True}},
-                    "definition": {},
-                    "references": {},
-                    "documentSymbol": {
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"contentFormat": ["markdown", "plaintext"]},
-                    "codeAction": {},
-                    "rename": {},
-                    "signatureHelp": {},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {},
-                    "symbol": {},
                 },
             },
             "initializationOptions": init_options,

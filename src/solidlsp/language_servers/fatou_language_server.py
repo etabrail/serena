@@ -47,30 +47,15 @@ class FatouLanguageServer(SolidLanguageServer):
 
     def _create_base_initialize_params(self) -> dict:
         return {
-            "locale": "en",
             "capabilities": {
-                "general": {"positionEncodings": ["utf-16"]},
                 "window": {"workDoneProgress": True},
                 "workspace": {
                     "applyEdit": True,
                     "workspaceEdit": {"documentChanges": True, "resourceOperations": ["create", "rename", "delete"]},
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
                     "didChangeWatchedFiles": {"dynamicRegistration": True},
                     "diagnostic": {"refreshSupport": True},
-                    "symbol": {"dynamicRegistration": True},
                 },
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "diagnostic": {"dynamicRegistration": False, "relatedDocumentSupport": True},
-                },
+                "textDocument": {"diagnostic": {"dynamicRegistration": False, "relatedDocumentSupport": True}},
             },
         }
 

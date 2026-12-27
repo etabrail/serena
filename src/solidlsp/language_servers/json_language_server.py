@@ -61,30 +61,3 @@ class JsonLanguageServer(SolidLanguageServer):
         return LanguageServerDependencyProviderNpm(
             self._custom_settings, self._ls_resources_dir, installation, "vscode-json-languageserver"
         )
-
-    def _create_base_initialize_params(self) -> dict:
-        """
-        Returns the initialize params for the JSON Language Server.
-        """
-        initialize_params = {
-            "locale": "en",
-            "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "completion": {"dynamicRegistration": True, "completionItem": {"snippetSupport": True}},
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                },
-            },
-        }
-        return initialize_params

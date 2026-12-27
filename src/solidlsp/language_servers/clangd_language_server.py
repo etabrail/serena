@@ -278,29 +278,6 @@ class ClangdLanguageServer(SolidLanguageServer):
                 return False
             return any(str(arg).lstrip("-").split("=", 1)[0] == option_name for arg in extra_args)
 
-    def _create_base_initialize_params(self) -> dict:
-        """
-        Returns the initialize params for the clangd Language Server.
-        """
-        initialize_params = {
-            "locale": "en",
-            "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "completion": {"dynamicRegistration": True, "completionItem": {"snippetSupport": True}},
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                    },
-                },
-                "workspace": {"workspaceFolders": True, "didChangeConfiguration": {"dynamicRegistration": True}},
-            },
-        }
-
-        return initialize_params
-
     @override
     def _process_initialize_response(self, init_response: InitializeResult) -> None:
         super()._process_initialize_response(init_response)

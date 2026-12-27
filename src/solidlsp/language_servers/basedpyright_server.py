@@ -55,7 +55,7 @@ class BasedPyrightLanguageServer(SolidLanguageServer):
         )
 
     def _create_base_initialize_params(self) -> dict:
-        initialize_params = {
+        return {
             "initializationOptions": {
                 "exclude": [
                     "**/__pycache__",
@@ -69,38 +69,15 @@ class BasedPyrightLanguageServer(SolidLanguageServer):
             },
             "capabilities": {
                 "workspace": {
+                    # with this capability, Pyright analyses the workspace only after a configuration change notification
+                    "workspaceFolders": False,
                     "workspaceEdit": {"documentChanges": True},
-                    "didChangeConfiguration": {"dynamicRegistration": True},
                     "didChangeWatchedFiles": {"dynamicRegistration": True},
-                    "symbol": {
-                        "dynamicRegistration": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
                     "executeCommand": {"dynamicRegistration": True},
                 },
-                "textDocument": {
-                    "synchronization": {"dynamicRegistration": True, "willSave": True, "willSaveWaitUntil": True, "didSave": True},
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "signatureHelp": {
-                        "dynamicRegistration": True,
-                        "signatureInformation": {
-                            "documentationFormat": ["markdown", "plaintext"],
-                            "parameterInformation": {"labelOffsetSupport": True},
-                        },
-                    },
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                        "hierarchicalDocumentSymbolSupport": True,
-                    },
-                    "publishDiagnostics": {"relatedInformation": True},
-                    "typeHierarchy": {"dynamicRegistration": True},
-                },
+                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
             },
         }
-        return initialize_params
 
     @override
     def _prepare_launch(self) -> None:

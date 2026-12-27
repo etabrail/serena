@@ -99,23 +99,3 @@ class CCLS(SolidLanguageServer):
 
         def _create_launch_command(self, core_path: str) -> list[str]:
             return [core_path]
-
-    def _create_base_initialize_params(self) -> dict:
-        """
-        Returns the initialize params for the ccls Language Server.
-        """
-        initialize_params = {
-            "locale": "en",
-            "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "completion": {"dynamicRegistration": True, "completionItem": {"snippetSupport": True}},
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {"dynamicRegistration": True},
-                },
-                "workspace": {"workspaceFolders": True, "didChangeConfiguration": {"dynamicRegistration": True}},
-            },
-            # ccls supports initializationOptions but none are required for basic functionality
-        }
-        return initialize_params

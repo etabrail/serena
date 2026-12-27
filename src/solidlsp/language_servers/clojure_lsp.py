@@ -232,24 +232,13 @@ class ClojureLSP(SolidLanguageServer):
                     # Without declaring the capability, clojure-lsp is not told the client
                     # sends those notifications and may keep answering from its stale analysis.
                     "didChangeWatchedFiles": {"dynamicRegistration": True},
-                    "symbol": {"symbolKind": {"valueSet": list(range(1, 27))}},
-                    "workspaceFolders": True,
                 },
                 "textDocument": {
-                    "synchronization": {"didSave": True},
                     "publishDiagnostics": {"relatedInformation": True, "tagSupport": {"valueSet": [1, 2]}},
                     "definition": {"linkSupport": True},
-                    "references": {},
-                    "hover": {"contentFormat": ["markdown", "plaintext"]},
-                    "documentSymbol": {
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},  #
-                    },
                 },
-                "general": {"positionEncodings": ["utf-16"]},
             },
             "initializationOptions": initialization_options,
-            "trace": "off",
         }
         return result
 

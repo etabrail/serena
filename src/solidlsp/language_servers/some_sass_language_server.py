@@ -121,31 +121,9 @@ class SomeSassLanguageServer(SolidLanguageServer):
         return "scss"
 
     def _create_base_initialize_params(self) -> dict:
-        initialize_params: dict = {
-            "locale": "en",
-            "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "completion": {"dynamicRegistration": True, "completionItem": {"snippetSupport": True}},
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "rename": {"dynamicRegistration": True, "prepareSupport": True},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "symbol": {"dynamicRegistration": True},
-                },
-            },
+        return {
             "initializationOptions": copy.deepcopy(SOMESASS_INIT_OPTIONS),
         }
-        return initialize_params
 
     @staticmethod
     def _handle_workspace_configuration(params: dict) -> list[dict]:

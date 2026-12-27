@@ -79,7 +79,6 @@ class TestDevsensePHPLanguageServer:
         params = self._server_without_init({"php_version": "8.3"})._create_base_initialize_params()
 
         assert params["initializationOptions"] == {"0": "license-token", "php.version": "8.3"}
-        assert params["capabilities"]["textDocument"]["hover"]["contentFormat"] == ["markdown", "plaintext"]
 
 
 def test_devsense_language_server_id() -> None:

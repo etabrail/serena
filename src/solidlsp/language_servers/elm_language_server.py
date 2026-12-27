@@ -114,30 +114,8 @@ class ElmLanguageServer(SolidLanguageServer):
         """
         Returns the initialize params for the Elm Language Server.
         """
-        initialize_params = {
-            "locale": "en",
-            "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "completion": {"dynamicRegistration": True, "completionItem": {"snippetSupport": True}},
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "codeAction": {"dynamicRegistration": True},
-                    "rename": {"dynamicRegistration": True},
-                    "publishDiagnostics": {"relatedInformation": True},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "symbol": {"dynamicRegistration": True},
-                },
-            },
+        return {
+            "capabilities": {"textDocument": {"publishDiagnostics": {"relatedInformation": True}}},
             "initializationOptions": {
                 "elmPath": shutil.which("elm") or "elm",
                 "elmFormatPath": shutil.which("elm-format") or "elm-format",
@@ -146,7 +124,6 @@ class ElmLanguageServer(SolidLanguageServer):
                 "onlyUpdateDiagnosticsOnSave": False,
             },
         }
-        return initialize_params
 
     @override
     def _prepare_launch(self) -> None:

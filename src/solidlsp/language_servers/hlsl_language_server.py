@@ -93,42 +93,12 @@ class HlslLanguageServer(SolidLanguageServer):
             return executable_path
 
     def _create_base_initialize_params(self) -> dict:
-        initialize_params = {
-            "locale": "en",
+        return {
             "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "completion": {
-                        "dynamicRegistration": True,
-                        "completionItem": {"snippetSupport": True},
-                    },
-                    "definition": {"dynamicRegistration": True},
-                    "hover": {
-                        "dynamicRegistration": True,
-                        "contentFormat": ["markdown", "plaintext"],
-                    },
-                    "signatureHelp": {
-                        "dynamicRegistration": True,
-                        "signatureInformation": {
-                            "parameterInformation": {"labelOffsetSupport": True},
-                        },
-                    },
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "formatting": {"dynamicRegistration": True},
-                    "publishDiagnostics": {"relatedInformation": True},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "configuration": True,
-                },
+                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+                "workspace": {"configuration": True},
             },
         }
-        return initialize_params
 
     @override
     def _prepare_launch(self) -> None:

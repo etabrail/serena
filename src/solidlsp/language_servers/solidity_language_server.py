@@ -176,36 +176,7 @@ class SolidityLanguageServer(SolidLanguageServer):
     def _create_base_initialize_params(self) -> dict:
         """Return LSP InitializeParams for the Solidity language server."""
         return {
-            "locale": "en",
-            "capabilities": {
-                "textDocument": {
-                    "synchronization": {
-                        "dynamicRegistration": True,
-                        "didSave": True,
-                    },
-                    "completion": {
-                        "dynamicRegistration": True,
-                        "completionItem": {"snippetSupport": True},
-                    },
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {
-                        "dynamicRegistration": True,
-                        "contentFormat": ["markdown", "plaintext"],
-                    },
-                    "publishDiagnostics": {"relatedInformation": True},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "symbol": {"dynamicRegistration": True},
-                },
-            },
+            "capabilities": {"textDocument": {"publishDiagnostics": {"relatedInformation": True}}},
             "initializationOptions": {},
         }
 

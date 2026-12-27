@@ -79,28 +79,9 @@ class DenoLanguageServer(SolidLanguageServer):
 
     def _create_base_initialize_params(self) -> dict:
         return {
-            "locale": "en",
             "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "completion": {"dynamicRegistration": True, "completionItem": {"snippetSupport": True}},
-                    "rename": {"dynamicRegistration": True, "prepareSupport": True},
-                    "publishDiagnostics": {"relatedInformation": True},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "configuration": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "symbol": {"dynamicRegistration": True},
-                },
+                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+                "workspace": {"configuration": True},
             },
             # deno lsp reads its settings from initializationOptions; enabling the server
             # and the linter mirrors the defaults of the official VS Code Deno extension.

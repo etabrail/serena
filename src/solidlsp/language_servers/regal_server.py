@@ -47,35 +47,3 @@ class RegalLanguageServer(SolidLanguageServer):
             "rego",
             solidlsp_settings,
         )
-
-    def _create_base_initialize_params(self) -> dict:
-        """
-        Returns the initialize params for the Regal Language Server.
-
-        :return: LSP initialization parameters
-        """
-        initialize_params = {
-            "locale": "en",
-            "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "completion": {"dynamicRegistration": True, "completionItem": {"snippetSupport": True}},
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "codeAction": {"dynamicRegistration": True},
-                    "formatting": {"dynamicRegistration": True},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "symbol": {"dynamicRegistration": True},
-                },
-            },
-        }
-        return initialize_params

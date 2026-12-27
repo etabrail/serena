@@ -803,8 +803,7 @@ class ScalaLanguageServer(SolidLanguageServer):
         """
         Returns the initialize params for the Scala Language Server.
         """
-        initialize_params = {
-            "locale": "en",
+        return {
             "initializationOptions": {
                 "compilerOptions": {
                     "completionCommand": None,
@@ -838,13 +837,11 @@ class ScalaLanguageServer(SolidLanguageServer):
                 "doctorVisibilityProvider": False,
             },
             "capabilities": {
-                "textDocument": {"documentSymbol": {"hierarchicalDocumentSymbolSupport": True}},
                 # without this Metals never reports what it is doing, so there is nothing to
                 # wait on before the first cross-file query
                 "window": {"workDoneProgress": True},
             },
         }
-        return initialize_params
 
     def _answer_show_message_request(self, params: dict) -> dict | None:
         return choose_show_message_request_action(params, auto_import_build=self._auto_import_build)

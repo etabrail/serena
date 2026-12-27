@@ -290,35 +290,13 @@ class AngularLanguageServer(LanguageServerWithTypeScriptCompanion):
             log.debug("Found @angular/core at %s", found)
 
     def _create_base_initialize_params(self) -> dict:
-        params: dict = {
-            "locale": "en",
-            "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "completion": {"dynamicRegistration": True, "completionItem": {"snippetSupport": True}},
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "rename": {"dynamicRegistration": True, "prepareSupport": True},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "symbol": {"dynamicRegistration": True},
-                },
-            },
+        return {
             "initializationOptions": {
                 "ngProbeLocations": [self._npm_installation.node_modules_dir],
                 "tsProbeLocations": [self._npm_installation.node_modules_dir],
                 "forceStrictTemplates": False,
             },
         }
-        return params
 
     @override
     def _start_server(self) -> None:

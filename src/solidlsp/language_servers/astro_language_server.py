@@ -77,37 +77,18 @@ class AstroLanguageServer(LanguageServerWithTypeScriptCompanion):
         )
 
     def _create_base_initialize_params(self) -> dict:
-        initialize_params: dict = {
-            "locale": "en",
+        return {
             "capabilities": {
                 "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "completion": {"dynamicRegistration": True, "completionItem": {"snippetSupport": True}},
-                    "definition": {"dynamicRegistration": True, "linkSupport": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "signatureHelp": {"dynamicRegistration": True},
-                    "codeAction": {"dynamicRegistration": True},
-                    "rename": {"dynamicRegistration": True, "prepareSupport": True},
-                    "implementation": {"dynamicRegistration": True},
-                    "typeDefinition": {"dynamicRegistration": True},
+                    "definition": {"linkSupport": True},
                     "diagnostic": {"dynamicRegistration": True},
                     "publishDiagnostics": {"relatedInformation": True},
                 },
                 "workspace": {
                     "applyEdit": True,
                     "configuration": True,
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
                     "didChangeWatchedFiles": {"dynamicRegistration": True, "relativePatternSupport": True},
-                    "symbol": {"dynamicRegistration": True},
                     "diagnostics": {"refreshSupport": True},
-                    "fileOperations": {"didRename": True},
                 },
             },
             "initializationOptions": {
@@ -116,7 +97,6 @@ class AstroLanguageServer(LanguageServerWithTypeScriptCompanion):
                 },
             },
         }
-        return initialize_params
 
     @override
     def _prepare_launch(self) -> None:

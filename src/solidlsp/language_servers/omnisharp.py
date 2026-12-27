@@ -101,16 +101,7 @@ class OmniSharp(SolidLanguageServer):
         Returns the initialize params for the Omnisharp Language Server.
         """
         with open(os.path.join(os.path.dirname(__file__), "omnisharp", "initialize_params.json"), encoding="utf-8") as f:
-            d = json.load(f)
-
-        del d["_description"]
-
-        # processId, rootPath, rootUri and workspaceFolders are set centrally by the InitializeParamsBuilder
-        del d["rootPath"]
-        del d["rootUri"]
-        del d["workspaceFolders"]
-
-        return d
+            return json.load(f)
 
     @classmethod
     def _setup_runtime_dependencies(cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings) -> tuple[str, str]:

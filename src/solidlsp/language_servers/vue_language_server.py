@@ -317,29 +317,11 @@ class VueLanguageServer(LanguageServerWithTypeScriptCompanion):
         return self._merge_reference_results(results, symbol_refs)
 
     def _create_base_initialize_params(self) -> dict:
-        initialize_params = {
-            "locale": "en",
+        return {
             "capabilities": {
                 "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "completion": {"dynamicRegistration": True, "completionItem": {"snippetSupport": True}},
-                    "definition": {"dynamicRegistration": True, "linkSupport": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "signatureHelp": {"dynamicRegistration": True},
-                    "codeAction": {"dynamicRegistration": True},
-                    "rename": {"dynamicRegistration": True, "prepareSupport": True},
+                    "definition": {"linkSupport": True},
                     "publishDiagnostics": {"relatedInformation": True},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "symbol": {"dynamicRegistration": True},
                 },
             },
             "initializationOptions": {
@@ -351,7 +333,6 @@ class VueLanguageServer(LanguageServerWithTypeScriptCompanion):
                 },
             },
         }
-        return initialize_params
 
     def _forward_tsserver_request(self, method: str, params: dict) -> Any:
         if self._ts_server is None:

@@ -159,14 +159,6 @@ class ErlangLanguageServer(SolidLanguageServer):
                         ],
                     },
                 },
-                "textDocument": {
-                    "synchronization": {"didSave": True},
-                    "completion": {"dynamicRegistration": True},
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {"dynamicRegistration": True},
-                    "hover": {"dynamicRegistration": True},
-                },
             },
         }
 

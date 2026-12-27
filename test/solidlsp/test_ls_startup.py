@@ -42,7 +42,10 @@ while True:
         send({"method": "textDocument/publishDiagnostics", "params": {"uri": "file:///a.py", "diagnostics": []}})
         send({"id": "r1", "method": "client/registerCapability", "params": {"registrations": []}})
     elif message.get("id") == "r1":
-        send({"method": "test/registered", "params": {"error": message.get("error")}})
+        registration_error = message.get("error")
+        send({"id": "r2", "method": "workspace/workspaceFolders"})
+    elif message.get("id") == "r2":
+        send({"method": "test/replies", "params": {"registrationError": registration_error, "workspaceFolders": message.get("result")}})
     elif message.get("method") == "shutdown":
         send({"id": message["id"], "result": None})
     elif message.get("method") == "exit":
@@ -52,7 +55,7 @@ while True:
 
 class _MinimalLanguageServer(SolidLanguageServer):
     """
-    Requires definitions, expects references and is ready as soon as the server has processed the client's reply to its request.
+    Requires definitions, expects references and is ready as soon as the server has processed the client's replies to its requests.
     """
 
     _REQUIRED_SERVER_CAPABILITIES = ("definitionProvider",)
@@ -69,21 +72,21 @@ class _MinimalLanguageServer(SolidLanguageServer):
             SolidLSPSettings(solidlsp_dir=str(project_path / "solidlsp"), project_data_path=str(project_path / "data")),
         )
         self.set_request_timeout(30)
-        self._registered = threading.Event()
-        self.registration_reply: dict | None = None
+        self._replies_received = threading.Event()
+        self.client_replies: dict | None = None
 
     def _create_base_initialize_params(self) -> dict:
         return {"capabilities": {}}
 
     def _prepare_launch(self) -> None:
-        def handle_registered(params: dict) -> None:
-            self.registration_reply = params
-            self._registered.set()
+        def handle_replies(params: dict) -> None:
+            self.client_replies = params
+            self._replies_received.set()
 
-        self.server.on_notification("test/registered", handle_registered)
+        self.server.on_notification("test/replies", handle_replies)
 
     def _complete_startup(self) -> None:
-        assert self._registered.wait(timeout=30)
+        assert self._replies_received.wait(timeout=30)
 
 
 class _LogReadingLanguageServer(_MinimalLanguageServer):
@@ -120,7 +123,10 @@ def test_start_returns_once_server_is_operational_and_handles_common_messages(tm
 
     with ls.start_server_context():
         assert ls.is_running()
-        assert ls.registration_reply == {"error": None}
+        assert ls.client_replies == {
+            "registrationError": None,
+            "workspaceFolders": [{"uri": tmp_path.as_uri(), "name": tmp_path.name}],
+        }
 
     assert warnings == []
 

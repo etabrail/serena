@@ -73,20 +73,8 @@ class PHPantomServer(PhpLanguageServer):
         Returns the initialization params for the PHPantom Language Server.
         """
         # declaring client capabilities
-        initialize_params = {
-            "locale": "en",
+        return {
             "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                },
                 "workspace": {
                     "applyEdit": True,
                     "workspaceEdit": {
@@ -96,13 +84,9 @@ class PHPantomServer(PhpLanguageServer):
                         "normalizesLineEndings": True,
                         "changeAnnotationSupport": {"groupsOnLabel": True},
                     },
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "symbol": {"dynamicRegistration": True},
                 },
             },
         }
-        return initialize_params
 
     @override
     def _process_initialize_response(self, init_response: InitializeResult) -> None:

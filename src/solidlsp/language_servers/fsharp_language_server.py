@@ -193,93 +193,19 @@ class FSharpLanguageServer(SolidLanguageServer):
         """
         Returns the initialize params for the F# Language Server.
         """
-        initialize_params = {
+        return {
             "capabilities": {
                 "workspace": {
                     "applyEdit": True,
                     "workspaceEdit": {"documentChanges": True},
-                    "didChangeConfiguration": {"dynamicRegistration": True},
                     "didChangeWatchedFiles": {"dynamicRegistration": True},
-                    "symbol": {"dynamicRegistration": True},
                     "executeCommand": {"dynamicRegistration": True},
                     "configuration": True,
-                    "workspaceFolders": True,
                 },
                 "textDocument": {
-                    "synchronization": {
-                        "dynamicRegistration": True,
-                        "willSave": True,
-                        "willSaveWaitUntil": True,
-                        "didSave": True,
-                    },
-                    "completion": {
-                        "dynamicRegistration": True,
-                        "contextSupport": True,
-                        "completionItem": {
-                            "snippetSupport": True,
-                            "commitCharactersSupport": True,
-                            "documentationFormat": ["markdown", "plaintext"],
-                            "deprecatedSupport": True,
-                        },
-                    },
-                    "hover": {
-                        "dynamicRegistration": True,
-                        "contentFormat": ["markdown", "plaintext"],
-                    },
-                    "signatureHelp": {
-                        "dynamicRegistration": True,
-                        "signatureInformation": {"documentationFormat": ["markdown", "plaintext"]},
-                    },
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentHighlight": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},  # All SymbolKind values (1-26)
-                        "hierarchicalDocumentSymbolSupport": True,
-                    },
-                    "codeAction": {
-                        "dynamicRegistration": True,
-                        "codeActionLiteralSupport": {
-                            "codeActionKind": {
-                                "valueSet": [
-                                    "",
-                                    "quickfix",
-                                    "refactor",
-                                    "refactor.extract",
-                                    "refactor.inline",
-                                    "refactor.rewrite",
-                                    "source",
-                                    "source.organizeImports",
-                                ]
-                            }
-                        },
-                    },
-                    "codeLens": {"dynamicRegistration": True},
-                    "formatting": {"dynamicRegistration": True},
-                    "rangeFormatting": {"dynamicRegistration": True},
-                    "onTypeFormatting": {"dynamicRegistration": True},
-                    "rename": {"dynamicRegistration": True},
-                    "documentLink": {"dynamicRegistration": True},
-                    "publishDiagnostics": {
-                        "relatedInformation": True,
-                        "versionSupport": False,
-                        "tagSupport": {"valueSet": [1, 2]},
-                    },
-                    "implementation": {"dynamicRegistration": True},
-                    "typeDefinition": {"dynamicRegistration": True},
-                    "colorProvider": {"dynamicRegistration": True},
-                    "foldingRange": {
-                        "dynamicRegistration": True,
-                        "rangeLimit": 5000,
-                        "lineFoldingOnly": True,
-                    },
-                    "declaration": {"dynamicRegistration": True},
-                    "selectionRange": {"dynamicRegistration": True},
+                    "publishDiagnostics": {"relatedInformation": True, "tagSupport": {"valueSet": [1, 2]}},
                 },
-                "window": {
-                    "workDoneProgress": True,
-                },
+                "window": {"workDoneProgress": True},
             },
             "initializationOptions": {
                 # F# specific initialization options
@@ -320,10 +246,7 @@ class FSharpLanguageServer(SolidLanguageServer):
                 "workspaceModePeekDeepLevel": 2,
                 "workspacePath": self.repository_root_path,
             },
-            "trace": "off",
         }
-
-        return initialize_params
 
     def _get_dotnet_root(self) -> str:
         """

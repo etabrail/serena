@@ -81,33 +81,16 @@ class AdaLanguageServer(SolidLanguageServer):
 
     def _create_base_initialize_params(self) -> dict:
         """Returns the initialization params for the Ada Language Server."""
-        result = {
+        return {
             "capabilities": {
-                "workspace": {
-                    "applyEdit": True,
-                    "workspaceEdit": {"documentChanges": True},
-                    "symbol": {"symbolKind": {"valueSet": list(range(1, 27))}},
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                },
+                "workspace": {"applyEdit": True, "workspaceEdit": {"documentChanges": True}},
                 "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "definition": {"dynamicRegistration": True, "linkSupport": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
+                    "definition": {"linkSupport": True},
                     "publishDiagnostics": {"relatedInformation": True},
                 },
-                "general": {"positionEncodings": ["utf-16"]},
             },
             "initializationOptions": {},
-            "trace": "off",
         }
-        return result
 
     @override
     def _prepare_launch(self) -> None:

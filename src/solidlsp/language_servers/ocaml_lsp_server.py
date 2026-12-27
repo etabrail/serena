@@ -320,52 +320,22 @@ class OcamlLanguageServer(SolidLanguageServer):
         Returns the initialize params for the OCaml Language Server.
         Supports both OCaml and Reason.
         """
-        initialize_params = {
-            "locale": "en",
+        return {
             "capabilities": {
-                "workspace": {
-                    "workspaceFolders": True,
-                    "configuration": True,
-                },
+                "workspace": {"configuration": True},
                 "textDocument": {
                     "publishDiagnostics": {
                         "relatedInformation": True,
-                        "versionSupport": False,
                         "tagSupport": {"valueSet": [1, 2]},
                         "codeDescriptionSupport": True,
                         "dataSupport": True,
                     },
-                    "diagnostic": {"dynamicRegistration": True, "relatedDocumentSupport": False},
-                    "synchronization": {
-                        "dynamicRegistration": True,
-                        "willSave": True,
-                        "willSaveWaitUntil": True,
-                        "didSave": True,
-                    },
-                    "completion": {
-                        "dynamicRegistration": True,
-                        "completionItem": {
-                            "snippetSupport": True,
-                            "documentationFormat": ["markdown", "plaintext"],
-                        },
-                    },
-                    "hover": {
-                        "dynamicRegistration": True,
-                        "contentFormat": ["markdown", "plaintext"],
-                    },
-                    "definition": {"dynamicRegistration": True, "linkSupport": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                    },
-                    "formatting": {"dynamicRegistration": True},
-                    "rename": {"dynamicRegistration": True, "prepareSupport": True},
+                    "diagnostic": {"dynamicRegistration": True},
+                    "definition": {"linkSupport": True},
                 },
             },
             "trace": "verbose",
         }
-        return initialize_params
 
     @override
     def _process_initialize_response(self, init_response: InitializeResult) -> None:

@@ -249,28 +249,10 @@ class BSLLanguageServer(SolidLanguageServer):
 
     def _create_base_initialize_params(self) -> dict:
         return {
-            "locale": "en",
             "capabilities": {
                 "window": {"workDoneProgress": True},
-                "general": {"positionEncodings": ["utf-16"]},
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "definition": {"dynamicRegistration": True, "linkSupport": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "rename": {"dynamicRegistration": True, "prepareSupport": True},
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeWatchedFiles": {"dynamicRegistration": True},
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "symbol": {"dynamicRegistration": True},
-                },
+                "textDocument": {"definition": {"linkSupport": True}},
+                "workspace": {"didChangeWatchedFiles": {"dynamicRegistration": True}},
             },
         }
 

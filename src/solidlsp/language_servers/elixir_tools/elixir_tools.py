@@ -299,8 +299,7 @@ class ElixirTools(SolidLanguageServer):
         """
         Returns the initialize params for the Expert Language Server.
         """
-        initialize_params = {
-            "locale": "en",
+        return {
             "initializationOptions": {
                 "mix_env": "dev",
                 "mix_target": "host",
@@ -308,52 +307,10 @@ class ElixirTools(SolidLanguageServer):
                 "extensions": {"credo": {"enable": True, "cli_options": []}},
             },
             "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "completion": {
-                        "dynamicRegistration": True,
-                        "completionItem": {"snippetSupport": True, "documentationFormat": ["markdown", "plaintext"]},
-                    },
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "formatting": {"dynamicRegistration": True},
-                    "codeAction": {
-                        "dynamicRegistration": True,
-                        "codeActionLiteralSupport": {
-                            "codeActionKind": {
-                                "valueSet": [
-                                    "quickfix",
-                                    "refactor",
-                                    "refactor.extract",
-                                    "refactor.inline",
-                                    "refactor.rewrite",
-                                    "source",
-                                    "source.organizeImports",
-                                ]
-                            }
-                        },
-                    },
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "executeCommand": {"dynamicRegistration": True},
-                },
-                "window": {
-                    "showMessage": {"messageActionItem": {"additionalPropertiesSupport": True}},
-                    "showDocument": {"support": True},
-                    "workDoneProgress": True,
-                },
+                "workspace": {"executeCommand": {"dynamicRegistration": True}},
+                "window": {"workDoneProgress": True},
             },
         }
-
-        return initialize_params
 
     @override
     def _prepare_launch(self) -> None:

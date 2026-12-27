@@ -95,26 +95,9 @@ class VtsLanguageServer(SolidLanguageServer):
             self._custom_settings.settings = {**settings, "initializationOptions": settings["initialization_options"]}
 
         initialize_params: dict = {
-            "locale": "en",
             "initializationOptions": {"typescript": {"disableAutomaticTypeAcquisition": True}},
             "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "definition": {"dynamicRegistration": True},
-                    "references": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "dynamicRegistration": True,
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                    "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
-                    "signatureHelp": {"dynamicRegistration": True},
-                    "codeAction": {"dynamicRegistration": True},
-                },
                 "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                    "symbol": {"dynamicRegistration": True},
                     "configuration": True,  # This might be needed for vtsls
                 },
             },

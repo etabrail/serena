@@ -161,18 +161,6 @@ class PhpactorServer(PhpLanguageServer):
 
         return {
             "capabilities": {
-                "textDocument": {
-                    "synchronization": {"didSave": True, "dynamicRegistration": True},
-                    "definition": {"dynamicRegistration": True},
-                    "documentSymbol": {
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                },
-                "workspace": {
-                    "workspaceFolders": True,
-                    "didChangeConfiguration": {"dynamicRegistration": True},
-                },
                 # Phpactor reports its workspace indexing as work-done progress, which is what the
                 # first cross-file query waits on
                 "window": {"workDoneProgress": True},

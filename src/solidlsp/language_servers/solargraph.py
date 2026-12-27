@@ -13,6 +13,7 @@ import threading
 
 from overrides import override
 
+from solidlsp.initialize_params import DefaultInitializeParamsBuilder, InitializeParamsBuilder
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult
@@ -257,6 +258,12 @@ class Solargraph(SolidLanguageServer):
 
         return base_patterns
 
+    @override
+    def _create_initialize_params_builder(self) -> InitializeParamsBuilder:
+        # features which Solargraph can register dynamically (e.g. completion) are absent from its initialize response
+        return DefaultInitializeParamsBuilder(self, prefer_static_registration=True)
+
+    @override
     def _create_base_initialize_params(self) -> dict:
         """
         Returns the initialize params for the Solargraph Language Server.
@@ -267,17 +274,7 @@ class Solargraph(SolidLanguageServer):
             "initializationOptions": {
                 "exclude": exclude_patterns,
             },
-            "capabilities": {
-                "workspace": {
-                    "workspaceEdit": {"documentChanges": True},
-                },
-                "textDocument": {
-                    "documentSymbol": {
-                        "hierarchicalDocumentSymbolSupport": True,
-                        "symbolKind": {"valueSet": list(range(1, 27))},
-                    },
-                },
-            },
+            "capabilities": {"workspace": {"workspaceEdit": {"documentChanges": True}}},
             "trace": "verbose",
         }
         return initialize_params

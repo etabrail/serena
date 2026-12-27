@@ -4,6 +4,7 @@ import logging
 import os
 import pathlib
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Self, cast
 
 from solidlsp.lsp_protocol_handler.lsp_types import InitializeParams, WorkspaceFolder
@@ -13,6 +14,87 @@ if TYPE_CHECKING:
 
 
 log = logging.getLogger(__name__)
+
+
+def _create_default_client_capabilities() -> dict[str, Any]:
+    """
+    :return: the capabilities of SolidLSP as a client, which are the same for all language servers.
+        They comprise only the features which SolidLSP uses.
+    """
+    all_symbol_kinds = list(range(1, 27))
+    code_action_kinds = [
+        "",
+        "quickfix",
+        "refactor",
+        "refactor.extract",
+        "refactor.inline",
+        "refactor.rewrite",
+        "source",
+        "source.organizeImports",
+        "source.fixAll",
+    ]
+    return {
+        "general": {"positionEncodings": ["utf-16"]},
+        "workspace": {
+            "workspaceFolders": True,
+            "didChangeConfiguration": {"dynamicRegistration": True},
+            "symbol": {"dynamicRegistration": True, "symbolKind": {"valueSet": all_symbol_kinds}},
+        },
+        "textDocument": {
+            "synchronization": {"dynamicRegistration": True, "didSave": True},
+            "documentSymbol": {
+                "dynamicRegistration": True,
+                "hierarchicalDocumentSymbolSupport": True,
+                "symbolKind": {"valueSet": all_symbol_kinds},
+            },
+            "definition": {"dynamicRegistration": True},
+            "implementation": {"dynamicRegistration": True},
+            "references": {"dynamicRegistration": True},
+            "callHierarchy": {"dynamicRegistration": True},
+            "typeHierarchy": {"dynamicRegistration": True},
+            "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
+            "completion": {
+                "dynamicRegistration": True,
+                # some servers offer completions only to clients which support snippets
+                "completionItem": {"snippetSupport": True},
+            },
+            "signatureHelp": {"dynamicRegistration": True},
+            "codeAction": {
+                "dynamicRegistration": True,
+                "codeActionLiteralSupport": {"codeActionKind": {"valueSet": code_action_kinds}},
+                "isPreferredSupport": True,
+                "disabledSupport": True,
+                "dataSupport": True,
+                "resolveSupport": {"properties": ["edit"]},
+                "honorsChangeAnnotations": True,
+            },
+            "formatting": {"dynamicRegistration": True},
+            "rangeFormatting": {"dynamicRegistration": True},
+            "rename": {"dynamicRegistration": True},
+        },
+    }
+
+
+def _merge_dicts(base: dict[str, Any], overrides: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    :param base: a dictionary
+    :param overrides: the values which take precedence over the ones in `base`, where nested dictionaries are merged
+    :return: a new dictionary with the merged content
+    """
+    result = dict(base)
+    for key, value in overrides.items():
+        base_value = result.get(key)
+        result[key] = _merge_dicts(base_value, value) if isinstance(base_value, dict) and isinstance(value, dict) else value
+    return result
+
+
+def _remove_key(data: dict[str, Any], key: str) -> dict[str, Any]:
+    """
+    :param data: a dictionary
+    :param key: the key to remove at all levels of nested dictionaries
+    :return: a new dictionary without the key
+    """
+    return {k: _remove_key(v, key) if isinstance(v, dict) else v for k, v in data.items() if k != key}
 
 
 class InitializeParamsBuilder(ABC):
@@ -40,11 +122,30 @@ class InitializeParamsBuilder(ABC):
 
 
 class DefaultInitializeParamsBuilder(InitializeParamsBuilder):
-    def __init__(self, ls: "SolidLanguageServer", set_workspace_folders: bool = True, set_root_uri: bool = True):
+    """
+    Adds the parameters which are determined by SolidLSP and the project, including the client capabilities.
+    Capabilities in the base options take precedence over the default capabilities.
+    """
+
+    def __init__(
+        self,
+        ls: "SolidLanguageServer",
+        set_workspace_folders: bool = True,
+        set_root_uri: bool = True,
+        prefer_static_registration: bool = False,
+    ):
+        """
+        :param ls: the language server
+        :param set_workspace_folders: whether to pass the workspace folders
+        :param set_root_uri: whether to pass the root directory
+        :param prefer_static_registration: whether to omit the support for dynamic registration from the default capabilities,
+            such that the server advertises all of its features in the initialize response
+        """
         super().__init__()
         self._ls = ls
         self._set_workspace_folders = set_workspace_folders
         self._set_root_uri = set_root_uri
+        self._prefer_static_registration = prefer_static_registration
 
     @staticmethod
     def _create_workspace_folder_entry(path: str) -> WorkspaceFolder:
@@ -56,6 +157,7 @@ class DefaultInitializeParamsBuilder(InitializeParamsBuilder):
 
         self._set("processId", os.getpid())
         self._set("clientInfo", {"name": "Serena"})
+        self._params.setdefault("locale", "en")
 
         # Some language servers treat rootUri as an additional analysis root on top of
         # workspaceFolders, with no de-duplication, which can cause unbounded indexing.
@@ -96,36 +198,8 @@ class DefaultInitializeParamsBuilder(InitializeParamsBuilder):
                     self._params[init_options_key] = custom_init_options
                 log.info("Final initialization options: %s", self._params[init_options_key])
 
-        # advertise standard LSP 3.17 code-action, formatting, and call-hierarchy client
-        # capabilities without clobbering server-specific capability customizations
-        capabilities = self._params.setdefault("capabilities", {})
-        if isinstance(capabilities, dict):
-            text_doc = capabilities.setdefault("textDocument", {})
-            if isinstance(text_doc, dict):
-                code_action = text_doc.setdefault("codeAction", {})
-                if isinstance(code_action, dict):
-                    code_action.setdefault(
-                        "codeActionLiteralSupport",
-                        {
-                            "codeActionKind": {
-                                "valueSet": [
-                                    "",
-                                    "quickfix",
-                                    "refactor",
-                                    "refactor.extract",
-                                    "refactor.inline",
-                                    "refactor.rewrite",
-                                    "source",
-                                    "source.organizeImports",
-                                    "source.fixAll",
-                                ]
-                            }
-                        },
-                    )
-                    code_action.setdefault("disabledSupport", True)
-                    code_action.setdefault("dataSupport", True)
-                    code_action.setdefault("resolveSupport", {"properties": ["edit"]})
-                    code_action.setdefault("honorsChangeAnnotations", True)
-                text_doc.setdefault("formatting", {"dynamicRegistration": True})
-                text_doc.setdefault("rangeFormatting", {"dynamicRegistration": True})
-                text_doc.setdefault("callHierarchy", {"dynamicRegistration": True})
+        # add client capabilities
+        default_capabilities = _create_default_client_capabilities()
+        if self._prefer_static_registration:
+            default_capabilities = _remove_key(default_capabilities, "dynamicRegistration")
+        self._params["capabilities"] = _merge_dicts(default_capabilities, self._params.get("capabilities", {}))
