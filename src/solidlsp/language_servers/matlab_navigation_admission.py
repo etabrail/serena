@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from solidlsp.language_servers.matlab_external_targets import MatlabExternalTargets
 from solidlsp.language_servers.matlab_navigation_files import MatlabNavigationFiles, proto_err
 from solidlsp.language_servers.matlab_sources import MatlabSourceViews
 from solidlsp.ls import DroppedLocationReason, SymbolBody
@@ -22,6 +23,7 @@ class MatlabNavigationAdmission:
 
     def __init__(self, language_server: MatlabLanguageServer, files: MatlabNavigationFiles, *, required_role: str | None = None) -> None:
         self._files = files
+        self.external = MatlabExternalTargets(language_server)
         self._views = MatlabSourceViews(language_server)
         self._entities: dict[tuple[str, bool], NavigationEntity] = {}
         self._verified: set[str] = set()

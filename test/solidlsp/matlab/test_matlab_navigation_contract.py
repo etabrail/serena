@@ -23,7 +23,9 @@ from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import (
     BoundNameTarget,
     BoundPositionTarget,
+    ExternalDefinitionCandidate,
     ExternalNavigationTarget,
+    FileExternalTarget,
     LocalDefinitionCandidate,
     NavigationEntity,
     NavigationPosition,
@@ -2545,7 +2547,7 @@ def test_runtime_matlab_outgoing_shared_issues(tmp_path: pathlib.Path) -> None:
     assert "pkgB" not in rendered and "pkgB" not in warning
 
 
-@pytest.mark.parametrize("case", ["exact", "receiver-visible", "receiver-mixed", "receiver-hidden"])
+@pytest.mark.parametrize("case", ["exact", "wildcard-external", "receiver-visible", "receiver-mixed", "receiver-hidden"])
 def test_runtime_matlab_ambiguity(tmp_path: pathlib.Path, case: str) -> None:
     """Keep structured ambiguity and candidate-free evidence across definition and outgoing projections."""
     _, harness, package = _resolve_server_repo_and_harness()
@@ -2566,6 +2568,25 @@ def test_runtime_matlab_ambiguity(tmp_path: pathlib.Path, case: str) -> None:
         regex = r"\b(x)\(\);"
         expected_codes = ("import_scope",)
         expected_labels: list[str] = []
+        expected_drops = 0
+        expected_outgoing_sites = 1
+    elif case == "wildcard-external":
+        # one imported function belongs to the project and one belongs to the MATLAB path
+        caller_name = "main.m"
+        caller_path = root / caller_name
+        pkg_a = root / "+pkgA" / "helper.m"
+        pkg_b = tmp_path / "toolbox" / "+pkgB" / "helper.m"
+        pkg_b.parent.mkdir(parents=True)
+        pkg_b.write_bytes(b"function helper()\nend\n")
+        sources = {
+            caller_path: "function main()\n    import pkgA.*\n    import pkgB.*\n    helper();\nend\n",
+            pkg_a: "function helper()\nend\n",
+        }
+        path_map = {"pkgA.helper": pkg_a, "pkgB.helper": pkg_b}
+        ignored_paths = []
+        regex = r"\b(helper)\(\);"
+        expected_codes = ("wildcard_import",)
+        expected_labels = list(path_map)
         expected_drops = 0
         expected_outgoing_sites = 1
     else:
@@ -2644,6 +2665,12 @@ def test_runtime_matlab_ambiguity(tmp_path: pathlib.Path, case: str) -> None:
         elif case == "receiver-hidden":
             assert "visible candidate" not in declaration_text
             assert "Project rules hide 2 other candidates." in declaration_text
+        elif case == "wildcard-external":
+            local, external = definition.candidates
+            assert isinstance(local, LocalDefinitionCandidate)
+            assert isinstance(external, ExternalDefinitionCandidate)
+            assert isinstance(external.target, FileExternalTarget)
+            assert pathlib.Path(PathUtils.uri_to_path(external.target.uri)) == pkg_b
         elif case == "receiver-visible":
             assert "Project rules hide" not in declaration_text
         else:
@@ -2660,6 +2687,15 @@ def test_runtime_matlab_ambiguity(tmp_path: pathlib.Path, case: str) -> None:
             assert site.ambiguity_codes == expected_codes
             assert site.reason == expected_reason
             assert [candidate.label for candidate in site.candidates] == expected_labels
+
+            # each response assigns its own IDs to local declarations
+            for actual, expected in zip(site.candidates, definition.candidates, strict=True):
+                if isinstance(expected, LocalDefinitionCandidate):
+                    assert isinstance(actual, LocalDefinitionCandidate)
+                    assert actual.entity.uri == expected.entity.uri
+                    assert actual.entity.selection_range == expected.entity.selection_range
+                else:
+                    assert actual == expected
 
         rendered = answer.represent()
         warning = answer.completeness_warning

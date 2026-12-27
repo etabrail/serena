@@ -1,40 +1,47 @@
-"""Strict wire decoding for MATLAB outgoing-call responses."""
+"""Resolve MATLAB outgoing call tables against admitted source files."""
 
 # SPDX-License-Identifier: MIT
 
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass
-from typing import Any, Literal, cast, get_args
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, get_args
 
-from solidlsp.language_servers.matlab_navigation_files import MatlabNavigationFiles, parse_range, proto_err
+from solidlsp.language_servers.matlab_external_targets import MatlabExternalTargets
+from solidlsp.language_servers.matlab_navigation_admission import MatlabNavigationAdmission
+from solidlsp.language_servers.matlab_navigation_candidates import MatlabCandidateAdmission, MatlabNavigationCandidates
+from solidlsp.language_servers.matlab_navigation_files import MatlabNavigationFiles, parse_range, proto_err, range_within
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls_types import SymbolKind
 from solidlsp.ls_utils import PathUtils
 from solidlsp.navigation import (
     AmbiguityCode,
+    AuthoritativeOutgoingResult,
     BoundNameTarget,
-    BuiltinExternalTarget,
-    ExternalFileTargetKind,
-    ExternalMetadataTargetKind,
+    CallEdge,
     ExternalNavigationTarget,
     FileExternalTarget,
-    MetadataExternalTarget,
+    NavigationDroppedLocation,
+    NavigationEntity,
     NavigationRange,
     OutgoingCallEdgeKind,
     OutgoingCallerKind,
+    OutgoingCallSite,
     OutgoingCallTargetKind,
+    OutgoingCallUnresolvedKind,
     OutgoingTarget,
+    ResolvedCallSite,
     ScriptTarget,
+    UnresolvedCallSite,
+    WorkspaceCallee,
 )
 
-_VALID_EXTERNAL_FILE_KINDS = frozenset(get_args(ExternalFileTargetKind))
-_VALID_EXTERNAL_METADATA_KINDS = frozenset(get_args(ExternalMetadataTargetKind))
+if TYPE_CHECKING:
+    from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
+
+
 _CALLABLE_EXTERNAL_KINDS = frozenset({"class", "function", "method", "builtin", "script", "unknown"})
-_FILE_EXTERNAL_TARGET_KEYS = frozenset({"origin", "qualifiedName", "kind", "uri"})
-_PATHLESS_EXTERNAL_TARGET_KEYS = frozenset({"origin", "qualifiedName", "kind"})
 _VALID_OUTGOING_CALLER_KINDS = frozenset(get_args(OutgoingCallerKind))
 _VALID_OUTGOING_TARGET_KINDS = frozenset(get_args(OutgoingCallTargetKind))
 _VALID_OUTGOING_EDGE_KINDS = frozenset(get_args(OutgoingCallEdgeKind))
@@ -68,34 +75,6 @@ _CALLEE_EXTERNAL_KEYS = frozenset({"kind", "externalTarget"})
 _RESOLVED_SITE_KEYS = frozenset({"range", "expression", "edges"})
 _UNRESOLVED_SITE_KEYS = frozenset({"range", "expression", "issueId"})
 _EDGE_KEYS = frozenset({"calleeId", "edgeKind", "isVirtualDispatch"})
-_WINDOWS_ABS_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]|^\\\\")
-
-_AMBIGUITY_EXPLANATIONS: dict[AmbiguityCode, str] = {
-    "import_scope": "The imports in this scope do not identify one declaration.",
-    "wildcard_import": "More than one wildcard import matches this name.",
-    "inherited_member": "More than one superclass defines this member.",
-    "inherited_property_type": "Superclasses specify different types for this property.",
-}
-
-
-@dataclass(frozen=True, kw_only=True)
-class _LocalCandidateSpec:
-    label: str
-    entity_id: str
-
-
-@dataclass(frozen=True, kw_only=True)
-class _ExternalCandidateSpec:
-    label: str
-    target: ExternalNavigationTarget
-
-
-@dataclass(frozen=True, kw_only=True)
-class _LabelCandidateSpec:
-    label: str
-
-
-_CandidateSpec = _LocalCandidateSpec | _ExternalCandidateSpec | _LabelCandidateSpec
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -123,14 +102,14 @@ class _ParsedCallEdge:
 class _ParsedAmbiguousOutgoingIssue:
     issue: Literal["ambiguous"]
     ambiguity_codes: tuple[AmbiguityCode, ...]
-    candidates: tuple[_CandidateSpec, ...]
+    candidates: MatlabNavigationCandidates
 
 
 @dataclass(frozen=True, kw_only=True)
 class _ParsedReasonOutgoingIssue:
     issue: _ReasonOutgoingIssueKind
     reason: str
-    candidates: tuple[_CandidateSpec, ...]
+    candidates: MatlabNavigationCandidates
 
 
 _ParsedOutgoingIssue = _ParsedAmbiguousOutgoingIssue | _ParsedReasonOutgoingIssue
@@ -154,14 +133,14 @@ _ParsedOutgoingCallSite = _ParsedResolvedCallSite | _ParsedUnresolvedCallSite
 
 
 @dataclass(frozen=True, kw_only=True)
-class MatlabUnsupportedOutgoingResponse:
+class _UnsupportedOutgoingResponse:
     """An unsupported outgoing result before reason sanitization."""
 
     reason: str
 
 
 @dataclass(frozen=True, kw_only=True)
-class MatlabDecodedOutgoingResponse:
+class _DecodedOutgoingResponse:
     """A complete outgoing wire graph before project admission."""
 
     files: MatlabNavigationFiles
@@ -205,58 +184,8 @@ class _FirstUseIndex:
             raise proto_err(method, self._incomplete_error)
 
 
-class MatlabOutgoingResponseDecoder:
-    """Decode outgoing responses and shared external/candidate records without applying project policy."""
-
-    @staticmethod
-    def parse_external_target(raw: object, method: str, ctx: str) -> ExternalNavigationTarget:
-        if not isinstance(raw, dict):
-            raise proto_err(method, f"{ctx} must be an object.")
-        obj = cast(dict[str, Any], raw)
-        keys = obj.keys()
-        for key in keys:
-            if obj[key] is None:
-                raise proto_err(method, f"{ctx}.{key} must not be null.")
-
-        origin = obj.get("origin")
-        if origin not in ("file", "metadata", "builtin"):
-            raise proto_err(method, f"{ctx}.origin must be 'file', 'metadata', or 'builtin', got {origin!r}.")
-
-        expected_keys = _FILE_EXTERNAL_TARGET_KEYS if origin == "file" else _PATHLESS_EXTERNAL_TARGET_KEYS
-        if keys != expected_keys:
-            raise proto_err(
-                method,
-                f"{ctx} keys {sorted(keys)} do not match exact '{origin}' externalTarget keys {sorted(expected_keys)}.",
-            )
-
-        qname = obj["qualifiedName"]
-        if not isinstance(qname, str) or not qname.strip():
-            raise proto_err(method, f"{ctx}.qualifiedName must be a non-blank string.")
-
-        kind = obj["kind"]
-        if origin == "file":
-            if not isinstance(kind, str) or kind not in _VALID_EXTERNAL_FILE_KINDS:
-                raise proto_err(method, f"{ctx}.kind invalid for origin 'file': {kind!r}.")
-            uri = obj["uri"]
-            if not isinstance(uri, str) or not uri.startswith("file://"):
-                raise proto_err(method, f"{ctx}.uri must be a canonical file:// URI without query/fragment.")
-            try:
-                MatlabSourceTable.checked_file_key(uri)
-                uri_path = PathUtils.uri_to_path(uri)
-            except (ValueError, OSError) as exc:
-                raise proto_err(method, f"{ctx}.uri is not a valid canonical file URI: {exc}") from exc
-            if not (os.path.isabs(uri_path) or _WINDOWS_ABS_PATH_RE.match(uri_path)):
-                raise proto_err(method, f"{ctx}.uri must resolve to an absolute path.")
-            return FileExternalTarget(qualified_name=qname, kind=cast(ExternalFileTargetKind, kind), uri=uri)
-
-        if origin == "metadata":
-            if not isinstance(kind, str) or kind not in _VALID_EXTERNAL_METADATA_KINDS:
-                raise proto_err(method, f"{ctx}.kind invalid for origin 'metadata': {kind!r}.")
-            return MetadataExternalTarget(qualified_name=qname, kind=cast(ExternalMetadataTargetKind, kind))
-
-        if kind != "builtin":
-            raise proto_err(method, f"{ctx}.kind must be 'builtin' for origin 'builtin', got {kind!r}.")
-        return BuiltinExternalTarget(qualified_name=qname)
+class _OutgoingWire:
+    """Validate call tables and their cross-references before admission."""
 
     @staticmethod
     def external_callee_identity(target: ExternalNavigationTarget) -> tuple[str, str, str, str | None]:
@@ -269,64 +198,6 @@ class MatlabOutgoingResponseDecoder:
                 file_key = target.uri.lower()
         return (target.origin, target.qualified_name, target.kind, file_key)
 
-    @staticmethod
-    def parse_ambiguity_codes(raw: object, method: str, context: str) -> tuple[AmbiguityCode, ...]:
-        if not isinstance(raw, list) or not raw:
-            raise proto_err(method, f"{context} must be a non-empty list of ambiguity codes.")
-        codes: list[AmbiguityCode] = []
-        for index, code in enumerate(raw):
-            if not isinstance(code, str) or code not in _AMBIGUITY_EXPLANATIONS:
-                raise proto_err(method, f"{context}[{index}] has invalid ambiguity code {code!r}.")
-            codes.append(cast(AmbiguityCode, code))
-        if codes != sorted(set(codes)):
-            raise proto_err(method, f"{context} must contain distinct codes in lexical order.")
-        return tuple(codes)
-
-    @classmethod
-    def parse_candidate_records(
-        cls,
-        raw_candidates: object,
-        *,
-        files: MatlabNavigationFiles,
-        method: str,
-        context: str,
-        referenced_local_ids: set[str],
-    ) -> tuple[_CandidateSpec, ...]:
-        if not isinstance(raw_candidates, list):
-            raise proto_err(method, f"{context} must be a list.")
-
-        specs: list[_CandidateSpec] = []
-        for index, raw_cand in enumerate(raw_candidates):
-            cand_context = f"{context}[{index}]"
-            if not isinstance(raw_cand, dict):
-                raise proto_err(method, f"{cand_context} must be an object.")
-            cand = cast(dict[str, Any], raw_cand)
-            kind = cand.get("kind")
-            label = cand.get("label")
-            if not isinstance(label, str) or not label.strip():
-                raise proto_err(method, f"{cand_context}.label must be a non-empty string.")
-
-            if kind == "local":
-                if cand.keys() != {"kind", "label", "entityId"}:
-                    raise proto_err(method, f"{cand_context} local candidate has invalid keys.")
-                entity_id = cand["entityId"]
-                if not isinstance(entity_id, str) or entity_id not in files:
-                    raise proto_err(method, f"{cand_context}.entityId {entity_id!r} not found in files.")
-                referenced_local_ids.add(entity_id)
-                specs.append(_LocalCandidateSpec(label=label, entity_id=entity_id))
-            elif kind == "external":
-                if cand.keys() != {"kind", "label", "externalTarget"}:
-                    raise proto_err(method, f"{cand_context} external candidate has invalid keys.")
-                target = cls.parse_external_target(cand["externalTarget"], method, f"{cand_context}.externalTarget")
-                specs.append(_ExternalCandidateSpec(label=label, target=target))
-            elif kind == "label":
-                if cand.keys() != {"kind", "label"}:
-                    raise proto_err(method, f"{cand_context} label candidate has invalid keys.")
-                specs.append(_LabelCandidateSpec(label=label))
-            else:
-                raise proto_err(method, f"{cand_context}.kind must be 'local', 'external', or 'label'.")
-        return tuple(specs)
-
     @classmethod
     def decode(
         cls,
@@ -334,7 +205,7 @@ class MatlabOutgoingResponseDecoder:
         *,
         method: str,
         submitted_target: OutgoingTarget,
-    ) -> MatlabDecodedOutgoingResponse | MatlabUnsupportedOutgoingResponse:
+    ) -> _DecodedOutgoingResponse | _UnsupportedOutgoingResponse:
         if not isinstance(response, dict):
             raise proto_err(method, f"expected object, got {type(response).__name__}.")
         payload = cast(dict[str, Any], response)
@@ -343,7 +214,7 @@ class MatlabOutgoingResponseDecoder:
             reason = payload.get("reason")
             if payload.keys() != {"outcome", "reason"} or not isinstance(reason, str) or not reason.strip():
                 raise proto_err(method, "unsupported outcome requires only a non-blank reason.")
-            return MatlabUnsupportedOutgoingResponse(reason=reason)
+            return _UnsupportedOutgoingResponse(reason=reason)
 
         if outcome != "analyzed" or payload.keys() not in (_OUTGOING_ANALYZED_KEYS, _OUTGOING_ANALYZED_PROTOTYPE_KEYS):
             raise proto_err(method, "invalid outcome or analyzed fields.")
@@ -367,7 +238,7 @@ class MatlabOutgoingResponseDecoder:
         sites = cls._decode_sites(raw_sites, method, len(callees), len(issues))
         files.require_exact_coverage(referenced_ids)
 
-        return MatlabDecodedOutgoingResponse(
+        return _DecodedOutgoingResponse(
             files=files,
             caller_id=caller.caller_id,
             caller_kind=caller.caller_kind,
@@ -476,7 +347,7 @@ class MatlabOutgoingResponseDecoder:
             elif ckind == "external":
                 if cobj.keys() != _CALLEE_EXTERNAL_KEYS:
                     raise proto_err(method, f"{ctx} external callee has invalid keys {sorted(cobj.keys())}.")
-                external = cls.parse_external_target(cobj["externalTarget"], method, f"{ctx}.externalTarget")
+                external = MatlabExternalTargets.parse(cobj["externalTarget"], method, f"{ctx}.externalTarget")
                 if external.kind not in _CALLABLE_EXTERNAL_KINDS:
                     raise proto_err(method, f"{ctx}.externalTarget.kind {external.kind!r} is not callable.")
                 identity = cls.external_callee_identity(external)
@@ -488,9 +359,8 @@ class MatlabOutgoingResponseDecoder:
                 raise proto_err(method, f"{ctx}.kind must be 'entity' or 'external', got {ckind!r}.")
         return tuple(callee_specs)
 
-    @classmethod
+    @staticmethod
     def _decode_issues(
-        cls,
         raw_issues: list[Any],
         files: MatlabNavigationFiles,
         method: str,
@@ -513,14 +383,16 @@ class MatlabOutgoingResponseDecoder:
             if issue == "ambiguous":
                 if issue_obj.keys() != {"issue", "ambiguityCodes", "candidates"}:
                     raise proto_err(method, f"{ctx} ambiguous keys {sorted(issue_obj.keys())} are invalid.")
-                ambiguity_codes = cls.parse_ambiguity_codes(issue_obj["ambiguityCodes"], method, f"{ctx}.ambiguityCodes")
+                ambiguity_codes = MatlabNavigationCandidates.parse_ambiguity_codes(
+                    issue_obj["ambiguityCodes"], method, f"{ctx}.ambiguityCodes"
+                )
             else:
                 if issue_obj.keys() != {"issue", "reason", "candidates"}:
                     raise proto_err(method, f"{ctx} unresolved keys {sorted(issue_obj.keys())} are invalid.")
                 reason = issue_obj["reason"]
                 if not isinstance(reason, str) or not reason.strip():
                     raise proto_err(method, f"{ctx}.reason must be a non-blank string.")
-            candidates = cls.parse_candidate_records(
+            candidates = MatlabNavigationCandidates.parse(
                 issue_obj["candidates"],
                 files=files,
                 method=method,
@@ -607,3 +479,165 @@ class MatlabOutgoingResponseDecoder:
         callee_ids.require_complete(callee_count, method)
         issue_ids.require_complete(issue_count, method)
         return tuple(parsed_sites)
+
+
+@dataclass(frozen=True, kw_only=True)
+class _AdmittedOutgoingIssue:
+    issue: OutgoingCallUnresolvedKind
+    reason: str
+    ambiguity_codes: tuple[AmbiguityCode, ...]
+    admission: MatlabCandidateAdmission
+
+
+class MatlabOutgoingResponseDecoder:
+    """Resolve MATLAB outgoing call tables against admitted source files."""
+
+    METHOD: ClassVar[str] = "matlab/resolveOutgoingCalls"
+
+    def __init__(self, language_server: MatlabLanguageServer) -> None:
+        self._ls = language_server
+
+    def decode(
+        self,
+        response: object,
+        *,
+        submitted_target: OutgoingTarget,
+    ) -> AuthoritativeOutgoingResult:
+        method = self.METHOD
+        decoded = _OutgoingWire.decode(
+            response,
+            method=method,
+            submitted_target=submitted_target,
+        )
+        if isinstance(decoded, _UnsupportedOutgoingResponse):
+            return AuthoritativeOutgoingResult(unsupported_reason=self._ls._sanitize_reference_reason_text(decoded.reason))
+
+        files = decoded.files
+        caller_id = decoded.caller_id
+        caller_kind = decoded.caller_kind
+        prototype_id = decoded.prototype_id
+        callee_specs = decoded.callees
+        issue_specs = decoded.issues
+        parsed_sites = decoded.sites
+
+        # the submitted file can be the prototype of a method implemented in a separate file
+        req_uri = submitted_target.source.uri
+        caller_uri_raw = files.entity_uri(caller_id)
+        proto_uri_raw = files.entity_uri(prototype_id) if prototype_id is not None else None
+        req_key = MatlabSourceTable.file_key(req_uri)
+        caller_key = MatlabSourceTable.file_key(caller_uri_raw)
+        proto_key = MatlabSourceTable.file_key(proto_uri_raw) if proto_uri_raw is not None else None
+        if req_key != caller_key and req_key != proto_key:
+            try:
+                req_real = os.path.normcase(os.path.realpath(PathUtils.uri_to_path(req_uri)))
+                caller_real = os.path.normcase(os.path.realpath(PathUtils.uri_to_path(caller_uri_raw)))
+                proto_real = os.path.normcase(os.path.realpath(PathUtils.uri_to_path(proto_uri_raw))) if proto_uri_raw is not None else None
+            except (ValueError, OSError):
+                req_real = ""
+                caller_real = "__mismatch__"
+                proto_real = None
+            if req_real != caller_real and req_real != proto_real:
+                raise proto_err(method, "outgoing response caller/prototype URI does not match the requested file URI.")
+
+        # evaluate project admission on all local source URIs
+        admission = MatlabNavigationAdmission(self._ls, files)
+
+        admission.require(caller_id, "Selected outgoing-calls caller")
+        if prototype_id is not None:
+            admission.require(prototype_id, "Linked method prototype")
+
+        caller_entity, caller_view = admission.verified_entity(caller_id, method, "caller")
+        prototype_entity: NavigationEntity | None = None
+        if prototype_id is not None:
+            prototype_entity, _ = admission.verified_entity(prototype_id, method, "prototype")
+
+        # admit each callee row once; bind the SAME admitted value object to every referring edge
+        admitted_callees: list[WorkspaceCallee | ExternalNavigationTarget | str] = []
+        for cidx, spec in enumerate(callee_specs):
+            if isinstance(spec, _LocalCalleeSpec):
+                reason = admission.rejection(spec.entity_id)
+                if reason is not None:
+                    admitted_callees.append(reason)
+                else:
+                    target_ent, _ = admission.verified_entity(spec.entity_id, method, f"callees[{cidx}]")
+                    admitted_callees.append(WorkspaceCallee(entity=target_ent, kind=spec.target_kind))
+            else:
+                drop_reason = admission.external.rejection(spec.target, method, f"callees[{cidx}].externalTarget")
+                admitted_callees.append(spec.target if drop_reason is None else drop_reason)
+
+        # admit each issue once and replay its evidence at every referring site
+        admitted_issues: list[_AdmittedOutgoingIssue] = []
+        for idx, issue in enumerate(issue_specs):
+            candidate_admission = issue.candidates.admit(admission, verify_ranges=True)
+            if isinstance(issue, _ParsedAmbiguousOutgoingIssue):
+                reason = MatlabNavigationCandidates.ambiguity_reason(issue.ambiguity_codes)
+                ambiguity_codes = issue.ambiguity_codes
+            else:
+                reason = self._ls._sanitize_reference_reason_text(issue.reason)
+                ambiguity_codes = ()
+            admitted_issues.append(
+                _AdmittedOutgoingIssue(
+                    issue=issue.issue,
+                    reason=reason,
+                    ambiguity_codes=ambiguity_codes,
+                    admission=candidate_admission,
+                )
+            )
+
+        # validate every site range against physical caller and project per-edge admission outcomes
+        sites_out: list[OutgoingCallSite] = []
+        dropped_locations: list[NavigationDroppedLocation] = []
+
+        for idx, psite in enumerate(parsed_sites):
+            admission.validate_range(caller_view, psite.range, method, f"sites[{idx}].range")
+            if not range_within(psite.range, caller_entity.range):
+                raise proto_err(method, f"sites[{idx}].range lies outside the physical caller range.")
+
+            if isinstance(psite, _ParsedResolvedCallSite):
+                kept_edges: list[CallEdge] = []
+                for pedge in psite.edges:
+                    admitted_callee = admitted_callees[pedge.callee_id]
+                    if isinstance(admitted_callee, str):
+                        dropped_locations.append(NavigationDroppedLocation(uri="", path=None, reason=admitted_callee))
+                        continue
+                    kept_edges.append(
+                        CallEdge(
+                            callee=admitted_callee,
+                            edge_kind=pedge.edge_kind,
+                            is_virtual_dispatch=pedge.is_virtual_dispatch,
+                        )
+                    )
+
+                if kept_edges:
+                    sites_out.append(ResolvedCallSite(range=psite.range, expression=psite.expression, edges=tuple(kept_edges)))
+                else:
+                    sites_out.append(
+                        UnresolvedCallSite(
+                            range=psite.range,
+                            expression=psite.expression,
+                            issue="filtered_target",
+                            reason="Call target was omitted by project access policy.",
+                            candidates=(),
+                        )
+                    )
+            else:
+                admitted_issue = admitted_issues[psite.issue_id]
+                dropped_locations.extend(admitted_issue.admission.dropped)
+                sites_out.append(
+                    UnresolvedCallSite(
+                        range=psite.range,
+                        expression=psite.expression,
+                        issue=admitted_issue.issue,
+                        reason=admitted_issue.reason,
+                        candidates=admitted_issue.admission.candidates,
+                        ambiguity_codes=admitted_issue.ambiguity_codes,
+                    )
+                )
+
+        return AuthoritativeOutgoingResult(
+            caller=caller_entity,
+            caller_kind=caller_kind,
+            prototype=prototype_entity,
+            sites=tuple(sites_out),
+            dropped_locations=tuple(dropped_locations),
+        )
