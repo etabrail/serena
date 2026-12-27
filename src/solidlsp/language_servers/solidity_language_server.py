@@ -8,6 +8,7 @@ import logging
 import os
 import pathlib
 import platform
+import re
 import threading
 from time import monotonic, sleep
 from typing import Any
@@ -22,7 +23,7 @@ from solidlsp.ls import (
     SolidLanguageServer,
 )
 from solidlsp.ls_config import LanguageServerConfig
-from solidlsp.ls_utils import PathUtils, TextUtils
+from solidlsp.ls_utils import TextUtils
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
@@ -172,6 +173,11 @@ class SolidityLanguageServer(SolidLanguageServer):
                 raise ValueError("solidity_state_dir must not be empty")
             return os.path.abspath(os.path.expanduser(configured_state_dir))
 
+    @override
+    def _create_document_uri(self, absolute_path: pathlib.Path) -> str:
+        # on Windows, the server validates only documents whose URI has the form used by VS Code, i.e. `file:///c%3A/...`
+        return re.sub(r"^file:///([A-Za-z]):", lambda match: f"file:///{match[1].lower()}%3A", super()._create_document_uri(absolute_path))
+
     def _create_base_initialize_params(self) -> dict:
         """Return LSP InitializeParams for the Solidity language server."""
         return {
@@ -268,14 +274,6 @@ class SolidityLanguageServer(SolidLanguageServer):
         return False
 
     @override
-    def _get_published_diagnostics_uri(self, request_uri: str) -> str:
-        # Match SolidityLanguageServer's validation URI normalization for raw published diagnostics
-        rel = PathUtils.get_relative_path(PathUtils.uri_to_path(request_uri), self.repository_root_path)
-        if rel is not None and not PathUtils.has_parent_segment(rel):
-            return self._get_validation_document_uri(rel)
-        return request_uri
-
-    @override
     def _collect_raw_diagnostics_in_open_session(
         self,
         relative_file_path: str,
@@ -296,8 +294,7 @@ class SolidityLanguageServer(SolidLanguageServer):
         end_line: int = -1,
         min_severity: int = 4,
     ) -> DocumentDiagnosticsResult:
-        self._validate_text_document_diagnostics_request(relative_file_path, start_line, end_line, min_severity)
-        uri = self._get_validation_document_uri(relative_file_path)
+        uri = self._validate_text_document_diagnostics_request(relative_file_path, start_line, end_line, min_severity)
         diagnostics_before_request = self._get_published_diagnostics_generation(uri)
 
         # any validation that finishes after this point may satisfy the fallback wait below
@@ -390,10 +387,3 @@ class SolidityLanguageServer(SolidLanguageServer):
                 end_line=end_line,
                 min_severity=min_severity,
             )
-
-    def _get_validation_document_uri(self, relative_file_path: str) -> str:
-        absolute_path = pathlib.Path(self.repository_root_path, relative_file_path)
-        uri = absolute_path.as_uri()
-        if os.name == "nt" and uri.startswith("file:///") and len(uri) > 10 and uri[9] == ":":
-            uri = f"file:///{uri[8].lower()}%3A{uri[10:]}"
-        return uri

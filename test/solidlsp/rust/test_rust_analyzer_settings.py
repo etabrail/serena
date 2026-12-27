@@ -1,6 +1,6 @@
 from contextlib import nullcontext
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 
@@ -38,12 +38,18 @@ def test_published_diagnostics_wait_preserves_larger_base_timeout(monkeypatch: p
 def test_diagnostics_request_triggers_check_on_save(monkeypatch: pytest.MonkeyPatch) -> None:
     server = _make_server()
     server_interface = MagicMock()
+    problem = {"message": "mismatched types", "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}
+    server_interface.send.text_document_diagnostic.return_value = {"items": [problem]}
     server.server = cast(Any, server_interface)
     uri = "file:///workspace/src/lib.rs"
 
     monkeypatch.setattr(server, "_validate_text_document_diagnostics_request", lambda *_args: uri)
+    monkeypatch.setattr(server, "_get_published_diagnostics_generation", lambda _uri: -1)
     monkeypatch.setattr(server, "open_file", lambda _relative_file_path: nullcontext())
-    monkeypatch.setattr(SolidLanguageServer, "request_text_document_diagnostics", lambda *_args, **_kwargs: [])
 
-    assert server.request_text_document_diagnostics("src/lib.rs") == []
-    server_interface.notify.did_save_text_document.assert_called_once_with({"textDocument": {"uri": uri}})
+    diagnostics = server.request_text_document_diagnostics("src/lib.rs")
+
+    assert [diagnostic["message"] for diagnostic in diagnostics] == ["mismatched types"]
+    # the check must be triggered before the diagnostics are requested
+    params = {"textDocument": {"uri": uri}}
+    assert server_interface.mock_calls == [call.notify.did_save_text_document(params), call.send.text_document_diagnostic(params)]

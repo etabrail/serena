@@ -112,8 +112,7 @@ def parse_h2_lock_file(lock_path: Path) -> MetalsLockInfo | None:
     # Check if the process is still alive (only mark stale when confirmed dead)
     is_stale = False
     if pid is not None:
-        alive = _check_metals_process_alive(pid)
-        is_stale = alive is False
+        is_stale = is_metals_process_alive(pid) is False
     elif port is not None:
         # If we have a port but no PID, try to find a Metals process using that port
         port_active = _is_port_in_use_by_metals(port)
@@ -132,8 +131,18 @@ def parse_h2_lock_file(lock_path: Path) -> MetalsLockInfo | None:
     )
 
 
-def _check_metals_process_alive(pid: int) -> bool | None:
-    """Return True if pid is a live Metals process, False if confirmed dead/non-Metals, or None if indeterminate."""
+def is_metals_process_alive(pid: int) -> bool | None:
+    """
+    Check if a process with the given PID is alive and is a Metals process.
+
+    Args:
+        pid: Process ID to check
+
+    Returns:
+        True if the process exists and appears to be a Metals LSP server, False if it does not,
+        or None if this cannot be determined (e.g. due to missing permissions).
+
+    """
     try:
         import psutil
 
@@ -151,20 +160,6 @@ def _check_metals_process_alive(pid: int) -> bool | None:
     except Exception as e:
         log.debug(f"Error checking process {pid}: {e}")
         return None
-
-
-def is_metals_process_alive(pid: int) -> bool:
-    """
-    Check if a process with the given PID is alive and is a Metals process.
-
-    Args:
-        pid: Process ID to check
-
-    Returns:
-        True if the process exists and appears to be a Metals LSP server.
-
-    """
-    return _check_metals_process_alive(pid) is True
 
 
 def _is_metals_cmdline(cmdline: str) -> bool:

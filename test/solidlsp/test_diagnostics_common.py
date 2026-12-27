@@ -14,7 +14,9 @@ from unittest.mock import Mock
 import pytest
 
 from solidlsp import SolidLanguageServer
+from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_types import DiagnosticSeverity
+from solidlsp.lsp_protocol_handler.server import ErrorCodes, LSPError
 
 
 class _DummySolidLanguageServer(SolidLanguageServer):
@@ -96,6 +98,28 @@ def test_empty_pull_on_default_non_authoritative_server_waits_for_published(tmp_
     assert diagnostics[0]["message"] == "Published error"
     assert diagnostics[0]["code"] == "E001"
     assert diagnostics[0]["severity"] == DiagnosticSeverity.Error
+
+
+def test_diagnostics_published_while_loading_project_are_awaited(tmp_path: Path, monkeypatch) -> None:
+    """A server without pull diagnostics which processes messages in order (e.g. the Ada Language Server) rejects the
+    request only after it has loaded the project and published the diagnostics, for which the wait alone is too short.
+    """
+    language_server, server_mock = _make_base_diagnostics_server(tmp_path)
+    server_mock.get_server_capabilities.return_value = {"textDocumentSync": 2}
+    server_mock.has_dynamic_registration.return_value = False
+    monkeypatch.setattr(language_server, "_get_published_diagnostics_wait_timeout", lambda _pull_diagnostics_failed: 0.0)
+    diagnostic = {"range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 4}}, "severity": 1, "message": "Late"}
+
+    def reject_pull(_params):
+        params = {"uri": (tmp_path / "sample.adb").as_uri(), "diagnostics": [diagnostic]}
+        language_server._observe_server_notification("textDocument/publishDiagnostics", params)
+        raise SolidLSPException("Unknown method", cause=LSPError(ErrorCodes.MethodNotFound, "Unknown method"))
+
+    server_mock.send.text_document_diagnostic.side_effect = reject_pull
+
+    diagnostics = language_server.request_text_document_diagnostics("sample.adb")
+
+    assert [diagnostic["message"] for diagnostic in diagnostics] == ["Late"]
 
 
 def test_diagnostic_report_filters_multiple_ranges_with_shared_severity_selection() -> None:

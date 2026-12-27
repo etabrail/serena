@@ -2182,22 +2182,13 @@ class SolidLanguageServer(ABC):
         underlying server does not implement pull diagnostics, especially when sending
         the request would terminate the server (e.g. LanguageServer.jl raises an error
         for unknown methods that crashes the process).
+
+        The request is useful even if the server does not advertise ``diagnosticProvider``:
+        servers which process messages in order (e.g. the Ada Language Server) respond with an error
+        only after they have processed the opened document, which can take long if the project is
+        still being loaded, and have published its diagnostics by then.
         """
         return True
-
-    def _supports_pull_diagnostics_for_server(self) -> bool:
-        """
-        Whether to issue ``textDocument/diagnostic`` on this running server session,
-        combining :meth:`_supports_pull_diagnostics` with negotiated ``diagnosticProvider``.
-        """
-        if not self._supports_pull_diagnostics():
-            return False
-        if self._is_pull_diagnostics_authoritative():
-            return True
-        advertised = self._capability_advertised("diagnosticProvider", "textDocument/diagnostic")
-        if advertised is not None:
-            return advertised
-        return not bool(self.get_server_capabilities())
 
     def _clear_published_diagnostics_cache(self) -> None:
         """Clear cached published diagnostics and generation state across server restarts."""
@@ -2382,9 +2373,9 @@ class SolidLanguageServer(ABC):
                 diagnostics_before_request = self._get_published_diagnostics_generation(published_uri)
             self._prepare_open_document_for_diagnostics(active_uri)
             response: Any = None
-            # only send pull diagnostics when the server actually supports it; some servers
+            # only send pull diagnostics when the server can handle it; some servers
             # (e.g. Julia's LanguageServer.jl) hard-error and crash the process on unknown methods
-            if self._supports_pull_diagnostics_for_server():
+            if self._supports_pull_diagnostics():
                 try:
                     response = self.server.send.text_document_diagnostic(
                         {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
@@ -2628,13 +2619,24 @@ class SolidLanguageServer(ABC):
                 return resolved
         return p
 
+    def _create_document_uri(self, absolute_path: pathlib.Path) -> str:
+        """
+        Creates the URI with which a document is identified in messages to the language server.
+
+        Override this method if the language server supports only a particular form of file URIs.
+
+        :param absolute_path: the absolute path of the document
+        :return: the URI
+        """
+        return absolute_path.as_uri()
+
     def _resolve_file_uri(self, relative_file_path: str) -> str:
         """Construct a canonical file URI from a relative path.
 
         Validates containment against configured workspaces for absolute paths, ``..`` segments,
         and symlinks in untrusted projects.
         """
-        return self._resolve_workspace_relative_path(relative_file_path).as_uri()
+        return self._create_document_uri(self._resolve_workspace_relative_path(relative_file_path))
 
     def _activate_additional_workspaces(self) -> None:
         """Open a representative file from each additional workspace folder to
@@ -2659,7 +2661,7 @@ class SolidLanguageServer(ABC):
             log.info("Opening %s to trigger project loading for %s", rel_path, os.path.basename(additional_workspace))
 
             abs_path = pathlib.Path(source_file).resolve()
-            uri = abs_path.as_uri()
+            uri = self._create_document_uri(abs_path)
             language_id = self._get_language_id_for_file(rel_path)
 
             self._signal_expect_indexing()
@@ -3441,7 +3443,7 @@ class SolidLanguageServer(ABC):
             raise SolidLSPException("Language Server not started")
 
         absolute_file_path = self._resolve_workspace_relative_path(relative_file_path)
-        uri = absolute_file_path.as_uri()
+        uri = self._create_document_uri(absolute_file_path)
         _tx_lock, res_lock, reserved_paths, reserved_prefixes = self._ensure_reservation_state()
         effective_token = transaction_token if transaction_token is not None else _ACTIVE_TRANSACTION_TOKEN.get()
         abs_identities = self._reservation_path_identities(absolute_file_path)
@@ -3810,7 +3812,7 @@ class SolidLanguageServer(ABC):
             raise SolidLSPException("Language Server not started")
 
         abs_path = self._resolve_workspace_relative_path(relative_file_path)
-        uri = abs_path.as_uri()
+        uri = self._create_document_uri(abs_path)
         _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
         cleared_uris: list[str] = []
         with res_lock:
@@ -3835,7 +3837,7 @@ class SolidLanguageServer(ABC):
     def reload_file_buffer_from_disk(self, relative_file_path: str) -> None:
         """Discard unsaved in-memory edits on open buffer(s) matching ``relative_file_path`` and resync from disk."""
         abs_path = self._resolve_workspace_relative_path(relative_file_path)
-        uri = abs_path.as_uri()
+        uri = self._create_document_uri(abs_path)
         self._sync_open_buffers_reload(abs_path)
         self._clear_published_diagnostics_for_uri(uri)
 
@@ -3854,7 +3856,7 @@ class SolidLanguageServer(ABC):
         """
         if file_buffer is not None:
             expected_path = self._resolve_workspace_relative_path(relative_file_path)
-            expected_uri = expected_path.as_uri()
+            expected_uri = self._create_document_uri(expected_path)
             if file_buffer.uri != expected_uri:
                 same_path = bool(self._reservation_path_identities(file_buffer.abs_path) & self._reservation_path_identities(expected_path))
                 assert same_path, f"Inconsistency between provided {file_buffer.uri=} and {expected_uri=}"
@@ -3888,7 +3890,7 @@ class SolidLanguageServer(ABC):
             raise SolidLSPException("Language Server not started")
 
         abs_path = self._resolve_workspace_relative_path(relative_file_path)
-        uri = abs_path.as_uri()
+        uri = self._create_document_uri(abs_path)
         _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
 
         cleared_uris: list[str] = []
@@ -3924,7 +3926,7 @@ class SolidLanguageServer(ABC):
             raise SolidLSPException("Language Server not started")
 
         abs_path = self._resolve_workspace_relative_path(relative_file_path)
-        uri = abs_path.as_uri()
+        uri = self._create_document_uri(abs_path)
         _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
 
         cleared_uris: list[str] = []
@@ -4272,7 +4274,7 @@ class SolidLanguageServer(ABC):
             matched = self._find_open_buffers_for_path_locked(abs_path)
             if matched:
                 return matched[0].uri
-        return abs_path.as_uri()
+        return self._create_document_uri(abs_path)
 
     def _create_text_document_position_params(
         self, relative_file_path: str, line: int, column: int, *, uri: str | None = None
@@ -5679,26 +5681,11 @@ class SolidLanguageServer(ABC):
         )
         references = ref_result.locations
 
-        incoming_symbol: ls_types.UnifiedSymbolInformation | None = None
-        if not include_imports or include_self:
-            try:
-                incoming_symbol = self._request_symbol_at_location(relative_file_path, line, column, include_body=include_body)
-            except Exception:
-                incoming_symbol = None
-
-        if not references:
-            if include_self and incoming_symbol is not None:
-                return ReferencingSymbolsResult(
-                    references=[ReferenceInSymbol(symbol=incoming_symbol, line=line, character=column)],
-                    coverage=ref_result.coverage,
-                )
-            return ReferencingSymbolsResult(references=[], coverage=ref_result.coverage)
-
         debug_enabled = log.isEnabledFor(logging.DEBUG)
         t0_loop = perf_counter() if debug_enabled else 0.0
         # For each reference, find the containing symbol
         result = []
-        emitted_self = False
+        incoming_symbol = None
         for ref in references:
             ref_path = ref["relativePath"]
             assert ref_path is not None
@@ -5780,7 +5767,6 @@ class SolidLanguageServer(ABC):
                 ):
                     incoming_symbol = containing_symbol
                     if include_self:
-                        emitted_self = True
                         result.append(ReferenceInSymbol(symbol=containing_symbol, line=ref_line, character=ref_col))
                         continue
                     log.debug(f"Found self-reference for {incoming_symbol['name']}, skipping it since {include_self=}")
@@ -5792,6 +5778,8 @@ class SolidLanguageServer(ABC):
                 # and we get the type referenced symbol resulting from imports...
                 # An import symbol is located at the reference itself, whereas a same-named symbol whose body
                 # merely contains the reference (e.g. a caller) is not an import.
+                # The same applies to implementations and re-exports, which cannot be told apart from imports.
+                # Imports are therefore skipped only if the language server reports declarations among the references.
                 selection_start = containing_symbol["selectionRange"]["start"]
                 selection_end = containing_symbol["selectionRange"]["end"]
                 if (
@@ -5811,8 +5799,11 @@ class SolidLanguageServer(ABC):
 
                 result.append(ReferenceInSymbol(symbol=containing_symbol, line=ref_line, character=ref_col))
 
-        if include_self and not emitted_self and incoming_symbol is not None:
-            result.insert(0, ReferenceInSymbol(symbol=incoming_symbol, line=line, character=column))
+        # add the symbol itself if the language server does not report declarations among the references
+        if include_self and incoming_symbol is None:
+            symbol_itself = self._request_symbol_at_location(relative_file_path, line, column, include_body=include_body)
+            if symbol_itself is not None:
+                result.insert(0, ReferenceInSymbol(symbol=symbol_itself, line=line, character=column))
 
         if debug_enabled:
             loop_elapsed_ms = (perf_counter() - t0_loop) * 1000
@@ -5863,11 +5854,12 @@ class SolidLanguageServer(ABC):
             (and not the parent).
         :param include_body: Whether to include the body of the symbol in the result.
         :return: The container symbol (if found) or None.
+        :raises IndexError: if the line is past the end of the file
         """
         with self.open_file(relative_file_path) as fb:
             absolute_file_path = str(fb.abs_path)
             lines = fb.split_lines()
-            if line < 0 or line >= len(lines):
+            if line < 0:
                 return None
             if lines[line].strip() == "":
                 log.error(f"Passing empty lines to request_container_symbol is currently not supported, {relative_file_path=}, {line=}")
@@ -7659,7 +7651,7 @@ class SolidLanguageServer(ABC):
         raw_diags: list[dict[str, Any]] | None = None
         pull_failed = False
 
-        if self._supports_pull_diagnostics_for_server():
+        if self._supports_pull_diagnostics():
             try:
                 pull_resp: Any = self.server.send.text_document_diagnostic(
                     {LSPConstants.TEXT_DOCUMENT: {LSPConstants.URI: uri}}  # type: ignore[arg-type]

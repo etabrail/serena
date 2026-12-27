@@ -93,6 +93,40 @@ def test_referencing_symbols_with_same_name_as_target_listed_after_its_declarati
     assert callers == {("first.py", "run"), ("second.py", "run")}, f"Expected both same-named callers, got {callers}"
 
 
+def _create_server_not_reporting_declarations(repository_root_path: Path) -> _ScriptedLanguageServer:
+    """
+    :param repository_root_path: the root of the repository, in which the files are created
+    :return: a server which reports only the implementation of ``target.run`` in ``first`` as a reference to it
+        (as the TypeScript servers do for interface members)
+    """
+    for name in ("target", "first"):
+        (repository_root_path / f"{name}.py").write_text(_TARGET_SOURCE, encoding="utf-8")
+    uri = {name: (repository_root_path / f"{name}.py").as_uri() for name in ("target", "first")}
+    symbol = _function_symbol("run", _range(0, 0, 1, 12), _range(0, 4, 0, 7))
+    return _ScriptedLanguageServer(
+        repository_root_path,
+        references=[{"uri": uri["first"], "range": _range(0, 4, 0, 7)}],
+        document_symbols={uri["target"]: [symbol], uri["first"]: [symbol]},
+    )
+
+
+def test_implementation_with_same_name_as_target_is_returned(tmp_path: Path) -> None:
+    """An implementation, which has the name and the kind of the target, must not be taken for an import of it."""
+    language_server = _create_server_not_reporting_declarations(tmp_path)
+
+    refs = language_server.request_referencing_symbols("target.py", 0, 4, include_imports=False)
+
+    assert [(ref.symbol["location"]["relativePath"], ref.symbol["name"]) for ref in refs] == [("first.py", "run")]
+
+
+def test_target_is_included_if_declarations_are_not_reported(tmp_path: Path) -> None:
+    language_server = _create_server_not_reporting_declarations(tmp_path)
+
+    refs = language_server.request_referencing_symbols("target.py", 0, 4, include_imports=False, include_self=True)
+
+    assert [ref.symbol["location"]["relativePath"] for ref in refs] == ["target.py", "first.py"]
+
+
 def test_referencing_symbols_with_status_preserves_dropped_locations_when_empty(tmp_path: Path) -> None:
     """Dropped locations downgrade complete -> partial and remain preserved even when no valid locations survive."""
     (tmp_path / "target.py").write_text(_TARGET_SOURCE, encoding="utf-8")

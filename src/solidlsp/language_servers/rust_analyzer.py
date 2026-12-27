@@ -13,7 +13,6 @@ import threading
 
 from overrides import override
 
-from solidlsp import ls_types
 from solidlsp.ls import (
     LanguageServerDependencyProvider,
     LanguageServerDependencyProviderSinglePath,
@@ -468,6 +467,9 @@ class RustAnalyzer(SolidLanguageServer):
 
     @override
     def _prepare_open_document_for_diagnostics(self, uri: str) -> None:
+        # With cache priming disabled, startup can finish before rust-analyzer
+        # schedules its initial flycheck. Trigger the retained checkOnSave path
+        # explicitly whenever diagnostics are requested.
         self.server.notify.did_save_text_document(
             {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
                 LSPConstants.TEXT_DOCUMENT: {
@@ -475,20 +477,6 @@ class RustAnalyzer(SolidLanguageServer):
                 }
             }
         )
-
-    @override
-    def request_text_document_diagnostics(
-        self,
-        relative_file_path: str,
-        start_line: int = 0,
-        end_line: int = -1,
-        min_severity: int = 4,
-    ) -> list[ls_types.Diagnostic]:
-        # With cache priming disabled, startup can finish before rust-analyzer
-        # schedules its initial flycheck. Trigger the retained checkOnSave path
-        # via _prepare_open_document_for_diagnostics inside super() after capturing
-        # diagnostics_before_request so fast replies cannot race the generation baseline.
-        return super().request_text_document_diagnostics(relative_file_path, start_line, end_line, min_severity)
 
     @override
     def _prepare_launch(self) -> None:
