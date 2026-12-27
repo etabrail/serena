@@ -1857,6 +1857,42 @@ def test_matlab_navigation_derives_coverage_before_filtering(tmp_path: pathlib.P
             resolve(target)
 
 
+def test_matlab_recursive_reference_returns_the_owner_body_for_each_revision(tmp_path: pathlib.Path) -> None:
+    """A recursive call has the selected function as its physical owner."""
+    ls, server, root = _setup_refs_with_status_server(tmp_path)
+    nav = ls.get_authoritative_navigation()
+    path = root / "foo.m"
+    entity = _v6_symbol_entity(
+        "e0",
+        path,
+        "foo",
+        rng={"start": {"line": 0, "character": 0}, "end": {"line": 4, "character": 3}},
+        sel_rng={"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 12}},
+    )
+
+    # reuse the response ID after an edit to the selected function
+    for step in (1, 2):
+        body = f"function foo(n)\nif n > 0\nfoo(n - {step});\nend\nend"
+        path.write_text(body, encoding="utf-8")
+        target = nav.bind_name_target("foo.m", "/foo")
+        server.send_request.return_value = {
+            "outcome": "analyzed",
+            "limitations": [],
+            "targetEntityId": "e0",
+            "symbolScope": "workspace",
+            "files": [{"revision": _v6_closed_source(path), "entities": [entity], "sites": [_reference_site("e0", 2)]}],
+            "failedFiles": [],
+            "skippedFiles": [],
+            "unresolvedCandidates": [],
+        }
+
+        result = nav.resolve_references(target, include_body=True)
+        (call,) = result.occurrences
+        assert result.target is not None and call.owner is not None
+        assert call.owner.source_snapshot == result.target.source_snapshot == target.source
+        assert call.owner.body is not None and call.owner.body.get_text() == body
+
+
 def test_matlab_reference_owner_coverage_matches_sites(tmp_path: pathlib.Path) -> None:
     """Distinguish a confirmed occurrence with no resolved owner from an unresolved candidate."""
     ls, server, root = _setup_refs_with_status_server(tmp_path)

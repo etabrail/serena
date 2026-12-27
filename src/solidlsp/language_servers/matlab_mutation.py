@@ -13,6 +13,7 @@ from solidlsp.language_servers.matlab_diagnostics import MatlabCandidateDiagnost
 from solidlsp.language_servers.matlab_navigation_files import validate_lsp_range
 from solidlsp.language_servers.matlab_refusal import MatlabMutationRefusal
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
+from solidlsp.language_servers.matlab_targets import MatlabTargets
 from solidlsp.ls import (
     DocumentTextEdit,
     MutationOperation,
@@ -29,7 +30,6 @@ from solidlsp.navigation import AuthoritativeMutations, BoundSymbolTarget
 
 if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
-    from solidlsp.language_servers.matlab_navigation import MatlabAuthoritativeNavigation
 
 
 class MatlabAuthoritativeMutations(AuthoritativeMutations):
@@ -37,9 +37,9 @@ class MatlabAuthoritativeMutations(AuthoritativeMutations):
 
     _METHOD = "matlab/planMutation"
 
-    def __init__(self, language_server: MatlabLanguageServer, navigation: MatlabAuthoritativeNavigation) -> None:
+    def __init__(self, language_server: MatlabLanguageServer) -> None:
         self._ls = language_server
-        self._navigation = navigation
+        self._targets = MatlabTargets(language_server)
         self._refusals = MatlabMutationRefusal(language_server, self._METHOD)
 
     def plan_rename(self, target: BoundSymbolTarget, new_name: str) -> MutationPlan | RenameRefusal:
@@ -65,15 +65,10 @@ class MatlabAuthoritativeMutations(AuthoritativeMutations):
         # submit a single request against the selected revision
         if not isinstance(target, BoundSymbolTarget):
             raise TypeError("Expected a source-bound MATLAB symbol target.")
-        params: dict[str, Any] = {"operation": operation, "target": self._navigation.encode_bound_target(target)}
         if operation == "rename":
-            params["newName"] = new_name
-
-        try:
-            response = self._ls.server.send_request(self._METHOD, params)
-        except SolidLSPException as exc:
-            self._navigation.raise_if_target_selection_error(exc, method=self._METHOD)
-            raise
+            response = self._targets.request(self._METHOD, target, operation=operation, newName=new_name)
+        else:
+            response = self._targets.request(self._METHOD, target, operation=operation)
         if not isinstance(response, dict):
             raise self._invalid("expected an object")
         payload = cast(dict[str, Any], response)

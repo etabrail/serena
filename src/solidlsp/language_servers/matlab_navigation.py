@@ -1,25 +1,17 @@
-"""
-MATLAB implementation of :class:`AuthoritativeNavigation`.
-
-Owns wire encoding, strict closed-key response validation and closure verification,
-project admission policy enforcement, source-verified body materialization, and structured
-target-selection error mapping for ``matlab/definitionWithStatus``,
-``matlab/referencesWithStatus``, and ``matlab/resolveImplementations``.
-"""
+"""MATLAB definitions, references, implementations and outgoing calls."""
 
 # SPDX-License-Identifier: MIT
 
 from __future__ import annotations
 
 import os
-import pathlib
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, get_args
+from typing import TYPE_CHECKING, Any, ClassVar, cast, get_args
 from urllib.parse import urlparse
 
 from solidlsp.language_servers.matlab_diagnostics import MatlabCandidateDiagnostics, MatlabEvidencePaths, MatlabFileDiagnostics
+from solidlsp.language_servers.matlab_navigation_admission import MatlabNavigationAdmission
 from solidlsp.language_servers.matlab_navigation_files import (
-    MatlabNavigationEntity,
     MatlabNavigationFiles,
     MatlabUnresolvedOwner,
     parse_string_list,
@@ -37,18 +29,11 @@ from solidlsp.language_servers.matlab_outgoing_decoder import (
     _ParsedAmbiguousOutgoingIssue,
     _ParsedResolvedCallSite,
 )
-from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder
+from solidlsp.language_servers.matlab_selectors import MatlabSelectorParser
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
-from solidlsp.ls import (
-    DroppedLocationReason,
-    SymbolBody,
-    SymbolQueryNamePathSelector,
-    SymbolQueryQualifiedNameSelector,
-)
-from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
+from solidlsp.language_servers.matlab_targets import MatlabTargets
+from solidlsp.ls import DroppedLocationReason
 from solidlsp.ls_utils import PathUtils
-from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
-from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import (
     AmbiguityCode,
     AuthoritativeDefinitionResult,
@@ -76,10 +61,6 @@ from solidlsp.navigation import (
     NavigationDroppedLocation,
     NavigationEntity,
     NavigationHierarchyCycle,
-    NavigationNamePathSelector,
-    NavigationPathSegment,
-    NavigationQualifiedNameSelector,
-    NavigationRange,
     NavigationUnresolvedSuperclass,
     OutgoingCallSite,
     OutgoingCallUnresolvedKind,
@@ -88,17 +69,11 @@ from solidlsp.navigation import (
     ReferenceOwnerIssue,
     ReferenceSymbolScope,
     ResolvedCallSite,
-    ScriptTarget,
     UnresolvedCallSite,
     UnresolvedSuperclassCause,
     WorkspaceCallee,
 )
-from solidlsp.symbol_source import (
-    OpenSourceEvidence,
-    SymbolSourceSnapshot,
-    SymbolSourceVerifier,
-    VerifiedSourceView,
-)
+from solidlsp.symbol_source import SymbolSourceSnapshot, VerifiedSourceView
 
 if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
@@ -106,14 +81,6 @@ if TYPE_CHECKING:
 _VALID_SYMBOL_SCOPES = frozenset(get_args(ReferenceSymbolScope))
 _BASE_NAVIGATION_LIMITATIONS = frozenset({"workspace_discovery", "release_unavailable"})
 _IMPLEMENTATION_NAVIGATION_LIMITATIONS = _BASE_NAVIGATION_LIMITATIONS | {"unverified_implementation"}
-
-
-@dataclass(frozen=True, kw_only=True)
-class _SourceAdmission:
-    """Workspace decision for each URI in a navigation response."""
-
-    snapshots: dict[str, SymbolSourceSnapshot]
-    rejected: dict[str, DroppedLocationReason]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -182,41 +149,14 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
     def __init__(self, language_server: MatlabLanguageServer) -> None:
         self._ls = language_server
+        self._targets = MatlabTargets(language_server)
 
     def validate_source_path(self, relative_file_path: str, source: SymbolSourceSnapshot | None = None) -> None:
-        # require one physical file for the relative path, absolute path and URI
-        path, clean_relative, admitted_uri = self._admit_local_input_path(relative_file_path)
-        if source is None:
-            return
-        uri = urlparse(source.uri)
-        if uri.scheme != "file" or uri.query or uri.fragment:
-            raise ValueError(f"Target source does not match admitted relative_path {relative_file_path!r}.")
-        uri_matches = MatlabSourceTable.file_key(source.uri) == MatlabSourceTable.file_key(admitted_uri)
-        if not uri_matches:
-            try:
-                uri_matches = os.path.normcase(os.path.realpath(PathUtils.uri_to_path(source.uri))) == os.path.normcase(
-                    os.path.realpath(path)
-                )
-            except (ValueError, OSError):
-                uri_matches = False
-        if (
-            not uri_matches
-            or self._ls._norm_platform_path(source.relative_path) != self._ls._norm_platform_path(clean_relative)
-            or self._ls._norm_platform_path(source.absolute_path) != self._ls._norm_platform_path(path)
-        ):
-            raise ValueError(f"Target source does not match admitted relative_path {relative_file_path!r}.")
+        self._targets.validate_source_path(relative_file_path, source)
 
     def capture_source_view(self, relative_file_path: str) -> tuple[SymbolSourceSnapshot, VerifiedSourceView]:
-        # validate session and local path policy before touching disk or buffers
         self._ls._require_protocol_session()
-        abs_path, clean_rel_path, uri = self._admit_local_input_path(relative_file_path)
-        open_buf = self._ls.find_open_buffer_for_path(abs_path)
-        return SymbolSourceVerifier.capture_current_source(
-            uri=uri,
-            abs_path=abs_path,
-            relative_path=clean_rel_path,
-            open_buffer=open_buf,
-        )
+        return self._targets.capture(self._targets.resolve(relative_file_path))
 
     def resolve_definition(
         self,
@@ -228,31 +168,12 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         if not isinstance(target, BoundPositionTarget):
             raise TypeError(f"Expected BoundPositionTarget, got {type(target).__name__}.")
 
-        payload = {"target": self.encode_bound_target(target)}
+        payload = {"target": self._targets.encode_bound_target(target)}
         raw_response = self._ls.server.send_request(self.METHOD_DEFINITION, payload)
         return self._decode_and_admit_definition_response(raw_response, source=target.source, include_body=include_body)
 
     def parse_named_selector(self, name_path: str) -> NamedNavigationSelector:
-        """
-        Parses ``name_path`` using MATLAB's canonical selector grammar restricted to exact/suffix modes.
-        """
-        parsed = self._ls.parse_symbol_query_selector(name_path, substring_matching=False)
-        if not isinstance(parsed, SymbolQueryNamePathSelector | SymbolQueryQualifiedNameSelector):
-            raise ValueError(f"Unsupported selector type: {type(parsed).__name__}.")
-        if parsed.match_mode not in ("exact", "suffix"):
-            raise ValueError(f"Unsupported named reference match mode: {parsed.match_mode!r}.")
-        match_mode: Literal["exact", "suffix"] = "exact" if parsed.match_mode == "exact" else "suffix"
-        if isinstance(parsed, SymbolQueryNamePathSelector):
-            return NavigationNamePathSelector(
-                segments=tuple(NavigationPathSegment(name=seg.name, overload_index=seg.overload_index) for seg in parsed.segments),
-                match_mode=match_mode,
-            )
-        return NavigationQualifiedNameSelector(
-            qualified_path=parsed.qualified_path,
-            overload_index=parsed.overload_index,
-            local_segments=tuple(NavigationPathSegment(name=seg.name, overload_index=seg.overload_index) for seg in parsed.local_segments),
-            match_mode=match_mode,
-        )
+        return MatlabSelectorParser.parse_action(name_path)
 
     def resolve_references(
         self,
@@ -272,17 +193,9 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
         if not isinstance(target, BoundSymbolTarget):
             raise TypeError(f"Expected a source-bound symbol target, got {type(target).__name__}.")
-        payload = {
-            "target": self.encode_bound_target(target),
-            "includeDeclaration": include_declaration,
-            "includeImports": include_imports,
-        }
-        try:
-            raw_response = self._ls.server.send_request(self.METHOD_REFERENCES, payload)
-        except SolidLSPException as exc:
-            self.raise_if_target_selection_error(exc, method=self.METHOD_REFERENCES)
-            raise
-
+        raw_response = self._targets.request(
+            self.METHOD_REFERENCES, target, includeDeclaration=include_declaration, includeImports=include_imports
+        )
         return self._decode_and_admit_references_response(raw_response, submitted_target=target, include_body=include_body)
 
     def resolve_implementations(
@@ -300,13 +213,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
         if not isinstance(target, BoundSymbolTarget):
             raise TypeError(f"Expected a source-bound symbol target, got {type(target).__name__}.")
-        payload = {"target": self.encode_bound_target(target)}
-        try:
-            raw_response = self._ls.server.send_request(self.METHOD_IMPLEMENTATIONS, payload)
-        except SolidLSPException as exc:
-            self.raise_if_target_selection_error(exc, method=self.METHOD_IMPLEMENTATIONS)
-            raise
-
+        raw_response = self._targets.request(self.METHOD_IMPLEMENTATIONS, target)
         return self._decode_and_admit_implementations_response(raw_response, submitted_target=target, include_body=include_body)
 
     def resolve_outgoing_calls(self, target: OutgoingTarget) -> AuthoritativeOutgoingResult:
@@ -314,187 +221,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
         if not isinstance(target, OutgoingTarget):
             raise TypeError(f"Expected a source-bound name or script target, got {type(target).__name__}.")
-        payload = {"target": self.encode_bound_target(target)}
-        try:
-            raw_response = self._ls.server.send_request(self.METHOD_OUTGOING_CALLS, payload)
-        except SolidLSPException as exc:
-            self.raise_if_target_selection_error(exc, method=self.METHOD_OUTGOING_CALLS)
-            raise
-
+        raw_response = self._targets.request(self.METHOD_OUTGOING_CALLS, target)
         return self._decode_and_admit_outgoing_response(raw_response, submitted_target=target)
-
-    # ------------------------------------------------------------------
-    # Wire encoding
-    # ------------------------------------------------------------------
-
-    def encode_bound_target(self, target: BoundSymbolTarget | ScriptTarget) -> dict[str, Any]:
-        """Encode the selected file and revision without refreshing the original snapshot."""
-        if not isinstance(target, BoundSymbolTarget | ScriptTarget) or not isinstance(target.source, SymbolSourceSnapshot):
-            raise TypeError("Expected a source-bound MATLAB target.")
-
-        source = target.source
-        self.validate_source_path(source.relative_path, source)
-
-        # include the original evidence for every selection kind
-        record = self._encode_source_record(source)
-        if isinstance(target, BoundPositionTarget):
-            return {"kind": "position", "source": record, "position": target.position.to_lsp_position()}
-        if isinstance(target, BoundNameTarget):
-            return {"kind": "name", "source": record, "selector": MatlabSelectorEncoder.encode_action(target.selector)}
-        return {"kind": "script", "source": record}
-
-    @staticmethod
-    def _encode_source_record(source: SymbolSourceSnapshot) -> dict[str, Any]:
-        if isinstance(source.evidence, OpenSourceEvidence):
-            return {
-                "uri": source.uri,
-                "lifecycleState": "open",
-                "openVersion": source.evidence.open_version,
-                "textUtf8Sha256": source.evidence.text_utf8_sha256,
-            }
-        return {
-            "uri": source.uri,
-            "lifecycleState": "closed",
-            "rawByteSha256": source.evidence.raw_byte_sha256,
-        }
-
-    # ------------------------------------------------------------------
-    # Structured target-selection error mapping
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def raise_if_target_selection_error(exc: SolidLSPException, *, method: str) -> None:
-        cause = exc.cause
-        if not isinstance(cause, LSPError) or cause.code != LSPErrorCodes.RequestFailed:
-            return
-        data = getattr(cause, "data", None)
-        if not isinstance(data, dict):
-            return
-        reason = data.get("reason")
-        if reason not in ("target_not_found", "target_ambiguous", "target_incomplete"):
-            return
-
-        message = data.get("message")
-        if not isinstance(message, str) or not message.strip():
-            raise SolidLSPException(f"Invalid {method} selection error data: missing message ({data!r}).")
-
-        # validate closed error-data keys strictly
-        allowed_keys = {"reason", "message"}
-        if reason == "target_ambiguous":
-            allowed_keys.add("candidates")
-        elif reason == "target_incomplete":
-            allowed_keys.add("failedFiles")
-        unknown_keys = set(data.keys()) - allowed_keys
-        if unknown_keys:
-            raise SolidLSPException(f"Invalid {method} selection error data: unexpected keys {sorted(unknown_keys)}.")
-
-        if reason == "target_ambiguous" and "candidates" in data:
-            raw_cands = data["candidates"]
-            if not isinstance(raw_cands, list):
-                raise SolidLSPException("Invalid selection error data: 'candidates' must be a list.")
-            labels: list[str] = []
-            for item in raw_cands:
-                if not isinstance(item, dict) or set(item.keys()) != {"label", "uri"}:
-                    raise SolidLSPException(f"Invalid selection error candidate record: {item!r}.")
-                if not isinstance(item["label"], str) or not item["label"] or not isinstance(item["uri"], str) or not item["uri"]:
-                    raise SolidLSPException(f"Invalid selection error candidate values: {item!r}.")
-                labels.append(item["label"])
-            suffix = f" Candidates: {', '.join(labels)}." if labels else ""
-            raise ValueError(f"{message}{suffix}") from exc
-
-        if reason == "target_incomplete" and "failedFiles" in data:
-            raw_failed = data["failedFiles"]
-            if not isinstance(raw_failed, list):
-                raise SolidLSPException("Invalid selection error data: 'failedFiles' must be a list.")
-            details: list[str] = []
-            for item in raw_failed:
-                if not isinstance(item, dict) or set(item.keys()) != {"uri", "reason"}:
-                    raise SolidLSPException(f"Invalid selection error failedFiles record: {item!r}.")
-                if not isinstance(item["uri"], str) or not item["uri"] or not isinstance(item["reason"], str) or not item["reason"]:
-                    raise SolidLSPException(f"Invalid selection error failedFiles values: {item!r}.")
-                details.append(f"{item['uri']} ({item['reason']})")
-            suffix = f" Failed files: {', '.join(details)}." if details else ""
-            raise ValueError(f"{message}{suffix}") from exc
-
-        raise ValueError(message) from exc
-
-    # ------------------------------------------------------------------
-    # Local path admission
-    # ------------------------------------------------------------------
-
-    def _admit_local_input_path(self, relative_file_path: str) -> tuple[str, str, str]:
-        if not PathUtils.is_clean_relative_path(relative_file_path):
-            raise ValueError(f"relative_file_path must be a clean repository-relative path without '..': {relative_file_path!r}")
-
-        repo_root = self._ls.repository_root_path
-        abs_path = os.path.normpath(os.path.join(repo_root, relative_file_path))
-        is_trusted = bool(getattr(self._ls.config, "is_project_trusted", False))
-
-        if not self._ls._is_path_within_folder(abs_path, repo_root):
-            raise ValueError(f"Path {relative_file_path!r} resolves outside the repository root.")
-
-        # match configured folders before traversing the selected path
-        rel_clean = os.path.relpath(abs_path, repo_root)
-        try:
-            resolved_root = str(pathlib.Path(repo_root).resolve())
-            folders = getattr(self._ls, "_abs_workspace_folders_all", [resolved_root])
-            candidate = os.path.join(resolved_root, rel_clean)
-            if not any(self._ls._is_path_within_folder(candidate, folder) for folder in folders):
-                raise ValueError(f"Path {relative_file_path!r} is outside the configured workspaces.")
-
-            # a trusted link can redirect a selection to a different physical folder
-            if not is_trusted and self._ls._has_symlink_or_junction_on_path(repo_root, abs_path, include_root=True):
-                raise ValueError(f"Path {relative_file_path!r} traverses a symlink/junction in an untrusted project.")
-            resolved_abs = str(pathlib.Path(abs_path).resolve())
-            if not self._ls._is_path_within_folder(resolved_abs, resolved_root):
-                raise ValueError(f"Path {relative_file_path!r} resolves outside the repository root.")
-            if not any(self._ls._is_path_within_folder(resolved_abs, folder) for folder in folders):
-                raise ValueError(f"Path {relative_file_path!r} resolves outside the configured workspaces.")
-        except OSError as exc:
-            raise ValueError(f"Path {relative_file_path!r} cannot be resolved safely: {exc}") from exc
-
-        if self._ls.is_ignored_path(rel_clean, check_path_for_ignored_dirnames=True):
-            raise ValueError(f"Path {relative_file_path!r} is ignored by project policy.")
-
-        # align URI with the resolved in-workspace file so trusted symlinks match open buffers
-        # and MATLAB LS's symlink-skipping workspace index without duplicate-source collisions
-        canonical_abs = os.path.normpath(resolved_abs)
-        rel_resolved = PathUtils.get_relative_path(canonical_abs, resolved_root)
-        if rel_resolved is not None and not PathUtils.has_parent_segment(rel_resolved):
-            if rel_resolved != rel_clean and self._ls.is_ignored_path(rel_resolved, check_path_for_ignored_dirnames=True):
-                raise ValueError(f"Path {relative_file_path!r} resolves to ignored target {rel_resolved!r}.")
-            rel_clean = rel_resolved
-        uri = pathlib.Path(canonical_abs).as_uri()
-        return canonical_abs, rel_clean, uri
-
-    def _admit_sources(
-        self,
-        sources: MatlabSourceTable,
-        *,
-        required_role: str | None = None,
-    ) -> _SourceAdmission:
-        """Bind each source to one workspace file and retain the reason for each rejected URI."""
-        admitted: dict[str, SymbolSourceSnapshot] = {}
-        rejected: dict[str, DroppedLocationReason] = {}
-        for uri in sources.uris:
-            # reject required declarations immediately and retain optional drops for completeness reporting
-            abs_path, rel_path, reason = self._ls._normalize_workspace_file_uri(uri, require_exists=True)
-            if reason is not None or abs_path is None or rel_path is None:
-                rejected[uri] = reason or "outside_repository"
-                if required_role is not None:
-                    label = self._format_admission_refusal_target(uri, rejected[uri])
-                    raise ValueError(f"{required_role} at {label} was rejected by project admission policy ({rejected[uri]}).")
-                continue
-
-            admitted[uri] = sources.admit(uri, abs_path, rel_path)
-
-        return _SourceAdmission(snapshots=admitted, rejected=rejected)
-
-    @staticmethod
-    def _format_admission_refusal_target(uri: str, reject_reason: str | None) -> str:
-        if reject_reason == "outside_repository":
-            return "outside-repository path"
-        return f"'{uri}'"
 
     # ------------------------------------------------------------------
     # Strict primitive wire validators
@@ -712,49 +440,6 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         )
 
     # ------------------------------------------------------------------
-    # Materialization with source verification
-    # ------------------------------------------------------------------
-
-    def _materialize_entity(
-        self,
-        entity: MatlabNavigationEntity,
-        snapshot: SymbolSourceSnapshot,
-        *,
-        include_body: bool,
-        views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView],
-    ) -> NavigationEntity:
-        body: SymbolBody | None = None
-        if include_body:
-            verified_view = self._ls._get_verified_source_view(snapshot, views_cache)
-            ent_range = entity.range
-            start_line, start_col, end_line, end_col = verified_view.resolve_analysis_range(
-                ent_range.start.line,
-                ent_range.start.character,
-                ent_range.end.line,
-                ent_range.end.character,
-            )
-            body = SymbolBody(verified_view.analysis_lines, start_line, start_col, end_line, end_col)
-
-        return NavigationEntity(
-            id=entity.id,
-            entity_kind=entity.entity_kind,
-            uri=snapshot.uri,
-            relative_path=snapshot.relative_path,
-            absolute_path=snapshot.absolute_path,
-            name=entity.name,
-            name_path=entity.name_path,
-            container_name=entity.container_name,
-            symbol_kind=entity.symbol_kind,
-            range=entity.range,
-            selection_range=entity.selection_range,
-            source_snapshot=snapshot,
-            qualified_name=entity.qualified_name,
-            overload_index=entity.overload_index,
-            declaration_role=entity.declaration_role,
-            body=body,
-        )
-
-    # ------------------------------------------------------------------
     # Ambiguity candidate decoding & admission
     # ------------------------------------------------------------------
 
@@ -788,10 +473,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         self,
         specs: tuple[_CandidateSpec, ...],
         *,
-        files: MatlabNavigationFiles,
-        admission: _SourceAdmission,
-        views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView],
-        materialized_entities: dict[str, NavigationEntity],
+        admission: MatlabNavigationAdmission,
         method: str,
         context: str,
         verify_ranges: bool,
@@ -802,25 +484,15 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         for index, spec in enumerate(specs):
             cand_context = f"{context}[{index}]"
             if isinstance(spec, _LocalCandidateSpec):
-                wire_entity = files.entity(spec.entity_id)
-                uri = files.entity_uri(spec.entity_id)
-                if uri not in admission.snapshots:
-                    dropped.append(NavigationDroppedLocation(uri="", path=None, reason=admission.rejected[uri]))
+                reason = admission.rejection(spec.entity_id)
+                if reason is not None:
+                    dropped.append(NavigationDroppedLocation(uri="", path=None, reason=reason))
                     continue
-                if spec.entity_id not in materialized_entities:
-                    snapshot = admission.snapshots[uri]
-                    if verify_ranges:
-                        entity, _ = self._verify_and_materialize_outgoing_entity(
-                            wire_entity,
-                            snapshot,
-                            views_cache=views_cache,
-                            method=method,
-                            ctx=cand_context,
-                        )
-                    else:
-                        entity = self._materialize_entity(wire_entity, snapshot, include_body=False, views_cache=views_cache)
-                    materialized_entities[spec.entity_id] = entity
-                candidates.append(LocalDefinitionCandidate(label=spec.label, entity=materialized_entities[spec.entity_id]))
+                if verify_ranges:
+                    entity, _ = admission.verified_entity(spec.entity_id, method, cand_context)
+                else:
+                    entity = admission.entity(spec.entity_id)
+                candidates.append(LocalDefinitionCandidate(label=spec.label, entity=entity))
             elif isinstance(spec, _ExternalCandidateSpec):
                 admitted, drop_reason = self._check_external_target_admission(
                     spec.target,
@@ -872,17 +544,8 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 raise proto_err(method, "'declarationIds' contains duplicate entity IDs.")
             files.require_exact_coverage(raw_decl_ids)
 
-            admission = self._admit_sources(files.sources, required_role="Resolved declaration")
-            views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView] = {}
-            declarations = tuple(
-                self._materialize_entity(
-                    files.entity(eid),
-                    admission.snapshots[files.entity_uri(eid)],
-                    include_body=include_body,
-                    views_cache=views_cache,
-                )
-                for eid in raw_decl_ids
-            )
+            admission = MatlabNavigationAdmission(self._ls, files, required_role="Resolved declaration")
+            declarations = tuple(admission.entity(eid, include_body=include_body) for eid in raw_decl_ids)
             return AuthoritativeDefinitionResult(status="resolved", declarations=declarations)
 
         if status == "external":
@@ -935,13 +598,10 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         )
         files.require_exact_coverage(referenced_local_ids)
 
-        admission = self._admit_sources(files.sources)
+        admission = MatlabNavigationAdmission(self._ls, files)
         admitted = self._admit_candidate_records(
             specs,
-            files=files,
             admission=admission,
-            views_cache={},
-            materialized_entities={},
             method=method,
             context="candidates",
             verify_ranges=False,
@@ -1001,17 +661,11 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         )
 
         # refuse a rejected target and count other dropped references individually
-        admission = self._admit_sources(files.sources)
+        admission = MatlabNavigationAdmission(self._ls, files)
         target_entity: NavigationEntity | None = None
         if target_entity_id is not None:
-            target_uri = files.entity_uri(target_entity_id)
-            if target_uri not in admission.snapshots:
-                reject_reason = admission.rejected[target_uri]
-                label = self._format_admission_refusal_target(target_uri, reject_reason)
-                raise ValueError(f"Selected reference target at {label} was rejected by project admission policy ({reject_reason}).")
-            target_entity = self._materialize_entity(
-                files.entity(target_entity_id), admission.snapshots[target_uri], include_body=False, views_cache={}
-            )
+            admission.require(target_entity_id, "Selected reference target")
+            target_entity = admission.entity(target_entity_id)
 
         occurrences_out: list[AuthoritativeReferenceOccurrence] = []
         dropped_locations: list[DroppedReferenceLocation] = []
@@ -1028,20 +682,12 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 dropped_locations.extend(DroppedReferenceLocation(uri="", reason=admission.rejected[group.uri]) for _ in group.sites)
                 continue
 
-            views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView] = {}
-            owners: dict[str, NavigationEntity] = {}
-            if target_entity is not None and target_entity.uri == group.uri and not include_body:
-                owners[target_entity.id] = target_entity
             for site in group.sites:
                 owner: NavigationEntity | None = None
                 unresolved_issue: ReferenceOwnerIssue | None = None
                 unresolved_reason: str | None = None
                 if isinstance(site.owner, str):
-                    if site.owner not in owners:
-                        owners[site.owner] = self._materialize_entity(
-                            files.entity(site.owner), snapshot, include_body=include_body, views_cache=views_cache
-                        )
-                    owner = owners[site.owner]
+                    owner = admission.entity(site.owner, include_body=include_body)
                 else:
                     unresolved_issue = site.owner.issue
                     unresolved_reason = self._OWNER_ISSUE_REASONS[site.owner.issue]
@@ -1135,41 +781,24 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         files.require_exact_coverage(referenced_entity_ids)
 
         # enforce project admission before reading any source file
-        admission = self._admit_sources(files.sources)
+        admission = MatlabNavigationAdmission(self._ls, files)
 
-        views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView] = {}
         resolved_target: AuthoritativeImplementationTarget | None = target_external
         if target_external is not None:
             self._check_external_target_admission(target_external, method, "target.externalTarget", refuse_selected=True)
         if target_entity_id is not None:
-            target_uri = files.entity_uri(target_entity_id)
-            if target_uri not in admission.snapshots:
-                reject_reason = admission.rejected[target_uri]
-                label = self._format_admission_refusal_target(target_uri, reject_reason)
-                raise ValueError(f"Selected implementation target at {label} was rejected by project admission policy ({reject_reason}).")
-            resolved_target = self._materialize_entity(
-                files.entity(target_entity_id),
-                admission.snapshots[target_uri],
-                include_body=False,
-                views_cache=views_cache,
-            )
+            admission.require(target_entity_id, "Selected implementation target")
+            resolved_target = admission.entity(target_entity_id)
 
         implementations_out: list[NavigationEntity] = []
         dropped_locations: list[DroppedReferenceLocation] = []
 
         for eid in raw_impl_ids:
-            ent_uri = files.entity_uri(eid)
-            if ent_uri not in admission.snapshots:
-                dropped_locations.append(DroppedReferenceLocation(uri="", reason=admission.rejected[ent_uri]))
+            reason = admission.rejection(eid)
+            if reason is not None:
+                dropped_locations.append(DroppedReferenceLocation(uri="", reason=reason))
                 continue
-            implementations_out.append(
-                self._materialize_entity(
-                    files.entity(eid),
-                    admission.snapshots[ent_uri],
-                    include_body=include_body,
-                    views_cache=views_cache,
-                )
-            )
+            implementations_out.append(admission.entity(eid, include_body=include_body))
 
         # admit diagnostic metadata separately from confirmed matches
         diagnostics = MatlabFileDiagnostics.admit(self._ls, analysis.failed_files, analysis.skipped_files)
@@ -1227,39 +856,6 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     # Outgoing calls response decoding, verification & admission
     # ------------------------------------------------------------------
 
-    def _validate_range_utf16_bounds(
-        self,
-        verified_view: VerifiedSourceView,
-        nav_range: NavigationRange,
-        method: str,
-        ctx: str,
-    ) -> None:
-        try:
-            verified_view.resolve_analysis_range(
-                nav_range.start.line,
-                nav_range.start.character,
-                nav_range.end.line,
-                nav_range.end.character,
-            )
-        except StaleSymbolSourceError as exc:
-            raise proto_err(method, f"{ctx} has invalid UTF-16 boundaries: {exc}") from exc
-
-    def _verify_and_materialize_outgoing_entity(
-        self,
-        wire_entity: MatlabNavigationEntity,
-        snapshot: SymbolSourceSnapshot,
-        *,
-        views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView],
-        method: str,
-        ctx: str,
-    ) -> tuple[NavigationEntity, VerifiedSourceView]:
-        # verify local source bytes/buffer once per URI (preserving StaleSymbolSourceError on local drift)
-        verified_view = self._ls._get_verified_source_view(snapshot, views_cache)
-        self._validate_range_utf16_bounds(verified_view, wire_entity.range, method, f"{ctx}.range")
-        self._validate_range_utf16_bounds(verified_view, wire_entity.selection_range, method, f"{ctx}.selectionRange")
-        entity = self._materialize_entity(wire_entity, snapshot, include_body=False, views_cache=views_cache)
-        return entity, verified_view
-
     def _decode_and_admit_outgoing_response(
         self,
         response: object,
@@ -1303,53 +899,26 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
                 raise proto_err(method, "outgoing response caller/prototype URI does not match the requested file URI.")
 
         # evaluate project admission on all local source URIs
-        admission = self._admit_sources(files.sources)
+        admission = MatlabNavigationAdmission(self._ls, files)
 
-        # refuse disallowed caller or prototype
-        caller_uri = files.entity_uri(caller_id)
-        if caller_uri not in admission.snapshots:
-            reject_reason = admission.rejected[caller_uri]
-            label = self._format_admission_refusal_target(caller_uri, reject_reason)
-            raise ValueError(f"Selected outgoing-calls caller at {label} was rejected by project admission policy ({reject_reason}).")
-        if prototype_id is not None and files.entity_uri(prototype_id) not in admission.snapshots:
-            proto_uri = files.entity_uri(prototype_id)
-            reject_reason = admission.rejected[proto_uri]
-            label = self._format_admission_refusal_target(proto_uri, reject_reason)
-            raise ValueError(f"Linked method prototype at {label} was rejected by project admission policy ({reject_reason}).")
+        admission.require(caller_id, "Selected outgoing-calls caller")
+        if prototype_id is not None:
+            admission.require(prototype_id, "Linked method prototype")
 
-        # verify retained sources once per URI via request-local cache
-        views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView] = {}
-        materialized_entities: dict[str, NavigationEntity] = {}
-
-        def get_verified_entity(eid: str, ctx_label: str) -> tuple[NavigationEntity, VerifiedSourceView]:
-            snap = admission.snapshots[files.entity_uri(eid)]
-            if eid in materialized_entities:
-                view = self._ls._get_verified_source_view(snap, views_cache)
-                return materialized_entities[eid], view
-            ent, view = self._verify_and_materialize_outgoing_entity(
-                files.entity(eid),
-                snap,
-                views_cache=views_cache,
-                method=method,
-                ctx=ctx_label,
-            )
-            materialized_entities[eid] = ent
-            return ent, view
-
-        caller_entity, caller_view = get_verified_entity(caller_id, "caller")
+        caller_entity, caller_view = admission.verified_entity(caller_id, method, "caller")
         prototype_entity: NavigationEntity | None = None
         if prototype_id is not None:
-            prototype_entity, _ = get_verified_entity(prototype_id, "prototype")
+            prototype_entity, _ = admission.verified_entity(prototype_id, method, "prototype")
 
         # admit each callee row once; bind the SAME admitted value object to every referring edge
         admitted_callees: list[WorkspaceCallee | ExternalNavigationTarget | str] = []
         for cidx, spec in enumerate(callee_specs):
             if isinstance(spec, _LocalCalleeSpec):
-                ent_uri = files.entity_uri(spec.entity_id)
-                if ent_uri not in admission.snapshots:
-                    admitted_callees.append(admission.rejected[ent_uri])
+                reason = admission.rejection(spec.entity_id)
+                if reason is not None:
+                    admitted_callees.append(reason)
                 else:
-                    target_ent, _ = get_verified_entity(spec.entity_id, f"callees[{cidx}]")
+                    target_ent, _ = admission.verified_entity(spec.entity_id, method, f"callees[{cidx}]")
                     admitted_callees.append(WorkspaceCallee(entity=target_ent, kind=spec.target_kind))
             else:
                 ok, drop_reason = self._check_external_target_admission(
@@ -1365,10 +934,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         for idx, issue in enumerate(issue_specs):
             candidate_admission = self._admit_candidate_records(
                 issue.candidates,
-                files=files,
                 admission=admission,
-                views_cache=views_cache,
-                materialized_entities=materialized_entities,
                 method=method,
                 context=f"issues[{idx}].candidates",
                 verify_ranges=True,
@@ -1393,7 +959,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         dropped_locations: list[NavigationDroppedLocation] = []
 
         for idx, psite in enumerate(parsed_sites):
-            self._validate_range_utf16_bounds(caller_view, psite.range, method, f"sites[{idx}].range")
+            admission.validate_range(caller_view, psite.range, method, f"sites[{idx}].range")
             if not range_within(psite.range, caller_entity.range):
                 raise proto_err(method, f"sites[{idx}].range lies outside the physical caller range.")
 

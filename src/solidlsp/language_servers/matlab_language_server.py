@@ -45,8 +45,10 @@ from solidlsp.language_servers.matlab_field_analysis import MatlabFieldAnalysisD
 from solidlsp.language_servers.matlab_mutation import MatlabAuthoritativeMutations
 from solidlsp.language_servers.matlab_mutation_policy import MatlabMutationPolicy
 from solidlsp.language_servers.matlab_navigation import MatlabAuthoritativeNavigation
-from solidlsp.language_servers.matlab_sources import MatlabSourceTable
+from solidlsp.language_servers.matlab_selectors import MatlabSelectorParser
+from solidlsp.language_servers.matlab_sources import MatlabSourceTable, MatlabSourceViews
 from solidlsp.language_servers.matlab_symbol_query import MatlabSymbolQuery
+from solidlsp.language_servers.matlab_targets import MatlabTargets
 from solidlsp.language_servers.matlab_test_impact import MatlabAuthoritativeTestImpact
 from solidlsp.ls import (
     CatalogSymbolRecord,
@@ -65,11 +67,7 @@ from solidlsp.ls import (
     StructShapeResult,
     StructShapeSiteMode,
     SymbolBody,
-    SymbolMatchMode,
     SymbolQuery,
-    SymbolQueryNamePathSelector,
-    SymbolQueryPathSegment,
-    SymbolQueryQualifiedNameSelector,
     SymbolQueryResult,
     SymbolQuerySelector,
 )
@@ -86,11 +84,7 @@ from solidlsp.navigation import (
     ReferenceCoverage,
 )
 from solidlsp.settings import SolidLSPSettings
-from solidlsp.symbol_source import (
-    SymbolSourceSnapshot,
-    SymbolSourceVerifier,
-    VerifiedSourceView,
-)
+from solidlsp.symbol_source import SymbolSourceSnapshot
 from solidlsp.test_impact import AuthoritativeTestImpact
 from solidlsp.workspace_configuration import WorkspaceConfiguration
 
@@ -965,28 +959,26 @@ class MatlabLanguageServer(SolidLanguageServer):
 
     def get_authoritative_mutations(self) -> AuthoritativeMutations:
         """Return the source-bound MATLAB mutation planner for an active session."""
-        return MatlabAuthoritativeMutations(self, self._get_matlab_navigation())
+        self._require_protocol_session()
+        return MatlabAuthoritativeMutations(self)
 
     def get_authoritative_navigation(self) -> AuthoritativeNavigation:
         """Return the MATLAB navigation provider for an active session."""
-        return self._get_matlab_navigation()
-
-    def get_authoritative_test_impact(self) -> AuthoritativeTestImpact:
-        """Return the MATLAB server-owned test-impact provider for an active session."""
-        self._require_protocol_session()
-        provider = getattr(self, "_authoritative_test_impact", None)
-        if provider is None:
-            provider = MatlabAuthoritativeTestImpact(self, self._get_matlab_navigation())
-            self._authoritative_test_impact = provider
-        return provider
-
-    def _get_matlab_navigation(self) -> MatlabAuthoritativeNavigation:
         self._require_protocol_session()
         nav = getattr(self, "_authoritative_navigation", None)
         if nav is None:
             nav = MatlabAuthoritativeNavigation(self)
             self._authoritative_navigation = nav
         return nav
+
+    def get_authoritative_test_impact(self) -> AuthoritativeTestImpact:
+        """Return the MATLAB server-owned test-impact provider for an active session."""
+        self._require_protocol_session()
+        provider = getattr(self, "_authoritative_test_impact", None)
+        if provider is None:
+            provider = MatlabAuthoritativeTestImpact(self)
+            self._authoritative_test_impact = provider
+        return provider
 
     def request_definition(self, relative_file_path: str, line: int, column: int) -> list[ls_types.Location]:
         return self.request_definition_with_status(relative_file_path, line, column).locations
@@ -1083,7 +1075,7 @@ class MatlabLanguageServer(SolidLanguageServer):
     def _encode_field_target(self, target: BoundPositionTarget) -> dict[str, Any]:
         if not isinstance(target, BoundPositionTarget):
             raise TypeError("MATLAB field analysis requires a bound position.")
-        return self._get_matlab_navigation().encode_bound_target(target)
+        return MatlabTargets(self).encode_bound_target(target)
 
     def request_field_path_usages_with_status(
         self, target: BoundPositionTarget, *, include_snippets: bool = False
@@ -1115,8 +1107,6 @@ class MatlabLanguageServer(SolidLanguageServer):
     def _is_symlink_or_junction(self, path: str | pathlib.Path) -> bool:
         return is_symlink_or_junction(path)
 
-    _SYMBOL_SEGMENT_OVERLOAD_RE: ClassVar[re.Pattern[str]] = re.compile(r"^(.*)\[(\d+)\]$")
-
     def request_workspace_symbol(self, query: str) -> list[ls_types.UnifiedSymbolInformation] | None:
         """
         Refuse raw ``workspace/symbol`` requests so callers cannot bypass maintained-protocol
@@ -1128,90 +1118,19 @@ class MatlabLanguageServer(SolidLanguageServer):
             "call request_symbol_query() instead of request_workspace_symbol()."
         )
 
-    @classmethod
-    def _parse_selector_segment(cls, raw_segment: str, *, full_pattern: str) -> SymbolQueryPathSegment:
-        if not raw_segment:
-            raise ValueError(f"Invalid symbol pattern with empty segment: {full_pattern!r}")
-        match = cls._SYMBOL_SEGMENT_OVERLOAD_RE.match(raw_segment)
-        if match is not None:
-            name, idx_str = match.group(1), match.group(2)
-            if not name:
-                raise ValueError(f"Invalid symbol pattern with empty name before overload index: {full_pattern!r}")
-            return SymbolQueryPathSegment(name=name, overload_index=int(idx_str))
-        return SymbolQueryPathSegment(name=raw_segment)
-
     def parse_symbol_query_selector(
         self,
         name_path_pattern: str,
         *,
         substring_matching: bool = False,
     ) -> SymbolQuerySelector:
-        """
-        Parse a MATLAB symbol query pattern into a typed :data:`SymbolQuerySelector`.
-
-        Single canonical grammar:
-        - Optional leading ``/`` anchors the match to the start of the qualified path or file-local path.
-        - Optional trailing ``/`` is stripped.
-        - If the first ``/``-delimited component contains ``.``, it is parsed as a
-          :class:`SymbolQueryQualifiedNameSelector` (dotted namespace/class/member path,
-          preserving opaque dotted names like ``get.Prop`` and converter methods, plus any
-          subsequent ``/``-delimited local/nested segments).
-        - Otherwise, all ``/``-delimited components are parsed as a
-          :class:`SymbolQueryNamePathSelector`.
-        """
-        if not isinstance(name_path_pattern, str) or not name_path_pattern.strip():
-            raise ValueError("name_path_pattern must be a non-empty string.")
-
-        anchored = name_path_pattern.startswith("/")
-        trimmed = name_path_pattern[1:] if anchored else name_path_pattern
-        if trimmed.endswith("/"):
-            trimmed = trimmed[:-1]
-        if not trimmed:
-            raise ValueError(f"Invalid empty symbol pattern: {name_path_pattern!r}")
-
-        parts = trimmed.split("/")
-        if any(not part for part in parts):
-            raise ValueError(f"Invalid symbol pattern with empty segment: {name_path_pattern!r}")
-
-        match_mode: SymbolMatchMode
-        if anchored:
-            match_mode = "anchored_substring" if substring_matching else "exact"
-        else:
-            match_mode = "substring" if substring_matching else "suffix"
-
-        if "." in parts[0]:
-            head_seg = self._parse_selector_segment(parts[0], full_pattern=name_path_pattern)
-            if head_seg.name.startswith(".") or ".." in head_seg.name:
-                raise ValueError(f"Invalid dotted qualified symbol pattern: {name_path_pattern!r}")
-            local_segments = tuple(self._parse_selector_segment(p, full_pattern=name_path_pattern) for p in parts[1:])
-            return SymbolQueryQualifiedNameSelector(
-                qualified_path=head_seg.name,
-                overload_index=head_seg.overload_index,
-                local_segments=local_segments,
-                match_mode=match_mode,
-            )
-
-        segments = tuple(self._parse_selector_segment(p, full_pattern=name_path_pattern) for p in parts)
-        return SymbolQueryNamePathSelector(segments=segments, match_mode=match_mode)
+        """Parse a MATLAB name path using the catalog selector grammar."""
+        return MatlabSelectorParser.parse_query(name_path_pattern, substring_matching=substring_matching)
 
     def request_symbol_query(self, query: SymbolQuery) -> SymbolQueryResult:
         """Execute the scoped query against the negotiated MATLAB analysis session."""
         session = self._require_protocol_session()
         return MatlabSymbolQuery(self, query).execute(index_workspace=session.index_workspace)
-
-    def _get_verified_source_view(
-        self,
-        snapshot: SymbolSourceSnapshot,
-        views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView],
-    ) -> VerifiedSourceView:
-        cached = views_cache.get(snapshot)
-        if cached is not None:
-            return cached
-
-        open_buf = self.find_open_buffer_for_path(snapshot.absolute_path)
-        verified_view = SymbolSourceVerifier.read_verified_source(snapshot, open_buf)
-        views_cache[snapshot] = verified_view
-        return verified_view
 
     def materialize_symbol_query_result(
         self,
@@ -1232,7 +1151,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                 if rec.id in by_id:
                     raise StaleSymbolSourceError(f"Duplicate catalog symbol id {rec.id!r}.")
                 by_id[rec.id] = (rec, group.snapshot)
-        views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView] = {}
+        views = MatlabSourceViews(self)
         max_depth = max(0, int(result.depth))
 
         def _build_node(rec_id: str, visited: frozenset[str], remaining_depth: int) -> ls_types.UnifiedSymbolInformation:
@@ -1258,7 +1177,7 @@ class MatlabLanguageServer(SolidLanguageServer):
             if rec.overload_index is not None:
                 node["overload_idx"] = rec.overload_index
             if include_body:
-                verified_view = self._get_verified_source_view(src, views_cache)
+                verified_view = views.get(src)
                 start_line, start_col, end_line, end_col = verified_view.resolve_analysis_range(
                     rec.range["start"]["line"],
                     rec.range["start"]["character"],

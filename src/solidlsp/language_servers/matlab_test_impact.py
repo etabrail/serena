@@ -9,12 +9,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, cast, get_args
 
 from solidlsp.language_servers.matlab_diagnostics import MatlabEvidencePath, MatlabEvidencePaths, MatlabFileDiagnostics
-from solidlsp.language_servers.matlab_navigation import MatlabAuthoritativeNavigation
+from solidlsp.language_servers.matlab_navigation_admission import MatlabNavigationAdmission
 from solidlsp.language_servers.matlab_navigation_files import MatlabNavigationFiles, parse_string_list, proto_err
-from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder
+from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder, MatlabSelectorParser
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
+from solidlsp.language_servers.matlab_targets import MatlabTargets
 from solidlsp.navigation import NavigationEntity
-from solidlsp.symbol_source import SymbolSourceSnapshot, SymbolSourceVerifier, VerifiedSourceView
+from solidlsp.symbol_source import SymbolSourceSnapshot
 from solidlsp.test_impact import (
     AuthoritativeTestImpact,
     AuthoritativeTestImpactGap,
@@ -141,9 +142,9 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
         "max_nodes_reached": "Reverse traversal stopped at the configured max_nodes limit on a symbol in an omitted file.",
     }
 
-    def __init__(self, language_server: MatlabLanguageServer, navigation: MatlabAuthoritativeNavigation) -> None:
+    def __init__(self, language_server: MatlabLanguageServer) -> None:
         self._ls = language_server
-        self._nav = navigation
+        self._targets = MatlabTargets(language_server)
 
     def resolve_test_impact(
         self,
@@ -177,28 +178,21 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
         for seed in seeds:
             if not isinstance(seed, TestImpactSeedSpec):
                 raise TypeError(f"Expected TestImpactSeedSpec, got {type(seed).__name__}.")
-            # Validate path and resolve canonical key once per unique file before capturing
-            abs_path, clean_rel, admitted_uri = self._nav._admit_local_input_path(seed.relative_path)
-            file_key = MatlabSourceTable.file_key(admitted_uri)
+            path = self._targets.resolve(seed.relative_path)
+            file_key = MatlabSourceTable.file_key(path.uri)
             source_id = source_id_by_file_key.get(file_key)
             if source_id is None:
-                open_buf = self._ls.find_open_buffer_for_path(abs_path)
-                snapshot, _view = SymbolSourceVerifier.capture_current_source(
-                    uri=admitted_uri,
-                    abs_path=abs_path,
-                    relative_path=clean_rel,
-                    open_buffer=open_buf,
-                )
+                snapshot, _view = self._targets.capture(path)
                 source_id = len(submitted_snapshots)
                 source_id_by_file_key[file_key] = source_id
                 submitted_snapshots.append(snapshot)
-                sources_wire.append(self._nav._encode_source_record(snapshot))
+                sources_wire.append(self._targets.encode_source_record(snapshot))
             seed_source_ids.append(source_id)
 
             if seed.name_path is None:
                 seeds_wire.append({"kind": "file", "sourceId": source_id})
             else:
-                selector = self._nav.parse_named_selector(seed.name_path)
+                selector = MatlabSelectorParser.parse_action(seed.name_path)
                 seeds_wire.append(
                     {
                         "kind": "name",
@@ -297,35 +291,15 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
         files.require_exact_coverage(referenced_ids)
 
         # Enforce project admission on all returned file groups and evidence paths
-        admission = self._nav._admit_sources(files.sources)
+        admission = MatlabNavigationAdmission(self._ls, files)
         evidence_paths = MatlabEvidencePaths(self._ls, snapshots=admission.snapshots, rejected=admission.rejected)
-
-        views_cache: dict[SymbolSourceSnapshot, VerifiedSourceView] = {}
-        materialized_entities: dict[str, NavigationEntity] = {}
-
-        def materialize_if_admitted(eid: str) -> NavigationEntity | None:
-            ent_uri = files.entity_uri(eid)
-            snapshot = admission.snapshots.get(ent_uri)
-            if snapshot is None:
-                return None
-            cached = materialized_entities.get(eid)
-            if cached is not None:
-                return cached
-            ent = self._nav._materialize_entity(
-                files.entity(eid),
-                snapshot,
-                include_body=False,
-                views_cache=views_cache,
-            )
-            materialized_entities[eid] = ent
-            return ent
 
         omitted_roots_count = 0
         admitted_seed_results: list[AuthoritativeTestImpactSeedResult] = []
         for sr in parsed_seed_results:
             admitted_roots: list[NavigationEntity] = []
             for eid in sr.root_ids:
-                ent = materialize_if_admitted(eid)
+                ent = admission.optional_entity(eid)
                 if ent is None:
                     omitted_roots_count += 1
                     continue
@@ -335,14 +309,14 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
         omitted_selections_count = 0
         admitted_selections: list[AuthoritativeTestImpactSelection] = []
         for sel in parsed_selections:
-            suite_ent = materialize_if_admitted(sel.suite_id)
+            suite_ent = admission.optional_entity(sel.suite_id)
             if suite_ent is None:
                 omitted_selections_count += 1
                 continue
             chain_ents: list[NavigationEntity] = []
             chain_excluded = False
             for cid in sel.chain_ids:
-                c_ent = materialize_if_admitted(cid)
+                c_ent = admission.optional_entity(cid)
                 if c_ent is None:
                     chain_excluded = True
                     break
@@ -374,7 +348,7 @@ class MatlabAuthoritativeTestImpact(AuthoritativeTestImpact):
                     )
                 )
             elif gap.entity_id is not None:
-                ent = materialize_if_admitted(gap.entity_id)
+                ent = admission.optional_entity(gap.entity_id)
                 if ent is not None:
                     admitted_gaps.append(
                         AuthoritativeTestImpactGap(

@@ -12,9 +12,17 @@ from urllib.parse import unquote, urlsplit
 
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
 from solidlsp.ls_utils import PathUtils
-from solidlsp.symbol_source import DiskSourceEvidence, OpenSourceEvidence, SymbolSourceEvidence, SymbolSourceSnapshot
+from solidlsp.symbol_source import (
+    DiskSourceEvidence,
+    OpenSourceEvidence,
+    SymbolSourceEvidence,
+    SymbolSourceSnapshot,
+    SymbolSourceVerifier,
+    VerifiedSourceView,
+)
 
 if TYPE_CHECKING:
+    from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
     from solidlsp.ls import SymbolQueryFile
 
 
@@ -148,3 +156,18 @@ class MatlabSourceTable:
             except (ValueError, OSError) as exc:
                 raise SolidLSPException(f"Invalid {method} response: sources[{idx}]: {exc}") from exc
         return parsed
+
+
+class MatlabSourceViews:
+    """Read each requested source revision once during one response."""
+
+    def __init__(self, language_server: MatlabLanguageServer) -> None:
+        self._ls = language_server
+        self._views: dict[SymbolSourceSnapshot, VerifiedSourceView] = {}
+
+    def get(self, snapshot: SymbolSourceSnapshot) -> VerifiedSourceView:
+        """Return verified text from the open buffer or the file on disk."""
+        if snapshot not in self._views:
+            buffer = self._ls.find_open_buffer_for_path(snapshot.absolute_path)
+            self._views[snapshot] = SymbolSourceVerifier.read_verified_source(snapshot, buffer)
+        return self._views[snapshot]
