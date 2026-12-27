@@ -13,12 +13,12 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
+from solidlsp.field_analysis import FieldPathUsagesResult, StructShapeFieldNode, StructShapeResult, StructShapeSiteMode
 from solidlsp.language_servers.matlab_language_server import (
     MATLAB_ANALYSIS_PROTOCOL_VERSION,
     MatlabFieldAnalysisDecoder,
     MatlabLanguageServer,
 )
-from solidlsp.ls import FieldPathUsagesResult, StructShapeFieldNode, StructShapeResult, StructShapeSiteMode
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
 from solidlsp.ls_process import LanguageServerInterface, Request

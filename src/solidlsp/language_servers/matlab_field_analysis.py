@@ -5,17 +5,12 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, TypeVar, cast, get_args
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, cast, get_args
 
 from solidlsp import ls_types
-from solidlsp.language_servers.matlab_diagnostics import MatlabFileDiagnostics
-from solidlsp.language_servers.matlab_navigation_files import parse_string_list, validate_lsp_range
-from solidlsp.language_servers.matlab_sources import MatlabSourceTable
-from solidlsp.language_servers.matlab_struct_shape import MatlabStructShapeDecoder
-from solidlsp.ls import (
-    DroppedReferenceLocation,
+from solidlsp.field_analysis import (
     FieldAnalysisCoverage,
     FieldCoverageCause,
     FieldCoverageCauseKind,
@@ -25,70 +20,20 @@ from solidlsp.ls import (
     FieldPathUnresolvedKind,
     FieldPathUsagesResult,
     FieldSelection,
-    FieldSite,
     FieldSiteContext,
     FieldUsageSite,
     StructShapeResult,
     StructShapeSiteMode,
 )
-from solidlsp.ls_exceptions import InvalidTextLocationError, SolidLSPException, StaleSymbolSourceError
+from solidlsp.language_servers.matlab_diagnostics import MatlabFileDiagnostics
+from solidlsp.language_servers.matlab_field_sources import MatlabFieldSources
+from solidlsp.language_servers.matlab_navigation_files import parse_string_list, validate_lsp_range
+from solidlsp.language_servers.matlab_struct_shape import MatlabStructShapeDecoder
+from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.navigation import BoundPositionTarget
-from solidlsp.symbol_source import SymbolSourceSnapshot, SymbolSourceVerifier, VerifiedSourceView
 
 if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
-
-
-_SiteResult = TypeVar("_SiteResult")
-
-
-@dataclass(kw_only=True)
-class _FieldFile:
-    """Locations from one admitted file in a field analysis response."""
-
-    snapshot: SymbolSourceSnapshot
-    ranges: list[ls_types.Range] = field(default_factory=list)
-
-    def verify(self, view: VerifiedSourceView, method: str, *, include_snippets: bool) -> dict[int, str]:
-        """Check exact UTF-16 endpoints and retain only requested source lines."""
-        snippets: dict[int, str] = {}
-        cached_line = -1
-        text = ""
-        ascii_line = False
-        encoded = b""
-        for location in self.ranges:
-            for pos in (location["start"], location["end"]):
-                line, col = pos["line"], pos["character"]
-                try:
-                    # A single struct constructor can have hundreds of sites on one line.
-                    if line != cached_line:
-                        text = view.analysis_line(line)
-                        ascii_line = text.isascii()
-                        encoded = b"" if ascii_line else text.encode("utf-16-le")
-                        cached_line = line
-                    if ascii_line:
-                        if col > len(text):
-                            raise InvalidTextLocationError("column past the end of the line")
-                    else:
-                        offset = 2 * col
-                        if offset > len(encoded):
-                            raise InvalidTextLocationError("column past the end of the line")
-                        # A character boundary cannot start on a low surrogate.
-                        if offset < len(encoded) and 0xDC00 <= int.from_bytes(encoded[offset : offset + 2], "little") <= 0xDFFF:
-                            raise InvalidTextLocationError("column splits a UTF-16 surrogate pair")
-                except (StaleSymbolSourceError, InvalidTextLocationError) as exc:
-                    raise SolidLSPException(f"Invalid {method} response: invalid UTF-16 position ({line}, {col}): {exc}") from exc
-                if include_snippets and pos is location["start"]:
-                    snippets[line] = text
-        return snippets
-
-
-@dataclass(frozen=True, kw_only=True)
-class _BoundContext:
-    """An admitted site context and its file for range verification."""
-
-    source: _FieldFile
-    context: FieldSiteContext
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -136,7 +81,7 @@ class _FieldFindings:
 
 
 class MatlabFieldAnalysisDecoder:
-    """Bind source and context indices for a single response and verify all admitted locations."""
+    """Decode usage and shape responses for the selected target."""
 
     USAGES_METHOD = "matlab/fieldPathUsagesWithStatus"
     SHAPE_METHOD = MatlabStructShapeDecoder.RPC_NAME
@@ -163,19 +108,6 @@ class MatlabFieldAnalysisDecoder:
     _VALID_WORKSPACE_SCOPE = "closed_world_indexed_workspace"
     _MAX_CANDIDATE_EXAMPLES = 40
     _VALID_CANDIDATE_CATEGORIES = frozenset({"producer", "reader", "existence_check", "all"})
-    _VALID_SYNTAX_KINDS = frozenset(
-        {
-            "dotted_write",
-            "struct_literal",
-            "setfield_literal",
-            "dotted_read",
-            "getfield_literal",
-            "isfield_literal",
-            "helper_read",
-            "helper_existence_check",
-            "helper_write",
-        }
-    )
     _UNRESOLVED_KIND_REASONS: ClassVar[dict[FieldPathUnresolvedKind, str]] = {
         "dynamic_field_access": "Dynamic field access cannot be statically resolved to a literal field name.",
         "fieldnames_introspection": "Dynamic struct field introspection via fieldnames() cannot be statically enumerated.",
@@ -198,9 +130,6 @@ class MatlabFieldAnalysisDecoder:
     def __init__(self, language_server: MatlabLanguageServer, target: BoundPositionTarget) -> None:
         self._ls = language_server
         self._target = target
-        self._dropped_locations: list[DroppedReferenceLocation] = []
-        self._source_cache: dict[int, _FieldFile | DroppedReferenceLocation] = {}
-        self._next_context_id = 0
 
     def _fail(self, message: str) -> NoReturn:
         raise SolidLSPException(f"Invalid {self._method} response: {message}")
@@ -234,10 +163,10 @@ class MatlabFieldAnalysisDecoder:
             self._fail("invalid outcome or analysis fields.")
         if payload["workspaceScope"] != self._VALID_WORKSPACE_SCOPE:
             self._fail("invalid workspaceScope.")
-        self._sources = MatlabSourceTable(payload["sources"], self._method, self._target.source)
-        self._uris = tuple(self._sources.uris)
+        self._sites = MatlabFieldSources(self._ls, self._method, self._target.source, payload["sources"])
         self._query = self._parse_query(payload["query"], allow_root=shape)
-        self._contexts = [] if shape_mode == "counts" else self._parse_site_contexts(payload["siteContexts"])
+        if shape_mode != "counts":
+            self._sites.bind_contexts(payload["siteContexts"])
         return payload
 
     def _validate_range(self, value: object, context: str) -> ls_types.Range:
@@ -245,32 +174,6 @@ class MatlabFieldAnalysisDecoder:
 
     def _parse_string_list(self, value: object, field_name: str) -> list[str]:
         return parse_string_list(value, self._method, field_name)
-
-    def _source(self, source_id: object) -> _FieldFile | DroppedReferenceLocation:
-        """Cache one admission decision per referenced source ID."""
-        if type(source_id) is not int or not 0 <= source_id < len(self._uris):
-            self._fail("invalid sourceId.")
-        if source_id not in self._source_cache:
-            uri = self._uris[source_id]
-            absolute, relative, reason = self._ls._normalize_workspace_file_uri(uri, require_exists=False)
-            if reason is not None or absolute is None or relative is None:
-                self._source_cache[source_id] = DroppedReferenceLocation(uri="", reason=reason or "invalid_item")
-            else:
-                self._source_cache[source_id] = _FieldFile(snapshot=self._sources.admit(uri, absolute, relative))
-        return self._source_cache[source_id]
-
-    def _location(self, source_id: object, location: ls_types.Range) -> SymbolSourceSnapshot | None:
-        source = self._source(source_id)
-        if isinstance(source, DroppedReferenceLocation):
-            self._dropped_locations.append(source)
-            return None
-        source.ranges.append(location)
-        return source.snapshot
-
-    def _check_source_coverage(self) -> None:
-        """Check all references, including locations excluded by project policy."""
-        if len(self._source_cache) != len(self._uris) or self._next_context_id != len(self._contexts):
-            self._fail("unreferenced source or site context.")
 
     def _parse_query(self, raw: object, *, allow_root: bool) -> FieldSelection | None:
         if not isinstance(raw, dict) or raw.keys() != self._QUERY_KEYS:
@@ -288,7 +191,7 @@ class MatlabFieldAnalysisDecoder:
 
         if item["sourceId"] != 0:
             self._fail("query must reference sourceId 0.")
-        source = self._location(item["sourceId"], location)
+        source = self._sites.location(item["sourceId"], location)
         if source is None:
             return None
         if self._ls._norm_platform_path(source.absolute_path) != self._ls._norm_platform_path(self._target.source.absolute_path):
@@ -306,90 +209,6 @@ class MatlabFieldAnalysisDecoder:
             origins=tuple(origins),
         )
 
-    def _parse_site_contexts(self, raw: object) -> list[_BoundContext | DroppedReferenceLocation]:
-        """Bind each distinct context to its source without counting it as an occurrence."""
-        if not isinstance(raw, list):
-            self._fail("siteContexts must be a list.")
-
-        # validate the complete context identity even for files excluded by project policy
-        required = {"sourceId", "expression", "enclosingScope", "syntaxKind", "conditional"}
-        seen: set[tuple[int, str, str, str, bool, str | None]] = set()
-        contexts: list[_BoundContext | DroppedReferenceLocation] = []
-        for index, raw_item in enumerate(raw):
-            if not isinstance(raw_item, dict) or raw_item.keys() not in (required, required | {"viaHelper"}):
-                self._fail(f"unexpected keys in siteContexts[{index}].")
-            item = cast(dict[str, Any], raw_item)
-            source_id = item["sourceId"]
-            source = self._source(source_id)
-            expression = item["expression"]
-            scope = item["enclosingScope"]
-            syntax = item["syntaxKind"]
-            conditional = item["conditional"]
-            helper = item.get("viaHelper")
-            if (
-                not isinstance(expression, str)
-                or not isinstance(scope, str)
-                or not isinstance(syntax, str)
-                or syntax not in self._VALID_SYNTAX_KINDS
-                or type(conditional) is not bool
-                or ("viaHelper" in item and not isinstance(helper, str))
-            ):
-                self._fail(f"malformed siteContexts[{index}].")
-            key = (source_id, expression, scope, syntax, conditional, helper)
-            if key in seen:
-                self._fail(f"duplicate context at siteContexts[{index}].")
-            seen.add(key)
-
-            # keep excluded contexts free of source text
-            if isinstance(source, DroppedReferenceLocation):
-                contexts.append(source)
-                continue
-            context = FieldSiteContext(
-                uri=source.snapshot.uri,
-                relative_path=source.snapshot.relative_path,
-                expression=expression,
-                enclosing_scope=scope,
-                syntax_kind=syntax,
-                conditional=conditional,
-                via_helper=helper,
-            )
-            contexts.append(_BoundContext(source=source, context=context))
-        return contexts
-
-    def _resolve_site(
-        self,
-        item: dict[str, Any],
-        label: str,
-        create: Callable[[FieldSiteContext, ls_types.Range], _SiteResult],
-    ) -> _SiteResult | None:
-        context_id = item["contextId"]
-        if type(context_id) is not int or not 0 <= context_id < len(self._contexts) or context_id > self._next_context_id:
-            self._fail(f"invalid contextId in {label}.")
-        if context_id == self._next_context_id:
-            self._next_context_id += 1
-
-        bound = self._contexts[context_id]
-        location = self._validate_range(item["range"], label)
-        if isinstance(bound, DroppedReferenceLocation):
-            self._dropped_locations.append(bound)
-            return None
-        bound.source.ranges.append(location)
-        return create(bound.context, location)
-
-    def admit_shape_source(self, source_id: int) -> bool:
-        """Register a contributing revision even when it has no sampled sites."""
-        return isinstance(self._source(source_id), _FieldFile)
-
-    def read_shape_site(self, raw: object, label: str) -> FieldSite | None:
-        """Resolve one sampled shape site or account for its exclusion."""
-        if not isinstance(raw, dict) or raw.keys() != {"contextId", "range"}:
-            self._fail(f"malformed site in {label}.")
-        return self._resolve_site(
-            cast(dict[str, Any], raw),
-            label,
-            lambda context, location: FieldSite(context=context, range=location),
-        )
-
     def _parse_occurrences(self, raw_items: object, label: str) -> tuple[list[_UsageSiteEvidence], int]:
         if not isinstance(raw_items, list):
             self._fail(f"'{label}' must be a list")
@@ -403,7 +222,7 @@ class MatlabFieldAnalysisDecoder:
             origin = item.get("originLabel")
             if not isinstance(role, str) or role not in self._VALID_MATCH_ROLES or ("originLabel" in item and not isinstance(origin, str)):
                 self._fail(f"invalid match role or origin in {label}.")
-            site = self._resolve_site(
+            site = self._sites.resolve_site(
                 item,
                 label,
                 lambda context, location, role=role, origin=origin: _UsageSiteEvidence(
@@ -481,19 +300,6 @@ class MatlabFieldAnalysisDecoder:
             diagnostics=MatlabFileDiagnostics.admit(self._ls, failed, skipped),
         )
 
-    def _verify_sources(self, *, include_snippets: bool = False) -> dict[str, dict[int, str]]:
-        """Verify each admitted source once and retain only requested lines."""
-        snippets: dict[str, dict[int, str]] = {}
-        for admitted in self._source_cache.values():
-            if isinstance(admitted, DroppedReferenceLocation):
-                continue
-            buffer = self._ls.find_open_buffer_for_path(admitted.snapshot.absolute_path)
-            view = SymbolSourceVerifier.read_verified_source(admitted.snapshot, buffer)
-            lines = admitted.verify(view, self._method, include_snippets=include_snippets)
-            if lines:
-                snippets[admitted.snapshot.uri] = lines
-        return snippets
-
     def _parse_unresolved_candidates(self, raw_candidates: list[Any]) -> list[FieldPathUnresolvedCandidate]:
         parsed: list[FieldPathUnresolvedCandidate] = []
         seen: set[tuple[int, int, int, int, int, str, str, str]] = set()
@@ -513,7 +319,7 @@ class MatlabFieldAnalysisDecoder:
             ):
                 self._fail(f"malformed unresolved candidate {item!r}")
             valid_range = self._validate_range(item.get("range"), "unresolvedCandidates")
-            source = self._location(item["sourceId"], valid_range)
+            source = self._sites.location(item["sourceId"], valid_range)
             source_id = cast(int, item["sourceId"])
             key = (
                 source_id,
@@ -560,18 +366,18 @@ class MatlabFieldAnalysisDecoder:
         readers, read_drops = self._parse_occurrences(payload["readers"], "readers")
         checks, check_drops = self._parse_occurrences(payload["existenceChecks"], "existenceChecks")
         findings = self._decode_findings(payload)
-        self._check_source_coverage()
+        self._sites.check_coverage()
         if self._query is None:
             return FieldPathUsagesResult.unsupported(
                 "Query location was filtered out by project policy.",
-                dropped_locations=self._dropped_locations,
+                dropped_locations=self._sites.dropped_locations,
                 failed_files=findings.diagnostics.failed_files,
                 skipped_files=findings.diagnostics.skipped_files,
                 dropped_diagnostics=findings.diagnostics.dropped,
             )
 
         # extract requested snippets from the same verified source text
-        snippets = self._verify_sources(include_snippets=include_snippets)
+        snippets = self._sites.verify(include_snippets=include_snippets)
 
         def materialize(occurrences: list[_UsageSiteEvidence]) -> list[FieldUsageSite]:
             return [
@@ -592,7 +398,7 @@ class MatlabFieldAnalysisDecoder:
             failed_files=list(findings.diagnostics.failed_files),
             skipped_files=list(findings.diagnostics.skipped_files),
             dropped_diagnostics=findings.diagnostics.dropped,
-            dropped_locations=list(self._dropped_locations),
+            dropped_locations=list(self._sites.dropped_locations),
         )
 
     def decode_shape(self, response: object, max_depth: int, *, site_mode: StructShapeSiteMode) -> StructShapeResult:
@@ -619,21 +425,21 @@ class MatlabFieldAnalysisDecoder:
 
         # derive the tree from all reported fields before verifying admitted sources
         findings = self._decode_findings(payload)
-        tree = MatlabStructShapeDecoder(self, raw_max_depth, site_mode=site_mode).decode(payload["fields"], findings.causes)
+        tree = MatlabStructShapeDecoder(self._sites, raw_max_depth, site_mode=site_mode).decode(payload["fields"], findings.causes)
         coverage = findings.coverage({"produced": tree.dropped_producers, "consumed": tree.dropped_consumers})
 
-        self._check_source_coverage()
+        self._sites.check_coverage()
         if self._query is None:
             return StructShapeResult.unsupported(
                 "Query location was filtered out by project policy.",
                 site_mode=site_mode,
                 max_depth=max_depth,
-                dropped_locations=self._dropped_locations,
+                dropped_locations=self._sites.dropped_locations,
                 failed_files=findings.diagnostics.failed_files,
                 skipped_files=findings.diagnostics.skipped_files,
                 dropped_diagnostics=findings.diagnostics.dropped,
             )
-        self._verify_sources()
+        self._sites.verify()
 
         return StructShapeResult(
             coverage=coverage,
@@ -649,5 +455,5 @@ class MatlabFieldAnalysisDecoder:
             failed_files=list(findings.diagnostics.failed_files),
             skipped_files=list(findings.diagnostics.skipped_files),
             dropped_diagnostics=findings.diagnostics.dropped,
-            dropped_locations=list(self._dropped_locations),
+            dropped_locations=list(self._sites.dropped_locations),
         )

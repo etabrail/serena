@@ -20,17 +20,15 @@ from sensai.util.string import ToStringMixin
 import serena.jetbrains.jetbrains_types as jb
 from serena.util.file_system import normalize_platform_path
 from solidlsp import SolidLanguageServer, ls_types
+from solidlsp.field_analysis import FieldPathUsagesResult, StructShapeResult, StructShapeSiteMode
 from solidlsp.ls import (
     DefinitionCandidate,
     DefinitionResolutionStatus,
     DocumentDiagnosticsResult,
     ExternalDefinitionTarget,
-    FieldPathUsagesResult,
     ImplementingSymbolsResult,
     LSPFileBuffer,
     ReferencingSymbolsResult,
-    StructShapeResult,
-    StructShapeSiteMode,
     SymbolQuery,
     SymbolQueryAllSelector,
     SymbolQueryCoverage,

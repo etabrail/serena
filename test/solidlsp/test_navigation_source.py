@@ -20,8 +20,9 @@ from serena.symbol import (
     ReferenceInLanguageServerSymbol,
     ReferencingLanguageServerSymbolsResult,
 )
+from solidlsp.field_analysis import FieldCoverageCause, FieldPathUnresolvedCandidate
 from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabLanguageServer
-from solidlsp.ls import FieldCoverageCause, FieldPathUnresolvedCandidate, LSPFileBuffer
+from solidlsp.ls import LSPFileBuffer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes, SymbolKind

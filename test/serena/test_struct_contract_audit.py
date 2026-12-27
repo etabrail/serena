@@ -1,11 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-from solidlsp.ls import (
-    FieldAnalysisCoverage,
-    FieldCoverageCause,
-    StructShapeFieldNode,
-    StructShapeResult,
-)
+from solidlsp.field_analysis import FieldAnalysisCoverage, FieldCoverageCause, StructShapeFieldNode, StructShapeResult
 
 
 def _complete_shape(fields: dict[str, StructShapeFieldNode], *, truncated_by_depth: bool = False) -> StructShapeResult:
@@ -66,6 +61,56 @@ def test_audit_contract_detects_missing_required_and_unchecked_conditional_reads
         ("unchecked_conditional_read", "condUnchecked"),
         ("missing_required_field", "missingReq"),
     ]
+
+
+def test_audit_contract_keeps_read_and_write_coverage_independent() -> None:
+    shape = _complete_shape(
+        {
+            "options": StructShapeFieldNode(
+                name="options",
+                path="options",
+                produced="conditional",
+                consumed="required",
+                has_existence_check=False,
+                status="complete",
+                children={
+                    "mode": StructShapeFieldNode(
+                        name="mode",
+                        path="options.mode",
+                        produced="never",
+                        consumed="required",
+                        has_existence_check=False,
+                        status="complete",
+                    )
+                },
+            ),
+            "unused": StructShapeFieldNode(
+                name="unused",
+                path="unused",
+                produced="always",
+                consumed="never",
+                has_existence_check=False,
+                status="complete",
+            ),
+        }
+    )
+
+    # incomplete reader coverage still permits both required-read findings
+    shape.coverage = FieldAnalysisCoverage(causes=(FieldCoverageCause(kind="unresolved_candidates", affects=("consumed",)),))
+    reads = shape.audit_contract(include_dead_writes=True)
+    assert reads.status == "partial"
+    assert [(finding.kind, finding.path) for finding in reads.findings] == [
+        ("unchecked_conditional_read", "options"),
+        ("missing_required_field", "options.mode"),
+    ]
+    assert reads.skipped_partial_paths == ("unused",)
+
+    # incomplete producer coverage still permits the independent dead write
+    shape.coverage = FieldAnalysisCoverage(causes=(FieldCoverageCause(kind="unresolved_candidates", affects=("produced",)),))
+    writes = shape.audit_contract(include_dead_writes=True)
+    assert writes.status == "partial"
+    assert [(finding.kind, finding.path) for finding in writes.findings] == [("dead_write", "unused")]
+    assert writes.skipped_partial_paths == ("options", "options.mode")
 
 
 def test_audit_contract_dead_writes_skips_parent_containers_with_consumed_children() -> None:
@@ -227,7 +272,7 @@ def test_audit_contract_dead_write_abstains_on_truncated_descendant_and_propagat
 
 
 def test_audit_contract_root_truncation_no_cascading_missing_and_guard_site_fallback() -> None:
-    from solidlsp.ls import FieldSite, FieldSiteContext
+    from solidlsp.field_analysis import FieldSite, FieldSiteContext
 
     guard_site = FieldSite(
         context=FieldSiteContext(

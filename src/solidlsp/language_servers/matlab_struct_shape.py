@@ -5,7 +5,7 @@
 from dataclasses import dataclass
 from typing import Any, NoReturn, Protocol, cast
 
-from solidlsp.ls import (
+from solidlsp.field_analysis import (
     FieldCoverageCause,
     FieldPathCompletenessStatus,
     FieldSite,

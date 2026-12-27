@@ -14,7 +14,7 @@ from serena.tools import (
 )
 from serena.tools.file_tools import EditApiMixin
 from serena.tools.tools_base import ToolMarkerOptional
-from solidlsp.ls import StructShapeSiteMode
+from solidlsp.field_analysis import StructShapeSiteMode
 
 if TYPE_CHECKING:
     from serena.repl.api.lsp_api import LspApi

@@ -41,6 +41,7 @@ from overrides import override
 
 from serena.util.file_system import is_symlink_or_junction
 from solidlsp import ls_types
+from solidlsp.field_analysis import FieldPathUsagesResult, StructShapeResult, StructShapeSiteMode
 from solidlsp.language_servers.matlab_field_analysis import MatlabFieldAnalysisDecoder
 from solidlsp.language_servers.matlab_mutation import MatlabAuthoritativeMutations
 from solidlsp.language_servers.matlab_mutation_policy import MatlabMutationPolicy
@@ -53,7 +54,6 @@ from solidlsp.language_servers.matlab_test_impact import MatlabAuthoritativeTest
 from solidlsp.ls import (
     CatalogSymbolRecord,
     DefinitionLocationsResult,
-    FieldPathUsagesResult,
     ImplementationLocationsResult,
     LanguageServerDependencyProvider,
     LSPFileBuffer,
@@ -64,8 +64,6 @@ from solidlsp.ls import (
     SealedPlan,
     SolidLanguageServer,
     StalePlan,
-    StructShapeResult,
-    StructShapeSiteMode,
     SymbolBody,
     SymbolQuery,
     SymbolQueryResult,

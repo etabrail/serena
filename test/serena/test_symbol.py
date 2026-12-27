@@ -1336,7 +1336,7 @@ def test_field_analysis_reports_why_workspace_indexing_is_required(method: str) 
     from unittest.mock import MagicMock
 
     from serena.repl.api.lsp_api import LspFieldPathUsages, LspFieldPathUsagesRenderer, LspStructShape, LspStructShapeRenderer
-    from solidlsp.ls import FieldPathUsagesResult, StructShapeResult
+    from solidlsp.field_analysis import FieldPathUsagesResult, StructShapeResult
 
     reason = f"MATLAB workspace indexing (index_workspace) is disabled; {method} is unavailable."
     budget = 200
@@ -1355,7 +1355,7 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
     from unittest.mock import MagicMock, patch
 
     from serena.repl.api.lsp_api import LspApi, LspFieldPathUsages, LspFieldPathUsagesRenderer
-    from solidlsp.ls import (
+    from solidlsp.field_analysis import (
         FieldAnalysisCoverage,
         FieldCoverageCause,
         FieldPathUnresolvedCandidate,
@@ -1363,8 +1363,8 @@ def test_lsp_field_path_usages_renderer_utf16_and_warning_preservation(tmp_path:
         FieldSelection,
         FieldSiteContext,
         FieldUsageSite,
-        SolidLanguageServer,
     )
+    from solidlsp.ls import SolidLanguageServer
     from solidlsp.navigation import BoundPositionTarget, NavigationPosition
     from solidlsp.symbol_source import SymbolSourceVerifier
 
@@ -3170,7 +3170,7 @@ def test_field_usage_renderer_bounds_and_shares_repeated_snippets() -> None:
     from dataclasses import replace
 
     from serena.repl.api.lsp_api import LspFieldPathUsages, LspFieldPathUsagesRenderer
-    from solidlsp.ls import (
+    from solidlsp.field_analysis import (
         FieldAnalysisCoverage,
         FieldCoverageCause,
         FieldPathUsagesResult,
@@ -3277,7 +3277,7 @@ def test_field_usage_renderer_shares_repeated_contexts_without_losing_evidence()
     from dataclasses import replace
 
     from serena.repl.api.lsp_api import LspFieldPathUsages, LspFieldPathUsagesRenderer
-    from solidlsp.ls import FieldAnalysisCoverage, FieldPathUsagesResult, FieldSelection, FieldSiteContext, FieldUsageSite
+    from solidlsp.field_analysis import FieldAnalysisCoverage, FieldPathUsagesResult, FieldSelection, FieldSiteContext, FieldUsageSite
 
     snippet = 'v = s.x; % "quoted" 😀 \\'
     context = FieldSiteContext(
@@ -3400,7 +3400,7 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
     from serena.repl.api.lsp_api import LspApi, LspStructShape, LspStructShapeRenderer
     from serena.tools import GetStructShapeTool, ToolRegistry
     from serena.tools.tools_base import ToolMarkerOptional
-    from solidlsp.ls import (
+    from solidlsp.field_analysis import (
         FieldAnalysisCoverage,
         FieldCoverageCause,
         FieldExclusionCount,
@@ -3408,10 +3408,10 @@ def test_get_struct_shape_tool_renderer_api_and_jetbrains_exclusion(tmp_path: Pa
         FieldSelection,
         FieldSite,
         FieldSiteContext,
-        SolidLanguageServer,
         StructShapeFieldNode,
         StructShapeResult,
     )
+    from solidlsp.ls import SolidLanguageServer
     from solidlsp.navigation import BoundPositionTarget, NavigationPosition
     from solidlsp.symbol_source import SymbolSourceVerifier
 
@@ -3956,7 +3956,7 @@ def test_field_regex_uses_exact_symbol_range(tmp_path: Path, prefix: str, body: 
     from unittest.mock import patch
 
     from serena.repl.api.lsp_api import LspApi
-    from solidlsp.ls import FieldPathUsagesResult
+    from solidlsp.field_analysis import FieldPathUsagesResult
     from solidlsp.navigation import BoundPositionTarget, NavigationPosition
     from solidlsp.symbol_source import SymbolSourceVerifier
 

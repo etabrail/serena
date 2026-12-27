@@ -47,8 +47,7 @@ from serena.tools import (
     SafeDeleteSymbol,
 )
 from serena.util.text_utils import LineType, MatchedConsecutiveLines, TextLine, TextOutputUtils, find_text_coordinates
-from solidlsp.ls import (
-    CodeActionItem,
+from solidlsp.field_analysis import (
     FieldPathCompletenessStatus,
     FieldPathUsagesResult,
     FieldSite,
@@ -59,6 +58,7 @@ from solidlsp.ls import (
     StructShapeResult,
     StructShapeSiteMode,
 )
+from solidlsp.ls import CodeActionItem
 from solidlsp.ls_utils import PathUtils, TextUtils
 from solidlsp.lsp_protocol_handler.lsp_types import Range, SymbolKind
 from solidlsp.navigation import (

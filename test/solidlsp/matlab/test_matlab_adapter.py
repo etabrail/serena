@@ -10,10 +10,10 @@ from unittest.mock import Mock, patch
 import pytest
 
 from solidlsp import ls_types
+from solidlsp.field_analysis import FieldCoverageCause
 from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabLanguageServer
 from solidlsp.language_servers.matlab_refusal import MatlabMutationRefusal
 from solidlsp.ls import (
-    FieldCoverageCause,
     ImplementationLocationsResult,
     MutationPlan,
     MutationPlanToken,
